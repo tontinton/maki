@@ -119,6 +119,7 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 const META_CONTEXT_SIZE_FIELD: &str = "context_size";
 const META_TOKEN_USAGE_FIELD: &str = "token_usage";
+const META_USAGE_BY_SPEC_FIELD: &str = "usage_by_spec";
 const ESTIMATED_CONTEXT_SIZE: &str = "[estimated]";
 
 const SENT: &str = ">>";
@@ -343,7 +344,7 @@ fn pretty(value: &Value) -> String {
 
 /// Checkpoint timing decides how many frame, meta and output records a run
 /// writes. So, like a loader, only the last frame and meta count and outputs
-/// are keyed by call id.
+/// are keyed by call id. The spend by model is a map, whose order means nothing.
 fn session_records(log: &str) -> Value {
     let mut header = Value::Null;
     let mut frame = Value::Null;
@@ -372,6 +373,12 @@ fn session_records(log: &str) -> Value {
         }
     }
     without_estimated_context(&mut meta);
+    if let Some(usage) = meta
+        .get_mut(META_USAGE_BY_SPEC_FIELD)
+        .and_then(Value::as_object_mut)
+    {
+        usage.sort_keys();
+    }
     json!({
         "header": header,
         "frame": frame,

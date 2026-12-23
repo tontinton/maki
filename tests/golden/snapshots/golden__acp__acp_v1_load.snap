@@ -564,7 +564,17 @@ exit code: Some(0)
     }
   ],
   "subagent_messages": [],
-  "tool_outputs": {},
+  "tool_outputs": {
+    "toolu_write": {
+      "t": "out",
+      "id": "toolu_write",
+      "d": {
+        "Plain": {
+          "text": "wrote 9 bytes to ~/notes.txt"
+        }
+      }
+    }
+  },
   "meta": {
     "t": "meta",
     "title": "Rewrite notes.txt in my home",
@@ -575,6 +585,15 @@ exit code: Some(0)
       "cache_read_input_tokens": 0
     },
     "updated_at": "[updated_at]",
+    "usage_by_spec": {
+      "anthropic/claude-sonnet-4-5": {
+        "input": 480,
+        "output": 94,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "cost": 0.00285
+      }
+    },
     "mode": "build",
     "plan_path": null,
     "plan_written": false,

@@ -43,9 +43,13 @@ pub enum Turn {
     },
     /// Streams the text, then never answers, so a cancel lands mid-stream.
     Stall(&'static str),
+    /// Refuses the request, so the run fails at once.
+    Refuse(&'static str),
     /// Streams the text, then fails as an overloaded provider does, so the
     /// agent drops what streamed and retries with the next turn.
     Flake(&'static str),
+    /// Takes the agent down with it.
+    Panic(&'static str),
 }
 
 impl Turn {
@@ -173,6 +177,9 @@ impl Provider for ScriptedProvider {
                     let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
                     pending().await
                 }
+                Some(Turn::Refuse(message)) => Err(AgentError::Config {
+                    message: message.into(),
+                }),
                 Some(Turn::Flake(text)) => {
                     let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
                     Err(AgentError::Api {
@@ -182,6 +189,7 @@ impl Provider for ScriptedProvider {
                         retry_refused: false,
                     })
                 }
+                Some(Turn::Panic(message)) => panic!("{message}"),
                 None => Err(AgentError::Tool {
                     tool: SLUG.into(),
                     message: SCRIPT_EXHAUSTED.into(),

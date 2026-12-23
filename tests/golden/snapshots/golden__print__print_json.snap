@@ -322,7 +322,26 @@ exit code: Some(0)
     }
   ],
   "subagent_messages": [],
-  "tool_outputs": {},
+  "tool_outputs": {
+    "toolu_bash": {
+      "t": "out",
+      "id": "toolu_bash",
+      "d": {
+        "Plain": {
+          "text": "Permission denied for `bash` (echo hi): no one can answer a permission prompt in this session, so this call needs an allow rule. Do not retry. Try a different approach or ask the user for guidance."
+        }
+      }
+    },
+    "toolu_write": {
+      "t": "out",
+      "id": "toolu_write",
+      "d": {
+        "Plain": {
+          "text": "wrote 6 bytes to hello.txt"
+        }
+      }
+    }
+  },
   "meta": {
     "t": "meta",
     "title": "Create hello.txt, then run echo hi",
@@ -333,6 +352,15 @@ exit code: Some(0)
       "cache_read_input_tokens": 0
     },
     "updated_at": "[updated_at]",
+    "usage_by_spec": {
+      "anthropic/claude-sonnet-4-5": {
+        "input": 360,
+        "output": 90,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "cost": 0.00243
+      }
+    },
     "mode": "build",
     "plan_path": null,
     "plan_written": false,

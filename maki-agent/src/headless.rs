@@ -15,7 +15,6 @@ use maki_providers::provider::{self, BoxFuture, Provider};
 use maki_providers::{ContextGauge, Message, RequestOptions, Timeouts};
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::SessionClaim;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -29,7 +28,7 @@ use crate::agent::{self, AgentHooks, CompactTrigger, HostPrompt, RunContext, Run
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
-use crate::session::{Persist, Resumed, SessionTrack, SessionTurn};
+use crate::session::{Resumed, SessionTrack, SessionTurn};
 use crate::template;
 use crate::tools::{
     BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry,
@@ -40,7 +39,7 @@ use crate::{
     AgentSeed, CompactRequest, DoneReason, EarlierInput, Envelope, EventStreamGuard, History,
     ImageSource, InputId, InputSource, InterruptSource, McpHandle, McpSession, ModelSlot,
     PermissionsConfig, RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox,
-    SessionSpend, ToolDeferral, ToolOutputLines, event_stream,
+    SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines, event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,7 +75,7 @@ impl BackgroundMode {
 fn open_mailbox(resumed: &Resumed) -> SessionMailbox {
     let mailbox = SessionMailbox::register(resumed.id.id());
     if let Some(session) = &resumed.session {
-        mailbox.restore_lost(&session.meta.pending_background, session.messages());
+        mailbox.restore_lost(&session.meta.pending_background, &resumed.history);
     }
     mailbox
 }
@@ -520,9 +519,8 @@ async fn await_listing(
 /// executor thread after the caller stopped looking.
 #[derive(Default)]
 pub struct SessionEnd {
-    /// `None` when no provider connected. Drop it once the session's
-    /// background work is stopped: that hands the keeper what the work spent
-    /// after the last turn.
+    /// `None` when no provider connected. Drop it once the plugins heard the
+    /// session end, since they read the session through it until then.
     pub track: Option<SessionTrack>,
     mcp: Option<McpHandle>,
 }
@@ -617,9 +615,6 @@ pub struct SessionSetup {
     pub mcp_handle: Option<McpHandle>,
     pub initial_wd: PathBuf,
     pub resumed: Resumed,
-    /// The right to write [`Self::resumed`]'s session, taken before its
-    /// transcript was read, in the dir it was read from.
-    pub claim: SessionClaim,
     pub yolo: bool,
     pub host_prompt: HostPrompt,
     /// The `always_*` knobs. `workflow` picks the tool catalog here; the rest
@@ -651,8 +646,6 @@ pub struct InteractiveParams {
     pub background: BackgroundMode,
     /// `None` builds providers from the process's registry.
     pub connector: Option<Arc<dyn Connector>>,
-    /// The host's keeper, which every write of the session goes through.
-    pub persist: Box<dyn Persist>,
     /// What a run in flight may take at a turn boundary, out of the host's
     /// queue. `None` for a host that queues nothing behind a run.
     pub interrupts: Option<Arc<dyn InterruptSource>>,
@@ -973,6 +966,8 @@ pub struct InteractiveHandle {
     pub connection: watch::Receiver<Option<Arc<ModelSlot>>>,
     /// The model the session stayed on after a switch to another failed.
     pub kept_model: watch::Receiver<String>,
+    /// The session's transcript as it stands, which its host writes from.
+    pub transcript: SharedMessages,
 }
 
 impl InteractiveHandle {
@@ -994,7 +989,6 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         prompt_slots,
         background,
         connector,
-        persist,
         interrupts,
     } = params;
     let vars = template::env_vars();
@@ -1073,8 +1067,9 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         ),
         ..SessionSpend::default()
     };
-    let track_spend = spend.clone();
     let apart = Arc::clone(&spend.apart);
+    let track = SessionTrack::open(params.resumed, spend.clone(), base_tx.clone(), &working_dir);
+    let transcript = Arc::clone(track.transcript());
     let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
         let mut model = params.model;
         let provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
@@ -1085,15 +1080,6 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 return None;
             }
         };
-        let track = SessionTrack::open(
-            params.resumed,
-            params.claim,
-            mailbox.clone(),
-            track_spend,
-            base_tx.clone(),
-            &working_dir,
-            persist,
-        );
         let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
             model: model.clone(),
             provider: Arc::clone(&provider),
@@ -1142,7 +1128,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             cancels: cancel_rx,
             run_ids: RunIds::Sequence(0),
             models: Box::new(models),
-            keeper: Keeper::Stored(Box::new(track)),
+            keeper: Keeper::Tracked(Box::new(track)),
             context: Context::Fixed {
                 spec: Box::new(spec),
                 slots: prompt_slots,
@@ -1185,6 +1171,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             mailbox: handle_mailbox,
             connection,
             kept_model,
+            transcript,
         },
         events,
     )
@@ -1222,8 +1209,10 @@ pub struct AttachedParams {
     /// until a run or a switch says otherwise.
     pub chat: (RequestOptions, AgentMode),
     pub mailbox: SessionMailbox,
-    /// Mirrored already, so the frontend reads the transcript before any run.
+    /// Mirrored into `transcript` already, so the frontend reads it before any
+    /// run.
     pub history: History,
+    pub transcript: SharedMessages,
     pub gauge: ContextGauge,
     /// The frontend's stream, which outlives the session: a call moved to
     /// the background and a subagent a plugin adopted outlive their run, and
@@ -1292,6 +1281,7 @@ pub fn spawn_attached(
         chat,
         mailbox,
         history,
+        transcript,
         gauge,
         events,
         answer_tx,
@@ -1450,6 +1440,7 @@ pub fn spawn_attached(
             mailbox: handle_mailbox,
             connection,
             kept_model,
+            transcript,
         },
         session_events,
         feed,
@@ -1630,12 +1621,12 @@ async fn until_connected(connecting: &mut Option<BoxFuture<'static, Connected>>)
 
 /// Who keeps the transcript between runs.
 enum Keeper {
-    /// The session, which hands each turn to the host's keeper as it ends.
-    Stored(Box<SessionTrack>),
+    /// The session, which bills each turn and tells readers of it.
+    Tracked(Box<SessionTrack>),
     Mirrored(Box<MirroredTranscript>),
 }
 
-/// A transcript its frontend saves from what the history's mirror shows.
+/// A transcript whose frontend bills its turns and tells readers of them.
 struct MirroredTranscript {
     history: History,
     gauge: ContextGauge,
@@ -1643,10 +1634,9 @@ struct MirroredTranscript {
     workflow: bool,
 }
 
-/// One run against a [`Keeper`]'s transcript. A stored turn hands itself
-/// to the host's keeper when it drops.
+/// One run against a [`Keeper`]'s transcript.
 enum KeptTurn<'a> {
-    Stored(SessionTurn<'a>),
+    Tracked(SessionTurn<'a>),
     Mirrored {
         history: &'a mut History,
         gauge: &'a mut ContextGauge,
@@ -1658,7 +1648,7 @@ enum KeptTurn<'a> {
 impl Keeper {
     fn turn(&mut self, model_spec: String, input: &AgentInput) -> KeptTurn<'_> {
         match self {
-            Self::Stored(track) => KeptTurn::Stored(track.turn(model_spec, input)),
+            Self::Tracked(track) => KeptTurn::Tracked(track.turn(model_spec, input)),
             Self::Mirrored(transcript) => {
                 transcript.workflow = input.workflow;
                 transcript.turn()
@@ -1669,36 +1659,46 @@ impl Keeper {
     /// See [`History::report_under`].
     fn report_under(&mut self, run_id: u64) {
         match self {
-            Self::Stored(track) => track.report_under(run_id),
+            Self::Tracked(track) => track.report_under(run_id),
             Self::Mirrored(transcript) => transcript.history.report_under(run_id),
-        }
-    }
-
-    /// A mirrored transcript's frontend saves the cap itself.
-    fn cap_context(&mut self, cap: Option<u32>) {
-        if let Self::Stored(track) = self {
-            track.cap_context(cap);
         }
     }
 
     fn turn_as_before(&mut self, model_spec: String) -> KeptTurn<'_> {
         match self {
-            Self::Stored(track) => KeptTurn::Stored(track.turn_as_before(model_spec)),
+            Self::Tracked(track) => KeptTurn::Tracked(track.turn_as_before(model_spec)),
             Self::Mirrored(transcript) => transcript.turn(),
         }
     }
 
     fn into_track(self) -> Option<SessionTrack> {
         match self {
-            Self::Stored(track) => Some(*track),
+            Self::Tracked(track) => Some(*track),
             Self::Mirrored(_) => None,
         }
     }
 
-    /// See [`History::rewind`]. A stored transcript is kept at once.
-    fn rewind(&mut self, through: Option<&str>) -> bool {
+    /// See [`History::rewind`]. The model waits again for each answer the cut
+    /// took from a receipt that stays, so `mailbox` gets those back. Nothing in
+    /// it may answer a call that went, or the next run would take that. A
+    /// frontend that saves the session itself forgets those as it cuts its own
+    /// copy, or its file could keep a receipt that nobody owes an answer.
+    fn rewind(&mut self, through: Option<&str>, mailbox: &SessionMailbox) -> bool {
+        let history = match self {
+            Self::Tracked(track) => track.history(),
+            Self::Mirrored(transcript) => &transcript.history,
+        };
+        let Some(keep) = history.kept_through(through) else {
+            return false;
+        };
+        let before = Arc::clone(&history.snapshot().messages);
+        let (kept, cut) = before.split_at(keep);
+        if matches!(self, Self::Tracked(_)) {
+            mailbox.forget_calls(cut);
+        }
+        mailbox.put_back(kept, cut);
         match self {
-            Self::Stored(track) => track.rewind(through),
+            Self::Tracked(track) => track.rewind(through),
             Self::Mirrored(transcript) => transcript.history.rewind(through, &mut transcript.gauge),
         }
     }
@@ -1718,14 +1718,14 @@ impl MirroredTranscript {
 impl KeptTurn<'_> {
     fn ledger(&self) -> Arc<RunLedger> {
         match self {
-            Self::Stored(turn) => turn.ledger(),
+            Self::Tracked(turn) => turn.ledger(),
             Self::Mirrored { ledger, .. } => Arc::clone(ledger),
         }
     }
 
     fn workflow(&self) -> bool {
         match self {
-            Self::Stored(turn) => turn.workflow(),
+            Self::Tracked(turn) => turn.workflow(),
             Self::Mirrored { workflow, .. } => *workflow,
         }
     }
@@ -1736,20 +1736,13 @@ impl KeptTurn<'_> {
         context: RunContextBuilder,
     ) -> AgentRunParams<'_> {
         match self {
-            Self::Stored(turn) => turn.run_params(event_tx, context),
+            Self::Tracked(turn) => turn.run_params(event_tx, context),
             Self::Mirrored { history, gauge, .. } => AgentRunParams {
                 history,
                 gauge,
                 event_tx,
                 context,
             },
-        }
-    }
-
-    /// See [`SessionTurn::fail`].
-    fn fail(&mut self) {
-        if let Self::Stored(turn) = self {
-            turn.fail();
         }
     }
 }
@@ -1883,7 +1876,7 @@ impl Driver {
             let mut next = match step {
                 Step::Run(next) => next,
                 Step::Rewind(through) => {
-                    if !self.keeper.rewind(through.as_deref()) {
+                    if !self.keeper.rewind(through.as_deref(), &self.mailbox) {
                         let _ = self.base_tx.send(AgentEvent::RewindMissed);
                     }
                     continue;
@@ -1930,7 +1923,6 @@ impl Driver {
             Ok(picked) => picked,
             Err(e) => return (Err(e), RunTotals::default()),
         };
-        self.keeper.cap_context(*self.models.context_cap.borrow());
         let (mut input, key) = match next.into_work() {
             Work::Compact(trigger, workflow) => {
                 return compact_session(
@@ -1967,9 +1959,8 @@ impl Driver {
         self.inputs.follow(&input);
 
         let subagent_cancels = self.subagent_cancels.clone().unwrap_or_default();
-        // Outlives `agent` and drops at the end, so a stored turn is with the
-        // keeper before the next input is read, without this body remembering
-        // to hand it over.
+        // Outlives `agent` and drops at the end, so readers hear of the whole
+        // turn before the next input is read.
         let mut turn = self.keeper.turn(model.spec(), &input);
         let ledger = turn.ledger();
         let instructions = self.context.instructions();
@@ -2028,7 +2019,6 @@ impl Driver {
         drop(agent);
         if result.is_err() {
             self.inputs.fail();
-            turn.fail();
         }
         (result, ledger.totals())
     }
@@ -2097,9 +2087,6 @@ async fn compact_session(
         &ledger,
     )
     .await;
-    if result.is_err() {
-        turn.fail();
-    }
     (result, ledger.totals())
 }
 
@@ -2141,9 +2128,8 @@ pub async fn await_shutdown(task: SessionTask) -> Option<SessionTrack> {
 /// [`await_shutdown`] for a stopped session. A stop ends the run in flight
 /// cooperatively, but an await that does not race it (an MCP prompt preamble,
 /// a provider connect on a model switch) can outlast it, so a task still
-/// running after {grace} is aborted. Its run's ending is lost with it, and
-/// its track, dropped by the abort, hands the keeper what it held before
-/// this returns.
+/// running after {grace} is aborted. Its run's ending is lost with it. What its
+/// transcript held is still in [`InteractiveHandle::transcript`].
 pub async fn await_stopped(mut task: SessionTask, grace: Duration) -> Option<SessionTrack> {
     let ended = match timeout(grace, &mut task).await {
         Ok(ended) => ended,
@@ -2217,7 +2203,6 @@ mod tests {
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ModelInfo, ProviderEvent, StreamResponse};
-    use maki_storage::StateDir;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
@@ -2232,7 +2217,6 @@ mod tests {
     use crate::mcp::McpCommand;
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
-    use crate::session::testing::WriteThrough;
     use crate::tools::test_support::stub_seed;
     use crate::{BackgroundNotice, Envelope, ImageMediaType, InputSource, RunTracker, TaskEnd};
 
@@ -2604,7 +2588,6 @@ mod tests {
         context_cap: Option<u32>,
     ) -> (InteractiveHandle, SessionEvents) {
         let id = MakiId::generate();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
         let resumed = match context_cap {
             Some(cap) => {
                 let mut session = StoredSession::new("", &tmp.path().to_string_lossy());
@@ -2627,7 +2610,6 @@ mod tests {
                 mcp_handle: None,
                 initial_wd: tmp.path().to_path_buf(),
                 resumed,
-                claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
                 yolo: false,
                 host_prompt: HostPrompt::default(),
                 defaults: SessionDefaults::default(),
@@ -2642,7 +2624,6 @@ mod tests {
             prompt_slots: no_prompt_slots(),
             background,
             connector: None,
-            persist: Box::new(WriteThrough),
             interrupts: None,
         })
         .await
@@ -3318,21 +3299,14 @@ mod tests {
     /// context an idle VM never collects.
     #[tokio::test]
     async fn the_run_ends_the_stream_and_hands_back_its_track_before_mcp_teardown() {
-        let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let claim = SessionClaim::acquire(id, &dir).expect("nothing else holds it");
-        let mailbox = SessionMailbox::register(id);
         let (guard, mut events) = event_stream();
         let retained = guard.sender(RUN_ID);
         let track = SessionTrack::open(
             Resumed::empty(SessionRef::from(id)),
-            claim,
-            mailbox,
             SessionSpend::default(),
             retained.clone(),
             CWD,
-            Box::new(WriteThrough),
         );
         let event_tx = retained.clone();
         let (cmd_tx, mut cmd_rx) = unbounded_channel();

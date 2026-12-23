@@ -1085,6 +1085,14 @@ impl TitleSource for Message {
         }
         self.user_text()
     }
+
+    fn receipts(&self) -> &[String] {
+        &self.receipts
+    }
+
+    fn settled_call(&self) -> Option<&str> {
+        Some(&self.settles()?.task)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

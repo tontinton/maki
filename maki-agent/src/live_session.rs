@@ -1,10 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use arc_swap::ArcSwap;
 use maki_config::ModelPolicy;
 use maki_providers::{Message, RequestOptions, TaskAnswer, TaskEnd, TaskSettled, Timeouts};
 use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::sessions::{SessionMeta, is_answered};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
@@ -66,13 +67,22 @@ struct LiveSession {
 /// result is lost instead of waiting for it.
 #[derive(Default)]
 struct Mailbox {
-    pending: VecDeque<Message>,
-    wake: bool,
+    pending: VecDeque<Queued>,
     /// Compaction a plugin queued. Notice drains leave it alone.
     compact: Option<CompactRequest>,
     outstanding: Vec<String>,
+    /// The tasks whose answer a run took, until its host heard that its history
+    /// has it, see [`SessionMailbox::landed`]. One a rewind gave back is in here
+    /// twice while the host is behind.
+    delivering: Vec<String>,
     /// No run reads it again, so it takes no new receipts.
     closed: bool,
+}
+
+struct Queued {
+    notice: Message,
+    /// It starts a run by itself.
+    wake: bool,
 }
 
 /// A compaction a plugin queued through `maki.session.request_compact`.
@@ -149,29 +159,42 @@ impl Mailbox {
     /// that answers a receipt, even in part, is never dropped: the model waits
     /// for it, and nothing would tell it the result was lost. Each one comes
     /// from a moved call, so there are never many.
-    fn push(&mut self, notice: Message, wake: bool) {
+    fn push(&mut self, notice: Message, mut wake: bool) {
         if self.pending.len() >= MAILBOX_CAPACITY
-            && let Some(evicted) = self
+            && let Some(oldest) = self
                 .pending
                 .iter()
-                .position(|queued| queued.answers.is_none())
+                .position(|queued| queued.notice.answers.is_none())
+            && let Some(evicted) = self.pending.remove(oldest)
         {
-            self.pending.remove(evicted);
+            wake |= evicted.wake;
         }
-        self.pending.push_back(notice);
-        self.wake |= wake;
+        self.pending.push_back(Queued { notice, wake });
+    }
+
+    fn wakes(&self) -> bool {
+        self.pending.iter().any(|queued| queued.wake)
     }
 
     fn take(&mut self) -> Vec<Message> {
-        self.wake = false;
-        self.pending.drain(..).collect()
+        let taken: Vec<Message> = self.pending.drain(..).map(|queued| queued.notice).collect();
+        let settled = taken.iter().filter_map(Message::settles);
+        self.delivering
+            .extend(settled.map(|settled| settled.task.clone()));
+        taken
+    }
+
+    /// How the tasks ended whose answer is queued.
+    fn settled(&self) -> impl Iterator<Item = &TaskSettled> {
+        self.pending
+            .iter()
+            .filter_map(|queued| queued.notice.settles())
     }
 
     fn unsettled(&self) -> impl Iterator<Item = &String> {
-        let queued = self.pending.iter().filter_map(Message::settles);
         self.outstanding
             .iter()
-            .chain(queued.map(|settled| &settled.task))
+            .chain(self.settled().map(|settled| &settled.task))
     }
 
     /// Answers `id` with a quiet notice that its result is lost. It stays
@@ -182,13 +205,12 @@ impl Mailbox {
 
     /// A notice a run already read stays the way the model saw it.
     fn relabel_lost(&mut self, id: &str, label: &TaskLabel) {
-        let queued = self.pending.iter_mut().find(|notice| {
-            notice
-                .settles()
-                .is_some_and(|settled| settled.task == id && settled.end == TaskEnd::Lost)
+        let lost = self.pending.iter_mut().find(|queued| {
+            let settled = queued.notice.settles();
+            settled.is_some_and(|settled| settled.task == id && settled.end == TaskEnd::Lost)
         });
-        if let Some(notice) = queued {
-            *notice = lost_notice(id, label);
+        if let Some(queued) = lost {
+            queued.notice = lost_notice(id, label);
         }
     }
 
@@ -290,6 +312,44 @@ fn observation(text: String, display: Option<&str>) -> Message {
     let mut message = Message::observation(text);
     message.display_text = display.and_then(notice_label);
     message
+}
+
+/// The answers in `cut` that the model waits for again with only `kept`, the
+/// messages before it, left. Their receipts are in there, or in what a
+/// compaction made a summary of.
+fn cut_answers<'a>(
+    kept: &'a [Message],
+    cut: impl IntoIterator<Item = &'a Message> + Clone,
+) -> impl Iterator<Item = &'a Message> {
+    // A call can go before it got its receipt.
+    let named = |message: &'a Message| {
+        let calls = message.tool_uses().map(|(id, _, _)| id);
+        calls.chain(message.receipts.iter().map(String::as_str))
+    };
+    let gone: HashSet<&str> = cut.clone().into_iter().flat_map(named).collect();
+    let is_open = move |id: &String| {
+        let is_kept = kept.iter().any(|message| message.receipts.contains(id));
+        let is_summarized = !kept.is_empty() && !gone.contains(id.as_str());
+        (is_kept || is_summarized) && !is_answered(kept, id)
+    };
+    cut.into_iter().filter(move |message| {
+        let answered = message.answered();
+        answered.is_some_and(|settled| is_open(&settled.task))
+    })
+}
+
+/// Notes in `meta` that the answers `cut` takes from `kept` are owed again, for a
+/// session no [`SessionMailbox`] gives them back to.
+pub fn owe_cut_answers<'a>(
+    meta: &mut SessionMeta,
+    kept: &'a [Message],
+    cut: impl IntoIterator<Item = &'a Message> + Clone,
+) {
+    for settled in cut_answers(kept, cut).filter_map(Message::settles) {
+        if !meta.pending_background.contains(&settled.task) {
+            meta.pending_background.push(settled.task.clone());
+        }
+    }
 }
 
 fn settled(task: &str, end: TaskEnd) -> TaskSettled {
@@ -542,7 +602,7 @@ impl SessionMailbox {
 
     pub fn claim_wake(&self) -> Vec<Message> {
         let mut mailbox = lock(&self.live.mailbox);
-        if !mailbox.wake {
+        if !mailbox.wakes() {
             return Vec::new();
         }
         mailbox.take()
@@ -623,10 +683,45 @@ impl SessionMailbox {
     pub fn forget(&self, id: &str) {
         self.change(|state| {
             state.untrack(id);
-            state
-                .pending
-                .retain(|notice| notice.answered().is_none_or(|settled| settled.task != id));
-            state.wake &= !state.pending.is_empty();
+            state.delivering.retain(|taken| taken != id);
+            state.pending.retain(|queued| {
+                let answered = queued.notice.answered();
+                answered.is_none_or(|settled| settled.task != id)
+            });
+        });
+    }
+
+    /// [`Self::forget`] for each call in `cut`, the messages a rewind took.
+    pub fn forget_calls(&self, cut: &[Message]) {
+        for (id, ..) in cut.iter().flat_map(Message::tool_uses) {
+            self.forget(id);
+        }
+    }
+
+    /// Queues the answers again that a rewind to `kept` takes with `cut`. They
+    /// come ahead of what is queued, and wake nobody: the user rewound to say
+    /// something. Call it before anyone hears of the cut, so whoever stores the
+    /// session finds them owed.
+    pub fn put_back(&self, kept: &[Message], cut: &[Message]) {
+        let answers: Vec<Message> = cut_answers(kept, cut)
+            .map(|answer| Message {
+                created_at: None,
+                compaction: None,
+                message_id: None,
+                ..answer.clone()
+            })
+            .collect();
+        self.change(|state| {
+            for answer in answers.into_iter().rev() {
+                let is_open =
+                    |settled: &TaskSettled| state.unsettled().any(|id| *id == settled.task);
+                if !answer.settles().is_some_and(is_open) {
+                    state.pending.push_front(Queued {
+                        notice: answer,
+                        wake: false,
+                    });
+                }
+            }
         });
     }
 
@@ -635,13 +730,33 @@ impl SessionMailbox {
         lock(&self.live.mailbox).unsettled().cloned().collect()
     }
 
+    /// [`Self::unsettled`], and every answer a run took that `history` does
+    /// not have yet. A session file written in between must still say it is
+    /// owed, or a crash leaves the model waiting for it forever.
+    pub fn owed(&self, history: &[Message]) -> Vec<String> {
+        let mailbox = lock(&self.live.mailbox);
+        let mut owed: Vec<String> = mailbox.unsettled().cloned().collect();
+        for id in &mailbox.delivering {
+            if !is_answered(history, id) && !owed.contains(id) {
+                owed.push(id.clone());
+            }
+        }
+        owed
+    }
+
+    /// The history of a run took in the answer for `id`.
+    pub fn landed(&self, id: &str) {
+        let delivering = &mut lock(&self.live.mailbox).delivering;
+        if let Some(landed) = delivering.iter().position(|taken| taken == id) {
+            delivering.remove(landed);
+        }
+    }
+
     /// How the answer still queued for `id` says its task ended. `None` while
     /// the work runs or once a run took the answer.
     pub fn queued_end(&self, id: &str) -> Option<TaskEnd> {
         lock(&self.live.mailbox)
-            .pending
-            .iter()
-            .filter_map(Message::settles)
+            .settled()
             .find(|settled| settled.task == id)
             .map(|settled| settled.end)
     }
@@ -660,13 +775,15 @@ impl SessionMailbox {
         let mailbox = lock(&self.live.mailbox);
         Backlog {
             running: !mailbox.outstanding.is_empty(),
-            wake: mailbox.wake,
+            wake: mailbox.wakes(),
         }
     }
 
     /// The receipts a stored session left unsettled, each answered with a
     /// quiet notice that its result is lost. One this process still tracks is
-    /// skipped: its work runs here, or [`Self::lose`] already answered it.
+    /// skipped: its work runs here, or [`Self::lose`] already answered it. So is
+    /// one `history` answers: a write cut short can keep the answer and lose the
+    /// record that it came.
     ///
     /// On a resume the plugins are still loading when this runs, so a plugin
     /// tool cannot name its call yet. The notice goes out with just the tool
@@ -677,7 +794,7 @@ impl SessionMailbox {
         let late = self.change(|state| {
             let mut late = Vec::new();
             for id in ids {
-                if state.unsettled().any(|unsettled| unsettled == id) {
+                if state.unsettled().any(|unsettled| unsettled == id) || is_answered(history, id) {
                     continue;
                 }
                 let (label, header) = TaskLabel::of_receipt(history, id);
@@ -727,7 +844,7 @@ impl SessionMailbox {
             let notified = self.live.changed.notified();
             {
                 let mut mailbox = lock(&self.live.mailbox);
-                if mailbox.wake {
+                if mailbox.wakes() {
                     return Some(mailbox.take());
                 }
                 if mailbox.outstanding.is_empty() {
@@ -1085,10 +1202,16 @@ mod tests {
 
     const TASK_ID: &str = "toolu_bg";
     const OTHER_TASK_ID: &str = "toolu_other";
+    const KEPT_TASK_ID: &str = "toolu_quiet";
+    const GIVEN_BACK: &str = "a cut gives back the answers to the receipts it left, and no other";
+    const WAKE_LEFT: &str = "a notice that is gone must start no run";
     const TOOL: &str = "bash";
     const SUMMARY: &str = "Run the (slow) tests: all of them";
     const LOST_IS_QUIET: &str = "a lost notice must not wake";
     const QUIET_NOTICE: &str = "quiet";
+    const TAKEN_OWED: &str = "an answer no history has yet is still owed";
+    const LANDED_PAID: &str = "an answer in the history is owed no more";
+    const ANSWERED_LOST: &str = "a task whose answer the model read is not lost";
 
     fn result(wake: bool) -> Option<BackgroundNotice<'static>> {
         Some(BackgroundNotice {
@@ -1125,6 +1248,143 @@ mod tests {
 
         assert_eq!(text(&mailbox.claim_wake()[0]), NOTICE_BODY);
         assert!(mailbox.unsettled().is_empty());
+    }
+
+    /// Between a run taking an answer and its history having it, a crash would
+    /// leave a file that says the model got it.
+    #[test]
+    fn an_answer_a_run_took_is_owed_until_its_history_has_it() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(TASK_ID);
+        mailbox.track(OTHER_TASK_ID);
+        mailbox.settle(TASK_ID, result(false));
+
+        let taken = mailbox.drain();
+        assert_eq!(mailbox.unsettled(), [OTHER_TASK_ID]);
+        assert_eq!(mailbox.owed(&[]), [OTHER_TASK_ID, TASK_ID], "{TAKEN_OWED}");
+        assert_eq!(mailbox.owed(&taken), [OTHER_TASK_ID], "{LANDED_PAID}");
+
+        mailbox.landed(TASK_ID);
+        assert_eq!(mailbox.owed(&[]), [OTHER_TASK_ID], "{LANDED_PAID}");
+    }
+
+    /// A write cut short can keep an answer and lose the record that it came.
+    /// Older sessions can hold an id twice, so only the last receipt counts.
+    #[test_case(&[false, true], &[] ; "answered")]
+    #[test_case(&[false, true, false], &[TASK_ID] ; "answered_then_moved_again")]
+    #[test_case(&[false], &[TASK_ID] ; "never_answered")]
+    fn restore_lost_skips_what_the_history_answers(answers: &[bool], lost: &[&str]) {
+        let history: Vec<Message> = answers
+            .iter()
+            .map(|&is_answer| match is_answer {
+                true => answering(
+                    TaskAnswer::Settles(settled(TASK_ID, TaskEnd::Finished)),
+                    NOTICE_BODY.into(),
+                    None,
+                    false,
+                ),
+                false => Message {
+                    receipts: vec![TASK_ID.into()],
+                    ..Message::user(NOTICE_BODY.into())
+                },
+            })
+            .collect();
+        let mailbox = SessionMailbox::register(MakiId::generate());
+
+        mailbox.restore_lost(&[TASK_ID.to_owned()], &history);
+
+        assert_eq!(mailbox.unsettled(), lost, "{ANSWERED_LOST}");
+    }
+
+    fn receipt(id: &str) -> Message {
+        Message {
+            receipts: vec![id.into()],
+            ..Message::user(NOTICE_BODY.into())
+        }
+    }
+
+    /// The model still holds the receipt, and the cut took its answer. It comes
+    /// back once, ahead of what is newer, and as a message nobody saw yet.
+    #[test]
+    fn a_rewind_gives_back_the_answers_it_took() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        for id in [TASK_ID, OTHER_TASK_ID, KEPT_TASK_ID] {
+            mailbox.track(id);
+        }
+        assert!(mailbox.report_part(TASK_ID, result(true).unwrap()));
+        mailbox.settle(TASK_ID, result(true));
+        let mut cut = mailbox.drain();
+        cut[1].message_id = Some(NOTICE_BODY.into());
+        cut.push(receipt(OTHER_TASK_ID));
+        mailbox.settle(OTHER_TASK_ID, result(true));
+        cut.extend(mailbox.drain());
+        mailbox.settle(KEPT_TASK_ID, result(false));
+        let kept = [receipt(TASK_ID)];
+
+        mailbox.put_back(&kept, &cut);
+        assert!(!mailbox.backlog().wake, "{GIVEN_BACK}");
+        let again = mailbox.drain();
+        let answered: Vec<&str> = again
+            .iter()
+            .map(|notice| notice.answered().unwrap().task.as_str())
+            .collect();
+        assert_eq!(answered, [TASK_ID, TASK_ID, KEPT_TASK_ID], "{GIVEN_BACK}");
+        assert!(again.iter().all(|notice| notice.message_id.is_none()));
+
+        // The host hears only now that it landed the first time.
+        for still_owed in [true, false] {
+            mailbox.landed(TASK_ID);
+            let is_owed = mailbox.owed(&kept).iter().any(|id| id == TASK_ID);
+            assert_eq!(is_owed, still_owed, "{GIVEN_BACK}");
+        }
+    }
+
+    /// The model still knows of the task from the summary, as it does while the
+    /// work runs on past the rewind.
+    #[test]
+    fn a_rewind_gives_back_an_answer_whose_receipt_was_summarized() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(TASK_ID);
+        mailbox.settle(TASK_ID, result(true));
+        let cut = mailbox.drain();
+
+        mailbox.put_back(&[Message::user(SUMMARY.into())], &cut);
+
+        assert_eq!(mailbox.unsettled(), [TASK_ID], "{GIVEN_BACK}");
+    }
+
+    /// The user rewound to say something, so the result of a call that went
+    /// starts no run, whatever quiet notice stays behind it.
+    #[test]
+    fn a_forgotten_result_takes_its_wake_along() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        for (id, wakes) in [(TASK_ID, true), (KEPT_TASK_ID, false)] {
+            mailbox.track(id);
+            mailbox.settle(id, result(wakes));
+        }
+
+        mailbox.forget(TASK_ID);
+
+        assert!(mailbox.claim_wake().is_empty(), "{WAKE_LEFT}");
+        assert_eq!(mailbox.unsettled(), [KEPT_TASK_ID]);
+    }
+
+    /// The receipt went with the cut, or was answered before it.
+    #[test_case(0 ; "to_nothing")]
+    #[test_case(1 ; "to_before_the_receipt")]
+    #[test_case(3 ; "to_after_an_answer")]
+    fn a_rewind_gives_back_nothing_else(keep: usize) {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(TASK_ID);
+        mailbox.settle(TASK_ID, result(true));
+        let mut history = vec![Message::user(SUMMARY.into()), receipt(TASK_ID)];
+        let answers = mailbox.drain();
+        history.extend([answers.clone(), answers].concat());
+        let (kept, cut) = history.split_at(keep);
+
+        mailbox.put_back(kept, cut);
+
+        assert!(mailbox.drain().is_empty(), "{GIVEN_BACK}");
     }
 
     #[test_case(true ; "forgotten")]

@@ -550,6 +550,15 @@ exit code: Some(0)
       "cache_read_input_tokens": 0
     },
     "updated_at": "[updated_at]",
+    "usage_by_spec": {
+      "anthropic/claude-sonnet-4-5": {
+        "input": 240,
+        "output": 34,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "cost": 0.00123
+      }
+    },
     "mode": "build",
     "plan_path": null,
     "plan_written": false,

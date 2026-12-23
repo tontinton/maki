@@ -46,14 +46,12 @@ use tracing::{info, warn};
 use super::VERSION;
 use crate::connection::lock;
 use crate::remote_host::RemoteHost;
-use crate::router::{Spawner, Supervised, agent_name, supervise};
+use crate::router::{SHUTDOWN_GRACE, Spawner, Supervised, agent_name, supervise};
 
 /// A first start may install plugins before the worker answers.
 const WORKER_START: Duration = Duration::from_secs(120);
 /// A worker that does not list in time is left out, not waited on.
 const LIST_WAIT: Duration = Duration::from_secs(10);
-/// A worker closes its sessions on the end of its input, saving each.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// How long a worker sent SIGTERM has to stop the children it started
 /// before its process group is killed.
 const KILL_GRACE: Duration = Duration::from_secs(5);

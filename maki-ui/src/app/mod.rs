@@ -2428,12 +2428,14 @@ impl App {
     /// prompt means the user goes first. A woken run would also wipe two
     /// things the user still needs: the text kept for recovery after an agent
     /// error (`start_run` clears it), and the error a failed `--exit-on-done`
-    /// turn exits with.
+    /// turn exits with. While a rewind is on its way, the notices may answer calls
+    /// it cuts, which [`Self::rewound`] forgets.
     fn takes_wake(&self) -> bool {
         !self.runs_turn()
             && !self.awaiting_input()
             && self.recoverable_queue.is_empty()
             && self.exit_request != ExitRequest::Error
+            && self.pending_rewind.is_none()
     }
 
     fn status_motion(&self) -> Motion<'_> {

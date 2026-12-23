@@ -479,22 +479,23 @@ impl History {
         self.rewrite(|msgs| msgs.truncate(len));
     }
 
+    /// How many messages [`Self::rewind`] keeps, `None` when it cuts nothing.
+    pub(crate) fn kept_through(&self, through: Option<&str>) -> Option<usize> {
+        let Some(id) = through else {
+            return Some(0);
+        };
+        let mut names = self.as_slice().iter().map(|m| m.message_id.as_deref());
+        names.position(|name| name == Some(id)).map(|last| last + 1)
+    }
+
     /// A rewind: keeps the messages through the one named `through`, none
     /// when `None`, and leaves `gauge` at what they measure, see
     /// [`cut_size`]. Reported as [`AgentEvent::HistoryCut`]. `false`, with
     /// nothing changed, when no message carries that id, as after a
     /// compaction that landed since the cut was asked for.
     pub fn rewind(&mut self, through: Option<&str>, gauge: &mut ContextGauge) -> bool {
-        let keep = match through {
-            None => 0,
-            Some(id) => match self
-                .as_slice()
-                .iter()
-                .position(|message| message.message_id.as_deref() == Some(id))
-            {
-                Some(last) => last + 1,
-                None => return false,
-            },
+        let Some(keep) = self.kept_through(through) else {
+            return false;
         };
         let context_size = cut_size(self.as_slice(), keep, gauge.size());
         *gauge = ContextGauge::restored(context_size);

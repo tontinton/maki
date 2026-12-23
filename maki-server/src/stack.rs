@@ -59,7 +59,6 @@ impl SessionFactory for StackFactory {
         let SetupRequest {
             cwd,
             resumed,
-            claim,
             mcp_servers,
         } = request;
         let project_config =
@@ -74,7 +73,6 @@ impl SessionFactory for StackFactory {
             mcp_handle,
             initial_wd: cwd,
             resumed,
-            claim,
             yolo: self.yolo,
             host_prompt: self.host_prompt.clone(),
             defaults: self.defaults,

@@ -13,26 +13,32 @@
 //! moment its last snapshot lands. There is no release message that could
 //! overtake that snapshot.
 //!
+//! A write that failed is tried again on a timer that slows down, until it
+//! lands or the writer shuts down and names the session.
+//!
 //! Other state files have no session to coalesce under, so they ride the
 //! wake itself as one-off jobs and land in the order they were queued.
 //!
-//! [`SessionKeeper`] is what decides a write: it folds the client's proposal
-//! with what the host itself knows ([`HostFacts`]) and hands the writer only
-//! a real change. A session the host drives itself proposes through the same
-//! keeper, as maki-agent's [`Persist`], so there is one set of rules.
+//! The [`Recorder`] is what writes a session its host owns. A TUI tab still
+//! writes its own (WP15 moves it onto the recorder): [`SessionKeeper`] folds the
+//! tab's proposal with what the host itself knows ([`HostFacts`]) and hands the
+//! writer only a real change.
 //!
 //! Once a session's loop stopped, its host finishes it: one last checkpoint
 //! with whatever the loop added while it stopped, then a flush, so what a
 //! stop cut short reaches disk before anyone is told the session ended.
 
+mod recorder;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem;
+use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use maki_agent::session::{Persist, StoreError, StoredSession, save_new, tool_use_ids};
+use maki_agent::session::{StoreError, StoredSession, save_new, tool_use_ids};
 use maki_agent::{AgentEvent, Envelope, HistorySnapshot, SessionMailbox};
 use maki_config::{Effect, PermissionRule};
 use maki_providers::TokenUsage;
@@ -42,22 +48,79 @@ use maki_storage::{StateDir, StorageError, blocking};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{self, timeout};
 use tracing::warn;
+
+use crate::clock::until;
+
+#[cfg(test)]
+pub(crate) use recorder::GAP;
+pub use recorder::{Keep, Recorder, Recording, Unpriced};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
+/// After a flush the disk rests this many times as long as the flush took, see
+/// [`StorageWriter::offer`]. So a slow disk is mostly free for others.
+const REST_FACTOR: u32 = 10;
+/// One long stall must not keep a session off the disk for minutes.
+const MAX_REST: Duration = Duration::from_secs(30);
+/// How long a failed write waits for its next try. It doubles with each failure
+/// up to [`MAX_RETRY_DELAY`].
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-type Pending = Arc<Mutex<HashMap<MakiId, Entry>>>;
+type SharedQueue = Arc<Mutex<Queue>>;
 
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
 
 type Job = Box<dyn FnOnce(&StateDir) + Send>;
 
+type Save = (Arc<StoredSession>, SessionClaim);
+
 enum Wake {
-    /// With whom to tell once the flush is done.
-    Flush(Option<oneshot::Sender<()>>),
+    /// Something is to go at once.
+    Write,
+    /// The same, and what failed is tried again. With whom to tell, once it is
+    /// done, which sessions it still owes.
+    Flush(oneshot::Sender<Vec<MakiId>>),
+    /// Something may go once the disk had its rest.
+    Offer,
     Run(Job),
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: HashMap<MakiId, Entry>,
+    /// The saves a flush took and is not done with.
+    writing: HashSet<MakiId>,
+    /// The saves that failed, until they are due again. One with something newer
+    /// in `pending` is not in here.
+    failed: HashMap<MakiId, Save>,
+    /// The sessions somebody was told of as unsaved, see [`StorageWriter::part`].
+    told: HashSet<MakiId>,
+}
+
+impl Queue {
+    fn owed(&self) -> Vec<MakiId> {
+        let pending = self.pending.iter();
+        let saves = pending.filter(|(_, entry)| matches!(entry, Entry::Save(_)));
+        let saves = saves.map(|(id, _)| id).chain(self.failed.keys());
+        let owed: HashSet<&MakiId> = saves.chain(&self.writing).collect();
+        owed.into_iter().copied().collect()
+    }
+
+    fn take(&mut self, retries: bool) -> HashMap<MakiId, Entry> {
+        let mut batch = mem::take(&mut self.pending);
+        if retries {
+            let failed = self.failed.drain();
+            batch.extend(failed.map(|(id, save)| (id, Entry::Save(save))));
+        }
+        let saves = batch
+            .iter()
+            .filter(|(_, entry)| matches!(entry, Entry::Save(_)));
+        self.writing = saves.map(|(id, _)| *id).collect();
+        batch
+    }
 }
 
 /// One slot per session, holding whatever the host asked for last. Deletes
@@ -65,14 +128,23 @@ enum Wake {
 /// drain a save enqueued after it, so the delete unlinked a session the host
 /// had just saved.
 enum Entry {
-    Save(Arc<StoredSession>, SessionClaim),
+    Save(Save),
+    Delete(Delete),
+}
+
+#[derive(Default)]
+struct Delete {
     /// The claim when the caller holds one. Acquiring it again here would
     /// conflict with that holder, since a lock is per open file.
-    Delete(Option<SessionClaim>, DeleteCallback),
+    claim: Option<SessionClaim>,
+    /// Whoever asked, each of which gets its answer.
+    done: Vec<DeleteCallback>,
+    /// The save it took the place of, which goes out if the delete is refused.
+    replaced: Option<Save>,
 }
 
 pub struct StorageWriter {
-    pending: Pending,
+    queue: SharedQueue,
     wake: UnboundedSender<Wake>,
     /// Not aborted on drop: a writer let go without [`Self::shutdown`] still
     /// drains what was queued, as long as the runtime lives.
@@ -82,8 +154,8 @@ pub struct StorageWriter {
 impl StorageWriter {
     /// Spawns the writer task, so it needs a runtime.
     pub fn new(dir: StateDir, warn_tx: UnboundedSender<String>) -> Self {
-        let pending: Pending = Arc::default();
-        let writer_pending = Arc::clone(&pending);
+        let queue: SharedQueue = Arc::default();
+        let writer_queue = Arc::clone(&queue);
         let (wake, mut wake_rx) = unbounded_channel::<Wake>();
 
         let task = tokio::spawn(async move {
@@ -91,38 +163,80 @@ impl StorageWriter {
                 dir,
                 warn_tx,
                 failing: HashSet::new(),
+                wrote: Duration::ZERO,
+                rests_until: time::Instant::now(),
+                retry_delay: RETRY_DELAY,
+                retry_at: None,
             };
-            while let Some(wake) = wake_rx.recv().await {
-                match wake {
-                    Wake::Flush(done) => {
-                        writer = writer.flushed(&writer_pending).await;
-                        if let Some(done) = done {
-                            let _ = done.send(());
-                        }
+            // When what was offered may go, once the disk had its rest.
+            let mut offered: Option<time::Instant> = None;
+            loop {
+                let due = offered.into_iter().chain(writer.retry_at).min();
+                let wake = tokio::select! {
+                    biased;
+                    wake = wake_rx.recv() => match wake {
+                        Some(wake) => wake,
+                        None => break,
+                    },
+                    () = until(due) => Wake::Write,
+                };
+                let told = match wake {
+                    Wake::Offer if writer.rests_until > time::Instant::now() => {
+                        offered = Some(writer.rests_until);
+                        continue;
                     }
                     Wake::Run(job) => {
                         let dir = writer.dir.clone();
                         blocking(move || job(&dir)).await;
+                        continue;
                     }
+                    Wake::Offer | Wake::Write => None,
+                    Wake::Flush(told) => Some(told),
+                };
+                let is_due = |at| at <= time::Instant::now();
+                let retries = told.is_some() || writer.retry_at.is_some_and(is_due);
+                offered = None;
+                writer = writer.flushed(&writer_queue, retries).await;
+                if let Some(told) = told {
+                    let _ = told.send(writer.failing.iter().copied().collect());
                 }
             }
             writer
-                .flushed(&writer_pending)
+                .flushed(&writer_queue, true)
                 .await
                 .failing
                 .into_iter()
                 .collect()
         });
 
-        Self {
-            pending,
-            wake,
-            task,
-        }
+        Self { queue, wake, task }
     }
 
+    /// Writes the session at once.
     pub fn send(&self, session: Arc<StoredSession>, claim: SessionClaim) {
-        self.enqueue(session.id, Entry::Save(session, claim));
+        self.save((session, claim), Wake::Write);
+    }
+
+    /// Writes the session once the disk had its rest from the last flush, or
+    /// with the first flush before that. For a caller that comes back often, so
+    /// a slow disk is not kept busy.
+    pub fn offer(&self, session: Arc<StoredSession>, claim: SessionClaim) {
+        self.save((session, claim), Wake::Offer);
+    }
+
+    /// Writes at once what [`Self::offer`] left waiting.
+    pub fn hurry(&self) {
+        let _ = self.wake.send(Wake::Write);
+    }
+
+    fn save(&self, save: Save, wake: Wake) {
+        let id = save.0.id;
+        {
+            let mut queue = lock(&self.queue);
+            queue.failed.remove(&id);
+            queue.pending.insert(id, Entry::Save(save));
+        }
+        let _ = self.wake.send(wake);
     }
 
     /// Delete a session's files on the writer task; `done` fires there, so
@@ -130,14 +244,40 @@ impl StorageWriter {
     /// reports success, and a save enqueued afterwards supersedes the delete.
     /// A caller with the session open passes its claim. Any other session is
     /// claimed here and refused if another process has it, so a live session
-    /// is never deleted from under its owner.
+    /// is never deleted from under its owner. A save it replaced in the queue
+    /// still lands if the delete fails.
     pub fn delete(
         &self,
         id: MakiId,
         claim: Option<SessionClaim>,
         done: impl FnOnce(Result<(), SessionError>) + Send + 'static,
     ) {
-        self.enqueue(id, Entry::Delete(claim, Box::new(done)));
+        {
+            let mut queue = lock(&self.queue);
+            let failed = queue.failed.remove(&id);
+            let mut delete = match queue.pending.remove(&id) {
+                Some(Entry::Delete(delete)) => delete,
+                Some(Entry::Save(save)) => Delete {
+                    replaced: Some(save),
+                    ..Delete::default()
+                },
+                None => Delete {
+                    replaced: failed,
+                    ..Delete::default()
+                },
+            };
+            delete.claim = claim.or(delete.claim.take());
+            delete.done.push(Box::new(done));
+            queue.pending.insert(id, Entry::Delete(delete));
+        }
+        if self.wake.send(Wake::Write).is_err() {
+            let unsent = lock(&self.queue).pending.remove(&id);
+            if let Some(Entry::Delete(delete)) = unsent {
+                for done in delete.done {
+                    done(Err(writer_gone()));
+                }
+            }
+        }
     }
 
     /// Runs `job` on the writer task after every job queued before it, and
@@ -146,27 +286,46 @@ impl StorageWriter {
         let _ = self.wake.send(Wake::Run(Box::new(job)));
     }
 
-    /// Resolves once everything queued before the call was tried, and what
-    /// failed before was tried again. Not the last try, [`Self::shutdown`]
-    /// is. The wait borrows nothing, so a caller can let go of the writer
-    /// before it waits, and never holds up the owner's shutdown.
-    pub fn flush(&self) -> impl Future<Output = ()> + Send + 'static {
-        let (done, flushed) = oneshot::channel();
-        let queued = self.wake.send(Wake::Flush(Some(done))).is_ok();
-        async move {
-            if queued {
-                let _ = flushed.await;
-            }
-        }
+    /// Whether a save of the session is still on its way to the disk.
+    pub fn owes(&self, id: MakiId) -> bool {
+        lock(&self.queue).owed().contains(&id)
     }
 
-    fn enqueue(&self, id: MakiId, entry: Entry) {
-        lock(&self.pending).insert(id, entry);
-        if self.wake.send(Wake::Flush(None)).is_err()
-            && let Some(Entry::Delete(_, done)) = lock(&self.pending).remove(&id)
-        {
-            done(Err(writer_gone()));
-        }
+    /// Resolves once everything queued before the call was tried, and what
+    /// failed before was tried again, with the sessions that still are not on
+    /// disk. Not the last try, [`Self::shutdown`] is. The wait borrows nothing,
+    /// so a caller can let go of the writer before it waits, and never holds up
+    /// the owner's shutdown.
+    pub fn flush(&self) -> impl Future<Output = Vec<MakiId>> + Send + 'static {
+        let (done, flushed) = oneshot::channel();
+        // Fails without a writer task, and then so does the wait.
+        let _ = self.wake.send(Wake::Flush(done));
+        let queue = Arc::clone(&self.queue);
+        async move { flushed.await.unwrap_or_else(|_| lock(&queue).owed()) }
+    }
+
+    /// Flushes for an owner whose session `id` ended, and shuts the writer down
+    /// for the last one. Waits no longer than `limit`. Returns the sessions
+    /// whose last write is still owed and that no other owner was told of:
+    /// `id`, or what is left with the last owner.
+    pub async fn part(self: Arc<Self>, id: Option<MakiId>, limit: Duration) -> Vec<MakiId> {
+        let deadline = time::Instant::now() + limit;
+        let queue = Arc::clone(&self.queue);
+        let flushed = timeout(limit, self.flush()).await;
+        let mut owed = match Arc::into_inner(self) {
+            Some(writer) => {
+                let left = deadline.saturating_duration_since(time::Instant::now());
+                writer.shutdown(left).await
+            }
+            None => {
+                let mut owed = flushed.unwrap_or_else(|_| lock(&queue).owed());
+                owed.retain(|owed| Some(*owed) == id);
+                owed
+            }
+        };
+        let told = &mut lock(&queue).told;
+        owed.retain(|id| told.insert(*id));
+        owed
     }
 
     /// Returns the sessions whose last write never reached disk. The caller
@@ -176,15 +335,15 @@ impl StorageWriter {
         drop(self.wake);
         match timeout(limit, self.task).await {
             Ok(Ok(failing)) => failing,
-            // The rest of the shutdown still has to run, so a writer that
-            // died only loses its own report.
+            // The rest of the shutdown still has to run, so a writer that died
+            // or hangs is no failure of it. What it left behind is named.
             Ok(Err(error)) => {
                 warn!(%error, "storage writer stopped before it drained");
-                Vec::new()
+                lock(&self.queue).owed()
             }
             Err(_) => {
                 warn!("storage writer did not drain within {limit:?}");
-                Vec::new()
+                lock(&self.queue).owed()
             }
         }
     }
@@ -207,55 +366,121 @@ struct Writer {
     /// once per frame.
     /// Whatever is still in here when the task ends never reached disk.
     failing: HashSet<MakiId>,
+    /// How long the flush was at its writes.
+    wrote: Duration,
+    /// When [`StorageWriter::offer`] may write again.
+    rests_until: time::Instant,
+    /// What the next failure waits for its retry.
+    retry_delay: Duration,
+    /// When the writes that failed are tried again although nobody asks.
+    retry_at: Option<time::Instant>,
 }
 
 impl Writer {
     /// The session files are written by sync code, so a whole flush is one
-    /// hop to the blocking pool.
-    async fn flushed(mut self, pending: &Pending) -> Self {
-        if lock(pending).is_empty() {
-            return self;
+    /// hop to the blocking pool. A save that failed goes along only with
+    /// `retries`, or it would slow down every write of a healthy session.
+    async fn flushed(mut self, queue: &SharedQueue, retries: bool) -> Self {
+        let batch = lock(queue).take(retries);
+        if !batch.is_empty() {
+            let queue = Arc::clone(queue);
+            self = blocking(move || {
+                self.flush(&queue, batch);
+                self
+            })
+            .await;
         }
-        let pending = Arc::clone(pending);
-        blocking(move || {
-            self.flush(&pending);
-            self
-        })
-        .await
+        let now = time::Instant::now();
+        let rest = mem::take(&mut self.wrote).saturating_mul(REST_FACTOR);
+        self.rests_until = self.rests_until.max(now + rest.min(MAX_REST));
+        if self.failing.is_empty() {
+            self.retry_delay = RETRY_DELAY;
+            self.retry_at = None;
+        } else if retries || self.retry_at.is_none() {
+            self.retry_at = Some((now + self.retry_delay).max(self.rests_until));
+            self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
+        }
+        self
     }
 
-    fn flush(&mut self, pending: &Pending) {
-        // Bound first: a `for` head temporary lives for the whole loop, so
-        // iterating the guard directly would deadlock the re-insert below.
-        let batch = mem::take(&mut *lock(pending));
+    fn flush(&mut self, queue: &Mutex<Queue>, batch: HashMap<MakiId, Entry>) {
         for (id, entry) in batch {
             match entry {
-                Entry::Save(session, claim) => {
-                    let result = claim.persist(&*session);
-                    if result.is_err() {
-                        // `checkpoint` never resends an unchanged revision, so
-                        // a dropped snapshot would miss disk for good.
-                        // `or_insert` lets a newer op win; the shutdown flush
-                        // is the last retry. The claim stays queued with it, so
-                        // the session stays locked while a write is owed.
-                        lock(pending)
-                            .entry(id)
-                            .or_insert(Entry::Save(session, claim));
-                    }
-                    self.report(id, result);
-                }
-                Entry::Delete(claim, done) => {
-                    self.failing.remove(&id);
-                    done(self.remove(id, claim));
-                }
+                Entry::Save(save) => self.save(queue, id, save),
+                Entry::Delete(delete) => self.delete(queue, id, delete),
             }
         }
     }
 
-    fn remove(&self, id: MakiId, claim: Option<SessionClaim>) -> Result<(), SessionError> {
-        let claim = match claim {
-            Some(claim) => claim,
-            None => SessionClaim::acquire(id, &self.dir)?,
+    fn save(&mut self, queue: &Mutex<Queue>, id: MakiId, save: Save) {
+        let started = time::Instant::now();
+        #[cfg(test)]
+        tests::wait_while_held(id);
+        let (session, claim) = &save;
+        let result = claim.persist(&**session);
+        self.wrote += started.elapsed();
+        {
+            let mut queue = lock(queue);
+            let queue = &mut *queue;
+            queue.writing.remove(&id);
+            // `checkpoint` never resends an unchanged revision, so a dropped
+            // snapshot would miss disk for good. A newer op wins, and the
+            // shutdown flush is the last retry. The claim stays queued with it,
+            // so the session stays locked while a write is owed.
+            match (&result, queue.pending.get_mut(&id)) {
+                (Ok(()), _) => {
+                    queue.told.remove(&id);
+                }
+                (Err(_), Some(Entry::Save(_))) => {}
+                (Err(_), Some(Entry::Delete(delete))) => {
+                    delete.replaced.get_or_insert(save);
+                }
+                (Err(_), None) => {
+                    queue.failed.insert(id, save);
+                }
+            }
+        }
+        self.report(id, result);
+    }
+
+    fn delete(&mut self, queue: &Mutex<Queue>, id: MakiId, delete: Delete) {
+        let Delete {
+            claim,
+            done,
+            replaced,
+        } = delete;
+        // Each caller has a delete of its own, since an error has one owner.
+        let removed: Vec<_> = done
+            .iter()
+            .map(|_| self.remove(id, claim.as_ref(), replaced.as_ref()))
+            .collect();
+        match replaced {
+            Some(save) if removed.iter().all(Result::is_err) => self.save(queue, id, save),
+            _ => {
+                self.failing.remove(&id);
+            }
+        }
+        for (done, removed) in done.into_iter().zip(removed) {
+            done(removed);
+        }
+    }
+
+    /// The claim of the save it `replaced` will do, unless the session is still
+    /// open under it.
+    fn remove(
+        &self,
+        id: MakiId,
+        claim: Option<&SessionClaim>,
+        replaced: Option<&Save>,
+    ) -> Result<(), SessionError> {
+        let claim = match (claim, replaced) {
+            (Some(claim), _) => claim.clone(),
+            (None, Some((_, claim))) if claim.is_shared() => {
+                let owner = Some(process::id());
+                return Err(SessionError::Busy { id, owner });
+            }
+            (None, Some((_, claim))) => claim.clone(),
+            (None, None) => SessionClaim::acquire(id, &self.dir)?,
         };
         match StoredSession::delete(&claim, &self.dir) {
             Err(e) if e.is_not_found() => Ok(()),
@@ -285,6 +510,20 @@ impl Writer {
 /// asks the same question, so the report and the disk never disagree.
 pub fn session_has_content(session: &StoredSession) -> bool {
     !session.messages().is_empty()
+}
+
+/// Takes the calls a cut dropped out of `session`, with all that hung off them:
+/// their state, their subagents, and the answers they were still owed.
+pub(crate) fn remove_calls(session: &mut StoredSession, gone: &HashSet<String>) {
+    // The prune spares what a plugin opened, under a call that went too.
+    for id in gone {
+        session.remove_subagent(id, tool_use_ids);
+    }
+    session
+        .meta
+        .pending_background
+        .retain(|id| !gone.contains(id));
+    session.prune_orphans(tool_use_ids);
 }
 
 /// Stores a session no owner keeps open. The write lands before this
@@ -400,24 +639,12 @@ impl HostFacts {
         })
     }
 
-    /// Every transcript change the runtime makes ends a turn, a compaction, a
-    /// run or a rewind, and each of those reports what the transcript
-    /// measures now.
     pub fn observe(&self, envelope: &Envelope) {
         if envelope.subagent.is_some() || envelope.run_id < self.runs_from {
             return;
         }
-        let measured = match &envelope.event {
-            AgentEvent::TurnComplete(turn) => turn
-                .context_size
-                .unwrap_or_else(|| u32::try_from(turn.usage.context_tokens()).unwrap_or(u32::MAX)),
-            AgentEvent::CompactionDone {
-                context_size_after, ..
-            } => *context_size_after,
-            AgentEvent::Done { context_size, .. } | AgentEvent::HistoryCut { context_size, .. } => {
-                *context_size
-            }
-            _ => return,
+        let Some(measured) = measured(&envelope.event) else {
+            return;
         };
         self.context_size.store(measured, Ordering::Relaxed);
         if let AgentEvent::HistoryCut {
@@ -529,7 +756,25 @@ impl HostFacts {
     }
 }
 
-/// The host's half of a checkpoint. The client proposes the session as it
+/// What the transcript measures after `event` of the root session. Every
+/// change to it ends a turn, a compaction, a run or a rewind, and each of
+/// those reports it.
+fn measured(event: &AgentEvent) -> Option<u32> {
+    Some(match event {
+        AgentEvent::TurnComplete(turn) => turn
+            .context_size
+            .unwrap_or_else(|| u32::try_from(turn.usage.context_tokens()).unwrap_or(u32::MAX)),
+        AgentEvent::CompactionDone {
+            context_size_after, ..
+        } => *context_size_after,
+        AgentEvent::Done { context_size, .. } | AgentEvent::HistoryCut { context_size, .. } => {
+            *context_size
+        }
+        _ => return None,
+    })
+}
+
+/// The host's half of a tab's checkpoint. The client proposes the session as it
 /// sees it and the keeper decides what of it reaches disk: it stamps the
 /// fields the host owns, writes only on a real change and holds
 /// keystroke-only changes back for `soft_delay`. A session leaves disk only
@@ -682,43 +927,23 @@ impl SessionKeeper {
     }
 }
 
-/// A session the host drives itself proposes only as a turn ends, so
-/// nothing it hands over waits for company.
-impl Persist for SessionKeeper {
-    fn keep(
-        &mut self,
-        session: &mut Arc<StoredSession>,
-        claim: &SessionClaim,
-        transcript: &HistorySnapshot,
-        meta: SessionMeta,
-        usage: TokenUsage,
-    ) {
-        self.checkpoint(
-            session,
-            claim,
-            Some(transcript),
-            meta,
-            usage,
-            Duration::ZERO,
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::pin::pin;
+    use std::sync::LazyLock;
+    use std::sync::mpsc as std_mpsc;
 
     use futures::FutureExt;
-    use maki_agent::{History, ToolOutput};
-    use maki_providers::{Message, Role};
+    use maki_agent::ToolOutput;
+    use maki_providers::Message;
     use maki_storage::model::{persist_model, push_recent, read_model, read_recents};
-    use maki_storage::sessions::{SESSIONS_DIR, StoredMode};
-    use serde_json::{Value, json};
+    use maki_storage::sessions::SESSIONS_DIR;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
+    use tokio::task::yield_now;
 
     use super::*;
 
@@ -749,38 +974,23 @@ mod tests {
     const SETTLED_ADOPTED: &str = "an owner keeping the session must see what the host wrote";
     const EMPTIED_DELETES: &str =
         "a rewind to empty deletes the session whoever wrote it, unless it was filled again";
+    const RESTED: &str = "an offer must wait until the disk had its rest";
+    const URGENT: &str = "what is asked for at once must not wait for the disk to rest";
+    const OWED: &str = "a flush must name the sessions it still owes";
+    const STILL_HELD: &str = "the write was not held up";
+    const NAMED_ONCE: &str = "a session that ends unsaved is named once, whoever ends with it";
+    const NOT_DUE: &str = "a failed save waits for its turn, or for something new";
+    const BOTH_ANSWERED: &str = "each caller of a delete must hear how it went";
+    const SAVE_LOST: &str = "only a delete that went through may drop a save";
     const RUNS_FROM: u64 = 3;
+    const SLOW_FLUSH: Duration = Duration::from_secs(1);
+    const HUNG_FLUSH: Duration = Duration::from_secs(3_600);
+    const A_MOMENT: Duration = Duration::from_millis(1);
+    const LONG_OUTAGE: Duration = Duration::from_secs(600);
     const CONTEXT_BEFORE: u32 = 40_000;
     const CONTEXT_AFTER: u32 = 6_000;
     const CONTEXT_RESUMED: u32 = 12_000;
     const CONTEXT_WINDOW: u32 = 200_000;
-
-    /// A session as the release build writes it: a full rewrite followed by
-    /// appended records, the last meta record winning. Inline rather than a
-    /// file, which the Nix source filter would leave out.
-    const RELEASE_FIXTURE: &str = r#"{"t":"header","v":3,"id":"CNK1hV6GWoysH3KQMm5zq","model":"anthropic/claude-sonnet-4","cwd":"/home/user/project","created_at":1765000000}
-{"t":"msg","d":{"role":"user","content":[{"type":"text","text":"fix the login bug"}]}}
-{"t":"msg","d":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_read","name":"read","input":{"path":"src/auth.rs"}}],"created_at":1765000001000}}
-{"t":"msg","d":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_read","content":"fn login() {}"}],"created_at":1765000002000}}
-{"t":"meta","title":"fix the login bug","token_usage":{"input_tokens":900,"output_tokens":120,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"updated_at":1765000002,"mode":"build","plan_path":null,"plan_written":false,"session_rules":[],"context_size":9000,"thinking":{"kind":"adaptive"}}
-{"t":"msg","d":{"role":"assistant","content":[{"type":"text","text":"Fixed: the session cookie expired early."}],"created_at":1765000003000}}
-{"t":"meta","title":"fix the login bug","token_usage":{"input_tokens":1200,"output_tokens":300,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"updated_at":1765000003,"usage_by_spec":{"anthropic/claude-sonnet-4":{"input":1200,"output":300,"cache_creation":0,"cache_read":0,"cost":0.0081}},"mode":"build","plan_path":null,"plan_written":false,"session_rules":[{"tool":"bash","scope":"cargo test","effect":"allow"}],"context_size":18000,"input_draft":"now the tests","queued_messages":["and update the docs"],"thinking":{"kind":"adaptive"},"pending_background":["toolu_bg"]}
-"#;
-    const FIXTURE_ID: &str = "CNK1hV6GWoysH3KQMm5zq";
-    const FIXTURE_TITLE: &str = "fix the login bug";
-    const FIXTURE_PROMPT: &str = "fix the login bug";
-    const FIXTURE_REPLY: &str = "Fixed: the session cookie expired early.";
-    const FIXTURE_DRAFT: &str = "now the tests";
-    const FIXTURE_QUEUED: &str = "and update the docs";
-    const FIXTURE_RECEIPT: &str = "toolu_bg";
-    const FIXTURE_CONTEXT: u32 = 18_000;
-    const FIXTURE_MESSAGES: usize = 4;
-    const RELEASE_READS_IT: &str =
-        "a host-written file must hold the records the release build writes, value for value";
-    const META_RECORD: &str = "meta";
-    const UPDATED_AT: &str = "updated_at";
-    const FIXTURE_LOADS: &str = "a session the release build wrote must load";
-    const HOST_WRITE_LOADS: &str = "what the host wrote back must load as it was";
 
     fn state_dir() -> (TempDir, StateDir) {
         let tmp = TempDir::new().unwrap();
@@ -832,6 +1042,24 @@ mod tests {
         Message::user(msg_text(n))
     }
 
+    /// A checkpoint of a tab that waits for nothing.
+    fn keep(
+        keeper: &mut SessionKeeper,
+        session: &mut Arc<StoredSession>,
+        claim: &SessionClaim,
+        transcript: &HistorySnapshot,
+    ) {
+        let (meta, usage) = (SessionMeta::default(), TokenUsage::default());
+        keeper.checkpoint(
+            session,
+            claim,
+            Some(transcript),
+            meta,
+            usage,
+            Duration::ZERO,
+        );
+    }
+
     /// A plain file where the sessions dir should be. `create_dir_all` cannot
     /// turn that into a directory, so every flush fails until it is removed.
     fn block_sessions_dir(dir: &StateDir) {
@@ -844,6 +1072,335 @@ mod tests {
         let blocker = sessions_dir(dir).join(format!("{id}.jsonl.tmp"));
         std::fs::create_dir_all(&blocker).unwrap();
         blocker
+    }
+
+    type Hold = (oneshot::Sender<()>, std_mpsc::Receiver<()>);
+
+    /// The sessions whose next write waits until the test lets it go on, and
+    /// whom to tell that it got there.
+    static HELD: LazyLock<Mutex<HashMap<MakiId, Hold>>> = LazyLock::new(Mutex::default);
+
+    pub(super) fn wait_while_held(id: MakiId) {
+        let held = lock(&HELD).remove(&id);
+        if let Some((began, release)) = held {
+            let _ = began.send(());
+            let _ = release.recv();
+        }
+    }
+
+    /// A disk that takes `held` for a write, by the paused clock. Returns once it
+    /// is done.
+    async fn stall(writer: &StorageWriter, dir: &StateDir, held: Duration) {
+        let (_, release) = hold(writer, dir).await;
+        time::advance(held).await;
+        drop(release);
+        written(writer).await;
+    }
+
+    /// The disk is at a write until the sender drops. Returns whose it is too.
+    async fn hold(writer: &StorageWriter, dir: &StateDir) -> (MakiId, std_mpsc::Sender<()>) {
+        let (session, claim) = with_a_message(dir);
+        let id = session.id;
+        let (release, held) = std_mpsc::channel::<()>();
+        let (began, begun) = oneshot::channel();
+        lock(&HELD).insert(id, (began, held));
+        writer.send(session, claim);
+        begun.await.expect(STILL_HELD);
+        (id, release)
+    }
+
+    fn sorted(mut ids: Vec<MakiId>) -> Vec<MakiId> {
+        ids.sort_unstable_by_key(MakiId::to_string);
+        ids
+    }
+
+    /// Resolves with the answer to a delete by somebody who holds no claim.
+    fn deleted(writer: &StorageWriter, id: MakiId) -> oneshot::Receiver<Result<(), SessionError>> {
+        let (done, answer) = oneshot::channel();
+        writer.delete(id, None, move |result| {
+            let _ = done.send(result);
+        });
+        answer
+    }
+
+    /// The writer got to everything asked of it by now, and did what it does not
+    /// hold back.
+    async fn written(writer: &StorageWriter) {
+        let (done, reached) = oneshot::channel();
+        writer.persist(move |_| {
+            let _ = done.send(());
+        });
+        reached.await.expect(WRITER_GONE);
+    }
+
+    fn with_a_message(dir: &StateDir) -> (Arc<StoredSession>, SessionClaim) {
+        let (mut session, claim) = fresh(dir);
+        session.push_message(user_message(0));
+        (Arc::new(session), claim)
+    }
+
+    /// The rest is many times what the last flush took, but never so long that a
+    /// single stall keeps a session off the disk for minutes.
+    #[test_case(SLOW_FLUSH, SLOW_FLUSH * REST_FACTOR ; "slow_disk")]
+    #[test_case(HUNG_FLUSH, MAX_REST ; "one_long_stall")]
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_waits_for_the_disk_to_rest(flush: Duration, rest: Duration) {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        stall(&writer, &dir, flush).await;
+        let offers = [with_a_message(&dir), with_a_message(&dir)];
+        let ids = [offers[0].0.id, offers[1].0.id];
+        let stored = |id: &MakiId| StoredSession::exists(*id, &dir);
+        for (session, claim) in offers {
+            writer.offer(session, claim);
+        }
+
+        time::sleep(rest - A_MOMENT).await;
+        written(&writer).await;
+        assert!(!ids.iter().any(stored), "{RESTED}");
+        time::sleep(A_MOMENT * 2).await;
+        written(&writer).await;
+        assert!(ids.iter().all(stored), "{RESTED}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Urgent {
+        Send,
+        Hurry,
+        Flush,
+    }
+
+    #[test_case(Urgent::Send ; "a_send")]
+    #[test_case(Urgent::Hurry ; "a_hurry")]
+    #[test_case(Urgent::Flush ; "a_flush")]
+    #[tokio::test(start_paused = true)]
+    async fn what_is_urgent_takes_the_offers_along(urgent: Urgent) {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        stall(&writer, &dir, SLOW_FLUSH).await;
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        writer.offer(session, claim);
+
+        let asked = time::Instant::now();
+        match urgent {
+            Urgent::Send => {
+                let (session, claim) = with_a_message(&dir);
+                writer.send(session, claim);
+            }
+            Urgent::Hurry => writer.hurry(),
+            Urgent::Flush => assert!(writer.flush().await.is_empty()),
+        }
+        written(&writer).await;
+        assert!(StoredSession::exists(id, &dir), "{URGENT}");
+        assert_eq!(asked.elapsed(), Duration::ZERO, "{URGENT}");
+    }
+
+    /// Nobody writes the session again and nobody flushes. The tries get rarer
+    /// while the disk is sick, but never so rare that a disk that works again
+    /// waits for long, and only the first one warns.
+    #[test_case(Duration::ZERO, RETRY_DELAY ; "a_hiccup")]
+    #[test_case(LONG_OUTAGE, MAX_RETRY_DELAY ; "a_long_outage")]
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_write_is_tried_again_on_its_own(outage: Duration, wait: Duration) {
+        let (_tmp, dir) = state_dir();
+        let (writer, mut warn_rx) = writer(&dir);
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        let blocker = block_log(&dir, id);
+        writer.send(session, claim);
+        let warning = next_warning(&mut warn_rx).await;
+        assert!(warning.starts_with(SAVE_FAILED_PREFIX), "{warning}");
+
+        time::sleep(outage).await;
+        written(&writer).await;
+        assert!(warn_rx.is_empty());
+        std::fs::remove_dir(blocker).unwrap();
+        time::sleep(wait + A_MOMENT).await;
+        written(&writer).await;
+
+        assert_eq!(warn_rx.try_recv().unwrap(), SAVE_RECOVERED);
+        assert!(StoredSession::exists(id, &dir));
+    }
+
+    /// A session can end long before its host does, with its last write owed.
+    #[tokio::test]
+    async fn a_flush_names_what_it_still_owes() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (sick, sick_claim) = with_a_message(&dir);
+        let (sound, sound_claim) = with_a_message(&dir);
+        let id = sick.id;
+        let blocker = block_log(&dir, id);
+        writer.send(sick, sick_claim);
+        writer.send(sound, sound_claim);
+        assert_eq!(writer.flush().await, [id], "{OWED}");
+
+        std::fs::remove_dir(blocker).unwrap();
+        assert!(writer.flush().await.is_empty(), "{OWED}");
+    }
+
+    /// The process does not wait for a disk that hangs, but it says what that
+    /// disk never took.
+    #[tokio::test]
+    async fn a_writer_that_hangs_at_shutdown_names_what_it_owes() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (held, release) = hold(&writer, &dir).await;
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        writer.send(session, claim);
+
+        let unsaved = writer.shutdown(Duration::ZERO).await;
+        drop(release);
+        assert_eq!(
+            sorted(unsaved),
+            sorted(vec![held, id]),
+            "{REPORTED_UNSAVED}"
+        );
+    }
+
+    /// Each session is named once, by its own owner while the host goes on and
+    /// by the last one for the rest, on a disk that fails or hangs.
+    #[test_case(false ; "failing")]
+    #[test_case(true ; "hanging")]
+    #[tokio::test]
+    async fn an_owner_that_leaves_names_what_is_owed_once(hangs: bool) {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let writer = Arc::new(writer);
+        let (sick, claim) = with_a_message(&dir);
+        let id = sick.id;
+        block_log(&dir, id);
+        writer.send(sick, claim);
+        assert_eq!(writer.flush().await, [id]);
+        let mut last = Vec::new();
+        let mut _held = None;
+        let mut limit = DRAIN_TIMEOUT;
+        if hangs {
+            let (held, release) = hold(&writer, &dir).await;
+            last.push(held);
+            _held = Some(release);
+            limit = Duration::ZERO;
+        }
+        let another = MakiId::generate();
+
+        let part = |writer: &Arc<StorageWriter>, id| Arc::clone(writer).part(Some(id), limit);
+        assert!(part(&writer, another).await.is_empty(), "{NAMED_ONCE}");
+        assert_eq!(part(&writer, id).await, [id], "{NAMED_ONCE}");
+        assert_eq!(
+            writer.part(Some(another), limit).await,
+            last,
+            "{NAMED_ONCE}"
+        );
+    }
+
+    /// A session that keeps failing is a full write each time, which would slow
+    /// down all the others. It gets another try when it is due, however often
+    /// others write, or at once with something new to say.
+    #[test_case(true ; "with_something_new")]
+    #[test_case(false ; "with_nothing_new")]
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_save_waits_until_it_is_due(is_newer: bool) {
+        let (_tmp, dir) = state_dir();
+        let (writer, mut warn_rx) = writer(&dir);
+        let (sick, sick_claim) = with_a_message(&dir);
+        let id = sick.id;
+        let blocker = block_log(&dir, id);
+        writer.send(Arc::clone(&sick), sick_claim.clone());
+        next_warning(&mut warn_rx).await;
+        std::fs::remove_dir(blocker).unwrap();
+        if is_newer {
+            writer.offer(sick, sick_claim);
+        }
+
+        let step = RETRY_DELAY / 4;
+        for _ in 0..3 {
+            time::sleep(step).await;
+            let (sound, claim) = with_a_message(&dir);
+            writer.send(sound, claim);
+            written(&writer).await;
+            assert_eq!(StoredSession::exists(id, &dir), is_newer, "{NOT_DUE}");
+        }
+        time::sleep(step + A_MOMENT).await;
+        written(&writer).await;
+        assert!(StoredSession::exists(id, &dir), "{NOT_DUE}");
+    }
+
+    /// A delete that waits for a lock keeps the disk no busier than one that does
+    /// not.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_write_earns_the_disk_a_rest() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (release, held) = std_mpsc::channel::<()>();
+        let (began, begun) = oneshot::channel();
+        writer.delete(MakiId::generate(), None, move |_| {
+            let _ = began.send(());
+            let _ = held.recv();
+        });
+        begun.await.expect(STILL_HELD);
+        time::advance(SLOW_FLUSH).await;
+        drop(release);
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        writer.offer(session, claim);
+        written(&writer).await;
+
+        assert!(StoredSession::exists(id, &dir), "{RESTED}");
+    }
+
+    /// The second caller is told the same as the first.
+    #[tokio::test]
+    async fn two_deletes_of_one_session_both_get_an_answer() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        writer.send(session, claim);
+        writer.flush().await;
+        let (_, release) = hold(&writer, &dir).await;
+        let answers = [deleted(&writer, id), deleted(&writer, id)];
+        drop(release);
+
+        for answer in answers {
+            assert!(answer.await.expect(BOTH_ANSWERED).is_ok());
+        }
+        assert!(!StoredSession::exists(id, &dir));
+    }
+
+    /// The save the delete took the place of goes out if the session is still
+    /// open, and is dropped with the session if nobody has it.
+    #[test_case(true, true ; "failed_and_open")]
+    #[test_case(true, false ; "failed_and_let_go")]
+    #[test_case(false, true ; "queued_and_open")]
+    #[test_case(false, false ; "queued_and_let_go")]
+    #[tokio::test]
+    async fn a_refused_delete_loses_no_save(has_failed: bool, is_open: bool) {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        let owner = is_open.then(|| claim.clone());
+        let release = if has_failed {
+            let blocker = block_log(&dir, id);
+            writer.send(session, claim);
+            writer.flush().await;
+            std::fs::remove_dir(blocker).unwrap();
+            None
+        } else {
+            let (_, release) = hold(&writer, &dir).await;
+            writer.send(session, claim);
+            Some(release)
+        };
+        let answer = deleted(&writer, id);
+        drop(release);
+
+        let refused = answer.await.unwrap().is_err_and(|e| e.is_busy());
+        assert_eq!(refused, is_open, "{SAVE_LOST}");
+        assert_eq!(StoredSession::exists(id, &dir), is_open, "{SAVE_LOST}");
+        assert!(writer.flush().await.is_empty(), "{SAVE_LOST}");
+        drop(owner);
     }
 
     #[tokio::test]
@@ -869,6 +1426,21 @@ mod tests {
         writer.delete(MakiId::generate(), None, |_| panic!("{JOB_PANIC}"));
 
         assert!(writer.shutdown(DRAIN_TIMEOUT).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_flush_of_a_writer_that_panicked_names_what_it_owes() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        writer.delete(MakiId::generate(), None, |_| panic!("{JOB_PANIC}"));
+        while !writer.task.is_finished() {
+            yield_now().await;
+        }
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        writer.send(session, claim);
+
+        assert_eq!(writer.flush().await, [id], "{OWED}");
     }
 
     /// Snapshots must coalesce per session id, not into one `latest` slot:
@@ -1239,24 +1811,17 @@ mod tests {
         let mut keeper = SessionKeeper::new(Arc::clone(&writer));
         let transcript = HistorySnapshot::new(vec![user_message(0)]);
         if written_here {
-            keeper.keep(
-                &mut session,
-                &claim,
-                &transcript,
-                SessionMeta::default(),
-                TokenUsage::default(),
-            );
+            keep(&mut keeper, &mut session, &claim, &transcript);
         } else {
             Arc::make_mut(&mut session).push_message(user_message(0));
             claim.persist(&*session).unwrap();
         }
 
-        keeper.keep(
+        keep(
+            &mut keeper,
             &mut session,
             &claim,
             &HistorySnapshot::default(),
-            SessionMeta::default(),
-            TokenUsage::default(),
         );
         writer.flush().await;
 
@@ -1283,12 +1848,11 @@ mod tests {
         let writer = Arc::new(writer);
         let mut keeper = SessionKeeper::new(Arc::clone(&writer));
         if written_here {
-            keeper.keep(
+            keep(
+                &mut keeper,
                 &mut session,
                 &claim,
                 &HistorySnapshot::new(vec![user_message(0)]),
-                SessionMeta::default(),
-                TokenUsage::default(),
             );
         } else {
             Arc::make_mut(&mut session).push_message(user_message(0));
@@ -1359,105 +1923,5 @@ mod tests {
         facts.observe(&compacted(run_id, CONTEXT_AFTER));
 
         assert_eq!(facts.context_size(), expected, "{STALE_MEASURE}");
-    }
-
-    fn fixture_id() -> MakiId {
-        FIXTURE_ID.parse().unwrap()
-    }
-
-    /// The log's records as written, but for the one value every write moves.
-    fn records(log: &str) -> Vec<Value> {
-        log.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                let mut record: Value = serde_json::from_str(line).unwrap();
-                if record["t"] == META_RECORD
-                    && let Some(fields) = record.as_object_mut()
-                {
-                    fields.remove(UPDATED_AT);
-                }
-                record
-            })
-            .collect()
-    }
-
-    fn assert_fixture_session(session: &StoredSession) {
-        assert_eq!(session.title, FIXTURE_TITLE);
-        assert_eq!(session.messages().len(), FIXTURE_MESSAGES);
-        assert_eq!(session.messages()[0].user_text(), Some(FIXTURE_PROMPT));
-        let reply = session.messages().last().unwrap();
-        assert_eq!(reply.role, Role::Assistant);
-        assert_eq!(reply.first_text_content(), Some(FIXTURE_REPLY));
-        let meta = &session.meta;
-        assert_eq!(meta.mode, Some(StoredMode::Build));
-        assert_eq!(meta.context_size, FIXTURE_CONTEXT);
-        assert_eq!(meta.input_draft.as_deref(), Some(FIXTURE_DRAFT));
-        assert_eq!(meta.queued_messages, [FIXTURE_QUEUED]);
-        assert_eq!(meta.pending_background, [FIXTURE_RECEIPT]);
-        assert_eq!(meta.session_rules.len(), 1);
-    }
-
-    /// The host writes a session the release build wrote the way it writes a
-    /// session it drives: through the keeper, first the full rewrite a new
-    /// owner starts with, then the append of a turn whose message `History`
-    /// stamped. Every record comes out as the release build wrote it, content
-    /// blocks and the header's version included, and the new message carries
-    /// only what the release build writes, so the release build resumes it.
-    #[tokio::test]
-    async fn a_host_written_session_resumes_in_the_release_build() {
-        let (_tmp, dir) = state_dir();
-        let id = fixture_id();
-        let path = sessions_dir(&dir).join(format!("{id}.jsonl"));
-        std::fs::create_dir_all(sessions_dir(&dir)).unwrap();
-        std::fs::write(&path, RELEASE_FIXTURE).unwrap();
-        let (loaded, claim) = StoredSession::claim_and_load(id, &dir).expect(FIXTURE_LOADS);
-        assert_fixture_session(&loaded);
-        let (meta, usage) = (loaded.meta.clone(), loaded.token_usage);
-        let mut history = History::restored(loaded.messages().to_vec());
-        let opened = HistorySnapshot::new(history.as_slice().to_vec());
-        let mut session = Arc::new(loaded);
-        let (writer, warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-
-        keeper.keep(&mut session, &claim, &opened, meta.clone(), usage);
-        writer.flush().await;
-        history.push(Message::user(RESUMED_MSG.into()));
-        // The opened transcript's epoch, so this write is an append.
-        let turn = HistorySnapshot {
-            messages: Arc::new(history.as_slice().to_vec()),
-            ..opened
-        };
-        keeper.keep(&mut session, &claim, &turn, meta, usage);
-        drop(keeper);
-        drain(Arc::into_inner(writer).expect(KEEPER_LET_GO)).await;
-        assert!(warn_rx.is_empty());
-
-        let release = records(RELEASE_FIXTURE);
-        let last_meta = release.last().cloned().unwrap();
-        let mut expected: Vec<Value> = release
-            .into_iter()
-            .filter(|record| record["t"] != META_RECORD)
-            .collect();
-        expected.push(last_meta.clone());
-        expected.push(json!({
-            "t": "msg",
-            "d": {
-                "role": "user",
-                "content": [{"type": "text", "text": RESUMED_MSG}],
-                "created_at": history.as_slice().last().unwrap().created_at,
-            },
-        }));
-        expected.push(last_meta);
-        let written = records(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!(written, expected, "{RELEASE_READS_IT}");
-
-        let reloaded = StoredSession::load(id, &dir).expect(HOST_WRITE_LOADS);
-        assert_eq!(
-            reloaded.messages(),
-            history.as_slice(),
-            "{HOST_WRITE_LOADS}"
-        );
-        assert_eq!(reloaded.meta, session.meta, "{HOST_WRITE_LOADS}");
     }
 }

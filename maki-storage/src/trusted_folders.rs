@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::lock::{Lock, LockError};
 use crate::paths::{canonicalize_clean, normalize_path};
 use crate::sessions::{SESSIONS_DIR, recorded_cwds};
-use crate::{StateDir, StorageError, atomic_write};
+use crate::{StateDir, StorageError, atomic_write, create_private_dirs};
 
 const DOCUMENT_FILE: &str = "trusted-folders.json";
 const DOCUMENT_VERSION: u32 = 2;
@@ -297,7 +297,7 @@ impl TrustedFolders {
         path: &Path,
         project_root: ProjectRootOf,
     ) -> Result<(), StorageError> {
-        fs::create_dir_all(&self.sessions_dir)?;
+        create_private_dirs(&self.sessions_dir)?;
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)

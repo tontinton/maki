@@ -1,6 +1,7 @@
 //! Persistent storage. `atomic_write` writes to a `tempfile` in the same
 //! directory then persists (atomic rename) for crash safety.
 //! `atomic_write_permissions` sets file mode before persist (for auth keys at 0600).
+//! What holds a transcript is private too, see `private_file` and `create_private_dirs`.
 
 pub mod auth;
 pub mod frame;
@@ -18,10 +19,10 @@ pub mod theme;
 pub mod trusted_folders;
 pub mod version;
 
-use std::fs;
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::panic;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -35,6 +36,9 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use paths::state_dir;
 
 const CANCELLED_JOIN: &str = "joined task was cancelled";
+pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
 #[cfg(windows)]
 const RENAME_ATTEMPTS: usize = 20;
 
@@ -57,7 +61,7 @@ impl StateDir {
 
     pub fn ensure_subdir(&self, name: &str) -> Result<PathBuf, StorageError> {
         let dir = self.0.join(name);
-        fs::create_dir_all(&dir)?;
+        create_private_dirs(&dir)?;
         Ok(dir)
     }
 }
@@ -108,6 +112,38 @@ pub(crate) fn atomic_write_permissions(
     persist(tmp, path)
 }
 
+/// Opens `path` for writing, empty and for its owner alone.
+pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(PRIVATE_FILE_MODE);
+    let file = options.open(path)?;
+    // One left by a crash of an older build keeps its mode through the open.
+    if file.metadata()?.is_file() {
+        make_private(path);
+    }
+    Ok(file)
+}
+
+/// Best effort, since some filesystems have no modes.
+pub(crate) fn make_private(path: &Path) {
+    #[cfg(unix)]
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// `create_dir_all`, with every directory it makes for its owner alone. One that
+/// is there keeps the mode its owner gave it.
+pub(crate) fn create_private_dirs(path: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(PRIVATE_DIR_MODE);
+    builder.create(path)
+}
+
 /// `into_parts` drops the auto-cleanup-on-drop guarantee, but we need the
 /// File handle closed (Windows can't rename an open file) and tempfile's
 /// `persist()` doesn't support the fibonacci backoff retry that Windows
@@ -130,7 +166,7 @@ fn persist(tmp: NamedTempFile, path: &Path) -> Result<(), StorageError> {
 pub(crate) fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(dir) = path.parent()
-        && let Ok(f) = fs::File::open(dir)
+        && let Ok(f) = File::open(dir)
     {
         let _ = f.sync_all();
     }
@@ -204,7 +240,6 @@ mod tests {
     const ORIGINAL: &[u8] = b"original";
     const PANIC_MESSAGE: &str = "job panicked";
     const JOB_OUTPUT: u32 = 7;
-    const OWNER_ONLY_FILE_MODE: u32 = 0o600;
     const REPLACEMENT: &[u8] = b"replacement";
     #[cfg(unix)]
     const FILE_MODE_MASK: u32 = 0o777;
@@ -226,7 +261,7 @@ mod tests {
         let path = dir.path().join("state");
         fs::write(&path, ORIGINAL).unwrap();
 
-        atomic_write_permissions(&path, REPLACEMENT, OWNER_ONLY_FILE_MODE).unwrap();
+        atomic_write_permissions(&path, REPLACEMENT, PRIVATE_FILE_MODE).unwrap();
 
         assert_eq!(fs::read(path).unwrap(), REPLACEMENT);
     }
@@ -241,7 +276,7 @@ mod tests {
 
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & FILE_MODE_MASK,
-            OWNER_ONLY_FILE_MODE
+            PRIVATE_FILE_MODE
         );
     }
 

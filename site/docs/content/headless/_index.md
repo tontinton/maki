@@ -59,8 +59,14 @@ run can resume it with `-c` or `-r <id>`. Only `text` output prints
 `session: <id>`, on stderr so stdout stays clean for pipes. `json` and
 `stream-json` carry it as `session_id` instead.
 
-Maki saves at the end of each turn, so a run that dies before its first turn
-stores nothing. If a save fails, for example on a full disk, Maki prints
+Maki saves about once a second and when a run ends, so a run that dies can lose
+about the last second. One that dies before the model's first answer stores
+nothing. The session holds tool outputs, subagents and cost by model too, so you
+can open it in the TUI. There a call that moved to the background shows its
+result as a later message, not on the call.
+
+A save that fails, for example on a full disk, is tried again. A session that ends
+waits up to 30 seconds for its last save. If that is not done by then, Maki prints
 `maki: failed to save session <id>` on stderr. The exit code ignores save
 failures, so check stderr before a script resumes with `-c`.
 

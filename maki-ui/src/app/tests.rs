@@ -100,6 +100,8 @@ use tokio::sync::mpsc::unbounded_channel;
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 
+mod hosted;
+
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_OUTPUT_CAP: u32 = 8192;
 const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
@@ -12304,6 +12306,33 @@ fn fork_to_prompt_keeps_only_the_pending_receipts_it_still_holds() {
     );
 }
 
+/// The seeded session with the answer to its receipt behind the second prompt.
+fn app_with_an_answered_receipt() -> App {
+    let mut app = build_rewind_app();
+    let session = app.state.session_mut();
+    let mut messages = session.messages().to_vec();
+    messages[1].receipts = vec![RECEIPT_TURN_ID.into()];
+    messages.push(Message {
+        answers: Some(TaskAnswer::Settles(TaskSettled {
+            task: RECEIPT_TURN_ID.into(),
+            end: TaskEnd::Finished,
+        })),
+        ..Message::observation(RECEIPT_TURN_ID.into())
+    });
+    session.replace_messages(messages);
+    app
+}
+
+/// The copy keeps the receipt and cuts its answer, so its model must hear that
+/// the result is lost.
+#[test]
+fn fork_to_prompt_is_owed_the_answers_it_cut() {
+    let mut app = app_with_an_answered_receipt();
+
+    let fork = opened_fork(app.fork_to(rewind_to_second_turn()));
+    assert_eq!(fork.meta.pending_background, [RECEIPT_TURN_ID]);
+}
+
 const ONE_NEW_SESSION: &str = "`/new` must hand the loop exactly one new session";
 const ATTACHED_MATCHES_SESSION: &str =
     "the attached session must run on the history the tab now holds";
@@ -13119,6 +13148,8 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
 }
 
 const RECEIPT_TURN_ID: &str = "tool-1";
+const CUT_TURN_ID: &str = "tool-2";
+const REWIND_IS_QUIET: &str = "after a rewind the user speaks first";
 
 /// The seeded history names [`RECEIPT_TURN_ID`] in its first turn, so a
 /// rewind to that turn drops the receipt and one to the second keeps it. A
@@ -13159,6 +13190,38 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
         "a kept receipt row still leads to its running task"
     );
     assert_eq!(mailbox.unsettled().is_empty(), stops);
+}
+
+/// The result of a call the rewind cuts would start a run. The one the agent
+/// gives back is quiet, so nothing runs before the user says something.
+#[test]
+fn a_rewind_starts_no_run_by_itself() {
+    let mut app = app_with_an_answered_receipt();
+    let mailbox = hold_mailbox(&mut app);
+    let session = app.state.session_mut();
+    let mut messages = session.messages().to_vec();
+    let call = ContentBlock::tool_use(CUT_TURN_ID, SLOW_TOOL, serde_json::json!({}));
+    messages[3].content.push(call);
+    session.replace_messages(messages.clone());
+    mailbox.track(CUT_TURN_ID);
+
+    let entry = rewind_to_second_turn();
+    let (kept, cut) = messages.split_at(entry.turn_index);
+    app.rewind_to(entry);
+    let result = BackgroundNotice {
+        text: NOTICE_BODY.into(),
+        display: None,
+        wake: true,
+        end: TaskEnd::Finished,
+        markdown: false,
+    };
+    mailbox.settle(CUT_TURN_ID, Some(result));
+    mailbox.put_back(kept, cut);
+    assert!(app.start_woken_run().is_empty(), "{REWIND_IS_QUIET}");
+    app.rewound(SMALL_HISTORY, false);
+
+    assert!(app.start_woken_run().is_empty(), "{REWIND_IS_QUIET}");
+    assert_eq!(mailbox.unsettled(), [RECEIPT_TURN_ID]);
 }
 
 fn move_receipt_turn_call(app: &mut App, subagent: bool) {

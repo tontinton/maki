@@ -1,0 +1,2278 @@
+//! What a host writes of a session it serves, for every frontend.
+//!
+//! The driver tells the [`Recorder`] each event as it comes and has it take a
+//! checkpoint after each step. The transcript is the one the agent publishes,
+//! and the rest is what the events and the host's fold say. A checkpoint hands
+//! the writer a snapshot only when something changed, and no more often than
+//! [`Keep::gap`], so a burst of events costs one write.
+//!
+//! The recorder copies no message. The agent does: its history copies the
+//! transcript on each push, since whoever reads the published one still holds
+//! it. A snapshot the writer still holds makes the next change copy the maps
+//! around the transcript and the outputs, at most once per write.
+
+use std::collections::HashSet;
+use std::mem;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use maki_agent::permissions::PermissionManager;
+use maki_agent::session::{StoredSession, tool_use_ids};
+use maki_agent::{
+    AgentEvent, RunTotals, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
+    owe_cut_answers,
+};
+use maki_protocol::{
+    CommittedMessage, Mode, QueueItem, QueuedWork, SessionConfig, SessionView, Subagent,
+};
+use maki_providers::{Message, Model, Role, TokenUsage, add_cost, model_cost};
+use maki_storage::sessions::{
+    HistorySnapshot, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
+};
+use tokio::time::Instant;
+
+use super::{StorageWriter, lock, measured, remove_calls, rules_to_stored, session_has_content};
+
+/// The shortest gap between two writes. A crash loses no more than this, or the
+/// rest a slow disk gets if that is longer, see [`StorageWriter::offer`].
+pub(crate) const GAP: Duration = Duration::from_secs(1);
+/// The same for what the agent does in a tab, about a frame.
+const TAB_CONTENT_GAP: Duration = Duration::from_millis(16);
+const MS_PER_SECOND: u64 = 1000;
+
+/// What a session keeps, by whose it is.
+///
+/// Neither stores a draft, a plan, a title or a folder a client set yet, nor the
+/// final output of a moved call. No session is a `Tab` before those are in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// A tab. It is written from its first message on, with its queue, its
+    /// rules and its yolo.
+    Tab,
+    /// Any other session. It is written once a model answered, and what it does
+    /// not load (the queue, the rules, yolo) stays as it was, or the host would
+    /// wipe it. Its settings are those its runs ran under.
+    Headless,
+}
+
+impl Keep {
+    fn gap(self, is_meta: bool) -> Duration {
+        match self {
+            Self::Tab if !is_meta => TAB_CONTENT_GAP,
+            Self::Tab | Self::Headless => GAP,
+        }
+    }
+}
+
+/// What a [`Recorder`] starts from.
+pub struct Recording {
+    pub keep: Keep,
+    pub claim: SessionClaim,
+    /// `None` for a session nothing was ever stored for.
+    pub stored: Option<Arc<StoredSession>>,
+    pub cwd: PathBuf,
+    /// What the session runs on, and a new one is stored under.
+    pub model: Model,
+    /// The agent's own, which runs ahead of its events.
+    pub transcript: SharedMessages,
+    pub mailbox: SessionMailbox,
+    pub permissions: Arc<PermissionManager>,
+    pub spend: SessionSpend,
+    /// Weak, so an owner that shuts its writer down never waits on a driver
+    /// that is stuck.
+    pub writer: Weak<StorageWriter>,
+}
+
+/// The one writer of an open session. Every clone is the same recorder, so
+/// whoever takes the session back with [`Self::take`] seals it for the driver
+/// too: a sealed recorder does nothing, however late it is asked. The default
+/// is one sealed from the start, for a session its frontend writes.
+#[derive(Clone, Default)]
+pub struct Recorder(Arc<Mutex<Option<Record>>>);
+
+struct Record {
+    keep: Keep,
+    claim: SessionClaim,
+    session: Arc<StoredSession>,
+    transcript: SharedMessages,
+    mailbox: SessionMailbox,
+    permissions: Arc<PermissionManager>,
+    spend: SessionSpend,
+    /// What the session had spent before this process opened it.
+    opened_usage: TokenUsage,
+    /// What it was heard to spend since. The ledger is ahead of the events, and
+    /// a file that took its total from there would name a spend no model has.
+    heard: RunTotals,
+    writer: Weak<StorageWriter>,
+    /// What the transcript last measured.
+    context_size: u32,
+    /// The run that started last, until the transcript hears of it: one that
+    /// never got going leaves the session on what the last one ran under.
+    starting: Option<Started>,
+    /// What a run that got going since the last checkpoint runs on.
+    ran: Option<Started>,
+    /// A headless session no model answered yet, which gets no file.
+    unborn: bool,
+    /// The calls and subagents a rewind cut. What still runs of them says
+    /// things that no longer belong to the session.
+    cut: HashSet<String>,
+    /// The items a run took off the queue, until the transcript has them.
+    handed: Vec<QueueItem>,
+    /// The host has queued something, so the queue as loaded is over.
+    has_queued: bool,
+    /// The run ended, so what it left goes out at once.
+    run_ended: bool,
+    sent: Sent,
+    /// When a change held back by a gap may go.
+    due: Option<Instant>,
+}
+
+/// What was spent on each model that has no price yet.
+pub type Unpriced = Vec<(String, TokenUsage)>;
+
+struct Started {
+    config: SessionConfig,
+    /// It is no compaction, which keeps the settings of the prompt before it.
+    is_turn: bool,
+}
+
+/// How far along the session was when the writer last got it.
+struct Sent {
+    revision: u64,
+    content_revision: u64,
+    /// `None` before the first write.
+    at: Option<Instant>,
+}
+
+impl Recorder {
+    /// Takes over the session under `claim`. What the restore repaired is taken
+    /// in memory only: a session nothing happens in keeps its file as it is,
+    /// and the first change writes the repair with it.
+    ///
+    /// Also returns what the catalog has yet to price of the spend so far, for
+    /// [`Self::price`].
+    pub fn open(recording: Recording) -> (Self, Unpriced) {
+        let Recording {
+            keep,
+            claim,
+            stored,
+            cwd,
+            model,
+            transcript,
+            mailbox,
+            permissions,
+            spend,
+            writer,
+        } = recording;
+        let restored = transcript.load_full();
+        let is_new = stored.is_none() && restored.messages.is_empty();
+        let mut session = stored.unwrap_or_else(|| {
+            let mut session = StoredSession::new(&model.spec(), &cwd.to_string_lossy());
+            session.id = claim.id();
+            Arc::new(session)
+        });
+        let mut unpriced = Unpriced::new();
+        if session.token_usage != TokenUsage::default() {
+            unpriced = settle_spend(Arc::make_mut(&mut session), &model);
+        }
+        let (meta, usage) = (session.meta.clone(), session.token_usage);
+        StoredSession::checkpoint(&mut session, Some(&restored), meta, usage, tool_use_ids);
+        let recorder = Self(Arc::new(Mutex::new(Some(Record {
+            keep,
+            claim,
+            transcript,
+            mailbox,
+            permissions,
+            spend,
+            opened_usage: session.token_usage,
+            heard: RunTotals::default(),
+            writer,
+            context_size: session.meta.context_size,
+            starting: None,
+            ran: None,
+            unborn: is_new && keep == Keep::Headless,
+            cut: HashSet::new(),
+            handed: Vec::new(),
+            has_queued: false,
+            run_ended: false,
+            sent: Sent::of(&session, None),
+            due: None,
+            session,
+        }))));
+        (recorder, unpriced)
+    }
+
+    /// Adds what the catalog priced, by model, to the rows that had no price.
+    /// The session's turns may have added theirs meanwhile. Like the rest of the
+    /// restore it goes out with the first change.
+    pub fn price(&self, priced: &[(String, f64)]) {
+        self.with(|record| {
+            let was_sent = record.session.revision() == record.sent.revision;
+            let rows = record.edit().usage_by_spec_mut();
+            for (spec, cost) in priced {
+                add_cost(&mut rows.entry(spec.clone()).or_default().cost, Some(*cost));
+            }
+            if was_sent && record.sent.at.is_none() {
+                record.sent = Sent::of(&record.session, None);
+            }
+        });
+    }
+
+    /// The session as it stands, ahead of the disk. Whoever holds on to it
+    /// costs the next change a copy, as a queued write does. `None` once sealed.
+    pub fn session(&self) -> Option<Arc<StoredSession>> {
+        lock(&self.0)
+            .as_ref()
+            .map(|record| Arc::clone(&record.session))
+    }
+
+    /// Takes in one event of the agent, ahead of the fold hearing of it, so
+    /// whoever sees a call end finds its output here. `told` is the fold so
+    /// far.
+    pub fn record(&self, event: &AgentEvent, subagent: Option<&SubagentInfo>, told: &SessionView) {
+        self.with(|record| record.record(event, subagent, told));
+    }
+
+    /// The host announced a subagent, or something new of one.
+    pub fn keep_subagent(&self, subagent: &Subagent, told: &SessionView) {
+        self.with(|record| record.keep_subagent(subagent, told));
+    }
+
+    /// A run took `items` off the queue. They count as queued until the
+    /// transcript has them, so each prompt is in one of the two at any time.
+    pub fn hand_over(&self, items: impl IntoIterator<Item = QueueItem>) {
+        self.with(|record| {
+            if record.keep == Keep::Tab {
+                record.handed.extend(items);
+            }
+        });
+    }
+
+    /// Hands the writer what changed since the last time, or notes when it
+    /// may. `cutting` while a rewind is on its way: the transcript can show the
+    /// cut before [`Self::record`] heard of it, and would pass for a compaction.
+    pub fn checkpoint(&self, told: &SessionView, cutting: bool) {
+        self.with(|record| {
+            record.adopt(told, cutting);
+            // What a run left while a rewind is on its way is adopted after it.
+            let paced = cutting || !mem::take(&mut record.run_ended);
+            record.write(paced);
+        });
+    }
+
+    /// When [`Self::checkpoint`] is due although nothing happens.
+    pub fn deadline(&self) -> Option<Instant> {
+        lock(&self.0).as_ref()?.due
+    }
+
+    /// A rewind emptied the session and every client heard of it, so its file
+    /// goes, whoever wrote it. The next answer writes it again.
+    pub fn delete_emptied(&self) {
+        self.with(|record| {
+            if !session_has_content(&record.session)
+                && let Some(writer) = record.writer.upgrade()
+            {
+                writer.delete(record.session.id, Some(record.claim.clone()), |_| {});
+            }
+        });
+    }
+
+    /// The last checkpoint, once nothing is said any more. It waits for no
+    /// gap. `cut` when the last run never got to say how it ended.
+    pub fn finish(&self, told: &SessionView, cut: bool) {
+        self.with(|record| {
+            record.unborn &= !cut;
+            record.bill_unheard();
+            record.adopt(told, false);
+            record.write(false);
+        });
+    }
+
+    /// Seals the recorder and hands the session and its claim back. What the
+    /// last checkpoint held back goes out first, and still lands.
+    pub fn take(&self) -> Option<(Arc<StoredSession>, SessionClaim)> {
+        let mut record = lock(&self.0).take()?;
+        record.write(false);
+        Some((record.session, record.claim))
+    }
+
+    fn with(&self, act: impl FnOnce(&mut Record)) {
+        if let Some(record) = lock(&self.0).as_mut() {
+            act(record);
+        }
+    }
+}
+
+impl Sent {
+    fn of(session: &StoredSession, at: Option<Instant>) -> Self {
+        Self {
+            revision: session.revision(),
+            content_revision: session.content_revision(),
+            at,
+        }
+    }
+}
+
+impl Record {
+    fn record(&mut self, event: &AgentEvent, subagent: Option<&SubagentInfo>, told: &SessionView) {
+        // What a subagent spends counts, whatever became of its call.
+        if let AgentEvent::TurnComplete(turn) = event {
+            let billed = turn
+                .usage
+                .billed_with_subsidised_list_cost(turn.cost, turn.subsidised_list_cost);
+            self.heard += RunTotals {
+                usage: turn.usage,
+                cost: turn.cost,
+                list_cost: None,
+            };
+            self.edit()
+                .add_model_usage(&turn.model, &turn.provider, billed);
+        }
+        let from_cut = subagent
+            .is_some_and(|info| self.is_cut(&info.parent_tool_use_id, info.parent_call.as_deref()));
+        match event {
+            AgentEvent::ToolDone(done) if !from_cut && !self.cut.contains(&done.id) => {
+                self.edit()
+                    .insert_tool_output(done.id.clone(), Arc::clone(&done.output));
+            }
+            AgentEvent::SubagentHistory {
+                tool_use_id,
+                messages,
+            } if !self.cut.contains(tool_use_id) => self.edit().set_subagent_messages(
+                tool_use_id.clone(),
+                messages.clone(),
+                tool_use_ids,
+            ),
+            _ => {}
+        }
+        if subagent.is_none() {
+            self.record_root(event, told);
+        }
+    }
+
+    fn record_root(&mut self, event: &AgentEvent, told: &SessionView) {
+        if let Some(size) = measured(event) {
+            self.context_size = size;
+        }
+        match event {
+            AgentEvent::RunStarted { origin } => {
+                self.starting = told.config.clone().map(|config| Started {
+                    config,
+                    is_turn: origin.is_turn(),
+                });
+            }
+            AgentEvent::HistoryAppended { message } => {
+                self.got_going();
+                if let Some(settled) = message.settles() {
+                    self.mailbox.landed(&settled.task);
+                }
+            }
+            AgentEvent::HistoryReplaced { .. } => self.got_going(),
+            AgentEvent::HistoryCut { keep_through, .. } => {
+                self.cut_through(keep_through.as_deref(), told);
+            }
+            // A run that failed before any model answered gives no birth.
+            AgentEvent::Done { .. } => {
+                self.unborn &= self.transcript.load().messages.is_empty();
+                self.handed.clear();
+                self.run_ended = true;
+            }
+            AgentEvent::Error { .. } => {
+                self.handed.clear();
+                self.run_ended = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The ledger is final, and has what no event told of, like a turn that was
+    /// cut once nobody listened any more. It says not which model that was, so
+    /// the session's gets it.
+    fn bill_unheard(&mut self) {
+        let unheard = self.spend.totals().since(&self.heard);
+        if unheard.usage != TokenUsage::default() {
+            let model = self.session.model.clone();
+            let billed = unheard.usage.billed(unheard.cost);
+            self.edit().add_model_usage(&model, "", billed);
+            self.heard += unheard;
+        }
+    }
+
+    fn got_going(&mut self) {
+        if let Some(started) = self.starting.take() {
+            self.ran = Some(started);
+        }
+    }
+
+    /// Cuts the session as the agent cut its transcript, with all that hung off
+    /// the calls that went. Those of the run the cut ended may only be in
+    /// `told`, since no transcript is adopted while a cut is on its way.
+    fn cut_through(&mut self, through: Option<&str>, told: &SessionView) {
+        let committed = |committed: &CommittedMessage, id: &str| committed.id.0 == id;
+        let kept = kept_through(&told.root.transcript, through, committed);
+        let gone = told.root.transcript[kept..]
+            .iter()
+            .flat_map(|committed| tool_use_ids(&committed.message));
+        self.cut.extend(gone);
+        let nested: Vec<String> = told
+            .subagents
+            .values()
+            .filter(|subagent| {
+                let under = subagent.parent_call.as_ref();
+                under.is_some_and(|call| self.cut.contains(&call.0))
+            })
+            .map(|subagent| subagent.origin.parent_tool_call.0.clone())
+            .collect();
+        self.cut.extend(nested);
+
+        let named = |message: &Message, id: &str| message.message_id.as_deref() == Some(id);
+        let messages = Arc::clone(self.session.shared_messages());
+        let kept = kept_through(&messages, through, named);
+        let (kept, cut) = messages.split_at(kept);
+        let session = Arc::make_mut(&mut self.session);
+        // Another cut may be on its way, and until then nothing asks the mailbox.
+        owe_cut_answers(&mut session.meta, kept, cut);
+        session.truncate_messages(kept.len());
+        remove_calls(session, &self.cut);
+        self.unborn |= self.keep == Keep::Headless && !session_has_content(&self.session);
+    }
+
+    fn is_cut(&self, id: &str, under: Option<&str>) -> bool {
+        self.cut.contains(id) || under.is_some_and(|call| self.cut.contains(call))
+    }
+
+    fn keep_subagent(&mut self, subagent: &Subagent, told: &SessionView) {
+        let id = &subagent.origin.parent_tool_call.0;
+        let under = subagent.parent_call.as_ref().map(|call| call.0.as_str());
+        if self.is_cut(id, under) {
+            return;
+        }
+        let options = subagent.options.as_ref();
+        let stored = StoredSubagent {
+            tool_use_id: id.clone(),
+            name: subagent.name.clone(),
+            model: subagent.model.clone(),
+            thinking: options
+                .and_then(|options| StoredThinking::parse_setting(&options.thinking).ok()),
+            fast: options.is_some_and(|options| options.fast),
+            plugin: subagent.plugin.as_deref().map(Arc::from),
+            cost: told
+                .children
+                .get(&subagent.origin.child)
+                .and_then(|thread| thread.totals.cost),
+            started_at: Some(subagent.started_at / MS_PER_SECOND),
+            ended_at: subagent
+                .ended
+                .as_ref()
+                .and_then(|end| end.ended_at)
+                .map(|at| at / MS_PER_SECOND),
+        };
+        let mut subagents = self.session.subagents().to_vec();
+        match subagents.iter_mut().find(|kept| kept.tool_use_id == *id) {
+            Some(kept) => *kept = stored,
+            None => subagents.push(stored),
+        }
+        self.edit().set_subagents(subagents);
+    }
+
+    /// Takes in the transcript and what the host knows beside it.
+    fn adopt(&mut self, told: &SessionView, cutting: bool) {
+        let snapshot = (!cutting).then(|| self.transcript.load_full());
+        let messages = snapshot.as_ref().map_or_else(
+            || Arc::clone(self.session.shared_messages()),
+            |snapshot| Arc::clone(&snapshot.messages),
+        );
+        let moved = !Arc::ptr_eq(self.session.shared_messages(), &messages);
+        if moved && self.unborn {
+            self.unborn = messages
+                .iter()
+                .all(|message| message.role != Role::Assistant);
+        }
+        let ran = match self.keep {
+            Keep::Tab => told.config.clone().map(|config| Started {
+                config,
+                is_turn: true,
+            }),
+            Keep::Headless => self.ran.take(),
+        };
+        let mut meta = SessionMeta {
+            context_size: self.context_size,
+            pending_background: match cutting {
+                // The agent may have forgotten a call it cut, while the
+                // transcript stored here still has its receipt.
+                true => self.session.meta.pending_background.clone(),
+                false => self.owed(&messages),
+            },
+            ..self.session.meta.clone()
+        };
+        if let Some(Started { config, is_turn }) = ran {
+            meta.context_window = config.context_window;
+            if is_turn {
+                settle_config(&mut meta, &config);
+            }
+            if self.session.model != config.model {
+                self.edit().set_model(config.model);
+            }
+        }
+        if self.keep == Keep::Tab {
+            meta.session_rules = rules_to_stored(&self.permissions.session_rules_snapshot());
+            meta.yolo = self.permissions.persisted_yolo();
+            self.settle_queue(&mut meta, told, &messages);
+        }
+        let mut usage = self.opened_usage;
+        usage += self.heard.usage;
+        let snapshot: Option<&HistorySnapshot<Message>> = snapshot.as_deref();
+        StoredSession::checkpoint(&mut self.session, snapshot, meta, usage, tool_use_ids);
+    }
+
+    fn owed(&self, messages: &[Message]) -> Vec<String> {
+        let mut owed = self.mailbox.owed(messages);
+        // The agent forgets a call it cut a moment after it says so.
+        owed.retain(|id| !self.cut.contains(id));
+        owed
+    }
+
+    /// The prompts the transcript does not have, what runs next first.
+    /// `messages` is the transcript this queue is stored with, so no prompt is
+    /// in both or in neither. A queue the session was loaded with stays until
+    /// the host queues something.
+    fn settle_queue(&mut self, meta: &mut SessionMeta, told: &SessionView, messages: &[Message]) {
+        if self.handed.is_empty() && told.queue.is_empty() && !self.has_queued {
+            return;
+        }
+        self.has_queued = true;
+        let landed: HashSet<&str> = messages
+            .iter()
+            .filter_map(|message| message.message_id.as_deref())
+            .collect();
+        self.handed
+            .retain(|item| !landed.contains(item.id.0.as_str()));
+        meta.queued_messages = self
+            .handed
+            .iter()
+            .chain(&told.queue)
+            .filter(|item| !landed.contains(item.id.0.as_str()))
+            .filter_map(|item| match &item.work {
+                QueuedWork::Prompt { input, .. } => Some(input.text.clone()),
+                QueuedWork::Compact { .. } | QueuedWork::Unknown(_) => None,
+            })
+            .collect();
+    }
+
+    /// `paced` waits for the gap and for the disk.
+    fn write(&mut self, paced: bool) {
+        self.offer(paced);
+        if !paced && let Some(writer) = self.writer.upgrade() {
+            writer.hurry();
+        }
+    }
+
+    fn offer(&mut self, paced: bool) {
+        self.due = None;
+        // An empty transcript never replaces a stored one: a restore repaired
+        // down to nothing would wipe the only copy.
+        if self.unborn
+            || !session_has_content(&self.session)
+            || self.session.revision() == self.sent.revision
+        {
+            return;
+        }
+        let is_meta = self.session.content_revision() == self.sent.content_revision;
+        // Nothing ran yet, so opening a session does not touch its file.
+        if is_meta && self.keep == Keep::Headless && self.sent.at.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let due = self.sent.at.map(|at| at + self.keep.gap(is_meta));
+        if paced && due.is_some_and(|due| due > now) {
+            self.due = due;
+            return;
+        }
+        let Some(writer) = self.writer.upgrade() else {
+            return;
+        };
+        writer.offer(Arc::clone(&self.session), self.claim.clone());
+        self.sent = Sent::of(&self.session, Some(now));
+    }
+
+    fn edit(&mut self) -> &mut StoredSession {
+        Arc::make_mut(&mut self.session)
+    }
+}
+
+/// Older builds counted what a headless session spent but not on which model, or
+/// not at what price. A turn that is added to such a row makes it look paid in
+/// full, so the estimate goes in first, as it does when a tab opens the session.
+/// What no row has goes to the model the session was stored on, since the one it
+/// resumes on, `current`, earned none of it. From then on the rows add up to the
+/// bill, so the next open finds nothing to add.
+///
+/// Returns what stayed without a price since no provider is known for it yet.
+fn settle_spend(session: &mut StoredSession, current: &Model) -> Unpriced {
+    let (usage, model) = (session.token_usage, session.model.clone());
+    let fast = session.meta.fast;
+    let rows = session.usage_by_spec_mut();
+    let mut spent: Vec<(String, TokenUsage)> = rows
+        .iter()
+        .filter(|(_, row)| row.cost.is_none())
+        .map(|(spec, row)| (spec.clone(), (*row).into()))
+        .collect();
+    let mut counted = RunTotals::default();
+    for row in rows.values() {
+        counted.usage += (*row).into();
+    }
+    let billed = RunTotals {
+        usage,
+        ..RunTotals::default()
+    };
+    let missing = billed.since(&counted).usage;
+    if missing != TokenUsage::default() {
+        *rows.entry(model.clone()).or_default() += missing.billed(None);
+        spent.push((model, missing));
+    }
+    spent.retain(|(spec, usage)| {
+        let cost = model_cost(spec, &usage.billed(None), current, fast);
+        add_cost(&mut rows.entry(spec.clone()).or_default().cost, cost);
+        cost.is_none() && *spec != current.spec() && Model::from_spec(spec).is_err()
+    });
+    spent
+}
+
+/// What a resume takes from the config a prompt ran under.
+fn settle_config(meta: &mut SessionMeta, config: &SessionConfig) {
+    meta.mode = Some(match config.mode {
+        Mode::Plan { .. } => StoredMode::Plan,
+        Mode::Build | Mode::Unknown(_) => StoredMode::Build,
+    });
+    let thinking = config.thinking.as_deref();
+    meta.thinking = Some(
+        thinking
+            .and_then(|setting| StoredThinking::parse_setting(setting).ok())
+            .unwrap_or(StoredThinking::Off),
+    );
+    meta.fast = config.fast;
+    meta.workflow = config.workflow;
+}
+
+/// How many of `messages` a cut through the one named `through` keeps. All of
+/// them when it names none.
+fn kept_through<T>(
+    messages: &[T],
+    through: Option<&str>,
+    is_named: impl Fn(&T, &str) -> bool,
+) -> usize {
+    let Some(through) = through else {
+        return 0;
+    };
+    messages
+        .iter()
+        .position(|message| is_named(message, through))
+        .map_or(messages.len(), |last| last + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use maki_agent::{
+        BackgroundNotice, DoneReason, Envelope, EventSender, History, RunLedger, RunOrigin,
+        TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, TurnCompleteEvent,
+    };
+    use maki_config::project::{self, TrustMode};
+    use maki_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
+    use maki_protocol::{
+        MessageId, PromptInput, QueueItemId, Seq, Sequenced, SessionEvent, SessionTotals,
+    };
+    use maki_providers::{ContentBlock, ContextGauge, ModelPricing};
+    use maki_storage::StateDir;
+    use maki_storage::frame::StoredFrame;
+    use maki_storage::id::MakiId;
+    use maki_storage::sessions::{SESSIONS_DIR, SealedBy, StoredEffect, StoredRule};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::sync::oneshot;
+    use tokio::time::{sleep, sleep_until};
+
+    use super::*;
+    use crate::persist::{MAX_RETRY_DELAY, SAVE_FAILED_PREFIX, SAVE_RECOVERED};
+    use crate::projection::{Child, Input, Projection};
+    use crate::testing::ScriptedProvider;
+
+    const CWD: &str = "/project";
+    const MODEL: &str = "anthropic/claude-test";
+    const OTHER_MODEL: &str = "other/model";
+    /// One the price table knows.
+    const CURATED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const PROVIDER: &str = "anthropic";
+    const MODEL_ID: &str = "claude-test";
+    const PROMPT: &str = "fix the login bug";
+    const WRAPPED_PROMPT: &str = "Memories: the login uses OAuth.\n\nfix the login bug";
+    const SECOND_PROMPT: &str = "now the tests";
+    const REPLY: &str = "Fixed.";
+    const OBSERVATION: &str = "build failed";
+    const TITLE: &str = "a title the user set";
+    const PLAN: &str = "/plans/plan.md";
+    const DRAFT: &str = "half a thought";
+    const TOOL: &str = "bash";
+    const CALL: &str = "toolu_1";
+    const TASK_CALL: &str = "toolu_task";
+    const INNER_CALL: &str = "toolu_inner";
+    const NESTED_TASK: &str = "nested";
+    const OTHER_TASK: &str = "toolu_other";
+    const OUTPUT: &str = "tool output";
+    const HELPER: &str = "helper";
+    const CONTEXT: u32 = 42_000;
+    const WINDOW: u32 = 200_000;
+    const INPUT_TOKENS: u64 = 1_000;
+    const COST: f64 = 0.25;
+    /// USD per million tokens, so [`INPUT_TOKENS`] list at [`LIST_COST`].
+    const INPUT_PRICE: f64 = 500.0;
+    const LIST_COST: f64 = 0.5;
+    const BURST: usize = 40;
+    const RUN: u64 = 1;
+    const FULL_DISK: &str = "/dev/full";
+    const LINKED_LOG: &str = "linked.jsonl";
+
+    const UNBORN: &str = "a session no model answered must have no file";
+    const BORN: &str = "a session a model answered must be on disk";
+    const UNTOUCHED: &str = "a session nothing happened in must keep its file as it was";
+    const APPENDED: &str = "what only grew must be appended, never written anew";
+    const ONE_WRITE: &str = "a burst must cost one write, not one per event";
+    const HELD: &str = "a change held back must say when it goes";
+    const LOADED_KEPT: &str = "a host must not wipe what it never loaded";
+    const ONCE: &str = "a prompt is in the transcript or in the queue, never in both or neither";
+    const SEALED: &str = "a sealed recorder must do nothing";
+    const TOLD_ONCE: &str = "a disk that keeps failing is told once";
+    const OWED: &str = "a receipt whose answer is on its way is still owed";
+    const CUT_CAME_BACK: &str = "what a cut call still says must not come back";
+    const NOT_A_REWIND: &str = "the archive of a rewind must say so";
+    const LOST_TOO_MUCH: &str = "a crash must lose no more than the gap between two writes";
+    const RUN_END_WAITS: &str = "the end of a run must not wait for the gap";
+    const TAKEN_LATE: &str = "a session taken back must be on disk as it was handed over";
+    const EARLIER_COST: &str = "what a session cost before it was resumed must stay in its file";
+    const ONE_BILL: &str = "the bill of a session must be what its models spent";
+    const NO_START: &str = "a run that never got going must not name its model";
+
+    /// A session as the release build writes it: a full rewrite followed by
+    /// appended records, the last meta record winning. Inline rather than a
+    /// file, which the Nix source filter would leave out.
+    const RELEASE_FIXTURE: &str = r#"{"t":"header","v":3,"id":"CNK1hV6GWoysH3KQMm5zq","model":"anthropic/claude-sonnet-4","cwd":"/home/user/project","created_at":1765000000}
+{"t":"msg","d":{"role":"user","content":[{"type":"text","text":"fix the login bug"}]}}
+{"t":"msg","d":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_read","name":"read","input":{"path":"src/auth.rs"}},{"type":"tool_use","id":"toolu_task","name":"task","input":{"prompt":"find the cookie"}}],"created_at":1765000001000}}
+{"t":"msg","d":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_read","content":"fn login() {}"},{"type":"tool_result","tool_use_id":"toolu_task","content":"in src/cookie.rs"}],"created_at":1765000002000}}
+{"t":"out","id":"toolu_read","d":{"Plain":{"text":"fn login() {}","state":{"rows":1}}}}
+{"t":"sub_msg","sub":"toolu_task","d":{"role":"user","content":[{"type":"text","text":"find the cookie"}]}}
+{"t":"sub_msg","sub":"toolu_task","d":{"role":"assistant","content":[{"type":"text","text":"in src/cookie.rs"}],"created_at":1765000001500}}
+{"t":"meta","title":"fix the login bug","token_usage":{"input_tokens":900,"output_tokens":120,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"updated_at":1765000002,"mode":"build","plan_path":null,"plan_written":false,"session_rules":[],"context_size":9000,"thinking":{"kind":"adaptive"}}
+{"t":"msg","d":{"role":"assistant","content":[{"type":"text","text":"Fixed: the session cookie expired early."}],"created_at":1765000003000}}
+{"t":"meta","title":"fix the login bug","token_usage":{"input_tokens":1200,"output_tokens":300,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"updated_at":1765000003,"subagents":[{"tool_use_id":"toolu_task","name":"find the cookie","model":"anthropic/claude-haiku-4","thinking":{"kind":"off"},"cost":0.0012,"started_at":1765000001,"ended_at":1765000002}],"usage_by_spec":{"anthropic/claude-sonnet-4":{"input":1200,"output":300,"cache_creation":0,"cache_read":0,"cost":0.0081},"anthropic/claude-haiku-4":{"input":200,"output":40,"cache_creation":0,"cache_read":0,"cost":0.0012}},"mode":"build","plan_path":null,"plan_written":false,"session_rules":[{"tool":"bash","scope":"cargo test","effect":"allow"}],"context_size":18000,"input_draft":"now the tests","queued_messages":["and update the docs"],"thinking":{"kind":"adaptive"},"pending_background":["toolu_bg"]}
+"#;
+    const FIXTURE_ID: &str = "CNK1hV6GWoysH3KQMm5zq";
+    const FIXTURE_TITLE: &str = "fix the login bug";
+    const FIXTURE_PROMPT: &str = "fix the login bug";
+    const FIXTURE_REPLY: &str = "Fixed: the session cookie expired early.";
+    const FIXTURE_DRAFT: &str = "now the tests";
+    const FIXTURE_QUEUED: &str = "and update the docs";
+    const FIXTURE_RECEIPT: &str = "toolu_bg";
+    const FIXTURE_CONTEXT: u32 = 18_000;
+    const FIXTURE_MESSAGES: usize = 4;
+    const FIXTURE_CALL: &str = "toolu_read";
+    const FIXTURE_ROWS: &str = "rows";
+    const FIXTURE_TASK: &str = "toolu_task";
+    const FIXTURE_TASK_MESSAGES: usize = 2;
+    const FIXTURE_TASK_COST: f64 = 0.0012;
+    const FIXTURE_TASK_MODEL: &str = "anthropic/claude-haiku-4";
+    /// How a rewrite orders the records, whatever order they were appended in.
+    const RECORD_ORDER: [&str; 5] = ["header", "msg", "out", "sub_msg", META_RECORD];
+    const RELEASE_READS_IT: &str =
+        "a host-written file must hold the records the release build writes, value for value";
+    const META_RECORD: &str = "meta";
+    const UPDATED_AT: &str = "updated_at";
+    const FIXTURE_LOADS: &str = "a session the release build wrote must load";
+    const HOST_WRITE_LOADS: &str = "what the host wrote back must load as it was";
+
+    struct Rig {
+        dir: StateDir,
+        id: MakiId,
+        writer: Arc<StorageWriter>,
+        warnings: UnboundedReceiver<String>,
+        recorder: Recorder,
+        unpriced: Unpriced,
+        history: History,
+        transcript: SharedMessages,
+        spoken: UnboundedReceiver<Envelope>,
+        mailbox: SessionMailbox,
+        permissions: Arc<PermissionManager>,
+        spend: SessionSpend,
+        projection: Projection<fn() -> String>,
+        view: SessionView,
+        cutting: bool,
+        _tmp: Arc<TempDir>,
+    }
+
+    fn mint() -> String {
+        MakiId::generate().to_string()
+    }
+
+    fn model() -> Model {
+        Model {
+            id: MODEL_ID.into(),
+            provider: Arc::from(PROVIDER),
+            pricing: ModelPricing {
+                input: INPUT_PRICE,
+                ..ModelPricing::default()
+            },
+            ..ScriptedProvider::model()
+        }
+    }
+
+    fn config(model: &str, mode: Mode) -> SessionConfig {
+        SessionConfig {
+            model: model.into(),
+            mode,
+            thinking: Some(StoredThinking::Adaptive.to_string()),
+            fast: true,
+            yolo: false,
+            workflow: true,
+            context_window: None,
+        }
+    }
+
+    fn plan() -> Mode {
+        Mode::Plan {
+            path: Some(PLAN.into()),
+        }
+    }
+
+    fn root_dir() -> (Arc<TempDir>, StateDir) {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        (Arc::new(tmp), dir)
+    }
+
+    /// A new session.
+    fn rig(keep: Keep) -> Rig {
+        let (tmp, dir) = root_dir();
+        let claim = SessionClaim::fresh(&dir);
+        rig_on(keep, tmp, dir, claim, None)
+    }
+
+    /// `stored` as another process left it on disk, opened here.
+    fn reopened(keep: Keep, stored: StoredSession) -> Rig {
+        let (tmp, dir) = root_dir();
+        let claim = SessionClaim::acquire(stored.id, &dir).unwrap();
+        claim.persist(&stored).unwrap();
+        drop(claim);
+        reopen(keep, tmp, dir, stored.id)
+    }
+
+    fn reopen(keep: Keep, tmp: Arc<TempDir>, dir: StateDir, id: MakiId) -> Rig {
+        let (stored, claim) = StoredSession::claim_and_load(id, &dir).unwrap();
+        rig_on(keep, tmp, dir, claim, Some(stored))
+    }
+
+    /// Spawns its writer, so it needs a runtime.
+    fn rig_on(
+        keep: Keep,
+        tmp: Arc<TempDir>,
+        dir: StateDir,
+        claim: SessionClaim,
+        stored: Option<StoredSession>,
+    ) -> Rig {
+        let id = claim.id();
+        let (warn, warnings) = unbounded_channel();
+        let writer = Arc::new(StorageWriter::new(dir.clone(), warn));
+        let transcript = SharedMessages::default();
+        let (speak, spoken) = unbounded_channel();
+        let messages = stored.as_ref().map(|stored| stored.messages().to_vec());
+        let frame = stored.as_ref().and_then(|stored| stored.frame().cloned());
+        let history = History::restored(messages.unwrap_or_default())
+            .with_frame(frame)
+            .with_mirror(Arc::clone(&transcript))
+            .reporting_to(EventSender::new(speak, RUN));
+        let mailbox = SessionMailbox::register(id);
+        if let Some(stored) = &stored {
+            mailbox.restore_lost(&stored.meta.pending_background, history.as_slice());
+        }
+        let permissions = Arc::new(PermissionManager::new(
+            PermissionsConfig::default(),
+            tmp.path().to_path_buf(),
+            project::resolve_noninteractive(tmp.path(), TrustMode::Session).project_config,
+            Arc::default(),
+        ));
+        let spend = SessionSpend::default();
+        let (recorder, unpriced) = Recorder::open(Recording {
+            keep,
+            claim,
+            stored: stored.map(Arc::new),
+            cwd: CWD.into(),
+            model: model(),
+            transcript: Arc::clone(&transcript),
+            mailbox: mailbox.clone(),
+            permissions: Arc::clone(&permissions),
+            spend: spend.clone(),
+            writer: Arc::downgrade(&writer),
+        });
+        let mut rig = Rig {
+            dir,
+            id,
+            writer,
+            warnings,
+            recorder,
+            unpriced,
+            spoken,
+            mailbox,
+            permissions,
+            spend,
+            projection: Projection::new(mint as fn() -> String, SessionTotals::default()),
+            view: SessionView::default(),
+            cutting: false,
+            _tmp: tmp,
+            history,
+            transcript,
+        };
+        rig.publish(SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: rig
+                .history
+                .as_slice()
+                .iter()
+                .map(|message| CommittedMessage {
+                    id: MessageId(message.message_id.clone().unwrap_or_default()),
+                    message: message.clone(),
+                })
+                .collect(),
+        });
+        rig.configure(config(MODEL, Mode::Build));
+        rig
+    }
+
+    impl Rig {
+        fn publish(&mut self, event: SessionEvent) {
+            self.view.apply(&Sequenced {
+                seq: Seq(0),
+                origin: None,
+                by: None,
+                event,
+            });
+        }
+
+        fn configure(&mut self, config: SessionConfig) {
+            self.publish(SessionEvent::Config { config });
+        }
+
+        /// One step of the driver.
+        fn tell(&mut self, event: AgentEvent, subagent: Option<&SubagentInfo>) {
+            self.recorder.record(&event, subagent, &self.view);
+            let projected = self.projection.project(Input::Agent {
+                event,
+                subagent: subagent.map(|info| Child {
+                    info,
+                    started_at: MS_PER_SECOND,
+                }),
+                at: MS_PER_SECOND,
+            });
+            for projected in projected {
+                let of = match &projected.event {
+                    SessionEvent::Subagent { origin, .. } => Some(origin.child.clone()),
+                    _ => None,
+                };
+                self.view.apply(&Sequenced {
+                    seq: Seq(0),
+                    origin: projected.origin,
+                    by: None,
+                    event: projected.event,
+                });
+                if let Some(subagent) = of.and_then(|child| self.view.subagents.get(&child)) {
+                    self.recorder.keep_subagent(subagent, &self.view);
+                }
+            }
+            self.recorder.checkpoint(&self.view, self.cutting);
+        }
+
+        fn say(&mut self, event: AgentEvent) {
+            self.tell(event, None);
+        }
+
+        /// The host hears what the history reported.
+        fn hear(&mut self) {
+            while let Ok(envelope) = self.spoken.try_recv() {
+                self.say(envelope.event);
+            }
+        }
+
+        fn push(&mut self, message: Message) {
+            self.history.push(message);
+            self.hear();
+        }
+
+        fn start(&mut self) {
+            self.say(AgentEvent::RunStarted {
+                origin: RunOrigin::Prompt {
+                    input: RUN,
+                    text: PROMPT.into(),
+                },
+            });
+        }
+
+        fn prompt(&mut self, id: &str) {
+            self.start();
+            self.push(named(id, Message::user(id.into())));
+        }
+
+        fn answered(&mut self) {
+            self.push(reply());
+        }
+
+        fn end(&mut self) {
+            self.say(done());
+        }
+
+        fn rewind(&mut self, through: Option<&str>) {
+            self.cutting = true;
+            let cut = self
+                .history
+                .rewind(through, &mut ContextGauge::restored(CONTEXT));
+            assert!(cut);
+            self.recorder.checkpoint(&self.view, self.cutting);
+            self.cutting = false;
+            self.hear();
+        }
+
+        /// Lets every write that is due land.
+        async fn settle(&mut self) {
+            while let Some(deadline) = self.recorder.deadline() {
+                sleep_until(deadline).await;
+                self.recorder.checkpoint(&self.view, self.cutting);
+            }
+            self.writer.flush().await;
+        }
+
+        /// Lets time pass, and each write that comes due in it go, without
+        /// making any go early.
+        async fn pass(&mut self, time: Duration) {
+            let end = Instant::now() + time;
+            while let Some(deadline) = self.recorder.deadline().filter(|due| *due <= end) {
+                sleep_until(deadline).await;
+                self.recorder.checkpoint(&self.view, self.cutting);
+            }
+            sleep_until(end).await;
+            self.written().await;
+        }
+
+        /// What was sent to the writer by now is on disk, but for what it holds
+        /// back.
+        async fn written(&self) {
+            let (done, reached) = oneshot::channel();
+            self.writer.persist(move |_| {
+                let _ = done.send(());
+            });
+            reached.await.unwrap();
+        }
+
+        fn load(&self) -> StoredSession {
+            StoredSession::load(self.id, &self.dir).expect(BORN)
+        }
+
+        fn is_stored(&self) -> bool {
+            StoredSession::load(self.id, &self.dir).is_ok()
+        }
+
+        async fn stored(&mut self) -> StoredSession {
+            self.settle().await;
+            self.load()
+        }
+
+        fn log(&self) -> std::path::PathBuf {
+            log_path(&self.dir, self.id)
+        }
+
+        /// Closes the session as the driver does, and opens it again.
+        async fn restart(mut self, keep: Keep) -> Self {
+            self.recorder.finish(&self.view, false);
+            drop(self.recorder.take());
+            self.writer.flush().await;
+            self.spoken.close();
+            let Self { _tmp, dir, id, .. } = self;
+            reopen(keep, _tmp, dir, id)
+        }
+    }
+
+    fn log_path(dir: &StateDir, id: MakiId) -> std::path::PathBuf {
+        dir.path().join(SESSIONS_DIR).join(format!("{id}.jsonl"))
+    }
+
+    /// Every write leaves one.
+    fn writes(log: &Path) -> usize {
+        let log = std::fs::read_to_string(log).unwrap();
+        log.lines()
+            .filter(|line| line.starts_with(r#"{"t":"meta""#))
+            .count()
+    }
+
+    fn named(id: &str, message: Message) -> Message {
+        Message {
+            message_id: Some(id.into()),
+            ..message
+        }
+    }
+
+    fn reply() -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: REPLY.into() }],
+            ..Message::default()
+        }
+    }
+
+    fn calling(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(id, TOOL, json!({}))],
+            ..Message::default()
+        }
+    }
+
+    fn result_of(id: &str) -> Message {
+        Message {
+            content: vec![ContentBlock::tool_result(id, OUTPUT, false)],
+            ..Message::default()
+        }
+    }
+
+    fn output() -> Arc<ToolOutput> {
+        Arc::new(ToolOutput::Plain(TextOutput {
+            state: Some(json!({ "rows": 3 })),
+            ..OUTPUT.into()
+        }))
+    }
+
+    fn tool_done(id: &str) -> AgentEvent {
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            id: id.into(),
+            tool: Arc::from(TOOL),
+            output: output(),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            call: None,
+            backgrounded: false,
+        }))
+    }
+
+    fn done() -> AgentEvent {
+        AgentEvent::Done {
+            usage: TokenUsage::default(),
+            cost: None,
+            list_cost: None,
+            context_size: CONTEXT,
+            context_window: WINDOW,
+            num_turns: 1,
+            reason: DoneReason::EndTurn,
+        }
+    }
+
+    fn failed() -> AgentEvent {
+        AgentEvent::Error {
+            message: OBSERVATION.into(),
+            auth: false,
+            totals: RunTotals::default(),
+        }
+    }
+
+    fn usage() -> TokenUsage {
+        TokenUsage {
+            input: INPUT_TOKENS,
+            ..TokenUsage::default()
+        }
+    }
+
+    fn turn_complete(model: &str) -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: reply(),
+            usage: usage(),
+            model: model.into(),
+            provider: Arc::from(PROVIDER),
+            cost: Some(COST),
+            subsidised_list_cost: None,
+            context_size: Some(CONTEXT),
+            context_window: WINDOW,
+            stop_reason: None,
+        }))
+    }
+
+    fn subagent(id: &str, under: Option<&str>, plugin: Option<&str>) -> SubagentInfo {
+        SubagentInfo {
+            parent_tool_use_id: id.into(),
+            name: HELPER.into(),
+            prompt: None,
+            model: Some(OTHER_MODEL.into()),
+            opts: None,
+            answer_tx: None,
+            control: Arc::default(),
+            parent_call: under.map(str::to_owned),
+            plugin: plugin.map(Arc::from),
+        }
+    }
+
+    /// All a subagent leaves behind: a call of its own, its bill, its
+    /// transcript and its end.
+    fn work_as(rig: &mut Rig, info: &SubagentInfo, inner: &str) {
+        rig.tell(tool_done(inner), Some(info));
+        rig.tell(turn_complete(HELPER), Some(info));
+        rig.say(AgentEvent::SubagentHistory {
+            tool_use_id: info.parent_tool_use_id.clone(),
+            messages: vec![Message::user(PROMPT.into()), calling(inner)],
+        });
+        rig.tell(AgentEvent::StreamClosed, Some(info));
+    }
+
+    fn texts(session: &StoredSession) -> Vec<&str> {
+        session
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .filter_map(Message::user_text)
+            .collect()
+    }
+
+    fn sorted_outputs(session: &StoredSession) -> Vec<&str> {
+        let mut ids: Vec<&str> = session.tool_outputs().keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn subagent_ids(session: &StoredSession) -> Vec<&str> {
+        let subagents = session.subagents().iter();
+        subagents.map(|kept| kept.tool_use_id.as_str()).collect()
+    }
+
+    /// A transcript cut off mid-turn, which a restore repairs: the result at
+    /// its end answers no call.
+    fn stored_with_an_orphan() -> StoredSession {
+        let mut stored = StoredSession::new(MODEL, CWD);
+        stored.replace_messages(vec![
+            named(PROMPT, Message::user(PROMPT.into())),
+            result_of(CALL),
+        ]);
+        stored
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Said {
+        Nothing,
+        Prompted,
+        Answered,
+        Failed,
+        Cancelled,
+        CutOff,
+    }
+
+    #[test_case(Keep::Headless, Said::Nothing, false ; "opened_and_left")]
+    #[test_case(Keep::Headless, Said::Prompted, false ; "prompted")]
+    #[test_case(Keep::Headless, Said::Answered, true ; "answered_with_the_run_still_open")]
+    #[test_case(Keep::Headless, Said::Failed, false ; "failed_before_an_answer")]
+    #[test_case(Keep::Headless, Said::Cancelled, true ; "cancelled_before_an_answer")]
+    #[test_case(Keep::Headless, Said::CutOff, true ; "ended_without_a_word")]
+    #[test_case(Keep::Tab, Said::Nothing, false ; "tab_opened_and_left")]
+    #[test_case(Keep::Tab, Said::Prompted, true ; "tab_prompted")]
+    #[tokio::test(start_paused = true)]
+    async fn a_new_session_gets_a_file(keep: Keep, said: Said, stored: bool) {
+        let mut rig = rig(keep);
+        if said != Said::Nothing {
+            rig.prompt(PROMPT);
+        }
+        match said {
+            Said::Answered => rig.answered(),
+            Said::Failed => rig.say(failed()),
+            Said::Cancelled => rig.end(),
+            _ => {}
+        }
+        rig.recorder.finish(&rig.view, said == Said::CutOff);
+        rig.settle().await;
+        assert_eq!(rig.is_stored(), stored, "{UNBORN}");
+    }
+
+    /// The prompt of a failed run stays in the history, so the first answer
+    /// stores it too.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_answer_stores_the_prompt_of_a_failed_run() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.say(failed());
+        rig.prompt(SECOND_PROMPT);
+        rig.answered();
+
+        assert_eq!(texts(&rig.stored().await)[..2], [PROMPT, SECOND_PROMPT]);
+    }
+
+    /// Opening a session, a run that changes nothing and a setting switched
+    /// before any prompt all leave the file alone: a write would reorder
+    /// `--continue`, name a model no turn ran on and put the repair over the
+    /// only copy of the transcript.
+    #[test_case(false ; "a_run_that_never_got_going")]
+    #[test_case(true ; "settings_switched")]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_nothing_happened_in_keeps_its_file(switched: bool) {
+        let mut rig = reopened(Keep::Headless, stored_with_an_orphan());
+        let before = std::fs::read(rig.log()).unwrap();
+
+        rig.configure(config(OTHER_MODEL, plan()));
+        if !switched {
+            rig.start();
+            rig.say(failed());
+        }
+        rig.recorder.finish(&rig.view, false);
+        rig.settle().await;
+
+        assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{UNTOUCHED}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_change_writes_the_repair_with_it() {
+        let mut rig = reopened(Keep::Headless, stored_with_an_orphan());
+        rig.prompt(SECOND_PROMPT);
+
+        let stored = rig.stored().await;
+        assert_eq!(texts(&stored), [PROMPT, SECOND_PROMPT]);
+        let orphan = stored.messages().iter().flat_map(|m| &m.content);
+        assert!(
+            !orphan
+                .into_iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        );
+    }
+
+    /// All a run produces, while it is still open, as a resume reads it back.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_run_is_on_disk_with_all_it_produced() {
+        let mut rig = rig(Keep::Headless);
+        let mut plan_config = config(MODEL, plan());
+        plan_config.context_window = Some(WINDOW);
+        rig.configure(plan_config);
+        rig.prompt(PROMPT);
+        rig.push(Message::observation(OBSERVATION.into()));
+        RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
+        rig.say(turn_complete(MODEL_ID));
+        rig.push(calling(CALL));
+        rig.push(calling(TASK_CALL));
+        rig.say(tool_done(CALL));
+        RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
+        work_as(&mut rig, &subagent(TASK_CALL, None, None), INNER_CALL);
+
+        let stored = rig.stored().await;
+        assert_eq!((stored.id, stored.cwd.as_str()), (rig.id, CWD));
+        assert_eq!(
+            (stored.model.as_str(), stored.title.as_str()),
+            (MODEL, PROMPT)
+        );
+        assert_eq!(stored.messages(), rig.history.as_slice());
+        assert!(stored.messages()[1].is_observation());
+        assert_eq!(sorted_outputs(&stored), [CALL, INNER_CALL]);
+        assert_eq!(
+            stored.tool_outputs()[CALL].state(),
+            output().state(),
+            "a restore renders from the state"
+        );
+        assert_eq!(stored.subagent_messages()[TASK_CALL].len(), 2);
+        let [kept] = stored.subagents() else {
+            panic!("{:?}", stored.subagents());
+        };
+        assert_eq!((kept.name.as_str(), kept.cost), (HELPER, Some(COST)));
+        assert_eq!((kept.started_at, kept.ended_at), (Some(1), Some(1)));
+        assert_eq!(stored.token_usage.input, 2 * INPUT_TOKENS);
+        for model in [MODEL_ID, HELPER] {
+            let row = &stored.usage_by_spec()[&format!("{PROVIDER}/{model}")];
+            assert_eq!((row.input, row.cost), (INPUT_TOKENS, Some(COST)));
+        }
+        let meta = &stored.meta;
+        assert_eq!(meta.context_size, CONTEXT);
+        assert_eq!(meta.context_window, Some(WINDOW));
+        assert_eq!(meta.mode, Some(StoredMode::Plan));
+        assert_eq!(meta.thinking, Some(StoredThinking::Adaptive));
+        assert!(meta.fast && meta.workflow);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wrapped_prompt_saves_the_typed_title() {
+        let mut rig = rig(Keep::Tab);
+        let wrapped = named(PROMPT, Message::user(WRAPPED_PROMPT.into()));
+        let typed = HistorySnapshot {
+            title_source: Some(Arc::from(PROMPT)),
+            ..HistorySnapshot::new(vec![wrapped])
+        };
+        rig.transcript.store(Arc::new(typed));
+        rig.recorder.checkpoint(&rig.view, false);
+
+        let stored = rig.stored().await;
+        assert_eq!(stored.title, PROMPT);
+        assert_eq!(texts(&stored), [WRAPPED_PROMPT]);
+    }
+
+    /// A compaction keeps the settings of the prompt before it, and a run that
+    /// never got going those of the last one.
+    #[tokio::test(start_paused = true)]
+    async fn the_file_names_what_the_last_prompt_ran_under() {
+        let mut rig = rig(Keep::Headless);
+        rig.configure(config(MODEL, plan()));
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.end();
+        rig.configure(config(OTHER_MODEL, Mode::Build));
+        rig.start();
+        rig.say(failed());
+        assert_eq!(rig.stored().await.model, MODEL, "{NO_START}");
+
+        rig.say(AgentEvent::RunStarted {
+            origin: RunOrigin::Compact { input: RUN },
+        });
+        rig.history
+            .replace(vec![Message::user(TITLE.into()), reply()]);
+        rig.hear();
+        rig.end();
+
+        let stored = rig.stored().await;
+        assert_eq!(stored.model, OTHER_MODEL);
+        assert_eq!(stored.meta.mode, Some(StoredMode::Plan));
+    }
+
+    /// The tool state of the turns a summary dropped goes with them, or it
+    /// rides every later rewrite and lands in each archive again. A run beside
+    /// the chat, which the transcript never named, keeps its state.
+    #[tokio::test(start_paused = true)]
+    async fn a_compaction_drops_the_state_of_the_turns_it_dropped() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        for id in [CALL, TASK_CALL, OTHER_TASK] {
+            rig.push(calling(id));
+            rig.push(result_of(id));
+            rig.say(tool_done(id));
+        }
+        work_as(&mut rig, &subagent(TASK_CALL, None, None), INNER_CALL);
+        rig.say(tool_done(NESTED_TASK));
+
+        let kept = calling(OTHER_TASK);
+        rig.history.replace(vec![Message::user(TITLE.into()), kept]);
+        rig.hear();
+
+        let stored = rig.stored().await;
+        assert_eq!(sorted_outputs(&stored), [NESTED_TASK, OTHER_TASK]);
+        assert!(stored.subagents().is_empty());
+        assert!(stored.subagent_messages().is_empty());
+        let [window] = StoredSession::archive_windows(rig.id, &rig.dir)[..] else {
+            panic!("the dropped turns must be in the archive");
+        };
+        assert_eq!(window.sealed_by, SealedBy::Compaction);
+    }
+
+    /// A hard link keeps the inode of the first write, which a rewrite would
+    /// leave behind.
+    #[tokio::test(start_paused = true)]
+    async fn what_only_grew_is_appended() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.settle().await;
+        let linked = rig.dir.path().join(LINKED_LOG);
+        std::fs::hard_link(rig.log(), &linked).unwrap();
+        let first = std::fs::read(&linked).unwrap();
+
+        rig.push(calling(CALL));
+        rig.say(tool_done(CALL));
+        rig.settle().await;
+        rig.say(turn_complete(MODEL_ID));
+        rig.settle().await;
+
+        let grown = std::fs::read(&linked).unwrap();
+        assert!(
+            grown.len() > first.len() && grown.starts_with(&first),
+            "{APPENDED}"
+        );
+        assert_eq!(grown, std::fs::read(rig.log()).unwrap(), "{APPENDED}");
+    }
+
+    /// Hundreds of events in one instant, then one write now and one a gap
+    /// later. In a tab a receipt or a setting alone waits longer.
+    #[test_case(Keep::Headless ; "headless")]
+    #[test_case(Keep::Tab ; "tab")]
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_costs_one_write_and_the_rest_waits_its_turn(keep: Keep) {
+        let mut rig = rig(keep);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.settle().await;
+        let before = writes(&rig.log());
+        for nth in 0..BURST {
+            rig.push(calling(&format!("{CALL}-{nth}")));
+            rig.say(tool_done(&format!("{CALL}-{nth}")));
+        }
+        assert!(rig.recorder.deadline().is_some(), "{HELD}");
+        rig.settle().await;
+        assert_eq!(rig.load().tool_outputs().len(), BURST);
+        assert_eq!(writes(&rig.log()), before + 1, "{ONE_WRITE}");
+
+        rig.mailbox.track(TASK_CALL);
+        rig.recorder.checkpoint(&rig.view, false);
+        sleep(TAB_CONTENT_GAP).await;
+        rig.recorder.checkpoint(&rig.view, false);
+        rig.writer.flush().await;
+        assert_eq!(writes(&rig.log()), before + 1, "{ONE_WRITE}");
+        let pending = rig.stored().await.meta.pending_background;
+        assert_eq!(pending, [TASK_CALL], "{HELD}");
+    }
+
+    /// Decision 36 promises this for a disk that keeps up. The file is read at
+    /// any moment, as a crash leaves it, and nothing is flushed for it.
+    #[test_case(Keep::Headless, GAP ; "headless")]
+    #[test_case(Keep::Tab, TAB_CONTENT_GAP ; "tab")]
+    #[tokio::test(start_paused = true)]
+    async fn a_crash_loses_no_more_than_the_gap(keep: Keep, gap: Duration) {
+        const PIECES: u32 = 7;
+        let mut rig = rig(keep);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.written().await;
+        let mut said = Vec::new();
+        for nth in 0..BURST {
+            let id = format!("{CALL}-{nth}");
+            rig.push(calling(&id));
+            rig.say(tool_done(&id));
+            said.push((Instant::now(), id));
+            rig.pass(gap / PIECES).await;
+
+            let stored = rig.load();
+            let owed = said.iter().filter(|(at, _)| at.elapsed() >= gap);
+            for (_, id) in owed {
+                assert!(stored.tool_outputs().contains_key(id), "{LOST_TOO_MUCH}");
+                let mut calls = stored.messages().iter().flat_map(tool_use_ids);
+                assert!(calls.any(|call| call == *id), "{LOST_TOO_MUCH}");
+            }
+        }
+    }
+
+    #[test_case(Keep::Headless ; "headless")]
+    #[test_case(Keep::Tab ; "tab")]
+    #[tokio::test(start_paused = true)]
+    async fn a_crash_loses_a_second_of_meta(keep: Keep) {
+        let mut rig = rig(keep);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.written().await;
+
+        rig.mailbox.track(TASK_CALL);
+        rig.recorder.checkpoint(&rig.view, false);
+        rig.pass(GAP).await;
+
+        let pending = rig.load().meta.pending_background;
+        assert_eq!(pending, [TASK_CALL], "{LOST_TOO_MUCH}");
+    }
+
+    /// Whoever waits for a run to end may look at its file next, or kill the
+    /// process.
+    #[test_case(done() ; "done")]
+    #[test_case(failed() ; "failed")]
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_run_is_written_at_once(end: AgentEvent) {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.push(calling(CALL));
+        assert!(rig.recorder.deadline().is_some(), "{HELD}");
+        let started = Instant::now();
+        rig.say(end);
+        rig.written().await;
+
+        assert_eq!(started.elapsed(), Duration::ZERO, "{RUN_END_WAITS}");
+        assert!(rig.recorder.deadline().is_none(), "{RUN_END_WAITS}");
+        assert_eq!(rig.load().messages(), rig.history.as_slice());
+    }
+
+    /// The agent skips a rewind to a message a compaction dropped, and what the
+    /// compaction left while the rewind was on its way is still the end of a run.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_ends_beside_a_rewind_is_written_after_it() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.cutting = true;
+        rig.push(calling(CALL));
+        rig.end();
+        rig.cutting = false;
+        rig.say(AgentEvent::RewindMissed);
+        rig.written().await;
+
+        assert_eq!(
+            rig.load().messages(),
+            rig.history.as_slice(),
+            "{RUN_END_WAITS}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_taken_back_leaves_nothing_behind() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.push(calling(CALL));
+        assert!(rig.recorder.deadline().is_some(), "{HELD}");
+
+        let (session, _claim) = rig.recorder.take().unwrap();
+        rig.written().await;
+        assert_eq!(rig.load().messages(), session.messages(), "{TAKEN_LATE}");
+        assert_eq!(session.messages(), rig.history.as_slice(), "{TAKEN_LATE}");
+    }
+
+    /// A process that dies with work out leaves only the meta to say so. An
+    /// answer a run took is owed until the transcript on disk has it.
+    #[tokio::test(start_paused = true)]
+    async fn a_receipt_is_owed_until_the_transcript_answers_it() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.mailbox.track(TASK_CALL);
+        rig.answered();
+        assert_eq!(rig.stored().await.meta.pending_background, [TASK_CALL]);
+
+        let notice = BackgroundNotice {
+            markdown: false,
+            text: OBSERVATION.into(),
+            display: None,
+            wake: true,
+            end: TaskEnd::Finished,
+        };
+        rig.mailbox.settle(TASK_CALL, Some(notice));
+        let taken = rig.mailbox.drain();
+        rig.end();
+        let pending = rig.stored().await.meta.pending_background;
+        assert_eq!(pending, [TASK_CALL], "{OWED}");
+
+        for notice in taken {
+            rig.push(notice);
+        }
+        let stored = rig.stored().await;
+        assert!(stored.meta.pending_background.is_empty(), "{OWED}");
+        assert!(stored.messages().last().unwrap().settles().is_some());
+    }
+
+    /// Work moved off the last run keeps paying, and a session a plugin opened
+    /// by the chat's id bills apart from every run. The file has it all, once,
+    /// and a resume adds to that.
+    #[tokio::test(start_paused = true)]
+    async fn late_and_apart_spend_is_stored_once_and_resumed() {
+        let mut rig = rig(Keep::Headless);
+        for opened in 1..=2 {
+            rig.prompt(PROMPT);
+            rig.answered();
+            rig.end();
+            let moved = RunLedger::child(&rig.spend.runs);
+            RunLedger::child(&rig.spend.apart).add(usage(), None, None);
+            moved.add(usage(), None, None);
+            rig = rig.restart(Keep::Headless).await;
+            assert_eq!(rig.load().token_usage.input, opened * 2 * INPUT_TOKENS);
+        }
+    }
+
+    /// Older builds stored the bill of a headless session with no breakdown, or
+    /// a breakdown with no price. The next turn on the model lands in the same
+    /// row, which then says what both cost.
+    #[test_case(false ; "no_breakdown")]
+    #[test_case(true ; "no_price")]
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_keeps_what_the_session_cost_before(broken_down: bool) {
+        let mut stored = StoredSession::new(MODEL, CWD);
+        stored.push_message(named(PROMPT, Message::user(PROMPT.into())));
+        stored.token_usage = usage();
+        if broken_down {
+            stored.add_model_usage(MODEL_ID, PROVIDER, usage().billed(None));
+        }
+        let mut rig = reopened(Keep::Headless, stored);
+        rig.prompt(SECOND_PROMPT);
+        rig.say(turn_complete(MODEL_ID));
+        rig.answered();
+
+        let stored = rig.stored().await;
+        assert_eq!(stored.usage_by_spec().len(), 1, "{EARLIER_COST}");
+        let row = stored.usage_by_spec()[MODEL];
+        assert_eq!(row.input, 2 * INPUT_TOKENS, "{EARLIER_COST}");
+        assert_eq!(row.cost, Some(LIST_COST + COST), "{EARLIER_COST}");
+        assert_eq!(stored.token_usage.input, 2 * INPUT_TOKENS, "{EARLIER_COST}");
+    }
+
+    fn rows_of(session: &StoredSession) -> TokenUsage {
+        let mut rows = TokenUsage::default();
+        for row in session.usage_by_spec().values() {
+            rows += (*row).into();
+        }
+        rows
+    }
+
+    /// A tab wrote the rows, and an older build's `-p -c` only the bill it ran up
+    /// after that. What no row has goes to the model the file names, whichever
+    /// one goes on, and no later open finds it missing again.
+    #[test_case(MODEL ; "on_the_model_it_was_stored_on")]
+    #[test_case(CURATED_MODEL ; "on_another_model")]
+    #[tokio::test(start_paused = true)]
+    async fn a_bill_beyond_its_breakdown_gets_a_row_once(stored_on: &str) {
+        let mut stored = StoredSession::new(stored_on, CWD);
+        stored.push_message(named(PROMPT, Message::user(PROMPT.into())));
+        let (provider, model) = stored_on.split_once('/').unwrap();
+        stored.add_model_usage(model, provider, usage().billed(Some(COST)));
+        stored.token_usage = usage();
+        stored.token_usage += usage();
+        let mut rig = reopened(Keep::Headless, stored);
+        let row = rig.recorder.session().unwrap().usage_by_spec()[stored_on];
+        assert_eq!(row.input, 2 * INPUT_TOKENS, "{ONE_BILL}");
+        assert!(row.cost.is_some_and(|cost| cost > COST), "{ONE_BILL}");
+
+        for turns in 1..=2 {
+            rig.prompt(&format!("{SECOND_PROMPT} {turns}"));
+            rig.say(turn_complete(HELPER));
+            rig.answered();
+            let stored = rig.stored().await;
+            assert_eq!(stored.usage_by_spec()[stored_on], row, "{ONE_BILL}");
+            assert_eq!(stored.token_usage.input, (2 + turns) * INPUT_TOKENS);
+            assert_eq!(rows_of(&stored), stored.token_usage, "{ONE_BILL}");
+            rig = rig.restart(Keep::Headless).await;
+        }
+    }
+
+    /// The reader stops as the session closes, and what is cut after that has
+    /// paid for a turn nobody hears of.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_nobody_heard_of_is_billed_at_the_close() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
+        rig.say(turn_complete(HELPER));
+        RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
+
+        for _ in 0..2 {
+            rig = rig.restart(Keep::Headless).await;
+            let stored = rig.load();
+            let row = stored.usage_by_spec()[MODEL];
+            assert_eq!((row.input, row.cost), (INPUT_TOKENS, Some(COST)));
+            assert_eq!(stored.token_usage.input, 2 * INPUT_TOKENS, "{ONE_BILL}");
+            assert_eq!(rows_of(&stored), stored.token_usage, "{ONE_BILL}");
+        }
+    }
+
+    /// The price of a model only the catalog knows comes after the open, and a
+    /// turn on that model can come before it.
+    #[tokio::test(start_paused = true)]
+    async fn a_price_that_comes_late_joins_what_the_turns_paid() {
+        let mut stored = StoredSession::new(OTHER_MODEL, CWD);
+        stored.push_message(named(PROMPT, Message::user(PROMPT.into())));
+        stored.token_usage = usage();
+        let mut rig = reopened(Keep::Headless, stored);
+        assert_eq!(rig.unpriced, [(OTHER_MODEL.to_owned(), usage())]);
+        let before = std::fs::read(rig.log()).unwrap();
+
+        let priced = [(OTHER_MODEL.to_owned(), LIST_COST)];
+        rig.recorder.price(&priced);
+        rig.recorder.checkpoint(&rig.view, false);
+        rig.settle().await;
+        assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{UNTOUCHED}");
+
+        rig.prompt(SECOND_PROMPT);
+        let (provider, model) = OTHER_MODEL.split_once('/').unwrap();
+        let mut turn = turn_complete(model);
+        if let AgentEvent::TurnComplete(turn) = &mut turn {
+            turn.provider = Arc::from(provider);
+        }
+        rig.say(turn);
+        rig.recorder.price(&priced);
+        let row = rig.stored().await.usage_by_spec()[OTHER_MODEL];
+        assert_eq!(row.cost, Some(2.0 * LIST_COST + COST), "{EARLIER_COST}");
+    }
+
+    /// The ledger has a turn before its event comes. A crash in between would
+    /// leave a bill no model of the file accounts for, and no resume mends that.
+    #[tokio::test(start_paused = true)]
+    async fn the_bill_never_runs_ahead_of_its_breakdown() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
+        rig.push(calling(CALL));
+        let stored = rig.stored().await;
+        assert_eq!(stored.token_usage, TokenUsage::default(), "{ONE_BILL}");
+        assert!(stored.usage_by_spec().is_empty(), "{ONE_BILL}");
+
+        rig.say(turn_complete(MODEL_ID));
+        let stored = rig.stored().await;
+        assert_eq!(stored.token_usage, usage(), "{ONE_BILL}");
+        assert_eq!(stored.usage_by_spec()[MODEL].input, INPUT_TOKENS);
+    }
+
+    fn stored_as_a_tab() -> StoredSession {
+        let mut stored = StoredSession::new(MODEL, CWD);
+        stored.push_message(named(PROMPT, Message::user(PROMPT.into())));
+        stored.set_title(TITLE.into());
+        stored.meta = SessionMeta {
+            plan_path: Some(PLAN.into()),
+            plan_written: true,
+            input_draft: Some(DRAFT.into()),
+            queued_messages: vec![SECOND_PROMPT.into()],
+            session_rules: vec![StoredRule {
+                tool: TOOL.into(),
+                scope: None,
+                effect: StoredEffect::Allow,
+            }],
+            yolo: Some(true),
+            ..stored.meta
+        };
+        stored
+    }
+
+    /// A headless host loads none of these, so all of them stay as the tab that
+    /// wrote the session left them.
+    #[tokio::test(start_paused = true)]
+    async fn a_headless_host_keeps_what_it_never_loads() {
+        let before = stored_as_a_tab();
+        let mut rig = reopened(Keep::Headless, before.clone());
+        rig.recorder.hand_over([queued(OTHER_TASK)]);
+        rig.prompt(OTHER_TASK);
+        rig.answered();
+        rig.end();
+
+        let stored = rig.stored().await;
+        assert_eq!(stored.title, TITLE);
+        assert_eq!(texts(&stored), [PROMPT, OTHER_TASK]);
+        let kept = SessionMeta {
+            queued_messages: before.meta.queued_messages,
+            session_rules: before.meta.session_rules,
+            yolo: before.meta.yolo,
+            plan_path: before.meta.plan_path,
+            plan_written: before.meta.plan_written,
+            input_draft: before.meta.input_draft,
+            ..stored.meta.clone()
+        };
+        assert_eq!(stored.meta, kept, "{LOADED_KEPT}");
+    }
+
+    /// The queue as loaded stays until the host queues something, since its
+    /// tab sends those prompts again only once it is up.
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_stores_its_rules_its_yolo_and_its_queue() {
+        let mut rig = reopened(Keep::Tab, stored_as_a_tab());
+        rig.permissions.set_session_yolo(Some(false));
+        rig.permissions.load_session_rules(vec![PermissionRule {
+            tool: ToolKey::native(CALL),
+            scope: None,
+            effect: Effect::Deny,
+        }]);
+        rig.recorder.checkpoint(&rig.view, false);
+        let meta = rig.stored().await.meta;
+        assert_eq!(meta.yolo, Some(false));
+        let [rule] = &meta.session_rules[..] else {
+            panic!("{:?}", meta.session_rules);
+        };
+        assert_eq!(
+            (rule.tool.as_str(), rule.effect),
+            (CALL, StoredEffect::Deny)
+        );
+        assert_eq!(meta.queued_messages, [SECOND_PROMPT], "{LOADED_KEPT}");
+
+        rig.publish(SessionEvent::Queue {
+            items: vec![queued(OTHER_TASK)],
+        });
+        rig.recorder.checkpoint(&rig.view, false);
+        assert_eq!(rig.stored().await.meta.queued_messages, [OTHER_TASK]);
+        rig.publish(SessionEvent::Queue { items: Vec::new() });
+        rig.recorder.checkpoint(&rig.view, false);
+        assert!(rig.stored().await.meta.queued_messages.is_empty());
+    }
+
+    fn queued(id: &str) -> QueueItem {
+        QueueItem {
+            id: QueueItemId(id.into()),
+            by: None,
+            work: QueuedWork::Prompt {
+                input: PromptInput {
+                    text: id.into(),
+                    images: Vec::new(),
+                },
+                mode: Mode::Build,
+                workflow: false,
+                command: None,
+            },
+            steer: false,
+        }
+    }
+
+    /// From the moment it is queued until its run ended, whichever of the
+    /// queue, the hand-over and the transcript moves first.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_is_in_the_queue_or_in_the_transcript() {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.end();
+        let check = async |rig: &mut Rig, landed: bool| {
+            rig.recorder.checkpoint(&rig.view, false);
+            let stored = rig.stored().await;
+            let in_transcript = texts(&stored).contains(&SECOND_PROMPT);
+            let in_queue = stored.meta.queued_messages == [SECOND_PROMPT];
+            assert_eq!((in_transcript, in_queue), (landed, !landed), "{ONCE}");
+        };
+
+        rig.publish(SessionEvent::Queue {
+            items: vec![queued(SECOND_PROMPT)],
+        });
+        check(&mut rig, false).await;
+        rig.recorder.hand_over([queued(SECOND_PROMPT)]);
+        rig.publish(SessionEvent::Queue { items: Vec::new() });
+        check(&mut rig, false).await;
+        rig.start();
+        check(&mut rig, false).await;
+        // The transcript runs ahead of its events.
+        let prompt = Message::user(SECOND_PROMPT.into());
+        rig.history.push(named(SECOND_PROMPT, prompt));
+        check(&mut rig, true).await;
+        rig.hear();
+        rig.end();
+        check(&mut rig, true).await;
+    }
+
+    /// While a cut is on its way the session stands still, or the cut would
+    /// pass for a compaction. What a cut call still does in the background, a
+    /// session a plugin opened under it included, no longer belongs here, but
+    /// what it spends does.
+    #[tokio::test(start_paused = true)]
+    async fn a_rewind_takes_what_hung_off_the_turns_it_cut() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.push(calling(CALL));
+        rig.push(result_of(CALL));
+        rig.say(tool_done(CALL));
+        let other = subagent(OTHER_TASK, None, Some(HELPER));
+        work_as(&mut rig, &other, MODEL_ID);
+        rig.end();
+        let through = rig.history.as_slice().last().unwrap().message_id.clone();
+        rig.settle().await;
+
+        rig.prompt(SECOND_PROMPT);
+        rig.push(calling(TASK_CALL));
+        rig.say(tool_done(TASK_CALL));
+        let task = subagent(TASK_CALL, None, Some(HELPER));
+        let nested = subagent(NESTED_TASK, Some(TASK_CALL), Some(HELPER));
+        for moved in [CALL, TASK_CALL] {
+            rig.mailbox.track(moved);
+        }
+        rig.tell(tool_done(INNER_CALL), Some(&task));
+        rig.tell(AgentEvent::SubagentOpened, Some(&nested));
+        rig.settle().await;
+        rig.rewind(through.as_deref());
+
+        for cut in [&task, &nested] {
+            work_as(&mut rig, cut, INNER_CALL);
+        }
+        let stored = rig.stored().await;
+        assert_eq!(texts(&stored), [PROMPT]);
+        assert_eq!(stored.meta.pending_background, [CALL], "{CUT_CAME_BACK}");
+        assert_eq!(sorted_outputs(&stored), [MODEL_ID, CALL], "{CUT_CAME_BACK}");
+        assert_eq!(subagent_ids(&stored), [OTHER_TASK], "{CUT_CAME_BACK}");
+        let transcripts: Vec<&String> = stored.subagent_messages().keys().collect();
+        assert_eq!(transcripts, [OTHER_TASK], "{CUT_CAME_BACK}");
+        let spent = stored.usage_by_spec()[&format!("{PROVIDER}/{HELPER}")];
+        assert_eq!(spent.input, 3 * INPUT_TOKENS);
+        let windows = StoredSession::archive_windows(rig.id, &rig.dir);
+        assert!(
+            windows
+                .iter()
+                .all(|window| window.sealed_by == SealedBy::Rewind),
+            "{NOT_A_REWIND}: {windows:?}"
+        );
+        assert!(!windows.is_empty(), "{NOT_A_REWIND}");
+    }
+
+    /// The model waits again for an answer the rewind took. Another cut can be on
+    /// its way, and the file must say so by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_rewind_is_owed_the_answers_it_cut() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.push(calling(CALL));
+        rig.push(named(
+            CALL,
+            Message {
+                receipts: vec![CALL.into()],
+                ..result_of(CALL)
+            },
+        ));
+        rig.answered();
+        rig.mailbox.track(CALL);
+        rig.mailbox.settle(
+            CALL,
+            Some(BackgroundNotice {
+                markdown: false,
+                text: OBSERVATION.into(),
+                display: None,
+                wake: true,
+                end: TaskEnd::Finished,
+            }),
+        );
+        rig.prompt(SECOND_PROMPT);
+        for notice in rig.mailbox.drain() {
+            rig.push(notice);
+        }
+        assert!(rig.stored().await.meta.pending_background.is_empty());
+
+        rig.cutting = true;
+        let gauge = &mut ContextGauge::restored(CONTEXT);
+        assert!(rig.history.rewind(Some(CALL), gauge));
+        rig.hear();
+
+        let stored = rig.stored().await;
+        assert_eq!(stored.messages().len(), 3);
+        assert_eq!(stored.meta.pending_background, [CALL], "{OWED}");
+    }
+
+    /// The agent's cut to nothing leaves the file, so no client finds it gone
+    /// before the reset. The delete after it takes the file whoever wrote it,
+    /// unless a prompt queued behind the rewind stored the session again.
+    #[test_case(true, false ; "written_here_goes_after_the_reset")]
+    #[test_case(false, false ; "loaded_and_rewound_at_once_goes")]
+    #[test_case(true, true ; "stored_again_by_a_queued_prompt_stays")]
+    #[tokio::test(start_paused = true)]
+    async fn a_rewind_to_nothing_deletes_only_after_the_reset(by_turn: bool, stored_again: bool) {
+        let mut rig = if by_turn {
+            let mut rig = rig(Keep::Headless);
+            rig.prompt(PROMPT);
+            rig.answered();
+            rig.end();
+            rig
+        } else {
+            reopened(Keep::Headless, stored_as_a_tab())
+        };
+        rig.settle().await;
+        rig.rewind(None);
+        rig.settle().await;
+        assert!(rig.is_stored());
+
+        if stored_again {
+            rig.prompt(SECOND_PROMPT);
+            rig.answered();
+        }
+        rig.recorder.delete_emptied();
+        rig.settle().await;
+        assert_eq!(rig.is_stored(), stored_again);
+
+        rig.prompt(SECOND_PROMPT);
+        rig.answered();
+        rig.end();
+        assert_eq!(texts(&rig.stored().await)[0], SECOND_PROMPT);
+    }
+
+    /// A reload can take the session back while its old driver still runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_sealed_recorder_never_writes() {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        rig.settle().await;
+        let before = std::fs::read(rig.log()).unwrap();
+
+        let (session, claim) = rig.recorder.clone().take().expect(SEALED);
+        assert_eq!(texts(&session), [PROMPT]);
+        rig.prompt(SECOND_PROMPT);
+        rig.rewind(None);
+        rig.recorder.delete_emptied();
+        rig.recorder.finish(&rig.view, true);
+        rig.settle().await;
+
+        assert!(rig.recorder.take().is_none(), "{SEALED}");
+        assert!(rig.recorder.session().is_none(), "{SEALED}");
+        assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{SEALED}");
+        assert_eq!(claim.id(), rig.id);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Sick {
+        /// Every byte of a write is refused.
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+        Full,
+        /// One write fails, the next one works.
+        Once,
+    }
+
+    /// The writer starts the file over once somebody touched it, through a
+    /// temp file this puts something in the way of.
+    fn sicken(rig: &Rig, sick: Sick) -> std::path::PathBuf {
+        let tmp = rig.log().with_extension("jsonl.tmp");
+        std::fs::write(rig.log(), "").unwrap();
+        match sick {
+            #[cfg(unix)]
+            Sick::Full => std::os::unix::fs::symlink(FULL_DISK, &tmp).unwrap(),
+            #[cfg(not(unix))]
+            Sick::Full => unreachable!("{FULL_DISK}"),
+            Sick::Once => std::fs::create_dir(&tmp).unwrap(),
+        }
+        tmp
+    }
+
+    /// Nothing of what happened meanwhile is lost, and the user hears of it
+    /// once, and once more as it works again.
+    #[cfg_attr(target_os = "linux", test_case(Sick::Full ; "a_full_disk"))]
+    #[test_case(Sick::Once ; "a_write_that_fails_once")]
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_write_loses_nothing(sick: Sick) {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.settle().await;
+
+        let blocker = sicken(&rig, sick);
+        let tries = match sick {
+            Sick::Full => BURST,
+            Sick::Once => 1,
+        };
+        for nth in 0..tries {
+            rig.push(calling(&format!("{CALL}-{nth}")));
+            rig.say(tool_done(&format!("{CALL}-{nth}")));
+            rig.settle().await;
+        }
+        let warning = rig.warnings.recv().await.unwrap();
+        assert!(warning.starts_with(SAVE_FAILED_PREFIX), "{warning}");
+        assert!(rig.warnings.is_empty(), "{TOLD_ONCE}");
+
+        match sick {
+            Sick::Full => std::fs::remove_file(blocker).unwrap(),
+            Sick::Once => std::fs::remove_dir(blocker).unwrap(),
+        }
+        // Nothing new happens and nobody asks: the write that failed is owed all
+        // the same.
+        sleep(MAX_RETRY_DELAY).await;
+        assert_eq!(rig.warnings.recv().await.unwrap(), SAVE_RECOVERED);
+        assert!(rig.warnings.is_empty(), "{TOLD_ONCE}");
+        let stored = rig.load();
+        assert_eq!(stored.messages(), rig.history.as_slice());
+        assert_eq!(stored.tool_outputs().len(), tries);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_frame_goes_with_the_transcript() {
+        let frame = Arc::new(StoredFrame::new(
+            OBSERVATION.into(),
+            CALL.into(),
+            None,
+            vec![json!({ "name": TOOL })],
+        ));
+        let mut stored = StoredSession::new(MODEL, CWD);
+        stored.push_message(Message::user(PROMPT.into()));
+        stored.set_frame(Some(Arc::clone(&frame)));
+        let mut rig = reopened(Keep::Headless, stored);
+        rig.prompt(SECOND_PROMPT);
+
+        assert_eq!(rig.stored().await.frame(), Some(&frame));
+    }
+    fn fixture_id() -> MakiId {
+        FIXTURE_ID.parse().unwrap()
+    }
+
+    /// The log's records as written, but for the one value every write moves.
+    fn records(log: &str) -> Vec<Value> {
+        log.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut record: Value = serde_json::from_str(line).unwrap();
+                if record["t"] == META_RECORD
+                    && let Some(fields) = record.as_object_mut()
+                {
+                    fields.remove(UPDATED_AT);
+                }
+                record
+            })
+            .collect()
+    }
+
+    fn assert_fixture_session(session: &StoredSession) {
+        assert_eq!(session.title, FIXTURE_TITLE);
+        assert_eq!(session.messages().len(), FIXTURE_MESSAGES);
+        assert_eq!(session.messages()[0].user_text(), Some(FIXTURE_PROMPT));
+        let reply = session.messages().last().unwrap();
+        assert_eq!(reply.role, Role::Assistant);
+        assert_eq!(reply.first_text_content(), Some(FIXTURE_REPLY));
+        let meta = &session.meta;
+        assert_eq!(meta.mode, Some(StoredMode::Build));
+        assert_eq!(meta.context_size, FIXTURE_CONTEXT);
+        assert_eq!(meta.input_draft.as_deref(), Some(FIXTURE_DRAFT));
+        assert_eq!(meta.queued_messages, [FIXTURE_QUEUED]);
+        assert_eq!(meta.pending_background, [FIXTURE_RECEIPT]);
+        assert_eq!(meta.session_rules.len(), 1);
+        let state = session.tool_outputs()[FIXTURE_CALL].state();
+        assert!(state.is_some_and(|state| state[FIXTURE_ROWS] == 1));
+        let transcript = &session.subagent_messages()[FIXTURE_TASK];
+        assert_eq!(transcript.len(), FIXTURE_TASK_MESSAGES);
+        assert_eq!(subagent_ids(session), [FIXTURE_TASK]);
+        assert_eq!(session.subagents()[0].cost, Some(FIXTURE_TASK_COST));
+        let task_usage = session.usage_by_spec()[FIXTURE_TASK_MODEL];
+        assert_eq!(task_usage.cost, Some(FIXTURE_TASK_COST));
+    }
+
+    /// The host takes over a session the release build wrote, first with the
+    /// full rewrite a new owner starts with, then with the append of a turn
+    /// whose message `History` stamped. Every record comes out as the release
+    /// build wrote it, content blocks and the header's version included, and the
+    /// new messages carry only what the release build writes, so the release
+    /// build resumes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_written_session_resumes_in_the_release_build() {
+        let (tmp, dir) = root_dir();
+        let id = fixture_id();
+        let path = log_path(&dir, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, RELEASE_FIXTURE).unwrap();
+        let mut rig = reopen(Keep::Headless, tmp, dir, id);
+        assert_fixture_session(&StoredSession::load(id, &rig.dir).expect(FIXTURE_LOADS));
+        // One that reports to no host names no message, as the release build.
+        let mut history = History::restored(rig.history.as_slice().to_vec());
+        let opened = rig.transcript.load_full();
+        for text in [PROMPT, SECOND_PROMPT] {
+            history.push(Message::user(text.into()));
+            // The opened transcript's epoch, so the second write is an append.
+            rig.transcript.store(Arc::new(HistorySnapshot {
+                messages: Arc::new(history.as_slice().to_vec()),
+                ..HistorySnapshot::clone(&opened)
+            }));
+            rig.recorder.checkpoint(&rig.view, false);
+            rig.settle().await;
+        }
+        assert!(rig.warnings.is_empty());
+
+        let mut expected = records(RELEASE_FIXTURE);
+        let last_meta = expected.last().cloned().unwrap();
+        expected.retain(|record| record["t"] != META_RECORD);
+        let new = |message: &Message| {
+            json!({
+                "t": "msg",
+                "d": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": message.user_text()}],
+                    "created_at": message.created_at,
+                },
+            })
+        };
+        let [.., first, second] = history.as_slice() else {
+            unreachable!("both were pushed");
+        };
+        expected.extend([new(first), last_meta.clone()]);
+        expected.sort_by_key(|record| RECORD_ORDER.iter().position(|kind| record["t"] == *kind));
+        expected.extend([new(second), last_meta]);
+        let written = records(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(written, expected, "{RELEASE_READS_IT}");
+
+        let reloaded = StoredSession::load(id, &rig.dir).expect(HOST_WRITE_LOADS);
+        assert_eq!(
+            reloaded.messages(),
+            history.as_slice(),
+            "{HOST_WRITE_LOADS}"
+        );
+        let session = rig.recorder.session().unwrap();
+        assert_eq!(reloaded.meta, session.meta, "{HOST_WRITE_LOADS}");
+        assert_eq!(reloaded.subagents(), session.subagents());
+        assert_eq!(reloaded.usage_by_spec(), session.usage_by_spec());
+    }
+}

@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use futures::future::{AbortHandle, Abortable, BoxFuture, join, join_all};
 use maki_protocol::LoginSite;
+use maki_server::WRITER_DRAIN;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child as Process, Command};
@@ -94,8 +95,9 @@ const STDERR_TAIL_LINES: usize = 8;
 const ESC: char = '\x1b';
 const CSI_START: char = '[';
 const KEPT_CONTROLS: [char; 2] = ['\n', '\t'];
-/// A child closes its sessions on end of input, `SessionEnd` hooks included.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// A child closes its sessions on end of input, `SessionEnd` hooks included, and
+/// then waits for their last writes.
+pub(crate) const SHUTDOWN_GRACE: Duration = WRITER_DRAIN.saturating_add(Duration::from_secs(10));
 /// How long `session/list` waits for each worker's pages. A worker scans the
 /// store, which reads every session file with a cold cache.
 const LIST_WAIT: Duration = Duration::from_secs(10);

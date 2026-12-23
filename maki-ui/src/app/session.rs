@@ -13,7 +13,7 @@ use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::SessionHeader;
-use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size};
+use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{Cursor, CursorSide, MessageId, SessionView};
@@ -613,6 +613,10 @@ impl App {
             let mut pending = mem::take(&mut forked.meta.pending_background);
             pending.retain(|id| !drops_receipt(forked.messages(), entry.turn_index, id));
             forked.meta.pending_background = pending;
+            // A receipt it keeps loses the answer that came after the cut.
+            let messages = Arc::clone(forked.shared_messages());
+            let (kept, cut) = messages.split_at(entry.turn_index.min(messages.len()));
+            owe_cut_answers(&mut forked.meta, kept, cut);
             // The agent restores its gauge from this, and the full size on a
             // short copy would auto compact it on its first prompt.
             let context_size = cut_size(

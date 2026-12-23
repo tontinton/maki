@@ -35,6 +35,7 @@ use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, with_plan_file,
 };
+use crate::persist::Recorder;
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
 
@@ -186,7 +187,7 @@ impl AttachingHost {
         let history = History::new(opened_history(transcript, session_ref.id()))
             .with_call_ids(call_ids)
             .with_frame(frame)
-            .with_mirror(mirror)
+            .with_mirror(Arc::clone(&mirror))
             .reporting_to(EventSender::new(events.clone(), runs_from));
         let prefix = history.as_slice().to_vec();
         let (runtime, events, feed) = SessionRuntime::attach(AttachedParams {
@@ -203,6 +204,7 @@ impl AttachingHost {
             chat: (chat_options(&defaults), start_mode),
             mailbox,
             history,
+            transcript: mirror,
             gauge,
             events,
             answer_tx,
@@ -233,6 +235,8 @@ impl AttachingHost {
             lua: None,
             plugin_ui: None,
             inputs_name_runs: true,
+            recorder: Recorder::default(),
+            writer: None,
         };
         // Its frontend answers questions on its own until asks are commands.
         let (_, raised) = unbounded_channel();

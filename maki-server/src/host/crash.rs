@@ -1,0 +1,1719 @@
+//! Random sessions on a real host, and a crash at a random moment. The host, the
+//! agent and the writer are the real ones. Only the model's replies and the work
+//! of its calls are scripted, and only [`Step`]s move them, on one thread under a
+//! paused clock. The writer's own thread runs free, as a disk does.
+//!
+//! A crash copies the state directory as it is, sometimes cut inside the last
+//! append, and goes on with a new host on the copy. Then this must hold:
+//! - The file loads. It is there if it ever was, unless a rewind emptied it.
+//! - The listing `--continue` and the picker use has it, by its title and its
+//!   folder, at a time no older than the last flush.
+//! - Its transcript is one the session really had, no older than the last
+//!   flush. So every prompt is there once and in order.
+//! - Its spend by model is one the session really had, no older than that, and
+//!   adds up to its bill.
+//! - Every output, subagent transcript and title is what the host told, and
+//!   none that was flushed is missing while its call is there.
+//! - What was told longer ago than the gap between two writes, and all of a run
+//!   that ended before now, counts as flushed, on a disk that works. The paused
+//!   clock stands still while the writer is at a file, so a write takes no time
+//!   and one that began before now is done.
+//! - Every receipt is answered there, once, or still owed. Nobody answers a call
+//!   a rewind cut.
+//! - A tab's prompt is in the transcript or in the queue, once.
+//!
+//! What a session closed in peace leaves is all its host told and what it spent
+//! untold, and nothing of what a rewind cut.
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
+use std::fs;
+use std::future::ready;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::iter;
+use std::mem;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::{FutureExt, StreamExt};
+use maki_agent::headless::{Connector, SessionSetup};
+use maki_agent::session::{StoredSession, tool_use_ids};
+use maki_agent::tools::{
+    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
+    Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
+};
+use maki_agent::{
+    AgentEvent, BackgroundNotice, CancelToken, Envelope, EventSender, MovedTrigger, RunLedger,
+    SessionControl, SessionMailbox, SubagentInfo, TaskEnd, TaskHome, TextOutput, ToolDoneEvent,
+    ToolOutput, TurnCompleteEvent,
+};
+use maki_config::ModelPolicy;
+use maki_protocol::{
+    ApiError, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
+    CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, ExcludedTools, Mode, OpenSession,
+    Policy, PromptInput, QuestionMode, QueuedWork, Sequenced, SessionApi, SessionEvent, SessionId,
+    SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription, ToolCallId, UiSupport,
+};
+use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
+use maki_providers::{
+    AgentError, ContentBlock, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
+    RequestOptions, Role, StopReason, StreamResponse, Timeouts, TokenUsage,
+};
+use maki_storage::StateDir;
+use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::sessions::{SESSIONS_DIR, StoredTokenUsage};
+use proptest::bool::weighted;
+use proptest::collection::vec;
+use proptest::option;
+use proptest::prelude::{Just, Strategy, any, prop_oneof};
+use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_case::test_case;
+use tokio::runtime::Builder;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::yield_now;
+use tokio::time::{Instant, sleep};
+
+use self::Step::{
+    Answer, BlockDisk, Cancel, Compact, Crash, EndWork, Plan, Prompt, Remove, Restart, Rewind,
+    Save, Steer, Switch, Turns, UnblockDisk, Wait,
+};
+use super::{
+    HostParams, LocalHost, Posted, Request, SessionFactory, SetupRequest, mint, request,
+    session_ref,
+};
+use crate::persist::{GAP, Keep};
+use crate::testing::{ScriptedProvider, ScriptedStack};
+
+/// How many random sessions a run tries, and from which seed. A run that raises
+/// the count without a seed draws a new one.
+const CASES_VAR: &str = "MAKI_CRASH_CASES";
+const SEED_VAR: &str = "MAKI_CRASH_SEED";
+/// Set to print each step and what the host tells. A failure prints the last of
+/// it anyway.
+const TRACE_VAR: &str = "MAKI_CRASH_TRACE";
+const CASES: u32 = 150;
+const SEED: u64 = 7;
+const MAX_STEPS: usize = 40;
+const MAX_SHRINKS: u32 = 3_000;
+const MAX_LINES: usize = 200;
+const MAX_LINE: usize = 300;
+
+const RAM_DISK: &str = "/dev/shm";
+const PICKS: Range<u8> = 0..6;
+const TASK_TURNS: Range<u8> = 1..40;
+/// Within a frame or two, and around the second a host leaves between writes.
+const SHORT_WAIT_MS: Range<u16> = 0..40;
+const LONG_WAIT_MS: Range<u16> = 0..1_500;
+/// What a timer can be late.
+const A_TICK: Duration = Duration::from_millis(2);
+/// Longer than any gap between two writes.
+const A_WHILE: Duration = Duration::from_secs(5);
+const MAX_ROUNDS: usize = 200;
+
+const WORK: &str = "work";
+const KIND: &str = "kind";
+const INNER: &str = "i";
+const RECEIPT: &str = "moved to the background";
+const STOPPED: &str = "stopped";
+const REFUSED: &str = "the model refused";
+const HELPER_MODEL: &str = "helper-model";
+const COST: f64 = 0.5;
+/// USD per million tokens: a token costs 1/1024, so no sum of bills is rounded.
+const PRICE: f64 = 976.5625;
+const UNWRITTEN: &str = "a session with an answer has no file";
+
+/// What the model says next.
+#[derive(Clone, Debug, PartialEq)]
+enum Reply {
+    Text,
+    /// A piece of text, and the model goes on.
+    Piece,
+    Calls(Vec<Kind>),
+    Refuse,
+}
+
+/// What a call does. All but `Quick` work until a step ends them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Quick,
+    Held,
+    Moved,
+    Task,
+    MovedTask,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Prompt,
+    Steer,
+    Compact,
+    Cancel,
+    Remove(u8),
+    Rewind(u8),
+    Switch(u8),
+    /// Plan mode on or off.
+    Plan(bool),
+    Answer(Reply),
+    EndWork(u8),
+    /// So many tasks get a turn.
+    Turns(u8),
+    Wait(u16),
+    /// Every write lands, so a crash after it loses nothing from before it.
+    Save,
+    /// Every rewrite of the file fails.
+    BlockDisk,
+    UnblockDisk,
+    /// The session closes and opens again.
+    Restart,
+    /// The process dies, with the last append cut there if it was not on disk.
+    Crash(Option<u16>),
+}
+
+thread_local! {
+    static TRACE: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+    /// The work of the calls in flight, oldest first.
+    static WORKING: RefCell<Vec<oneshot::Sender<()>>> = const { RefCell::new(Vec::new()) };
+    /// What each subagent handed over last, by its call.
+    static HANDED: RefCell<HashMap<String, Vec<Message>>> = RefCell::default();
+    /// What each subagent at work bills to, by its call.
+    static BILLED: RefCell<HashMap<String, Arc<RunLedger>>> = RefCell::default();
+    /// Names every message, call and bill of a case, each once.
+    static NAMES: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_name() -> u64 {
+    NAMES.replace(NAMES.get() + 1)
+}
+
+fn trace(mut line: String) {
+    line.truncate(line.floor_char_boundary(MAX_LINE));
+    if env::var_os(TRACE_VAR).is_some() {
+        eprintln!("{line}");
+    }
+    TRACE.with_borrow_mut(|lines| {
+        if lines.len() == MAX_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line);
+    });
+}
+
+fn traced() -> String {
+    TRACE.with_borrow_mut(|lines| lines.make_contiguous().join("\n"))
+}
+
+fn pick(nth: u8, len: usize) -> Option<usize> {
+    usize::from(nth).checked_rem(len)
+}
+
+/// No two bills are alike, so a sum names what is in it.
+fn bill() -> TokenUsage {
+    TokenUsage {
+        input: 1 + next_name(),
+        output: 1,
+        cost: Some(COST),
+        ..TokenUsage::default()
+    }
+}
+
+/// A model that answers a request once a step says what.
+#[derive(Clone, Default)]
+struct Script(Arc<Said>);
+
+#[derive(Default)]
+struct Said {
+    replies: Mutex<VecDeque<Reply>>,
+    more: Notify,
+}
+
+impl Script {
+    fn say(&self, reply: Reply) {
+        let mut replies = self
+            .0
+            .replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        replies.push_back(reply);
+        self.0.more.notify_one();
+    }
+
+    async fn next(&self) -> Reply {
+        loop {
+            let reply = {
+                let mut replies = self
+                    .0
+                    .replies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                replies.pop_front()
+            };
+            match reply {
+                Some(reply) => return reply,
+                None => self.0.more.notified().await,
+            }
+        }
+    }
+}
+
+impl Provider for Script {
+    fn stream_message<'a>(
+        &'a self,
+        _model: &'a Model,
+        _messages: &'a [Message],
+        _system: &'a str,
+        _tools: &'a Value,
+        event_tx: &'a UnboundedSender<ProviderEvent>,
+        _opts: RequestOptions,
+        _session_id: Option<&'a SessionRef>,
+    ) -> ProviderFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            loop {
+                let (content, stop_reason) = match self.next().await {
+                    Reply::Piece => {
+                        let text = format!("w{} ", next_name());
+                        let _ = event_tx.send(ProviderEvent::TextDelta { text });
+                        continue;
+                    }
+                    Reply::Refuse => {
+                        return Err(AgentError::Config {
+                            message: REFUSED.into(),
+                        });
+                    }
+                    Reply::Text => {
+                        let text = format!("r{}", next_name());
+                        (vec![ContentBlock::Text { text }], StopReason::EndTurn)
+                    }
+                    Reply::Calls(kinds) => {
+                        let calls = kinds.into_iter().map(|kind| {
+                            let input = json!({ KIND: format!("{kind:?}") });
+                            ContentBlock::tool_use(format!("c{}", next_name()), WORK, input)
+                        });
+                        (calls.collect(), StopReason::ToolUse)
+                    }
+                };
+                return Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content,
+                        ..Message::default()
+                    },
+                    usage: bill(),
+                    stop_reason: Some(stop_reason),
+                    ..StreamResponse::default()
+                });
+            }
+        })
+    }
+
+    fn list_models(&self) -> ProviderFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+        Box::pin(ready(Ok(Vec::new())))
+    }
+}
+
+impl Connector for Script {
+    fn connect<'a>(
+        &'a self,
+        _model: &'a mut Model,
+        _timeouts: Timeouts,
+    ) -> ProviderFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+        Box::pin(ready(Ok(Arc::new(self.clone()) as Arc<dyn Provider>)))
+    }
+}
+
+struct Work;
+
+struct WorkCall(Kind);
+
+impl Tool for Work {
+    fn name(&self) -> &str {
+        WORK
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        WORK.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {KIND: {"type": "string"}}})
+    }
+
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        let named = input[KIND].as_str().unwrap_or_default();
+        let kinds = [
+            Kind::Held,
+            Kind::Moved,
+            Kind::Task,
+            Kind::MovedTask,
+            Kind::Quick,
+        ];
+        let kind = kinds.into_iter().find(|kind| format!("{kind:?}") == named);
+        Ok(Box::new(WorkCall(kind.unwrap_or(Kind::Quick))))
+    }
+}
+
+impl ToolInvocation for WorkCall {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(WORK.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+        let id = ctx.tool_use_id.clone().unwrap_or_default();
+        let kind = self.0;
+        if kind == Kind::Quick {
+            return Box::pin(ready(ToolExecResult::from(Ok(output_of(&id)))));
+        }
+        let moving = matches!(kind, Kind::Moved | Kind::MovedTask).then(|| Moving::of(ctx));
+        let moving = moving.flatten();
+        let cancel = match &moving {
+            Some(moving) => moving.cancel.clone(),
+            None => ctx.cancel.clone(),
+        };
+        let subagent = matches!(kind, Kind::Task | Kind::MovedTask);
+        let subagent = subagent.then(|| Helper::open(ctx, &id, &cancel));
+        let work = work(id, cancel, subagent);
+        Box::pin(async move {
+            match moving {
+                Some(moving) => moving.land(work),
+                None => work.await,
+            }
+        })
+    }
+}
+
+fn output_of(id: &str) -> ToolOutput {
+    ToolOutput::Plain(TextOutput {
+        state: Some(state_of(id)),
+        ..format!("out of {id}").into()
+    })
+}
+
+fn state_of(id: &str) -> Value {
+    json!({ "call": id })
+}
+
+fn work(
+    id: String,
+    cancel: CancelToken,
+    helper: Option<Helper>,
+) -> BoxFuture<'static, ToolExecResult> {
+    let (done, ended) = oneshot::channel();
+    WORKING.with_borrow_mut(|working| working.push(done));
+    Box::pin(async move {
+        let result = match cancel.race(ended).await {
+            Ok(_) => Ok(output_of(&id)),
+            Err(_) => Err(STOPPED.to_owned()),
+        };
+        if let Some(helper) = helper {
+            helper.close();
+        }
+        ToolExecResult::from(result)
+    })
+}
+
+/// A subagent as the plugin that opens one speaks for it: it commits a prompt,
+/// makes a call, bills a turn, and hands its transcript over at its end.
+struct Helper {
+    info: SubagentInfo,
+    events: EventSender,
+    transcript: Vec<Message>,
+}
+
+impl Helper {
+    fn open(ctx: &ToolContext, id: &str, cancel: &CancelToken) -> Self {
+        let inner = format!("{INNER}{}", next_name());
+        let calling = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(inner.as_str(), WORK, json!({}))],
+            ..Message::default()
+        };
+        let helper = Self {
+            info: SubagentInfo {
+                parent_tool_use_id: id.to_owned(),
+                name: format!("t{id}"),
+                prompt: None,
+                model: Some(HELPER_MODEL.into()),
+                opts: None,
+                answer_tx: None,
+                control: Arc::new(SessionControl::new(cancel)),
+                parent_call: None,
+                plugin: None,
+            },
+            events: ctx.event_tx.clone(),
+            transcript: vec![Message::user(format!("for {id}")), calling.clone()],
+        };
+        let usage = bill();
+        let ledger = RunLedger::child(&ctx.ledger);
+        ledger.add(usage, Some(COST), None);
+        BILLED.with_borrow_mut(|billed| billed.insert(id.to_owned(), ledger));
+        helper.say(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: calling,
+            usage,
+            model: HELPER_MODEL.into(),
+            provider: Arc::from(WORK),
+            cost: Some(COST),
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+            stop_reason: None,
+        })));
+        helper.say(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            tool: Arc::from(WORK),
+            output: Arc::new(output_of(&inner)),
+            id: inner,
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            call: None,
+            backgrounded: false,
+        })));
+        helper
+    }
+
+    fn say(&self, event: AgentEvent) {
+        let _ = self.events.send_envelope(Envelope {
+            event,
+            subagent: Some(self.info.clone()),
+            run_id: self.events.run_id(),
+        });
+    }
+
+    fn close(self) {
+        let id = self.info.parent_tool_use_id.clone();
+        BILLED.with_borrow_mut(|billed| billed.remove(&id));
+        HANDED.with_borrow_mut(|handed| handed.insert(id.clone(), self.transcript.clone()));
+        let _ = self.events.send(AgentEvent::SubagentHistory {
+            tool_use_id: id,
+            messages: self.transcript.clone(),
+        });
+        self.say(AgentEvent::StreamClosed);
+    }
+}
+
+/// A call on its way to the background. No plugin host runs here, so it settles
+/// its receipt as that would.
+struct Moving {
+    id: String,
+    cancel: CancelToken,
+    trigger: MovedTrigger,
+    events: EventSender,
+    mailbox: SessionMailbox,
+}
+
+impl Moving {
+    fn of(ctx: &ToolContext) -> Option<Self> {
+        let call = ctx.call.as_ref()?;
+        let mailbox = ctx.mailbox.clone()?;
+        let id = call.id().to_owned();
+        let home = TaskHome {
+            chat: ctx.session_id.as_ref()?.id(),
+            id: id.clone(),
+            plugin: Arc::from(WORK),
+        };
+        let trigger = call.move_to(home).ok()?;
+        mailbox.track(&id);
+        Some(Self {
+            id,
+            cancel: call.cancel().clone(),
+            trigger,
+            events: ctx.event_tx.clone(),
+            mailbox,
+        })
+    }
+
+    fn land(self, work: BoxFuture<'static, ToolExecResult>) -> ToolExecResult {
+        let Self {
+            id,
+            cancel: _,
+            trigger,
+            events,
+            mailbox,
+        } = self;
+        let land = move |done: Option<ToolDoneEvent>| {
+            let end = match trigger.is_cancelled() {
+                true => TaskEnd::Cancelled,
+                false => TaskEnd::Finished,
+            };
+            events.try_send(AgentEvent::MovedCallEnded {
+                id: id.clone(),
+                end,
+                done: done.map(Box::new),
+            });
+            let notice = BackgroundNotice {
+                text: format!("done {id}"),
+                display: None,
+                wake: true,
+                end,
+                markdown: false,
+            };
+            mailbox.settle(&id, Some(notice));
+        };
+        ToolExecResult {
+            moved: Some(MovedCall {
+                result: Box::pin(work.map(Some)),
+                land: Box::new(land),
+            }),
+            ..ToolExecResult::from(Ok(ToolOutput::Plain(RECEIPT.into())))
+        }
+    }
+}
+
+type Spent = HashMap<String, StoredTokenUsage>;
+
+/// Everything the session was, as its host told it, oldest first.
+#[derive(Default)]
+struct Past {
+    transcripts: Vec<Vec<Message>>,
+    /// The transcript a reopened session was told with, which a restore may have
+    /// repaired. The file is left as it was until something happens.
+    opened: usize,
+    spent: Vec<Spent>,
+    /// What each call answered, as first told. A moved one keeps its receipt.
+    outputs: HashMap<String, String>,
+    /// Whose outputs were told since the open, oldest first.
+    answered: Vec<String>,
+    marks: Vec<Mark>,
+    /// When each rewind was asked for that did not cut yet.
+    rewinds: VecDeque<Instant>,
+    /// The calls a rewind cut, and what ran under them.
+    cut: HashSet<String>,
+    dropped: HashSet<String>,
+    /// The model of the last run that got going.
+    model: Option<String>,
+    starting: Option<String>,
+}
+
+/// How much was told by some moment, and from when on a crash may not take it.
+struct Mark {
+    due: Instant,
+    transcript: usize,
+    spent: usize,
+    answered: usize,
+}
+
+/// What a crash can no longer take.
+#[derive(Clone, Default)]
+struct Floor {
+    transcript: usize,
+    spent: usize,
+    session: Option<Arc<StoredSession>>,
+    /// How many outputs were told by then.
+    answered: usize,
+    /// It was told so long ago that a file must have it.
+    is_due: bool,
+    /// The file as it was then.
+    log: Vec<u8>,
+    /// The prompts the host had by then.
+    prompts: Vec<String>,
+}
+
+struct World {
+    keep: Keep,
+    script: Script,
+    host: LocalHost,
+    state: TempDir,
+    session: SessionId,
+    subscription: Subscription,
+    view: SessionView,
+    past: Past,
+    floor: Floor,
+    prompts: Vec<String>,
+    blocked: bool,
+    /// The disk failed since the last save, so what it is owed waits longer.
+    was_blocked: bool,
+    /// The file as a crash tore it, until something is written over it.
+    torn: Option<Vec<u8>>,
+    /// The folder the session was opened in first, which its file keeps.
+    cwd: PathBuf,
+    /// The directories of the hosts that died, whose writers may still run.
+    graves: Vec<TempDir>,
+}
+
+type Checked = Result<(), String>;
+
+impl Past {
+    fn newest_stored(&self) -> usize {
+        match self.transcripts.len() - 1 {
+            newest if newest == self.opened => 0,
+            newest => newest,
+        }
+    }
+
+    fn mark(&mut self, wait: Duration) {
+        self.marks.push(Mark {
+            due: Instant::now() + wait,
+            transcript: self.newest_stored(),
+            spent: self.spent.len() - 1,
+            answered: self.answered.len(),
+        });
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        background: BackgroundMode::Detached,
+        questions: QuestionMode::Excluded,
+        tools: ExcludedTools::default(),
+    }
+}
+
+/// Goes on with the model a session was stored on, as a frontend does. Another
+/// one would have the host look up the price of the first online.
+struct Stack(ScriptedStack);
+
+#[async_trait]
+impl SessionFactory for Stack {
+    async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError> {
+        let stored = request.resumed.session.as_ref();
+        let id = stored.and_then(|stored| Some(stored.model.split_once('/')?.1.to_owned()));
+        let mut setup = self.0.setup(request).await?;
+        setup.model = model(id.unwrap_or(setup.model.id));
+        Ok(setup)
+    }
+
+    fn model_policy(&self) -> Arc<ModelPolicy> {
+        self.0.model_policy()
+    }
+
+    fn connector(&self) -> Option<Arc<dyn Connector>> {
+        self.0.connector()
+    }
+}
+
+/// With a price, or the next open would look it up online for each row a cut turn
+/// left without one.
+fn model(id: String) -> Model {
+    Model {
+        id,
+        pricing: ModelPricing {
+            input: PRICE,
+            ..ModelPricing::default()
+        },
+        ..ScriptedProvider::model()
+    }
+}
+
+fn host_on(state: &TempDir, script: &Script, keep: Keep) -> LocalHost {
+    let registry = ToolRegistry::new();
+    let source = ToolSource {
+        plugin: Arc::from(WORK),
+    };
+    registry.register(Arc::new(Work), source).unwrap();
+    let stack = ScriptedStack::with_registry(script.clone(), Arc::new(registry));
+    let mut host = LocalHost::new(HostParams::new(Arc::new(Stack(stack)), storage(state)));
+    host.keep = keep;
+    host
+}
+
+fn storage(state: &TempDir) -> StateDir {
+    StateDir::from_path(state.path().to_path_buf())
+}
+
+/// In memory where that works, since a case writes the disk through many times.
+fn state_dir() -> TempDir {
+    TempDir::new_in(RAM_DISK)
+        .or_else(|_| TempDir::new())
+        .unwrap()
+}
+
+/// The prompts of `messages`, a steered one unwrapped.
+fn prompts_in(messages: &[Message]) -> Vec<String> {
+    let texts = messages.iter().filter_map(Message::user_text);
+    texts
+        .flat_map(str::split_whitespace)
+        .filter(|word| is_prompt(word))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_prompt(word: &str) -> bool {
+    word.strip_prefix('p')
+        .is_some_and(|nth| !nth.is_empty() && nth.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn total(spent: &Spent) -> u64 {
+    spent.values().map(|usage| usage.input).sum()
+}
+
+fn ensure(holds: bool, why: impl FnOnce() -> String) -> Checked {
+    if holds { Ok(()) } else { Err(why()) }
+}
+
+impl World {
+    async fn new(keep: Keep) -> Self {
+        let state = state_dir();
+        let script = Script::default();
+        let host = host_on(&state, &script, keep);
+        let open = OpenSession::New {
+            id: None,
+            cwd: state.path().to_path_buf(),
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let session = host.open(open).await.unwrap().id;
+        let subscription = subscribe(&host, &session).await;
+        let cwd = state.path().to_path_buf();
+        let mut world = Self {
+            keep,
+            script,
+            host,
+            state,
+            session,
+            subscription,
+            view: SessionView::default(),
+            past: Past::default(),
+            floor: Floor::default(),
+            prompts: Vec::new(),
+            blocked: false,
+            was_blocked: false,
+            torn: None,
+            cwd,
+            graves: Vec::new(),
+        };
+        world.past.transcripts.push(Vec::new());
+        world.past.spent.push(Spent::new());
+        world.look();
+        world
+    }
+
+    fn id(&self) -> MakiId {
+        session_ref(&self.session).unwrap().id()
+    }
+
+    fn log(&self) -> PathBuf {
+        log_in(self.state.path(), self.id())
+    }
+
+    /// Reads what the host told by now.
+    fn look(&mut self) {
+        while let Some(Some(told)) = self.subscription.events.next().now_or_never() {
+            self.hear(&told);
+        }
+    }
+
+    fn hear(&mut self, told: &Sequenced) {
+        trace(format!("  {:?}", told.event));
+        let root = told.origin.is_none();
+        match &told.event {
+            SessionEvent::HistoryReset { keep_through, .. } if root => {
+                self.note_reset(keep_through.as_ref().map(|id| id.0.as_str()), &told.event);
+            }
+            SessionEvent::ToolCall { call } => {
+                if let Some(output) = &call.output {
+                    let id = &call.id.0;
+                    let told = self.past.outputs.entry(id.clone());
+                    told.or_insert_with(|| output.text.clone());
+                    if !self.past.answered.contains(id) {
+                        self.past.answered.push(id.clone());
+                    }
+                }
+            }
+            SessionEvent::Usage { model, turn, .. } if turn.usage.input > 0 => {
+                let mut spent = self.past.spent.last().cloned().unwrap_or_default();
+                let billed = TokenUsage {
+                    input: turn.usage.input,
+                    output: turn.usage.output,
+                    ..TokenUsage::default()
+                };
+                *spent.entry(model.clone()).or_default() += billed.billed(turn.cost);
+                self.past.spent.push(spent);
+            }
+            SessionEvent::ItemDropped { item, .. } => {
+                let queued = self.view.queue.iter().find(|queued| queued.id == *item);
+                if let Some(text) = queued.and_then(|queued| queued_text(&queued.work)) {
+                    self.past.dropped.insert(text);
+                }
+            }
+            SessionEvent::RunStarted { .. } if root => {
+                let config = self.view.config.as_ref();
+                self.past.starting = config.map(|config| config.model.clone());
+            }
+            _ => {}
+        }
+        self.view.apply(told);
+        let changes = matches!(
+            told.event,
+            SessionEvent::HistoryReset { .. } | SessionEvent::MessageCommitted(_)
+        );
+        if root && changes {
+            let transcript = self.view.root.transcript.iter();
+            let transcript: Vec<Message> = transcript
+                .map(|committed| committed.message.clone())
+                .collect();
+            self.past.transcripts.push(transcript);
+        }
+        let rewound = matches!(&told.event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
+        if root
+            && changes
+            && !rewound
+            && let Some(model) = self.past.starting.take()
+        {
+            self.past.model = Some(model);
+        }
+        let has_ended = root && matches!(told.event, SessionEvent::RunEnded { .. });
+        self.past.mark(match has_ended {
+            true => Duration::ZERO,
+            false => GAP + A_TICK,
+        });
+    }
+
+    fn note_reset(&mut self, keep_through: Option<&str>, event: &SessionEvent) {
+        let SessionEvent::HistoryReset { messages, .. } = event else {
+            return;
+        };
+        if !messages.is_empty() {
+            return;
+        }
+        let transcript = &self.view.root.transcript;
+        let kept = keep_through
+            .and_then(|id| transcript.iter().position(|kept| kept.id.0 == id))
+            .map_or(0, |last| last + 1);
+        let gone = transcript[kept..].iter();
+        let gone = gone.flat_map(|committed| tool_use_ids(&committed.message));
+        self.past.cut.extend(gone);
+        // The session stood still since the rewind was asked for, and what came
+        // meanwhile went with it.
+        let asked = self.past.rewinds.pop_front().unwrap_or_else(Instant::now);
+        self.past.marks.retain(|mark| mark.due < asked);
+    }
+
+    async fn send(&mut self, command: Command, model: Option<Model>) -> Option<CommandAck> {
+        let requests = self.host.live(&self.session)?.requests;
+        let by = self.subscription.id.clone();
+        let sent = request(&requests, &self.session, |reply| Request::Command {
+            by,
+            key: CommandKey(mint()),
+            command,
+            model,
+            local: None,
+            posted: Posted::Aside,
+            reply,
+        });
+        let ack = sent.await.ok()?.ok();
+        self.look();
+        ack
+    }
+
+    async fn prompt(&mut self, steer: bool, text: String) {
+        self.prompts.push(text.clone());
+        let input = PromptInput {
+            text,
+            images: Vec::new(),
+        };
+        let command = match steer {
+            true => Command::Steer { input },
+            false => Command::Prompt { input },
+        };
+        self.send(command, None).await;
+    }
+
+    async fn configure(&mut self, change: ConfigChange, model: Option<Model>) {
+        self.send(Command::Config { change }, model).await;
+    }
+
+    async fn take(&mut self, step: &Step) -> Checked {
+        match step {
+            Prompt => self.prompt(false, format!("p{}", next_name())).await,
+            Steer => self.prompt(true, format!("p{}", next_name())).await,
+            Compact => {
+                self.send(Command::Compact { instructions: None }, None)
+                    .await;
+            }
+            Cancel => {
+                let target = CancelTarget::All;
+                self.send(Command::Cancel { target }, None).await;
+            }
+            Remove(nth) => {
+                if let Some(at) = pick(*nth, self.view.queue.len()) {
+                    let item = self.view.queue[at].id.clone();
+                    self.send(Command::QueueRemove { item }, None).await;
+                }
+            }
+            Rewind(nth) => {
+                if let Some(at) = pick(*nth, self.view.root.transcript.len()) {
+                    let to = Cursor {
+                        message: self.view.root.transcript[at].id.clone(),
+                        side: CursorSide::Before,
+                    };
+                    self.past.rewinds.push_back(Instant::now());
+                    if self.send(Command::Rewind { to }, None).await.is_none() {
+                        self.past.rewinds.pop_back();
+                    }
+                }
+            }
+            Switch(nth) => {
+                let model = model(format!("model-{nth}"));
+                let change = ConfigChange::Model {
+                    model: model.spec(),
+                };
+                self.configure(change, Some(model)).await;
+            }
+            Plan(on) => {
+                let mode = match on {
+                    true => Mode::Plan { path: None },
+                    false => Mode::Build,
+                };
+                self.configure(ConfigChange::Mode { mode }, None).await;
+            }
+            Answer(reply) => self.script.say(reply.clone()),
+            EndWork(nth) => {
+                end_work(*nth);
+            }
+            Turns(turns) => {
+                for _ in 0..*turns {
+                    yield_now().await;
+                }
+            }
+            Wait(ms) => sleep(Duration::from_millis((*ms).into())).await,
+            Save => self.save().await?,
+            BlockDisk => self.block(true),
+            UnblockDisk => self.block(false),
+            Restart => self.restart().await?,
+            Crash(cut) => self.crash(*cut).await?,
+        }
+        self.look();
+        Ok(())
+    }
+
+    fn check_own(&self) -> Checked {
+        let torn = self.torn.as_ref();
+        let is_torn = torn.is_some_and(|torn| fs::read(self.log()).is_ok_and(|log| log == *torn));
+        self.check(self.state.path(), is_torn)?;
+        let answered = self.past.transcripts.last().unwrap();
+        let mut answered = answered.iter().filter_map(settles);
+        match answered.find(|id| self.past.cut.contains(*id)) {
+            Some(id) => Err(format!("{id} was cut and answered")),
+            None => Ok(()),
+        }
+    }
+
+    /// A folder where a rewrite puts its temp file.
+    fn block(&mut self, blocked: bool) {
+        let blocker = self.log().with_extension("jsonl.tmp");
+        if blocked && !self.blocked {
+            self.blocked = fs::create_dir(&blocker).is_ok();
+            self.was_blocked |= self.blocked;
+        } else if !blocked && self.blocked {
+            fs::remove_dir(&blocker).unwrap();
+            self.blocked = false;
+        }
+    }
+
+    /// What the host told by now is on disk once every gap passed and the writer
+    /// is done.
+    async fn save(&mut self) -> Checked {
+        self.look();
+        let floor = Floor {
+            transcript: self.past.newest_stored(),
+            spent: self.past.spent.len() - 1,
+            answered: self.past.answered.len(),
+            is_due: true,
+            prompts: self.prompts.clone(),
+            ..Floor::default()
+        };
+        sleep(A_WHILE).await;
+        self.host.writer().flush().await;
+        self.look();
+        if self.blocked {
+            return Ok(());
+        }
+        self.was_blocked = false;
+        let log = fs::read(self.log()).unwrap_or_default();
+        let stored = StoredSession::read_only(self.id(), &storage(&self.state)).ok();
+        self.floor = Floor {
+            session: stored.map(Arc::new),
+            log,
+            ..floor
+        };
+        self.check_own()
+    }
+
+    /// Whether a session that says this has a file.
+    fn is_born(&self, told: &[Message]) -> bool {
+        match self.keep {
+            Keep::Tab => !told.is_empty(),
+            Keep::Headless => told.iter().any(|m| m.role == Role::Assistant),
+        }
+    }
+
+    /// Whatever the file at `state` holds is what the session once was, no older
+    /// than the floor. A `torn` one lost the record its last messages came with.
+    fn check(&self, state: &Path, torn: bool) -> Checked {
+        let dir = StateDir::from_path(state.to_path_buf());
+        let Self { past, floor, .. } = self;
+        let told = &past.transcripts[floor.transcript..];
+        let loaded = match StoredSession::read_only(self.id(), &dir) {
+            Ok(loaded) => loaded,
+            Err(e) if e.is_not_found() => {
+                let emptied = told.iter().any(Vec::is_empty);
+                ensure(floor.session.is_none() || emptied, || {
+                    "the file is gone".into()
+                })?;
+                let is_owed = floor.is_due && told.iter().all(|told| self.is_born(told));
+                ensure(!is_owed, || UNWRITTEN.into())?;
+                return Ok(());
+            }
+            Err(e) => return Err(format!("the file does not load: {e}")),
+        };
+        let at = told
+            .iter()
+            .rposition(|told| told == loaded.messages())
+            .map(|at| floor.transcript + at)
+            .ok_or_else(|| {
+                format!(
+                    "a transcript the session never had, or an older one: {:?}, flushed {:?}, last {:?}",
+                    outline(loaded.messages()),
+                    outline(&told[0]),
+                    told.last().map(|told| outline(told)),
+                )
+            })?;
+        let spent = &past.spent[floor.spent..];
+        ensure(spent.contains(loaded.usage_by_spec()), || {
+            format!(
+                "a spend the session never had: {:?}, flushed {:?}, last {:?}",
+                loaded.usage_by_spec(),
+                spent[0],
+                spent.last()
+            )
+        })?;
+        let (billed, spent) = (loaded.token_usage.input, total(loaded.usage_by_spec()));
+        ensure(billed == spent, || {
+            format!("billed {billed} for a spend of {spent}")
+        })?;
+        self.check_state(&loaded, torn)?;
+        self.check_listed(&loaded, &dir)?;
+        self.check_receipts(&loaded)?;
+        if self.keep == Keep::Tab {
+            self.check_queue(&loaded, at)?;
+        }
+        Ok(())
+    }
+
+    /// What `--continue` goes by, which reads less of the file than a load.
+    fn check_listed(&self, loaded: &StoredSession, dir: &StateDir) -> Checked {
+        let listed = StoredSession::list(&self.cwd.to_string_lossy(), dir);
+        let listed = listed.map_err(|e| e.to_string())?;
+        let [listed] = &listed[..] else {
+            return Err(format!("listed {} sessions for one", listed.len()));
+        };
+        let floor = self.floor.session.as_ref();
+        let flushed_at = floor.map_or(loaded.created_at, |floor| floor.updated_at);
+        ensure(
+            listed.id == self.id()
+                && listed.title == loaded.title
+                && listed.updated_at >= flushed_at,
+            || {
+                format!(
+                    "listed as {:?} of {}, stored as {:?} of {flushed_at}",
+                    listed.title, listed.updated_at, loaded.title
+                )
+            },
+        )
+    }
+
+    /// The outputs, the subagents and the title. A `torn` file can hold the start
+    /// of a transcript.
+    fn check_state(&self, loaded: &StoredSession, torn: bool) -> Checked {
+        for (id, output) in loaded.tool_outputs() {
+            let text = output.as_text();
+            let told = self.past.outputs.get(id);
+            ensure(told == Some(&text), || {
+                format!("{id} is stored as {text:?} and was told as {told:?}")
+            })?;
+            let has_state = output.state().is_some_and(|state| *state == state_of(id));
+            ensure(has_state == text.starts_with("out of"), || {
+                format!("{id} lost its state")
+            })?;
+        }
+        for (id, transcript) in loaded.subagent_messages() {
+            let is_handed = HANDED.with_borrow(|handed| {
+                handed.get(id).is_some_and(|handed| match torn {
+                    true => handed.starts_with(transcript),
+                    false => handed == &**transcript,
+                })
+            });
+            ensure(is_handed, || format!("the transcript of {id} is another"))?;
+        }
+        let named: HashSet<String> = loaded.messages().iter().flat_map(tool_use_ids).collect();
+        let mut due = self.past.answered[..self.floor.answered].iter();
+        let late = due.find(|id| named.contains(*id) && !loaded.tool_outputs().contains_key(*id));
+        ensure(late.is_none(), || {
+            format!("the output of {late:?} should be stored by now")
+        })?;
+        let Some(floor) = &self.floor.session else {
+            return Ok(());
+        };
+        ensure(loaded.title == floor.title, || {
+            format!("the title {:?} became {:?}", floor.title, loaded.title)
+        })?;
+        for id in &named {
+            let is_missing = |had: bool, has: bool| had && !has;
+            let lost = [
+                (
+                    "output",
+                    is_missing(
+                        floor.tool_outputs().contains_key(id),
+                        loaded.tool_outputs().contains_key(id),
+                    ),
+                ),
+                (
+                    "transcript",
+                    is_missing(
+                        floor.subagent_messages().contains_key(id),
+                        loaded.subagent_messages().contains_key(id),
+                    ),
+                ),
+                (
+                    "subagent",
+                    is_missing(has_subagent(floor, id), has_subagent(loaded, id)),
+                ),
+            ];
+            if let Some((what, _)) = lost.iter().find(|(_, lost)| *lost) {
+                return Err(format!("the {what} of {id} was flushed and is gone"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every receipt is answered or owed, never both and never twice.
+    fn check_receipts(&self, loaded: &StoredSession) -> Checked {
+        let owed = &loaded.meta.pending_background;
+        let mut answered = HashSet::new();
+        for id in loaded.messages().iter().filter_map(settles) {
+            ensure(answered.insert(id), || format!("{id} is answered twice"))?;
+            ensure(!owed.contains(id), || {
+                format!("{id} is answered and still owed")
+            })?;
+        }
+        let mut receipts = loaded.messages().iter().flat_map(|m| &m.receipts);
+        let forgotten = receipts.find(|id| !answered.contains(id) && !owed.contains(id));
+        ensure(forgotten.is_none(), || {
+            format!("nobody will answer {forgotten:?}")
+        })
+    }
+
+    /// `at` is the transcript the file holds. A prompt it never landed waits.
+    fn check_queue(&self, loaded: &StoredSession, at: usize) -> Checked {
+        let landed: HashSet<String> = self.past.transcripts[..=at]
+            .iter()
+            .flat_map(|told| prompts_in(told))
+            .collect();
+        let held = prompts_in(loaded.messages());
+        for prompt in &self.prompts {
+            let count = |held: &[String]| held.iter().filter(|held| *held == prompt).count();
+            let (said, queued) = (count(&held), count(&loaded.meta.queued_messages));
+            let gone = landed.contains(prompt)
+                || self.past.dropped.contains(prompt)
+                || !self.floor.prompts.contains(prompt);
+            let holds = match said + queued {
+                0 => gone,
+                1 => true,
+                _ => false,
+            };
+            ensure(holds, || {
+                format!("{prompt} is {said} times in the transcript and {queued} in the queue")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The model answers all it is asked, every work ends, and the disk works.
+    async fn settle(&mut self) {
+        self.block(false);
+        for _ in 0..MAX_ROUNDS {
+            self.look();
+            while end_work(0) {}
+            let is_running = self
+                .view
+                .root
+                .runs
+                .last()
+                .is_some_and(|run| run.ended.is_none());
+            if is_running || !self.view.queue.is_empty() {
+                self.script.say(Reply::Text);
+            }
+            sleep(A_WHILE).await;
+            self.look();
+            let runs = self.view.root.runs.last();
+            let is_idle = runs.is_none_or(|run| run.ended.is_some());
+            if is_idle
+                && self.view.queue.is_empty()
+                && self.view.background.is_empty()
+                && WORKING.with_borrow(Vec::is_empty)
+            {
+                return;
+            }
+        }
+        panic!("the session never came to rest");
+    }
+
+    /// What a session at peace left is all its host told.
+    fn check_settled(&self) -> Checked {
+        self.check_own()?;
+        let told = self.past.transcripts.last().unwrap();
+        let untouched = &self.past.transcripts[self.past.newest_stored()];
+        let Ok(loaded) = StoredSession::read_only(self.id(), &storage(&self.state)) else {
+            return ensure(!self.is_born(told), || UNWRITTEN.into());
+        };
+        let is_told = [told, untouched].contains(&&loaded.messages().to_vec());
+        ensure(is_told, || {
+            format!(
+                "stored {:?}, told {:?}",
+                outline(loaded.messages()),
+                outline(told)
+            )
+        })?;
+        let spent = self.past.spent.last().unwrap();
+        ensure(loaded.usage_by_spec() == spent, || {
+            format!("stored {:?}, spent {spent:?}", loaded.usage_by_spec())
+        })?;
+        for call in loaded.messages().iter().flat_map(tool_use_ids) {
+            let state = self.view.root.calls.get(&ToolCallId(call.clone()));
+            let has_output = state.is_some_and(|state| state.call.output.is_some());
+            let kept = loaded.tool_outputs().contains_key(&call);
+            ensure(kept || !has_output, || {
+                format!("the output of {call} is gone")
+            })?;
+        }
+        for subagent in self.view.subagents.values() {
+            let id = &subagent.origin.parent_tool_call.0;
+            let kept = loaded
+                .subagents()
+                .iter()
+                .find(|kept| kept.tool_use_id == *id);
+            let is_named = loaded
+                .messages()
+                .iter()
+                .flat_map(tool_use_ids)
+                .any(|call| call == *id);
+            ensure(kept.is_some() || !is_named, || {
+                format!("subagent {id} is gone")
+            })?;
+            if let Some(kept) = kept {
+                let cost = self.view.children.get(&subagent.origin.child);
+                let cost = cost.and_then(|thread| thread.totals.cost);
+                let ended = subagent.ended.is_some();
+                ensure(
+                    kept.name == subagent.name
+                        && kept.cost == cost
+                        && kept.ended_at.is_some() == ended,
+                    || format!("subagent {kept:?} was told as {subagent:?} at {cost:?}"),
+                )?;
+            }
+        }
+        let kept = loaded.subagents().iter().map(|kept| &kept.tool_use_id);
+        let kept = kept.chain(loaded.subagent_messages().keys());
+        let kept = kept.chain(&loaded.meta.pending_background);
+        let back = kept
+            .chain(loaded.tool_outputs().keys())
+            .find(|id| self.past.cut.contains(*id));
+        ensure(back.is_none(), || format!("{back:?} was cut and came back"))?;
+        if let Some(model) = &self.past.model
+            && self.keep == Keep::Headless
+        {
+            ensure(loaded.model == *model, || {
+                format!("stored on {}, ran on {model}", loaded.model)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Closes the session and hears all its host still had to say. Returns what
+    /// it did not say: the last turn of each subagent still at work, which is
+    /// cut once nobody listens any more.
+    async fn close(&mut self) -> Vec<TokenUsage> {
+        let mut unheard = Vec::new();
+        for ledger in BILLED.take().into_values() {
+            let usage = bill();
+            ledger.add(usage, Some(COST), None);
+            unheard.push(usage);
+        }
+        let _ = self.host.close(self.session.clone()).await;
+        while let Some(told) = self.subscription.events.next().await {
+            self.hear(&told);
+        }
+        WORKING.take();
+        for _ in 0..MAX_ROUNDS {
+            if SessionMailbox::open(self.id()).is_err() {
+                return unheard;
+            }
+            sleep(A_WHILE).await;
+        }
+        panic!("the session outlived its close");
+    }
+
+    async fn restart(&mut self) -> Checked {
+        self.block(false);
+        let unheard = self.close().await;
+        if let Ok(stored) = StoredSession::read_only(self.id(), &storage(&self.state)) {
+            let mut spent = self.past.spent.last().cloned().unwrap_or_default();
+            for usage in unheard {
+                *spent.entry(stored.model.clone()).or_default() += usage.billed(Some(COST));
+            }
+            self.past.spent.push(spent);
+        }
+        let since = &self.past.transcripts[self.floor.transcript..];
+        if since.iter().any(Vec::is_empty) {
+            self.floor.session = None;
+        }
+        self.floor.transcript = self.past.newest_stored();
+        self.floor.spent = self.past.spent.len() - 1;
+        self.check_settled()?;
+        self.reopen().await;
+        Ok(())
+    }
+
+    /// A new process opens what the last one left.
+    async fn reopen(&mut self) {
+        let loaded = StoredSession::read_only(self.id(), &storage(&self.state)).ok();
+        self.script = Script::default();
+        self.host = host_on(&self.state, &self.script, self.keep);
+        let (cwd, policy) = (self.state.path().to_path_buf(), policy());
+        if loaded.is_none() {
+            self.cwd.clone_from(&cwd);
+        }
+        let (config, mcp_servers) = (StartConfig::default(), Vec::new());
+        let open = match &loaded {
+            Some(_) => OpenSession::Resume {
+                id: self.session.clone(),
+                cwd: Some(cwd),
+                policy,
+                config,
+                mcp_servers,
+            },
+            None => OpenSession::New {
+                id: None,
+                cwd,
+                policy,
+                config,
+                mcp_servers,
+            },
+        };
+        self.session = self.host.open(open).await.unwrap().id;
+        self.subscription = subscribe(&self.host, &self.session).await;
+        self.view = SessionView::default();
+        let past = mem::take(&mut self.past);
+        let queued = match &loaded {
+            Some(loaded) => {
+                self.past.transcripts.push(loaded.messages().to_vec());
+                self.past.spent.push(loaded.usage_by_spec().clone());
+                self.past.model = Some(loaded.model.clone());
+                for (id, transcript) in loaded.subagent_messages() {
+                    let kept = transcript.to_vec();
+                    HANDED.with_borrow_mut(|handed| handed.insert(id.clone(), kept));
+                }
+                loaded.meta.queued_messages.clone()
+            }
+            None => {
+                self.past.transcripts.push(Vec::new());
+                self.past.spent.push(Spent::new());
+                Vec::new()
+            }
+        };
+        self.past.outputs = past.outputs;
+        self.floor = Floor {
+            log: fs::read(self.log()).unwrap_or_default(),
+            session: loaded.map(Arc::new),
+            ..Floor::default()
+        };
+        self.prompts.clear();
+        self.look();
+        // Nothing of the restore is written before something happens.
+        self.past.opened = self.past.transcripts.len() - 1;
+        self.past.answered.clear();
+        self.past.marks.clear();
+        self.was_blocked = false;
+        // A tab sends what waited again.
+        if self.keep == Keep::Tab {
+            for text in queued {
+                self.prompt(false, text).await;
+            }
+        }
+    }
+
+    /// Raises the floor to what the disk must have by now.
+    fn raise_floor(&mut self) {
+        let now = Instant::now();
+        let marks = self.past.marks.iter().rev();
+        for mark in marks.filter(|mark| mark.due < now) {
+            let floor = &mut self.floor;
+            let since = floor.transcript..floor.transcript.max(mark.transcript);
+            floor.transcript = since.end;
+            // A rewind to nothing took the file with it.
+            if self.past.transcripts[since].iter().any(Vec::is_empty) {
+                floor.session = None;
+            }
+            floor.spent = floor.spent.max(mark.spent);
+            floor.answered = floor.answered.max(mark.answered);
+            floor.is_due = true;
+        }
+    }
+
+    /// A `cut` takes back a write that may have been long done, so only without
+    /// one the disk is held to what it must have by now.
+    async fn crash(&mut self, cut: Option<u16>) -> Checked {
+        if cut.is_none() && !self.was_blocked {
+            self.raise_floor();
+        }
+        let copy = state_dir();
+        copy_dir(self.state.path(), copy.path());
+        // A listing can miss a file that is just replaced.
+        let log = log_in(copy.path(), self.id());
+        if !log.exists() {
+            let _ = fs::copy(self.log(), &log);
+        }
+        let torn = tear(&log, &self.floor.log, cut);
+        self.block(false);
+        // The copy may be ahead of what was told. All that comes is.
+        self.close().await;
+        self.check(copy.path(), torn)?;
+        self.graves.push(mem::replace(&mut self.state, copy));
+        self.torn = torn.then(|| fs::read(self.log()).unwrap());
+        self.reopen().await;
+        Ok(())
+    }
+}
+
+fn has_subagent(session: &StoredSession, id: &str) -> bool {
+    session
+        .subagents()
+        .iter()
+        .any(|kept| kept.tool_use_id == *id)
+}
+
+fn settles(message: &Message) -> Option<&String> {
+    Some(&message.settles()?.task)
+}
+
+fn queued_text(work: &QueuedWork) -> Option<String> {
+    match work {
+        QueuedWork::Prompt { input, .. } => Some(input.text.clone()),
+        _ => None,
+    }
+}
+
+fn outline(messages: &[Message]) -> Vec<String> {
+    let said = messages.iter().map(|message| {
+        let calls = tool_use_ids(message).join(" ");
+        let text = message.first_text_content().unwrap_or_default();
+        format!("{:?} {text}{calls}", message.role)
+    });
+    said.collect()
+}
+
+fn end_work(nth: u8) -> bool {
+    WORKING.with_borrow_mut(|working| {
+        working.retain(|done| !done.is_closed());
+        let Some(at) = pick(nth, working.len()) else {
+            return false;
+        };
+        working.remove(at).send(()).is_ok()
+    })
+}
+
+async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
+    let request = SubscribeRequest {
+        session: session.clone(),
+        subscriber: Subscriber {
+            attendance: Attendance::Interactive,
+            asks: AskKinds::default(),
+            ui: UiSupport::default(),
+            client: ClientInfo {
+                name: WORK.into(),
+                version: String::new(),
+                kind: ClientKind::Tui,
+            },
+        },
+        resume: None,
+        rebind: None,
+    };
+    host.subscribe(request).await.unwrap()
+}
+
+fn log_in(state: &Path, id: MakiId) -> PathBuf {
+    state.join(SESSIONS_DIR).join(format!("{id}.jsonl"))
+}
+
+/// What a disk holds as the power goes. A temp file or a folder in its place may
+/// come and go meanwhile.
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).into_iter().flatten().flatten() {
+        let (path, copy) = (entry.path(), to.join(entry.file_name()));
+        if path.is_dir() {
+            if path.extension().is_none() {
+                copy_dir(&path, &copy);
+            }
+        } else {
+            let _ = fs::copy(&path, &copy);
+        }
+    }
+}
+
+/// Cuts the log inside its last append, unless that was `flushed`. Returns
+/// whether the log ends in the middle of one, which it also does when the copy
+/// came as it was written.
+fn tear(log: &Path, flushed: &[u8], cut: Option<u16>) -> bool {
+    let Ok(bytes) = fs::read(log) else {
+        return false;
+    };
+    let ends_of_writes: Vec<usize> = lines(&bytes)
+        .filter(|line| bytes[line.clone()].starts_with(br#"{"t":"meta""#))
+        .map(|line| line.end)
+        .collect();
+    let was_torn = ends_of_writes.last() != Some(&bytes.len());
+    let least = if bytes.starts_with(flushed) {
+        flushed.len()
+    } else {
+        0
+    };
+    let before_last = ends_of_writes.iter().rev().nth(1).copied();
+    match (cut, before_last) {
+        (Some(cut), Some(start)) if !was_torn && start >= least => {
+            let at = start + usize::from(cut) % (bytes.len() - start);
+            fs::write(log, &bytes[..at]).unwrap();
+            at != start
+        }
+        _ => was_torn,
+    }
+}
+
+/// Each whole line with its end.
+fn lines(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    let mut start = 0;
+    iter::from_fn(move || {
+        let end = start + bytes[start..].iter().position(|&byte| byte == b'\n')? + 1;
+        Some(mem::replace(&mut start, end)..end)
+    })
+}
+
+/// Plays `steps`, then lets the session come to rest, close and open again.
+fn play(keep: Keep, steps: &[Step]) -> Checked {
+    TRACE.take();
+    WORKING.take();
+    HANDED.take();
+    BILLED.take();
+    NAMES.set(0);
+    let runtime = Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .event_interval(1)
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let mut world = World::new(keep).await;
+        for (at, step) in steps.iter().enumerate() {
+            trace(format!("{step:?}"));
+            let taken = world.take(step).await;
+            taken.map_err(|why| format!("step {at}, {step:?}: {why}"))?;
+        }
+        trace("settle".into());
+        world.settle().await;
+        world.save().await?;
+        world.check_settled()?;
+        world.restart().await
+    })
+}
+
+fn any_reply() -> impl Strategy<Value = Reply> {
+    let kind = prop_oneof![
+        4 => Just(Kind::Quick),
+        2 => Just(Kind::Held),
+        2 => Just(Kind::Moved),
+        2 => Just(Kind::Task),
+        2 => Just(Kind::MovedTask),
+    ];
+    prop_oneof![
+        4 => Just(Reply::Text),
+        1 => Just(Reply::Piece),
+        6 => vec(kind, 1..4).prop_map(Reply::Calls),
+        1 => Just(Reply::Refuse),
+    ]
+}
+
+fn any_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        8 => Just(Prompt),
+        2 => Just(Steer),
+        2 => Just(Compact),
+        2 => Just(Cancel),
+        1 => PICKS.prop_map(Remove),
+        3 => PICKS.prop_map(Rewind),
+        2 => PICKS.prop_map(Switch),
+        1 => any::<bool>().prop_map(Plan),
+        16 => any_reply().prop_map(Answer),
+        6 => PICKS.prop_map(EndWork),
+        12 => TASK_TURNS.prop_map(Turns),
+        6 => prop_oneof![SHORT_WAIT_MS, LONG_WAIT_MS].prop_map(Wait),
+        4 => Just(Save),
+        1 => Just(BlockDisk),
+        1 => Just(UnblockDisk),
+        2 => Just(Restart),
+        4 => option::of(any::<u16>()).prop_map(Crash),
+    ]
+}
+
+fn any_keep() -> impl Strategy<Value = Keep> {
+    weighted(0.4).prop_map(|is_tab| if is_tab { Keep::Tab } else { Keep::Headless })
+}
+
+fn number_from<T: FromStr>(var: &str) -> Option<T> {
+    env::var(var).ok()?.parse().ok()
+}
+
+#[test]
+fn a_crash_loses_nothing_that_was_flushed() {
+    let cases = number_from(CASES_VAR);
+    let drawn = cases.map_or(SEED, |_: u32| RandomState::new().build_hasher().finish());
+    let seed = number_from(SEED_VAR).unwrap_or(drawn);
+    let mut runner = TestRunner::new(Config {
+        cases: cases.unwrap_or(CASES),
+        max_shrink_iters: MAX_SHRINKS,
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(seed),
+        ..Config::default()
+    });
+    let steps = vec(any_step(), 1..=MAX_STEPS);
+    // The writer runs free, so a failure may not replay. This is its own trace.
+    let failed = RefCell::default();
+    let outcome = runner.run(&(any_keep(), steps), |(keep, steps)| {
+        play(keep, &steps).map_err(|why| {
+            failed.replace(traced());
+            TestCaseError::fail(why)
+        })
+    });
+    match outcome {
+        Ok(()) => {}
+        Err(TestError::Fail(why, (keep, steps))) => {
+            let trace = failed.into_inner();
+            panic!("{why}\nseed {seed}, replays as\nKeep::{keep:?}, &{steps:?}\n{trace}")
+        }
+        Err(TestError::Abort(why)) => panic!("{why}"),
+    }
+}
+
+/// What the test above found, shrunk.
+#[test_case(Keep::Headless, &[Prompt, Save, Crash(None)] ; "a_prompt_nobody_answered")]
+#[test_case(Keep::Headless, &[Prompt, Cancel, Save, Rewind(0), Answer(Reply::Refuse), Prompt] ; "a_rewind_to_nothing")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Save, Rewind(0), Answer(Reply::Refuse), Prompt, Restart] ; "a_rewind_to_nothing_and_a_restart")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::MovedTask])), Answer(Reply::Calls(vec![Kind::Quick])), Wait(17), Crash(Some(7380)), Prompt] ; "a_receipt_and_a_reply_cut_from_their_record")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Answer(Reply::Text), Turns(30), EndWork(0), Turns(30), Rewind(1), Turns(30), Prompt, Answer(Reply::Text), Save] ; "a_result_whose_call_was_cut_before_the_next_run")]
+#[test_case(Keep::Headless, &[Answer(Reply::Calls(vec![Kind::Quick])), Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Wait(1), Rewind(1), Wait(1), Crash(None)] ; "a_receipt_on_disk_whose_cut_was_not")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Answer(Reply::Text), Turns(30), EndWork(0), Turns(30), Prompt, Answer(Reply::Text), Turns(39), Rewind(4), Turns(30), Save, Prompt, Answer(Reply::Text), Turns(39), Save, Crash(None)] ; "an_answer_cut_from_its_receipt")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), Restart, Prompt, Answer(Reply::Text), Turns(30), Restart] ; "a_subagent_cut_at_the_close")]
+#[test_case(Keep::Tab, &[Prompt, Switch(1), Answer(Reply::Piece), Restart, Prompt, Answer(Reply::Text)] ; "a_turn_cut_on_the_model_before")]
+#[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Held, Kind::Moved])), Prompt, Save, Prompt, Wait(1), Crash(None), Prompt, Rewind(1), Rewind(0)] ; "a_lost_answer_whose_call_never_got_its_receipt")]
+fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
+    if let Err(why) = play(keep, steps) {
+        panic!("{why}\n{}", traced());
+    }
+}

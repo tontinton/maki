@@ -38,7 +38,7 @@ pub use call_scope::{AlreadyMoved, CallGuard, CallScope, MovedTrigger, SessionSt
 pub use cancel::{CancelHandle, CancelMap, CancelToken, CancelTrigger};
 pub use live_session::{
     AgentSeed, BackgroundNotice, CompactRequest, MailboxError, SessionMailbox, TaskLabel,
-    receipt_tag, result_notice,
+    owe_cut_answers, receipt_tag, result_notice,
 };
 pub use maki_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutputLines};
 pub use session_loop::{CutShort, TurnHost, run_turns};

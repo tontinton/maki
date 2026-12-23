@@ -8,6 +8,8 @@
 
 mod acks;
 mod attached;
+#[cfg(test)]
+mod crash;
 mod driver;
 mod log;
 mod ui;
@@ -22,11 +24,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use maki_agent::headless::{Connector, SessionSetup, batch_key};
-use maki_agent::session::{Resumed, StoredSession};
+use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, History, InputId, SessionDefaults, SessionEndReason,
-    cut_size,
+    cut_size, owe_cut_answers,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
@@ -38,14 +40,11 @@ use maki_protocol::{
     SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
-use maki_providers::{
-    LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig, TokenUsage as ProviderTokenUsage,
-    settle_session,
-};
+use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
-use maki_storage::sessions::{SessionClaim, SessionError, StoredThinking, StoredTokenUsage};
+use maki_storage::sessions::{SessionClaim, SessionError, StoredThinking};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
@@ -53,13 +52,14 @@ use tokio::task;
 use tokio::time::sleep_until;
 
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
+pub use self::driver::WRITER_DRAIN;
 use self::driver::{Carried, Driver, Opening, PendingCost};
 use self::log::{Ended, EndedLogs};
 use self::ui::CallHold;
 pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
-use crate::persist::StorageWriter;
+use crate::persist::{Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls};
 use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
 use crate::services::login::{HostLogins, Logins};
@@ -105,10 +105,6 @@ const BAD_THINKING: &str = "not a thinking setting";
 const NO_PLAN_FILE: &str = "plan mode names no plan file";
 /// A host draws no screen, so a write that failed is reported on stderr.
 const WRITE_WARNING_PREFIX: &str = "maki: ";
-/// Turns already recorded were priced when they ran. `always_fast` is a live
-/// config value, so reading it here would reprice what was paid at standard
-/// rates. New turns still honour it.
-const RESTORED_FAST: bool = false;
 /// Long enough to ride out a reconnect or a laptop lid, short enough that
 /// a client that never comes back hands its asks on.
 const DEFAULT_REBIND_GRACE: Duration = Duration::from_secs(5 * 60);
@@ -204,11 +200,10 @@ pub fn host_info(plugin_ui: bool, logins: Vec<LoginProvider>) -> HostInfo {
 }
 
 /// One session to set up. The host owns ids, claims and transcripts, and
-/// hands `resumed` and `claim` through for the setup to carry.
+/// hands `resumed` through for the setup to carry.
 pub struct SetupRequest {
     pub cwd: PathBuf,
     pub resumed: Resumed,
-    pub claim: SessionClaim,
     /// The client's own servers for this session, to start beside the
     /// project's, see [`crate::services::mcp::start`].
     pub mcp_servers: Vec<McpServerConfig>,
@@ -452,9 +447,11 @@ pub struct LocalHost {
     info: HostInfo,
     registry: Arc<Registry>,
     /// The writer every live session shares, so one writer holds every
-    /// session's rules. Weak, so the last session to end shuts it down, see
-    /// [`SessionRuntime::finish`], and the next one to open spawns another.
+    /// session's rules. Weak, so the last session to end shuts it down (its
+    /// driver's `save_last`), and the next one to open spawns another.
     writer: Mutex<Weak<StorageWriter>>,
+    /// Whose sessions these are, which says what they store.
+    keep: Keep,
     warn_tx: UnboundedSender<String>,
     logins: Option<HostLogins>,
 }
@@ -630,12 +627,13 @@ enum Request {
 
 /// A live session's history as its clients know it, each message under its
 /// id, and the model it runs on.
+#[derive(Clone)]
 struct Transcript {
     messages: Vec<Message>,
     /// What the last request measured, the context the clients see.
     context_size: u32,
     model: String,
-    /// The live session's own copy, see [`SessionRuntime::kept`].
+    /// The live session's own copy, see [`Recorder::session`].
     kept: Option<Arc<StoredSession>>,
 }
 
@@ -657,66 +655,35 @@ struct Launch {
     mcp_servers: Vec<McpServerConfig>,
 }
 
-/// What a stored session spent before this open, as it recorded it.
-struct Restored {
-    usage: ProviderTokenUsage,
-    by_model: HashMap<String, StoredTokenUsage>,
-    model: String,
-    context_size: Option<u32>,
-}
-
-impl Restored {
-    fn of(stored: &StoredSession) -> Self {
-        Self {
-            usage: stored.token_usage,
-            by_model: stored.usage_by_spec().clone(),
-            model: stored.model.clone(),
-            // A session that never measured its context stores 0.
-            context_size: Some(stored.meta.context_size).filter(|&size| size > 0),
-        }
-    }
-
-    /// Priced against the model the session recorded, not the one it runs
-    /// on now, which may cost ten times more or less. Only a session still
-    /// on its recorded model is priced at once. Any other waits for the
-    /// catalog, which the open does not, and stays unknown if no provider
-    /// serves its model any more.
-    fn carried(self, current: &Model) -> Carried {
-        let model = self.model.clone();
-        let usage = self.usage.into();
-        let context_size = self.context_size;
-        if model == current.spec() {
-            let cost = self.priced(current);
-            return Carried {
-                totals: SessionTotals {
-                    usage,
-                    cost,
-                    list_cost: cost,
-                },
-                model,
-                context_size,
-                pricing: None,
-            };
-        }
-        let pricing: PendingCost = Box::pin(async move {
-            let recorded = Model::from_spec_or_warm_catalog(&self.model).await.ok()?;
-            self.priced(&recorded)
-        });
-        Carried {
-            totals: SessionTotals {
-                usage,
-                ..SessionTotals::default()
-            },
-            model,
-            context_size,
-            pricing: Some(pricing),
-        }
-    }
-
-    /// Settling writes an estimate into entries that never recorded a cost,
-    /// so it settles a copy and keeps that estimate off disk.
-    fn priced(mut self, recorded: &Model) -> Option<f64> {
-        settle_session(&self.usage, &mut self.by_model, recorded, RESTORED_FAST)
+/// What `stored`, as its [`Recorder`] settled it, spent before this open. The
+/// `unpriced` rows wait for the catalog, which the open does not.
+fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
+    let rows = stored.usage_by_spec().values();
+    let cost = rows.filter_map(|row| row.cost).reduce(|a, b| a + b);
+    let fast = stored.meta.fast;
+    let pricing = (!unpriced.is_empty()).then(|| -> PendingCost {
+        Box::pin(async move {
+            let mut priced = Vec::new();
+            for (spec, usage) in unpriced {
+                let recorded = Model::from_spec_or_warm_catalog(&spec).await;
+                let cost = recorded
+                    .ok()
+                    .and_then(|model| model.list_cost(&usage, fast));
+                priced.extend(cost.map(|cost| (spec, cost)));
+            }
+            priced
+        })
+    });
+    Carried {
+        totals: SessionTotals {
+            usage: stored.token_usage.into(),
+            cost,
+            list_cost: cost,
+        },
+        model: stored.model.clone(),
+        // A session that never measured its context stores 0.
+        context_size: Some(stored.meta.context_size).filter(|&size| size > 0),
+        pricing,
     }
 }
 
@@ -750,6 +717,7 @@ impl LocalHost {
             params,
             registry,
             writer: Mutex::default(),
+            keep: Keep::Headless,
             warn_tx,
             logins,
         }
@@ -894,13 +862,15 @@ impl LocalHost {
         let mode = runnable_mode(config.mode)?;
         let session = SessionId(resumed.id.to_string());
         resumed.history = opened_history(mem::take(&mut resumed.history), resumed.id.id());
-        let stored = resumed.session.as_ref();
-        let title = stored.map(|stored| stored.title.clone());
+        let stored = resumed.session.clone();
+        let title = stored.as_ref().map(|stored| stored.title.clone());
         let history_cwd = stored
+            .as_ref()
             .map(|stored| PathBuf::from(&stored.cwd))
             .filter(|recorded| recorded.is_absolute());
-        let restored = stored.map(Restored::of);
-        let context_cap = stored.and_then(|stored| stored.meta.context_window);
+        let context_cap = stored
+            .as_ref()
+            .and_then(|stored| stored.meta.context_window);
         let history = resumed.history.clone();
         let mut setup = self
             .params
@@ -908,7 +878,6 @@ impl LocalHost {
             .setup(SetupRequest {
                 cwd: cwd.clone(),
                 resumed,
-                claim,
                 mcp_servers,
             })
             .await?;
@@ -924,7 +893,6 @@ impl LocalHost {
         }
         let mode = with_plan_file(mode, &self.params.storage)?;
         let start_mode = agent_mode(&mode)?;
-        let carried = restored.map(|restored| restored.carried(&setup.model));
         let project_answers = {
             let project = setup.project_config.clone();
             let cwd = cwd.clone();
@@ -947,18 +915,45 @@ impl LocalHost {
             setup.mcp_handle.as_ref(),
         )
         .await;
+        let model = setup.model.clone();
+        let (defaults, mcp) = (setup.defaults, setup.mcp_handle.clone());
+        let context_window = setup.model.context_window;
+        let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
+            setup,
+            policy,
+            mode: start_mode.clone(),
+            lua: self.params.lua.clone(),
+            connector: self.params.factory.connector(),
+        })
+        .await;
+        let writer = self.writer();
+        let is_stored = stored.is_some();
+        let (recorder, unpriced) = Recorder::open(Recording {
+            keep: self.keep,
+            claim,
+            stored,
+            cwd: cwd.clone(),
+            model: model.clone(),
+            transcript: Arc::clone(runtime.transcript()),
+            mailbox: runtime.mailbox().clone(),
+            permissions: Arc::clone(runtime.permissions()),
+            spend: runtime.spend().clone(),
+            writer: Arc::downgrade(&writer),
+        });
+        let settled = recorder.session().filter(|_| is_stored);
+        let carried = settled.map(|settled| carried(&settled, unpriced));
         let opening = Opening {
             session: session.clone(),
             cwd: cwd.clone(),
-            model: setup.model.spec(),
+            model: model.spec(),
             mode,
-            defaults: setup.defaults,
+            defaults,
             commands,
-            mcp: setup.mcp_handle.clone(),
+            mcp,
             storage: self.params.storage.clone(),
             history,
             title,
-            context_window: setup.model.context_window,
+            context_window,
             context_cap,
             carried,
             project_answers,
@@ -967,16 +962,9 @@ impl LocalHost {
             lua: self.params.lua.clone(),
             plugin_ui: self.params.plugin_ui.clone(),
             inputs_name_runs: false,
+            recorder,
+            writer: Some(writer),
         };
-        let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
-            setup,
-            policy,
-            mode: start_mode.clone(),
-            lua: self.params.lua.clone(),
-            connector: self.params.factory.connector(),
-            writer: self.writer(),
-        })
-        .await;
         // The spawn mode only reaches plugins. A background wake runs in the
         // agent's own mode, which only a switch sets.
         if matches!(start_mode, AgentMode::Plan(_)) {
@@ -1240,18 +1228,23 @@ impl SessionApi for LocalHost {
             })
             .await?;
         }
-        let reference = session_ref(&id)?;
+        let stored = session_ref(&id)?.id();
         let storage = self.params.storage.clone();
-        let deleted = blocking(move || {
-            let claim = SessionClaim::acquire(reference.id(), &storage)?;
-            StoredSession::delete(&claim, &storage)
-        })
-        .await?;
-        match deleted {
-            Ok(()) => Ok(()),
-            // A session closed before its first turn was never written.
-            Err(e) if live.is_some() && e.is_not_found() => Ok(()),
-            Err(e) => Err(storage_error(&id, &e)),
+        // Its first write may be the one that failed.
+        let existed = self.writer().owes(stored)
+            || blocking(move || StoredSession::exists(stored, &storage)).await?;
+        // Through the writer, which may still try a write that failed, and
+        // would bring the session back.
+        let (done, deleted) = oneshot::channel();
+        self.writer().delete(stored, None, move |result| {
+            let _ = done.send(result);
+        });
+        let deleted = deleted.await.map_err(|e| internal(&e))?;
+        deleted.map_err(|e| storage_error(&id, &e))?;
+        // A session closed before its first turn was never written.
+        match existed || live.is_some() {
+            true => Ok(()),
+            false => Err(not_found(&id)),
         }
     }
 
@@ -1299,7 +1292,7 @@ fn fork_stored(
     storage: &StateDir,
 ) -> Result<(StoredSession, SessionClaim, PathBuf), ApiError> {
     let source_id = session_ref(source)?.id();
-    let (base, mut messages, ran_in, measured) = match live {
+    let (mut base, mut messages, ran_in, measured) = match live {
         Some((transcript, ran_in)) => {
             let base = match transcript.kept {
                 Some(kept) => Arc::unwrap_or_clone(kept),
@@ -1327,6 +1320,18 @@ fn fork_stored(
     };
     let keep = cut_at(&messages, at, |message| message)?;
     let context_size = cut_size(&messages, keep, measured);
+    let kept: HashSet<String> = messages[..keep].iter().flat_map(tool_use_ids).collect();
+    // A live copy can be ahead of what its clients were told, and holds nothing
+    // of a stored one, whose messages are all here.
+    let gone: HashSet<String> = messages[keep..]
+        .iter()
+        .chain(base.messages())
+        .flat_map(tool_use_ids)
+        .filter(|call| !kept.contains(call))
+        .collect();
+    let (kept, cut) = messages.split_at(keep);
+    let told_or_not = Arc::clone(base.shared_messages());
+    owe_cut_answers(&mut base.meta, kept, cut.iter().chain(&*told_or_not));
     messages.truncate(keep);
     let cwd = cwd.unwrap_or(ran_in);
     let mut fork = base
@@ -1336,6 +1341,9 @@ fn fork_stored(
     // shorter copy would compact it on its first prompt.
     fork.meta.context_size = context_size;
     fork.replace_messages(messages);
+    if !gone.is_empty() {
+        remove_calls(&mut fork, &gone);
+    }
     fork.save(&claim, storage).map_err(|e| internal(&e))?;
     Ok((fork, claim, cwd))
 }
@@ -1585,6 +1593,7 @@ fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::iter;
     use std::path::Path;
     use std::slice;
@@ -1592,14 +1601,15 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::tools::ToolRegistry;
-    use maki_agent::{InputSource, InterruptSource, ToolOutput};
+    use maki_agent::{Cutter, InputSource, InterruptSource, TaskEnd, ToolOutput};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, ExcludedTools, MessageId,
         PermissionAnswer, PromptInput, Sequenced, SessionEvent, TokenUsage, ToolCall, ToolCallId,
         ToolStatus, UiEvent, UiSupport, WinId,
     };
-    use maki_providers::{ContentBlock, Role};
+    use maki_providers::{ContentBlock, Role, TaskAnswer, TaskSettled};
+    use maki_storage::sessions::{SESSIONS_DIR, StoredTokenUsage};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1623,6 +1633,11 @@ mod tests {
     const FUTURE_MODE: &str = "_sh.maki/from_a_newer_client";
     const OTHER_MODEL: &str = "scripted/recorded-model";
     const RESTORED_INPUT: u64 = 1234;
+    const RESTORED_COST: f64 = 0.5;
+    /// One the price table knows, and this host does not run.
+    const CURATED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const ONE_PRICE: &str = "a client and the file must agree on what the session cost";
+    const PANIC_STORED: &str = "an agent that panics must leave all it did on disk";
     const OVERTAKEN: &str = "a later command applied before an earlier one resolved";
     const ACK_TAKEN: &str = "a keystroke took the ack slot of its key";
     /// Real time, since the test that waits on it runs on an unpaused clock.
@@ -1643,6 +1658,10 @@ mod tests {
     const CUT_MISMEASURED: &str = "a cut that keeps the prompt must measure less than before";
     const RUN_NOT_CUT: &str = "a rewind must cut the open run before the history";
     const EMPTIED_KEPT: &str = "a rewind to nothing must take the session off disk";
+    const UNTOLD_CALL: &str = "toolu_untold";
+    const SUMMARIZED_CALL: &str = "toolu_summarized";
+    const ANSWERS_NO_CALL: &str = "a fork must be owed no answer to a call it never made";
+    const STAYS_DELETED: &str = "a deleted session must not come back with a write still owed";
     const QUEUED_WRITE_DELETED: &str = "the delete took what a prompt queued behind it stored";
     const END_UNREAD: &str = "a rebind after the end must read the rest of the log";
     const NOT_CAUGHT_UP: &str = "the stream ended before its catch-up";
@@ -1703,6 +1722,17 @@ maki.api.register_tool({
     const NOT_SEEN: &str = "the stream ended before the event the test waits for";
     const HUNG: &str = "the event the test waits for never came";
     const NOT_ONE_END: &str = "a moved call ends exactly once";
+    const PARTIAL: &str = "half a reply";
+    const ANSWER: &str = "the build is green";
+    const REFUSED: &str = "the model refused";
+    const CUT_NOTE_STORED: &str = "a run a stop cut short must leave its cut-off note on disk";
+    const SESSION_KEPT: &str = "a failed run must not take back a session already on disk";
+    const UNBORN_UNWRITTEN: &str = "a session no model answered must have no file";
+    const BORN_KEEPS_PROMPTS: &str =
+        "the first write must carry the prompt of the failed run before it";
+    /// The failed run's and the answered one's.
+    const PROMPTS_SENT: usize = 2;
+    const SAVED_AS_IT_GOES: &str = "a crash must not take a whole run";
     const JOINED_THE_CUT: &str = "a prompt posted behind a rewind joined the run it cuts";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
@@ -2331,34 +2361,26 @@ maki.api.register_tool({
         host.close(session).await.unwrap();
     }
 
-    /// The open never waits on the catalog: only a session still on the
-    /// model it recorded is priced at once. Any other opens unpriced, and
-    /// its price follows if the recorded model still resolves.
-    #[test_case(true ; "on_its_own_model")]
-    #[test_case(false ; "on_another_model")]
-    fn carried_spend_is_priced_at_once_only_on_its_own_model(same: bool) {
-        let current = ScriptedProvider::model();
-        let restored = Restored {
-            usage: ProviderTokenUsage {
-                input: RESTORED_INPUT,
-                ..ProviderTokenUsage::default()
-            },
-            by_model: HashMap::new(),
-            model: if same {
-                current.spec()
-            } else {
-                OTHER_MODEL.into()
-            },
-            context_size: None,
+    /// The open never waits on the catalog. What it could not price opens
+    /// unpriced, and its price follows if a provider still serves the model.
+    #[test_case(true ; "priced")]
+    #[test_case(false ; "unknown_until_the_catalog_is_warm")]
+    fn carried_spend_is_priced_at_once_only_where_it_can_be(is_priced: bool) {
+        let mut stored = StoredSession::new(OTHER_MODEL, REPLY);
+        stored.token_usage.input = RESTORED_INPUT;
+        let cost = is_priced.then_some(RESTORED_COST);
+        let row = stored.token_usage.billed(cost);
+        stored.usage_by_spec_mut().insert(OTHER_MODEL.into(), row);
+        let unpriced = match is_priced {
+            true => Vec::new(),
+            false => vec![(OTHER_MODEL.into(), stored.token_usage)],
         };
 
-        let carried = restored.carried(&current);
+        let carried = carried(&stored, unpriced);
 
-        assert_eq!(carried.pricing.is_none(), same);
+        assert_eq!(carried.pricing.is_none(), is_priced);
         assert_eq!(carried.totals.usage.input, RESTORED_INPUT);
-        if !same {
-            assert_eq!(carried.totals.cost, None);
-        }
+        assert_eq!(carried.totals.cost, cost);
     }
 
     /// Counts its setups, so a test sees an open that set nothing up.
@@ -2668,6 +2690,229 @@ maki.api.register_tool({
         assert!(fork.meta.context_size < KEPT_CONTEXT, "{FORK_MEASURED_ALL}");
     }
 
+    /// The copy's model holds no receipt for a call the cut left out, so nothing
+    /// may tell it that the result was lost. A live source can have moved a call
+    /// its clients were not told of yet. One from before a compaction is no
+    /// message's any more, and its model still waits.
+    #[test_case(false ; "stored")]
+    #[test_case(true ; "live")]
+    fn a_fork_is_owed_nothing_for_the_calls_it_left_out(is_live: bool) {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let result = Message {
+            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)],
+            ..Message::default()
+        };
+        let untold = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                UNTOLD_CALL,
+                GUARDED_CALL,
+                Value::Null,
+            )],
+            ..Message::default()
+        };
+        let mut messages = mid_call();
+        messages.push(named(ANSWERED, result));
+        let mut source = messages.clone();
+        source.push(named(UNTOLD_CALL, untold));
+        let mut stored = store(&storage, state.path(), source.clone());
+        stored.meta.pending_background = [GUARDED_CALL, UNTOLD_CALL, SUMMARIZED_CALL]
+            .map(str::to_owned)
+            .to_vec();
+        let live = is_live.then(|| {
+            let transcript = Transcript {
+                messages,
+                context_size: KEPT_CONTEXT,
+                model: OTHER_MODEL.into(),
+                kept: Some(Arc::new(stored.clone())),
+            };
+            (transcript, state.path().to_path_buf())
+        });
+        let source_claim = SessionClaim::acquire(stored.id, &storage).unwrap();
+        stored.save(&source_claim, &storage).unwrap();
+        let source = SessionId(stored.id.to_string());
+
+        for (at, owed) in [
+            (None, &[GUARDED_CALL, SUMMARIZED_CALL][..]),
+            (at(PROMPTED, CursorSide::After), &[SUMMARIZED_CALL]),
+        ] {
+            let claim = SessionClaim::fresh(&storage);
+            let live = live.clone();
+            let (fork, ..) =
+                fork_stored(&source, live, None, at.as_ref(), claim, &storage).unwrap();
+            assert_eq!(fork.meta.pending_background, owed, "{ANSWERS_NO_CALL}");
+        }
+    }
+
+    /// The copy keeps the receipt of a moved call and not its answer, which only
+    /// the source's model read. A live source can have it before its clients do.
+    #[test_case(false, false ; "stored")]
+    #[test_case(true, false ; "live")]
+    #[test_case(true, true ; "live_and_untold")]
+    fn a_fork_is_owed_the_answers_it_cut(is_live: bool, is_untold: bool) {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let receipt = Message {
+            receipts: vec![GUARDED_CALL.into()],
+            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)],
+            ..Message::default()
+        };
+        let answer = Message {
+            answers: Some(TaskAnswer::Settles(TaskSettled {
+                task: GUARDED_CALL.into(),
+                end: TaskEnd::Finished,
+            })),
+            ..Message::observation(REPLY.into())
+        };
+        let mut messages = mid_call();
+        messages.push(named(ANSWERED, receipt));
+        let told_untold = messages.clone();
+        messages.push(named(SECOND, answer));
+        let stored = store(&storage, state.path(), messages.clone());
+        let live = is_live.then(|| {
+            let transcript = Transcript {
+                messages: if is_untold { told_untold } else { messages },
+                context_size: KEPT_CONTEXT,
+                model: OTHER_MODEL.into(),
+                kept: Some(Arc::new(stored.clone())),
+            };
+            (transcript, state.path().to_path_buf())
+        });
+        let source = SessionId(stored.id.to_string());
+
+        for (at, owed) in [
+            (at(ANSWERED, CursorSide::After), &[GUARDED_CALL][..]),
+            (at(PROMPTED, CursorSide::After), &[]),
+        ] {
+            let claim = SessionClaim::fresh(&storage);
+            let live = live.clone();
+            let (fork, ..) =
+                fork_stored(&source, live, None, at.as_ref(), claim, &storage).unwrap();
+            assert_eq!(fork.meta.pending_background, owed, "{ANSWERS_NO_CALL}");
+        }
+    }
+
+    /// The panic goes on, but only once the last state is on disk. No end is
+    /// told, since the session did not end well.
+    #[test_case(false ; "left_alone")]
+    #[test_case(true ; "closed_meanwhile")]
+    #[tokio::test]
+    async fn an_agent_that_panics_loses_nothing_it_did(is_closed: bool) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let script = vec![Turn::Text(REPLY), Turn::Panic(REFUSED)];
+        let host = scripted_host(script, &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_run_end(&mut subscription).await;
+        send(&host, &subscription, SECOND, prompt()).await;
+        if is_closed {
+            assert_eq!(host.close(session.clone()).await, Err(ended(&session)));
+        }
+        let mut has_ended = false;
+        while let Some(told) = subscription.events.next().await {
+            has_ended |= matches!(told.event, SessionEvent::SessionEnded { .. });
+        }
+
+        assert!(!has_ended, "{PANIC_STORED}");
+        let stored = load(&state, &session).expect(PANIC_STORED);
+        let last = stored.messages().last().unwrap().message_id.as_deref();
+        assert_eq!(last, Some(SECOND), "{PANIC_STORED}");
+    }
+
+    /// What a client is told a session cost is what its file will say, on
+    /// whichever model it goes on.
+    #[test_case(false ; "with_no_row")]
+    #[test_case(true ; "with_a_row_for_a_part")]
+    #[tokio::test]
+    async fn a_resume_on_another_model_tells_what_the_file_says(has_row: bool) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let mut stored = StoredSession::new(CURATED_MODEL, &cwd.path().to_string_lossy());
+        stored.push_message(Message::user(REPLY.into()));
+        stored.meta.fast = true;
+        stored.token_usage.input = RESTORED_INPUT;
+        if has_row {
+            let (provider, model) = CURATED_MODEL.split_once('/').unwrap();
+            let part = StoredTokenUsage {
+                input: RESTORED_INPUT / 2,
+                cost: Some(RESTORED_COST),
+                ..StoredTokenUsage::default()
+            };
+            stored.add_model_usage(model, provider, part);
+        }
+        let claim = SessionClaim::acquire(stored.id, &storage).unwrap();
+        stored.save(&claim, &storage).unwrap();
+        drop(claim);
+        let host = scripted_host(vec![Turn::Text(REPLY)], &state);
+
+        let session = resume(&host, &stored).await;
+        let mut subscription = attach(&host, &session, interactive()).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        send(&host, &subscription, SECOND, Command::EndInput).await;
+        let mut told = None;
+        while let Some(event) = subscription.events.next().await {
+            if let SessionEvent::Usage { totals, .. } = event.event {
+                told = totals.cost;
+            }
+        }
+
+        let stored = load(&state, &session).unwrap();
+        let row = stored.usage_by_spec()[CURATED_MODEL];
+        assert_eq!(row.input, RESTORED_INPUT, "{ONE_PRICE}");
+        assert!(row.cost.is_some_and(|cost| cost > 0.0), "{ONE_PRICE}");
+        assert_eq!(told, row.cost, "{ONE_PRICE}");
+    }
+
+    /// Nothing of it is on disk yet, but the user saw it.
+    #[tokio::test]
+    async fn a_delete_finds_a_session_whose_first_write_is_owed() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(vec![Turn::Text(REPLY)], &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        let _open = subscribed(&host, &cwd).await;
+        let blocker = state.path().join(SESSIONS_DIR);
+        fs::create_dir_all(blocker.join(format!("{session}.jsonl.tmp"))).unwrap();
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_run_end(&mut subscription).await;
+        host.close(session.clone()).await.unwrap();
+
+        assert_eq!(host.delete(session.clone()).await, Ok(()));
+        assert_eq!(host.delete(session.clone()).await, Err(not_found(&session)));
+    }
+
+    /// A write that failed is still tried again after its session closed, which
+    /// would bring back what the user deleted. It also holds the claim the
+    /// delete needs.
+    #[tokio::test]
+    async fn a_delete_takes_a_write_still_owed() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(vec![Turn::Text(REPLY), Turn::Text(REPLY)], &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        // Keeps the writer up once the other one ended.
+        let _open = subscribed(&host, &cwd).await;
+        let blocker = state.path().join(SESSIONS_DIR);
+        let blocker = blocker.join(format!("{session}.jsonl.tmp"));
+        fs::create_dir_all(&blocker).unwrap();
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_run_end(&mut subscription).await;
+
+        assert_eq!(
+            host.delete(session.clone()).await,
+            Ok(()),
+            "{STAYS_DELETED}"
+        );
+        fs::remove_dir(&blocker).unwrap();
+        assert!(host.writer().flush().await.is_empty(), "{STAYS_DELETED}");
+        assert!(load(&state, &session).is_err(), "{STAYS_DELETED}");
+        let never = SessionId(mint());
+        assert_eq!(host.delete(never.clone()).await, Err(not_found(&never)));
+    }
+
     /// The cut the client sees ends a rewind, names the client that asked,
     /// and the context it left follows it. One that keeps the prompt takes
     /// off what it dropped, and one that empties the session measures, and
@@ -2900,6 +3145,135 @@ maki.api.register_tool({
             }
         }
         panic!("{NOT_CUT}");
+    }
+
+    async fn streaming(subscription: &mut Subscription) {
+        events_until(subscription, |event| {
+            matches!(event.event, SessionEvent::MessageChunk { .. })
+        })
+        .await;
+    }
+
+    fn cancel_all() -> Command {
+        Command::Cancel {
+            target: CancelTarget::All,
+        }
+    }
+
+    fn load(state: &TempDir, session: &SessionId) -> Result<StoredSession, SessionError> {
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        StoredSession::load(session_ref(session).unwrap().id(), &storage)
+    }
+
+    fn prompts(stored: &StoredSession) -> usize {
+        let prompts = stored.messages().iter();
+        prompts
+            .filter(|message| message.user_text() == Some(REPLY))
+            .count()
+    }
+
+    /// A cancel while the model streams, then a close: the run adds its
+    /// cut-off note only as it hears the cancel, and the session's last
+    /// checkpoint, flushed before the close is answered, still puts it on disk.
+    #[tokio::test]
+    async fn a_run_cut_short_leaves_its_cut_off_note_on_disk() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(vec![Turn::Stall(PARTIAL)], &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        streaming(&mut subscription).await;
+
+        send(&host, &subscription, SECOND, cancel_all()).await;
+        host.close(session.clone()).await.unwrap();
+
+        let stored = load(&state, &session).expect(CUT_NOTE_STORED);
+        // The cancel marker follows the cut reply, so the reply is not last.
+        let reply = stored
+            .messages()
+            .iter()
+            .rfind(|message| message.role == Role::Assistant)
+            .expect(CUT_NOTE_STORED);
+        let text = reply.first_text_content().expect(CUT_NOTE_STORED);
+        assert_eq!(
+            text,
+            format!("{PARTIAL}\n\n{}", Cutter::User.cut_reply_note()),
+            "{CUT_NOTE_STORED}"
+        );
+    }
+
+    /// A cancel before the model's first token leaves the prompt and the
+    /// cancel marker, no answer, and that reaches disk: only a failed run
+    /// leaves a new session unborn. A run that fails after it keeps it.
+    #[tokio::test]
+    async fn a_failed_run_after_a_cancelled_one_keeps_the_session() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        // An empty delta: the request is out, and the cancel lands before its
+        // first token.
+        let script = vec![Turn::Stall(""), Turn::Refuse(REFUSED)];
+        let host = scripted_host(script, &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        streaming(&mut subscription).await;
+
+        send(&host, &subscription, SECOND, cancel_all()).await;
+        next_run_end(&mut subscription).await;
+        send(&host, &subscription, THIRD, prompt()).await;
+        next_run_end(&mut subscription).await;
+        host.close(session.clone()).await.unwrap();
+
+        let stored = load(&state, &session).expect(SESSION_KEPT);
+        assert!(prompts(&stored) > 0, "{SESSION_KEPT}");
+    }
+
+    /// A new session gets no file until a model answered. The failed run's
+    /// prompt stays in the history meanwhile, so the model sees it again,
+    /// and the first write carries it along with the answered one.
+    #[tokio::test]
+    async fn a_failed_first_run_writes_nothing_and_the_first_answer_stores_its_prompt() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let script = vec![Turn::Refuse(REFUSED), Turn::Text(ANSWER)];
+        let host = scripted_host(script, &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_run_end(&mut subscription).await;
+        host.writer().flush().await;
+        assert!(load(&state, &session).is_err(), "{UNBORN_UNWRITTEN}");
+
+        send(&host, &subscription, SECOND, prompt()).await;
+        send(&host, &subscription, THIRD, Command::EndInput).await;
+        while subscription.events.next().await.is_some() {}
+
+        let stored = load(&state, &session).expect(BORN_KEEPS_PROMPTS);
+        assert_eq!(prompts(&stored), PROMPTS_SENT, "{BORN_KEEPS_PROMPTS}");
+        let reply = stored
+            .messages()
+            .last()
+            .and_then(Message::first_text_content);
+        assert_eq!(reply, Some(ANSWER), "{BORN_KEEPS_PROMPTS}");
+    }
+
+    /// The run waits on a question for as long as it likes, and all it did
+    /// until then is on disk without another event.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_run_is_on_disk_as_it_goes() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(guarded_then_reply(), &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_ask(&mut subscription).await;
+
+        time::sleep(GRACE_MARGIN * 2).await;
+        host.writer().flush().await;
+
+        let stored = load(&state, &session).expect(SAVED_AS_IT_GOES);
+        let calls = stored.messages().iter().flat_map(tool_use_ids);
+        assert_eq!(calls.collect::<Vec<_>>(), [GUARDED_CALL]);
+        assert!(!stored.usage_by_spec().is_empty(), "{SAVED_AS_IT_GOES}");
+        host.close(session).await.unwrap();
     }
 
     /// The prompt makes the session write itself to storage.

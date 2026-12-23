@@ -87,7 +87,7 @@ pub fn asking_trust_host(provider: ScriptedProvider, storage: StateDir, cwd: &Pa
 /// the session only. Its model policy refuses [`EXCLUDED_MODEL`], and it
 /// signs in through [`ScriptedLogins`].
 pub struct ScriptedStack {
-    provider: ScriptedProvider,
+    connector: Arc<dyn Connector>,
     registry: Arc<ToolRegistry>,
     model_policy: Arc<ModelPolicy>,
     /// Set for a worker that asks for its folder's trust, with the store
@@ -101,10 +101,10 @@ impl ScriptedStack {
     }
 
     /// Runs the tools of `registry`, like a plugin host's, not the suite's.
-    pub fn with_registry(provider: ScriptedProvider, registry: Arc<ToolRegistry>) -> Self {
+    pub fn with_registry(connector: impl Connector + 'static, registry: Arc<ToolRegistry>) -> Self {
         let policy = ModelPolicy::new(&[], &[EXCLUDED_MODEL.into()]).expect(INVALID_POLICY);
         Self {
-            provider,
+            connector: Arc::new(connector),
             registry,
             model_policy: Arc::new(policy),
             ask_trust: None,
@@ -118,7 +118,6 @@ impl SessionFactory for ScriptedStack {
         let SetupRequest {
             cwd,
             resumed,
-            claim,
             mcp_servers: _,
         } = request;
         let project_config =
@@ -132,7 +131,6 @@ impl SessionFactory for ScriptedStack {
             mcp_handle: None,
             initial_wd: cwd,
             resumed,
-            claim,
             yolo: false,
             host_prompt: HostPrompt::default(),
             defaults: SessionDefaults::default(),
@@ -149,7 +147,7 @@ impl SessionFactory for ScriptedStack {
     }
 
     fn connector(&self) -> Option<Arc<dyn Connector>> {
-        Some(Arc::new(self.provider.clone()))
+        Some(Arc::clone(&self.connector))
     }
 
     fn logins(&self) -> Option<Arc<dyn Logins>> {

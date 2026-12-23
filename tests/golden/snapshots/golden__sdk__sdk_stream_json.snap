@@ -748,7 +748,26 @@ exit code: Some(0)
     }
   ],
   "subagent_messages": [],
-  "tool_outputs": {},
+  "tool_outputs": {
+    "toolu_asked": {
+      "t": "out",
+      "id": "toolu_asked",
+      "d": {
+        "Plain": {
+          "text": "asked"
+        }
+      }
+    },
+    "toolu_bypassed": {
+      "t": "out",
+      "id": "toolu_bypassed",
+      "d": {
+        "Plain": {
+          "text": "bypassed"
+        }
+      }
+    }
+  },
   "meta": {
     "t": "meta",
     "title": "Run echo asked",
@@ -759,6 +778,22 @@ exit code: Some(0)
       "cache_read_input_tokens": 0
     },
     "updated_at": "[updated_at]",
+    "usage_by_spec": {
+      "anthropic/claude-haiku-4-5": {
+        "input": 240,
+        "output": 60,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "cost": 0.00054
+      },
+      "anthropic/claude-sonnet-4-5": {
+        "input": 240,
+        "output": 60,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "cost": 0.00162
+      }
+    },
     "mode": "build",
     "plan_path": null,
     "plan_written": false,

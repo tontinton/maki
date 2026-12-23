@@ -1118,7 +1118,7 @@ clients, subscriptions, ordering and backpressure from the native frontend and
 - **Worker crash.** A worker that dies fails its calls in flight with an error naming
   its folder, from its exit status and stderr tail. Its sessions list as `Unreachable`
   (decision 20) until the next subscribe or open resumes them in a new worker, with
-  the policy and MCP servers they opened with.
+  the policy and MCP servers they opened with. They hold what decision 36 had written.
 - **Forks.** A fork runs in its target folder's worker, which forks from storage when
   the source is live in another folder's worker, so a fork always runs on its own
   folder's stack.
@@ -1685,3 +1685,72 @@ waiting for the next prompt.
   `_sh.maki/task_forgotten`, and `writers` in `_sh.maki/draft`. A plain client gets none of them.
   The commands have no extension method, since no host does them. `set_draft_writers` is one more
   key in the agent's capability `_meta`, like any host feature.
+
+## 36. A host saves a session as it goes
+
+**Decision.** A host has one `Recorder` per session it owns. It takes in every agent event
+before the fold does, and after each step of the driver it hands the writer a snapshot when
+something changed. The first one goes out as soon as the disk had its rest and the next ones
+1 s apart. The end of a run and the close of a session wait for neither.
+
+After each flush the writer lets the disk rest for 10 times as long as its writes took, at
+most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest.
+
+The file has no new record, field or format version. Files of older builds load, and those
+builds open ours.
+
+**Why.** A hosted session was saved when a run ended, so a crash lost the whole run. Nothing
+saved the tool outputs, the subagents or the cost by model, so a `-p` session looked empty in
+a tab.
+
+**Consequences.**
+- **A crash loses** what came after the last write that reached the disk: about the last
+  second, or the rest of a slow disk if that is longer. An agent that panics loses nothing,
+  since its session is stored before the panic goes on.
+- **Each write is an fsync**, and every 512 of them rewrite the whole file. That is why a host
+  nobody watches writes once a second and not every frame.
+- **The transcript is copied**, by the agent and not by the recorder. `History::change` copies
+  the list on a push while a reader holds the published one, and the recorder does. Messages
+  behind an `Arc` each would end that.
+- **`Keep::Headless`** is every session a host opens today. It gets its file with the first
+  answer of a model. Its queue, draft, rules, yolo and plan stay as they were loaded, since a
+  host that never loaded them would wipe them. Its mode, thinking and model are those the last
+  run that got going ran under.
+- **`Keep::Tab`** is written from the first message on, with its queue, rules and yolo, and
+  16 ms after the last write at the earliest, or 1 s when only the session's meta moved. A
+  prompt a run took counts as queued until the transcript has its `message_id`, so each write
+  holds it once. No session uses it yet, and the TUI's cannot: the draft, the plan, a title or
+  a folder the user sets and the final outputs of moved calls are not recorded.
+- **Cost by model** adds up to the session's bill in every write, since both come from the same
+  events. A turn that is cut as the session closes has no event, so the close bills it to the
+  session's model. What an older build billed and put in no row goes to the model the file
+  names, at today's list price, once, as the session opens. Clients are told the same.
+- **One writer.** The recorder holds the session's claim. `Recorder::take` hands both back and
+  seals it, and a sealed one never writes, however late it is asked. A session whose frontend
+  still saves it has one that is sealed from the start.
+- **A rewind** cuts the outputs and subagents of the calls it drops, and what those calls
+  still say later is not stored. The model is owed no answer to them any more. An answer it
+  cuts without its receipt goes back to the mailbox. It wakes nobody, and the next run reads it
+  again. A fork that leaves turns out drops all of that too, but tells its model that such an
+  answer is lost.
+- **A result on its way** to the model stays owed in the file until the transcript has it, so
+  a crash in between tells the model that it was lost.
+- **A write cut short** by a crash keeps its whole records and loses the meta behind them.
+  Loading the file settles what the last meta could not know: a receipt found behind it is
+  owed, one answered there is not, and a prompt found there leaves the queue. The queue has no
+  message ids, so a prompt goes by its text. The session list takes title and time from the
+  last meta that is whole, or the time from the file.
+- **A disk that fails** loses nothing in memory. The write is tried again after 1 s, then after
+  twice as long each time up to 30 s, or with the next thing the session has to save. Other
+  sessions do not wait for it. The warning comes once. A log due for a rewrite that does not fit
+  goes on with appends.
+- **A session that ends** waits at most 30 s for its last write, and is named on stderr if that
+  is still owed. Only that end waits. `maki serve` and `maki acp` give a worker 10 s more than
+  that before they kill it.
+- **A file that is gone** or was replaced under an open session is written in full with the
+  next write. A file of another process in its place goes to the archive first. A delete
+  through the host or the CLI takes the session's claim, so it cannot happen under a writer.
+  Where the filesystem has no locks it can, and the writer then leaves the session deleted and
+  reports the write as failed.
+- **Files are private.** Each rewrite gives a session file mode 0600, whatever it had before. A
+  directory maki makes for it has 0700, and one that is there keeps its mode.

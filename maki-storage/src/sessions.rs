@@ -3,13 +3,16 @@
 //! Each session is stored as `{uuid}.jsonl`, one JSON record per line. The format is
 //! crash-safe: on load, any trailing run of unparseable lines is discarded (a partial
 //! flush may corrupt multiple trailing records). `SessionLog` tracks cursor state to
-//! enable O(delta) incremental saves.
+//! enable O(delta) incremental saves. The files hold transcripts and tool output, so
+//! only their owner can read them.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::str::FromStr;
@@ -28,7 +31,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::lock::{Lock, LockError};
-use crate::{StateDir, StorageError, atomic_write, now_epoch, plans};
+use crate::{
+    StateDir, StorageError, atomic_write, blocking, create_private_dirs, make_private, now_epoch,
+    plans, private_file,
+};
 
 const SESSION_VERSION: u32 = 1;
 /// 3: messages write `kind` as a bare tag with `facts` beside it, records a
@@ -53,9 +59,11 @@ const DEFAULT_TITLE: &str = "New session";
 const MAX_TITLE_LEN: usize = 60;
 const EPOCH_CHANGED: &str = "messages were rewritten";
 const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
+const FILE_REPLACED: &str = "file is gone or another took its place";
 const CURSOR_AHEAD: &str = "cursor ahead of session";
 const FRAME_DROPPED: &str = "frame was dropped";
 const LOG_BLOATED: &str = "too many stale meta records";
+const MS_PER_SECOND: u64 = 1000;
 /// Every append leaves a whole meta record behind and only the last one is ever
 /// read. Past this many, the log is rewritten and they all go away at once.
 const MAX_APPENDS: usize = 512;
@@ -74,6 +82,7 @@ pub const DATA_DIR: &str = "data";
 const LOCKS_DIR: &str = "locks";
 /// A `msg` line starts with this. Matching the prefix beats parsing the log.
 const MSG_PREFIX: &[u8] = br#"{"t":"msg""#;
+const META_PREFIX: &[u8] = br#"{"t":"meta""#;
 /// The two thinking modes that are neither an effort level nor a token count.
 /// `Display`, `parse_setting` and the provider's thinking picker all spell
 /// them from here, so every surface offers exactly the strings the parser accepts.
@@ -217,7 +226,7 @@ impl SessionClaim {
         Self::from_lock(
             id,
             dir,
-            Lock::acquire_retrying(&lock_path(dir, id)),
+            Lock::acquire_retrying(&claimable(dir, id)),
             ClaimOrigin::Existing,
         )
     }
@@ -226,10 +235,11 @@ impl SessionClaim {
     /// sleeping thread.
     pub async fn acquire_async(id: MakiId, dir: &StateDir) -> Result<Self, SessionError> {
         let sessions_dir = dir.path().join(SESSIONS_DIR);
-        tokio::fs::create_dir_all(&sessions_dir)
+        let dir = sessions_dir.clone();
+        let path = blocking(move || create_private_dirs(&dir).map(|()| claimable(&dir, id)))
             .await
             .map_err(StorageError::from)?;
-        let lock = Lock::acquire_retrying_async(lock_path(&sessions_dir, id)).await;
+        let lock = Lock::acquire_retrying_async(path).await;
         Self::from_lock(id, &sessions_dir, lock, ClaimOrigin::Existing)
     }
 
@@ -265,7 +275,7 @@ impl SessionClaim {
     pub fn fresh(dir: &StateDir) -> Self {
         let id = MakiId::generate();
         let sessions_dir = dir.path().join(SESSIONS_DIR);
-        let lock = Lock::acquire(&lock_path(&sessions_dir, id));
+        let lock = Lock::acquire(&claimable(&sessions_dir, id));
         Self::from_lock(id, &sessions_dir, lock, ClaimOrigin::Fresh).unwrap_or_else(|e| {
             warn!(error = %e, session_id = %id, "fresh session left unprotected");
             Self::new(id, sessions_dir, None, ClaimOrigin::Fresh)
@@ -276,12 +286,17 @@ impl SessionClaim {
     /// never waits and never takes the claim, so a reader asking is never
     /// slowed down and never gets in a writer's way.
     pub fn is_held(id: MakiId, dir: &StateDir) -> bool {
-        let path = lock_path(&dir.path().join(SESSIONS_DIR), id);
+        let path = claimable(&dir.path().join(SESSIONS_DIR), id);
         matches!(Lock::acquire_shared(&path), Err(LockError::Held { .. }))
     }
 
     pub fn id(&self) -> MakiId {
         self.0.id
+    }
+
+    /// Whether anyone but the caller holds the claim too.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
     }
 
     /// Writes `session` the cheapest sound way: an append while the cursor this
@@ -292,18 +307,40 @@ impl SessionClaim {
         U: Serialize,
         T: Serialize,
     {
+        self.allows(session.id)?;
         let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut diverged = None;
         if let Some(log) = cursor.as_mut() {
+            // Without a lock another process can delete the session while this
+            // one has it open, and what was deleted must not come back.
+            if self.0.lock.is_none() && !log.path.exists() {
+                return Err(StorageError::NotFound(self.0.id.to_string()).into());
+            }
             // A failed append rolls the file back to the last full record, so
             // the cursor still fits. Keeping it saves a second full write, the
-            // last thing a failing disk needs. Only divergence makes it stale.
+            // last thing a failing disk needs.
             match log.append(self, session) {
-                Err(SessionError::LogDiverged { .. }) => {}
+                Err(SessionError::LogDiverged { reason }) => diverged = Some(reason),
                 appended => return appended,
             }
         }
+        let is_replaced = cursor.as_ref().is_some_and(SessionLog::is_replaced);
+        let written = SessionLog::write_canonical(&self.0.dir, self, session, is_replaced);
+        let log = match (written, cursor.as_mut()) {
+            (Ok(log), _) => log,
+            // A full disk can still have room for an append. The next rewrite
+            // is tried as many appends later.
+            (Err(_), Some(log)) if diverged == Some(LOG_BLOATED) => {
+                log.appends = 0;
+                return log.append(self, session);
+            }
+            // The old cursor stays, since it tells our file from another's.
+            (Err(e), _) => return Err(e),
+        };
+        // It is void now, whatever becomes of the index.
         *cursor = None;
-        *cursor = Some(SessionLog::rewrite_claimed(&self.0.dir, self, session)?);
+        update_cwd_index(&self.0.dir, &session.cwd, session.id)?;
+        *cursor = Some(log);
         Ok(())
     }
 
@@ -366,6 +403,14 @@ fn locks_dir(dir: &Path) -> PathBuf {
 
 fn lock_path(dir: &Path, id: MakiId) -> PathBuf {
     locks_dir(dir).join(id.to_string())
+}
+
+/// [`lock_path`] for whoever takes the lock. A claim is often the first to need
+/// the sessions dir, so it makes it, for the owner alone. If that fails, taking
+/// the lock says why.
+fn claimable(dir: &Path, id: MakiId) -> PathBuf {
+    let _ = create_private_dirs(&locks_dir(dir));
+    lock_path(dir, id)
 }
 
 /// One live owner per session: whoever holds the claim writes its pid into
@@ -821,8 +866,31 @@ pub struct StoredSubagent {
     pub ended_at: Option<u64>,
 }
 
+/// What the log reads out of a message it otherwise only stores.
 pub trait TitleSource {
     fn first_user_text(&self) -> Option<&str>;
+
+    /// The calls it holds a background receipt for, see
+    /// [`SessionMeta::pending_background`].
+    fn receipts(&self) -> &[String] {
+        &[]
+    }
+
+    /// The call whose receipt it settles.
+    fn settled_call(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Whether `history` answers its last receipt for the call `id`. Older sessions
+/// can hold an id twice.
+pub fn is_answered<M: TitleSource>(history: &[M], id: &str) -> bool {
+    let answers = |message: &M| message.settled_call() == Some(id);
+    history
+        .iter()
+        .rev()
+        .find(|message| answers(message) || message.receipts().iter().any(|receipt| receipt == id))
+        .is_some_and(answers)
 }
 
 /// A pasted code block bakes `\n` into a title and skews width-based padding
@@ -840,6 +908,18 @@ pub fn normalize_title(title: &str) -> String {
 
 pub fn generate_title<M: TitleSource>(messages: &[M]) -> String {
     title_from(messages.iter().find_map(|m| m.first_user_text()))
+}
+
+/// The title a session called `title` takes from its messages, `None` for one
+/// that has a title of its own. `typed` stands in for the first message's text,
+/// which may hold a layer's rewrite of what the user typed.
+pub fn derived_title<M: TitleSource>(
+    title: &str,
+    typed: Option<&str>,
+    messages: &[M],
+) -> Option<String> {
+    (title == DEFAULT_TITLE)
+        .then(|| title_from(typed.or_else(|| messages.iter().find_map(|m| m.first_user_text()))))
 }
 
 fn title_from(text: Option<&str>) -> String {
@@ -905,6 +985,7 @@ enum LogRecord<M, U, T> {
 
 pub struct SessionLog {
     session_id: MakiId,
+    path: PathBuf,
     file: File,
     /// The session's `(epoch, rewrites)` at the last write. Appending is
     /// sound only while both stay the same.
@@ -933,17 +1014,24 @@ fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, us
 /// deleted: the turns compaction drops are history too. Its own path is
 /// untouched until the rename, so [`SessionLog::rewrite`] keeps its
 /// crash-safety promise.
-fn archive_if_dropping<M, U, T>(dir: &Path, session: &Session<M, U, T>)
+///
+/// A file that `is_replaced` came from another process, so it is parked
+/// whatever it holds.
+fn archive_if_dropping<M, U, T>(dir: &Path, session: &Session<M, U, T>, is_replaced: bool)
 where
     M: Serialize + DeserializeOwned,
 {
     let path = jsonl_path(dir, session.id);
-    if !log_holds_dropped_messages(&path, &session.messages) {
+    let sealed_by = if is_replaced {
+        SealedBy::Unknown
+    } else if log_holds_dropped_messages(&path, &session.messages) {
+        session.sealed_by
+    } else {
         return;
-    }
+    };
 
     let archive_dir = dir.join(ARCHIVE_DIR).join(session.id.to_string());
-    if let Err(e) = fs::create_dir_all(&archive_dir) {
+    if let Err(e) = create_private_dirs(&archive_dir) {
         warn!(error = %e, session_id = %session.id, "cannot create session archive dir");
         return;
     }
@@ -961,11 +1049,11 @@ where
     // entry is not durable by then, a crash frees the only inode holding the
     // dropped turns, which is the loss this whole function exists to prevent.
     crate::sync_parent_dir(&archive_path);
-    write_archive_meta(&archive_path, session.sealed_by, session.updated_at);
+    write_archive_meta(&archive_path, sealed_by, session.updated_at);
     info!(
         session_id = %session.id,
         new_msgs = session.messages.len(),
-        sealed_by = session.sealed_by.as_str(),
+        sealed_by = sealed_by.as_str(),
         archive = %archive_path.display(),
         "archived session log before dropping rewrite"
     );
@@ -1057,6 +1145,8 @@ fn link_archive(from: &Path, to: &Path) -> Result<(), std::io::Error> {
             let _ = fs::remove_file(to);
         })?;
     }
+    // Both ways keep the mode an older build gave the log.
+    make_private(to);
     Ok(())
 }
 
@@ -1159,7 +1249,7 @@ fn read_archive_meta(archive: &Path) -> ArchiveMeta {
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_else(|| ArchiveMeta {
             sealed_by: SealedBy::Unknown,
-            sealed_at: file_signature(archive).map_or(0, |(_, mtime_ms)| mtime_ms / 1000),
+            sealed_at: file_signature(archive).map_or(0, |(_, mtime_ms)| mtime_ms / MS_PER_SECOND),
         })
 }
 
@@ -1204,60 +1294,49 @@ impl SessionLog {
         T: Serialize,
     {
         claim.forget_cursor();
-        Self::rewrite_claimed(dir, claim, session)
-    }
-
-    /// [`Self::rewrite`] for [`SessionClaim::persist`], which holds the cursor
-    /// it is about to replace.
-    fn rewrite_claimed<M, U, T>(
-        dir: &Path,
-        claim: &SessionClaim,
-        session: &Session<M, U, T>,
-    ) -> Result<Self, SessionError>
-    where
-        M: Serialize + DeserializeOwned,
-        U: Serialize,
-        T: Serialize,
-    {
         claim.allows(session.id)?;
-        let log = Self::write_canonical(dir, session)?;
+        let log = Self::write_canonical(dir, claim, session, false)?;
         update_cwd_index(dir, &session.cwd, session.id)?;
         Ok(log)
     }
 
     /// [`Self::rewrite`] without claiming the cwd index: migrating a legacy
-    /// file on load must not make that session the cwd's latest. Private, so a
-    /// claim is the only way in.
+    /// file on load must not make that session the cwd's latest. When it fails,
+    /// the file it was to replace is still there.
     fn write_canonical<M, U, T>(
         dir: &Path,
+        claim: &SessionClaim,
         session: &Session<M, U, T>,
+        is_replaced: bool,
     ) -> Result<Self, SessionError>
     where
         M: Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
-        fs::create_dir_all(dir).map_err(StorageError::from)?;
+        create_private_dirs(dir).map_err(StorageError::from)?;
         let path = jsonl_path(dir, session.id);
-        let tmp = path.with_extension("jsonl.tmp");
+        let tmp = temp_path(&path);
 
-        let mut tmp_file = File::create(&tmp).map_err(StorageError::from)?;
-        write_full_session(&mut tmp_file, session)?;
-        tmp_file.sync_data().map_err(StorageError::from)?;
-        // Last thing before the rename: only a write that lands may archive
-        // the log it replaces.
-        archive_if_dropping(dir, session);
-        fs::rename(&tmp, &path).map_err(StorageError::from)?;
+        let mut tmp_file = private_file(&tmp).map_err(StorageError::from)?;
+        let file = write_full_session(&mut tmp_file, session)
+            .and_then(|()| {
+                // Opened before the rename, after which nothing may fail.
+                let file = OpenOptions::new().append(true).open(&tmp);
+                let file = file.map_err(StorageError::from)?;
+                // Last thing before the rename: only a write that lands may
+                // archive the log it replaces.
+                archive_if_dropping(dir, session, is_replaced);
+                fs::rename(&tmp, &path).map_err(StorageError::from)?;
+                Ok(file)
+            })
+            .inspect_err(|_| remove_temp(claim, &path))?;
         crate::sync_parent_dir(&path);
 
         if let Err(e) = remove_legacy_files(dir, session.id) {
             warn!(error = %e, "legacy session files remain after rewrite");
         }
-        let file = OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .map_err(StorageError::from)?;
-        Ok(Self::cursor_from(session, file))
+        Ok(Self::cursor_from(session, path, file))
     }
 
     pub fn session_id(&self) -> MakiId {
@@ -1331,15 +1410,12 @@ impl SessionLog {
         }
         buf.extend_from_slice(&meta);
 
-        if let Err(e) = self
-            .file
-            .write_all(&buf)
-            .and_then(|()| self.file.sync_data())
-        {
+        if let Err(e) = write_synced(&mut self.file, &buf) {
             // A failed write can leave partial bytes; roll back to the last
             // record boundary so the file matches the unadvanced cursors and
-            // a retry appends cleanly instead of duplicating records.
-            let _ = self.file.set_len(self.saved_len);
+            // a retry appends cleanly instead of duplicating records. Should
+            // that fail too, the length tells and the retry starts over.
+            let _ = roll_back(&self.file, self.saved_len);
             return Err(StorageError::from(e).into());
         }
 
@@ -1358,7 +1434,7 @@ impl SessionLog {
         Ok(())
     }
 
-    fn cursor_from<M, U, T>(session: &Session<M, U, T>, file: File) -> Self
+    fn cursor_from<M, U, T>(session: &Session<M, U, T>, path: PathBuf, file: File) -> Self
     where
         M: Serialize,
         U: Serialize,
@@ -1367,6 +1443,7 @@ impl SessionLog {
         let saved_len = file.metadata().map(|m| m.len()).unwrap_or_default();
         Self {
             session_id: session.id,
+            path,
             file,
             saved_epoch: session.epoch,
             saved_rewrites: session.rewrites,
@@ -1394,10 +1471,18 @@ impl SessionLog {
     /// `saved_len` the file length and the rest of the cursors its content, and
     /// while appending is still cheaper than starting the file over.
     fn ensure_appendable<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError> {
+        let held = self.file.metadata().ok();
+        let named = fs::metadata(&self.path).ok();
+        let is_named = held
+            .as_ref()
+            .zip(named.as_ref())
+            .is_some_and(|(held, named)| is_same_file(held, named));
         let reason = if session.epoch != self.saved_epoch || session.rewrites != self.saved_rewrites
         {
             EPOCH_CHANGED
-        } else if self.file.metadata().map_err(StorageError::from)?.len() != self.saved_len {
+        } else if !is_named {
+            FILE_REPLACED
+        } else if held.is_none_or(|held| held.len() != self.saved_len) {
             FILE_CHANGED_UNDERNEATH
         } else if self.appends >= MAX_APPENDS {
             LOG_BLOATED
@@ -1414,6 +1499,18 @@ impl SessionLog {
         Err(SessionError::LogDiverged { reason })
     }
 
+    /// Whether what goes by the log's name was written by another process. An
+    /// equal length means our own file, on a filesystem whose inodes change.
+    fn is_replaced(&self) -> bool {
+        let Ok((held, named)) = self.file.metadata().and_then(|held| {
+            let named = fs::metadata(&self.path)?;
+            Ok((held, named))
+        }) else {
+            return false;
+        };
+        !is_same_file(&held, &named) && named.len() != self.saved_len
+    }
+
     fn cursor_ahead<M, U, T>(&self, session: &Session<M, U, T>) -> bool {
         self.saved_msg_count > session.messages.len()
             || self
@@ -1427,6 +1524,36 @@ impl SessionLog {
                     .is_none_or(|msgs| count > msgs.len())
             })
     }
+}
+
+/// Whether the open file is still the one its path names. One that is not takes
+/// every write and keeps none.
+#[cfg(unix)]
+fn is_same_file(held: &Metadata, named: &Metadata) -> bool {
+    (held.dev(), held.ino()) == (named.dev(), named.ino())
+}
+
+/// The standard library has no file id for these systems, so the length has to do.
+#[cfg(not(unix))]
+fn is_same_file(held: &Metadata, named: &Metadata) -> bool {
+    held.len() == named.len()
+}
+
+fn write_synced(file: &mut File, buf: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(fault) = tests::FAULT.get() {
+        return fault.strike(file, buf);
+    }
+    file.write_all(buf)?;
+    file.sync_data()
+}
+
+fn roll_back(file: &File, len: u64) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::FAULT.get().is_some_and(|fault| fault.keeps_the_rest) {
+        return Err(ErrorKind::Other.into());
+    }
+    file.set_len(len)
 }
 
 fn append_frame<M, U, T>(buf: &mut Vec<u8>, frame: &Arc<StoredFrame>) -> Result<(), SessionError>
@@ -1512,7 +1639,7 @@ where
         append_frame::<M, U, T>(&mut buf, frame)?;
     }
     buf.extend_from_slice(&meta_record(session)?);
-    file.write_all(&buf).map_err(StorageError::from)?;
+    write_synced(file, &buf).map_err(StorageError::from)?;
     Ok(())
 }
 
@@ -1572,7 +1699,7 @@ fn rekey_bare_usage(
 
 fn load_jsonl<M, U, T>(data: &[u8], display_path: &str) -> Result<Session<M, U, T>, SessionError>
 where
-    M: DeserializeOwned,
+    M: DeserializeOwned + TitleSource,
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
 {
@@ -1594,6 +1721,7 @@ where
     let mut meta = SessionMeta::default();
     let mut frame = None;
     let mut got_header = false;
+    let mut described = 0usize;
 
     for line in data.split(|&b| b == b'\n') {
         line_count += 1;
@@ -1661,9 +1789,31 @@ where
                 usage_by_spec = m_usage_by_spec;
                 usage_by_model = m_usage_by_model;
                 meta = m_meta;
+                described = messages.len();
             }
         }
     }
+
+    // A write cut short can keep messages and lose the meta record behind them,
+    // so what the meta says of its transcript is settled here for every reader.
+    for message in &messages[described..] {
+        // Without its id nobody would answer the model.
+        for id in message.receipts() {
+            if !meta.pending_background.contains(id) {
+                meta.pending_background.push(id.clone());
+            }
+        }
+        // The queue names no message, so a prompt goes by its text. It takes
+        // one item with it, since the same words can wait there twice.
+        let queue = &mut meta.queued_messages;
+        if let Some(prompt) = message.first_user_text()
+            && let Some(landed) = queue.iter().position(|queued| queued == prompt)
+        {
+            queue.remove(landed);
+        }
+    }
+    meta.pending_background
+        .retain(|id| !is_answered(&messages, id));
 
     // Not `NotFound`: the file is there and this is the user's only copy of
     // whatever is in it. A caller that creates a session when nothing was ever
@@ -1781,6 +1931,22 @@ fn jsonl_path(dir: &Path, id: MakiId) -> PathBuf {
     dir.join(format!("{id}.jsonl"))
 }
 
+/// Where a rewrite of `log` goes before the rename.
+fn temp_path(log: &Path) -> PathBuf {
+    log.with_extension("jsonl.tmp")
+}
+
+/// Clears what a rewrite of `log` left behind. Without a lock another process
+/// can be writing it, and what is no plain file never came from a rewrite.
+fn remove_temp(claim: &SessionClaim, log: &Path) {
+    let tmp = temp_path(log);
+    let is_ours = claim.0.lock.is_some()
+        && fs::symlink_metadata(&tmp).is_ok_and(|metadata| metadata.is_file());
+    if is_ours && let Err(e) = fs::remove_file(&tmp) {
+        warn!(error = %e, path = %tmp.display(), "temp file of a session remains");
+    }
+}
+
 fn is_jsonl(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "jsonl")
 }
@@ -1814,7 +1980,7 @@ where
     };
     if let Err(e) = claim
         .allows(session.id)
-        .and_then(|()| SessionLog::write_canonical(dir, session).map(drop))
+        .and_then(|()| SessionLog::write_canonical(dir, &claim, session, false).map(drop))
     {
         warn!(error = %e, "failed migrate to canonical jsonl; keeping legacy file");
     }
@@ -1879,6 +2045,14 @@ struct ScannedHeader {
     updated_at: u64,
 }
 
+impl ScanCacheEntry {
+    /// An older build kept no time for a file with a torn end, which sorted it
+    /// last for good. One that has no time either has none to find.
+    fn is_timeless(&self) -> bool {
+        self.mtime_ms >= MS_PER_SECOND && self.header.as_ref().is_some_and(|h| h.updated_at == 0)
+    }
+}
+
 type ScanCache = HashMap<String, ScanCacheEntry>;
 
 fn load_scan_cache(dir: &Path) -> ScanCache {
@@ -1911,13 +2085,13 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
             continue;
         };
         let entry = match cache.remove(name) {
-            Some(e) if e.size == size && e.mtime_ms == mtime_ms => e,
+            Some(e) if e.size == size && e.mtime_ms == mtime_ms && !e.is_timeless() => e,
             _ => {
                 dirty = true;
                 ScanCacheEntry {
                     size,
                     mtime_ms,
-                    header: scan_jsonl_header(&path),
+                    header: scan_jsonl_header(&path, mtime_ms / MS_PER_SECOND),
                 }
             }
         };
@@ -1945,7 +2119,8 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
 
 const TAIL_BUF: u64 = 4096;
 
-fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
+/// `written_at` is the time of a session whose log tells none.
+fn scan_jsonl_header(path: &Path, written_at: u64) -> Option<ScannedHeader> {
     let mut file = File::open(path).ok()?;
     let header: JsonlHeader = {
         let mut reader = BufReader::new(&file);
@@ -1962,10 +2137,16 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
         id: header.id,
         cwd: header.cwd,
         title,
-        updated_at,
+        updated_at: match updated_at {
+            0 => written_at,
+            told => told,
+        },
     })
 }
 
+/// The title and the time in the last meta record that parses. Every write ends
+/// in one, so a whole log answers from its tail. Only a log with a torn end is
+/// read further up.
 fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
@@ -1974,15 +2155,15 @@ fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
         let mut buf = vec![0u8; tail as usize];
         file.read_exact(&mut buf).ok()?;
 
-        let content = buf.strip_suffix(b"\n").unwrap_or(&buf);
-        if let Some(nl) = content.iter().rposition(|&b| b == b'\n') {
-            let last_line = &content[nl + 1..];
-            if let Ok(ScanRecord::Meta { title, updated_at }) = serde_json::from_slice(last_line) {
-                return Some((title, updated_at));
-            }
-            return None;
+        // The window can start inside a record, which then has no prefix to
+        // find.
+        let found = buf
+            .rsplit(|&b| b == b'\n')
+            .filter(|line| line.starts_with(META_PREFIX))
+            .find_map(|line| serde_json::from_slice(line).ok());
+        if let Some(ScanRecord::Meta { title, updated_at }) = found {
+            return Some((title, updated_at));
         }
-
         if tail >= len {
             return None;
         }
@@ -2022,7 +2203,7 @@ fn locate_session_file(dir: &Path, id: MakiId) -> Option<PathBuf> {
 
 fn load_session_at<M, U, T>(path: &Path) -> Result<Session<M, U, T>, SessionError>
 where
-    M: DeserializeOwned,
+    M: DeserializeOwned + TitleSource,
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
 {
@@ -2250,7 +2431,10 @@ where
         if history.is_none() && this.meta == meta && this.token_usage == token_usage {
             return;
         }
+        // A snapshot of the same run only grew, so nothing was dropped, and
+        // looking would walk the whole transcript on every checkpoint.
         let dropped = history
+            .filter(|h| h.epoch != this.epoch)
             .map(|h| this.dropped_tool_ids(&h.messages, &tool_ids))
             .unwrap_or_default();
         let session = Arc::make_mut(this);
@@ -2372,9 +2556,7 @@ where
             .collect()
     }
 
-    /// The tool ids the turns behind `new` lose against this log. A pure
-    /// append loses none, so only a compaction or a rewritten log ever
-    /// yields a non-empty set.
+    /// The tool ids the turns behind `new` lose against this log.
     fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
         Self::lost_ids(&self.messages, new, &tool_ids)
     }
@@ -2669,13 +2851,9 @@ where
         load_session_at(&path)
     }
 
-    /// `typed` stands in for the first message's text, which may hold a
-    /// layer's rewrite of what the user typed.
+    /// See [`derived_title`].
     pub fn update_title_if_default(&mut self, typed: Option<&str>) {
-        if self.title == DEFAULT_TITLE {
-            let title = title_from(
-                typed.or_else(|| self.messages.iter().find_map(|m| m.first_user_text())),
-            );
+        if let Some(title) = derived_title(&self.title, typed, &self.messages) {
             self.set_title(title);
         }
     }
@@ -2698,7 +2876,9 @@ where
         // The lock file stays. Another holder of this claim may still write the
         // id, and the last one to let go removes it.
         claim.forget_cursor();
-        let mut removed = try_remove(&jsonl_path(dir, id))?;
+        let path = jsonl_path(dir, id);
+        remove_temp(claim, &path);
+        let mut removed = try_remove(&path)?;
         removed |= remove_legacy_files(dir, id)?;
         // Backups and plugin data, not the session: failing to sweep them
         // must not fail a delete whose log is already gone, and their
@@ -2720,6 +2900,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::io;
     use std::process;
 
     use super::Effort;
@@ -2732,9 +2914,10 @@ mod tests {
     use super::read_owner;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
-        MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent,
-        TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index, lock_path, locks_dir,
-        next_epoch, update_cwd_index, write_full_session,
+        MAX_TITLE_LEN, MS_PER_SECOND, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy,
+        StoredSubagent, TAIL_BUF, file_signature, generate_title, is_jsonl, jsonl_path,
+        load_cwd_index, lock_path, locks_dir, next_epoch, temp_path, update_cwd_index,
+        write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
@@ -2747,14 +2930,46 @@ mod tests {
     use crate::paths::session_task_logs_dir;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, HashMap};
-    use std::fs::{self, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::UNIX_EPOCH;
     use tempfile::TempDir;
     use test_case::test_case;
 
     type TestSession = Session<Value, Value, Value>;
+
+    /// How an append fails.
+    #[derive(Clone, Copy)]
+    pub(super) struct Fault {
+        /// How much of it the disk takes before it is full. All of it when the
+        /// sync is what fails.
+        takes: Option<usize>,
+        /// What it took cannot be cut off again.
+        pub(super) keeps_the_rest: bool,
+    }
+
+    impl Fault {
+        pub(super) fn strike(self, file: &mut File, buf: &[u8]) -> io::Result<()> {
+            match self.takes {
+                Some(taken) => {
+                    file.write_all(&buf[..taken])?;
+                    Err(io::Error::new(io::ErrorKind::StorageFull, FULL_DISK))
+                }
+                None => {
+                    file.write_all(buf)?;
+                    Err(io::Error::other(BAD_SYNC))
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        pub(super) static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    }
 
     const LEGACY_HEX_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
     const SONNET_COST: f64 = 0.42;
@@ -2779,6 +2994,25 @@ mod tests {
     const FRAME_SYSTEM: &str = "system";
     const NEXT_FRAME_SYSTEM: &str = "system after compaction";
     const LATE_MCP_TOOLS: [&str; 3] = ["github__search", "linear__issue", "sentry__events"];
+    /// Into the appends of [`a_failed_append_hides_nothing`], whose first record
+    /// is some 80 bytes long and the next one 30.
+    const HALF_A_RECORD: usize = 40;
+    const RECORD_AND_A_HALF: usize = 100;
+    const FULL_DISK: &str = "no space left";
+    const ONLY_THEIRS: &str = "what another process wrote is archived, once, and nothing else";
+    const TEMP_LEFT: &str = "a temp file goes exactly when no other process can be writing it";
+    const STILL_GROWS: &str = "a log that cannot be rewritten must still take appends";
+    const BAD_SYNC: &str = "the disk did not take it";
+    const NOTHING_HIDDEN: &str = "a failed append must hide nothing that is written after it";
+    const HALF_RECORD: &str = "a failed append must leave no half record in the file";
+    #[cfg(unix)]
+    const NOT_IN_VAIN: &str = "a write must land in the file the session is read from";
+    #[cfg(unix)]
+    const STAYS_DELETED: &str = "a session another process deleted must not come back";
+    const WALKED: &str = "a checkpoint that only appends must not walk the transcript";
+    #[cfg(unix)]
+    const OWNER_ONLY: &str = "a transcript is for its owner alone";
+    const NOT_LAST_FOR_GOOD: &str = "a torn session must still sort by its time";
     const TYPED_PROMPT: &str = "fix the login bug";
     const REWRITTEN_PROMPT: &str = "memories: the login uses OAuth. fix the login bug";
 
@@ -5062,6 +5296,82 @@ mod tests {
         let list = TestSession::list_in("/project", dir).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, DEFAULT_TITLE);
+        let written = file_signature(&path).unwrap().1 / MS_PER_SECOND;
+        assert_eq!(list[0].updated_at, written, "{NOT_LAST_FOR_GOOD}");
+    }
+
+    fn tear(path: &Path, torn: &[u8]) {
+        let mut file = OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(torn).unwrap();
+    }
+
+    /// A crash inside an append leaves half of it, which can be as large as a
+    /// tool output. `--continue` and the picker go by the record before it.
+    #[test_case(1 ; "a_short_tail")]
+    #[test_case(TAIL_BUF as usize * 3 ; "a_long_one")]
+    fn scan_reads_past_a_torn_append(len: usize) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut torn: TestSession = Session::new("m", "/project");
+        torn.set_title(TYPED_PROMPT.into());
+        torn.updated_at = 200;
+        SessionLog::rewrite(dir, &claim_for(dir, &torn), &torn).unwrap();
+        let whole = serde_json::json!({"t":"msg","d": assistant_message(&"x".repeat(len))});
+        let half = format!(r#"{{"t":"meta","title":"{}"#, "y".repeat(len));
+        tear(
+            &jsonl_path(dir, torn.id),
+            format!("{whole}\n{half}").as_bytes(),
+        );
+        let mut older: TestSession = Session::new("m", "/project");
+        older.updated_at = 100;
+        SessionLog::rewrite(dir, &claim_for(dir, &older), &older).unwrap();
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+        let told: Vec<_> = list.iter().map(|s| (s.id, s.updated_at)).collect();
+        assert_eq!(
+            told,
+            [(torn.id, 200), (older.id, 100)],
+            "{NOT_LAST_FOR_GOOD}"
+        );
+        assert_eq!(list[0].title, TYPED_PROMPT);
+    }
+
+    /// An older build cached a time of zero for a file with a torn end, and the
+    /// file does not change until somebody opens it.
+    #[test]
+    fn scan_takes_no_time_of_zero_from_the_cache() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        TestSession::list_in("/project", dir).unwrap();
+        let cache_path = dir.join(SCAN_CACHE_FILE);
+        let cached = fs::read_to_string(&cache_path).unwrap();
+        let time = format!(r#""updated_at":{}"#, session.updated_at);
+        fs::write(&cache_path, cached.replace(&time, r#""updated_at":0"#)).unwrap();
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(
+            list[0].updated_at, session.updated_at,
+            "{NOT_LAST_FOR_GOOD}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_tells_no_time_is_scanned_once() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.updated_at = 0;
+        SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let log = OpenOptions::new().append(true).open(path).unwrap();
+        log.set_modified(UNIX_EPOCH).unwrap();
+        TestSession::list_in("/project", dir).unwrap();
+        tamper_cached_title(dir, session.id);
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(list[0].title, TAMPERED_TITLE);
     }
 
     #[test]
@@ -5216,6 +5526,296 @@ mod tests {
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
+    }
+
+    /// The disk fills up in the middle of a record, or takes an append and fails
+    /// to sync it. The file stays as it was, or the next write starts it over.
+    #[test_case(Some(HALF_A_RECORD), false ; "full_in_the_first_record")]
+    #[test_case(Some(RECORD_AND_A_HALF), false ; "full_in_the_next_one")]
+    #[test_case(Some(RECORD_AND_A_HALF), true ; "full_and_stuck_with_the_rest")]
+    #[test_case(None, false ; "a_sync_that_fails")]
+    #[test_case(None, true ; "a_sync_that_fails_and_stays")]
+    fn a_failed_append_hides_nothing(takes: Option<usize>, keeps_the_rest: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hello"));
+        let claim = claim_for(dir, &session);
+        claim.persist(&session).unwrap();
+        let before = fs::read(jsonl_path(dir, session.id)).unwrap();
+
+        session.push_message(assistant_message("reply"));
+        session.insert_tool_output("t".into(), Arc::new(Value::from("out")));
+        FAULT.set(Some(Fault {
+            takes,
+            keeps_the_rest,
+        }));
+        assert!(claim.persist(&session).is_err());
+        FAULT.set(None);
+        if !keeps_the_rest {
+            let after = fs::read(jsonl_path(dir, session.id)).unwrap();
+            assert_eq!(after, before, "{HALF_RECORD}");
+        }
+
+        session.push_message(user_message("after"));
+        claim.persist(&session).unwrap();
+        session.push_message(assistant_message("and after that"));
+        claim.persist(&session).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_same_session(&loaded, &session);
+        let log = fs::read_to_string(jsonl_path(dir, session.id)).unwrap();
+        for line in log.lines() {
+            serde_json::from_str::<Value>(line).expect(NOTHING_HIDDEN);
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum Lost {
+        Deleted,
+        /// Another file of the same length took its place.
+        Replaced,
+    }
+
+    /// The open file takes every append and nobody finds it any more.
+    #[cfg(unix)]
+    #[test_case(Lost::Deleted ; "deleted")]
+    #[test_case(Lost::Replaced ; "replaced")]
+    fn an_orphaned_log_is_written_in_full(lost: Lost) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hello"));
+        let claim = claim_for(dir, &session);
+        claim.persist(&session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        match lost {
+            Lost::Deleted => fs::remove_file(&path).unwrap(),
+            Lost::Replaced => {
+                let other = dir.join("other");
+                fs::copy(&path, &other).unwrap();
+                fs::rename(&other, &path).unwrap();
+            }
+        }
+
+        session.push_message(assistant_message("reply"));
+        claim.persist(&session).unwrap();
+        session.push_message(user_message("again"));
+        claim.persist(&session).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).expect(NOT_IN_VAIN);
+        assert_same_session(&loaded, &session);
+    }
+
+    /// What another process wrote in place of the log, longer or not, is the only
+    /// copy of it. A filesystem that names a file anew at each look shows the
+    /// same length, and gets no archive for each write.
+    #[cfg(unix)]
+    #[test_case(true, false ; "of_another_process")]
+    #[test_case(true, true ; "of_another_process_after_a_write_that_failed")]
+    #[test_case(false, false ; "our_own_under_a_new_inode")]
+    fn a_file_in_place_of_the_log_is_archived_once(is_foreign: bool, fails_first: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hello"));
+        let claim = claim_for(dir, &session);
+        claim.persist(&session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let other = dir.join("other");
+        let mut theirs = Vec::new();
+        for reply in ["one", "two", "three"] {
+            fs::copy(&path, &other).unwrap();
+            if is_foreign && theirs.is_empty() {
+                append_raw_msg(&other, assistant_message("theirs"));
+                theirs = fs::read(&other).unwrap();
+            }
+            fs::rename(&other, &path).unwrap();
+            // One that starts the file over anyway.
+            session.set_model(reply.into());
+            session.push_message(user_message(reply));
+            session.push_message(assistant_message(reply));
+            if fails_first {
+                let blocker = temp_path(&path);
+                fs::create_dir(&blocker).unwrap();
+                assert!(claim.persist(&session).is_err());
+                fs::remove_dir(&blocker).unwrap();
+            }
+            claim.persist(&session).unwrap();
+        }
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_same_session(&loaded, &session);
+        let windows = TestSession::archive_windows_in(session.id, dir);
+        assert_eq!(windows.len(), usize::from(is_foreign), "{ONLY_THEIRS}");
+        if is_foreign {
+            assert_eq!(windows[0].sealed_by, SealedBy::Unknown);
+            let archive = &archive_paths(dir, session.id)[0];
+            assert_eq!(fs::read(archive).unwrap(), theirs, "{ONLY_THEIRS}");
+        }
+    }
+
+    /// Only the lock says that nobody else is writing the temp file.
+    #[test_case(true ; "under_a_lock")]
+    #[test_case(false ; "without_one")]
+    fn a_temp_file_goes_with_the_write_or_the_session_it_was_for(is_locked: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        if !is_locked {
+            fs::write(locks_dir(dir), "").unwrap();
+        }
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hello"));
+        let claim = claim_for(dir, &session);
+        let left = temp_path(&jsonl_path(dir, session.id));
+        FAULT.set(Some(Fault {
+            takes: Some(HALF_A_RECORD),
+            keeps_the_rest: false,
+        }));
+        assert!(claim.persist(&session).is_err());
+        FAULT.set(None);
+        assert_eq!(left.exists(), !is_locked, "{TEMP_LEFT}");
+
+        claim.persist(&session).unwrap();
+        fs::write(&left, "").unwrap();
+        TestSession::delete_from(&claim, dir).unwrap();
+        assert_eq!(left.exists(), !is_locked, "{TEMP_LEFT}");
+    }
+
+    /// The rewrite needs room for the whole session, the append only for what is
+    /// new.
+    #[test]
+    fn a_bloated_log_that_cannot_be_rewritten_still_grows() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hello"));
+        let claim = claim_for(dir, &session);
+        claim.persist(&session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let blocker = temp_path(&path);
+        let records = |path: &Path| {
+            let log = fs::read_to_string(path).unwrap();
+            log.lines()
+                .filter(|line| line.contains(r#""t":"meta""#))
+                .count()
+        };
+        let bloat = || {
+            let mut cursor = claim.0.cursor.lock().unwrap();
+            cursor.as_mut().unwrap().appends = MAX_APPENDS;
+        };
+
+        fs::create_dir(&blocker).unwrap();
+        bloat();
+        for reply in ["one", "two"] {
+            session.push_message(user_message(reply));
+            claim.persist(&session).expect(STILL_GROWS);
+        }
+        assert_eq!(records(&path), 3, "{STILL_GROWS}");
+        assert_same_session(&TestSession::load_from(session.id, dir).unwrap(), &session);
+
+        fs::remove_dir(&blocker).unwrap();
+        bloat();
+        session.push_message(user_message("three"));
+        claim.persist(&session).unwrap();
+        assert_eq!(records(&path), 1);
+    }
+
+    /// Without locks nothing keeps another process from a delete, so a writer
+    /// that finds its file gone takes it as one. With them only its holder can
+    /// delete it, and whoever asks for a save after that gets it.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_deleted_beside_an_unlocked_writer_stays_deleted() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        fs::write(locks_dir(dir), "").unwrap();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hello"));
+        let claim = claim_for(dir, &session);
+        claim.persist(&session).unwrap();
+        TestSession::delete_from(&claim_for(dir, &session), dir).unwrap();
+
+        session.push_message(assistant_message("reply"));
+        assert!(claim.persist(&session).is_err_and(|e| e.is_not_found()));
+        session.replace_messages(vec![user_message("compacted")]);
+        assert!(claim.persist(&session).is_err_and(|e| e.is_not_found()));
+        let gone = TestSession::load_from(session.id, dir);
+        assert!(gone.is_err_and(|e| e.is_not_found()), "{STAYS_DELETED}");
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The claim makes the first directories, long before the first write. One
+    /// the user made stays as he made it, and a loose temp file an older build
+    /// left behind does not hand its mode on.
+    #[cfg(unix)]
+    #[test_case(None, 0o700 ; "made_here")]
+    #[test_case(Some(0o750), 0o750 ; "made_by_the_user")]
+    fn only_its_owner_reads_a_session(made: Option<u32>, expected: u32) {
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().join("state"));
+        let dir = state.path().join(SESSIONS_DIR);
+        if let Some(made) = made {
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(made)).unwrap();
+        }
+        let claim = SessionClaim::fresh(&state);
+        assert_eq!(mode(&dir), expected, "{OWNER_ONLY}");
+        let mut session: TestSession = Session::new("m", "/project");
+        session.id = claim.id();
+        let path = jsonl_path(&dir, session.id);
+        let left = path.with_extension("jsonl.tmp");
+        fs::write(&left, "").unwrap();
+        fs::set_permissions(&left, fs::Permissions::from_mode(0o644)).unwrap();
+
+        session.push_message(user_message("hello"));
+        session.push_message(user_message("world"));
+        claim.persist(&session).unwrap();
+        // As an older build made it.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        session.truncate_messages(1);
+        claim.persist(&session).unwrap();
+
+        assert_eq!(mode(&dir), expected, "{OWNER_ONLY}");
+        assert_eq!(mode(&path), 0o600, "{OWNER_ONLY}");
+        let archives = archive_dir_for(&dir, session.id);
+        assert_eq!(mode(&archives), 0o700, "{OWNER_ONLY}");
+        let archives = archive_paths(&dir, session.id);
+        assert_eq!(archives.len(), 1);
+        assert_eq!(mode(&archives[0]), 0o600, "{OWNER_ONLY}");
+    }
+
+    /// The transcript is walked for dropped calls once per run of appends, or a
+    /// long session pays for its whole length on every checkpoint.
+    #[test]
+    fn a_checkpoint_of_the_same_run_walks_no_transcript() {
+        let walked = Cell::new(0);
+        let count = |_: &Value| {
+            walked.set(walked.get() + 1);
+            Vec::new()
+        };
+        let mut session: Arc<TestSession> = Arc::new(Session::new("m", "/project"));
+        let mut snapshot = HistorySnapshot::new(vec![user_message("hello")]);
+        let meta = session.meta.clone();
+        Session::checkpoint(
+            &mut session,
+            Some(&snapshot),
+            meta.clone(),
+            Value::Null,
+            count,
+        );
+        walked.set(0);
+
+        snapshot.messages = Arc::new(vec![user_message("hello"), assistant_message("reply")]);
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, count);
+
+        assert_eq!(session.messages().len(), 2);
+        assert_eq!(walked.get(), 0, "{WALKED}");
     }
 
     #[test]

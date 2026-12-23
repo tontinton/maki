@@ -6,10 +6,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future, pending};
 use std::iter;
 use std::mem;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::thread;
+use std::time::Duration;
 
+use futures::FutureExt;
 use maki_agent::agent::live_snapshot;
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
@@ -29,11 +33,12 @@ use maki_protocol::{
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
+use maki_storage::sessions::SAVE_FAILED;
 use maki_storage::{StateDir, paths};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{self, AbortHandle};
-use tokio::time::{self, sleep_until};
+use tokio::time;
 
 use super::acks::{Acks, digest};
 use super::log::{EventLog, Gone};
@@ -46,8 +51,9 @@ use super::{
 use crate::asks::{
     AskKind, AskRouter, Audience, RaisedQuestion, Waiter, allowed_once, answers, file_context,
 };
-use crate::clock::{epoch_ms, now_ms};
+use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
+use crate::persist::{Recorder, StorageWriter};
 use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
@@ -69,6 +75,10 @@ const BTW_RUNNING: &str = "a side question of the session already runs under thi
 const NEVER_CONNECTED: &str = "the session ended before it connected to its model";
 const BTW_HELD_FOR_TRUST: &str =
     "the session calls no model until its folder's trust is settled in this process";
+/// How long a session that ends waits for its last write. A network disk or a
+/// busy one can take many seconds and still work. A process that ends hosts has
+/// to give them at least this.
+pub const WRITER_DRAIN: Duration = Duration::from_secs(30);
 
 /// What a driver starts from, besides its runtime.
 pub(super) struct Opening {
@@ -104,23 +114,28 @@ pub(super) struct Opening {
     /// The runtime names every run by the input it answers, see
     /// [`SessionRuntime::attach`].
     pub(super) inputs_name_runs: bool,
+    /// Sealed for an attached session, whose frontend still saves it.
+    pub(super) recorder: Recorder,
+    /// The process's one writer, which lives as long as a session of the host
+    /// stores through it. `None` with a sealed recorder.
+    pub(super) writer: Option<Arc<StorageWriter>>,
 }
 
 /// What a stored session spent before this open, as it recorded it.
 pub(super) struct Carried {
-    /// Priced unless `pricing` is still at it.
+    /// Without what `pricing` is still at.
     pub(super) totals: SessionTotals,
-    /// `provider/model` it recorded, which prices it.
+    /// `provider/model` it recorded.
     pub(super) model: String,
     /// The context it last filled, so a client shows it before the next turn.
     pub(super) context_size: Option<u32>,
     pub(super) pricing: Option<PendingCost>,
 }
 
-/// A cost the open did not wait for. `None` when no provider serves the
-/// recorded model any more: the cost stays unknown rather than priced at
-/// another model's rates.
-pub(super) type PendingCost = Pin<Box<dyn Future<Output = Option<f64>> + Send>>;
+/// Costs by model that the open did not wait for. One no provider serves any
+/// more is left out: its cost stays unknown rather than priced at another
+/// model's rates.
+pub(super) type PendingCost = Pin<Box<dyn Future<Output = Vec<(String, f64)>> + Send>>;
 
 /// The carried spend, still being priced.
 struct Pricing {
@@ -128,8 +143,12 @@ struct Pricing {
     cost: PendingCost,
 }
 
-type Finish = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Ends with the panic of whatever it waited for.
+type Finish = Pin<Box<dyn Future<Output = thread::Result<()>> + Send>>;
 
+/// `Running`, `Finishing`, `Finished`, `Saving` and `Saved`, in that order. The
+/// host serves requests all the way, so a close that comes late still gets its
+/// answer.
 enum Lifecycle {
     Running(Box<SessionRuntime>),
     /// The runtime went to `finish`. `stop` cuts its wait for background
@@ -138,7 +157,21 @@ enum Lifecycle {
         finish: Finish,
         stop: Option<oneshot::Sender<SessionEndReason>>,
     },
+    /// The agent is gone. What it said last may still have to be heard.
     Finished,
+    /// All of it was heard, and the last of it is on its way to the disk.
+    Saving(Finish),
+    Saved,
+}
+
+impl Lifecycle {
+    /// What [`finished`] waited for is over.
+    fn finish(&mut self) {
+        *self = match self {
+            Self::Saving(_) => Self::Saved,
+            _ => Self::Finished,
+        };
+    }
 }
 
 /// Work the host handed the idle agent, whose run has not started yet.
@@ -221,6 +254,8 @@ pub(super) struct Driver {
     router: AskRouter,
     /// How the folder's trust ask ended, in this session or another.
     trust_settled: Option<watch::Receiver<FolderAnswer>>,
+    recorder: Recorder,
+    writer: Option<Arc<StorageWriter>>,
     raised: UnboundedReceiver<RaisedQuestion>,
     requests: UnboundedReceiver<Request>,
     requests_ended: bool,
@@ -337,6 +372,8 @@ impl Driver {
             lua,
             plugin_ui,
             inputs_name_runs,
+            recorder,
+            writer,
         } = opening;
         let (gone_tx, gone) = unbounded_channel();
         let mut log = EventLog::new(&settings, gone_tx);
@@ -431,6 +468,8 @@ impl Driver {
             storage,
             project_answers,
             trust_settled: trust.as_ref().map(|gate| gate.settled.clone()),
+            recorder,
+            writer,
             raised,
             requests,
             requests_ended: false,
@@ -464,13 +503,26 @@ impl Driver {
     /// after requests, so an answer that arrives with its `deny_after` still
     /// wins. A live tool body comes after them all, so a chatty call can't
     /// starve them. The end comes last, once the session said everything.
+    ///
+    /// Each step ends in a checkpoint, but one that only streamed a piece of
+    /// something, which stores nothing and comes by the thousand.
+    ///
+    /// A session whose agent panicked is stored like any other. Then its panic
+    /// goes on, and nobody is told that the session ended well.
     pub(super) async fn run(mut self) {
-        while !(self.events_ended && matches!(self.lifecycle, Lifecycle::Finished)) {
+        let mut panicked = None;
+        while !matches!(self.lifecycle, Lifecycle::Saved) {
             let deadline = self.next_deadline();
             tokio::select! {
                 biased;
                 envelope = self.events.next(), if !self.events_ended => match envelope {
-                    Some(envelope) => self.on_envelope(envelope).await,
+                    Some(envelope) => {
+                        let streams = is_piece(&envelope.event);
+                        self.on_envelope(envelope).await;
+                        if streams {
+                            continue;
+                        }
+                    }
                     None => {
                         self.events_ended = true;
                         let cut = self.projection.finish(now_ms());
@@ -487,7 +539,7 @@ impl Driver {
                     self.mcp_pending = None;
                     self.publish_commands();
                 }
-                cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(cost),
+                cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(&cost),
                 request = self.requests.recv(), if !self.requests_ended => match request {
                     Some(request) => self.on_request(request),
                     None => {
@@ -505,12 +557,42 @@ impl Driver {
                     let projected = self.projection.sample();
                     self.publish_projected(projected, None);
                 }
-                // The session is on disk by then, so a client told it ended
-                // finds it there.
-                () = finished(&mut self.lifecycle) => self.lifecycle = Lifecycle::Finished,
+                finished = finished(&mut self.lifecycle) => {
+                    panicked = panicked.or(finished.err());
+                    self.lifecycle.finish();
+                }
+            }
+            let is_cutting = !self.rewinds.is_empty();
+            self.recorder.checkpoint(&self.log.view, is_cutting);
+            if self.events_ended && matches!(self.lifecycle, Lifecycle::Finished) {
+                self.lifecycle = Lifecycle::Saving(self.save_last());
             }
         }
+        if let Some(panic) = panicked {
+            resume_unwind(panic);
+        }
+        // The session is on disk by now, so a client told it ended finds it
+        // there.
         self.finalize();
+    }
+
+    /// Stores what is left, seals the recorder and lets go of the claim, so the
+    /// session can open again as soon as it ended. The host's last live session
+    /// shuts the writer down too, with its last try at every write still owed.
+    /// A session that ends without its last write is named on stderr, since a
+    /// host draws no screen and its process may exit right after.
+    fn save_last(&mut self) -> Finish {
+        self.recorder.finish(&self.log.view, self.root_running());
+        let id = self.recorder.take().map(|(_, claim)| claim.id());
+        let writer = self.writer.take();
+        Box::pin(async move {
+            if let Some(writer) = writer {
+                for unsaved in writer.part(id, WRITER_DRAIN).await {
+                    eprintln!("{SAVE_FAILED}{unsaved}");
+                }
+            }
+            Ok(())
+        })
     }
 
     fn finalize(mut self) {
@@ -548,6 +630,8 @@ impl Driver {
             subagent,
             run_id,
         } = envelope;
+        self.recorder
+            .record(&event, subagent.as_ref(), &self.log.view);
         let named = self.inputs_name_runs.then_some(run_id);
         let permission = match &event {
             AgentEvent::PermissionRequest {
@@ -719,14 +803,9 @@ impl Driver {
         let Some((item, posted_by)) = self.steering.landed() else {
             return;
         };
-        let by = self
-            .log
-            .view
-            .queue
-            .iter()
-            .find(|queued| queued.id == item)
-            .and_then(|queued| queued.by.clone())
-            .or(posted_by);
+        let queued = self.log.view.queue.iter().find(|queued| queued.id == item);
+        let by = queued.and_then(|queued| queued.by.clone()).or(posted_by);
+        self.recorder.hand_over(queued.cloned());
         let steered = SessionEvent::Steered {
             kind: SteerKind::Interrupted,
             text: text.to_owned(),
@@ -868,6 +947,14 @@ impl Driver {
                     let withdrawn = self.router.withdraw_settled(&self.log.view);
                     self.publish_withdrawn(withdrawn);
                 }
+                SessionEvent::Subagent { origin: ref of, .. } => {
+                    let child = of.child.clone();
+                    self.log.publish(origin, by.cloned(), event);
+                    let view = &self.log.view;
+                    if let Some(subagent) = view.subagents.get(&child) {
+                        self.recorder.keep_subagent(subagent, view);
+                    }
+                }
                 _ => self.log.publish(origin, by.cloned(), event),
             }
         }
@@ -956,11 +1043,13 @@ impl Driver {
 
     /// The carried spend's cost came in, so the root's totals grow by it, on
     /// a `Usage` that spent nothing under the message the last one named.
-    /// A cost nobody can price stays unknown.
-    fn on_priced(&mut self, cost: Option<f64>) {
+    /// The file gets the same. A cost nobody can price stays unknown.
+    fn on_priced(&mut self, priced: &[(String, f64)]) {
+        let cost = priced.iter().map(|(_, cost)| *cost).reduce(|a, b| a + b);
         let (Some(Pricing { model, .. }), Some(cost)) = (self.pricing.take(), cost) else {
             return;
         };
+        self.recorder.price(priced);
         let priced = SessionTotals {
             cost: Some(cost),
             list_cost: Some(cost),
@@ -1010,8 +1099,8 @@ impl Driver {
             stop_reason: None,
         };
         self.log.publish(None, None, usage);
-        if emptied && let Some(runtime) = self.runtime() {
-            runtime.delete_emptied();
+        if emptied {
+            self.recorder.delete_emptied();
         }
     }
 
@@ -1146,6 +1235,9 @@ impl Driver {
                 self.joining = Joining::Closed;
                 return;
             };
+            let queue = &self.log.view.queue;
+            let handed = queue.len() - items.len();
+            self.recorder.hand_over(queue[..handed].iter().cloned());
             self.log.publish(None, None, SessionEvent::Queue { items });
             self.dispatched = Some(Dispatch {
                 input: sent,
@@ -1268,7 +1360,7 @@ impl Driver {
                     }
                 });
                 Lifecycle::Finishing {
-                    finish: Box::pin(finish),
+                    finish: Box::pin(AssertUnwindSafe(finish).catch_unwind()),
                     stop: Some(stop),
                 }
             }
@@ -1404,6 +1496,7 @@ impl Driver {
             .next_expiry()
             .into_iter()
             .chain(self.router.next_deadline())
+            .chain(self.recorder.deadline())
             .min()
     }
 
@@ -2064,7 +2157,7 @@ impl Driver {
                 .and_then(|context| context.size)
                 .unwrap_or_default(),
             model,
-            kept: self.runtime().and_then(SessionRuntime::kept),
+            kept: self.recorder.session(),
         }
     }
 
@@ -2247,14 +2340,6 @@ fn attended(log: &EventLog, audience: &Audience) -> bool {
         .any(|client| answers(&client.id, &client.subscriber, audience))
 }
 
-/// Resolves at `deadline`, never without one.
-async fn until(deadline: Option<time::Instant>) {
-    match deadline {
-        Some(deadline) => sleep_until(deadline).await,
-        None => pending().await,
-    }
-}
-
 /// Resolves once a session of the folder got its answer. A closed channel
 /// never fires: the process that would answer is gone.
 async fn answered_elsewhere(settled: Option<&mut watch::Receiver<FolderAnswer>>) {
@@ -2279,18 +2364,30 @@ async fn mcp_ready(mcp: Option<&McpHandle>) {
     }
 }
 
-async fn priced(pricing: Option<&mut Pricing>) -> Option<f64> {
+async fn priced(pricing: Option<&mut Pricing>) -> Vec<(String, f64)> {
     match pricing {
         Some(pricing) => (&mut pricing.cost).await,
         None => pending().await,
     }
 }
 
-async fn finished(lifecycle: &mut Lifecycle) {
+async fn finished(lifecycle: &mut Lifecycle) -> thread::Result<()> {
     match lifecycle {
-        Lifecycle::Finishing { finish, .. } => finish.await,
+        Lifecycle::Finishing { finish, .. } | Lifecycle::Saving(finish) => finish.await,
         _ => pending().await,
     }
+}
+
+/// Whether `event` only streams a piece of what a later one says whole.
+fn is_piece(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::TextDelta { .. }
+            | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ProgressUpdate { .. }
+            | AgentEvent::PromptProgress { .. }
+            | AgentEvent::ToolOutput { .. }
+    )
 }
 
 fn instructions(trigger: &CompactTrigger) -> Option<String> {

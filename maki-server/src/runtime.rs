@@ -6,43 +6,40 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::mem;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures::FutureExt;
 use maki_agent::headless::{
     self, AttachedParams, BackgroundMode as AgentBackground, BatchKey, Canceller, Connector,
     InteractiveHandle, InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop,
     no_prompt_slots,
 };
 use maki_agent::permissions::PermissionManager;
-use maki_agent::session::{Persist, StoredSession};
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand,
-    HistorySnapshot, InputId, InterruptInput, InterruptSource, ModelSlot, RunOrigin, RunTracker,
-    SessionEndReason, SessionEvents, SessionSpend,
+    AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand, InputId,
+    InterruptInput, InterruptSource, ModelSlot, RunOrigin, RunTracker, SessionEndReason,
+    SessionEvents, SessionMailbox, SessionSpend, SharedMessages,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
 };
+use maki_providers::RequestOptions;
 use maki_providers::model::Model;
-use maki_providers::{RequestOptions, TokenUsage};
 use maki_storage::id::SessionRef;
-use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionMeta};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::lua::{LuaHost, LuaSession};
-use crate::persist::{SessionKeeper, StorageWriter};
 
 /// How long a closed session's run may take to wind down before it is
 /// aborted. Some awaits ignore the stop, see [`headless::await_stopped`].
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
-/// How long the host's last session waits for the writer's last try.
-const WRITER_DRAIN: Duration = Duration::from_secs(5);
 
 pub(crate) struct RuntimeParams {
     pub(crate) setup: SessionSetup,
@@ -55,8 +52,6 @@ pub(crate) struct RuntimeParams {
     /// What the session's models talk to, `None` for the providers the
     /// process registered.
     pub(crate) connector: Option<Arc<dyn Connector>>,
-    /// The process's one writer, which every session's keeper shares.
-    pub(crate) writer: Arc<StorageWriter>,
 }
 
 /// A hosted session's agent, as the host's driver runs it. Every
@@ -74,9 +69,6 @@ pub(crate) struct SessionRuntime {
     /// no send from the agent fails, even once a frontend stopped reading.
     reader: JoinHandle<()>,
     lua: Option<LuaSession>,
-    /// `None` for an attached session, whose frontend still saves it.
-    writer: Option<Arc<StorageWriter>>,
-    kept: Kept,
     steering: Arc<Steering>,
     /// The newest run id the frontend named, from [`AttachedParams::runs_from`]
     /// on, 0 for a session no frontend attached.
@@ -355,69 +347,6 @@ impl InterruptSource for Steering {
     }
 }
 
-/// A stored session's keeper, shared by its track and the host. `None` for
-/// an attached session, whose frontend still saves it.
-type Kept = Arc<Mutex<Option<Keeping>>>;
-
-struct Keeping {
-    keeper: SessionKeeper,
-    /// The session as the keeper last took it, which may be ahead of
-    /// storage. Holding it costs the session one copy at its next edit, as
-    /// a queued write does.
-    last: Option<Arc<StoredSession>>,
-    /// The claim of a session a rewind emptied, until it is kept again.
-    emptied: Option<SessionClaim>,
-}
-
-impl Keeping {
-    /// A keeper on `writer` that has kept nothing yet.
-    fn on(writer: &Arc<StorageWriter>) -> Kept {
-        Arc::new(Mutex::new(Some(Self {
-            keeper: SessionKeeper::new(Arc::clone(writer)),
-            last: None,
-            emptied: None,
-        })))
-    }
-}
-
-/// The track's end of [`Kept`].
-struct SharedKeeper(Kept);
-
-impl Persist for SharedKeeper {
-    fn keep(
-        &mut self,
-        session: &mut Arc<StoredSession>,
-        claim: &SessionClaim,
-        transcript: &HistorySnapshot,
-        meta: SessionMeta,
-        usage: TokenUsage,
-    ) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(keeping) = kept.as_mut() {
-            keeping.keeper.keep(session, claim, transcript, meta, usage);
-            keeping.last = Some(Arc::clone(session));
-            keeping.emptied = None;
-        }
-    }
-
-    fn emptied(&mut self, claim: &SessionClaim) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(keeping) = kept.as_mut() {
-            keeping.emptied = Some(claim.clone());
-        }
-    }
-}
-
-/// See [`SessionRuntime::delete_emptied`].
-fn delete_emptied(kept: &Kept) {
-    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(keeping) = kept.as_mut()
-        && let Some(claim) = keeping.emptied.take()
-    {
-        keeping.keeper.delete(claim, |_| {});
-    }
-}
-
 /// The session's events, each passed on after the plugins heard of it.
 /// Dropping this does not stop the session.
 pub(crate) struct RuntimeEvents(UnboundedReceiver<Envelope>);
@@ -430,7 +359,6 @@ impl SessionRuntime {
             mode,
             lua,
             connector,
-            writer,
         } = params;
         // Before the session starts, so the snapshot is installed ahead of
         // every event it folds.
@@ -444,7 +372,6 @@ impl SessionRuntime {
         });
         let (stop, token) = SessionStop::under(&setup.stop, setup.resumed.id.id());
         setup.stop = token;
-        let kept = Keeping::on(&writer);
         let steering = Arc::<Steering>::default();
         let (handle, events) = headless::spawn_interactive(InteractiveParams {
             excluded_tools: excluded_tools(&policy),
@@ -454,7 +381,6 @@ impl SessionRuntime {
             background: agent_background(&policy.background),
             setup,
             connector,
-            persist: Box::new(SharedKeeper(Arc::clone(&kept))),
             interrupts: Some(Arc::clone(&steering) as Arc<dyn InterruptSource>),
         })
         .await;
@@ -466,8 +392,6 @@ impl SessionRuntime {
                 answered,
                 reader,
                 lua,
-                writer: Some(writer),
-                kept,
                 steering,
                 named: 0,
             },
@@ -499,8 +423,6 @@ impl SessionRuntime {
                 answered,
                 reader,
                 lua: None,
-                writer: None,
-                kept: Kept::default(),
                 steering,
                 named,
             },
@@ -514,20 +436,13 @@ impl SessionRuntime {
         Arc::clone(&self.steering)
     }
 
-    /// The session with all it holds besides its transcript (tool outputs,
-    /// meta), as of the last turn it kept. `None` before the first.
-    pub(crate) fn kept(&self) -> Option<Arc<StoredSession>> {
-        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.as_ref()?.last.clone()
+    /// The transcript as the agent holds it, ahead of its events.
+    pub(crate) fn transcript(&self) -> &SharedMessages {
+        &self.handle.transcript
     }
 
-    /// Deletes the file of a session a rewind emptied, for a host that told
-    /// every client of the cut. The user asked for it, so it goes under the
-    /// runtime's own claim whoever wrote it, as for a session loaded and
-    /// rewound before any turn. One a later turn kept again stays. It stays
-    /// the keeper's, so the next turn a model answers writes it again.
-    pub(crate) fn delete_emptied(&self) {
-        delete_emptied(&self.kept);
+    pub(crate) fn mailbox(&self) -> &SessionMailbox {
+        &self.handle.mailbox
     }
 
     /// See [`headless::InputSender::rewind`].
@@ -674,12 +589,9 @@ impl SessionRuntime {
     /// background work, and a host still has to be able to close it
     /// meanwhile.
     ///
-    /// However it ended, the keeper then takes one last checkpoint, with the
-    /// full bill and whatever a stopped run left (its cut-off note), and the
-    /// writer is flushed, so the session is on disk when this returns. The
-    /// host's last live session shuts the writer down too: its last try at
-    /// every write still owed, whose failures it names on stderr, since a
-    /// host draws no screen and its process may exit right after.
+    /// Once this returns the session spends and says nothing more, so what its
+    /// host stores then has the full bill and whatever a stopped run left (its
+    /// cut-off note). A panic of the session goes on unwinding, but only then.
     pub(crate) async fn finish(mut self, stop: impl Future<Output = SessionEndReason>) {
         let mut stop = pin!(stop);
         let stopped = tokio::select! {
@@ -692,8 +604,6 @@ impl SessionRuntime {
             stop: session_stop,
             reader,
             lua,
-            writer,
-            kept,
             ..
         } = self;
         // `Ok` with what the session left once it ended on its own, `Err`
@@ -706,37 +616,23 @@ impl SessionRuntime {
                 ended = &mut task => Ok(ended),
             },
         };
-        let (track, reason) = match ended {
+        let (torn_down, reason) = match ended {
             Ok(ended) => {
                 drop(session_stop);
-                (
-                    headless::torn_down(ended).await,
-                    SessionEndReason::Completed,
-                )
+                let torn_down = AssertUnwindSafe(headless::torn_down(ended));
+                (torn_down.catch_unwind().await, SessionEndReason::Completed)
             }
             Err(reason) => {
                 session_stop.stop();
-                // Returns once the task ended, an aborted one too, so the
-                // track it went down with already handed the keeper what it
-                // held when the flush below runs.
-                (headless::await_stopped(task, CLOSE_GRACE).await, reason)
+                // Returns once the task ended, an aborted one too, so nothing
+                // is added to the transcript any more.
+                let stopped = AssertUnwindSafe(headless::await_stopped(task, CLOSE_GRACE));
+                (stopped.catch_unwind().await, reason)
             }
         };
         hear_out(reader, lua, reason).await;
-        // Only now: ending the session for plugins stopped the background
-        // work that still spent.
-        drop(track);
-        // The keeper holds the writer too, which only the last owner shuts.
-        drop(kept.lock().unwrap_or_else(PoisonError::into_inner).take());
-        let Some(writer) = writer else {
-            return;
-        };
-        writer.flush().await;
-        if let Some(writer) = Arc::into_inner(writer) {
-            for unsaved in writer.shutdown(WRITER_DRAIN).await {
-                eprintln!("{SAVE_FAILED}{unsaved}");
-            }
-        }
+        // Only now: the plugins read the session through it until then.
+        drop(torn_down.unwrap_or_else(|panic| resume_unwind(panic)));
     }
 }
 
@@ -866,15 +762,14 @@ fn excluded_tools(policy: &Policy) -> Vec<String> {
 mod tests {
     use std::future::{pending, ready};
     use std::iter;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Once};
 
-    use maki_agent::session::{Resumed, StoredSession};
+    use maki_agent::session::Resumed;
     use maki_agent::tools::test_support::stub_ctx;
     use maki_agent::tools::{LocalTools, ToolRegistry};
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentInput, BackgroundNotice, CancelToken, Cutter, DoneReason,
-        HostPrompt, InputSource, PermissionsConfig, RunOrigin, SessionMailbox, TaskEnd, ToolOutput,
+        AgentConfig, AgentEvent, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
+        InputSource, PermissionsConfig, RunOrigin, SessionMailbox, TaskEnd, ToolOutput,
         event_stream,
     };
     use maki_config::SessionDefaults;
@@ -888,20 +783,14 @@ mod tests {
     use maki_providers::plugin::{
         self, DeclAuthority, Hook, ProviderDecl, ProviderHooks, Registration,
     };
-    use maki_providers::provider::{BoxFuture, Provider};
-    use maki_providers::{
-        AgentError, Message, ModelInfo, ProviderEvent, RequestOptions, Role, StreamResponse,
-        Timeouts, TokenUsage,
-    };
-    use maki_storage::StateDir;
+    use maki_providers::provider::BoxFuture;
+    use maki_providers::{AgentError, ModelInfo, Timeouts, TokenUsage};
     use maki_storage::id::{MakiId, SessionRef};
-    use maki_storage::sessions::SessionClaim;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::testing::{ScriptedProvider, Turn};
 
     const SLUG: &str = "scripted";
     const MODEL_ID: &str = "scripted-model";
@@ -964,16 +853,6 @@ maki.api.register_tool({
         "a keep-alive session must run a woken turn once its input ended";
     const AGENT_SENDS_ON: &str =
         "a frontend that stopped reading must not fail what the agent sends";
-    const PARTIAL: &str = "half a reply";
-    const CUT_NOTE_STORED: &str = "a run a stop cut short must leave its cut-off note on disk";
-    const SESSION_KEPT: &str = "a failed run must not take back a session already on disk";
-    const REPLY: &str = "the build is green";
-    const FIRST_REQUEST_FAILS: &str = "the first request fails";
-    const UNBORN_UNWRITTEN: &str = "a session no model answered must have no file";
-    const BORN_KEEPS_PROMPTS: &str =
-        "the first write must carry the prompt of the failed run before it";
-    /// The failed run's and the answered one's.
-    const PROMPTS_SENT: usize = 2;
     const FIRST_ITEM: &str = "k-1";
     const SECOND_ITEM: &str = "k-2";
     const TAKEN_TWICE: &str = "a take empties the offer";
@@ -988,53 +867,6 @@ maki.api.register_tool({
     const JUMPED_AHEAD: &str = "nothing posted joins ahead of a post the run may not take";
     const CLOSED_TAKEN: &str = "a closed host hands over and offers nothing";
     const MOVED_PAST: &str = "a post the run moved past waits for the host's next offer";
-    const GONE_BEFORE_THE_RESET: &str =
-        "the agent's cut must leave the file for the host to delete";
-    const DELETED_WRONG: &str =
-        "the host's delete takes an emptied file whoever wrote it, and keeps one stored since";
-
-    /// Fails its first request at once, then answers from its script.
-    #[derive(Clone)]
-    struct FailsFirst {
-        failed: Arc<AtomicBool>,
-        script: ScriptedProvider,
-    }
-
-    impl Provider for FailsFirst {
-        fn stream_message<'a>(
-            &'a self,
-            model: &'a Model,
-            messages: &'a [Message],
-            system: &'a str,
-            tools: &'a Value,
-            event_tx: &'a UnboundedSender<ProviderEvent>,
-            opts: RequestOptions,
-            session_id: Option<&'a SessionRef>,
-        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-            if !self.failed.swap(true, Ordering::Relaxed) {
-                return Box::pin(ready(Err(AgentError::Config {
-                    message: FIRST_REQUEST_FAILS.into(),
-                })));
-            }
-            self.script
-                .stream_message(model, messages, system, tools, event_tx, opts, session_id)
-        }
-
-        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
-            self.script.list_models()
-        }
-    }
-
-    impl Connector for FailsFirst {
-        fn connect<'a>(
-            &'a self,
-            _model: &'a mut Model,
-            _timeouts: Timeouts,
-        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
-            let provider: Arc<dyn Provider> = Arc::new(self.clone());
-            Box::pin(ready(Ok(provider)))
-        }
-    }
 
     struct Listing;
 
@@ -1080,12 +912,6 @@ maki.api.register_tool({
         }
     }
 
-    /// Spawns its writer, so it needs a runtime.
-    fn writer(tmp: &TempDir) -> Arc<StorageWriter> {
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        Arc::new(StorageWriter::new(dir, unbounded_channel().0))
-    }
-
     /// Registered once per process, since a load replaces every provider.
     fn model(slug: &str, model_id: &str) -> Model {
         static REGISTERED: Once = Once::new();
@@ -1112,7 +938,6 @@ maki.api.register_tool({
 
     fn params(tmp: &TempDir, model: Model, policy: Policy, lua: Option<LuaHost>) -> RuntimeParams {
         let id = MakiId::generate();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
         RuntimeParams {
             setup: SessionSetup {
                 model,
@@ -1126,7 +951,6 @@ maki.api.register_tool({
                 mcp_handle: None,
                 initial_wd: tmp.path().to_path_buf(),
                 resumed: Resumed::empty(SessionRef::from(id)),
-                claim: SessionClaim::acquire(id, &dir).expect("nothing else holds it"),
                 yolo: false,
                 host_prompt: HostPrompt::default(),
                 defaults: SessionDefaults::default(),
@@ -1141,7 +965,6 @@ maki.api.register_tool({
             mode: AgentMode::Build,
             lua,
             connector: None,
-            writer: writer(tmp),
         }
     }
 
@@ -1207,24 +1030,6 @@ maki.api.register_tool({
             }
         }
         origins
-    }
-
-    async fn streaming(events: &mut RuntimeEvents) {
-        while let Some(envelope) = events.next().await {
-            if matches!(envelope.event, AgentEvent::TextDelta { .. }) {
-                return;
-            }
-        }
-        panic!("the session ended before its model streamed");
-    }
-
-    async fn run_failed(events: &mut RuntimeEvents) {
-        while let Some(envelope) = events.next().await {
-            if matches!(envelope.event, AgentEvent::Error { .. }) {
-                return;
-            }
-        }
-        panic!("the session ended before a run failed");
     }
 
     async fn run_started(events: &mut RuntimeEvents) {
@@ -1446,113 +1251,6 @@ maki.api.register_tool({
         );
     }
 
-    /// A cancel while the model streams, then a close: the run adds its
-    /// cut-off note only as it hears the cancel, and the session's last
-    /// checkpoint, flushed before `finish` returns, still puts it on disk.
-    #[tokio::test]
-    async fn a_run_cut_short_leaves_its_cut_off_note_on_disk() {
-        let tmp = TempDir::new().unwrap();
-        let policy = policy(BackgroundMode::Detached, QuestionMode::Excluded);
-        let mut params = params(&tmp, ScriptedProvider::model(), policy, None);
-        params.setup.config = AgentConfig::default();
-        params.connector = Some(Arc::new(ScriptedProvider::new(vec![Turn::Stall(PARTIAL)])));
-        let id = params.setup.resumed.id.id();
-        let (session, mut events) = SessionRuntime::spawn(params).await;
-        session.send(prompt()).unwrap();
-        streaming(&mut events).await;
-
-        session.canceller().cancel();
-        session.finish(ready(SessionEndReason::Delete)).await;
-
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let stored = StoredSession::load(id, &dir).expect(CUT_NOTE_STORED);
-        // The cancel marker follows the cut reply, so the reply is not last.
-        let reply = stored
-            .messages()
-            .iter()
-            .rfind(|message| message.role == Role::Assistant)
-            .expect(CUT_NOTE_STORED);
-        let text = reply.first_text_content().expect(CUT_NOTE_STORED);
-        assert_eq!(
-            text,
-            format!("{PARTIAL}\n\n{}", Cutter::User.cut_reply_note()),
-            "{CUT_NOTE_STORED}"
-        );
-    }
-
-    /// A cancel before the model's first token leaves the prompt and the
-    /// cancel marker, no answer, and that reaches disk: only a failed run
-    /// leaves a new session unborn. A run that fails after it keeps it.
-    #[tokio::test]
-    async fn a_failed_run_after_a_cancelled_one_keeps_the_session() {
-        let tmp = TempDir::new().unwrap();
-        let policy = policy(BackgroundMode::Detached, QuestionMode::Excluded);
-        let mut params = params(&tmp, ScriptedProvider::model(), policy, None);
-        params.setup.config = AgentConfig::default();
-        // An empty delta: the request is out, and the cancel lands before
-        // its first token. The script then runs out, which fails the next
-        // run.
-        params.connector = Some(Arc::new(ScriptedProvider::new(vec![Turn::Stall("")])));
-        let id = params.setup.resumed.id.id();
-        let (session, mut events) = SessionRuntime::spawn(params).await;
-        session.send(prompt()).unwrap();
-        streaming(&mut events).await;
-
-        session.canceller().cancel();
-        session.send(prompt()).unwrap();
-        run_failed(&mut events).await;
-        session.finish(ready(SessionEndReason::Shutdown)).await;
-
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let stored = StoredSession::load(id, &dir).expect(SESSION_KEPT);
-        assert!(
-            stored
-                .messages()
-                .iter()
-                .any(|message| message.user_text() == Some(PROMPT)),
-            "{SESSION_KEPT}"
-        );
-    }
-
-    /// A new session gets no file until a model answered. The failed run's
-    /// prompt stays in the history meanwhile, so the model sees it again,
-    /// and the first write carries it along with the answered one.
-    #[tokio::test]
-    async fn a_failed_first_run_writes_nothing_and_the_first_answer_stores_its_prompt() {
-        let tmp = TempDir::new().unwrap();
-        let policy = policy(BackgroundMode::Detached, QuestionMode::Excluded);
-        let mut params = params(&tmp, ScriptedProvider::model(), policy, None);
-        params.setup.config = AgentConfig::default();
-        params.connector = Some(Arc::new(FailsFirst {
-            failed: Arc::default(),
-            script: ScriptedProvider::new(vec![Turn::Text(REPLY)]),
-        }));
-        let writer = Arc::clone(&params.writer);
-        let id = params.setup.resumed.id.id();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let (session, mut events) = SessionRuntime::spawn(params).await;
-        session.send(prompt()).unwrap();
-        run_failed(&mut events).await;
-        writer.flush().await;
-        assert!(StoredSession::load(id, &dir).is_err(), "{UNBORN_UNWRITTEN}");
-
-        session.send(prompt()).unwrap();
-        session.finish(pending()).await;
-
-        let stored = StoredSession::load(id, &dir).expect(BORN_KEEPS_PROMPTS);
-        let prompts = stored
-            .messages()
-            .iter()
-            .filter(|message| message.user_text() == Some(PROMPT))
-            .count();
-        assert_eq!(prompts, PROMPTS_SENT, "{BORN_KEEPS_PROMPTS}");
-        let reply = stored
-            .messages()
-            .last()
-            .and_then(Message::first_text_content);
-        assert_eq!(reply, Some(REPLY), "{BORN_KEEPS_PROMPTS}");
-    }
-
     /// The input ends on this, so only a run that answers host input
     /// publishes it, and only once it ended.
     #[test_case(RunOrigin::Prompt { input: ANSWERED_INPUT, text: String::new() }, ANSWERED_INPUT ; "prompt")]
@@ -1757,64 +1455,5 @@ maki.api.register_tool({
 
         assert!(!steering.heard(&QueueItemId(FIRST_ITEM.into())));
         assert!(taken(&steering).is_empty(), "{MOVED_PAST}");
-    }
-
-    /// The agent's cut to nothing leaves the file, so no client finds it
-    /// gone before the reset. The host's delete after it takes the file
-    /// whoever wrote it, as for a session loaded and rewound before any
-    /// turn, unless a prompt queued behind the rewind stored it again.
-    #[test_case(true, false ; "written_here_goes_after_the_reset")]
-    #[test_case(false, false ; "loaded_and_rewound_at_once_goes")]
-    #[test_case(true, true ; "stored_again_by_a_queued_prompt_stays")]
-    #[tokio::test]
-    async fn a_rewind_to_nothing_deletes_only_after_the_reset(by_turn: bool, stored_again: bool) {
-        let tmp = TempDir::new().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let writer = writer(&tmp);
-        let kept = Keeping::on(&writer);
-        let mut track = SharedKeeper(Arc::clone(&kept));
-        let claim = SessionClaim::fresh(&dir);
-        let mut session = StoredSession::new(MODEL_ID, &tmp.path().to_string_lossy());
-        session.id = claim.id();
-        let mut session = Arc::new(session);
-        let held = |text: &str| HistorySnapshot::new(vec![Message::user(text.into())]);
-        if by_turn {
-            let meta = SessionMeta::default();
-            track.keep(
-                &mut session,
-                &claim,
-                &held(PROMPT),
-                meta,
-                TokenUsage::default(),
-            );
-        } else {
-            Arc::make_mut(&mut session).push_message(Message::user(PROMPT.into()));
-            claim.persist(&*session).unwrap();
-        }
-
-        track.emptied(&claim);
-        writer.flush().await;
-        assert!(
-            StoredSession::load(claim.id(), &dir).is_ok(),
-            "{GONE_BEFORE_THE_RESET}"
-        );
-
-        if stored_again {
-            let meta = SessionMeta::default();
-            track.keep(
-                &mut session,
-                &claim,
-                &held(NOTICE_BODY),
-                meta,
-                TokenUsage::default(),
-            );
-        }
-        delete_emptied(&kept);
-        writer.flush().await;
-        assert_eq!(
-            StoredSession::load(claim.id(), &dir).is_ok(),
-            stored_again,
-            "{DELETED_WRONG}"
-        );
     }
 }
