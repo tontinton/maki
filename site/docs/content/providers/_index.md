@@ -368,15 +368,15 @@ Models are listed live from the API. Managed policies come first, with short ids
 
 - **Env var**: `SYNTHETIC_API_KEY`
 - **API**: `https://api.synthetic.new/openai/v1`
-- **Features**: Reasoning effort (minimal, low, medium, high, xhigh, max), open-weight models
+- **Features**: Reasoning effort (minimal, low, medium, high, xhigh, max), open-weight models, live prices and limits
 
 | Tier | Models | Pricing (in/out per 1M tokens) | Context |
 |------|--------|-------------------------------|---------|
-| Weak | **hf:zai-org/GLM-4.7-Flash** (default) | $0.10 / $0.50 | 200K ctx / 131K out |
-| Medium | **hf:deepseek-ai/DeepSeek-V3.2** (default) | $0.56 / $1.68 | 200K ctx / 131K out |
-| Strong | **hf:moonshotai/Kimi-K2.5** (default) | $0.45 / $3.40 | 200K ctx / 131K out |
+| Weak | **syn:small:text** (default) | unknown | 128K ctx / 32K out |
+| Medium | **syn:large:text** (default) | unknown | 128K ctx / 32K out |
+| Strong | **syn:large:vision** (default) | unknown | 128K ctx / 32K out |
 
-Defaults: hf:moonshotai/Kimi-K2.5 (strong), hf:deepseek-ai/DeepSeek-V3.2 (medium), hf:zai-org/GLM-4.7-Flash (weak)
+Defaults: syn:large:vision (strong), syn:large:text (medium), syn:small:text (weak)
 
 ### TensorX
 
