@@ -520,8 +520,8 @@ impl App {
         let chat = &mut self.chats[tab];
         if let Some(EndOutput::Result(stored)) = &left {
             let facts = CallFacts {
-                subagent: None,
                 stored: stored.as_ref(),
+                ..CallFacts::default()
             };
             chat.moved_call_ended(call, facts);
         }

@@ -3805,7 +3805,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "maki"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "maki-acp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "maki-agent"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "maki-config"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arc-swap",
  "dotenvy",
@@ -3937,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "maki-config-macro"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3946,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "maki-docgen"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "maki-agent",
  "maki-config",
@@ -3961,7 +3961,7 @@ dependencies = [
 
 [[package]]
 name = "maki-highlight"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arc-swap",
  "serde_json",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "maki-interpreter"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "getrandom 0.4.3",
  "monty",
@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "maki-lua"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -4052,6 +4052,7 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "unicode-segmentation",
  "unicode-width",
  "url",
  "wasmparser",
@@ -4061,7 +4062,7 @@ dependencies = [
 
 [[package]]
 name = "maki-lua-macro"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4070,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "maki-markdown"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fastrand",
  "maki-highlight",
@@ -4082,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "maki-otel"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "http",
  "maki-config",
@@ -4100,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "maki-pack"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "maki-storage",
  "serde",
@@ -4114,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "maki-protocol"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4129,7 +4130,7 @@ dependencies = [
 
 [[package]]
 name = "maki-providers"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arc-swap",
  "aws-config",
@@ -4173,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "maki-server"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4194,7 +4195,7 @@ dependencies = [
 
 [[package]]
 name = "maki-storage"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bs58",
  "etcetera",
@@ -4215,7 +4216,7 @@ dependencies = [
 
 [[package]]
 name = "maki-ui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arboard",
  "arc-swap",

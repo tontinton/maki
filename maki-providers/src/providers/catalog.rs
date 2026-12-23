@@ -36,7 +36,7 @@ use crate::providers::openai_compat::{
     DEFAULT_MAX_TOKENS_FIELD, MODELS_PATH, OpenAiCompatConfig, OpenAiCompatProvider,
 };
 use crate::providers::{
-    ResolvedAuth, Timeouts, http_client, ok_sse, opencode, plugin, status_and_text,
+    KeyHeader, ResolvedAuth, Timeouts, http_client, ok_sse, opencode, plugin, status_and_text,
 };
 use crate::spec::ProviderRegistry;
 use crate::{
@@ -75,7 +75,8 @@ const CATALOG_URL: &str = "https://models.dev/api.json";
 const CATALOG_CACHE_FILE: &str = "models-dev-catalog.json";
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(86400);
 
-pub(crate) const ALLOWED_NPM: &[&str] = &["@ai-sdk/openai-compatible", "@ai-sdk/anthropic"];
+const MESSAGES_NPM: &str = "@ai-sdk/anthropic";
+pub(crate) const ALLOWED_NPM: &[&str] = &["@ai-sdk/openai-compatible", MESSAGES_NPM];
 
 const IMAGE_MODALITY: &str = "image";
 
@@ -146,15 +147,9 @@ fn quirks_for(slug: &str) -> ProviderQuirks {
 pub struct ProviderData {
     pub slug: String,
     pub display_name: String,
-    /// Environment variable names for API keys
     pub env_keys: Vec<String>,
-    /// API base URL
     pub base_url: Option<String>,
-    /// NPM package name. Used to determine how to interact with the model.
-    pub npm: String,
-    /// API format (ChatCompletions or Messages)
     pub api_format: EndpointType,
-    /// Models for this provider
     pub models: HashMap<String, CatalogMeta>,
     pub quirks: ProviderQuirks,
 }
@@ -172,7 +167,6 @@ impl ProviderData {
     pub(crate) fn new(
         slug: String,
         catalog_provider: &schema::CatalogProvider,
-        api_format: EndpointType,
         models: HashMap<String, CatalogMeta>,
     ) -> Self {
         Self {
@@ -181,8 +175,7 @@ impl ProviderData {
             display_name: catalog_provider.name.clone(),
             env_keys: catalog_provider.env.clone(),
             base_url: catalog_provider.api.clone(),
-            npm: catalog_provider.npm.clone(),
-            api_format,
+            api_format: determine_catalog_format(&catalog_provider.npm),
             models,
         }
     }
@@ -229,56 +222,44 @@ impl ProviderData {
         Ok(auth)
     }
 
-    fn auth_headers(&self, api_key: &str) -> Vec<(String, String)> {
-        match self.npm.as_str() {
-            "@ai-sdk/anthropic" => vec![("x-api-key".into(), api_key.into())],
-            _ => vec![("authorization".into(), format!("Bearer {api_key}"))],
-        }
-    }
-
     fn auth_for(&self, api_key: &str) -> Result<ResolvedAuth, AgentError> {
-        Ok(ResolvedAuth::new(&self.slug, self.auth_headers(api_key))?
+        let header = match self.api_format {
+            EndpointType::Messages => KeyHeader::Raw(anthropic::API_KEY_HEADER),
+            EndpointType::ChatCompletions => KeyHeader::Bearer,
+        };
+        Ok(header
+            .auth(&self.slug, api_key)?
             .with_base_url(self.base_url.clone()))
-    }
-
-    pub fn build_auth(&self, state_dir: &StateDir) -> Result<Authentication, AgentError> {
-        if let Some(key) = self.resolve_api_key(state_dir) {
-            return Ok(Authentication::KeyBased(self.auth_for(&key)?));
-        }
-        match self.quirks.free_tier {
-            Some(tier) => Ok(Authentication::FreeKey(
-                self.auth_for(tier.public_key)?,
-                tier,
-            )),
-            None => Ok(Authentication::NoAuth),
-        }
     }
 
     /// Whether [`CatalogProvider::new`] would build, asked without building
     /// it and its clients. A free tier counts opted in or not: the opt-in
     /// only picks [`CatalogAuth::FreeOnly`] over [`CatalogAuth::Gated`].
     pub(crate) fn catalog_available(&self, state_dir: &StateDir) -> bool {
-        matches!(
-            self.build_auth(state_dir),
-            Ok(Authentication::KeyBased(_) | Authentication::FreeKey(..))
-        )
+        self.catalog_auth(state_dir, false).is_ok()
     }
 
+    /// The free tier's auth is built even when it ends up [`CatalogAuth::Gated`],
+    /// so a broken `[<slug>.headers]` fails either way.
     pub(crate) fn catalog_auth(
         &self,
         state_dir: &StateDir,
         allow_free_fallback: bool,
     ) -> Result<CatalogAuth, AgentError> {
-        Ok(match self.build_auth(state_dir)? {
-            Authentication::KeyBased(auth) => CatalogAuth::Keyed(auth),
-            Authentication::FreeKey(auth, _) if allow_free_fallback => CatalogAuth::FreeOnly(auth),
-            Authentication::FreeKey(_, tier) => CatalogAuth::Gated(tier),
-            Authentication::NoAuth => {
-                let slug = &self.slug;
-                return Err(config_error(format!(
-                    "no API key configured for provider '{slug}'; run `maki auth login {slug}`"
-                )));
-            }
+        if let Some(key) = self.resolve_api_key(state_dir) {
+            return Ok(CatalogAuth::Keyed(self.auth_for(&key)?));
+        }
+        let Some(tier) = self.quirks.free_tier else {
+            let slug = &self.slug;
+            return Err(config_error(format!(
+                "no API key configured for provider '{slug}'; run `maki auth login {slug}`"
+            )));
+        };
+        let auth = self.auth_for(tier.public_key)?;
+        Ok(if allow_free_fallback {
+            CatalogAuth::FreeOnly(auth)
+        } else {
+            CatalogAuth::Gated(tier)
         })
     }
 
@@ -289,14 +270,13 @@ impl ProviderData {
     ) -> Vec<ModelInfo> {
         // A broken `[<slug>.headers]` hides the models instead of killing the
         // whole listing; creating the provider reports the real error.
-        let Ok(auth) = self.build_auth(state_dir) else {
+        let Ok(auth) = self.catalog_auth(state_dir, enable_free_models) else {
             return Vec::new();
         };
-        let unlocks = Unlocks::from_authentication(&auth);
         let mut models: Vec<ModelInfo> = self
             .models
             .iter()
-            .filter(|(_, meta)| self.lists_model(meta, unlocks, enable_free_models))
+            .filter(|(_, meta)| self.lists_model(meta, &auth, enable_free_models))
             .map(|(model_id, meta)| meta.model_info(model_id))
             .collect();
         models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -306,42 +286,20 @@ impl ProviderData {
     /// The one listing rule both wires read: a provider with a free tier treats
     /// zero-priced rows as opt-in, a freemium catalog shows them either way,
     /// and the public key unlocks only the free ones.
-    fn lists_model(&self, meta: &CatalogMeta, unlocks: Unlocks, enable_free_models: bool) -> bool {
+    fn lists_model(
+        &self,
+        meta: &CatalogMeta,
+        auth: &CatalogAuth,
+        enable_free_models: bool,
+    ) -> bool {
         let free = is_free_model(meta);
         let shows_free = self.quirks.free_tier.is_none() || enable_free_models;
         (shows_free || !free)
-            && match unlocks {
-                Unlocks::All => true,
-                Unlocks::FreeOnly => free,
-                Unlocks::Nothing => false,
+            && match auth {
+                CatalogAuth::Keyed(_) => true,
+                CatalogAuth::FreeOnly(_) => free,
+                CatalogAuth::Gated(_) => false,
             }
-    }
-}
-
-/// What a resolved credential lets a listing show, so both wires spell the auth
-/// rule once.
-#[derive(Clone, Copy)]
-enum Unlocks {
-    All,
-    FreeOnly,
-    Nothing,
-}
-
-impl Unlocks {
-    fn from_authentication(auth: &Authentication) -> Self {
-        match auth {
-            Authentication::KeyBased(_) => Self::All,
-            Authentication::FreeKey(..) => Self::FreeOnly,
-            Authentication::NoAuth => Self::Nothing,
-        }
-    }
-
-    fn from_catalog_auth(auth: &CatalogAuth) -> Self {
-        match auth {
-            CatalogAuth::Keyed(_) => Self::All,
-            CatalogAuth::FreeOnly(_) => Self::FreeOnly,
-            CatalogAuth::Gated(_) => Self::Nothing,
-        }
     }
 }
 
@@ -376,22 +334,21 @@ impl CatalogMeta {
             pricing: Some(self.pricing.clone().unwrap_or_default()),
             supports_thinking: self.supports_thinking,
             supports_vision: self.supports_vision,
-            tier: None,
-            provider_info: None,
-            extra: None,
-            effort: None,
+            ..Default::default()
         }
     }
-}
 
-#[derive(Clone)]
-pub enum Authentication {
-    /// User has a configured API key — all models accessible
-    KeyBased(ResolvedAuth),
-    /// The provider's public token; unlocks zero-priced models only
-    FreeKey(ResolvedAuth, FreeTier),
-    /// No authentication available
-    NoAuth,
+    pub(crate) fn stream_model(&self, model: &Model, id: &str) -> Model {
+        Model {
+            id: id.to_owned(),
+            // The turn budget the agent set rides along in `..model`, and
+            // [`Model::output_tokens`] clamps it to this cap on read, so
+            // reporting what the endpoint accepts is all this has to do.
+            max_output_tokens: Some(self.max_output()),
+            context_window: self.context_window(),
+            ..model.clone()
+        }
+    }
 }
 
 pub(crate) struct CatalogData {
@@ -462,9 +419,7 @@ impl CatalogData {
 
             let models = parse_models(&provider.models);
             let model_count = models.len();
-            let api_format = determine_catalog_format(&provider.npm);
-            let provider_data =
-                ProviderData::new(provider_id.clone(), &provider, api_format, models);
+            let provider_data = ProviderData::new(provider_id.clone(), &provider, models);
             providers.insert(provider_id.clone(), provider_data);
 
             debug!(
@@ -705,7 +660,7 @@ async fn fetch_remote_catalog_async(client: &Client) -> Result<schema::CatalogIn
 
 fn determine_catalog_format(npm: &str) -> EndpointType {
     match npm {
-        "@ai-sdk/anthropic" => EndpointType::Messages,
+        MESSAGES_NPM => EndpointType::Messages,
         _ => EndpointType::ChatCompletions,
     }
 }
@@ -790,7 +745,6 @@ async fn fetch_catalog(state_dir: &StateDir) -> Result<CatalogData, AgentError> 
     Ok(CatalogData::from_index(index, state_dir))
 }
 
-// Try cache first, then fetch from remote.
 async fn init_catalog() -> CatalogData {
     let state_dir = match StateDir::resolve() {
         Ok(s) => s,
@@ -1010,19 +964,10 @@ impl Provider for CatalogProvider {
                         model.id, self.data.slug
                     ),
                 })?;
-            let stream_model = Model {
-                id: model.id.clone(),
-                // The turn budget the agent set rides along in `..model`, and
-                // [`Model::output_tokens`] clamps it to this cap on read, so
-                // reporting what the endpoint accepts is all this has to do.
-                max_output_tokens: Some(meta.max_output()),
-                context_window: meta.context_window(),
-                ..model.clone()
-            };
             self.transport
                 .stream(
                     self.data.api_format,
-                    &stream_model,
+                    &meta.stream_model(model, &model.id),
                     messages,
                     system,
                     tools,
@@ -1040,7 +985,6 @@ impl Provider for CatalogProvider {
                 true => self.served_ids().await,
                 false => None,
             };
-            let unlocks = Unlocks::from_catalog_auth(&self.auth);
             Ok(self
                 .data
                 .models
@@ -1048,7 +992,7 @@ impl Provider for CatalogProvider {
                 .filter(|(model_id, _)| served.as_ref().is_none_or(|ids| ids.contains(*model_id)))
                 .filter(|(_, meta)| {
                     self.data
-                        .lists_model(meta, unlocks, self.free_models_enabled)
+                        .lists_model(meta, &self.auth, self.free_models_enabled)
                 })
                 .map(|(model_id, meta)| meta.model_info(model_id))
                 .collect())
@@ -1202,9 +1146,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Authentication, CatalogData, CatalogMeta, CatalogTransport, EndpointType, ProviderData,
-        ProviderQuirks, SessionRef, StateDir, available_if_warm, determine_catalog_format,
-        parse_model, quirks_for,
+        CatalogAuth, CatalogData, CatalogMeta, CatalogTransport, EndpointType, MESSAGES_NPM,
+        ProviderData, ProviderQuirks, SessionRef, StateDir, available_if_warm, parse_model,
+        quirks_for,
     };
     use crate::model::{FactSources, Model, ModelEntry, ModelInfo, ModelPricing};
     use crate::provider::Provider;
@@ -1245,7 +1189,6 @@ mod tests {
     /// well have set, and then the free fallback would never kick in.
     const UNSET_KEY_ENV: &str = "MAKI_TEST_UNSET_KEY";
     const CHAT_NPM: &str = "@ai-sdk/openai-compatible";
-    const MESSAGES_NPM: &str = "@ai-sdk/anthropic";
     const CATALOG_API_URL: &str = "https://catalog.example/v1";
     const LISTED_MODEL: &str = "listed";
     const REJECTED: &[Canned] = &[Canned::json(401, r#"{"error":{"message":"no"}}"#)];
@@ -1264,7 +1207,6 @@ mod tests {
             display_name: "Test".into(),
             env_keys: vec![],
             base_url: None,
-            npm: "@ai-sdk/openai".into(),
             api_format: EndpointType::ChatCompletions,
             models: HashMap::new(),
             quirks: ProviderQuirks::default(),
@@ -1319,7 +1261,6 @@ mod tests {
             display_name: "Opencode Go".into(),
             env_keys: vec![env_key.into()],
             base_url: Some("https://opencode.ai/zen/go/v1".into()),
-            npm: "@ai-sdk/openai-compatible".into(),
             api_format: EndpointType::ChatCompletions,
             models: HashMap::from([
                 ("paid-model".into(), priced(PAID_INPUT_PRICE)),
@@ -1559,90 +1500,6 @@ mod tests {
     }
 
     #[test]
-    fn catalog_format_messages_for_anthropic() {
-        assert_eq!(
-            determine_catalog_format("@ai-sdk/anthropic"),
-            EndpointType::Messages
-        );
-    }
-
-    #[test]
-    fn catalog_format_chat_for_openai_compat() {
-        assert_eq!(
-            determine_catalog_format("@ai-sdk/openai-compatible"),
-            EndpointType::ChatCompletions
-        );
-    }
-
-    #[test]
-    fn catalog_provider_roundtrip_json() {
-        let provider = CatalogProvider {
-            name: "Test Provider".into(),
-            env: vec!["TEST_API_KEY".into()],
-            npm: "@ai-sdk/openai-compatible".into(),
-            api: Some("https://test.api/v1".into()),
-            models: HashMap::from([(
-                "test-model".into(),
-                CatalogModel {
-                    limit: Some(CatalogLimits {
-                        context: Some(128_000),
-                        input: None,
-                        output: Some(64_000),
-                    }),
-                    cost: Some(CatalogCost {
-                        input: Some(0.5),
-                        output: Some(1.5),
-                        cache_read: Some(0.1),
-                        cache_write: Some(0.2),
-                    }),
-                    provider: None,
-                    ..Default::default()
-                },
-            )]),
-        };
-
-        let json = serde_json::to_string_pretty(&provider).unwrap();
-        let deserialized: CatalogProvider = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.name, "Test Provider");
-        assert_eq!(deserialized.npm, "@ai-sdk/openai-compatible");
-        assert!(deserialized.models.contains_key("test-model"));
-        let model = &deserialized.models["test-model"];
-        let cost = model.cost.as_ref().unwrap();
-        assert_eq!(cost.input, Some(0.5));
-        assert_eq!(cost.output, Some(1.5));
-    }
-
-    #[test]
-    fn catalog_index_roundtrip_json() {
-        let mut providers: CatalogIndex = HashMap::new();
-        providers.insert(
-            "test-provider".into(),
-            CatalogProvider {
-                name: "Test".into(),
-                env: vec![],
-                npm: "@ai-sdk/openai".into(),
-                api: Some("https://test.api/v1".into()),
-                models: HashMap::from([(
-                    "test-model".into(),
-                    CatalogModel {
-                        limit: None,
-                        cost: None,
-                        provider: None,
-                        ..Default::default()
-                    },
-                )]),
-            },
-        );
-
-        let json = serde_json::to_string_pretty(&providers).unwrap();
-        let deserialized: CatalogIndex = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(deserialized.len(), 1);
-        assert!(deserialized.contains_key("test-provider"));
-    }
-
-    #[test]
     fn catalog_provider_missing_optional_fields() {
         let json = r#"{
             "name": "Minimal",
@@ -1657,7 +1514,53 @@ mod tests {
     }
 
     #[test]
-    fn catalog_model_missing_cost_and_provider() {
+    fn catalog_index_survives_the_cache_roundtrip() {
+        let index: CatalogIndex = HashMap::from([(
+            ZAI_SLUG.into(),
+            CatalogProvider {
+                name: "Test".into(),
+                env: vec![UNSET_KEY_ENV.into()],
+                npm: CHAT_NPM.into(),
+                api: Some(CATALOG_API_URL.into()),
+                models: HashMap::from([(
+                    LISTED_MODEL.into(),
+                    CatalogModel {
+                        limit: Some(CatalogLimits {
+                            context: Some(PAID_CONTEXT),
+                            output: Some(PAID_OUTPUT),
+                        }),
+                        cost: Some(CatalogCost {
+                            input: Some(UNLISTED_INPUT_PRICE),
+                            output: Some(UNLISTED_OUTPUT_PRICE),
+                            cache_read: Some(UNLISTED_CACHE_READ),
+                            cache_write: None,
+                        }),
+                        ..Default::default()
+                    },
+                )]),
+            },
+        )]);
+
+        let json = serde_json::to_string(&index).unwrap();
+        let cached: CatalogIndex = serde_json::from_str(&json).unwrap();
+
+        let provider = &cached[ZAI_SLUG];
+        assert_eq!(provider.env, [UNSET_KEY_ENV]);
+        assert_eq!(provider.npm, CHAT_NPM);
+        assert_eq!(provider.api.as_deref(), Some(CATALOG_API_URL));
+        let model = &provider.models[LISTED_MODEL];
+        let limit = model.limit.as_ref().unwrap();
+        assert_eq!(limit.context, Some(PAID_CONTEXT));
+        assert_eq!(limit.output, Some(PAID_OUTPUT));
+        let cost = model.cost.as_ref().unwrap();
+        assert_eq!(cost.input, Some(UNLISTED_INPUT_PRICE));
+        assert_eq!(cost.output, Some(UNLISTED_OUTPUT_PRICE));
+        assert_eq!(cost.cache_read, Some(UNLISTED_CACHE_READ));
+        assert_eq!(cost.cache_write, None);
+    }
+
+    #[test]
+    fn catalog_model_missing_cost() {
         let json = r#"{
             "name": "Test",
             "npm": "@ai-sdk/openai",
@@ -1670,7 +1573,6 @@ mod tests {
         let model = &provider.models["m1"];
         assert_eq!(model.limit.as_ref().unwrap().context, Some(64000));
         assert!(model.cost.is_none());
-        assert!(model.provider.is_none());
     }
 
     #[test]
@@ -1686,12 +1588,7 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "test".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("test".into(), &provider, HashMap::new());
         // No env var set — returns None (no OPENCODE_API_KEY in env)
         assert!(provider_data.resolve_api_key(&state_dir).is_none());
     }
@@ -1705,22 +1602,17 @@ mod tests {
                 .into_iter()
                 .map(|s| s.to_string())
                 .collect(),
-            npm: "@ai-sdk/anthropic".into(),
+            npm: MESSAGES_NPM.into(),
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "anthropic".into(),
-            &provider,
-            EndpointType::Messages,
-            HashMap::new(),
-        );
+        let provider_data = ProviderData::new("anthropic".into(), &provider, HashMap::new());
         // ANTHROPIC_SECRET_KEY is not set.
         assert!(provider_data.resolve_api_key(&state_dir).is_none());
     }
 
     #[test]
-    fn catalog_provider_build_auth_no_key_returns_none() {
+    fn catalog_auth_without_key_or_free_tier_errors() {
         let (_tmp, state_dir) = temp_state_dir();
         let provider = CatalogProvider {
             name: "Test".into(),
@@ -1729,21 +1621,12 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "test".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
-        // No env vars and no OPENCODE_API_KEY fallback — no auth
-        assert!(matches!(
-            provider_data.build_auth(&state_dir).unwrap(),
-            Authentication::NoAuth
-        ));
+        let provider_data = ProviderData::new("test".into(), &provider, HashMap::new());
+        assert!(provider_data.catalog_auth(&state_dir, true).is_err());
     }
 
     #[test]
-    fn catalog_provider_build_auth_public_fallback() {
+    fn catalog_auth_public_fallback() {
         let (_tmp, state_dir) = temp_state_dir();
         let provider = CatalogProvider {
             name: "Test".into(),
@@ -1752,24 +1635,19 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "opencode".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
-        let auth = provider_data.build_auth(&state_dir).unwrap();
+        let provider_data = ProviderData::new("opencode".into(), &provider, HashMap::new());
+        let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
-            Authentication::FreeKey(resolved, _) => {
+            CatalogAuth::FreeOnly(resolved) => {
                 assert_eq!(resolved.header_list()[0].0, "authorization");
                 assert_eq!(resolved.header_list()[0].1, "Bearer public");
             }
-            _ => panic!("expected FreeKey"),
+            _ => panic!("expected FreeOnly"),
         }
     }
 
     #[test]
-    fn catalog_provider_build_auth_key_based() {
+    fn catalog_auth_key_based() {
         let (_tmp, state_dir) = temp_state_dir();
         unsafe { std::env::set_var("MAKI_TEST_AUTH_KEY", "sk-real-key") };
         let provider = CatalogProvider {
@@ -1782,25 +1660,20 @@ mod tests {
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "test".into(),
-            &provider,
-            EndpointType::ChatCompletions,
-            HashMap::new(),
-        );
-        let auth = provider_data.build_auth(&state_dir).unwrap();
+        let provider_data = ProviderData::new("test".into(), &provider, HashMap::new());
+        let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
-            Authentication::KeyBased(resolved) => {
+            CatalogAuth::Keyed(resolved) => {
                 assert_eq!(resolved.header_list()[0].0, "authorization");
                 assert_eq!(resolved.header_list()[0].1, "Bearer sk-real-key");
             }
-            _ => panic!("expected KeyBased"),
+            _ => panic!("expected Keyed"),
         }
         unsafe { std::env::remove_var("MAKI_TEST_AUTH_KEY") };
     }
 
     #[test]
-    fn catalog_provider_build_auth_x_api_key() {
+    fn catalog_auth_x_api_key() {
         let (_tmp, state_dir) = temp_state_dir();
         unsafe { std::env::set_var("MAKI_TEST_ANTHROPIC_KEY", "sk-ant-key") };
         let provider = CatalogProvider {
@@ -1809,23 +1682,18 @@ mod tests {
                 .into_iter()
                 .map(|s| s.to_string())
                 .collect(),
-            npm: "@ai-sdk/anthropic".into(),
+            npm: MESSAGES_NPM.into(),
             api: None,
             models: HashMap::new(),
         };
-        let provider_data = ProviderData::new(
-            "anthropic".into(),
-            &provider,
-            EndpointType::Messages,
-            HashMap::new(),
-        );
-        let auth = provider_data.build_auth(&state_dir).unwrap();
+        let provider_data = ProviderData::new("anthropic".into(), &provider, HashMap::new());
+        let auth = provider_data.catalog_auth(&state_dir, true).unwrap();
         match auth {
-            Authentication::KeyBased(resolved) => {
+            CatalogAuth::Keyed(resolved) => {
                 assert_eq!(resolved.header_list()[0].0, "x-api-key");
                 assert_eq!(resolved.header_list()[0].1, "sk-ant-key");
             }
-            _ => panic!("expected KeyBased"),
+            _ => panic!("expected Keyed"),
         }
         unsafe { std::env::remove_var("MAKI_TEST_ANTHROPIC_KEY") };
     }
@@ -1844,7 +1712,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1858,7 +1725,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1895,7 +1761,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1909,7 +1774,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -1931,8 +1795,8 @@ mod tests {
         let opencode = result.providers.get("opencode").unwrap();
         assert_eq!(opencode.models.len(), 2, "all models included");
         assert!(matches!(
-            opencode.build_auth(&state_dir).unwrap(),
-            Authentication::FreeKey(..)
+            opencode.catalog_auth(&state_dir, false).unwrap(),
+            CatalogAuth::Gated(_)
         ));
     }
 
@@ -1951,7 +1815,6 @@ mod tests {
                         cache_read: None,
                         cache_write: None,
                     }),
-                    provider: None,
                     ..Default::default()
                 },
             ),
@@ -1965,7 +1828,6 @@ mod tests {
                         cache_read: None,
                         cache_write: None,
                     }),
-                    provider: None,
                     ..Default::default()
                 },
             ),
@@ -2159,7 +2021,7 @@ mod tests {
     /// publishes, whether it lists a base URL at all, and whatever id it goes by
     /// there. None of them may reach the provider map: they have a client of
     /// their own, so a second entry would show up twice in the login pickers.
-    #[test_case("anthropic", "anthropic", "@ai-sdk/anthropic", None; "sdk we speak but no base url")]
+    #[test_case("anthropic", "anthropic", MESSAGES_NPM, None; "sdk we speak but no base url")]
     #[test_case("xai", "xai", "@ai-sdk/openai-compatible", Some("https://api.x.ai/v1"); "everything it takes to be servable")]
     #[test_case("openai", "openai", "@ai-sdk/openai", Some("https://api.openai.com/v1"); "sdk we do not speak")]
     #[test_case("google", "google", "@ai-sdk/google", None; "sdk we do not speak and no base url")]
@@ -2237,7 +2099,6 @@ mod tests {
         CatalogModel {
             limit: Some(CatalogLimits {
                 context: Some(UNLISTED_CONTEXT),
-                input: None,
                 output: Some(UNLISTED_OUTPUT),
             }),
             cost: Some(CatalogCost {
@@ -2280,11 +2141,7 @@ mod tests {
         expected_output: Option<u32>,
     ) {
         let meta = parse_model(&CatalogModel {
-            limit: Some(CatalogLimits {
-                context,
-                input: None,
-                output,
-            }),
+            limit: Some(CatalogLimits { context, output }),
             ..Default::default()
         });
 
@@ -2445,7 +2302,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2459,7 +2315,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2484,8 +2339,8 @@ mod tests {
         assert!(opencode.models.contains_key("free-model"));
         assert!(opencode.models.contains_key("paid-model"));
         assert!(matches!(
-            opencode.build_auth(&state_dir).unwrap(),
-            Authentication::KeyBased(_)
+            opencode.catalog_auth(&state_dir, false).unwrap(),
+            CatalogAuth::Keyed(_)
         ));
         unsafe { std::env::remove_var("MAKI_TEST_OPENCODE_ALL_81274") };
     }
@@ -2502,7 +2357,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2516,7 +2370,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2544,8 +2397,8 @@ mod tests {
         assert!(opencode.models.contains_key("free-model"));
         assert!(opencode.models.contains_key("paid-model"));
         assert!(matches!(
-            opencode.build_auth(&state_dir).unwrap(),
-            Authentication::FreeKey(..)
+            opencode.catalog_auth(&state_dir, false).unwrap(),
+            CatalogAuth::Gated(_)
         ));
         // The public key unlocks only free models, and those need the opt-in.
         assert!(opencode.available_models(&state_dir, false).is_empty());
@@ -2565,7 +2418,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2579,7 +2431,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2646,7 +2497,6 @@ mod tests {
             CatalogModel {
                 limit: Some(CatalogLimits {
                     context: Some(64_000),
-                    input: Some(64_000),
                     output: Some(8_000),
                 }),
                 cost: Some(CatalogCost {
@@ -2655,7 +2505,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2729,7 +2578,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2764,7 +2612,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2806,7 +2653,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2848,7 +2694,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2895,7 +2740,6 @@ mod tests {
                     CatalogModel {
                         limit: None,
                         cost: None,
-                        provider: None,
                         ..Default::default()
                     },
                 )]),
@@ -2918,7 +2762,6 @@ mod tests {
                             cache_read: None,
                             cache_write: None,
                         }),
-                        provider: None,
                         ..Default::default()
                     },
                 )]),
@@ -2957,7 +2800,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -2971,7 +2813,6 @@ mod tests {
                     cache_read: None,
                     cache_write: None,
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -3011,7 +2852,6 @@ mod tests {
             CatalogModel {
                 limit: Some(CatalogLimits {
                     context: Some(128_000),
-                    input: None,
                     output: Some(16_384),
                 }),
                 cost: Some(CatalogCost {
@@ -3020,7 +2860,6 @@ mod tests {
                     cache_read: Some(0.1),
                     cache_write: Some(0.2),
                 }),
-                provider: None,
                 ..Default::default()
             },
         );
@@ -3122,13 +2961,11 @@ pub(crate) mod schema {
         pub models: HashMap<String, CatalogModel>,
     }
 
-    /// Data types a model supports on input and output (e.g. text, image).
+    /// Data types a model supports on input (e.g. text, image).
     #[derive(Default, Deserialize, Serialize, Clone)]
     pub struct CatalogModalities {
         #[serde(default)]
         pub input: Vec<String>,
-        #[serde(default)]
-        pub output: Vec<String>,
     }
 
     #[derive(Default, Deserialize, Serialize, Clone)]
@@ -3136,8 +2973,6 @@ pub(crate) mod schema {
         pub limit: Option<CatalogLimits>,
         #[serde(default)]
         pub cost: Option<CatalogCost>,
-        #[serde(default)]
-        pub provider: Option<CatalogShape>,
         /// `None` where the row omits the flag, so a builtin keeps its spec
         /// default instead of reading an absent field as a published "no".
         pub attachment: Option<bool>,
@@ -3150,8 +2985,6 @@ pub(crate) mod schema {
     pub struct CatalogLimits {
         #[serde(default)]
         pub context: Option<u32>,
-        #[serde(default)]
-        pub input: Option<u32>,
         #[serde(default)]
         pub output: Option<u32>,
     }
@@ -3166,11 +2999,5 @@ pub(crate) mod schema {
         pub cache_read: Option<f64>,
         #[serde(default)]
         pub cache_write: Option<f64>,
-    }
-
-    #[derive(Deserialize, Serialize, Clone)]
-    pub struct CatalogShape {
-        #[serde(default)]
-        pub shape: Option<String>,
     }
 }

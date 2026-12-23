@@ -1,3 +1,4 @@
+use crate::animation::Typewriter;
 use crate::render_worker::RenderWorker;
 use crate::repaint::Dirty;
 use crate::terminal_image::InlineImage;
@@ -8,9 +9,11 @@ use maki_providers::ImageSource;
 use std::sync::Arc;
 
 use super::super::code_view::SectionFlags;
-use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines};
+use super::super::tool_display::{ElapsedSpan, HighlightRequest, RevealSpan, ToolLines};
 use ratatui::text::{Line, Span};
+use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
 use std::time::Duration;
@@ -88,6 +91,9 @@ pub(super) struct Segment {
     highlight_range: Option<(usize, usize)>,
     highlight_key: HighlightKey,
     pub spinner_lines: Vec<(usize, usize)>,
+    reveals: Vec<RevealSpan>,
+    /// By reveal key, kept across bakes so a growing text types on.
+    typewriters: HashMap<u64, Typewriter>,
     elapsed: Option<ElapsedSpan>,
     snapshot_base: Option<usize>,
     snapshot_sources: Vec<usize>,
@@ -254,6 +260,58 @@ impl Segment {
         }
     }
 
+    /// Gives each reveal span of the last bake its typewriter: one whose text
+    /// grew types on, one whose text changed shows it at once, a new one types
+    /// from empty, and the rest go.
+    pub fn sync_reveals(&mut self, ms_per_char: u64) {
+        let mut old = mem::take(&mut self.typewriters);
+        for reveal in &self.reveals {
+            let Some(text) = self
+                .lines
+                .get(reveal.line)
+                .and_then(|line| line.spans.get(reveal.span))
+                .map(|span| span.content.as_ref())
+            else {
+                continue;
+            };
+            let mut typewriter = old
+                .remove(&reveal.key)
+                .unwrap_or_else(|| Typewriter::with_speed(ms_per_char));
+            match text.strip_prefix(typewriter.buffer()) {
+                Some(grown) => typewriter.push(grown),
+                None => typewriter.set_buffer(text),
+            }
+            self.typewriters.insert(reveal.key, typewriter);
+        }
+    }
+
+    /// Moves what each typewriter has not typed yet into the hidden span after
+    /// its reveal, reusing both spans' strings.
+    pub fn tick_reveals(&mut self) {
+        for reveal in &self.reveals {
+            let Some(typewriter) = self.typewriters.get_mut(&reveal.key) else {
+                continue;
+            };
+            typewriter.tick();
+            let Some([shown, hidden]) = self
+                .lines
+                .get_mut(reveal.line)
+                .and_then(|line| line.spans.get_mut(reveal.span..reveal.span + 2))
+            else {
+                continue;
+            };
+            let visible = typewriter.visible();
+            if shown.content.len() != visible.len() {
+                set_text(&mut shown.content, visible);
+                set_text(&mut hidden.content, &typewriter.buffer()[visible.len()..]);
+            }
+        }
+    }
+
+    pub fn reveals_animating(&self) -> bool {
+        self.typewriters.values().any(Typewriter::is_animating)
+    }
+
     /// How long until the elapsed time shown here goes stale: zero once it
     /// has, else the rest of the current second.
     pub fn elapsed_due(&self) -> Option<Duration> {
@@ -305,6 +363,7 @@ impl Segment {
         self.highlight_range = tl.highlight.as_ref().map(|h| h.range);
         self.highlight_key = HighlightKey::from_request(tl.highlight.as_ref());
         self.spinner_lines = tl.spinner_lines;
+        self.reveals = tl.reveals;
         self.gutter = Some(tl.gutter);
         self.gutter_spins = tl.gutter_spins;
         self.elapsed = tl.elapsed;
@@ -331,6 +390,7 @@ impl Segment {
             self.highlight_range = Some((s, e));
             self.pending_highlight = None;
             self.spinner_lines = tl.spinner_lines;
+            self.reveals = tl.reveals;
             self.elapsed = tl.elapsed;
             self.snapshot_base = tl.snapshot_base;
             self.snapshot_sources = tl.snapshot_sources;
@@ -367,6 +427,9 @@ impl Segment {
         };
         for (line, _) in &mut self.spinner_lines {
             shift(line);
+        }
+        for reveal in &mut self.reveals {
+            shift(&mut reveal.line);
         }
         if let Some(base) = &mut self.snapshot_base {
             shift(base);
@@ -520,6 +583,13 @@ impl SegmentCache {
             seg.stale = true;
         }
     }
+}
+
+/// Overwrites `content` in place, so once it is owned it allocates no more.
+fn set_text(content: &mut Cow<'static, str>, text: &str) {
+    let owned = content.to_mut();
+    owned.clear();
+    owned.push_str(text);
 }
 
 #[cfg(test)]
@@ -685,6 +755,56 @@ mod tests {
         (seg, width)
     }
 
+    const REVEAL_KEY: u64 = 3;
+    const REVEAL_MS_PER_CHAR: u64 = 4;
+    const REVEAL_PREFIX: &str = "› ";
+
+    /// A fresh bake: the reveal at its full text, then its empty hidden tail.
+    fn bake_reveal(seg: &mut Segment, text: &str) {
+        seg.lines = vec![Line::from(vec![
+            Span::raw(REVEAL_PREFIX),
+            Span::raw(text.to_owned()),
+            Span::raw(""),
+        ])];
+        seg.reveals = vec![RevealSpan {
+            line: 0,
+            span: 1,
+            key: REVEAL_KEY,
+        }];
+        seg.sync_reveals(REVEAL_MS_PER_CHAR);
+    }
+
+    #[test_case("abc", "abcdef", "abc" ; "growing_text_types_on")]
+    #[test_case("abc", "xyz",    "xyz" ; "changed_text_shows_at_once")]
+    fn reveal_follows_its_text(first: &str, second: &str, typed: &str) {
+        let mut seg = Segment::default();
+        bake_reveal(&mut seg, first);
+        assert_eq!(seg.typewriters[&REVEAL_KEY].visible(), "");
+        seg.typewriters
+            .get_mut(&REVEAL_KEY)
+            .unwrap()
+            .set_buffer(first);
+
+        bake_reveal(&mut seg, second);
+        let typewriter = &seg.typewriters[&REVEAL_KEY];
+        assert_eq!(typewriter.buffer(), second);
+        assert_eq!(typewriter.visible(), typed);
+    }
+
+    #[test]
+    fn tick_keeps_the_full_text_with_the_untyped_rest_after_the_typed() {
+        const TEXT: &str = "typed text";
+        let mut seg = Segment::default();
+        bake_reveal(&mut seg, TEXT);
+
+        seg.tick_reveals();
+
+        let spans = &seg.lines[0].spans;
+        let (shown, hidden) = (spans[1].content.as_ref(), spans[2].content.as_ref());
+        assert_eq!(shown, seg.typewriters[&REVEAL_KEY].visible());
+        assert_eq!(format!("{shown}{hidden}"), TEXT);
+    }
+
     #[test_case(Some(USAGE), 20, true,  true  ; "all_kept_when_growth_fits")]
     #[test_case(Some(USAGE), 0,  false, true  ; "usage_dropped_when_growth_does_not_fit")]
     #[test_case(None,        0,  false, false ; "all_dropped_when_nothing_fits")]
@@ -725,6 +845,7 @@ mod tests {
             lines: vec![Line::raw("header")],
             highlight: None,
             spinner_lines: vec![],
+            reveals: vec![],
             gutter,
             gutter_spins,
             snapshot_base: None,

@@ -43,6 +43,7 @@ wasmparser = { workspace = true }
 wasmtime = { workspace = true }
 zstd = { workspace = true }
 unicode-width = { workspace = true }
+unicode-segmentation = { workspace = true }
 url = { workspace = true }
 regex = { workspace = true }
 include_dir = { workspace = true }

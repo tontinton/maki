@@ -925,17 +925,18 @@ async fn run_native_tool(
         return done_error(reason);
     }
 
-    let header_result = invocation.start_header().await;
-    let start = ToolStartEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        summary: header_result.text(),
-        render_header: header_result.snapshot(),
-        annotation: invocation.start_annotation(),
-        input: None,
-        raw_input: Some(input.clone()),
-    };
     if origin.is_model() {
+        let (summary, render_header, compact_header) = invocation.start_header().await.into_parts();
+        let start = ToolStartEvent {
+            id: id.clone(),
+            tool: Arc::clone(&tool_id),
+            summary,
+            render_header,
+            annotation: invocation.start_annotation(),
+            input: None,
+            raw_input: Some(input.clone()),
+            compact_header,
+        };
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
     }
 
@@ -1071,6 +1072,7 @@ fn emit_raw_start(
         annotation: None,
         input: None,
         raw_input: Some(input.clone()),
+        compact_header: None,
     };
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }

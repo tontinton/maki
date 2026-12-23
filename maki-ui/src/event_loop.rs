@@ -74,6 +74,7 @@ use crate::app::{
     session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
+use crate::backend::Tui;
 use crate::color_compat;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
@@ -83,7 +84,7 @@ use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
-use crate::repaint::{Dirty, IDLE_POLL};
+use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, OpenSession};
 
 use crate::storage_writer::{self, StorageWriter};
@@ -757,7 +758,7 @@ async fn provider_quota_for_slug(host: &AttachingHost, slug: &str) -> UsageFetch
 }
 
 pub(crate) struct EventLoop<'t> {
-    terminal: &'t mut ratatui::DefaultTerminal,
+    terminal: &'t mut Tui,
     sessions: Vec<SessionTab>,
     focused: usize,
     /// The `(session, task)` pair whose transcript was on screen last frame.
@@ -1005,10 +1006,7 @@ fn spawn_model_fetch(host: Arc<AttachingHost>) -> BackgroundModels {
 }
 
 impl<'t> EventLoop<'t> {
-    pub(crate) async fn new(
-        terminal: &'t mut ratatui::DefaultTerminal,
-        params: EventLoopParams,
-    ) -> Result<Self> {
+    pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
             model,
             needs_login,
@@ -1179,20 +1177,34 @@ impl<'t> EventLoop<'t> {
         // The first frame always paints. After that only a poller, an event or
         // an animation tick owes another.
         let mut dirty = Dirty::YES;
+        // Every streamed token of every subagent is an event, so painting per
+        // event would scale with how many of them stream. A frame owed sooner
+        // than `FRAME_BUDGET` after the last one waits out the rest, and the
+        // events meanwhile land in it. A keypress never waits.
+        let mut last_paint: Option<Instant> = None;
+        let mut input_owed = false;
         let result = loop {
             dirty |= self.tick();
             match self.drain_channels().await {
-                Ok(d) => dirty |= d,
+                Ok((d, input)) => {
+                    dirty |= d;
+                    input_owed |= input;
+                }
                 Err(e) => break Err(e),
             }
             self.checkpoint_all();
             for rt in &self.sessions {
                 rt.session.sync_config(&rt.app);
             }
-            if dirty.take()
-                && let Err(e) = self.paint()
-            {
-                break Err(e);
+            let paint_in = last_paint.map_or(Duration::ZERO, |at| {
+                FRAME_BUDGET.saturating_sub(at.elapsed())
+            });
+            if (input_owed || paint_in.is_zero()) && dirty.take() {
+                if let Err(e) = self.paint() {
+                    break Err(e);
+                }
+                last_paint = Some(Instant::now());
+                input_owed = false;
             }
 
             if let Some(i) = self.sessions.iter().position(|rt| {
@@ -1217,12 +1229,21 @@ impl<'t> EventLoop<'t> {
 
             // Sleeping a whole frame instead of a fraction of one is what
             // makes a spinner cost 12 paints a second instead of 62.
+            // A frame owed but held back sleeps until it may paint. Waking for
+            // the cadence first only spins: a stale clock asks for zero until
+            // a paint redraws it.
             let cadence = self.sessions[self.focused].app.cadence();
-            match self.next_wake(cadence.frame().unwrap_or(IDLE_POLL)).await {
+            let wait = if dirty == Dirty::NO {
+                cadence.frame().unwrap_or(IDLE_POLL)
+            } else {
+                paint_in
+            };
+            match self.next_wake(wait).await {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
                 Some(wake) => {
                     dirty = Dirty::YES;
+                    input_owed |= matches!(wake, Wake::Input(_));
                     if let Err(e) = self.handle_wake(wake) {
                         break Err(e);
                     }
@@ -1355,12 +1376,16 @@ impl<'t> EventLoop<'t> {
         self.dispatch(idx, actions);
     }
 
-    async fn drain_channels(&mut self) -> Result<Dirty> {
+    /// Also reports whether a keypress was handled, so its frame skips the
+    /// `FRAME_BUDGET` wait like one the loop woke for.
+    async fn drain_channels(&mut self) -> Result<(Dirty, bool)> {
         let mut dirty = Dirty::NO;
+        let mut input = false;
         // Leftovers beyond the budget are picked up right after the next draw.
         for _ in 0..DRAIN_BUDGET {
             match self.pending_wake().await {
                 Some(wake) => {
+                    input |= matches!(wake, Wake::Input(_));
                     self.handle_wake(wake)?;
                     dirty = Dirty::YES;
                 }
@@ -1403,7 +1428,7 @@ impl<'t> EventLoop<'t> {
                 runtime.id()
             ));
         }
-        Ok(dirty)
+        Ok((dirty, input))
     }
 
     fn handle_ui_action(&mut self, action: UiAction) {

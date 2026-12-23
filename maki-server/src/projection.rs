@@ -738,7 +738,8 @@ impl<M: FnMut() -> String> Projection<M> {
                 self.stream(session).0.calls.insert(id, call);
             }
             AgentEvent::ToolStart(start) => {
-                // `input` is `raw_input` typed.
+                // `input` is `raw_input` typed, and only the card drawn beside
+                // the agent reads `compact_header`.
                 let ToolStartEvent {
                     id,
                     tool,
@@ -747,6 +748,7 @@ impl<M: FnMut() -> String> Projection<M> {
                     raw_input,
                     render_header,
                     input: _,
+                    compact_header: _,
                 } = *start;
                 let (stream, _) = self.stream(session);
                 let call = stream
@@ -1993,6 +1995,7 @@ mod tests {
             annotation: None,
             input: None,
             raw_input: Some(json!({ "command": SUMMARY })),
+            compact_header: None,
         }))
     }
 
@@ -2609,6 +2612,7 @@ mod tests {
             annotation: note.map(str::to_owned),
             input: None,
             raw_input: None,
+            compact_header: None,
         })))
     }
 
@@ -3491,14 +3495,18 @@ mod tests {
         ));
     }
 
-    /// The relay sends a subagent's own `Done` stamped, so its run ends with
-    /// its real outcome and bill, and the close after it cuts nothing.
-    #[test]
-    fn a_subagent_run_ends_with_its_own_outcome() {
+    /// The relay sends a subagent's own end stamped, so its run ends with its
+    /// real outcome and bill, and the close after it cuts nothing.
+    #[test_case(
+        done(AgentDoneReason::EndTurn, 2),
+        RunOutcome::Done { reason: DoneReason::EndTurn, num_turns: 2 } ; "done"
+    )]
+    #[test_case(auth_error(), RunOutcome::Error(auth_failure()) ; "failed")]
+    fn a_subagent_run_ends_with_its_own_outcome(end: AgentEvent, expected: RunOutcome) {
         let projected = project_all(vec![
             Step::Started,
             child(text(SUBAGENT_ANSWER)),
-            child(done(AgentDoneReason::EndTurn, 2)),
+            child(end),
             Step::ChildEnded,
         ]);
         let child_ends: Vec<&RunOutcome> = projected
@@ -3509,13 +3517,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            child_ends,
-            [&RunOutcome::Done {
-                reason: DoneReason::EndTurn,
-                num_turns: 2,
-            }]
-        );
+        assert_eq!(child_ends, [&expected]);
     }
 
     #[test]

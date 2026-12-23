@@ -39,6 +39,10 @@ pub const IDLE_POLL: Duration = Duration::from_millis(100);
 /// Fast enough that per-character reveals and colour fades look continuous.
 const SMOOTH_FRAME: Duration = Duration::from_millis(16);
 
+/// The least time between two frames an event owes. Nothing moves faster than
+/// [`Cadence::SMOOTH`], so a frame sooner only redraws what the next one will.
+pub const FRAME_BUDGET: Duration = SMOOTH_FRAME;
+
 /// What every poller in the crate is tested against, so the two invariants
 /// read the same wherever they are checked.
 #[cfg(test)]

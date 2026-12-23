@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, Guard};
-use maki_agent::SpanColor;
+use maki_agent::{SpanColor, parse_reveal};
 use maki_highlight::SegmentColor;
 use maki_storage::StateDir;
 use ratatui::style::{Color, Modifier, Style};
@@ -14,6 +14,8 @@ use syntect::highlighting::{
 };
 
 const DEFAULT_THEME: &str = "ayu_dark";
+/// Matches grep's context lines, and puts red near `tool_annotation` in ayu_dark.
+const RESULT_DIM: f32 = 0.3;
 const BUNDLED_DEFAULT_THEME_LOADS: &str = "the bundled default theme must parse";
 const THEMES_DIR: &str = "themes";
 const RESERVED_KEYS: &[&str] = &["palette", "ui", "inherits"];
@@ -370,7 +372,11 @@ macro_rules! named_styles {
     ($t:ident => { $($($name:literal)|+ => $style:expr),+ $(,)? }) => {
         pub const STYLE_NAMES: &[&str] = &[$($($name),+),+];
 
+        /// A `reveal:<key>:<style>` name draws in `<style>`.
         pub fn style_by_name(name: &str) -> Style {
+            if let Some((_, inner)) = parse_reveal(name) {
+                return style_by_name(inner);
+            }
             let $t = current();
             match name {
                 $($($name)|+ => $style,)+
@@ -387,7 +393,10 @@ named_styles!(t => {
     "tool_prefix" => t.tool_prefix,
     "tool_success" => t.tool_success,
     "tool_error" => t.tool_error,
+    "tool_success_dim" => dim_style(t.tool_success, RESULT_DIM),
+    "tool_error_dim" => dim_style(t.tool_error, RESULT_DIM),
     "tool_annotation" => t.tool_annotation,
+    "tool_cancelled" => t.tool_cancelled(),
     "spinner" => t.spinner,
     "thinking" => t.thinking,
     "user_bg" => t.user_bg,
@@ -995,6 +1004,12 @@ impl Theme {
             .or_else(|| load_from(user_dir, DEFAULT_THEME).ok())
             .unwrap_or_else(|| load_from(None, DEFAULT_THEME).expect(BUNDLED_DEFAULT_THEME_LOADS))
     }
+
+    /// The color of a cancelled todo, without its strike, which would run
+    /// through the space after a tool's dot as a stray line.
+    pub fn tool_cancelled(&self) -> Style {
+        self.todo_cancelled.remove_modifier(Modifier::CROSSED_OUT)
+    }
 }
 
 pub(crate) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
@@ -1028,10 +1043,12 @@ fn brighten_toward(style: Style, from: Color, to: Color, t: f32) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maki_agent::{SpanStyle, reveal_style};
     use maki_highlight::UiStyle;
     use tempfile::TempDir;
     use test_case::test_case;
 
+    const REVEAL_KEY: u64 = 7;
     const ZENBURN: &str = "zenburn";
     const ZENBURN_BG: Color = Color::Rgb(0x3f, 0x3f, 0x3f);
     const UNKNOWN_THEME: &str = "nonexistent";
@@ -1498,6 +1515,17 @@ diff_new_line_nr = { fg = "red" }
         assert_eq!(style_by_name("match"), t.item_match);
         assert_eq!(style_by_name("match_selected"), t.item_match_selected);
         assert_eq!(style_by_name("thinking"), t.thinking);
+        assert_eq!(style_by_name("tool_cancelled"), t.tool_cancelled());
+    }
+
+    #[test_case("thinking" ; "plain_style")]
+    #[test_case("tool_error_dim" ; "dimmed_style")]
+    fn reveal_name_resolves_to_its_inner_style(inner: &str) {
+        let SpanStyle::Named(name) = reveal_style(REVEAL_KEY, inner) else {
+            panic!("reveal_style must name a style");
+        };
+        assert_eq!(style_by_name(&name), style_by_name(inner));
+        assert_ne!(style_by_name(&name), Style::default());
     }
 
     #[test_case("nonexistent_style")]

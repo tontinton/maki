@@ -11,7 +11,7 @@ use crate::wrap;
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
     AgentEvent, GrepFileEntry, GrepMatchGroup, LineLayout, SnapshotLine, SnapshotSpan, SpanStyle,
-    TextOutput, ToolInput, ToolOutput,
+    TextOutput, ToolInput, ToolOutput, reveal_style,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -23,7 +23,7 @@ use maki_providers::ImageMediaType;
 use maki_server::clock::now_ms;
 use maki_server::projection::{Input, Projection};
 use ratatui::backend::TestBackend;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Color;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
@@ -127,6 +127,7 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
         id: id.into(),
         tool: tool.into(),
         summary: id.into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -581,6 +582,7 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
         id: id.into(),
         tool: BASH_TOOL_NAME.into(),
         summary: code.into(),
+        compact_header: None,
         annotation: None,
         input: Some(ToolInput::Code {
             language: "bash".into(),
@@ -3473,8 +3475,8 @@ fn a_stored_output_is_copied_only_to_add_images(has_images: bool) {
     }));
     let mut panel = panel_with_tools(&[(MOVABLE_ID, BASH_TOOL_NAME)]);
     let facts = CallFacts {
-        subagent: None,
         stored: Some(&stored),
+        ..CallFacts::default()
     };
     panel.tool_call(CallRow::new(&finished(MOVABLE_ID), facts));
 
@@ -3619,15 +3621,11 @@ fn a_moved_calls_buf_outlives_the_quick_calls_after_it(esc_first: bool) {
     assert_eq!(first_line(&panel, MOVABLE_ID).as_deref(), Some(NEW_COMMAND));
 }
 
-fn unstruck_cancelled(theme: &Theme) -> Style {
-    theme.todo_cancelled.remove_modifier(Modifier::CROSSED_OUT)
-}
-
 #[test_case(None, BACKGROUND_INDICATOR, |t| t.tool_dim ; "running")]
 #[test_case(Some(BackgroundOutcome::Done), TOOL_INDICATOR, |t| t.tool_success ; "done")]
 #[test_case(Some(BackgroundOutcome::Error), TOOL_INDICATOR, |t| t.tool_error ; "error")]
-#[test_case(Some(BackgroundOutcome::Cancelled), TOOL_INDICATOR, unstruck_cancelled ; "cancelled")]
-#[test_case(Some(BackgroundOutcome::Lost), TOOL_INDICATOR, unstruck_cancelled ; "lost")]
+#[test_case(Some(BackgroundOutcome::Cancelled), TOOL_INDICATOR, Theme::tool_cancelled ; "cancelled")]
+#[test_case(Some(BackgroundOutcome::Lost), TOOL_INDICATOR, Theme::tool_cancelled ; "lost")]
 fn badge_outcome_switches_indicator(
     outcome: Option<BackgroundOutcome>,
     glyph: &str,
@@ -3846,4 +3844,25 @@ fn tool_output_wraps_behind_the_gutter_and_copies_without_it() {
         copied.lines().all(|l| !l.starts_with(' ')),
         "copy kept the gutter: {copied:?}"
     );
+}
+
+const REVEAL_TOOL: &str = "reveal_tool";
+const REVEAL_TEXT: &str = "the card's newest thought";
+
+/// Typing a reveal wants smooth frames, and a row that ends shows it in full,
+/// so nothing keeps the loop busy.
+#[test]
+fn reveal_types_while_running_and_stops_once_done() {
+    let mut panel = panel_with_tools(&[(REVEAL_TOOL, BASH_TOOL_NAME)]);
+    panel.rebuild_line_cache();
+    let snapshot =
+        BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine::from(vec![SnapshotSpan {
+            text: REVEAL_TEXT.into(),
+            style: reveal_style(1, "tool"),
+        }])]));
+    panel.tool_snapshot(REVEAL_TOOL, snapshot, None);
+    assert_eq!(panel.cadence(), Cadence::SMOOTH);
+
+    panel.tool_done(done(REVEAL_TOOL));
+    assert_eq!(panel.cadence(), Cadence::IDLE);
 }

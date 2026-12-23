@@ -347,7 +347,7 @@ impl App {
             } => {
                 self.bill_chat(idx, turn);
                 self.measure_turn(idx, turn, *context_size);
-                let so_far = counters(turn).format_sum_cost(self.chats[idx].cost);
+                let so_far = counters(turn).format_total_cost(self.chats[idx].cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(&origin.parent_tool_call.0, so_far);
             }
             SessionEvent::PartBody { call, part, body } => {
@@ -451,8 +451,13 @@ impl App {
 
     pub(super) fn draw_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCall) {
         let id = &call.id;
+        let subagent = subagent_of(&self.view, child, id);
         let facts = CallFacts {
-            subagent: subagent_of(&self.view, child, id),
+            subagent,
+            // Only a model other than the session's is worth naming.
+            model: subagent
+                .and_then(|subagent| subagent.model.as_deref())
+                .and_then(|model| self.state.model.subagent_label(model)),
             stored: self.state.session.tool_outputs().get(&id.0),
         };
         self.chats[idx].tool_call(call, facts);

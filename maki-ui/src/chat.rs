@@ -908,6 +908,11 @@ impl Chat {
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages_panel.tool_turn_usage(tool_id)
     }
+
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages_panel.tool_annotation(tool_id)
+    }
 }
 
 pub fn history_to_display(
@@ -1290,6 +1295,7 @@ mod tests {
             id: id.into(),
             tool: tool.into(),
             summary: String::new(),
+            compact_header: None,
             annotation: None,
             input: None,
             raw_input: None,
@@ -2238,6 +2244,7 @@ mod tests {
             input: None,
             raw_input: Some(json!({ "command": COMMAND })),
             render_header: Some(BufferSnapshot::plain_text(COMMAND.into())),
+            compact_header: None,
         }))
     }
 
@@ -2696,6 +2703,7 @@ mod tests {
         };
         let facts = CallFacts {
             subagent: Some(&subagent),
+            model: subagent.model.as_deref(),
             stored: None,
         };
         let noted = |annotation: &str| ToolCall {

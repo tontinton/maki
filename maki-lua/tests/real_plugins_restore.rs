@@ -294,7 +294,7 @@ fn batch_restore_renders_real_children_and_click_expands_grep() {
     );
     let text = &collapsed.body;
     assert!(text.contains("grep> "), "grep child header: {text}");
-    assert!(text.contains("bash> "), "bash child header: {text}");
+    assert!(text.contains("bash>"), "bash child header: {text}");
     // grep's real view reformats `nr:` into gutter lines.
     assert!(text.contains(" 1 fn main() {}"), "grep gutter: {text}");
     assert!(
@@ -553,6 +553,32 @@ fn failed_call_restores_without_a_body(tool: &str) {
     let r = run_restore(&host, item);
     assert_eq!(r.body, "");
     assert!(r.header.starts_with(MISSING_PATH), "header: {}", r.header);
+}
+
+const TASK_TOOL: &str = "task";
+const TASK_FAILURE: &str = "sub-agent error: overloaded";
+const TASK_RESUME_HINT: &str = "After the problem clears, call task with {\"resume\":\"s1\"}.";
+const TASK_FOREGROUND_NOTE: &str =
+    "[Could not start in the background (no runtime). Ran in the foreground.]";
+
+/// The host draws a failed reply again under a body that lacks its last line.
+/// A task's body leaves out the notes meant for the model, so a reply that
+/// ends on the hint, as older builds wrote it, gets no body and the host
+/// draws it once.
+#[test_case(&format!("{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "hint_first_restores_the_reason")]
+#[test_case(&format!("{TASK_FOREGROUND_NOTE}\n\n{TASK_RESUME_HINT}\n{TASK_FAILURE}"), TASK_FAILURE ; "a_foreground_note_is_no_reason")]
+#[test_case(&format!("{TASK_FAILURE}\n\n{TASK_RESUME_HINT}"), "" ; "hint_last_is_left_to_the_host")]
+fn failed_task_restores_without_its_resume_hint(output: &str, body: &str) {
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let mut item = restore_item(
+        TASK_TOOL,
+        json!({ "description": "audit", "prompt": "audit it" }),
+        output,
+        None,
+        Vec::new(),
+    );
+    item.is_error = true;
+    assert_eq!(run_restore(&host, item).body, body);
 }
 
 /// The panel shows the live list, so a call's list stays folded under its

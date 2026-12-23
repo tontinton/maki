@@ -78,6 +78,10 @@ const LATIN1_E_ACUTE: u8 = 0xe9;
 const BINARY_TYPE: &str = "application/pdf";
 const BINARY_PAYLOAD: &[u8] = b"%PDF-1.7\n\0\x01\x02";
 const BINARY_ERROR: &str = "error: binary content (application/pdf) cannot be displayed as text";
+const HTML_WITH_NUL: &[u8] = b"<script>x=\"__root__\0\"</script><p>body</p>";
+const TEXT_WITH_NUL: &[u8] = b"bo\0dy";
+const PLAIN_BINARY_ERROR: &str =
+    "error: binary content (text/plain; charset=utf-8) cannot be displayed as text";
 const CALL_ID: &str = "output-test";
 const PROMPT_PLUGIN: &str = "guard";
 const ALLOW_EVERY_PROMPT: &str =
@@ -595,6 +599,8 @@ fn python_webfetch_parses_complete_response_text() {
 #[test_case::test_case("markdown", LEGACY_HTML_TYPE, LATIN1_HTML, Ok(LOSSY_MARKDOWN) ; "legacy_html_to_markdown")]
 #[test_case::test_case("text", LEGACY_HTML_TYPE, LATIN1_HTML, Ok(LOSSY_TEXT) ; "legacy_html_to_text")]
 #[test_case::test_case("text", BINARY_TYPE, BINARY_PAYLOAD, Err(BINARY_ERROR) ; "binary_rejected")]
+#[test_case::test_case("markdown", HTML_TYPE, HTML_WITH_NUL, Ok(PAGE_BODY) ; "declared_html_with_nul_kept")]
+#[test_case::test_case("html", PLAIN_TYPE, TEXT_WITH_NUL, Err(PLAIN_BINARY_ERROR) ; "plain_text_with_nul_rejected")]
 fn webfetch_decodes_legacy_bytes_for_display(
     format: &str,
     content_type: &str,

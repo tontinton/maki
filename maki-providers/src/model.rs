@@ -32,6 +32,8 @@ use maki_config::providers::{
 use url::Url;
 
 const PER_MILLION: f64 = 1_000_000.0;
+const SECS_PER_MINUTE: u64 = 60;
+const SECS_PER_HOUR: u64 = 3600;
 pub const FACT_SOURCE_CONFIG: &str = "config";
 pub const FACT_SOURCE_DISCOVERY: &str = "discovery";
 pub const FACT_SOURCE_TABLE: &str = "table";
@@ -1109,6 +1111,16 @@ impl Model {
         format!("{}/{}", self.provider, self.id)
     }
 
+    /// How a subagent running `spec` is named beside this, its parent's model:
+    /// nothing when it is the same model, the bare id under the same provider,
+    /// the full spec otherwise.
+    pub fn subagent_label<'a>(&self, spec: &'a str) -> Option<&'a str> {
+        match spec.split_once('/') {
+            Some((provider, id)) if provider == &*self.provider => (id != self.id).then_some(id),
+            _ => Some(spec),
+        }
+    }
+
     /// A `providers.toml` model row replaces the resolved window. Otherwise the
     /// provider's ceiling, or the global one, caps it. A session cap is applied
     /// later and only lowers further. A local endpoint ignores its model row:
@@ -1424,23 +1436,23 @@ impl TokenUsage {
     }
 
     pub fn format(&self, cost: Option<f64>) -> String {
-        self.format_cost(cost, "")
-    }
-
-    /// Like [`format`](Self::format), but marks the cost as a running total.
-    pub fn format_sum_cost(&self, cost: Option<f64>) -> String {
-        self.format_cost(cost, "Σ")
-    }
-
-    fn format_cost(&self, cost: Option<f64>, prefix: &str) -> String {
         let tokens = format!(
             "{}↑ {}↓",
             format_tokens(self.total_input()),
             format_tokens(self.output)
         );
         match cost {
-            Some(cost) => format!("{tokens} {prefix}${cost:.3}"),
+            Some(cost) => format!("{tokens} {}", format_cost(cost)),
             None => tokens,
+        }
+    }
+
+    /// A running total shows only what it cost, or [`format`](Self::format)'s
+    /// token counts when nothing priced it.
+    pub fn format_total_cost(&self, cost: Option<f64>) -> String {
+        match cost {
+            Some(cost) => format_cost(cost),
+            None => self.format(None),
         }
     }
 
@@ -1464,6 +1476,24 @@ pub fn format_tokens(tokens: impl Into<u64>) -> String {
     }
 }
 
+pub fn format_elapsed(secs: u64) -> String {
+    if secs < SECS_PER_MINUTE {
+        format!("{secs}s")
+    } else if secs < SECS_PER_HOUR {
+        format!("{}m{:02}s", secs / SECS_PER_MINUTE, secs % SECS_PER_MINUTE)
+    } else {
+        format!(
+            "{}h{:02}m",
+            secs / SECS_PER_HOUR,
+            secs % SECS_PER_HOUR / SECS_PER_MINUTE
+        )
+    }
+}
+
+fn format_cost(cost: f64) -> String {
+    format!("${cost:.3}")
+}
+
 impl AddAssign for TokenUsage {
     fn add_assign(&mut self, rhs: Self) {
         self.input = self.input.saturating_add(rhs.input);
@@ -1485,6 +1515,8 @@ mod tests {
 
     const NATIVE_LADDER: [&str; 5] = ["off", "adaptive", "low", "medium", "xhigh"];
     const TOGGLE_LADDER: [&str; 2] = ["off", "adaptive"];
+    const PARENT_PROVIDER: &str = "anthropic";
+    const PARENT_ID: &str = "claude-opus-4-8";
 
     fn policy(allowed: &[&str], excluded: &[&str]) -> ModelPolicy {
         ModelPolicy::new(
@@ -1632,6 +1664,13 @@ mod tests {
         assert_eq!(format_tokens(tokens), expected);
     }
 
+    #[test_case(5,    "5s"     ; "seconds")]
+    #[test_case(72,   "1m12s"  ; "minutes")]
+    #[test_case(3725, "1h02m"  ; "hours")]
+    fn format_elapsed_display(secs: u64, expected: &str) {
+        assert_eq!(format_elapsed(secs), expected);
+    }
+
     #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100, cost: None }, None, "12.3k↑ 456↓" ; "without_cost")]
     #[test_case(TokenUsage { input: 1_000_000, output: 100_000, cache_creation: 200_000, cache_read: 500_000, cost: None }, Some(5.4), "1.7m↑ 100.0k↓ $5.400" ; "with_cost")]
     #[test_case(TokenUsage { input: u64::from(u32::MAX) + 1, output: 1, cache_creation: 1, cache_read: 1, cost: None }, None, "4295.0m↑ 1↓" ; "past_u32_max")]
@@ -1639,8 +1678,9 @@ mod tests {
         assert_eq!(usage.format(cost), expected);
     }
 
-    #[test]
-    fn sum_marker_applies_only_to_the_cost() {
+    #[test_case(Some(1.5), "$1.500"      ; "priced_shows_only_the_cost")]
+    #[test_case(None,      "12.3k↑ 456↓" ; "unpriced_falls_back_to_tokens")]
+    fn total_cost_formatting(cost: Option<f64>, expected: &str) {
         let usage = TokenUsage {
             input: 12_000,
             output: 456,
@@ -1648,8 +1688,7 @@ mod tests {
             cache_read: 100,
             ..Default::default()
         };
-        assert_eq!(usage.format_sum_cost(Some(1.5)), "12.3k↑ 456↓ Σ$1.500");
-        assert_eq!(usage.format_sum_cost(None), usage.format(None));
+        assert_eq!(usage.format_total_cost(cost), expected);
     }
 
     #[test_case("no-slash-here", ModelError::InvalidFormat ; "invalid_format")]
@@ -1908,6 +1947,19 @@ mod tests {
             assert_eq!(round.id, model.id);
             assert_eq!(round.provider, model.provider);
         }
+    }
+
+    #[test_case("anthropic/claude-opus-4-8", None ; "same_model_is_hidden")]
+    #[test_case("anthropic/claude-haiku-4-5", Some("claude-haiku-4-5") ; "same_provider_names_only_the_id")]
+    #[test_case("openai/gpt-5.4-nano", Some("openai/gpt-5.4-nano") ; "other_provider_keeps_the_spec")]
+    #[test_case("anthropic-oauth/claude-opus-4-8", Some("anthropic-oauth/claude-opus-4-8") ; "same_id_under_other_provider_keeps_the_spec")]
+    fn subagent_label_names_only_what_differs(spec: &str, expected: Option<&str>) {
+        let parent = Model::from_base(
+            ProviderRegistry::get(PARENT_PROVIDER).unwrap(),
+            PARENT_PROVIDER,
+            PARENT_ID,
+        );
+        assert_eq!(parent.subagent_label(spec), expected);
     }
 
     #[test]

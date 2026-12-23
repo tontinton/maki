@@ -214,6 +214,21 @@ case("tool_view_head_keeps_first_n", function()
   eq(buf.lines[4][1][1], "... (2 lines) (click to expand)")
 end)
 
+case("tool_view_footer_stays_last_folded_or_not", function()
+  local buf = mock_buf()
+  local footer = { { "2 turns", "dim" } }
+  local view = ToolView.new(buf, { max_lines = 1, keep = "head", footer = { footer } })
+  for i = 1, 3 do
+    view:append("line" .. i)
+  end
+  view:finish()
+  eq(#buf.lines, 3) -- 1 ring line + notice + footer
+  eq(buf.lines[3][1][1], "2 turns")
+  view:toggle()
+  eq(#buf.lines, 4)
+  eq(buf.lines[4][1][1], "2 turns")
+end)
+
 case("tool_view_header_appears_first", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 5 })
@@ -545,6 +560,15 @@ case("tool_view_restore_markdown_folds_as_asked", function()
   eq(#hidden.lines, 0, "nothing shows before the click")
   hidden.click()
   eq(all_text(hidden.lines), RESTORE_OUTPUT)
+end)
+
+-- The stats of a task go below its answer, which the client folds.
+case("tool_view_footer_goes_below_the_fold_of_markdown", function()
+  local buf = restore_markdown(RESTORE_OUTPUT, false, { max_lines = 1, footer = { { { "2 turns", "dim" } } } })
+  local fold = buf.lines[#buf.lines - 1].layout
+  eq(fold.type, "fold")
+  eq(fold.lines, #buf.lines - 2, "the footer is no part of what folds")
+  eq(buf.lines[#buf.lines][1][1], "2 turns")
 end)
 
 case("tool_view_restore_markdown_keeps_errors_plain", function()

@@ -73,7 +73,8 @@ use crate::api::slot::{
     PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
-    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply, resolve_rules,
+    DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply,
+    normalize_header, resolve_rules,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::float::Floats;
@@ -234,8 +235,9 @@ const CAP_REACHED_MSG: &str = "background tasks already running";
 const HOOK_SILENT_MSG: &str = "on_background hook did not answer within";
 const MOVE_FAILED_MSG: &str = "could not move";
 const MOVE_DECLINED_MSG: &str = "declined to move";
-const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or sleep for it: \
-     continue other work or end your turn. Stop it with task_stop if no longer needed.";
+const RECEIPT_TAIL: &str = "Its result arrives as a message in a later turn, so ending your \
+     turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. \
+     Stop it with task_stop if no longer needed.";
 /// Only the session's own agent has `task_stop`: a subagent's calls move only
 /// when the user moves them, which is too rare to pay for the tool in every
 /// subagent request.
@@ -4853,10 +4855,7 @@ impl LuaRuntime {
         };
         spawn_local(async move {
             let slot = Some(gate.acquire().await);
-            let call = covered(
-                slot,
-                ScopedFuture::new(lua.clone(), handle, func.call_async::<()>(arg)),
-            );
+            let call = covered(slot, ScopedFuture::new(lua.clone(), handle, func.call(arg)));
             if let Err(e) = call.await {
                 tracing::warn!(tool_use_id, error = %e, "live click failed");
             }
@@ -4919,15 +4918,9 @@ async fn compute_header(
     let result = run_detached(lua, func.call_async::<LuaValue>(input_lua)).await;
 
     match result {
-        Ok(LuaValue::String(s)) => match s.to_str() {
-            Ok(s) => HeaderResult::plain(s.to_owned()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(LuaValue::UserData(ud)) => match ud.borrow::<BufHandle>() {
-            Ok(h) => HeaderResult::Styled(h.buf.take()),
-            Err(_) => HeaderResult::plain(tool.to_string()),
-        },
-        Ok(_) => HeaderResult::plain(tool.to_string()),
+        Ok(value) => {
+            normalize_header(value).unwrap_or_else(|| HeaderResult::plain(tool.to_string()))
+        }
         Err(e) => {
             tracing::warn!(plugin, tool, error = %e, "header fn call failed");
             HeaderResult::plain(tool.to_string())
@@ -5002,7 +4995,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                     break;
                 };
                 let _ = data.set("row", row);
-                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                if let Err(e) = scope.scope_future(func.call(LuaValue::Table(data))).await {
                     tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
                     break;
                 }
@@ -6589,9 +6582,11 @@ mod tests {
 
     use super::test_support::{MOVED_CALL_ID, call_scope, moved_home};
     use super::*;
+    use crate::api::agent::PromptSettle;
     use crate::api::card::OwedPaints;
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
+    use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::ui::calls;
     use crate::api::ui::win::WinHandle;
     use crate::api::ui::wire::{UiTarget, float_options};
@@ -6602,6 +6597,7 @@ mod tests {
     use futures::FutureExt;
     use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
     use maki_agent::cancel::CancelTrigger;
+    use maki_agent::{AgentEvent, event_stream};
     use maki_protocol::UiRequest;
     use maki_providers::provider::BoxFuture;
     use maki_providers::{LoginPage, LoginSite};
@@ -6734,6 +6730,7 @@ mod tests {
         WinHandle,
         PendingCall,
         LoginUi,
+        PromptSettle,
     }
 
     /// What a client's login hands a hook: dropping it tells the login
@@ -6786,6 +6783,7 @@ mod tests {
     #[test_case(LuaOwned::WinHandle ; "win_handle")]
     #[test_case(LuaOwned::PendingCall ; "pending_call")]
     #[test_case(LuaOwned::LoginUi ; "login_ui")]
+    #[test_case(LuaOwned::PromptSettle ; "prompt_settle")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6875,7 +6873,12 @@ mod tests {
                 });
                 let owed = OwedPaints::default();
 
-                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+                let observer = lua.create_function(|_, ()| Ok(())).unwrap();
+                let painter = busy_painter(Arc::clone(&buf), owed.clone(), observer);
+                let click = default_click(&buf, || lua.create_function(|_, ()| Ok(()))).unwrap();
+                assert!(click_fn(&buf).is_some());
+                drop_in_collector(&lua, (painter, click));
+                assert!(click_fn(&buf).is_none());
 
                 assert_eq!(
                     changes.load(Ordering::SeqCst),
@@ -6977,6 +6980,18 @@ mod tests {
                 assert!(
                     matches!(page.try_recv(), Err(TryRecvError::Closed)),
                     "{NO_PAGE_HEARD}"
+                );
+            }
+            LuaOwned::PromptSettle => {
+                let (guard, mut events) = event_stream();
+                let settle = PromptSettle::new(guard.sender(1), Arc::default());
+
+                drop_in_collector(&lua, settle);
+
+                let end = events.next().now_or_never().flatten();
+                assert!(
+                    matches!(end, Some(envelope) if matches!(envelope.event, AgentEvent::Error { .. })),
+                    "the prompt's run must end"
                 );
             }
         }

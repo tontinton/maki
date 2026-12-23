@@ -626,8 +626,8 @@ impl App {
         };
         if let Some(tab) = self.tab_of_call(child.as_ref(), id) {
             let facts = CallFacts {
-                subagent: None,
                 stored: Some(output),
+                ..CallFacts::default()
             };
             self.chats[tab].moved_call_ended(&call, facts);
         }

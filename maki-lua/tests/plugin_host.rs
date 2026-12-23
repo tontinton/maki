@@ -13,14 +13,15 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
+use maki_agent::agent::tool_dispatch;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
 use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
-use maki_agent::tools::test_support::stub_seed;
+use maki_agent::tools::test_support::{stub_ctx, stub_seed};
 use maki_agent::tools::{
-    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolAudience,
-    ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach, ToolRegistry,
-    ToolSource, timeout_annotation,
+    CallOrigin, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool,
+    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach,
+    ToolRegistry, ToolSource, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, Envelope, EventSender, ModelSlot,
@@ -862,7 +863,7 @@ fn get_tool_returns_normalized_header_and_restore_handles() {
             description = "t",
             schema = {STRING_FIELD_SCHEMA},
             handler = function() return "ok" end,
-            header = function(input) return "H:" .. input.url end,
+            header = function(input) return "H:" .. input.url, "ignored" end,
             restore = function(input)
                 if input.with_body then
                     local b = maki.ui.buf()
@@ -888,7 +889,7 @@ fn get_tool_returns_normalized_header_and_restore_handles() {
                 local t = maki.api.get_tool("styled_tool")
                 if not t then return nil, "not found" end
                 local thrower = maki.api.get_tool("throwing_tool")
-                local h = t.header({{ url = "abc" }})
+                local h = t.header({{ url = "abc" }}, {{ compact = true }})
                 return table.concat({{
                     t.name,
                     h[1][1] .. "/" .. h[1][2],
@@ -912,6 +913,62 @@ fn get_tool_returns_normalized_header_and_restore_handles() {
     );
 }
 
+#[test_case::test_case(r#"{ header = buf, compact = "  short \nmore" }"#, Some("short"), "short/tool" ; "compact_first_line")]
+#[test_case::test_case(r#"{ header = buf, compact = " \nmore" }"#, None, "full/path" ; "blank_first_line")]
+#[test_case::test_case("{ header = buf }", None, "full/path" ; "optional_compact")]
+#[test_case::test_case(r#"buf, "ignored""#, None, "full/path" ; "legacy_buf")]
+fn compact_header_is_opt_in(reply: &str, compact: Option<&str>, expected: &str) {
+    const TOOL: &str = "header_probe";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"
+        local calls = 0
+        maki.api.register_tool({{
+            name = "{TOOL}", description = "t", schema = {MINIMAL_SCHEMA},
+            header = function(input, ...)
+                assert(select('#', ...) == 0)
+                calls += 1
+                local buf = maki.ui.buf()
+                buf:line({{ {{ "full", "path" }} }})
+                return {reply}
+            end,
+            handler = function()
+                local header = maki.api.get_tool("{TOOL}").header
+                local full = header({{}})[1]
+                local short = header({{}}, {{ compact = true }})[1]
+                return table.concat({{ full[1], full[2], short[1], short[2], tostring(calls) }}, "/")
+            end,
+        }})
+        "#,
+    );
+    host.load_source(TOOL, &src).unwrap();
+    let (tx, mut rx) = unbounded_channel();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.registry = reg;
+    ctx.event_tx = EventSender::new(tx, 0);
+    let done = runtime().block_on(tool_dispatch::run(
+        TOOL.into(),
+        TOOL,
+        &json!({}),
+        &ctx,
+        CallOrigin::Model,
+    ));
+    let start = iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|env| match env.event {
+            AgentEvent::ToolStart(start) => Some(start),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(start.summary, "full");
+    assert_eq!(
+        start.render_header.unwrap().first_line_text(),
+        start.summary
+    );
+    assert_eq!(start.compact_header.as_deref(), compact);
+    assert_eq!(done.output.as_text(), format!("full/path/{expected}/3"));
+}
+
 /// `tool_search` and MCP tools have no registry entry, yet `get_tool`
 /// answers with the standalone call's header and format; a plain unknown
 /// name still comes back nil.
@@ -928,7 +985,7 @@ fn get_tool_describes_rust_routed_tools() {
             handler = function()
                 local search = maki.api.get_tool("tool_search")
                 local mcp = maki.api.get_tool("srv__thing")
-                local sh = search.header({{ query = "find prs" }})
+                local sh = search.header({{ query = "find prs" }}, {{ compact = true }})
                 local mh = mcp.header({{}})
                 return table.concat({{
                     search.name, sh[1][1] .. "/" .. sh[1][2], search.format, tostring(search.restore),
@@ -1105,7 +1162,7 @@ fn restore_sees_canonical_input_from_shorthand(schema: &str, input: Value, probe
             description = "t",
             schema = {schema},
             handler = function() return "ok" end,
-            header = function(input) return "header=" .. probe(input) end,
+            header = function(input) return {{ header = "header=" .. probe(input), compact = "short" }} end,
             restore = function(input)
                 local buf = maki.ui.buf()
                 buf:line("body=" .. probe(input))

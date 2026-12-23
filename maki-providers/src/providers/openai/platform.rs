@@ -48,6 +48,7 @@ const NEWEST_DIALECT: &EffortDialect<'static> = &dialect::GPT_6;
 const CHAT_THINKING: ThinkingFallback = ThinkingFallback::Dialect(&dialect::STANDARD);
 const CODEX_PLAN_CONTEXT_WINDOW: u32 = 272_000;
 const GPT_5_6_PLAN_CONTEXT_WINDOW: u32 = 372_000;
+const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// OpenAI keeps a cached prefix for 5 to 10 minutes unread, so the shorter
 /// end is the one a fork can count on.
@@ -130,6 +131,7 @@ struct PlanModel {
     slug: String,
     visibility: String,
     context_window: Option<u32>,
+    max_context_window: Option<u32>,
     default_reasoning_level: Option<String>,
     supported_reasoning_levels: Vec<PlanReasoningLevel>,
     input_modalities: Vec<String>,
@@ -192,9 +194,14 @@ impl PlanModel {
                 .and_then(|level| level.parse().ok()),
             efforts,
         };
+        let context_window = self
+            .max_context_window
+            .filter(|&max| self.slug == GPT_6_3_ASTRA && max > 0)
+            .or(self.context_window)
+            .filter(|&window| window > 0);
         ModelInfo {
             id: self.slug,
-            context_window: self.context_window.filter(|&window| window > 0),
+            context_window,
             max_output_tokens: None,
             pricing: None,
             supports_thinking: Some(!info.efforts.is_empty()),
@@ -662,6 +669,7 @@ mod tests {
         assert_eq!(responses_dialect(model_id), expected);
     }
 
+    #[test_case(GPT_6_3_ASTRA, 272_000)]
     #[test_case("gpt-6.2-sol", 272_000)]
     #[test_case("gpt-7-nova", 272_000)]
     #[test_case("gpt-5.3-codex", 272_000)]
@@ -852,6 +860,21 @@ mod tests {
         let response = json!({"models": [model]}).to_string();
         let models = parse_plan_models(&response, Some(ACCOUNT_ID)).unwrap();
         assert_eq!(models[0].context_window, expected);
+    }
+
+    #[test_case("gpt-6.3-astra", 872_000, 872_000 ; "plan_maximum")]
+    #[test_case("gpt-6.3-astra", 0, 272_000 ; "zero_is_undeclared")]
+    #[test_case("gpt-6.2-astra", 872_000, 272_000 ; "other_models_keep_the_default")]
+    fn astra_plan_limit(slug: &str, max: u32, expected: u32) {
+        let model = json!({
+            "slug": slug,
+            "visibility": LISTED_VISIBILITY,
+            "context_window": 272_000,
+            "max_context_window": max,
+        });
+        let response = json!({"models": [model]}).to_string();
+        let models = parse_plan_models(&response, Some(ACCOUNT_ID)).unwrap();
+        assert_eq!(models[0].context_window, Some(expected));
     }
 
     fn plan_model_info(supports_fast: bool) -> PlanModelInfo {

@@ -489,10 +489,10 @@ impl BackgroundTasks {
             .await
             .ok()
             .and_then(Result::ok);
-        stopped.output = arrived.or_else(|| {
-            lock(&self.waiters).remove(id);
-            reply.try_recv().ok()
-        });
+        // Taken for an output that arrived too, whose receipt is settled under
+        // this lock: a chat told of the stop must not still be owed the result.
+        lock(&self.waiters).remove(id);
+        stopped.output = arrived.or_else(|| reply.try_recv().ok());
         Ok(stopped)
     }
 
@@ -550,21 +550,19 @@ impl BackgroundTasks {
         let output = done.output.as_text();
         let (text, display, end) = task.notice(&done, &output);
         task.tell_host(end, Some(&done));
-        if let Some(mailbox) = &task.mailbox {
-            if self.hand_to_waiter(id, &output) {
-                mailbox.settle(id, None);
-            } else {
-                mailbox.settle(
-                    id,
-                    Some(BackgroundNotice {
-                        text,
-                        display: Some(&display),
-                        wake: task.stopped.is_none(),
-                        end,
-                        markdown: done.output.is_markdown(),
-                    }),
-                );
-            }
+        if let Some(mailbox) = &task.mailbox
+            && !self.hand_to_waiter(id, &output, mailbox)
+        {
+            mailbox.settle(
+                id,
+                Some(BackgroundNotice {
+                    text,
+                    display: Some(&display),
+                    wake: task.stopped.is_none(),
+                    end,
+                    markdown: done.output.is_markdown(),
+                }),
+            );
         }
         // Nothing but tests reads these any more. They go with the WP2 suite's
         // `background_e2e`, see `UiAction::PluginTaskEvent`.
@@ -641,10 +639,15 @@ impl BackgroundTasks {
 
     /// Under the lock the timeout path takes to withdraw, so the output goes to
     /// exactly one of the stop and the run's mailbox.
-    fn hand_to_waiter(&self, id: &str, output: &str) -> bool {
-        lock(&self.waiters)
+    fn hand_to_waiter(&self, id: &str, output: &str, mailbox: &SessionMailbox) -> bool {
+        let mut waiters = lock(&self.waiters);
+        let handed = waiters
             .remove(id)
-            .is_some_and(|waiter| waiter.send(output.to_owned()).is_ok())
+            .is_some_and(|waiter| waiter.send(output.to_owned()).is_ok());
+        if handed {
+            mailbox.settle(id, None);
+        }
+        handed
     }
 
     /// A moved call whose receipt never reached the model: the dispatcher

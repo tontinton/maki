@@ -5,6 +5,7 @@
 local M = {}
 
 local TIMEOUT_REASON = "timeout"
+local TIMED_OUT_ANNOTATION = "timed out"
 local STOPPED_REASON = "stopped"
 local CANCELLED_FMT = "[cancelled by user after %s, %s]"
 local STOPPED_FMT = "[stopped by task_stop after %s, %s]"
@@ -38,6 +39,7 @@ function M.cut(view, out: string, reason: string, timeout_secs: number, started_
     llm_output = (out ~= "" and out .. "\n" or "") .. marker,
     is_error = true,
     body = view.buf,
+    annotation = reason == TIMEOUT_REASON and TIMED_OUT_ANNOTATION or nil,
   }
 end
 

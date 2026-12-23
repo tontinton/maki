@@ -67,6 +67,7 @@ pub use types::{
     SessionEndReason, SessionEvents, SessionSpend, SharedBuf, SnapshotLine, SnapshotSpan,
     SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput,
     ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId, event_stream,
+    parse_reveal, reveal_style,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

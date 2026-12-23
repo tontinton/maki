@@ -151,6 +151,7 @@ impl LiveBody {
             annotation: None,
             input: None,
             raw_input: None,
+            compact_header: None,
         }));
         let mut events = live.agent(start);
         events.extend(live.agent(AgentEvent::LiveToolBuf {

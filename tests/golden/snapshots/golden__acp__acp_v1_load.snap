@@ -279,7 +279,7 @@ exit code: Some(0)
 --- provider requests ---
 #1 {
   "max_tokens": 32768,
-  "system": "[digest ca70a378c18e2d1c]",
+  "system": "[digest 7b1b008f40ebe350]",
   "messages": [
     {
       "role": "user",
@@ -390,7 +390,7 @@ exit code: Some(0)
       "view_image",
       "list"
     ],
-    "schemas": "[digest 5fcff162796e377b]"
+    "schemas": "[digest 00dd8d28a5c99a6d]"
   },
   "model": "claude-sonnet-4-5",
   "stream": true
@@ -409,7 +409,7 @@ exit code: Some(0)
   "frame": {
     "t": "frame",
     "d": {
-      "system": "[digest 34071a4e7a7381c5]",
+      "system": "[digest fd7a2d039b7c8029]",
       "fingerprint": "[fingerprint]",
       "facts": {
         "date": "[date]",

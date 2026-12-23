@@ -1754,3 +1754,32 @@ a tab.
   reports the write as failed.
 - **Files are private.** Each rewrite gives a session file mode 0600, whatever it had before. A
   directory maki makes for it has 0700, and one that is there keeps its mode.
+
+## 37. Text that types out has a style name
+
+**Decision.** A span whose `SpanStyle::Named` name is `reveal:<key>:<style>` holds text a
+client may type out like streamed text, drawn in `<style>`. `key` is a number that names the
+text: the same key with longer text types on from where it was, and a new key starts from
+nothing. The live card of a subagent uses it for thoughts and written text. Three plain names
+are new too: `tool_success_dim`, `tool_error_dim` and `tool_cancelled`.
+
+This extends decisions 18 and 34. The protocol has no new type or field, since a style name is
+an open string.
+
+**Why.** Only the client that draws a row knows how much of it is on screen, so the host cannot
+send the text letter by letter. A field of its own would only help a client that is not maki,
+and none has asked for it.
+
+**Consequences.**
+- **The whole text is always there.** A client that does not know a name, or does not want the
+  effect, draws the text at once in its default style. Nothing is lost but the color.
+- **A row that ended** shows its text in full, whatever the name says.
+- **Keys** are unique in one host process, so rows that `batch` merges never share one. They
+  mean nothing after a restart of the host.
+- **The card wraps at a fixed width.** Its rows are cut or wrapped to 72 columns and a `batch`
+  cuts the rows of a folded child the same way, which decision 34 leaves to the client. They
+  never read the size of a terminal, so all clients get the same rows, and 72 columns fit
+  a terminal of 80 with the indents. A wider client shows them no wider.
+- **Clicks** on the card name a line of the body, as in decision 34, so none of its lines ever
+  has a `layout`. A `batch` that shows only a part of a child's body drops the `layout` of
+  those lines, since the counts in it would reach into the next child.

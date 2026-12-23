@@ -931,6 +931,14 @@ impl MessagesPanel {
         })
     }
 
+    #[cfg(test)]
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.id == tool_id => msg.annotation.as_deref(),
+            _ => None,
+        })
+    }
+
     pub fn set_prompt_progress(&mut self, progress: Option<PromptProgress>) {
         self.prompt_progress = progress;
     }
@@ -1184,12 +1192,21 @@ impl MessagesPanel {
     pub fn cadence(&self) -> Cadence {
         let smooth = self.streaming_text.is_animating()
             || self.accent.is_animating()
+            || self.cache.segments().iter().any(Segment::reveals_animating)
             || (self.streaming_thinking.is_animating()
                 && thinking::reveals_text(self.thinking_lines, self.live_thinking_expanded));
         Cadence::any([
-            // A running tool draws a spinner. Its output arriving is data, and
-            // `tick` reports that separately.
-            Cadence::when(self.in_progress_count() > 0, Cadence::SPINNER),
+            // A running tool draws a spinner, and so may a moved row. Its
+            // output arriving is data, and `tick` reports that separately.
+            Cadence::when(
+                self.in_progress_count() > 0
+                    || self
+                        .cache
+                        .segments()
+                        .iter()
+                        .any(|seg| !seg.spinner_lines.is_empty()),
+                Cadence::SPINNER,
+            ),
             // A moved row's elapsed time only changes once a second, and it
             // may tick for hours.
             self.elapsed_due().map_or(Cadence::IDLE, Cadence::clock),
@@ -1298,6 +1315,10 @@ impl MessagesPanel {
         self.resolve_scroll(has_selection);
         self.reflow_viewport(width);
         self.resolve_scroll(has_selection);
+        // After the reflow, whose rebuilds bake every reveal in full.
+        for seg in self.cache.segments_mut() {
+            seg.tick_reveals();
+        }
 
         let viewport = Rect::new(area.x, area.y, width, area.height);
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
@@ -1867,6 +1888,7 @@ impl MessagesPanel {
         let seg = self.cache.get_mut(seg_idx).unwrap();
         seg.documents = documents;
         seg.update_with_reuse(tl, &self.hl_worker);
+        seg.sync_reveals(self.streaming_text.ms_per_char());
         seg.set_images(message_images(msg));
         #[cfg(test)]
         {
@@ -1899,6 +1921,7 @@ impl MessagesPanel {
                 );
                 self.cache.push_spacer_if_needed();
                 seg.apply_highlight(tl, &self.hl_worker);
+                seg.sync_reveals(self.streaming_text.ms_per_char());
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
                 self.cache.reserve_instructions(&id);

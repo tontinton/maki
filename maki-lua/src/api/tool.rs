@@ -10,7 +10,7 @@ use maki_agent::agent::tool_dispatch::routed_view;
 use maki_agent::permissions::is_universal_scope;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
-use maki_agent::tools::registry::{RegisteredTool, ToolRegistry};
+use maki_agent::tools::registry::{Header, RegisteredTool, ToolRegistry};
 use maki_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, validate};
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
@@ -426,22 +426,21 @@ impl ToolInvocation for LuaToolInvocation {
         let plugin = Arc::clone(&self.plugin);
         let input = self.input.clone();
         let tx = self.tx.clone();
-        let fallback = tool.to_string();
         HeaderFuture::Pending {
-            fallback: fallback.clone(),
+            fallback: Arc::clone(&tool),
             fut: Box::pin(async move {
                 let sent = tx.send(Request::ComputeHeader {
-                    plugin: Arc::clone(&plugin),
+                    plugin,
                     tool: Arc::clone(&tool),
                     input,
                     reply: reply_tx,
                 });
                 if sent.is_err() {
-                    return HeaderResult::plain(fallback);
+                    return HeaderResult::plain(tool.to_string());
                 }
                 reply_rx
                     .await
-                    .unwrap_or_else(|_| HeaderResult::plain(fallback))
+                    .unwrap_or_else(|_| HeaderResult::plain(tool.to_string()))
             }),
         }
     }
@@ -821,7 +820,7 @@ fn register_prompt(
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
-///   header          (function) Optional. Called before execution, returns a string or BufHandle for the one-line header.
+///   header          (function) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
 ///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
 ///   start           (function) Optional. Called when the tool call starts, before the handler runs.
 ///   describe        (function) Optional. Returns a custom description string for the current context.
@@ -1273,6 +1272,10 @@ fn get_tools(lua: &Lua, opts: Option<Table>) -> LuaResult<Table> {
 /// includes `header` and `restore` handle functions (wrapped so they never
 /// throw).
 ///
+/// `header(input)` returns the first line as a list of spans, or nil. Pass
+/// `header(input, { compact = true })` for the compact text as a single
+/// span, or the regular spans if the tool supplies no compact text.
+///
 /// `tool_search` and MCP tools (`server__tool` names) never enter the
 /// registry. For them the table holds only `name`, `header`, and the
 /// `format` ("plain" or "markdown") of the standalone call, enough for a
@@ -1305,8 +1308,9 @@ fn get_tool(lua: &Lua, name: String) -> LuaResult<LuaValue> {
     };
     let t = tool_entry_to_lua(lua, &entry)?;
     if let Some((header, restore)) = local_tool_handles(&name) {
+        let name: Arc<str> = name.into();
         if let Some(f) = header {
-            t.set("header", wrap_header(lua, name.clone(), f)?)?;
+            t.set("header", wrap_header(lua, Arc::clone(&name), f)?)?;
         }
         if let Some(f) = restore {
             t.set("restore", wrap_restore(lua, name, f)?)?;
@@ -1366,8 +1370,9 @@ fn routed_tool_entry(lua: &Lua, name: String) -> LuaResult<LuaValue> {
     let t = lua.create_table()?;
     t.set("name", name.as_str())?;
     t.set("format", format_name(view.markdown))?;
+    let name: Arc<str> = name.into();
     let summary = {
-        let name = name.clone();
+        let name = Arc::clone(&name);
         lua.create_function(move |lua, input: LuaValue| {
             let input = lua_to_json(lua, &input)?;
             Ok(routed_view(&name, &input).map(|view| view.summary))
@@ -1412,49 +1417,77 @@ fn background_params(schema: &Value, offered: Option<Value>) -> Vec<String> {
 }
 
 /// Async so wrapped fns can yield (e.g. bash restore highlights inline).
-fn wrap_nothrow(
+fn wrap_nothrow<Fut>(
     lua: &Lua,
-    tool: String,
+    tool: Arc<str>,
     handle: &'static str,
     f: Function,
-    norm: fn(&Lua, LuaValue) -> LuaResult<LuaValue>,
-) -> LuaResult<Function> {
-    lua.create_async_function(move |lua, args: MultiValue| {
-        let (f, tool) = (f.clone(), tool.clone());
+    call: fn(Lua, Function, MultiValue) -> Fut,
+) -> LuaResult<Function>
+where
+    Fut: Future<Output = LuaResult<LuaValue>> + Send + 'static,
+{
+    lua.create_async_function(move |lua, args| {
+        let tool = Arc::clone(&tool);
+        let result = call(lua, f.clone(), args);
         async move {
-            match f.call_async::<LuaValue>(args).await {
-                Ok(v) => norm(&lua, v),
-                Err(e) => {
-                    tracing::warn!(tool, handle, error = %e, "get_tool handle failed");
-                    Ok(LuaValue::Nil)
-                }
-            }
+            Ok(result.await.unwrap_or_else(|e| {
+                tracing::warn!(%tool, handle, error = %e, "get_tool handle failed");
+                LuaValue::Nil
+            }))
         }
     })
 }
 
+pub(crate) fn compact_line(text: &str) -> Option<&str> {
+    let line = text.lines().next()?.trim();
+    (!line.is_empty()).then_some(line)
+}
+
+pub(crate) fn normalize_header(value: LuaValue) -> Option<HeaderResult> {
+    let (value, compact) = match value {
+        LuaValue::Table(t) => (
+            t.raw_get("header").ok()?,
+            t.raw_get::<LuaValue>("compact").ok(),
+        ),
+        value => (value, None),
+    };
+    let header = match value {
+        LuaValue::String(s) => Header::Plain(s.to_str().ok()?.to_owned()),
+        LuaValue::UserData(ud) => Header::Styled(ud.borrow::<BufHandle>().ok()?.buf.take()),
+        _ => return None,
+    };
+    let compact = compact.and_then(|value| {
+        let text = value.as_string()?.to_str().ok()?;
+        compact_line(&text).map(str::to_owned)
+    });
+    Some(HeaderResult { header, compact })
+}
+
 /// Normalizes a header fn to one spans line or nil: a plain string gets
 /// the standalone header style, a buf return contributes its first line.
-fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    wrap_nothrow(lua, tool, "header", f, |lua, v| match v {
-        LuaValue::String(s) => {
-            let span = lua.create_table()?;
-            span.raw_set(1, s)?;
-            span.raw_set(2, PLAIN_HEADER_STYLE)?;
-            let line = lua.create_table()?;
-            line.raw_set(1, span)?;
-            Ok(LuaValue::Table(line))
-        }
-        LuaValue::UserData(ud) => {
-            let Ok(h) = ud.borrow::<BufHandle>() else {
-                return Ok(LuaValue::Nil);
-            };
-            match h.buf.read().first() {
-                Some(line) => Ok(LuaValue::Table(line_to_lua(lua, line)?)),
-                None => Ok(LuaValue::Nil),
+fn wrap_header(lua: &Lua, tool: Arc<str>, f: Function) -> LuaResult<Function> {
+    wrap_nothrow(lua, tool, "header", f, |lua, f, mut args| async move {
+        let input = args.pop_front().unwrap_or(LuaValue::Nil);
+        let opts = args.front().and_then(LuaValue::as_table);
+        let compact = opts.opt_bool("compact");
+        let Some(result) = normalize_header(f.call_async(input).await?) else {
+            return Ok(LuaValue::Nil);
+        };
+        let header = match (compact, result.compact) {
+            (Some(true), Some(text)) => Header::Plain(text),
+            _ => result.header,
+        };
+        match header {
+            Header::Plain(text) => {
+                let span = lua.create_sequence_from([text.as_str(), PLAIN_HEADER_STYLE])?;
+                Ok(LuaValue::Table(lua.create_sequence_from([span])?))
             }
+            Header::Styled(snap) => match snap.lines.first() {
+                Some(line) => Ok(LuaValue::Table(line_to_lua(&lua, line)?)),
+                None => Ok(LuaValue::Nil),
+            },
         }
-        _ => Ok(LuaValue::Nil),
     })
 }
 
@@ -1464,19 +1497,14 @@ fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
 /// a real `LuaCtx` or a plain `{ tool_output_lines =, state =, session_id =,
 /// task_id =, reason = }` table (how batch drives child restores); either way
 /// the fn sees a restore `LuaCtx`.
-fn wrap_restore(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    let prepped = lua.create_async_function(move |lua, mut args: MultiValue| {
-        let f = f.clone();
-        async move {
-            let ctx = normalize_restore_ctx(&lua, args.get(3))?;
-            while args.len() < 4 {
-                args.push_back(LuaValue::Nil);
-            }
-            args[3] = ctx;
-            f.call_async::<MultiValue>(args).await
+fn wrap_restore(lua: &Lua, tool: Arc<str>, f: Function) -> LuaResult<Function> {
+    wrap_nothrow(lua, tool, "restore", f, |lua, f, mut args| async move {
+        let ctx = normalize_restore_ctx(&lua, args.get(3))?;
+        while args.len() < 4 {
+            args.push_back(LuaValue::Nil);
         }
-    })?;
-    wrap_nothrow(lua, tool, "restore", prepped, |_lua, v| {
+        args[3] = ctx;
+        let v = f.call_async::<LuaValue>(args).await?;
         Ok(match &v {
             LuaValue::UserData(ud) if ud.is::<BufHandle>() => v,
             LuaValue::Table(t) => t

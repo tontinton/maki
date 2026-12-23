@@ -19,9 +19,7 @@ use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
-use maki_lua::test_support::{
-    BundledLoad, FAILED, ONE_TOOL, RUNNING, TOOL_MARK, load_source_as_bundled, runtime,
-};
+use maki_lua::test_support::{BundledLoad, FINISHED_MARK, load_source_as_bundled, runtime};
 use maki_lua::{MoveOutcome, PluginError, PluginHost};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
@@ -29,7 +27,7 @@ use maki_providers::{
     StopReason, StreamResponse, TokenUsage,
 };
 use maki_storage::id::SessionRef;
-use serde_json::{Value, json};
+use serde_json::{Deserializer, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 const TASK_PLUGIN: &str = "task";
@@ -46,8 +44,22 @@ const STRUCTURED_INVALID_ERROR: &str = "subagent result does not match output_sc
 const SUMMARY_MISSING_ERROR: &str = "subagent finished without providing a summary";
 const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
+const SUB_AGENT_INTERRUPTED_PREFIX: &str = "sub-agent interrupted: ";
+const PARTIAL_LABEL: &str = "\nPartial output:\n";
+/// How `:prompt()` words the user's stop.
+const STOPPED_BY_USER_ERR: &str = "stopped by user";
+/// `ToolView.STOPPED_LEAD` and who stopped it.
+const STOPPED_REPLY: &str = "sub-agent stopped by user";
+/// Mirrors the task plugin's `RESUME_LEAD`.
+const RESUME_LEAD: &str = "After the problem clears, call task with ";
 
 const TASK_TOOL: &str = "task";
+const CONTINUE_PROMPT: &str = "Continue the original task from where you stopped.";
+const RESUME_FIELDS: &str =
+    "A resumed task only accepts resume, prompt, background and description.";
+const RESUME_PROMPT: &str = "Report the result you already found.";
+const PEEK_RESULT: &str = "peeked";
+const NO_CHECKPOINT: &str = "No failed task to resume";
 const PROBE_TOOL: &str = "probe";
 const WAIT_TOOL: &str = "wait";
 const RELEASE_TOOL: &str = "release";
@@ -59,6 +71,8 @@ const SUMMARY_NUDGE_FRAGMENT: &str = "concise summary";
 const PROMPT_ERR_MSG: &str = "model exploded";
 const RAISE_MSG: &str = "stub prompt kaboom";
 const PARTIAL_TEXT: &str = "half a transcript";
+/// Past the plugin's `DEFAULT_MAX_LINE_BYTES` of 500.
+const LONG_LINE_BYTES: usize = 600;
 const CANCELLED_ERR: &str = "cancelled";
 const SESSION_OPEN_ERR: &str = "session admission failed";
 const ASSIGNED_TIER: &str = "weak";
@@ -73,8 +87,9 @@ const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
 
 const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";
+const THIRD_CALL_ID: &str = "toolu_third";
 const MOVED_RECEIPT: &str = "Subagent parked";
-const WAITING_FOR_SLOT: &str = "waiting for a free subagent slot";
+const WAITING_FOR_SLOT: &str = "○ waiting for a free subagent slot";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
 const FOREGROUND_NOTE_HEAD: &str = "[Could not start in the background (";
 const FOREGROUND_NOTE_TAIL: &str = "Ran in the foreground.";
@@ -86,6 +101,8 @@ const SCENARIO_NEVER_STRUCTURED: &str = "never_structured";
 const SCENARIO_INVALID_ONLY: &str = "invalid_only";
 const SCENARIO_PROMPT_ERROR: &str = "prompt_error";
 const SCENARIO_PARTIAL_ERROR: &str = "partial_error";
+const SCENARIO_STOPPED: &str = "stopped";
+const SCENARIO_LONG_PARTIAL: &str = "long_partial";
 const SCENARIO_RAISE: &str = "raise";
 const SCENARIO_NO_SUMMARY: &str = "no_summary";
 const SCENARIO_NO_SUMMARY_THEN_RECOVER: &str = "no_summary_then_recover";
@@ -98,7 +115,7 @@ const SCENARIO_OPEN_PARKED: &str = "open_parked";
 /// `maki.async` stay real so schema validation and semaphore behavior are tested.
 const STUB_PRELUDE: &str = r#"
 recorder = {
-  prompts = {}, closed = 0, sessions = 0, acquired = 0, released = 0,
+  prompts = {}, closed = 0, summaries = {}, sessions = 0, acquired = 0, released = 0,
   notices = {}, acquire_attempts = 0,
 }
 local sessions = {}
@@ -205,6 +222,15 @@ behaviors.partial_error = function(sess, msg)
   return { text = "@PARTIAL_TEXT@" }, "@CANCELLED_ERR@"
 end
 
+behaviors.stopped = function(sess, msg)
+  sess.ended = true
+  return { text = "@PARTIAL_TEXT@" }, "@STOPPED_ERR@"
+end
+
+behaviors.long_partial = function(sess, msg)
+  return { text = string.rep("x", @LONG_LINE_BYTES@) }, "@CANCELLED_ERR@"
+end
+
 behaviors.no_summary = function(sess, msg)
   return { text = "" }
 end
@@ -240,14 +266,17 @@ maki.agent.session = function(ctx, opts)
   local sess = { opts = opts }
   sessions[opts.name] = sess
   function sess:id() return opts.name end
+  -- Like the real one: a stop ends the session, and an ended one has none.
+  function sess:checkpoint() return not self.ended and {} or nil end
   function sess:prompt(msg)
     recorder.prompts[#recorder.prompts + 1] = msg
     return behaviors[opts.name](self, msg)
   end
-  function sess:close()
+  function sess:close(result)
     if self.closed then return end
     self.closed = true
     recorder.closed = recorder.closed + 1
+    recorder.summaries[recorder.closed] = result and result.llm_output
   end
   if opts.name == "@OPEN_PARKED_SCENARIO@" then
     park(opts.name)
@@ -322,6 +351,7 @@ maki.api.register_tool({
     local snap = {
       sessions = recorder.sessions,
       closed = recorder.closed,
+      summaries = recorder.summaries,
       prompt_count = #recorder.prompts,
       has_local_tools = recorder.has_local_tools,
       thinking = recorder.thinking,
@@ -376,6 +406,8 @@ fn try_load_task_host_with_opts(
         .replace("@RAISE_MSG@", RAISE_MSG)
         .replace("@PARTIAL_TEXT@", PARTIAL_TEXT)
         .replace("@CANCELLED_ERR@", CANCELLED_ERR)
+        .replace("@STOPPED_ERR@", STOPPED_BY_USER_ERR)
+        .replace("@LONG_LINE_BYTES@", &LONG_LINE_BYTES.to_string())
         .replace("@SESSION_ERROR_SCENARIO@", SCENARIO_SESSION_ERROR)
         .replace("@OPEN_PARKED_SCENARIO@", SCENARIO_OPEN_PARKED)
         .replace("@SESSION_OPEN_ERR@", SESSION_OPEN_ERR);
@@ -578,6 +610,15 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     assert_eq!(snap["prompt_count"], json!(0));
 }
 
+#[test_case::test_case(json!({"description": SCENARIO_PLAIN}) ; "missing_prompt")]
+#[test_case::test_case(json!({"prompt": TASK_PROMPT}) ; "missing_description")]
+fn new_task_requires_input(input: Value) {
+    let (reg, _host) = load_task_host();
+    let entry = reg.get(TASK_TOOL).expect("task tool not registered");
+    assert!(entry.tool.parse(&input).is_err());
+    assert_eq!(probe(&reg)["sessions"], json!(0));
+}
+
 fn typeless_answer_schema() -> Value {
     let mut schema = answer_schema();
     schema.as_object_mut().unwrap().remove("type");
@@ -675,19 +716,26 @@ fn invalid_only_errors_with_bounded_schema_errors() {
     );
 }
 
-#[test]
-fn prompt_error_maps_to_sub_agent_error() {
+/// The reason has the first line to itself, so a batch board can show it
+/// alone. When the prompt also hands back what the subagent managed to say,
+/// half a transcript is worth more to the model than a bare error.
+#[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}") ; "error")]
+#[test_case::test_case(SCENARIO_PARTIAL_ERROR, format!("{SUB_AGENT_INTERRUPTED_PREFIX}{CANCELLED_ERR}{PARTIAL_LABEL}{PARTIAL_TEXT}") ; "interrupted")]
+#[test_case::test_case(SCENARIO_STOPPED, format!("{STOPPED_REPLY}{PARTIAL_LABEL}{PARTIAL_TEXT}") ; "stopped")]
+fn a_failed_prompt_leads_with_its_reason(scenario: &str, expected: String) {
     let (reg, _host) = load_task_host();
-    let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PROMPT_ERROR, None)).unwrap_err();
-    assert_eq!(err, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}"));
+    let err = exec_tool(&reg, TASK_TOOL, task_input(scenario, None)).unwrap_err();
+    assert_eq!(err, expected);
     let snap = probe(&reg);
     assert_eq!(snap["closed"], json!(1));
 }
 
 /// The stub reports every requested tier as assigned, so both the session
 /// open and the prompt failure must name the assignment that picked the model.
+/// A stop names none, since the model did nothing wrong.
 #[test_case::test_case(SCENARIO_SESSION_ERROR, format!("{ASSIGNED_MODEL_CONTEXT}{SESSION_OPEN_ERR}") ; "session_open")]
 #[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{ASSIGNED_MODEL_CONTEXT}{PROMPT_ERR_MSG}") ; "prompt")]
+#[test_case::test_case(SCENARIO_STOPPED, format!("{STOPPED_REPLY}{PARTIAL_LABEL}{PARTIAL_TEXT}") ; "a_stop_is_no_fault_of_the_model")]
 fn assigned_tier_failure_names_the_assignment(scenario: &str, expected: String) {
     let (reg, _host) = load_task_host();
     let mut input = task_input(scenario, None);
@@ -696,17 +744,64 @@ fn assigned_tier_failure_names_the_assignment(scenario: &str, expected: String) 
     assert_eq!(err, expected);
 }
 
-/// Esc during a sub-agent run: the prompt hands back both an error and
-/// whatever the sub-agent managed to say, and half a transcript is worth
-/// more to the model than a bare "cancelled".
-#[test]
-fn interrupted_prompt_reports_the_partial_transcript() {
+/// The bodies a call handed its row, as text.
+fn bodies_of(events: &mut UnboundedReceiver<Envelope>, call_id: &str) -> Vec<String> {
+    iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolSnapshot { id, snapshot, .. } if id == call_id => Some(snapshot.text()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A failure leaves a checkpoint and tells the model how to resume it ahead
+/// of the reason, with a call that works when copied as is. A stop was on
+/// purpose and leaves none. The row shows why, and never the hint. It must
+/// show the reply's whole last line, or the host would write it all again
+/// below.
+#[test_case::test_case(SCENARIO_PROMPT_ERROR, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}"), true ; "a_failure")]
+#[test_case::test_case(SCENARIO_STOPPED, STOPPED_REPLY.to_owned(), false ; "a_stop")]
+#[test_case::test_case(SCENARIO_LONG_PARTIAL, format!("{SUB_AGENT_INTERRUPTED_PREFIX}{CANCELLED_ERR}"), true ; "a_last_line_past_the_line_cap")]
+fn only_a_failure_offers_the_model_a_resume(scenario: &str, reason: String, resumable: bool) {
     let (reg, _host) = load_task_host();
-    let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PARTIAL_ERROR, None)).unwrap_err();
-    assert_eq!(
-        err,
-        format!("sub-agent interrupted ({CANCELLED_ERR}). Partial output:\n{PARTIAL_TEXT}")
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let (ctx, mut events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    let (reply, failed) = done_text(&exec(&reg, TASK_TOOL, task_input(scenario, None), &ctx));
+    assert!(failed, "{reply}");
+    assert_eq!(reply.starts_with(RESUME_LEAD), resumable, "{reply}");
+    let bodies = bodies_of(&mut events, FIRST_CALL_ID);
+    let [body] = bodies.as_slice() else {
+        panic!("one body per finished task: {bodies:?}");
+    };
+    assert!(body.ends_with(&reason), "{body}");
+    assert!(
+        body.contains(reply.lines().next_back().unwrap_or_default()),
+        "{body}"
     );
+    assert!(!body.contains(RESUME_LEAD), "{body}");
+    let probed = probe(&reg);
+    let summary = probed["summaries"][0].as_str().unwrap();
+    let unhinted = match resumable {
+        true => reply.split_once('\n').unwrap().1,
+        false => &reply,
+    };
+    assert_eq!(summary, unhinted);
+
+    let resume = match reply.strip_prefix(RESUME_LEAD) {
+        Some(hint) => Deserializer::from_str(hint)
+            .into_iter::<Value>()
+            .next()
+            .expect("the hint opens with a task call")
+            .unwrap(),
+        None => json!({ "resume": scenario, "description": "resume", "prompt": CONTINUE_PROMPT }),
+    };
+    let (resumed, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    let (again, _) = done_text(&exec(&reg, TASK_TOOL, resume, &resumed));
+    assert_eq!(again.contains(NO_CHECKPOINT), !resumable, "{again}");
+    if resumable {
+        assert_eq!(probe(&reg)["prompts"][1], json!(CONTINUE_PROMPT));
+    }
 }
 
 #[test]
@@ -938,6 +1033,8 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
 /// registry, so its tool has to live there.
 const PEEK_PLUGIN: &str = "task_policy_peek";
 const PEEK_TOOL: &str = "peek";
+/// Mirrors the chat's tool row prefix, which a card row repeats before the header.
+const PEEK_ROW_PREFIX: &str = "peek> ";
 const PEEK_PREFIX: &str = "looked at ";
 const PEEK_TARGET: &str = "the frame";
 const DRAWN_HEAD: &str = "looked at the frame";
@@ -949,6 +1046,14 @@ const LIVE_NAME: &str = "check the fixture";
 const LIVE_ANSWER: &str = "nothing to report";
 const FAULT_MSG: &str = "the model refused to answer";
 const FAULT_TOOL: &str = "the scripted model";
+/// Mirrors the card's `LINE_COLS`, the right edge a call's result slot is flush with.
+const CARD_COLS: usize = 72;
+/// What the slot of a finished `peek` row shows for its one-line output.
+const PEEK_ANNOTATION: &str = "1 line";
+/// Mirrors the card's `STATS_MARK`, which leads its stats row.
+const STATS_MARK: &str = "⋯ ";
+/// The stats row a run that ended badly leaves on top of its card.
+const CUT_SHORT_STATS: &str = "⋯ 1 turn · 1 call";
 
 /// A subagent tool that draws its own header, so a card showing it cannot be
 /// showing a name the host made up.
@@ -964,13 +1069,14 @@ maki.api.register_tool({
     return buf
   end,
   handler = function()
-    return "peeked"
+    return "@PEEK_RESULT@"
   end,
 })
 "#;
 
 fn peek_src() -> String {
     PEEK_SRC
+        .replace("@PEEK_RESULT@", PEEK_RESULT)
         .replace("@PEEK_PREFIX@", PEEK_PREFIX)
         .replace("@DRAWN_SPAN_STYLE@", DRAWN_SPAN_STYLE)
         .replace("@DRAWN_STYLE@", DRAWN_STYLE)
@@ -1036,6 +1142,14 @@ fn card_lines(buf: &SharedBuf) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// A finished `peek` row: its drawn header first, its annotation flush with
+/// the card's right edge.
+fn is_finished_peek_row(row: &str) -> bool {
+    row.starts_with(&format!("{FINISHED_MARK}{PEEK_ROW_PREFIX}{DRAWN_HEAD}"))
+        && row.ends_with(PEEK_ANNOTATION)
+        && row.chars().count() == CARD_COLS
+}
+
 fn peek_call() -> ContentBlock {
     ContentBlock::tool_use(SUB_CALL_ID, PEEK_TOOL, json!({ "target": PEEK_TARGET }))
 }
@@ -1052,26 +1166,25 @@ fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
     parked.wait_started();
     parked.release.send(()).unwrap();
 
-    let call_line = format!("{TOOL_MARK}{DRAWN_HEAD}");
-    let frame = poll_until("the subagent's call never reached the card", || {
-        let lines = card_lines(&card);
-        lines
-            .iter()
-            .any(|(text, _)| text.starts_with(&call_line))
-            .then_some(lines)
+    let call_row = format!("{PEEK_ROW_PREFIX}{DRAWN_HEAD}");
+    let (_, styles) = poll_until("the subagent's call never reached the card", || {
+        card_lines(&card)
+            .into_iter()
+            .find(|(text, _)| text.contains(&call_row))
     });
-    let (status, _) = &frame[0];
-    assert!(
-        status.starts_with(RUNNING) && status.contains(ONE_TOOL),
-        "{status}"
-    );
-    let (_, styles) = &frame[1];
-    assert_eq!(&styles[1..3], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
+    assert_eq!(&styles[2..4], [DRAWN_SPAN_STYLE, DRAWN_STYLE]);
 
     parked.wait_started();
     parked.release.send(()).unwrap();
     assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
-    assert!(card.is_empty(), "the reply takes the row back");
+    let last_frame = card_lines(&card);
+    assert!(
+        last_frame
+            .first()
+            .is_some_and(|(text, _)| is_finished_peek_row(text)),
+        "the card stays until the reply's body takes the row: {last_frame:?}"
+    );
+    assert_eq!(card.take().head, 0, "a finished card holds no head");
 }
 
 /// One turn of the scripted subagent model.
@@ -1079,6 +1192,8 @@ enum Turn {
     Call(ContentBlock),
     Answer(&'static str),
     Fault(&'static str),
+    RateLimit,
+    Resume(&'static str),
 }
 
 struct Scripted(Mutex<Vec<Turn>>);
@@ -1087,7 +1202,7 @@ impl Provider for Scripted {
     fn stream_message<'a>(
         &'a self,
         _: &'a Model,
-        _: &'a [Message],
+        messages: &'a [Message],
         _: &'a str,
         _: &'a Value,
         _: &'a UnboundedSender<ProviderEvent>,
@@ -1102,6 +1217,26 @@ impl Provider for Scripted {
                     vec![ContentBlock::Text { text: text.into() }],
                     StopReason::EndTurn,
                 ),
+                Turn::RateLimit => return Err(AgentError::api(429, FAULT_MSG)),
+                Turn::Resume(prompt) => {
+                    assert!(
+                        messages
+                            .iter()
+                            .any(|m| m.first_text_content() == Some(TASK_PROMPT))
+                    );
+                    let result = ContentBlock::tool_result(SUB_CALL_ID, PEEK_RESULT, false);
+                    assert!(messages.iter().any(|m| m.content.contains(&result)));
+                    assert_eq!(
+                        messages.last().and_then(Message::first_text_content),
+                        Some(prompt)
+                    );
+                    (
+                        vec![ContentBlock::Text {
+                            text: LIVE_ANSWER.into(),
+                        }],
+                        StopReason::EndTurn,
+                    )
+                }
                 Turn::Fault(why) => {
                     return Err(AgentError::Tool {
                         tool: FAULT_TOOL.into(),
@@ -1127,16 +1262,79 @@ impl Provider for Scripted {
     }
 }
 
-/// The host writes a failed call's error under its row, so a failed task must
-/// hand over no body, or the row would show the error twice.
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], None, Some(LIVE_ANSWER) ; "an_answer_takes_the_row")]
-#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], Some(FAILED), None ; "a_fault_keeps_the_card")]
-#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], None, None ; "a_fault_before_any_frame_leaves_the_card_empty")]
-fn a_finished_task_shows_its_verdict_once(
-    turns: Vec<Turn>,
-    status: Option<&str>,
-    body: Option<&str>,
+#[test_case::test_case(false, None ; "foreground_with_id_only")]
+#[test_case::test_case(true, Some(RESUME_PROMPT) ; "background_with_new_instructions")]
+fn rate_limited_task_resumes_after_its_completed_tool_call(
+    background: bool,
+    prompt: Option<&'static str>,
 ) {
+    let (reg, mut host) = load_live_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let (_trigger, run) = CancelToken::new();
+    let script = Arc::new(Scripted(Mutex::new(vec![
+        Turn::Call(peek_call()),
+        Turn::RateLimit,
+        Turn::Resume(prompt.unwrap_or(CONTINUE_PROMPT)),
+    ])));
+    let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    first.timeouts.retry.max_retries = 0;
+    first.provider = script.clone();
+    let mut input = task_input(LIVE_NAME, None);
+    input["background"] = json!(background);
+    let mut finish = |done: ToolDoneEvent| {
+        if !background {
+            return done;
+        }
+        assert!(done.backgrounded);
+        loop {
+            let result = next_task_done(&mut ui);
+            if result.id == done.id {
+                return result;
+            }
+        }
+    };
+    let done = finish(exec(&reg, TASK_TOOL, input, &first));
+    let (failure, failed) = done_text(&done);
+    assert!(
+        failed && failure.contains("429") && failure.contains(FIRST_CALL_ID),
+        "{failure}"
+    );
+
+    let mut resume =
+        json!({"resume": FIRST_CALL_ID, "description": "resume task", "prompt": CONTINUE_PROMPT});
+    if let Some(prompt) = prompt {
+        resume["prompt"] = json!(prompt);
+    }
+    if background {
+        resume["background"] = json!(true);
+    }
+    let other = Chat::live();
+    let (foreign, _events) = call_ctx(&reg, other.id, &run, SECOND_CALL_ID);
+    let refused = exec(&reg, TASK_TOOL, resume.clone(), &foreign);
+    assert!(refused.is_error && refused.output.as_text().contains(NO_CHECKPOINT));
+    let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    second.provider = script;
+    let mut invalid = resume.clone();
+    invalid["subagent_type"] = json!("general");
+    let refused = exec(&reg, TASK_TOOL, invalid, &second);
+    assert!(refused.is_error && refused.output.as_text().contains(RESUME_FIELDS));
+    let done = finish(exec(&reg, TASK_TOOL, resume.clone(), &second));
+    assert_eq!(reply_text(done), LIVE_ANSWER);
+    let (third, _events) = call_ctx(&reg, chat.id, &run, THIRD_CALL_ID);
+    let reused = exec(&reg, TASK_TOOL, resume, &third);
+    assert!(reused.is_error && reused.output.as_text().contains(NO_CHECKPOINT));
+}
+
+/// A finished task hands its row one body, and the card keeps its last frame
+/// until that body takes the row. An answer's body is the answer alone, and a
+/// failure's keeps the card's last frame on top of why it failed, without the
+/// resume hint that only the model reads. A fault before any call leaves no
+/// call row, at most the stats row, had the card painted its thinking first.
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)], true, LIVE_ANSWER ; "an_answer_takes_the_row")]
+#[test_case::test_case(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)], true, FAULT_MSG ; "a_fault_keeps_the_card")]
+#[test_case::test_case(vec![Turn::Fault(FAULT_MSG)], false, FAULT_MSG ; "a_fault_before_any_call_leaves_no_call_row")]
+fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, verdict: &str) {
     let (reg, _host) = load_live_host();
     let chat = Chat::live();
     let (_run, run) = CancelToken::new();
@@ -1144,23 +1342,35 @@ fn a_finished_task_shows_its_verdict_once(
 
     let card = wait_live_buf(&mut call.events, LIVE_CALL_ID);
     let (reply, failed) = done_text(&call.finish());
-    assert_eq!(failed, body.is_none(), "{reply}");
-    assert!(reply.contains(body.unwrap_or(FAULT_MSG)), "{reply}");
+    assert_eq!(failed, verdict == FAULT_MSG, "{reply}");
+    assert!(reply.contains(verdict), "{reply}");
 
-    let bodies: Vec<String> = iter::from_fn(|| call.events.try_recv().ok())
-        .filter_map(|envelope| match envelope.event {
-            AgentEvent::ToolSnapshot { id, snapshot, .. } if id == LIVE_CALL_ID => {
-                Some(snapshot.text())
-            }
-            _ => None,
-        })
+    let shown: Vec<String> = card_lines(&card)
+        .into_iter()
+        .map(|(line, _)| line)
         .collect();
-    assert_eq!(bodies.len(), usize::from(body.is_some()), "{bodies:?}");
-    if let Some(answer) = body {
-        assert!(bodies[0].contains(answer), "{bodies:?}");
+    if card_kept {
+        if failed {
+            assert_eq!(shown.first().map(String::as_str), Some(CUT_SHORT_STATS));
+        }
+        let call_row = shown.get(usize::from(failed)).map_or("", String::as_str);
+        assert!(is_finished_peek_row(call_row), "{shown:?}");
+    } else {
+        assert!(
+            shown.iter().all(|row| row.starts_with(STATS_MARK)),
+            "{shown:?}"
+        );
     }
 
-    let shown = card_lines(&card);
-    let shown_status = shown.first().and_then(|(line, _)| line.split(' ').next());
-    assert_eq!(shown_status, status, "{shown:?}");
+    let bodies = bodies_of(&mut call.events, LIVE_CALL_ID);
+    let [body] = bodies.as_slice() else {
+        panic!("one body per finished task: {bodies:?}");
+    };
+    assert!(
+        body.contains(verdict) && !body.contains(RESUME_LEAD),
+        "{body}"
+    );
+    if card_kept {
+        assert_eq!(body.starts_with(&shown.join("\n")), failed, "{body}");
+    }
 }

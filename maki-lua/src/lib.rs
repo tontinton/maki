@@ -80,7 +80,7 @@ pub mod test_support {
     use tokio::sync::mpsc::unbounded_channel;
 
     pub use crate::api::autocmd::content_omitted_message;
-    pub use crate::api::card::{FAILED, ONE_TOOL, RUNNING, TOOL_MARK};
+    pub use crate::api::card::FINISHED_MARK;
     use crate::api::keymap::{BufScope, InputMode, KeymapStore, KeymapWriter, SetOpts};
     pub use crate::api::ui::buf::buf_id;
     use crate::api::ui::calls;

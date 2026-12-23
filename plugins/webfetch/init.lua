@@ -4,6 +4,9 @@ local SKIP_TAGS = { "script", "style", "noscript" }
 local MARKDOWN_SKIP_TAGS = { "script", "style", "noscript", "iframe", "object", "svg", "template" }
 local CONTENT_ROOT_TAGS = { "main" }
 local PROSE_TYPES = { "text/html", "text/markdown", "text/plain" }
+local TEXT_TYPE_PATTERNS = { "^text/", "[/+]json", "[/+]xml", "javascript" }
+-- Old servers label unknown files text/plain, so browsers sniff it (WHATWG MIME sniffing 7.2).
+local SNIFFED_TEXT_TYPE = "^text/plain"
 -- `read` cuts a line at 500 bytes by default, and a paragraph is one line.
 local WRAP_BYTES = 400
 local UTF8_CONTINUATION = "^[\128-\191]"
@@ -51,6 +54,18 @@ end
 local function is_prose(content_type: string): boolean
   for _, prose_type in ipairs(PROSE_TYPES) do
     if content_type:find(prose_type, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_trusted_text(content_type: string): boolean
+  if content_type:find(SNIFFED_TEXT_TYPE) then
+    return false
+  end
+  for _, pattern in ipairs(TEXT_TYPE_PATTERNS) do
+    if content_type:find(pattern) then
       return true
     end
   end
@@ -226,14 +241,18 @@ maki.api.register_tool({
     if ct:find("^image/") and not ct:find("svg") then
       return { llm_output = "error: image content cannot be displayed as text", is_error = true }
     end
-    -- Text never has NUL, PDFs and zips almost always do. The model can act on this error,
-    -- not on a page of U+FFFD.
-    if resp.body:find("\0", 1, true) then
+    -- Like browsers, trust a declared text type: some pages embed NUL in inline scripts.
+    -- Otherwise sniff, since PDFs and zips almost always have NUL, and the model can act on
+    -- this error, not on a page of U+FFFD.
+    local raw = resp.body
+    if is_trusted_text(ct) then
+      raw = raw:gsub("%z", "")
+    elseif raw:find("\0", 1, true) then
       return { llm_output = "error: binary content (" .. ct .. ") cannot be displayed as text", is_error = true }
     end
 
     -- Decode before truncating, so the cut counts final bytes and not legacy ones that triple.
-    local body = maki.text.to_utf8(resp.body)
+    local body = maki.text.to_utf8(raw)
     local is_html = ct:find("text/html") ~= nil
 
     if fmt == "markdown" and is_html then

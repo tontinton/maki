@@ -143,6 +143,7 @@ const STEERED_TEXT: &str = "rewritten by a plugin";
 const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
+const SONNET_ID: &str = "claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
 const THINKING_OPTIONS: &str = "thinking_options";
@@ -479,6 +480,7 @@ pub(crate) fn tool_start(id: &str, tool: &str) -> AgentEvent {
         id: id.into(),
         tool: tool.into(),
         summary: id.into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -2268,7 +2270,7 @@ fn sub_turn_complete() -> Msg {
 /// Built with the header's own formatter: these tests pin which tool gets the
 /// usage, not how it is spelled (maki-providers covers the spelling).
 fn sub_usage_text() -> String {
-    SUB_TOKENS.format_sum_cost(SUB_COST)
+    SUB_TOKENS.format_total_cost(SUB_COST)
 }
 
 /// Each turn bills at the rates of the model that ran it, subagent tiers
@@ -2377,24 +2379,16 @@ fn status_bar_sigma_draws_the_session_cost() {
 }
 
 #[test]
-fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
+fn subagent_turn_complete_updates_matching_parent_header_with_running_cost() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(TASK_ID, "task")));
     app.update(agent_msg(tool_start("task2", "task")));
 
     app.update(sub_turn_complete());
-    // The second turn's tokens differ, so a sum or a stale first turn would fail.
-    let last = TokenUsage {
-        input: 42,
-        ..SUB_TOKENS
-    };
-    app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
-        TASK_ID,
-        Some(SUBAGENT_NAME),
-    ));
+    app.update(sub_turn_complete());
 
-    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    // A stale first turn would show a single turn's cost.
+    let expected = SUB_TOKENS.format_total_cost(SUB_COST.map(|cost| cost * 2.0));
     assert_eq!(
         app.chats[0].tool_turn_usage(TASK_ID),
         Some(expected.as_str())
@@ -2860,6 +2854,7 @@ fn cancel_resets_all_chats_and_indices() {
             id: "sub_t1".into(),
             tool: "bash".into(),
             summary: "running".into(),
+            compact_header: None,
             annotation: None,
             input: None,
             raw_input: None,
@@ -3277,6 +3272,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
         id: "t1".into(),
         tool: "bash".into(),
         summary: "running".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -4908,15 +4904,24 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-#[test]
-fn resolve_or_create_chat_sets_model_id_and_annotation() {
+/// The tab always knows its model, the row names only what is news: the id
+/// under the parent's provider (`anthropic`), the spec under another.
+#[test_case(None, None ; "parent_model_is_not_annotated")]
+#[test_case(Some(SONNET_SPEC), Some(SONNET_ID) ; "same_provider_is_annotated_by_id")]
+#[test_case(Some(PLAIN_MODEL_SPEC), Some(PLAIN_MODEL_SPEC) ; "other_provider_is_annotated_by_spec")]
+fn resolve_or_create_chat_sets_model_id_and_annotation(
+    subagent_spec: Option<&str>,
+    expected: Option<&str>,
+) {
     let mut app = test_app();
+    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
         id: TASK_ID.into(),
         tool: "task".into(),
         summary: "research".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -4927,14 +4932,12 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         AgentEvent::TextDelta { text: "hi".into() },
         TASK_ID,
         "research",
-        "anthropic/claude-sonnet-4-20250514",
+        &model,
     ));
 
     assert_eq!(app.chats.len(), 2);
-    assert_eq!(
-        app.chats[1].model_id.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
+    assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
 }
 
 #[test]
@@ -6454,6 +6457,7 @@ fn parent_done_reconciles_unresolved_children_and_tools() {
         id: "task1".into(),
         tool: "task".into(),
         summary: "research".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -6464,6 +6468,7 @@ fn parent_done_reconciles_unresolved_children_and_tools() {
             id: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
+            compact_header: None,
             annotation: None,
             input: None,
             raw_input: None,
@@ -6623,6 +6628,7 @@ fn start_running_item_and_agent_tool(app: &mut App) {
         id: AGENT_TOOL_ID.into(),
         tool: "read".into(),
         summary: "reading".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -6694,6 +6700,7 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
         id: "agent-tool".into(),
         tool: "read".into(),
         summary: "reading".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,
@@ -6705,6 +6712,7 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
             id: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
+            compact_header: None,
             annotation: None,
             input: None,
             raw_input: None,
@@ -6749,6 +6757,7 @@ fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
             id: id.clone(),
             tool: "read".into(),
             summary: "reading".into(),
+            compact_header: None,
             annotation: None,
             input: None,
             raw_input: None,
@@ -11233,6 +11242,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
         id: "t1".into(),
         tool: "bash".into(),
         summary: "echo hello".into(),
+        compact_header: None,
         annotation: None,
         input: None,
         raw_input: None,

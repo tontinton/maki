@@ -28,6 +28,9 @@ use crate::components::{BackgroundBadge, BackgroundOutcome, ToolStatus};
 pub struct CallFacts<'a> {
     /// The subagent the call opened, which names the row.
     pub subagent: Option<&'a Subagent>,
+    /// How the row names that subagent's model, see
+    /// [`Model::subagent_label`](maki_providers::model::Model::subagent_label).
+    pub model: Option<&'a str>,
     /// What the tab keeps of the call's output: its result, or the receipt of
     /// one that moved. It has the plugin state, which never crosses the wire.
     pub stored: Option<&'a Arc<ToolOutput>>,
@@ -60,7 +63,7 @@ impl CallRow {
                 .header
                 .clone()
                 .map(|line| BufferSnapshot::from_arc(Arc::new(vec![snapshot_line(line)]))),
-            annotation: notes(call, facts.subagent),
+            annotation: notes(call, facts.model),
             raw_input: call.raw_input.clone().map(Arc::new),
             output: call
                 .output
@@ -100,8 +103,8 @@ fn row_status(status: &WireStatus) -> ToolStatus {
 
 /// Built whole for every upsert, since each one replaces the last. The model
 /// of the subagent goes first, as it is known long before the result's note.
-fn notes(call: &ToolCall, subagent: Option<&Subagent>) -> Option<String> {
-    let mut notes = subagent.and_then(|subagent| subagent.model.clone());
+fn notes(call: &ToolCall, model: Option<&str>) -> Option<String> {
+    let mut notes = model.map(str::to_owned);
     if let Some(annotation) = &call.annotation {
         append_annotation(&mut notes, annotation);
     }

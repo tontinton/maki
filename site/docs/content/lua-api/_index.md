@@ -514,7 +514,7 @@ as in `start` and restore, it returns `(nil, err)`.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
-  - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
+  - `header` (`function`) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
   - `start` (`function`) Optional. Called when the tool call starts, before the handler runs.
   - `describe` (`function`) Optional. Returns a custom description string for the current context.
@@ -814,6 +814,10 @@ Look up a single tool by name. Returns its metadata table or nil if the
 tool does not exist. For Lua-registered tools the returned table also
 includes `header` and `restore` handle functions (wrapped so they never
 throw).
+
+`header(input)` returns the first line as a list of spans, or nil. Pass
+`header(input, { compact = true })` for the compact text as a single
+span, or the regular spans if the tool supplies no compact text.
 
 `tool_search` and MCP tools (`server__tool` names) never enter the
 registry. For them the table holds only `name`, `header`, and the
@@ -1744,9 +1748,11 @@ through optional callbacks while the tool runs.
   - `on_annotation` (`function?`) called with an annotation string for each
     annotation event. Must not yield. A call a `permission.prompt` layer
     allowed arrives as `"allowed by <plugin>"`. Without this callback that
-    mark goes on your own tool's row instead.
-  - `on_usage` (`function?`) called with a formatted cumulative token usage
-    string. Must not yield.
+    mark goes on your own tool's row instead. A subagent running another
+    model than yours arrives as that model's spec.
+  - `on_usage` (`function?`) called with a subagent's running total cost
+    after each of its turns, like `"$0.072"`, or its token counts when the
+    model has no price. Must not yield.
   - `on_movable` (`function?`) called with `true` when the child registers
     `ctx:on_background`, so the caller knows it may outlive the turn, and
     `false` if it loses that. Must not yield.
@@ -1846,6 +1852,8 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
+  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`.
+    Requires `session_read`. Tools and permissions still come from the new session.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
@@ -1951,29 +1959,43 @@ kept across calls, so you can have a multi-turn conversation.
 The returned table has fields: `text` (string), `duration_ms` (integer),
 `input_tokens` (integer), `output_tokens` (integer). `text` is an empty
 string when the subagent produced no text block (e.g. it only called
-tools).
+tools). `stats` counts this session's own work since it opened, even
+without a view: `turns` (completed model responses), `tool_calls`
+(completed calls, including errors), and `failed_tool_calls`.
+A new session starts at zero, even when opened from a checkpoint.
 
 A tool call the user moves to the background (Ctrl+B in the session's tab)
 keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
-With `view`, maki draws a live card of the run into that buffer: a status
-line, the latest tool calls with their results, and the last line of the
-subagent's text. Show it on the tool call's row with `ctx:live_buf()`.
-Make the buffer with `maki.ui.buf({ scratch = true })`, so the row stays
-empty until the card has something to show. Pass the same buffer to the
-next prompt to keep its counts. A successful run empties the buffer, so
-the tool's reply can use the row. A failed or cancelled run leaves its
-last frame there.
+`view` draws recent steps into a buffer. Use a scratch buffer and pass
+it to `ctx:live_buf()` to show it on a tool row. Reuse the buffer across
+prompts to keep recent steps. While the prompt runs, clicks expand steps
+unless the buffer has its own click handler. Return `false` from that
+handler to let the view handle the click. The final frame stays until
+you replace it, for example with the tool result's `body`.
+
+`on_event` observes this prompt's own activity, with or without a view.
+It receives a table for each event in order. It must not yield. An error
+disables the callback for the rest of the prompt. Event fields by `kind`:
+
+- `tool_start`: `tool_id`, `tool`.
+- `tool_done`: `tool_id`, `tool`, `is_error`. A rejected call can finish
+  without a start.
+- `turn_complete`: `input_tokens`, `output_tokens`, `context_size` (if
+  known), `context_window`. Fires before the response's tools run.
+- `retry`: `attempt`.
 
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
 - `{opts?}` (`table?`) Optional fields:
+  - `on_event` (`function?`) observe tool calls, model turns and retries.
   - `view` (`Buf?`) buffer from `maki.ui.buf` to draw the live card into.
-  - `lines` (`integer?`) lines below the status line, shared by the tool
-    calls and the streamed text. Clamped to 1 to 12. Default: 4.
+  - `lines` (`integer?`) steps the card shows, shared with the line for a
+    wait. The top row and an open step's details come on top. Clamped to 1
+    to 12. Default: 3.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
@@ -1986,7 +2008,13 @@ it runs in. Every later prompt answers the same.
 **Example:**
 
 ```lua
-local r, err = sess:prompt("What files are in this project?")
+local r, err = sess:prompt("What files are in this project?", {
+  on_event = function(ev)
+    if ev.kind == "tool_done" and ev.is_error then
+      maki.log.warn(ev.tool .. " failed")
+    end
+  end,
+})
 if err then error(err) end
 print(r.text)
 print(r.input_tokens .. " input, " .. r.output_tokens .. " output tokens")
@@ -2038,6 +2066,20 @@ if not ok then maki.log.warn(err) end
 -- Stop a subagent heading the wrong way, mid tool call.
 sess:send("Stop, the bug is in lexer.rs, not parser.rs.", { interrupt = true })
 ```
+
+---
+
+### `Session:checkpoint()` {#Session-checkpoint}
+
+```lua
+Session:checkpoint()
+```
+
+Keep an in-memory copy of the conversation to continue after `:close()`.
+Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
+messages and their request prefix, not the running agent or its tools.
+
+**Returns:** (`userdata?`) A checkpoint, or nil for an empty, active or ended session.
 
 ---
 
@@ -9267,6 +9309,9 @@ Supported events:
   `buf:len()` or index `buf:get_lines()` with it. Every row of a
   Markdown document (see `buf:set_lines()`) names the first line of its
   source. 0 is a click outside the buffer, like on the title.
+  Return `false` to pass the click to the default handler, if any. A
+  `Session:prompt()` view uses this to expand a step. Any other return
+  handles the click.
 - "change": fires synchronously after every mutation (`line`,
   `lines`, `set_lines`). Must not yield.
 
@@ -9755,7 +9800,8 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 -- one of the error constants above. The third result is true when the
 -- replaced span was matched by `context_aware`, the only fallback that
 -- forgives differing lines, so callers can warn about an edit made
--- against a file the model no longer saw correctly.
+-- against a file the model no longer saw correctly. The fourth is how many
+-- spans it replaced.
 function M.replace(content, old_string, new_string, replace_all)
 ```
 
@@ -10126,14 +10172,31 @@ function Toast.show(text: unknown, opts: Opts?)
 -- Async highlighting goes through `maki.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 
+-- The shape of a task's reply lives here, because the task and batch plugins
+-- both load this file and must read a reply the same way. A reply may open
+-- with notes only the model reads: how to resume the task, and why it ran in
+-- the foreground. The line after them says why the task ended.
+ToolView.RESUME_LEAD = "After the problem clears, call task with "
+ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
+
+-- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
+-- `task_stop`) did not fail, and batch draws it as stopped.
+ToolView.STOPPED_LEAD = "sub-agent stopped by "
+
+-- The reason a task's reply gives, past the model's notes, and the lines
+-- that follow it.
+function ToolView.task_reply(output: string): (string, { string })
+function ToolView.is_stopped(output: string?): boolean
+
 -- Right aligned, so the content column stays put when a number gains a digit.
 -- Formats the number alone, callers add their own separator.
 function ToolView.line_nr_fmt(max_line_nr: number): string
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap. Lines are stored already cut,
--- so a run of huge lines costs no more than short ones while kept for expansion.
+-- max_line_bytes (optional) per-line byte cap, footer (optional) lines shown
+-- last, folded or not. Lines are stored already cut, so a run of huge lines
+-- costs no more than short ones while kept for expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
