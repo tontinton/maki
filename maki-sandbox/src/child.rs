@@ -10,7 +10,7 @@ use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::io::{AsFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, exit, id};
+use std::process::{exit, id};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -155,19 +155,43 @@ impl SandboxChild {
                 set_var("MAKI_PROTOCOL_DEBUG_FD", log_fd.to_string());
             }
         }
-        let child = Command::new("/proc/self/exe")
-            .arg("--sandbox-inner")
-            .spawn();
-        match child {
-            Ok(child) => {
-                let inner = Pid::from_raw(child.id() as i32);
-                drop(child);
-                reap_until_exit(inner)
+        let mut env_vars: Vec<CString> = Vec::new();
+        for (key, value) in vars() {
+            match CString::new(format!("{key}={value}")) {
+                Ok(var) => env_vars.push(var),
+                Err(_) => exit(127),
             }
+        }
+        let envp: Vec<&CStr> = env_vars.iter().map(CString::as_c_str).collect();
+        let inner = match unsafe { fork() } {
+            Ok(ForkResult::Child) => {
+                let _ = execve(c"/proc/self/exe", &[c"maki", c"--sandbox-inner"], &envp);
+                exit(127);
+            }
+            Ok(ForkResult::Parent { child }) => child,
             Err(e) => {
                 warn!(
-                    "sandbox child: spawn failed ({e}), continuing in-place inside isolated root"
+                    "sandbox child: inner fork failed ({e}), continuing in-place inside isolated root"
                 );
+                Self::run_inner_supervised()
+            }
+        };
+        let status = reap_until_exit(inner);
+        if status == 0 {
+            exit(0);
+        }
+        warn!(
+            "sandbox child: inner exited with status {status}, continuing in-place inside isolated root"
+        );
+        Self::run_inner_supervised()
+    }
+
+    fn run_inner_supervised() -> ! {
+        match unsafe { fork() } {
+            Ok(ForkResult::Child) => Self::run_inner_static(),
+            Ok(ForkResult::Parent { child }) => exit(reap_until_exit(child)),
+            Err(e) => {
+                warn!("sandbox child: supervised inner fork failed ({e}), continuing in-place");
                 Self::run_inner_static()
             }
         }
@@ -222,16 +246,16 @@ fn wait_for_init(child: Pid) -> i32 {
 
 /// PID 1 must reap every child, not only the inner loop, or daemonized
 /// grandchildren accumulate as zombies for the life of the sandbox.
-fn reap_until_exit(inner: Pid) -> ! {
+fn reap_until_exit(inner: Pid) -> i32 {
     loop {
         match waitpid(Pid::from_raw(-1), None) {
-            Ok(WaitStatus::Exited(pid, code)) if pid == inner => exit(code),
-            Ok(WaitStatus::Signaled(pid, sig, _)) if pid == inner => exit(128 + sig as i32),
+            Ok(WaitStatus::Exited(pid, code)) if pid == inner => return code,
+            Ok(WaitStatus::Signaled(pid, sig, _)) if pid == inner => return 128 + sig as i32,
             Ok(_) => {}
-            Err(nix::errno::Errno::ECHILD) => exit(0),
+            Err(nix::errno::Errno::ECHILD) => return 0,
             Err(e) => {
-                warn!(error = %e, "sandbox child: reaping pid namespace children failed");
-                exit(1);
+                warn!("sandbox child: reaping pid namespace children failed: {e}");
+                return 1;
             }
         }
     }
@@ -1002,6 +1026,8 @@ mod tests {
     use tempfile::TempDir;
 
     const A_RUN: RunId = RunId(3);
+    const FALLBACK_COMMAND: &str = "printf hello";
+    const FALLBACK_OUTPUT: &str = "hello";
 
     /// Long enough that a line from a command still running cannot have been
     /// held back by the deadline of an unrelated test.
@@ -1041,6 +1067,63 @@ mod tests {
             let _ = self.0.send((stream, line));
         }
         fn exit(&self, _: i32) {}
+    }
+
+    #[test]
+    fn inner_exec_failure_keeps_the_ipc_socket_alive() {
+        let (mut parent_sock, child_sock) = UnixStream::pair().unwrap();
+        let child = match unsafe { fork() }.unwrap() {
+            ForkResult::Child => {
+                drop(parent_sock);
+                let config = NamespaceConfig::new(
+                    vec![],
+                    vec![],
+                    PathBuf::from("/"),
+                    "test".into(),
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                );
+                SandboxChild::new(child_sock, config).exec_inner();
+            }
+            ForkResult::Parent { child } => child,
+        };
+        drop(child_sock);
+        parent_sock
+            .set_read_timeout(Some(LINE_TIMEOUT))
+            .expect("set IPC read timeout");
+
+        ipc::send_parent_msg(
+            &mut parent_sock,
+            &ParentMsg::Exec {
+                run: A_RUN,
+                command: FALLBACK_COMMAND.into(),
+                workdir: None,
+                timeout_secs: None,
+            },
+        )
+        .unwrap();
+        match ipc::recv_child_msg(&mut parent_sock).expect("fallback streams over the same socket")
+        {
+            ChildMsg::ExecLine { run, stream, line } => {
+                assert_eq!(run, A_RUN);
+                assert_eq!(stream, JobStream::Stdout);
+                assert_eq!(line, FALLBACK_OUTPUT);
+            }
+            other => panic!("expected ExecLine, got {other:?}"),
+        }
+        match ipc::recv_child_msg(&mut parent_sock).expect("fallback returns the exit code") {
+            ChildMsg::ExecResult { run, exit_code } => {
+                assert_eq!(run, A_RUN);
+                assert_eq!(exit_code, 0);
+            }
+            other => panic!("expected ExecResult, got {other:?}"),
+        }
+
+        ipc::send_exit(&mut parent_sock).unwrap();
+        assert!(matches!(waitpid(child, None), Ok(WaitStatus::Exited(_, 0))));
     }
 
     /// The whole path a command in the sandbox takes: a real child forking
