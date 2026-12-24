@@ -285,7 +285,7 @@ impl App {
                 .then(|| self.plan_form.hint_line())
                 .flatten()
                 .or_else(|| self.lua_hint_line());
-            let caret = self.input_box.view(
+            let mut caret = self.input_box.view(
                 frame,
                 layout.input_area,
                 placeholder,
@@ -294,6 +294,11 @@ impl App {
             );
             self.command_palette
                 .view(frame, layout.input_area, &self.input_box.buffer);
+            if let Some(search) = self.reverse_search.as_mut() {
+                caret = search
+                    .view(frame, layout.input_area, self.input_box.history())
+                    .or(caret);
+            }
             return (caret, None);
         }
         (None, None)

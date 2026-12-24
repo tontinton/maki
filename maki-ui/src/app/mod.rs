@@ -50,6 +50,7 @@ use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
+use crate::components::reverse_search::{ReverseSearch, ReverseSearchAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
@@ -554,6 +555,7 @@ pub struct App {
     pub(super) deleted_tasks: HashSet<String>,
     pub(crate) input_box: InputBox,
     pub(super) command_palette: CommandPalette,
+    pub(super) reverse_search: Option<ReverseSearch>,
     pub(super) theme_picker: ThemePicker,
     pub(super) model_picker: ModelPicker,
     pub(super) login_picker: LoginPicker,
@@ -726,6 +728,7 @@ impl App {
                 mcp_reader.clone(),
                 lua_command_reader,
             ),
+            reverse_search: None,
             theme_picker: ThemePicker::new(),
             model_picker: ModelPicker::new(available_models).sharing(picker_memory),
             login_picker: LoginPicker::new(),
@@ -1487,6 +1490,11 @@ impl App {
         if key::BACKGROUND.matches(key) {
             return Some(self.run_builtin(BuiltinAction::Background));
         }
+        if key::REVERSE_SEARCH.matches(key) && self.chat_accepts_input() {
+            self.command_palette.close();
+            self.reverse_search = Some(ReverseSearch::open(self.input_box.history()));
+            return Some(vec![]);
+        }
         if key::SCROLL_HALF_UP.matches(key) {
             let half = self.chats[self.active_chat].half_page();
             self.active_chat().scroll(half);
@@ -1693,6 +1701,9 @@ impl App {
                 Some(self.handle_permissions_action(action))
             }
             KeyboardOwner::Chat => {
+                if let Some(actions) = self.handle_reverse_search(key) {
+                    return Some(actions);
+                }
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
                 }
@@ -1786,6 +1797,33 @@ impl App {
                 PaletteKey::Handled(vec![])
             }
             CommandAction::Passthrough => PaletteKey::Passthrough,
+        }
+    }
+
+    /// Ctrl+R opens the history search over the chat input. While it is open
+    /// it answers every key itself, ahead of the palette and the built-in
+    /// keys, until Enter lands the selected entry through the input box's
+    /// history recall and Esc and `Ctrl+C` leave it as it was.
+    fn handle_reverse_search(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+        // A watched job finishing mid-search leaves the search open but undrawn;
+        // drop it and let the key dispatch as if the search never opened.
+        if !self.chat_accepts_input() {
+            self.reverse_search = None;
+            return None;
+        }
+        let search = self.reverse_search.as_mut()?;
+        match search.handle_key(key, self.input_box.history()) {
+            ReverseSearchAction::Consumed => Some(vec![]),
+            ReverseSearchAction::Closed => {
+                self.reverse_search = None;
+                Some(vec![])
+            }
+            ReverseSearchAction::Accept(index) => {
+                self.reverse_search = None;
+                self.input_box.recall_history(index);
+                self.input_changed(InputWriter::Anyone);
+                Some(vec![])
+            }
         }
     }
 
@@ -2874,7 +2912,14 @@ impl App {
                 if !self.dispatch_on_screen_windows(&pressed, turn)
                     && !self.dispatch_binding(None, &pressed, turn)
                 {
-                    self.builtin_paste(text);
+                    let search = self
+                        .reverse_search
+                        .take()
+                        .filter(|_| self.chat_accepts_input());
+                    match search {
+                        Some(mut search) => search.handle_paste(text, self.input_box.history()),
+                        None => self.builtin_paste(text),
+                    }
                 }
             }
         }

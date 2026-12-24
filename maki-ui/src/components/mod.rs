@@ -20,6 +20,7 @@ pub(crate) mod permissions_picker;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
 pub mod queue_panel;
+pub(crate) mod reverse_search;
 pub(crate) mod rewind_picker;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
@@ -47,6 +48,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::OpenSession;
+use crate::theme;
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
 
@@ -127,6 +129,76 @@ pub(crate) fn render_field(
     let (line, caret) = field_line(prefix, text, cursor_byte, caret_style, Style::default());
     frame.render_widget(Paragraph::new(line), area);
     painted_caret(frame.buffer_mut(), area, &caret, 0)
+}
+
+pub(crate) const LABEL_INDENT: &str = "  ";
+
+/// {text} narrowed to the line holding the first match, with the match
+/// indices remapped into that line.
+pub(crate) fn pick_display_line(text: &str, indices: &[u32]) -> (String, Vec<u32>) {
+    let first_idx = indices.iter().copied().min().unwrap_or(0);
+    let mut char_offset = 0u32;
+    for line in text.lines() {
+        let line_char_count = line.chars().count() as u32;
+        if first_idx < char_offset + line_char_count {
+            let remapped: Vec<u32> = indices
+                .iter()
+                .filter(|&&i| i >= char_offset && i < char_offset + line_char_count)
+                .map(|&i| i - char_offset)
+                .collect();
+            return (line.to_string(), remapped);
+        }
+        char_offset += line_char_count + 1;
+    }
+    let first_line = text.lines().next().unwrap_or("").to_string();
+    (first_line, Vec::new())
+}
+
+/// {text} with the chars at {indices} highlighted, indented and truncated to
+/// {max_width} cells.
+pub(crate) fn build_highlighted_line<'a>(
+    text: &str,
+    indices: &[u32],
+    max_width: usize,
+    is_selected: bool,
+    t: &'a theme::Theme,
+) -> Line<'a> {
+    let index_set: std::collections::HashSet<u32> = indices.iter().copied().collect();
+    let (base_style, match_style) = if is_selected {
+        (t.item_selected, t.item_match_selected)
+    } else {
+        (t.item, t.item_match)
+    };
+
+    let mut spans = vec![Span::styled(LABEL_INDENT, base_style)];
+    let mut current_highlighted = false;
+    let mut run = String::new();
+
+    for (char_pos, ch) in text.chars().enumerate().take(max_width) {
+        let is_match = index_set.contains(&(char_pos as u32));
+
+        if is_match != current_highlighted && !run.is_empty() {
+            let style = if current_highlighted {
+                match_style
+            } else {
+                base_style
+            };
+            spans.push(Span::styled(std::mem::take(&mut run), style));
+        }
+        current_highlighted = is_match;
+        run.push(ch);
+    }
+
+    if !run.is_empty() {
+        let style = if current_highlighted {
+            match_style
+        } else {
+            base_style
+        };
+        spans.push(Span::styled(run, style));
+    }
+
+    Line::from(spans)
 }
 
 pub(crate) trait Overlay {
