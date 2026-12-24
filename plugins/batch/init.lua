@@ -15,12 +15,15 @@ local ToolView = require("maki.tool_view")
 
 local MAX_BATCH_SIZE = 25
 local BODY_INDENT = "  "
--- Matches card.rs LINE_COLS: with the row gutter and BODY_INDENT, a board row
--- still fits one line of an 80-column terminal.
-local BOARD_ROW_COLS = 72
+-- The chat's gutter takes 2 columns on the left, and the right edge keeps the
+-- same free, as in card.rs.
+local ROW_CHROME_COLS = 4
+local MIN_ROW_COLS = 20
+-- The user wants to read why a child failed, so that row may wrap. But some
+-- servers answer with a whole HTML page, and that would bury the batch.
+local FAILED_SCREEN_LINES = 4
 local ELLIPSIS = "…"
 local RULE_CHAR = "─"
-local CHILD_RULE = { { RULE_CHAR:rep(#BODY_INDENT + BOARD_ROW_COLS), "dim" } }
 local ANNOTATION_SEP = " · "
 local MARKDOWN_FORMAT = "markdown"
 -- Same floor as the host's plain text path. Errors and tools without a view
@@ -366,14 +369,14 @@ local function is_subagent(c)
   return c.task_id ~= nil or c.subagent == true
 end
 
--- A folded child shows few rows, each cut to one screen line, so six busy
--- children still fit a screen. A running subagent shows its whole card,
--- which keeps only as many rows as `plugins.task.live_lines` asks. Any
--- other running child shows what it does now, and a child that failed on
--- its own shows why. The rest show just their header until a click opens
--- them. Returns the rows, the first row's place in the child buf while it
+-- A folded child shows few rows, and while it runs each is cut to one screen
+-- line, so six busy children still fit a screen. A running subagent shows its
+-- whole card, which keeps only as many rows as `plugins.task.live_lines`
+-- asks. Any other running child shows what it does now, and a child that
+-- failed on its own shows why. The rest show just their header until a click
+-- opens them. Returns the rows, the first row's place in the child buf while it
 -- runs, and whether the whole body is drawn.
-local function child_rows(c, folds)
+local function child_rows(c, folds, cols)
   local body = c.buf and child_body_lines(c) or {}
   if not folds or c.open then
     return body, nil, true
@@ -384,9 +387,10 @@ local function child_rows(c, folds)
     return {}, nil, false
   end
   local first = running and is_subagent(c) and first_row(body) or last
+  local room = running and cols or cols * FAILED_SCREEN_LINES
   local rows = {}
   for row = first, last do
-    rows[#rows + 1] = clipped(body[row], #BODY_INDENT + BOARD_ROW_COLS)
+    rows[#rows + 1] = clipped(body[row], room)
   end
   return rows, running and first or nil, false
 end
@@ -403,13 +407,15 @@ end
 -- reader's eye. It lies outside every range, so a click on it does nothing.
 local function render_children(children, moved)
   local board = moved or any_running(children)
+  local cols = math.max(maki.ui.terminal_size().cols - ROW_CHROME_COLS, MIN_ROW_COLS)
+  local rule = { { RULE_CHAR:rep(cols), "dim" } }
   local lines, ranges = {}, {}
   for i, c in ipairs(children) do
     if i > 1 then
-      lines[#lines + 1] = CHILD_RULE
+      lines[#lines + 1] = rule
     end
     local folds = board or is_subagent(c)
-    local rows, now, full = child_rows(c, folds)
+    local rows, now, full = child_rows(c, folds, cols)
     local first = #lines + 1
     lines[first] = child_header_line(c)
     for _, l in ipairs(rows) do

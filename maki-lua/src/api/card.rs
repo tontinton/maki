@@ -27,6 +27,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::api::agent::{Progress, SessionStats};
 use crate::api::tool::compact_line;
 use crate::api::ui::buf::BufHandle;
+use crate::api::ui::terminal_cells;
 use crate::api::util::convert::TableExt;
 use crate::runtime::recv_ready;
 
@@ -41,11 +42,12 @@ const VIEW_TYPE_ERR: &str = "view must be a maki.ui.buf";
 /// Every repaint wakes the buffer's Lua watchers. As often as maki-ui flushes
 /// shell output (`STREAM_FLUSH_INTERVAL` in its `app/shell.rs`).
 const REFRESH: Duration = Duration::from_millis(100);
-/// Batch indents a child's card by 4 columns, so each row still fits an
-/// 80-column terminal.
-const LINE_COLS: usize = 72;
-/// A row's worth of a streamed line, even of 4-byte characters.
-const TEXT_CLIP_BYTES: usize = LINE_COLS * char::MAX_LEN_UTF8;
+/// In a batch a card starts 4 columns in: 2 of chat gutter, 2 of indent. The
+/// right edge keeps 2 free, so both sides breathe the same.
+const ROW_CHROME_COLS: usize = 6;
+const MIN_ROW_COLS: usize = 20;
+/// A streamed line may never end, and no terminal row shows more than this.
+const TEXT_CLIP_BYTES: usize = 1024;
 const TAIL_BYTES: usize = 4096;
 const OUTPUT_LINES: usize = 6;
 const PROSE_ROWS: usize = 8;
@@ -274,23 +276,30 @@ fn width(spans: &[SnapshotSpan]) -> usize {
     spans.iter().map(|span| display_cols(&span.text)).sum()
 }
 
+fn terminal_row_cols() -> usize {
+    let (cols, _) = terminal_cells();
+    usize::from(cols)
+        .saturating_sub(ROW_CHROME_COLS)
+        .max(MIN_ROW_COLS)
+}
+
 /// One row of the card. The head gives way to what trails it, because the
 /// timer and the retry's attempt are what tell a stuck step from a busy one.
-fn fitted(mut head: Vec<SnapshotSpan>, trailing: Vec<SnapshotSpan>) -> SnapshotLine {
-    clip_to(&mut head, LINE_COLS.saturating_sub(width(&trailing)));
+fn fitted(mut head: Vec<SnapshotSpan>, trailing: Vec<SnapshotSpan>, cols: usize) -> SnapshotLine {
+    clip_to(&mut head, cols.saturating_sub(width(&trailing)));
     head.extend(trailing);
     SnapshotLine { spans: head }
 }
 
 /// A row with `slot` flush right, so the results of a column of calls line up.
-fn slotted(mut head: Vec<SnapshotSpan>, slot: Vec<SnapshotSpan>) -> SnapshotLine {
+fn slotted(mut head: Vec<SnapshotSpan>, slot: Vec<SnapshotSpan>, cols: usize) -> SnapshotLine {
     if !slot.is_empty() {
         let slot_cols = width(&slot);
-        clip_to(&mut head, LINE_COLS.saturating_sub(slot_cols + SLOT_GAP));
-        let pad = LINE_COLS.saturating_sub(width(&head) + slot_cols);
+        clip_to(&mut head, cols.saturating_sub(slot_cols + SLOT_GAP));
+        let pad = cols.saturating_sub(width(&head) + slot_cols);
         head.push(span(HEADER_GAP.repeat(pad), STYLE_DIM));
     }
-    fitted(head, slot)
+    fitted(head, slot, cols)
 }
 
 /// Cuts inside the span that crosses `cols` and drops the ones after it, so
@@ -438,7 +447,11 @@ fn annotated(annotation: &str) -> Vec<SnapshotSpan> {
 }
 
 /// An open entry's rows under a gutter, after a count of those left out.
-fn details(earlier: usize, rows: impl Iterator<Item = SnapshotSpan>) -> Vec<SnapshotLine> {
+fn details(
+    earlier: usize,
+    rows: impl Iterator<Item = SnapshotSpan>,
+    cols: usize,
+) -> Vec<SnapshotLine> {
     let count = (earlier > 0).then(|| {
         let text = format!("{ELLIPSIS} {}", counted(earlier, EARLIER_LINE_WORDS));
         span(text, STYLE_DIM)
@@ -446,12 +459,21 @@ fn details(earlier: usize, rows: impl Iterator<Item = SnapshotSpan>) -> Vec<Snap
     count
         .into_iter()
         .chain(rows)
-        .map(|content| fitted(vec![span(DETAIL_GUTTER, STYLE_DIM), content], Vec::new()))
+        .map(|content| {
+            fitted(
+                vec![span(DETAIL_GUTTER, STYLE_DIM), content],
+                Vec::new(),
+                cols,
+            )
+        })
         .collect()
 }
 
+/// Too short to need a fit.
 fn note_line(text: String) -> SnapshotLine {
-    fitted(vec![span(text, STYLE_DIM)], Vec::new())
+    SnapshotLine {
+        spans: vec![span(text, STYLE_DIM)],
+    }
 }
 
 pub(crate) struct View {
@@ -497,7 +519,7 @@ struct Call {
 }
 
 impl Call {
-    fn line(&self, at: Instant) -> SnapshotLine {
+    fn line(&self, at: Instant, cols: usize) -> SnapshotLine {
         let (mark, style) = match self.state {
             CallState::Running => (RUNNING_MARK, STYLE_SPINNER),
             CallState::Done => (FINISHED_MARK, STYLE_SUCCESS),
@@ -514,7 +536,7 @@ impl Call {
             .into_iter()
             .chain(self.header.iter().cloned())
             .collect();
-        slotted(head, self.slot(at))
+        slotted(head, self.slot(at), cols)
     }
 
     fn slot(&self, at: Instant) -> Vec<SnapshotSpan> {
@@ -535,13 +557,13 @@ impl Call {
         }
     }
 
-    fn details(&self) -> Vec<SnapshotLine> {
+    fn details(&self, cols: usize) -> Vec<SnapshotLine> {
         let lines = self
             .tail
             .lines
             .iter()
             .map(|line| span(line.as_str(), STYLE_DIM));
-        details(self.tail.earlier, lines)
+        details(self.tail.earlier, lines, cols)
     }
 }
 
@@ -575,16 +597,16 @@ impl Prose {
     }
 
     /// A key per wrapped row, so each row types on as it grows.
-    fn details(&self, style: &str) -> Vec<SnapshotLine> {
+    fn details(&self, style: &str, cols: usize) -> Vec<SnapshotLine> {
         let rows = wrap(
             self.text.trim(),
-            LINE_COLS.saturating_sub(display_cols(DETAIL_GUTTER)),
+            cols.saturating_sub(display_cols(DETAIL_GUTTER)),
         );
         let earlier = rows.len().saturating_sub(PROSE_ROWS);
         let shown = (earlier..)
             .zip(&rows[earlier..])
             .map(|(at, row)| revealed(*row, self.keys + 1 + at as u64, style));
-        details(earlier, shown)
+        details(earlier, shown, cols)
     }
 }
 
@@ -607,14 +629,14 @@ impl Thought {
         }
     }
 
-    fn line(&self) -> SnapshotLine {
+    fn line(&self, cols: usize) -> SnapshotLine {
         let sentence = last_sentence(&self.prose.text).map_or("", |(_, sentence)| sentence);
         let key = self.sentence.map_or(0, |(_, key)| key);
         let head = vec![
             span(THOUGHT_MARK, STYLE_THINKING),
             revealed(plain(sentence), key, STYLE_THINKING),
         ];
-        fitted(head, Vec::new())
+        fitted(head, Vec::new(), cols)
     }
 }
 
@@ -649,7 +671,7 @@ impl Text {
         self.newlines + usize::from(!self.prose.text.ends_with('\n'))
     }
 
-    fn line(&self) -> SnapshotLine {
+    fn line(&self, cols: usize) -> SnapshotLine {
         let mut head = vec![
             span(TEXT_MARK, STYLE_PREFIX),
             revealed(plain(self.first.trim_end()), self.prose.keys, STYLE_TOOL),
@@ -661,7 +683,7 @@ impl Text {
         }
         let lines = self.lines();
         let slot = (lines > 1).then(|| span(counted(lines, LINE_WORDS), STYLE_DIM));
-        slotted(head, slot.into_iter().collect())
+        slotted(head, slot.into_iter().collect(), cols)
     }
 }
 
@@ -692,19 +714,19 @@ impl Entry {
         }
     }
 
-    fn line(&self, at: Instant) -> SnapshotLine {
+    fn line(&self, at: Instant, cols: usize) -> SnapshotLine {
         match self {
-            Self::Call(call) => call.line(at),
-            Self::Thought(thought) => thought.line(),
-            Self::Text(text) => text.line(),
+            Self::Call(call) => call.line(at, cols),
+            Self::Thought(thought) => thought.line(cols),
+            Self::Text(text) => text.line(cols),
         }
     }
 
-    fn details(&self) -> Vec<SnapshotLine> {
+    fn details(&self, cols: usize) -> Vec<SnapshotLine> {
         match self {
-            Self::Call(call) => call.details(),
-            Self::Thought(thought) => thought.prose.details(STYLE_THINKING),
-            Self::Text(text) => text.prose.details(STYLE_TOOL),
+            Self::Call(call) => call.details(cols),
+            Self::Thought(thought) => thought.prose.details(STYLE_THINKING, cols),
+            Self::Text(text) => text.prose.details(STYLE_TOOL, cols),
         }
     }
 }
@@ -719,7 +741,7 @@ struct Now {
 impl Now {
     /// The retry's attempt trails with the timer, so a long reason never
     /// hides which attempt this is.
-    fn line(&self, at: Instant) -> SnapshotLine {
+    fn line(&self, at: Instant, cols: usize) -> SnapshotLine {
         let mut head = vec![span(RUNNING_MARK, STYLE_SPINNER)];
         let mut trailing = Vec::new();
         match &self.retry {
@@ -732,7 +754,7 @@ impl Now {
         trailing.extend(
             timer(self.since, at).map(|timer| span(format!("{TIMER_GAP}{timer}"), STYLE_DIM)),
         );
-        fitted(head, trailing)
+        fitted(head, trailing, cols)
     }
 }
 
@@ -760,6 +782,9 @@ pub(crate) struct Card {
     buf: Arc<SharedBuf>,
     /// Entries the window shows, shared with the line for a wait.
     lines: usize,
+    /// Columns a row fills. Measured before each live paint, so the card
+    /// follows a resize.
+    cols: usize,
     entries: VecDeque<Entry>,
     /// Entries let go of to keep [`HISTORY`]. An entry's number is this plus
     /// its place in `entries`.
@@ -785,6 +810,7 @@ impl Card {
         Self {
             buf: view.buf,
             lines: view.lines,
+            cols: terminal_row_cols(),
             owed,
             ..Self::default()
         }
@@ -902,9 +928,9 @@ impl Card {
             && let Some(newest) = self.entries.back_mut()
         {
             let at = Instant::now();
-            let shown = newest.line(at);
+            let shown = newest.line(at, self.cols);
             if newest.take(piece, thought) {
-                self.dirty |= open || newest.line(at) != shown;
+                self.dirty |= open || newest.line(at, self.cols) != shown;
                 return;
             }
         }
@@ -1111,7 +1137,7 @@ impl Card {
         for index in window {
             self.entry_rows(index, at, &mut rows);
         }
-        rows.extend(self.shown_now().map(|now| (now.line(at), None)));
+        rows.extend(self.shown_now().map(|now| (now.line(at, self.cols), None)));
         rows
     }
 
@@ -1119,9 +1145,14 @@ impl Card {
         let number = self.evicted + index;
         let target = Some(Target::Entry(number));
         let entry = &self.entries[index];
-        rows.push((entry.line(at), target));
+        rows.push((entry.line(at, self.cols), target));
         if self.open == Some(number) {
-            rows.extend(entry.details().into_iter().map(|line| (line, target)));
+            rows.extend(
+                entry
+                    .details(self.cols)
+                    .into_iter()
+                    .map(|line| (line, target)),
+            );
         }
     }
 
@@ -1147,7 +1178,7 @@ impl Card {
                 STYLE_ERROR_DIM,
             ));
         }
-        fitted(spans, Vec::new())
+        fitted(spans, Vec::new(), self.cols)
     }
 
     fn frame(&mut self) -> Frame {
@@ -1265,6 +1296,7 @@ impl<'a> Painter<'a> {
                 out = &mut run => return out,
                 () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                     if let Some(card) = card.as_deref_mut() {
+                        card.cols = terminal_row_cols();
                         card.paint();
                     }
                 }
@@ -1366,6 +1398,7 @@ mod tests {
 
     use super::*;
 
+    const LINE_COLS: usize = 72;
     const PLUGIN_FRAME: &str = "the plugin's own frame";
     const DRAWN: &str = "save the frame";
     const DRAWN_STYLE: &str = "string";
@@ -1392,7 +1425,10 @@ mod tests {
             buf: Arc::new(SharedBuf::new()),
             lines,
         };
-        Card::new(view, OwedPaints::default())
+        Card {
+            cols: LINE_COLS,
+            ..Card::new(view, OwedPaints::default())
+        }
     }
 
     fn text_of(line: &SnapshotLine) -> String {

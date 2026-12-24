@@ -180,10 +180,6 @@ const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign eac
 
 const MISSING_TOOL_COMPLETION: &str = "Tool did not report completion before the turn ended";
 const NOTIFICATION_PREVIEW_CHARS: usize = 200;
-/// An API error carries the provider's raw response body, sometimes a whole
-/// HTML page from a broken proxy, and the bubble stays for the rest of the
-/// session. Well above any real error message, small enough to not drown chat.
-const ERROR_BUBBLE_MAX_CHARS: usize = 2_000;
 
 /// Depth budget for `maki.api.run_command` chains. Aliases nest a level or two
 /// in practice; the cap only exists so a command aliasing itself reports an

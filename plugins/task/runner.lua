@@ -284,7 +284,8 @@ function Runner.run(sess, prepared, card)
     end
     -- A result alongside the error means the run was cut short after
     -- streaming some text, and half a transcript beats a bare error.
-    return { llm_output = result and reason .. PARTIAL_LABEL .. result.text or reason, is_error = true }
+    local reply = result and reason .. PARTIAL_LABEL .. result.text or reason
+    return { llm_output = reply, reason = reason, is_error = true }
   end
   if capture and not capture.value then
     local msg = capture.last_errors and (STRUCTURED_INVALID_ERROR .. ":\n" .. capture.last_errors)

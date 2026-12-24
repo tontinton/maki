@@ -1294,14 +1294,10 @@ async fn session(
             Arc::clone(&agent_ctx.provider),
         ),
     };
-    // Only a model other than the parent's is news. A standalone task shows
-    // it via SubagentInfo on the header; a dispatching caller (batch) gets
-    // the same thing as a live annotation.
-    let spec = model.spec();
-    if let Some(sink) = &agent_ctx.live_sink
-        && let Some(label) = agent_ctx.model.subagent_label(&spec)
-    {
-        let _ = sink.send(ToolLive::Annotation(label.to_owned()));
+    // A standalone task shows its model via SubagentInfo on the header; a
+    // dispatching caller (batch) gets the same thing as a live annotation.
+    if let Some(sink) = &agent_ctx.live_sink {
+        let _ = sink.send(ToolLive::Annotation(model.spec()));
     }
 
     let mut tools_json = match tools_val {
@@ -2537,19 +2533,22 @@ async fn save_to(
 /// prompt returns `"session closed"` and any partial text.
 ///
 /// {result} tells headless clients how the subagent ended and what it found.
+/// On an error the subagent's tab ends on `reason`, so leave out what its
+/// transcript already shows. Without one it ends on `llm_output`.
 ///
-/// @param result table? `{ llm_output, is_error }`, the shape a tool handler returns.
+/// @param result table? `{ llm_output, is_error, reason? }`, the shape a tool handler returns, plus the reason.
 /// @return
 #[lua_fn]
 async fn close(_lua: Lua, this: UserDataRef<LuaSession>, result: Option<Table>) -> LuaResult<()> {
-    if let Some(result) = result {
-        let text = result.opt::<String>("llm_output")?.unwrap_or_default();
-        let result = if result.opt_bool("is_error") == Some(true) {
+    if let Some(table) = result {
+        let text = table.opt::<String>("llm_output")?.unwrap_or_default();
+        let result = if table.opt_bool("is_error") == Some(true) {
             Err(text)
         } else {
             Ok(text)
         };
-        this.cancellation.control.report(result);
+        let reason = table.opt::<String>("reason")?;
+        this.cancellation.control.report(result, reason);
     }
     this.cancellation.close();
     let finished = this.finish();
@@ -2639,6 +2638,7 @@ mod tests {
     const SESSION_PROMPT: &str = "work until closed";
     const PARTIAL_TEXT: &str = "partial response";
     const TOOL_OUTPUT: &str = "auth lives in src/auth.rs";
+    const FAILURE_REASON: &str = "the model gave up";
     const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
     const CLOSE_SESSION: &str = "function(sess) sess:close() end";
     const CHECKPOINT_FILE: &str = "toolu_1.json";
@@ -2935,18 +2935,17 @@ mod tests {
         let result = lua.create_table().unwrap();
         result.set("llm_output", TOOL_OUTPUT).unwrap();
         result.set("is_error", is_error).unwrap();
+        result.set("reason", FAILURE_REASON).unwrap();
 
         close(lua.clone(), sess.borrow().unwrap(), Some(result))
             .await
             .unwrap();
 
-        let reported = sess
-            .borrow::<LuaSession>()
-            .unwrap()
-            .cancellation
-            .control
-            .result();
-        assert_eq!(reported, Some(expected));
+        let sess = sess.borrow::<LuaSession>().unwrap();
+        let control = &sess.cancellation.control;
+        let reason = expected.is_err().then(|| FAILURE_REASON.to_owned());
+        assert_eq!(control.failure(), reason);
+        assert_eq!(control.result(), Some(expected));
     }
 
     #[tokio::test]

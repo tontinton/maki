@@ -1111,16 +1111,6 @@ impl Model {
         format!("{}/{}", self.provider, self.id)
     }
 
-    /// How a subagent running `spec` is named beside this, its parent's model:
-    /// nothing when it is the same model, the bare id under the same provider,
-    /// the full spec otherwise.
-    pub fn subagent_label<'a>(&self, spec: &'a str) -> Option<&'a str> {
-        match spec.split_once('/') {
-            Some((provider, id)) if provider == &*self.provider => (id != self.id).then_some(id),
-            _ => Some(spec),
-        }
-    }
-
     /// A `provider.models` entry for this spec replaces the resolved window,
     /// then a `providers.toml` model row, then the entry for the provider, which
     /// only lowers, then the provider's ceiling or the global one. A session cap
@@ -1528,8 +1518,6 @@ mod tests {
 
     const NATIVE_LADDER: [&str; 5] = ["off", "adaptive", "low", "medium", "xhigh"];
     const TOGGLE_LADDER: [&str; 2] = ["off", "adaptive"];
-    const PARENT_PROVIDER: &str = "anthropic";
-    const PARENT_ID: &str = "claude-opus-4-8";
 
     fn policy(allowed: &[&str], excluded: &[&str]) -> ModelPolicy {
         ModelPolicy::new(
@@ -1937,19 +1925,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test_case("anthropic/claude-opus-4-8", None ; "same_model_is_hidden")]
-    #[test_case("anthropic/claude-haiku-4-5", Some("claude-haiku-4-5") ; "same_provider_names_only_the_id")]
-    #[test_case("openai/gpt-5.4-nano", Some("openai/gpt-5.4-nano") ; "other_provider_keeps_the_spec")]
-    #[test_case("anthropic-oauth/claude-opus-4-8", Some("anthropic-oauth/claude-opus-4-8") ; "same_id_under_other_provider_keeps_the_spec")]
-    fn subagent_label_names_only_what_differs(spec: &str, expected: Option<&str>) {
-        let parent = Model::from_base(
-            ProviderRegistry::get(PARENT_PROVIDER).unwrap(),
-            PARENT_PROVIDER,
-            PARENT_ID,
-        );
-        assert_eq!(parent.subagent_label(spec), expected);
     }
 
     #[test_case("opencode/nvidia/openai/gpt-oss-120b", "nvidia/openai/gpt-oss-120b" ; "four_levels")]

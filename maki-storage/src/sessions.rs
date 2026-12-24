@@ -790,6 +790,10 @@ pub struct StoredSubagent {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
+    /// Why it failed. A task without one may still have failed, if it was
+    /// written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub trait TitleSource {
@@ -3070,6 +3074,7 @@ mod tests {
                     cost: None,
                     started_at: None,
                     ended_at: None,
+                    error: None,
                 })
                 .collect(),
         );

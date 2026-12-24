@@ -5,7 +5,9 @@ use super::*;
 use crate::AppSession;
 use crate::agent::shared_queue;
 use crate::app::tasks::{TaskParent, TaskStatus};
-use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
+use crate::chat::{
+    CANCELLED_TEXT, DONE_TEXT, ERROR_BUBBLE_MAX_CHARS, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT,
+};
 use crate::components::btw_modal::BtwEvent;
 use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
@@ -133,9 +135,12 @@ const STEERED_TEXT: &str = "rewritten by a plugin";
 const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
-const SONNET_ID: &str = "claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
+const PROMPT_ERROR: &str = "API error (400)";
+/// The task plugin puts its own words before the error of the prompt.
+const FAILED_LEAD: &str = "sub-agent error: ";
+const FAILED_REASON: &str = "sub-agent error: API error (400)";
 const THINKING_OPTIONS: &str = "thinking_options";
 const THINKING_SHOWN: &str = "thinking_shown";
 const FIXED_ADAPTIVE_PROVIDER: &str = "xai";
@@ -2894,6 +2899,55 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
+fn report_failure(app: &mut App, reason: &str) {
+    let control = app.chats[1].control.clone().unwrap();
+    let reply = format!("{reason}\npartial answer");
+    control.report(Err(reply), Some(reason.into()));
+}
+
+/// No `ToolDone` ever reaches the tab of a batch child, so the close is its
+/// only chance to say why it failed. A plugin task may fail with no failed
+/// prompt before it, say on a missing summary, so its close must say it too.
+#[test_case(app_with_subagent, |app| close_subagent_transcript(app, TASK_ID) ; "tool_task")]
+#[test_case(app_with_plugin_task, |app| plugin_event(app, AgentEvent::StreamClosed) ; "plugin_task")]
+fn reported_error_ends_the_tab(start: fn() -> App, close: fn(&mut App)) {
+    let mut app = start();
+    report_failure(&mut app, FAILED_REASON);
+    close(&mut app);
+    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
+    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
+}
+
+/// A huge error is cut in its bubble, and must still be known as the same one.
+#[test_case(PROMPT_ERROR.into() ; "short")]
+#[test_case(PROMPT_ERROR.repeat(ERROR_BUBBLE_MAX_CHARS) ; "cut")]
+fn an_error_the_prompt_already_showed_is_not_repeated(prompt_error: String) {
+    let mut app = app_with_plugin_task();
+    plugin_event(
+        &mut app,
+        AgentEvent::Error {
+            message: prompt_error.clone(),
+            auth: false,
+            totals: RunTotals::default(),
+        },
+    );
+    let shown = app.chats[1].message_count();
+    report_failure(&mut app, &format!("{FAILED_LEAD}{prompt_error}"));
+    plugin_event(&mut app, AgentEvent::StreamClosed);
+    assert_eq!(app.chats[1].message_count(), shown);
+    assert!(app.chats[1].last_message_text().starts_with(FAILED_LEAD));
+}
+
+#[test]
+fn reload_keeps_why_a_task_failed() {
+    let mut app = app_with_subagent();
+    report_failure(&mut app, FAILED_REASON);
+    close_subagent_transcript(&mut app, TASK_ID);
+    reload(&mut app);
+    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
+    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
+}
+
 #[test_case(false, DONE_TEXT,  &DisplayRole::Done  ; "batch_subagent_success")]
 #[test_case(true,  ERROR_TEXT, &DisplayRole::Error ; "batch_subagent_failure")]
 fn batch_subagent_done_marker(is_error: bool, expected_text: &str, expected_role: &DisplayRole) {
@@ -4912,17 +4966,11 @@ fn resolve_or_create_chat_sets_subagent_opts() {
     assert_eq!(app.chats[1].opts, Some(opts));
 }
 
-/// The tab always knows its model, the row names only what is news: the id
-/// under the parent's provider (`anthropic`), the spec under another.
-#[test_case(None, None ; "parent_model_is_not_annotated")]
-#[test_case(Some(SONNET_SPEC), Some(SONNET_ID) ; "same_provider_is_annotated_by_id")]
-#[test_case(Some(PLAIN_MODEL_SPEC), Some(PLAIN_MODEL_SPEC) ; "other_provider_is_annotated_by_spec")]
-fn resolve_or_create_chat_sets_model_id_and_annotation(
-    subagent_spec: Option<&str>,
-    expected: Option<&str>,
-) {
+/// The parent's own model too, which the row once left out.
+#[test]
+fn a_task_row_and_its_tab_name_the_model() {
     let mut app = test_app();
-    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
+    let model = app.state.model.spec();
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(tool_start(TASK_ID, "task")));
@@ -4936,7 +4984,7 @@ fn resolve_or_create_chat_sets_model_id_and_annotation(
 
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].model_id.as_deref(), Some(model.as_str()));
-    assert_eq!(app.chats[0].tool_annotation(TASK_ID), expected);
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), Some(model.as_str()));
 }
 
 #[test]
@@ -12968,6 +13016,7 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
         cost: None,
         started_at: None,
         ended_at: None,
+        error: None,
     }]);
     session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
 
