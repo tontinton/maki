@@ -5,7 +5,9 @@
 //! [`rtt`] runs the same at a far host's latency, and checks the budgets
 //! latency must not break.
 
+mod outbox;
 mod rtt;
+mod stay;
 
 use std::array;
 use std::collections::VecDeque;

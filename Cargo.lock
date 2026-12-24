@@ -3857,6 +3857,7 @@ dependencies = [
  "maki-providers",
  "maki-server",
  "maki-storage",
+ "proptest",
  "rustix 1.1.6",
  "serde",
  "serde_json",

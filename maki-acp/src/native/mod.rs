@@ -68,7 +68,7 @@ pub(crate) const DROP: &str = "maki/drop";
 pub(crate) const EVENT: &str = "maki/event";
 pub(crate) const END: &str = "maki/end";
 /// Every refusal of the host. `data` is the `ApiError` itself.
-const API_ERROR: i32 = -32001;
+pub(crate) const API_ERROR: i32 = -32001;
 
 /// The client's number for one stream on its connection, picked before it
 /// subscribes. So it can read the events that beat the answer, and a

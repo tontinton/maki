@@ -76,6 +76,29 @@ impl SocketError {
             )
         )
     }
+
+    /// Somebody else is behind the socket, or could be, which no later try
+    /// changes.
+    fn is_unsafe(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenDir { .. }
+                | Self::ForeignSocket { .. }
+                | Self::ForeignDaemon { .. }
+                | Self::ForeignPeer { .. }
+        )
+    }
+}
+
+/// `PermissionDenied` for a dialer, so that it gives up on it.
+impl From<SocketError> for io::Error {
+    fn from(error: SocketError) -> Self {
+        let kind = match error.is_unsafe() {
+            true => io::ErrorKind::PermissionDenied,
+            false => io::ErrorKind::Other,
+        };
+        Self::new(kind, error)
+    }
 }
 
 /// `configured`, or `$XDG_RUNTIME_DIR/maki/serve.sock`.

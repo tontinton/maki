@@ -8,6 +8,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -46,6 +47,9 @@ pub struct Pipes {
     cwd: PathBuf,
     latency: Duration,
     links: Mutex<Vec<AbortOnDropHandle<()>>>,
+    /// What every dial fails with, while set.
+    unplugged: Mutex<Option<io::ErrorKind>>,
+    dials: AtomicUsize,
 }
 
 impl Pipes {
@@ -55,6 +59,8 @@ impl Pipes {
             cwd: cwd.to_path_buf(),
             latency,
             links: Mutex::default(),
+            unplugged: Mutex::default(),
+            dials: AtomicUsize::new(0),
         })
     }
 
@@ -62,6 +68,22 @@ impl Pipes {
     /// lost with it.
     pub fn cut(&self) {
         lock(&self.links).clear();
+    }
+
+    /// [`Pipes::cut`], and every dial fails with `why` until
+    /// [`Pipes::plug_in`].
+    pub fn unplug(&self, why: io::ErrorKind) {
+        *lock(&self.unplugged) = Some(why);
+        self.cut();
+    }
+
+    pub fn plug_in(&self) {
+        *lock(&self.unplugged) = None;
+    }
+
+    /// How often it was dialed so far, the failed dials too.
+    pub fn dials(&self) -> usize {
+        self.dials.load(Ordering::Acquire)
     }
 
     pub(crate) fn service(&self) -> Service {
@@ -81,6 +103,10 @@ impl Pipes {
 #[async_trait]
 impl Dialer for Pipes {
     async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+        self.dials.fetch_add(1, Ordering::AcqRel);
+        if let Some(why) = *lock(&self.unplugged) {
+            return Err(why.into());
+        }
         let (client, near) = duplex(PIPE_CAPACITY);
         let (far, served) = duplex(PIPE_CAPACITY);
         let (reader, writer) = split(served);

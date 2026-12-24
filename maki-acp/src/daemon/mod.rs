@@ -578,7 +578,7 @@ pub struct SocketDialer(pub PathBuf);
 #[async_trait]
 impl Dialer for SocketDialer {
     async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
-        let stream = socket::connect(&self.0).await.map_err(io::Error::other)?;
+        let stream = socket::connect(&self.0).await?;
         let (reader, writer) = stream.into_split();
         Ok((Box::new(reader), Box::new(writer)))
     }

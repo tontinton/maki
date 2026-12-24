@@ -1,0 +1,461 @@
+//! What a client that stays sends to one session of a [`RemoteHost`]. The
+//! caller posts and goes on, in or out of reach of the host. Commands go out
+//! in the order posted, without waiting for each other's ack, and the ones a
+//! lost link left unanswered go out again under their keys, which the host
+//! acts on once (decision 15).
+
+use std::future::ready;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
+use maki_agent::command::{COMMAND_PREFIX, COMPACT_NAME};
+use maki_protocol::{
+    ApiError, CancelTarget, Command, CommandAck, CommandKey, LogEpoch, Subscription, SubscriptionId,
+};
+use serde_json::Value;
+use tokio::sync::{Notify, oneshot};
+use tokio::time::timeout;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::connection::{Connection, RpcError, lock};
+use crate::native::{API_ERROR, SEND, SendParams};
+use crate::remote_host::{RemoteHost, Shared, internal, read, request, transport};
+
+/// Commands on their way at once. Far fewer than the acks a host keeps, so it
+/// still knows each one that is sent again.
+pub(crate) const IN_FLIGHT_MAX: usize = 64;
+/// What may wait for a host that stays away.
+pub(crate) const QUEUED_MAX: usize = 1024;
+pub(crate) const QUEUED_BYTES_MAX: usize = 64 * 1024 * 1024;
+/// How long a command waits that the daemon had no worker for. The stream
+/// ends with the worker, so mostly the next subscription cuts it short.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const OFFLINE: &str = "offline, and this command is not kept until the host is back";
+pub(crate) const FULL: &str = "too many commands wait for the host already";
+pub(crate) const UNANSWERED: &str =
+    "the link dropped before the host answered, so the command may have run";
+pub(crate) const RESTARTED: &str =
+    "the host restarted before it answered, so the command may have run";
+pub(crate) const TAKEN_BACK: &str = "taken back before it went out";
+pub(crate) const CLOSED: &str = "the session was left before the host answered";
+
+type Acked = Result<CommandAck, ApiError>;
+type Answers = FuturesUnordered<BoxFuture<'static, (CommandKey, Result<Value, RpcError>)>>;
+
+/// Dropping it gives up on every command without an ack.
+pub struct Outbox {
+    inner: Arc<Inner>,
+    _sender: AbortOnDropHandle<()>,
+}
+
+struct Inner {
+    host: Arc<Shared>,
+    queue: Mutex<Queue>,
+    changed: Notify,
+}
+
+struct Queue {
+    subscription: SubscriptionId,
+    epoch: LogEpoch,
+    /// Oldest first. Those in flight come before the rest.
+    entries: Vec<Entry>,
+    bytes: usize,
+    /// Set once the host is out of reach for good.
+    gone: Option<ApiError>,
+}
+
+struct Entry {
+    /// Names the subscription it last went out under.
+    params: SendParams,
+    bytes: usize,
+    in_flight: bool,
+    /// The epoch it last went out in. The host may have acted on it there.
+    sent: Option<LogEpoch>,
+    reply: oneshot::Sender<Acked>,
+}
+
+/// What becomes of a command that finds no host.
+#[derive(Clone, Copy, PartialEq)]
+enum Offline {
+    /// Goes out once the host is back.
+    Keep,
+    /// So does only the newest.
+    KeepNewest,
+    /// Refused, as the session may have moved on by then.
+    Refuse,
+}
+
+impl Offline {
+    /// What is kept names what it acts on, or is what the user wants whenever
+    /// it arrives. No wildcard, so a new command has to pick.
+    fn of(command: &Command) -> Self {
+        match command {
+            Command::SetDraft { .. } => Self::KeepNewest,
+            Command::Rewind { .. }
+            | Command::Shell { .. }
+            | Command::Reload
+            | Command::EndInput
+            | Command::Ui { .. }
+            | Command::Cancel {
+                target: CancelTarget::All | CancelTarget::Unknown(_),
+            }
+            | Command::Unknown(_) => Self::Refuse,
+            Command::Prompt { .. }
+            | Command::QueueRemove { .. }
+            | Command::QueueMove { .. }
+            | Command::Steer { .. }
+            | Command::Cancel {
+                target:
+                    CancelTarget::Run { .. }
+                    | CancelTarget::Subagent { .. }
+                    | CancelTarget::Tool { .. }
+                    | CancelTarget::Item { .. }
+                    | CancelTarget::Btw { .. },
+            }
+            | Command::Answer { .. }
+            | Command::Config { .. }
+            | Command::SetTitle { .. }
+            | Command::SetCwd { .. }
+            | Command::SetPlanFile { .. }
+            | Command::Compact { .. }
+            | Command::Background { .. }
+            | Command::TaskStop { .. }
+            | Command::TaskForget { .. }
+            | Command::HoldWakes { .. }
+            | Command::SubagentSend { .. }
+            | Command::Btw { .. }
+            | Command::McpToggle { .. }
+            | Command::Attend { .. } => Self::Keep,
+        }
+    }
+}
+
+impl Entry {
+    fn offline(&self) -> Offline {
+        Offline::of(&self.params.command)
+    }
+
+    /// Whether sending it again in `epoch` could do it twice: the acks of an
+    /// earlier one are gone, a prompt is known by its message, and what only
+    /// sets or names something does no harm.
+    fn could_repeat(&self, epoch: &LogEpoch) -> bool {
+        let adds_up = match &self.params.command {
+            Command::Compact { .. } | Command::SubagentSend { .. } => true,
+            Command::Prompt { input } | Command::Steer { input } => is_compaction(&input.text),
+            _ => false,
+        };
+        adds_up && self.sent.as_ref().is_some_and(|sent| sent != epoch)
+    }
+
+    /// A caller that let go of the ack needs no answer.
+    fn settle(self, acked: Acked) {
+        let _ = self.reply.send(acked);
+    }
+}
+
+/// Whether the host queues a prompt of `text` as a compaction, which leaves
+/// no message it is known by.
+fn is_compaction(text: &str) -> bool {
+    text.trim()
+        .strip_prefix(COMMAND_PREFIX)
+        .and_then(|line| line.split(char::is_whitespace).next())
+        .is_some_and(|name| name.eq_ignore_ascii_case(COMPACT_NAME))
+}
+
+impl Queue {
+    fn take(&mut self, at: usize) -> Entry {
+        let entry = self.entries.remove(at);
+        self.bytes -= entry.bytes;
+        entry
+    }
+
+    /// Settles every command `which` picks out of those not in flight.
+    fn settle(&mut self, acked: &Acked, which: impl Fn(&Entry) -> bool) {
+        let settled = self
+            .entries
+            .extract_if(.., |entry| !entry.in_flight && which(entry));
+        for entry in settled {
+            self.bytes -= entry.bytes;
+            entry.settle(acked.clone());
+        }
+    }
+
+    /// A draft says all the ones before it did, so they count as accepted.
+    /// One that went out may still wait on the host, so it goes again first,
+    /// or it could act after the newest.
+    fn keep_newest_draft(&mut self) {
+        let is_draft = |entry: &Entry| entry.offline() == Offline::KeepNewest;
+        let Some(newest) = self.entries.iter().rfind(|entry| is_draft(entry)) else {
+            return;
+        };
+        let newest = newest.params.key.clone();
+        self.settle(&Ok(CommandAck::Accepted), |entry| {
+            is_draft(entry) && entry.sent.is_none() && entry.params.key != newest
+        });
+    }
+
+    /// Drops the item `command` takes back, if it waits here: the host would
+    /// start it before it reads the command. `true` if the host never heard of
+    /// the item, so there is nothing to tell it.
+    fn take_back(&mut self, command: &Command) -> bool {
+        let (Command::QueueRemove { item }
+        | Command::Cancel {
+            target: CancelTarget::Item { item },
+        }) = command
+        else {
+            return false;
+        };
+        let waits = |entry: &Entry| !entry.in_flight && entry.params.key.0 == item.0;
+        let Some(at) = self.entries.iter().position(waits) else {
+            return false;
+        };
+        let taken = self.take(at);
+        let is_unheard = taken.sent.is_none();
+        let why = if is_unheard { TAKEN_BACK } else { UNANSWERED };
+        taken.settle(Err(transport(why)));
+        is_unheard
+    }
+
+    /// What is left waits for the host.
+    fn wait(&mut self) {
+        self.settle(&Err(transport(OFFLINE)), |entry| {
+            entry.offline() == Offline::Refuse
+        });
+        self.keep_newest_draft();
+    }
+}
+
+impl Outbox {
+    /// Sends what is posted through `host`, as `subscription`. Spawns a task,
+    /// so it needs a runtime.
+    pub fn new(host: &RemoteHost, subscription: &Subscription) -> Self {
+        let inner = Arc::new(Inner {
+            host: Arc::clone(&host.shared),
+            queue: Mutex::new(Queue {
+                subscription: subscription.id.clone(),
+                epoch: subscription.epoch.clone(),
+                entries: Vec::new(),
+                bytes: 0,
+                gone: None,
+            }),
+            changed: Notify::new(),
+        });
+        let sender = tokio::spawn(run(Arc::clone(&inner)));
+        Self {
+            inner,
+            _sender: AbortOnDropHandle::new(sender),
+        }
+    }
+
+    /// The caller's stream ended and it subscribed again. Nothing goes out
+    /// between the two, since a command needs a stream its caller reads.
+    pub fn subscribed(&self, subscription: &Subscription) {
+        {
+            let mut queue = lock(&self.inner.queue);
+            queue.subscription = subscription.id.clone();
+            queue.epoch = subscription.epoch.clone();
+            queue.wait();
+        }
+        self.inner.changed.notify_one();
+    }
+
+    /// Takes the command before it returns, so commands go out in the order
+    /// posted. The future is only its ack or refusal, and dropping it takes
+    /// nothing back.
+    ///
+    /// Out of reach of the host, a command that must not act late is refused
+    /// at once. A draft that a newer one replaced counts as accepted. An item
+    /// taken back before it went out never does.
+    pub fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
+        let (reply, answer) = oneshot::channel();
+        let mut queue = lock(&self.inner.queue);
+        if let Some(gone) = &queue.gone {
+            return refused(gone.clone());
+        }
+        let live = self.inner.host.live(&queue.subscription);
+        let offline = Offline::of(&command);
+        if live.is_none() && offline == Offline::Refuse {
+            return refused(transport(OFFLINE));
+        }
+        if queue.take_back(&command) {
+            return answered(Ok(CommandAck::Accepted));
+        }
+        let params = SendParams {
+            subscription: queue.subscription.clone(),
+            key,
+            command,
+        };
+        if let Some(conn) = &live
+            && matches!(params.command, Command::Ui { .. })
+        {
+            return keystroke(conn, &params);
+        }
+        let bytes = match serde_json::to_vec(&params.command) {
+            Ok(encoded) => encoded.len(),
+            Err(e) => return refused(internal(&e)),
+        };
+        // At most one draft waits, so it always fits.
+        let is_full = queue.entries.len() >= QUEUED_MAX || queue.bytes + bytes > QUEUED_BYTES_MAX;
+        if is_full && offline != Offline::KeepNewest {
+            return refused(transport(FULL));
+        }
+        queue.bytes += bytes;
+        queue.entries.push(Entry {
+            params,
+            bytes,
+            in_flight: false,
+            sent: None,
+            reply,
+        });
+        queue.keep_newest_draft();
+        drop(queue);
+        self.inner.changed.notify_one();
+        async move { answer.await.unwrap_or_else(|_| Err(transport(CLOSED))) }.boxed()
+    }
+}
+
+fn answered(acked: Acked) -> BoxFuture<'static, Acked> {
+    ready(acked).boxed()
+}
+
+fn refused(error: ApiError) -> BoxFuture<'static, Acked> {
+    answered(Err(error))
+}
+
+/// Input to plugin UI passes the commands before it, as on the host, and is
+/// never sent again.
+fn keystroke(conn: &Connection, params: &SendParams) -> BoxFuture<'static, Acked> {
+    match request(conn, SEND, params) {
+        Ok(answer) => async move { read(SEND, answer.await) }.boxed(),
+        Err(e) => refused(e),
+    }
+}
+
+/// Serves one connection after the other, until the host is gone or the
+/// [`Outbox`] is dropped.
+async fn run(inner: Arc<Inner>) {
+    loop {
+        match inner.host.connection().await {
+            Ok(conn) => inner.serve(&conn).await,
+            Err(gone) => return inner.give_up(gone),
+        }
+    }
+}
+
+impl Inner {
+    /// Sends on `conn` until it closes. Then all it left unanswered waits. A
+    /// host given up on may never close it.
+    async fn serve(&self, conn: &Connection) {
+        let mut answers = Answers::new();
+        let mut lane = None;
+        let mut held = false;
+        loop {
+            if held && answers.is_empty() {
+                lock(&self.queue).wait();
+                let _ = timeout(RETRY_AFTER, self.changed.notified()).await;
+                held = false;
+                lane = None;
+            }
+            if !held {
+                self.fill(conn, &mut lane, &answers);
+            }
+            tokio::select! {
+                Some((key, answer)) = answers.next() => held |= self.answered(&key, answer, conn),
+                () = self.changed.notified() => {}
+                () = conn.closed() => break,
+                () = self.host.given_up() => return,
+            }
+        }
+        while let Some((key, answer)) = answers.next().await {
+            self.answered(&key, answer, conn);
+        }
+        lock(&self.queue).wait();
+    }
+
+    /// Writes what waits, oldest first. The host keeps the order within one
+    /// subscription only, so a new one starts once the last is answered.
+    fn fill(&self, conn: &Connection, lane: &mut Option<SubscriptionId>, answers: &Answers) {
+        let mut queue = lock(&self.queue);
+        let queue = &mut *queue;
+        if conn.is_closed() || self.host.live(&queue.subscription).is_none() {
+            return queue.wait();
+        }
+        if lane.as_ref() != Some(&queue.subscription) {
+            if !answers.is_empty() {
+                return;
+            }
+            *lane = Some(queue.subscription.clone());
+        }
+        let epoch = queue.epoch.clone();
+        queue.settle(&Err(transport(RESTARTED)), |entry| {
+            entry.could_repeat(&epoch)
+        });
+        let waiting = queue.entries.iter_mut().filter(|entry| !entry.in_flight);
+        for entry in waiting.take(IN_FLIGHT_MAX - answers.len()) {
+            entry.params.subscription = queue.subscription.clone();
+            entry.in_flight = true;
+            entry.sent = Some(epoch.clone());
+            self.host.asked(&entry.params);
+            let answer = request(conn, SEND, &entry.params);
+            let key = entry.params.key.clone();
+            let answer = async move {
+                match answer {
+                    Ok(answer) => (key, answer.await),
+                    Err(e) => (key, Err(RpcError::internal(e.to_string()))),
+                }
+            };
+            answers.push(answer.boxed());
+        }
+    }
+
+    /// Whether the host cannot take a command of this subscription now, which
+    /// its next one mends. A command that is kept goes out again then, and
+    /// after a lost link.
+    fn answered(
+        &self,
+        key: &CommandKey,
+        answer: Result<Value, RpcError>,
+        conn: &Connection,
+    ) -> bool {
+        let is_lost = conn.is_closed();
+        // Any other failure on a link that is up, like a line too long, would
+        // only come back.
+        let is_refusal = answer.as_ref().is_err_and(|e| e.code == API_ERROR);
+        let acked = read(SEND, answer);
+        let mut queue = lock(&self.queue);
+        let queue = &mut *queue;
+        let sent = |entry: &Entry| entry.in_flight && entry.params.key == *key;
+        let Some(at) = queue.entries.iter().position(sent) else {
+            return false;
+        };
+        let entry = &mut queue.entries[at];
+        entry.in_flight = false;
+        self.host.answered(&entry.params, &acked);
+        let again = match &acked {
+            Err(ApiError::Transport { .. }) => is_lost || is_refusal,
+            Err(ApiError::NotSubscribed { .. }) => true,
+            _ => false,
+        };
+        let held = again && !is_lost && entry.params.subscription == queue.subscription;
+        if again && entry.offline() != Offline::Refuse {
+            return held;
+        }
+        let acked = match again && !is_refusal {
+            true => Err(transport(UNANSWERED)),
+            false => acked,
+        };
+        queue.take(at).settle(acked);
+        held
+    }
+
+    fn give_up(&self, gone: ApiError) {
+        let mut queue = lock(&self.queue);
+        for entry in queue.entries.drain(..) {
+            entry.settle(Err(gone.clone()));
+        }
+        queue.gone = Some(gone);
+    }
+}

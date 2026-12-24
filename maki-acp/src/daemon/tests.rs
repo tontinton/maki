@@ -54,10 +54,11 @@ use crate::native::{
     self, DETACH, DROP, END, EVENT, Event, INFO, LIST, Listed, OPEN, SEND, SUBSCRIBE, SendParams,
     Subscribe, Subscribed, Tagged, rpc_error,
 };
+use crate::outbox::Outbox;
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
 use crate::router::{ChildIo, RELAYED_ENV, RELAYED_VALUE, Spawner};
 use crate::server::{Service, serve_on};
-use crate::testing::{PIPE_CAPACITY, RawPeer, notification, pipe};
+use crate::testing::{NO_LATENCY, PIPE_CAPACITY, Pipes, RawPeer, notification, pipe};
 
 const FEED_CAPACITY: usize = 64;
 const CLIENT: &str = "daemon-test";
@@ -1431,6 +1432,50 @@ async fn a_prompt_after_a_trust_change_lets_the_worker_go_first() {
         matches!(prompted, Err(ApiError::Transport { .. })),
         "{OLD_TRUST}"
     );
+}
+
+/// The same through a client's [`Outbox`]: the restart is no refusal to the
+/// caller, which only subscribes again, and the prompt runs once.
+#[tokio::test]
+async fn a_prompt_posted_into_a_trust_restart_runs_once_in_the_next_worker() {
+    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    gate(folder.path());
+    let workers = Workers::new(storage(&state), true);
+    let supervisor = Supervisor::new(workers.spawner(), storage(&state), FEED_CAPACITY);
+    let pipes = Pipes::new(Arc::new(supervisor), folder.path(), NO_LATENCY);
+    let posting = async {
+        let remote = RemoteHost::connect_to_stay(pipes, FEED_CAPACITY)
+            .await
+            .expect(NOT_ATTACHED);
+        let session = remote
+            .open(new_session(folder.path()))
+            .await
+            .expect(OPEN_FAILED)
+            .id;
+        let watched = remote
+            .subscribe(subscribe_request(&session))
+            .await
+            .expect(SUBSCRIBE_FAILED);
+        let outbox = Outbox::new(&remote, &watched);
+        trust_folder(&state, folder.path());
+
+        let ack = outbox.post(CommandKey(KEY.into()), prompt());
+        watched.events.for_each(|_| async {}).await;
+        let mut back = remote
+            .subscribe(subscribe_request(&session))
+            .await
+            .expect(SUBSCRIBE_FAILED);
+        outbox.subscribed(&back);
+
+        assert_eq!(ack.await, Ok(queued(KEY)), "{NOT_SENT}");
+        replied(&mut back.events).await;
+    };
+    timeout(HANG_GUARD, posting).await.expect(NO_RUN);
+    let requests: Vec<usize> = lock(&workers.models)
+        .iter()
+        .map(ScriptedProvider::requests)
+        .collect();
+    assert_eq!(requests, [0, 1], "{NOT_RUN_ONCE}");
 }
 
 /// A client back while the daemon carries held work joins the daemon's

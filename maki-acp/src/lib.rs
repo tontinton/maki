@@ -6,6 +6,7 @@ pub mod elicitation;
 mod front;
 pub mod methods;
 mod native;
+mod outbox;
 pub mod permissions;
 mod pump;
 pub mod remote_host;
@@ -16,7 +17,8 @@ pub mod testing;
 pub mod translate;
 pub mod v2;
 
-pub use remote_host::{Dialer, RemoteHost};
+pub use outbox::Outbox;
+pub use remote_host::{Dialer, LinkState, RemoteHost};
 pub use router::RELAYED_ENV;
 
 use std::ffi::OsString;

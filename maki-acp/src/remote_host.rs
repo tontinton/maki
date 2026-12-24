@@ -35,7 +35,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
-use crate::connection::{Connection, Handler, Notification, RpcError, lock};
+use crate::connection::{Connection, Handler, Notification, ResponseFuture, RpcError, lock};
 use crate::front::INITIALIZE;
 use crate::native::{
     self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, LOGIN,
@@ -48,13 +48,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The first redial is at once, the next after this, doubling up to
 /// [`RECONNECT_MAX`].
 const RECONNECT_FIRST: Duration = Duration::from_millis(100);
+/// Short enough that a laptop that woke up is back soon after its network.
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 /// For the dial, `initialize` and `maki/info` together, unless the
 /// [`Dialer`] sets its own.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const REBIND_TIMEOUT: Duration = Duration::from_secs(10);
 const UNREADABLE: &str = "unreadable answer";
-const HOST_GONE: &str = "the connection to the host is gone";
+pub(crate) const HOST_GONE: &str = "the connection to the host is gone";
 pub(crate) const TIMED_OUT: &str = "did not answer in time";
 pub(crate) const NEWER_MESSAGES: &str = "writes messages in a newer format";
 /// The longest catch-up a host of this build sends: the logged events its
@@ -69,6 +70,10 @@ pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 /// again after each lost connection.
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
+    /// [`io::ErrorKind::PermissionDenied`] says that no later dial gets in
+    /// either, so a host dialed for good is given up on. A login that fails
+    /// after the dial, as over ssh, only reads as a lost link, so the dialer
+    /// has to keep it in mind and say so on the next dial.
     async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)>;
 
     /// How long the dial, `initialize` and `maki/info` may take together.
@@ -87,13 +92,38 @@ pub trait Dialer: Send + Sync + 'static {
 }
 
 pub struct RemoteHost {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     /// `None` for a host on one connection, which is never dialed again.
-    _redial: Option<AbortOnDropHandle<()>>,
+    redial: Option<AbortOnDropHandle<()>>,
 }
 
-struct Shared {
+/// Whether calls reach the host now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkState {
+    Up,
+    /// Dialing again. Calls wait.
+    Down {
+        /// When it was noticed. A link that went quiet shows only by a
+        /// [`Dialer::probe_interval`].
+        since: Instant,
+    },
+    /// Out of reach for good. Every call fails with this.
+    Gone(ApiError),
+}
+
+/// How long a lost host is dialed.
+#[derive(Clone, Copy, PartialEq)]
+enum Patience {
+    /// For as long as the host keeps the subscriptions of a lost link.
+    RebindGrace,
+    /// Until the [`RemoteHost`] is dropped.
+    Forever,
+}
+
+pub(crate) struct Shared {
     link: watch::Sender<Link>,
+    /// `link` as a caller sees it, changed with it.
+    state: watch::Sender<LinkState>,
     info: Mutex<HostInfo>,
     feeds: Mutex<Feeds>,
     /// Live events a caller may leave unread on one stream before it is let
@@ -115,6 +145,12 @@ impl Link {
         match self {
             Self::Up(conn) | Self::Rejoining(conn) => Some(conn),
             Self::Down | Self::Gone(_) => None,
+        }
+    }
+
+    fn hang_up(&self) {
+        if let Some(conn) = self.connected() {
+            conn.close();
         }
     }
 }
@@ -358,6 +394,8 @@ fn replay_complete(events: &[Sequenced]) -> Option<usize> {
 /// Why a dial gave no connection.
 enum Unreached {
     Lost(ApiError),
+    /// The [`Dialer`] may not reach the host.
+    Denied(ApiError),
     /// The peer is no maki host, an older one, or one whose messages this
     /// build cannot read, so dialing again changes nothing.
     Refused(ApiError),
@@ -366,14 +404,84 @@ enum Unreached {
 impl From<Unreached> for ApiError {
     fn from(unreached: Unreached) -> Self {
         match unreached {
-            Unreached::Lost(e) | Unreached::Refused(e) => e,
+            Unreached::Lost(e) | Unreached::Denied(e) | Unreached::Refused(e) => e,
         }
     }
 }
 
+/// A connection still in its handshake. Its reader holds a handle to it, so
+/// it would live on when the handshake fails or its caller stops waiting.
+struct Untried(Option<Connection>);
+
+impl Drop for Untried {
+    fn drop(&mut self) {
+        if let Some(conn) = &self.0 {
+            conn.give_up();
+        }
+    }
+}
+
+/// The wait before the next dial.
+#[derive(Default)]
+struct Backoff(Duration);
+
+impl Backoff {
+    async fn wait(&mut self) {
+        if !self.0.is_zero() {
+            sleep(self.0).await;
+        }
+        self.0 = (self.0 * 2).clamp(RECONNECT_FIRST, RECONNECT_MAX);
+    }
+}
+
 impl Shared {
+    fn new(feed_capacity: usize) -> Arc<Self> {
+        let since = Instant::now();
+        Arc::new(Self {
+            link: watch::channel(Link::Down).0,
+            state: watch::channel(LinkState::Down { since }).0,
+            info: Mutex::default(),
+            feeds: Mutex::default(),
+            feed_capacity,
+        })
+    }
+
+    /// `false` once the host is gone, which nothing undoes. The state changes
+    /// under the link's lock, so nobody sees one without the other. Nobody
+    /// replaces the connection of a host that is gone, so it is closed here.
+    fn set_link(&self, next: Link) -> bool {
+        self.link.send_if_modified(|link| {
+            if matches!(link, Link::Gone(_)) {
+                return false;
+            }
+            self.state.send_if_modified(|state| {
+                let shown = match (&next, &*state) {
+                    (Link::Up(_), _) => LinkState::Up,
+                    (Link::Gone(error), _) => LinkState::Gone(error.clone()),
+                    (Link::Rejoining(_) | Link::Down, LinkState::Down { .. }) => return false,
+                    (Link::Rejoining(_) | Link::Down, _) => LinkState::Down {
+                        since: Instant::now(),
+                    },
+                };
+                *state = shown;
+                true
+            });
+            if matches!(next, Link::Gone(_)) {
+                link.hang_up();
+            }
+            *link = next;
+            true
+        })
+    }
+
+    /// Resolves once the host is out of reach for good.
+    pub(crate) async fn given_up(&self) {
+        let mut link = self.link.subscribe();
+        let _ = link.wait_for(|link| matches!(link, Link::Gone(_))).await;
+    }
+
     /// Never one that closed already: the redial is about to replace it.
-    async fn connection(&self) -> Result<Connection, ApiError> {
+    pub(crate) async fn connection(&self) -> Result<Connection, ApiError> {
         let mut link = self.link.subscribe();
         loop {
             match &*link.borrow_and_update() {
@@ -398,25 +506,24 @@ impl Shared {
         let (reader, writer) = timeout_at(deadline, dialer.dial())
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)))
-            .map_err(|e| Unreached::Lost(transport(&format!("{PEER}: {e}"))))?;
+            .map_err(|e| {
+                let error = transport(&format!("{PEER}: {e}"));
+                match e.kind() {
+                    io::ErrorKind::PermissionDenied => Unreached::Denied(error),
+                    _ => Unreached::Lost(error),
+                }
+            })?;
         let demux = Demux {
             shared: Arc::downgrade(self),
             single: false,
         };
         let conn = Connection::new(PEER, reader, writer, |_| demux);
-        let introduced = timeout_at(deadline, introduce(&conn))
+        let mut untried = Untried(Some(conn.clone()));
+        *lock(&self.info) = timeout_at(deadline, introduce(&conn))
             .await
-            .unwrap_or_else(|_| Err(Unreached::Lost(timed_out())));
-        match introduced {
-            Ok(info) => {
-                *lock(&self.info) = info;
-                Ok(conn)
-            }
-            Err(e) => {
-                conn.close();
-                Err(e)
-            }
-        }
+            .unwrap_or_else(|_| Err(Unreached::Lost(timed_out())))?;
+        untried.0 = None;
+        Ok(conn)
     }
 
     fn open_feed(self: &Arc<Self>, request: &SubscribeRequest) -> (StreamTag, FeedStream) {
@@ -454,7 +561,7 @@ impl Shared {
     }
 
     /// From the moment an `Attend` goes out, a rebind sends it.
-    fn asked(&self, sent: &SendParams) {
+    pub(crate) fn asked(&self, sent: &SendParams) {
         let Command::Attend { attendance, asks } = &sent.command else {
             return;
         };
@@ -474,7 +581,7 @@ impl Shared {
     /// An ack makes an `Attend` the attendance, also one the host answered
     /// from its ack cache. A refusal drops it. A lost answer leaves it
     /// asked, since the host may still have applied it.
-    fn answered(&self, sent: &SendParams, acked: &Result<CommandAck, ApiError>) {
+    pub(crate) fn answered(&self, sent: &SendParams, acked: &Result<CommandAck, ApiError>) {
         let Command::Attend { attendance, asks } = &sent.command else {
             return;
         };
@@ -539,8 +646,11 @@ impl Shared {
     /// The one connection of a host that is never dialed again went away:
     /// every stream ends, and every call from now on fails with why.
     fn gone(&self, error: &RpcError) {
-        self.link
-            .send_replace(Link::Gone(transport(&error.message)));
+        self.set_link(Link::Gone(transport(&error.message)));
+        self.end_streams();
+    }
+
+    fn end_streams(&self) {
         lock(&self.feeds).open.clear();
     }
 
@@ -549,6 +659,19 @@ impl Shared {
         if lock(&self.feeds).open.remove(&tag).is_some() {
             self.tell(DROP, Tagged { stream: tag });
         }
+    }
+
+    /// Where a command of `subscription` goes out now. `None` while calls
+    /// would wait, and once its stream ended, which the caller answers with a
+    /// new subscription.
+    pub(crate) fn live(&self, subscription: &SubscriptionId) -> Option<Connection> {
+        let conn = match &*self.link.borrow() {
+            Link::Up(conn) if !conn.is_closed() => conn.clone(),
+            _ => return None,
+        };
+        let feeds = lock(&self.feeds);
+        let is_read = feeds.open.values().any(|feed| feed.serves(subscription));
+        is_read.then_some(conn)
     }
 
     /// Nothing to tell while dialing again: the lost connection dropped
@@ -625,26 +748,41 @@ impl Shared {
     }
 }
 
-/// Dials again each time the connection is lost, until the host stays out
-/// of reach for as long as it keeps a dropped subscription, or refuses the
-/// native wire.
-async fn redial(shared: Arc<Shared>, dialer: Arc<dyn Dialer>, mut conn: Connection) {
+/// Dials again each time the connection is lost, for as long as `patience`
+/// says, or until the host refuses the native wire.
+async fn redial(
+    shared: Arc<Shared>,
+    dialer: Arc<dyn Dialer>,
+    patience: Patience,
+    mut conn: Connection,
+) {
+    let mut backoff = Backoff::default();
     loop {
+        let connected = Instant::now();
         watch(&conn, dialer.probe_interval()).await;
-        shared.link.send_replace(Link::Down);
-        conn = match reconnect(&shared, &*dialer).await {
+        shared.set_link(Link::Down);
+        // A host that lets each link go at once would else be dialed without
+        // a pause, for as long as this one stays.
+        if patience == Patience::RebindGrace || connected.elapsed() >= RECONNECT_MAX {
+            backoff = Backoff::default();
+        }
+        conn = match reconnect(&shared, &*dialer, patience, &mut backoff).await {
             Ok(conn) => conn,
             Err(e) => {
                 warn!(error = %e, "gave up on the host");
-                shared.link.send_replace(Link::Gone(e));
-                lock(&shared.feeds).open.clear();
+                shared.set_link(Link::Gone(e));
+                shared.end_streams();
                 return;
             }
         };
-        shared.link.send_replace(Link::Rejoining(conn.clone()));
+        // Dropped meanwhile, and nobody is left to close this one.
+        if !shared.set_link(Link::Rejoining(conn.clone())) {
+            conn.give_up();
+            return;
+        }
         shared.rejoin(&conn).await;
         if !conn.is_closed() {
-            shared.link.send_replace(Link::Up(conn.clone()));
+            shared.set_link(Link::Up(conn.clone()));
         }
     }
 }
@@ -679,24 +817,51 @@ async fn watch(conn: &Connection, probe: Option<Duration>) {
 }
 
 /// Past the host's rebind grace its subscriptions are gone, so a later
-/// connection could not take the streams back.
-async fn reconnect(shared: &Arc<Shared>, dialer: &dyn Dialer) -> Result<Connection, ApiError> {
-    let give_up = Instant::now() + HostSettings::default().rebind_grace;
-    let mut delay = RECONNECT_FIRST;
+/// connection could not take the streams back. A caller that stays hears of
+/// it by the end of its streams, and subscribes again.
+async fn reconnect(
+    shared: &Arc<Shared>,
+    dialer: &dyn Dialer,
+    patience: Patience,
+    backoff: &mut Backoff,
+) -> Result<Connection, ApiError> {
+    let grace_ends = Instant::now() + HostSettings::default().rebind_grace;
+    if patience == Patience::RebindGrace {
+        return dial_until(shared, dialer, Some(grace_ends), backoff).await;
+    }
+    let mut dialing = pin!(dial_until(shared, dialer, None, backoff));
+    match timeout_at(grace_ends, dialing.as_mut()).await {
+        Ok(reached) => reached,
+        Err(_) => {
+            shared.end_streams();
+            dialing.await
+        }
+    }
+}
+
+/// Dials until a host answers or refuses, no later than `give_up` if one is
+/// set. A dial past it could take nothing back, however long an ssh login
+/// lets it wait.
+async fn dial_until(
+    shared: &Arc<Shared>,
+    dialer: &dyn Dialer,
+    give_up: Option<Instant>,
+    backoff: &mut Backoff,
+) -> Result<Connection, ApiError> {
     let mut attempt = 1;
     loop {
-        // A dial past the grace could take nothing back, however long an
-        // ssh login lets it wait.
-        match shared.handshake(dialer, Some(give_up)).await {
+        backoff.wait().await;
+        match shared.handshake(dialer, give_up).await {
             Ok(conn) => return Ok(conn),
             Err(Unreached::Refused(e)) => return Err(e),
-            Err(Unreached::Lost(e)) if Instant::now() >= give_up => return Err(e),
-            Err(Unreached::Lost(e)) => {
-                debug!(attempt, error = %e, "could not reach the host again")
+            Err(Unreached::Denied(e)) if give_up.is_none() => return Err(e),
+            Err(Unreached::Lost(e) | Unreached::Denied(e)) => {
+                if give_up.is_some_and(|give_up| Instant::now() >= give_up) {
+                    return Err(e);
+                }
+                debug!(attempt, error = %e, "could not reach the host again");
             }
         }
-        sleep(delay).await;
-        delay = (delay * 2).min(RECONNECT_MAX);
         attempt += 1;
     }
 }
@@ -731,20 +896,44 @@ impl RemoteHost {
     /// `feed_capacity` is how many live events a caller may leave unread on
     /// one stream before the stream is let go, like
     /// `HostSettings::feed_capacity` on the host.
+    ///
+    /// A lost host is dialed for as long as it keeps the subscriptions, and
+    /// then every call fails.
     pub async fn connect(dialer: Arc<dyn Dialer>, feed_capacity: usize) -> Result<Self, ApiError> {
-        let shared = Arc::new(Shared {
-            link: watch::channel(Link::Down).0,
-            info: Mutex::default(),
-            feeds: Mutex::default(),
-            feed_capacity,
-        });
+        Self::dial(dialer, feed_capacity, Patience::RebindGrace).await
+    }
+
+    /// Like [`RemoteHost::connect`], for a client that goes on without its
+    /// host: a lost one is dialed until this is dropped. Once the host no
+    /// longer keeps the subscriptions every stream ends, and a call, like the
+    /// next subscribe, waits until the host is back. Only one that refuses
+    /// this client is given up on.
+    pub async fn connect_to_stay(
+        dialer: Arc<dyn Dialer>,
+        feed_capacity: usize,
+    ) -> Result<Self, ApiError> {
+        Self::dial(dialer, feed_capacity, Patience::Forever).await
+    }
+
+    async fn dial(
+        dialer: Arc<dyn Dialer>,
+        feed_capacity: usize,
+        patience: Patience,
+    ) -> Result<Self, ApiError> {
+        let shared = Shared::new(feed_capacity);
         let conn = shared.handshake(&*dialer, None).await?;
-        shared.link.send_replace(Link::Up(conn.clone()));
-        let redial = tokio::spawn(redial(Arc::clone(&shared), dialer, conn));
+        shared.set_link(Link::Up(conn.clone()));
+        let redial = tokio::spawn(redial(Arc::clone(&shared), dialer, patience, conn));
         Ok(Self {
             shared,
-            _redial: Some(AbortOnDropHandle::new(redial)),
+            redial: Some(AbortOnDropHandle::new(redial)),
         })
+    }
+
+    /// Changes as the host is lost and reached again. `Gone` comes last, also
+    /// once this is dropped.
+    pub fn link(&self) -> watch::Receiver<LinkState> {
+        self.shared.state.subscribe()
     }
 
     /// A host on one connection that is never dialed again, like a worker
@@ -761,12 +950,7 @@ impl RemoteHost {
         handshake: Duration,
         feed_capacity: usize,
     ) -> Result<Self, ApiError> {
-        let shared = Arc::new(Shared {
-            link: watch::channel(Link::Down).0,
-            info: Mutex::default(),
-            feeds: Mutex::default(),
-            feed_capacity,
-        });
+        let shared = Shared::new(feed_capacity);
         let demux = Demux {
             shared: Arc::downgrade(&shared),
             single: true,
@@ -783,16 +967,10 @@ impl RemoteHost {
             }
         }
         // A connection that closed meanwhile already left the link gone.
-        shared.link.send_if_modified(|link| match link {
-            Link::Gone(_) => false,
-            _ => {
-                *link = Link::Up(conn);
-                true
-            }
-        });
+        shared.set_link(Link::Up(conn));
         Ok(Self {
             shared,
-            _redial: None,
+            redial: None,
         })
     }
 
@@ -804,16 +982,13 @@ impl RemoteHost {
     /// Resolves once the host is out of reach for good.
     #[cfg(any(unix, test))]
     pub(crate) async fn gone(&self) {
-        let mut link = self.shared.link.subscribe();
-        let _ = link.wait_for(|link| matches!(link, Link::Gone(_))).await;
+        self.shared.given_up().await;
     }
 
     /// Ends the connection's output, which a worker reads as the end of its
     /// input and winds down on.
     pub(crate) fn hang_up(&self) {
-        if let Some(conn) = self.shared.link.borrow().connected() {
-            conn.close();
-        }
+        self.shared.link.borrow().hang_up();
     }
 
     async fn call<T: DeserializeOwned>(
@@ -830,7 +1005,11 @@ impl RemoteHost {
 /// side closes it.
 impl Drop for RemoteHost {
     fn drop(&mut self) {
-        self.hang_up();
+        if self.redial.is_some() {
+            self.shared.set_link(Link::Gone(transport(HOST_GONE)));
+        } else {
+            self.hang_up();
+        }
     }
 }
 
@@ -967,15 +1146,28 @@ async fn call<T: DeserializeOwned>(
     method: &str,
     params: impl Serialize,
 ) -> Result<T, ApiError> {
+    read(method, request(conn, method, params)?.await)
+}
+
+/// Sent before this returns. The future only waits for the answer.
+pub(crate) fn request(
+    conn: &Connection,
+    method: &str,
+    params: impl Serialize,
+) -> Result<ResponseFuture, ApiError> {
     let params = serde_json::to_value(params).map_err(|e| internal(&e))?;
-    let answer = conn
-        .request(method, params)
-        .await
-        .map_err(|e| api_error(method, e))?;
+    Ok(conn.request(method, params))
+}
+
+pub(crate) fn read<T: DeserializeOwned>(
+    method: &str,
+    answer: Result<Value, RpcError>,
+) -> Result<T, ApiError> {
+    let answer = answer.map_err(|e| api_error(method, e))?;
     serde_json::from_value(answer).map_err(|e| transport(&format!("{UNREADABLE} to {method}: {e}")))
 }
 
-fn transport(message: &str) -> ApiError {
+pub(crate) fn transport(message: &str) -> ApiError {
     ApiError::Transport {
         message: message.to_owned(),
     }
@@ -985,7 +1177,7 @@ fn timed_out() -> ApiError {
     transport(&format!("{PEER} {TIMED_OUT}"))
 }
 
-fn internal(error: &serde_json::Error) -> ApiError {
+pub(crate) fn internal(error: &serde_json::Error) -> ApiError {
     ApiError::Internal {
         message: error.to_string(),
     }
@@ -1063,8 +1255,6 @@ impl Drop for FeedGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
-
     use futures::FutureExt;
     use futures::future::join;
     use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, UiSupport};
@@ -1085,6 +1275,7 @@ mod tests {
     const NEVER_GAVE_UP: &str = "kept dialing once the host let the subscriptions go";
     const QUIET_KEPT: &str = "a link whose host stopped answering was kept";
     const SLOW_DROPPED: &str = "a slow link that still moved bytes was given up";
+    const OUTLIVED: &str = "a connection outlived the client it was made for";
     const NOT_SLOW: &str = "the transfer must outlast several probes";
     const UPLOAD: &str = "test/upload";
     const TEXT: &str = "text";
@@ -1159,22 +1350,6 @@ mod tests {
         assert!(matches!(past, Fate::Release), "{KEPT_TOO_LONG}");
     }
 
-    /// Reaches the host until it is lost, then never again.
-    struct Vanishing {
-        pipes: Arc<Pipes>,
-        lost: AtomicBool,
-    }
-
-    #[async_trait]
-    impl Dialer for Vanishing {
-        async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
-            if self.lost.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::ConnectionRefused.into());
-            }
-            self.pipes.dial().await
-        }
-    }
-
     fn idle(_: &Connection) -> Demux {
         Demux {
             shared: Weak::new(),
@@ -1189,19 +1364,29 @@ mod tests {
         let (closed, peer) = connect(idle);
         drop(peer);
         closed.closed().await;
-        let shared = Shared {
-            link: watch::channel(Link::Up(closed)).0,
-            info: Mutex::default(),
-            feeds: Mutex::default(),
-            feed_capacity: 0,
-        };
+        let shared = Shared::new(0);
+        shared.set_link(Link::Up(closed));
         let mut waiting = Box::pin(shared.connection());
         assert!(waiting.as_mut().now_or_never().is_none(), "{HANDED_OUT}");
 
         let (next, _peer) = connect(idle);
-        shared.link.send_replace(Link::Up(next));
+        shared.set_link(Link::Up(next));
         let handed = waiting.await.expect(NOT_HANDED);
         assert!(!handed.is_closed(), "{HANDED_OUT}");
+    }
+
+    /// The redial may reach the host just as the client goes, and then nobody
+    /// else is left to close what it reached.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_reached_as_the_client_goes_is_hung_up_on() {
+        let shared = Shared::new(0);
+        let (reached, mut peer) = connect(idle);
+        shared.set_link(Link::Rejoining(reached));
+
+        shared.set_link(Link::Gone(transport(HOST_GONE)));
+
+        let ended = timeout(PROBE, peer.ended()).await;
+        assert_eq!(ended, Ok(true), "{OUTLIVED}");
     }
 
     /// The peer neither answers nor ends its output, as over a stalled ssh,
@@ -1274,20 +1459,18 @@ mod tests {
 
     /// A host keeps a dropped subscription for its rebind grace, so the
     /// redial lasts that long, and no longer.
+    #[test_case(io::ErrorKind::ConnectionRefused ; "out_of_reach")]
+    #[test_case(io::ErrorKind::PermissionDenied ; "not_let_in")]
     #[tokio::test(start_paused = true)]
-    async fn a_lost_host_is_dialed_until_its_rebind_grace_runs_out() {
+    async fn a_lost_host_is_dialed_until_its_rebind_grace_runs_out(why: io::ErrorKind) {
         let cwd = TempDir::new().unwrap();
         let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-        let dialer = Arc::new(Vanishing {
-            pipes: Pipes::new(host, cwd.path(), NO_LATENCY),
-            lost: AtomicBool::new(false),
-        });
-        let remote = RemoteHost::connect(dialer.clone(), FEED_CAPACITY)
+        let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
+        let remote = RemoteHost::connect(pipes.clone(), FEED_CAPACITY)
             .await
             .expect(NOT_CONNECTED);
 
-        dialer.lost.store(true, Ordering::Release);
-        dialer.pipes.cut();
+        pipes.unplug(why);
 
         let grace = HostSettings::default().rebind_grace;
         let early = timeout(grace - RECONNECT_MAX, remote.gone()).await;
