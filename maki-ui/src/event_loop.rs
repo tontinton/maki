@@ -80,6 +80,7 @@ use crate::app::{
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
 use crate::color_compat;
+use crate::components::command::ParsedCommand;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
@@ -100,6 +101,9 @@ const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
+const SESSIONS_COMMAND: &str = "/sessions";
+/// Read by `plugins/sessions`.
+const SESSIONS_ON_LATEST: &str = "latest";
 const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
@@ -137,6 +141,8 @@ pub struct EventLoopParams {
     pub startup_notice: Option<String>,
     /// Shown in a popup that stays up until dismissed, not a flash.
     pub startup_alert: Option<String>,
+    /// Open the session picker, unless a login has to come first.
+    pub pick_session: bool,
     pub storage: StateDir,
     pub config: AgentConfig,
     pub ui_config: UiConfig,
@@ -987,6 +993,7 @@ impl<'t> EventLoop<'t> {
             mut startup_warnings,
             startup_notice,
             startup_alert,
+            pick_session,
             storage,
             config,
             ui_config,
@@ -1102,6 +1109,13 @@ impl<'t> EventLoop<'t> {
         }
         if needs_login {
             app.login_picker.open(app.storage.clone());
+        } else if pick_session {
+            let command = ParsedCommand {
+                name: SESSIONS_COMMAND.into(),
+                args: SESSIONS_ON_LATEST.into(),
+                bang: false,
+            };
+            app.execute_command(command, 0);
         }
         if !ctx.mcp_config_errors.is_empty() {
             let msg = format!("MCP config error: {}", ctx.mcp_config_errors);

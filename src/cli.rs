@@ -116,14 +116,14 @@ pub struct Cli {
     #[arg(short = 'c', long = "continue")]
     pub continue_session: bool,
 
-    /// Resume a specific session by its ID
+    /// Resume a specific session by its ID, or open the session picker when no ID is given
     #[arg(
         short = 'r',
         long,
         visible_short_alias = 's',
         visible_alias = "session"
     )]
-    pub resume: Option<String>,
+    pub resume: Option<Option<String>>,
 
     /// Output format for --print mode
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -703,6 +703,8 @@ mod tests {
     #[test_case(&["-c", "-r", SESSION_ID], false ; "two sessions to load")]
     #[test_case(&["-c", "-s", SESSION_ID], false ; "two sessions to load through the short alias")]
     #[test_case(&["-c", "--session", SESSION_ID], false ; "two sessions to load through the long alias")]
+    #[test_case(&["-r"], true ; "bare resume opens the picker")]
+    #[test_case(&["-c", "-r"], false ; "continue and bare resume conflict")]
     #[test_case(&["--fork-session"], false ; "a fork with nothing to fork")]
     #[test_case(&["--fork-session", "-c"], true ; "a fork of the latest")]
     #[test_case(&["--fork-session", "-r", SESSION_ID], true ; "a fork of a named session")]

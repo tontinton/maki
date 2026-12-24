@@ -16,6 +16,7 @@ use crate::cli::Cli;
 
 const NO_PREVIOUS_SESSION: &str = "no previous session found for this directory, starting new";
 const LATEST_UNREADABLE: &str = "failed to load latest session, starting new";
+const PICKER_NEEDS_ID: &str = "-r/--resume needs a session id with --print or --fork-session";
 const ID_IN_USE: &str = "--session-id names a session that already exists";
 const ID_IN_USE_HINT: &str = "pass -r/--resume to continue it, or --fork-session to copy it";
 /// For a run that already passed `--fork-session`. Suggesting the flag they
@@ -96,8 +97,12 @@ enum Source {
 
 impl Source {
     fn from_flags(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Option<Self>> {
-        if let Some(raw) = &cli.resume {
-            return parse_id(raw).map(|reference| Some(Self::Named(reference)));
+        match &cli.resume {
+            Some(Some(raw)) => return parse_id(raw).map(|reference| Some(Self::Named(reference))),
+            Some(None) if cli.print || cli.fork_session => return Err(eyre!(PICKER_NEEDS_ID)),
+            // A fresh tab for the session picker to open over.
+            Some(None) => return Ok(None),
+            None => {}
         }
         if !cli.continue_session {
             return Ok(None);
@@ -390,6 +395,8 @@ mod tests {
     }
 
     #[test_case(&[], maki_otel::emit::START_FRESH, false ; "no flags is a fresh session")]
+    #[test_case(&["-r"], maki_otel::emit::START_FRESH, false ; "bare resume waits for the picker")]
+    #[test_case(&["-r", "--model", FRESH_MODEL], maki_otel::emit::START_FRESH, false ; "bare resume takes a model for the fresh tab")]
     #[test_case(&["-r", ID_PLACEHOLDER], maki_otel::emit::START_RESUME, true ; "an explicit id resumes")]
     #[test_case(&["-c"], maki_otel::emit::START_CONTINUE, true ; "continue takes the latest session")]
     fn flags_pick_a_session_and_a_start_type(
@@ -609,6 +616,9 @@ mod tests {
     #[test_case(&["-r", MALFORMED_SESSION_ID], INVALID_ID_ERROR ; "a malformed id to resume")]
     #[test_case(&["--session-id", MALFORMED_SESSION_ID], INVALID_ID_ERROR ; "a malformed id to write under")]
     #[test_case(&["-r", UNUSED_SESSION_ID], NOT_FOUND_ERROR ; "an id nothing was written for")]
+    #[test_case(&["-r", "--print"], PICKER_NEEDS_ID ; "no picker in print mode")]
+    #[test_case(&["-r", "--print", "--input-format", "stream-json"], PICKER_NEEDS_ID ; "no picker in sdk mode")]
+    #[test_case(&["-r", "--fork-session"], PICKER_NEEDS_ID ; "no picker for a fork")]
     fn an_unopenable_session_flag_errors(args: &[&str], expected: &str) {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
 

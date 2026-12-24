@@ -24,7 +24,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--yolo` | yes | yes | yes (or `--permission-mode bypassPermissions`) |
 | `--no-plugins` / `--no-commands` / `--no-jit` | yes | yes | yes |
 | `--allowed-tools` / `--disallowed-tools` | yes | yes | yes |
-| `-c` / `--continue`, `-r` / `--resume` | yes | yes | yes |
+| `-c` / `--continue`, `-r` / `--resume` | yes | yes (`-r` needs an ID) | yes (`-r` needs an ID) |
 | `--exit-on-done` | yes | n/a (always exits) | n/a |
 | `--background-timeout` | with `--exit-on-done` | yes (turns moves on) | yes (turns moves on) |
 | `--image` | error (use Ctrl+V paste) | yes | error (send images over the wire protocol) |
@@ -46,7 +46,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used (skipped when its provider is gone, has no key, or the model policy excludes it) → `provider.default_model` in config → auto-detect from available providers |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
 | `-c`, `--continue` | Resume the most recent session in this directory |
-| `-r`, `--resume <ID>` | Resume a specific session (aliases: `-s`, `--session`) |
+| `-r`, `--resume [ID]` | Resume a specific session, or open the session picker when no ID is given (aliases: `-s`, `--session`). `--print` and `--fork-session` need the ID |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | With `--print`, `stream-json` enters SDK mode |
 | `--no-commands` | Skip custom commands from `.maki/commands`, `.claude/commands`, etc. |
@@ -120,7 +120,7 @@ maki session export <id>     # JSON transcript to stdout
 maki session import [FILE|-] # store a transcript, print the new id
 ```
 
-Prints stored sessions as a table (id, title, project directory with `$HOME` collapsed to `~`, last update as a relative age), newest first. `--json` prints one JSON array of the same summaries instead, for scripts. A listed id works with `maki -r <id>` to resume it. `delete` removes the session log along with its archives and index entries, and asks for confirmation first unless you pass `-f` / `--force`. Without a terminal to ask on, it refuses outright. A maki that already has the session open will not notice the delete and will lose the rest of that conversation, so close it first. Inside the TUI the same data lives behind `/sessions` (`Ctrl+P`), where `Ctrl+D` deletes.
+Prints stored sessions as a table (id, title, project directory with `$HOME` collapsed to `~`, last update as a relative age), newest first. `--json` prints one JSON array of the same summaries instead, for scripts. A listed id works with `maki -r <id>` to resume it. `delete` removes the session log along with its archives and index entries, and asks for confirmation first unless you pass `-f` / `--force`. Without a terminal to ask on, it refuses outright. A maki that already has the session open will not notice the delete and will lose the rest of that conversation, so close it first. Inside the TUI the same data lives behind `/sessions` (`Ctrl+P`), where `Ctrl+D` deletes. `maki -r` without an ID opens that picker directly.
 
 #### Export and import
 

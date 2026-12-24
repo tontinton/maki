@@ -2821,6 +2821,57 @@ mod tests {
         );
     }
 
+    /// The current session is not a stored one, the oldest stored one is open
+    /// behind it, and the stored list lands right before the last key.
+    #[test_case("latest", false, &[ENTER], Some(NEWEST_SESSION) ; "a_blank_session_gives_way_to_the_latest_stored_one")]
+    #[test_case("latest", true, &[ENTER], None ; "a_resumable_session_stays_selected")]
+    #[test_case("latest", false, &[DOWN, ENTER], Some(OLDEST_SESSION) ; "a_row_the_user_moved_to_stays_selected")]
+    #[test_case("", false, &[ENTER], None ; "ctrl_p_stays_on_a_blank_session")]
+    fn sessions_picker_starts_on_the_latest_only_for_bare_resume(
+        args: &str,
+        resumable: bool,
+        keys: &[&str],
+        opened: Option<&str>,
+    ) {
+        let lua = sessions_lua(keys);
+        let globals = lua.globals();
+        globals.set("resumable", resumable).unwrap();
+        globals.set("args", args).unwrap();
+        lua.load(
+            r#"
+            local stored = maki.session.live()
+            local behind = stored[#stored]
+            behind.focused = false
+            local current = {id = 'current', title = 'current', focused = true, resumable = resumable}
+            maki.session.live = function() return {current, behind} end
+            maki.session.list = function() return stored end
+
+            local list_lands
+            maki.async.run = function(fn) list_lands = fn end
+            maki.ui.open_win = function()
+                local win = fake_win(picker_keys)
+                local recv = win.recv
+                function win:recv(timeout)
+                    if #picker_keys == 1 then list_lands() end
+                    return recv(self, timeout)
+                end
+                return win
+            end
+            open_sessions({args = args})
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        assert_eq!(
+            globals
+                .get::<Option<String>>("called_id")
+                .unwrap()
+                .as_deref(),
+            opened
+        );
+    }
+
     /// Runs `plugins/sessions/init.lua` against a fake `maki` whose live
     /// sessions are `RECENCY_ORDER`, and presses {keys}. The fake records the
     /// last `maki.session` focus, new or delete as `called` and the session it
