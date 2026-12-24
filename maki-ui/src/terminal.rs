@@ -1398,3 +1398,91 @@ mod tests {
         assert_eq!(parse_dcs_passthrough(&wrapped, "\u{1b}Ptmux;"), sequence);
     }
 }
+
+#[cfg(all(test, unix))]
+mod pty_tests {
+    use std::env;
+    use std::io::{Read, stdin};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use maki_providers::test_support::isolated_home;
+    use tui_test::logger::Logger;
+    use tui_test::terminal::emu::{KeyboardMode, TerminalMode};
+    use tui_test::{Backend, Engine, Operation, OperationResult, RunOptions, State};
+
+    use super::TerminalGuard;
+
+    const PANIC_MESSAGE: &str = "panicked with the ui up";
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The child side of `a_panic_restores_the_terminal`, which runs it in a pty.
+    #[test]
+    #[ignore = "needs a terminal of its own"]
+    fn panics_with_the_ui_up() {
+        let (_guard, _terminal) = TerminalGuard::init(0).unwrap();
+        stdin().read_exact(&mut [0]).unwrap();
+        panic!("{PANIC_MESSAGE}");
+    }
+
+    fn state(tui: &Engine) -> Box<State> {
+        match tui.execute(Operation::State) {
+            Ok(OperationResult::State(state)) => state,
+            other => panic!("no terminal state: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_panic_restores_the_terminal() {
+        let home = isolated_home();
+        let tui = Engine::new(
+            "panic".into(),
+            Arc::new(Logger::disabled()),
+            home.path().join("panic.cast"),
+        );
+        tui.execute(Operation::Run(RunOptions {
+            backend: Backend::default(),
+            program: env::current_exe().unwrap().to_string_lossy().into_owned(),
+            args: [
+                "--exact",
+                "terminal::pty_tests::panics_with_the_ui_up",
+                "--ignored",
+                "--nocapture",
+            ]
+            .map(Into::into)
+            .into(),
+            profile: Default::default(),
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            env: Vec::new(),
+            wait_ready: None,
+            restart: false,
+            timeouts: Default::default(),
+            recording: Default::default(),
+            style: Default::default(),
+        }))
+        .unwrap();
+        // The keyboard flags go out last, so by then everything else is on.
+        let deadline = Instant::now() + TIMEOUT;
+        while tui.frame().unwrap().keyboard_mode.is_empty() {
+            assert!(Instant::now() < deadline, "{}", state(&tui).text);
+            thread::yield_now();
+        }
+
+        tui.execute(Operation::Write { data: "x".into() }).unwrap();
+        tui.execute(Operation::WaitExit {
+            timeout_ms: Some(TIMEOUT.as_millis() as u64),
+        })
+        .unwrap();
+
+        let state = state(&tui);
+        for mode in TerminalMode::ALL {
+            assert_eq!(state.modes[mode.name()], mode.default_enabled(), "{mode:?}");
+        }
+        assert_eq!(state.mouse_mode, "none");
+        assert_eq!(tui.frame().unwrap().keyboard_mode, KeyboardMode::empty());
+        assert!(state.text.contains(PANIC_MESSAGE), "{}", state.text);
+    }
+}
