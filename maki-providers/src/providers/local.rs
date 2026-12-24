@@ -160,10 +160,10 @@ impl Provider for LocalEndpoint {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.lock().unwrap().clone();
+            let mut buf = String::new();
+            let system = super::with_prefix(&self.system_prefix, system, &mut buf);
 
             if matches!(self.protocol, Some(Protocol::OpenaiResponses)) {
-                let mut buf = String::new();
-                let system = super::with_prefix(&self.system_prefix, system, &mut buf);
                 let mut body = responses::build_body(
                     model,
                     messages,
@@ -186,8 +186,6 @@ impl Provider for LocalEndpoint {
                 .await;
             }
 
-            let mut buf = String::new();
-            let system = super::with_prefix(&self.system_prefix, system, &mut buf);
             let mut body =
                 self.compat
                     .build_body(model, messages, system, tools, opts.thinking, auth.top_p);
@@ -344,14 +342,9 @@ impl LocalEndpoint {
                 Some(ModelInfo {
                     id: m.id,
                     context_window: Some(context_window),
-                    max_output_tokens: None,
                     pricing: Some(ModelPricing::ZERO),
-                    supports_thinking: None,
                     supports_vision,
-                    tier: None,
-                    provider_info: None,
-                    extra: None,
-                    effort: None,
+                    ..Default::default()
                 })
             })
             .collect();
@@ -411,8 +404,6 @@ fn llamacpp_props_vision(props: &Value, mode: &ServerMode) -> Option<bool> {
         }
     }
 }
-
-// Ollama model discovery via POST /api/show
 
 #[derive(Deserialize)]
 struct OllamaModelsResponse {
@@ -497,14 +488,11 @@ impl LocalEndpoint {
             .map(|(m, d)| ModelInfo {
                 context_window: ollama_served_window(&loaded, &m.id).or(d.context_window),
                 id: m.id,
-                max_output_tokens: None,
                 pricing: Some(ModelPricing::ZERO),
                 supports_thinking: d.supports_thinking,
                 supports_vision: d.supports_vision,
-                tier: None,
-                provider_info: None,
-                extra: None,
                 effort: d.effort,
+                ..Default::default()
             })
             .collect();
         models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -701,7 +689,6 @@ pub(crate) const OLLAMA: LocalEndpointConfig = LocalEndpointConfig {
     discovery_mode: DiscoveryMode::Ollama,
     compat: OpenAiCompatConfig {
         slug: Cow::Borrowed(OLLAMA_SLUG),
-        api_key_env: Cow::Borrowed(""),
         base_url: Cow::Borrowed(OLLAMA_BASE_URL),
         max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
         include_stream_usage: true,
@@ -723,7 +710,6 @@ pub(crate) const LLAMACPP: LocalEndpointConfig = LocalEndpointConfig {
     discovery_mode: DiscoveryMode::LlamaCpp,
     compat: OpenAiCompatConfig {
         slug: Cow::Borrowed(LLAMACPP_SLUG),
-        api_key_env: Cow::Borrowed(""),
         base_url: Cow::Borrowed(LLAMACPP_BASE_URL),
         max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
         include_stream_usage: true,

@@ -36,7 +36,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventK
 use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
-use maki_agent::session::NOTHING_TO_STORE;
+use maki_agent::session::{NOTHING_TO_STORE, tool_use_ids};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, CompactTrigger, Cutter, DoneReason,
@@ -5110,6 +5110,387 @@ fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
         app.state.session.meta.pending_background, expected,
         "{RECEIPTS_KEPT}"
     );
+}
+
+const BATCH_CALL: &str = "batch-call";
+const NESTED_TASK: &str = "session-nested";
+const NESTED_TOOL: &str = "nested-tool";
+
+/// While it runs its output is stored, but not yet the transcript naming it.
+fn run_nested_task(app: &mut App, finished: bool) {
+    let nested = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                parent_call: Some(BATCH_CALL.into()),
+                ..subagent_info(NESTED_TASK, RESEARCH_NAME)
+            }),
+            run_id: 1,
+        }))
+    };
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(nested(tool_start(NESTED_TOOL, "read")));
+    app.state.session_mut().insert_tool_output(
+        NESTED_TOOL.into(),
+        Arc::new(ToolOutput::Plain("out".into())),
+    );
+    if finished {
+        app.update(nested(AgentEvent::SubagentHistory {
+            tool_use_id: NESTED_TASK.into(),
+            messages: vec![tool_use_msg(NESTED_TOOL)],
+        }));
+        app.update(nested(AgentEvent::StreamClosed));
+    }
+}
+
+fn adopt_history(app: &mut App, messages: Vec<Message>) {
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+        messages,
+    ))));
+    app.checkpoint();
+}
+
+#[test_case(true, false, false ; "a_finished_task_goes_with_its_batch")]
+#[test_case(true, true, true ; "a_finished_task_stays_with_its_batch")]
+#[test_case(false, false, true ; "a_running_task_outlives_its_batch")]
+fn compaction_keeps_nested_task_state_only_while_owned(
+    finished: bool,
+    keeps_batch: bool,
+    kept: bool,
+) {
+    let mut app = test_app();
+    adopt_history(
+        &mut app,
+        vec![Message::user(String::new()), tool_use_msg(BATCH_CALL)],
+    );
+    run_nested_task(&mut app, finished);
+
+    let mut compacted = vec![Message::user("summary".into())];
+    compacted.extend(keeps_batch.then(|| tool_use_msg(BATCH_CALL)));
+    adopt_history(&mut app, compacted);
+
+    let session = &app.state.session;
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(
+        session.subagent_messages().contains_key(NESTED_TASK),
+        kept && finished
+    );
+}
+
+/// The tab holds the owner, so a reload that loses it lets the next compaction
+/// take a task its `batch` still shows.
+#[test]
+fn a_reloaded_nested_task_still_knows_its_batch() {
+    let mut app = test_app();
+    adopt_history(&mut app, vec![tool_use_msg(BATCH_CALL)]);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    app.reset_ui_chrome();
+    assert!(app.chat_of_task(NESTED_TASK).is_err());
+    app.restore_display();
+    app.checkpoint();
+
+    let row = &app.state.session.subagents()[0];
+    assert_eq!(row.tool_use_id, NESTED_TASK);
+    assert_eq!(row.parent_call.as_deref(), Some(BATCH_CALL));
+}
+
+#[test_case(2, true ; "keeping_the_batch_keeps_it")]
+#[test_case(0, false ; "dropping_the_batch_drops_it")]
+fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool) {
+    let mut app = test_app();
+    let messages = vec![
+        Message::user("first prompt".into()),
+        tool_use_msg(BATCH_CALL),
+        Message::user("second prompt".into()),
+    ];
+    adopt_history(&mut app, messages);
+    run_nested_task(&mut app, true);
+    app.checkpoint();
+
+    rewind_confirmed(&mut app, entry_at(turn_index));
+
+    let session = &app.state.session;
+    assert_eq!(session.subagent_messages().contains_key(NESTED_TASK), kept);
+    assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
+    assert_eq!(app.chat_of_task(NESTED_TASK).is_ok(), kept);
+}
+
+/// Its stored transcript used to survive as a plugin's, and brought the tab
+/// back.
+#[test]
+fn rewind_forgets_a_moved_subagent_with_its_receipt() {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    app.state
+        .session_mut()
+        .set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
+
+    rewind_confirmed(&mut app, entry_at(0));
+
+    assert!(app.state.session.subagent_messages().is_empty());
+    assert!(app.chat_of_task(RECEIPT_TURN_ID).is_err());
+}
+
+fn entry_at(turn_index: usize) -> RewindEntry {
+    RewindEntry {
+        turn_index,
+        prompt_preview: String::new(),
+        prompt_text: String::new(),
+    }
+}
+
+/// A rewind keeps the calls a task at work made, whose transcript is not stored
+/// yet, as long as its own call stays.
+#[test]
+fn a_rewind_spares_a_moved_subagent_at_work() {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    app.state.session_mut().insert_tool_output(
+        NESTED_TOOL.into(),
+        Arc::new(ToolOutput::Plain("out".into())),
+    );
+    app.update(subagent_msg(
+        tool_start(NESTED_TOOL, "read"),
+        RECEIPT_TURN_ID,
+        Some(RESEARCH_NAME),
+    ));
+
+    rewind_confirmed(&mut app, rewind_to_second_turn());
+
+    assert!(app.state.session.tool_outputs().contains_key(NESTED_TOOL));
+}
+
+/// A compaction takes the calls of a moved task out of the chat while it runs,
+/// and the state of all it did must outlive that, until it ended.
+#[test_case(true ; "a_subagent")]
+#[test_case(false ; "a_plain_call")]
+fn a_compaction_spares_a_moved_call_at_work(subagent: bool) {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, subagent);
+    let output = || Arc::new(ToolOutput::Plain("out".into()));
+    let outputs = |app: &App| {
+        let outputs = app.state.session.tool_outputs();
+        [RECEIPT_TURN_ID, NESTED_TOOL].map(|id| outputs.contains_key(id))
+    };
+    let session = app.state.session_mut();
+    session.insert_tool_output(RECEIPT_TURN_ID.into(), output());
+    if subagent {
+        session.insert_tool_output(NESTED_TOOL.into(), output());
+        app.update(subagent_msg(
+            tool_start(NESTED_TOOL, "read"),
+            RECEIPT_TURN_ID,
+            Some(RESEARCH_NAME),
+        ));
+    }
+
+    adopt_history(&mut app, vec![Message::user("summary".into())]);
+    assert_eq!(outputs(&app), [true, subagent]);
+
+    end_moved_call(&mut app, RECEIPT_TURN_ID, TaskEnd::Finished, Some("done"));
+    if subagent {
+        app.update(subagent_msg(
+            AgentEvent::StreamClosed,
+            RECEIPT_TURN_ID,
+            None,
+        ));
+    }
+    adopt_history(&mut app, vec![Message::user("summary again".into())]);
+    assert_eq!(outputs(&app), [false; 2]);
+}
+
+/// What a task leaves as it ends, off the turn it moved out of.
+fn end_moved_task(app: &mut App) {
+    let transcript = vec![tool_use_msg(NESTED_TOOL)];
+    let session = app.state.session_mut();
+    session.set_subagent_messages(RECEIPT_TURN_ID.into(), transcript, tool_use_ids);
+    session.insert_tool_output(
+        NESTED_TOOL.into(),
+        Arc::new(ToolOutput::Plain("out".into())),
+    );
+    end_moved_call(app, RECEIPT_TURN_ID, TaskEnd::Finished, Some("done"));
+    app.update(subagent_msg(
+        AgentEvent::StreamClosed,
+        RECEIPT_TURN_ID,
+        None,
+    ));
+}
+
+/// What a tab did about its rewind as it meets the summary.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    Nothing,
+    Skipped,
+    Confirmed,
+}
+
+/// The tab adopts a summary later than the agent wrote it: a frame can block for
+/// long, and none comes in while a rewind is on its way. A task that ended
+/// meanwhile was at work when the summary took its call.
+#[test_case(Asked::Nothing ; "behind_a_blocked_frame")]
+#[test_case(Asked::Skipped ; "behind_a_skipped_rewind")]
+#[test_case(Asked::Confirmed ; "behind_a_confirmed_rewind")]
+fn a_compaction_spares_what_ran_as_the_agent_wrote_it(asked: Asked) {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    app.checkpoint();
+    if asked != Asked::Nothing {
+        app.rewind_to(rewind_to_second_turn());
+    }
+
+    let summary = |text: &str| vec![Message::user(text.into())];
+    app.update(agent_msg(AgentEvent::HistoryReplaced {
+        messages: summary("summary"),
+    }));
+    end_moved_task(&mut app);
+    match asked {
+        Asked::Nothing => {}
+        Asked::Skipped => app.rewind_skipped(SKIPPED_REWIND.into()),
+        Asked::Confirmed => {
+            app.rewound(SMALL_HISTORY, false);
+        }
+    }
+    adopt_history(&mut app, summary("summary"));
+    let session = &app.state.session;
+    assert_eq!(session.messages().len(), 1);
+    assert_eq!(whole_tasks(session), [RECEIPT_TURN_ID]);
+
+    adopt_history(&mut app, summary("summary again"));
+    assert!(app.state.session.subagent_messages().is_empty());
+}
+
+/// A task goes with the receipt a rewind drops, whatever a summary spared
+/// before.
+#[test]
+fn a_rewind_takes_a_task_a_compaction_would_spare() {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    app.rewind_to(entry_at(0));
+    app.update(agent_msg(AgentEvent::HistoryReplaced {
+        messages: vec![Message::user("summary".into())],
+    }));
+    end_moved_task(&mut app);
+
+    app.rewound(0, false);
+    adopt_history(&mut app, vec![Message::user("summary".into())]);
+
+    let session = &app.state.session;
+    assert!(session.subagent_messages().is_empty());
+    assert!(session.tool_outputs().is_empty());
+}
+
+const DEEP_CALL: &str = "deep-call";
+const DEEP_TASK: &str = "session-deep";
+const DEEP_TOOL: &str = "deep-tool";
+const MONITOR_TASK: &str = "session-monitor";
+const OWNERLESS_TASK: &str = "session-of-an-older-build";
+
+fn stored_task(id: &str, plugin: Option<&str>, parent_call: Option<&str>) -> StoredSubagent {
+    StoredSubagent {
+        tool_use_id: id.into(),
+        name: RESEARCH_NAME.into(),
+        model: None,
+        thinking: None,
+        fast: false,
+        plugin: plugin.map(Arc::from),
+        parent_call: parent_call.map(str::to_owned),
+        cost: None,
+        started_at: None,
+        ended_at: None,
+    }
+}
+
+fn store_task(session: &mut AppSession, task: StoredSubagent, call: &str) {
+    let id = task.tool_use_id.clone();
+    session.insert_tool_output(call.into(), Arc::new(ToolOutput::Plain("out".into())));
+    session.set_subagent_messages(id, vec![tool_use_msg(call)], tool_use_ids);
+    let mut tasks = session.subagents().to_vec();
+    tasks.push(task);
+    session.set_subagents(tasks);
+}
+
+/// The tasks of `session` that are there in full: listed, with their transcript
+/// and the output of the call it names.
+pub(crate) fn whole_tasks(session: &AppSession) -> Vec<&str> {
+    let tasks = session.subagents().iter().map(|task| &*task.tool_use_id);
+    tasks
+        .filter(|id| {
+            let transcript = session.subagent_messages().get(*id);
+            transcript.is_some_and(|said| {
+                let mut calls = said.iter().flat_map(tool_use_ids);
+                calls.all(|call| session.tool_outputs().contains_key(&call))
+            })
+        })
+        .collect()
+}
+
+/// What a session of an older build can hold beside its chat: a finished plugin
+/// task, and a nested one from before its owner was stored.
+pub(crate) fn store_work_beside(session: &mut AppSession) {
+    let monitor = stored_task(MONITOR_TASK, Some(MONITOR_PLUGIN), None);
+    store_task(session, monitor, "monitor-tool");
+    let ownerless = stored_task(OWNERLESS_TASK, None, None);
+    store_task(session, ownerless, "ownerless-tool");
+}
+
+pub(crate) const WORK_BESIDE: [&str; 2] = [MONITOR_TASK, OWNERLESS_TASK];
+
+/// A task and the one it ran go with the `batch` above both, and what runs
+/// beside the chat stays either way.
+#[test_case(false, 4, true ; "a_rewind_behind_the_batch")]
+#[test_case(false, 2, false ; "a_rewind_over_the_batch")]
+#[test_case(true, 4, true ; "a_fork_behind_the_batch")]
+#[test_case(true, 2, false ; "a_fork_over_the_batch")]
+fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
+    forks: bool,
+    turn_index: usize,
+    kept: bool,
+) {
+    let mut app = test_app();
+    let session = app.state.session_mut();
+    session.replace_messages(vec![
+        Message::user("first prompt".into()),
+        Message {
+            role: Role::Assistant,
+            ..Message::user("reply".into())
+        },
+        Message::user("second prompt".into()),
+        tool_use_msg(BATCH_CALL),
+        Message::user("third prompt".into()),
+    ]);
+    store_work_beside(session);
+    // Its plugin is stored too, as a host does for every subagent.
+    let deep = stored_task(DEEP_TASK, Some(SLOW_TOOL), Some(DEEP_CALL));
+    store_task(session, deep, DEEP_TOOL);
+    let nested = stored_task(NESTED_TASK, Some(SLOW_TOOL), Some(BATCH_CALL));
+    store_task(session, nested, DEEP_CALL);
+    app.restore_display();
+
+    let cut = match forks {
+        true => {
+            let actions = app.fork_to(entry_at(turn_index));
+            let Ok([Action::OpenFork(open)]) = <[Action; 1]>::try_from(actions) else {
+                panic!("a fork opens a session");
+            };
+            open.session
+        }
+        false => {
+            rewind_confirmed(&mut app, entry_at(turn_index));
+            AppSession::clone(&app.state.session)
+        }
+    };
+
+    let mut whole = whole_tasks(&cut);
+    whole.sort_unstable();
+    let mut expected = WORK_BESIDE.to_vec();
+    if kept {
+        expected.extend([DEEP_TASK, NESTED_TASK]);
+    }
+    expected.sort_unstable();
+    assert_eq!(whole, expected);
+    assert_eq!(cut.tool_outputs().contains_key(DEEP_TOOL), kept);
 }
 
 /// Between a result settling and its run starting, the session must still look
@@ -13279,17 +13660,7 @@ fn a_restored_receipt_nobody_answered_reads_lost() {
     let mut app = build_rewind_app();
     let session = app.state.session_mut();
     session.meta.pending_background = vec![RECEIPT_TURN_ID.into()];
-    session.set_subagents(vec![StoredSubagent {
-        tool_use_id: RECEIPT_TURN_ID.into(),
-        name: RESEARCH_NAME.into(),
-        model: None,
-        thinking: None,
-        fast: false,
-        plugin: Some(Arc::from(SLOW_TOOL)),
-        cost: None,
-        started_at: None,
-        ended_at: None,
-    }]);
+    session.set_subagents(vec![stored_task(RECEIPT_TURN_ID, Some(SLOW_TOOL), None)]);
     session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
 
     app.restore_resumed_session();

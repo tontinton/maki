@@ -2,14 +2,15 @@
 //! background?". Nested calls share the scope, so everything a call started is
 //! one subtree with one `home` to read.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use maki_storage::id::MakiId;
 use thiserror::Error;
 use tokio::sync::SetOnce;
 
+use crate::Cutter;
 use crate::cancel::{CancelHandle, CancelToken, CancelTrigger};
-use crate::session_control::SessionControl;
+use crate::session_control::{EndReason, SessionControl};
 
 /// Where a moved call lives once its turn no longer owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +45,13 @@ pub struct CallScope {
     owner: CancelToken,
     cancel: CancelToken,
     trigger: Mutex<Option<CancelTrigger>>,
+    /// Reaches the call past a move, which takes the trigger.
+    handle: CancelHandle,
     home: SetOnce<TaskHome>,
+    /// The ones still open, from before a move and after it.
     sessions: Mutex<Vec<SessionStub>>,
+    /// Who chose to stop it, for a session that opens after that.
+    stopped: Arc<OnceLock<Cutter>>,
 }
 
 impl CallScope {
@@ -57,9 +63,11 @@ impl CallScope {
             run: run.clone(),
             owner: run.follower(),
             cancel,
+            handle: trigger.handle(),
             trigger: Mutex::new(Some(trigger)),
             home: SetOnce::new(),
             sessions: Mutex::new(Vec::new()),
+            stopped: Arc::default(),
         }
     }
 
@@ -71,13 +79,18 @@ impl CallScope {
         &self.cancel
     }
 
-    /// Stops the call from outside, moved or not. `None` once it ended.
-    pub fn handle(&self) -> Option<CancelHandle> {
-        self.trigger
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(CancelTrigger::handle)
+    /// Stops the call from outside, moved or not, for `by`. Its sessions hear who
+    /// it was before the token fires: that alone reads as a turn cut from above,
+    /// and a `task` would offer to resume what somebody chose to stop.
+    pub fn stop(&self, by: Cutter) {
+        if !self.cancel.is_cancelled() {
+            let _ = self.stopped.set(by);
+        }
+        let sessions = self.sessions().clone();
+        for session in sessions {
+            session.control.end(EndReason::Stopped(by));
+        }
+        self.handle.fire();
     }
 
     pub fn owner(&self) -> &CancelToken {
@@ -109,7 +122,13 @@ impl CallScope {
         self.owner.unlink(&self.run);
         self.cancel.unlink(&self.run);
         let owner = self.owner.clone();
-        Ok((MoveClaim(self), MovedTrigger { call, owner }))
+        let stopped = Arc::clone(&self.stopped);
+        let trigger = MovedTrigger {
+            call,
+            owner,
+            stopped,
+        };
+        Ok((MoveClaim(self), trigger))
     }
 
     /// A move with nothing to do between the claim and the landing.
@@ -119,28 +138,28 @@ impl CallScope {
         Ok(trigger)
     }
 
-    /// Records a session opened under this call. Once the call has moved the
-    /// stub comes back: the mover already took the others, so the caller
-    /// registers this one itself. `home` is set before the mover takes the
-    /// stubs, and both sides look under the same lock, so none is missed.
-    pub fn add_session(&self, stub: SessionStub) -> Option<SessionStub> {
-        let mut sessions = self.sessions();
-        if self.home().is_some() {
-            return Some(stub);
+    /// Records a session opened under this call. Once the call has moved this
+    /// returns its home: the mover already got the others, so the caller
+    /// registers this one itself. [`MoveClaim::land`] looks under the same lock,
+    /// so each is registered once. One that comes after a stop hears of it here.
+    pub fn add_session(&self, stub: SessionStub) -> Option<&TaskHome> {
+        let control = Arc::clone(&stub.control);
+        let home = {
+            let mut sessions = self.sessions();
+            sessions.push(stub);
+            self.home()
+        };
+        if let Some(by) = self.stopped.get() {
+            control.opened_stopped(*by);
         }
-        sessions.push(stub);
-        None
+        home
     }
 
-    /// A session that closed has nothing left to stop.
-    pub fn remove_session(&self, ui_id: &str) {
-        self.sessions().retain(|stub| stub.ui_id != ui_id);
-    }
-
-    /// The mover's half of [`add_session`](Self::add_session), called after
-    /// [`move_to`](Self::move_to).
-    pub fn take_sessions(&self) -> Vec<SessionStub> {
-        std::mem::take(&mut *self.sessions())
+    /// A session that closed has nothing left to stop. By its control, since
+    /// siblings can share a `ui_id`.
+    pub fn remove_session(&self, control: &Arc<SessionControl>) {
+        self.sessions()
+            .retain(|stub| !Arc::ptr_eq(&stub.control, control));
     }
 
     fn sessions(&self) -> MutexGuard<'_, Vec<SessionStub>> {
@@ -169,9 +188,14 @@ impl CallScope {
 pub struct MoveClaim<'a>(&'a CallScope);
 
 impl MoveClaim<'_> {
-    pub fn land(self, home: TaskHome) {
+    /// Returns the sessions the call opened so far, for the mover to register.
+    /// Whoever opens one from here on finds the home, see
+    /// [`CallScope::add_session`].
+    pub fn land(self, home: TaskHome) -> Vec<SessionStub> {
+        let sessions = self.0.sessions();
         // Only the holder of the trigger sets the home, so this cannot fail.
         let _ = self.0.home.set(home);
+        sessions.clone()
     }
 }
 
@@ -180,9 +204,15 @@ impl MoveClaim<'_> {
 pub struct MovedTrigger {
     call: CancelTrigger,
     owner: CancelToken,
+    stopped: Arc<OnceLock<Cutter>>,
 }
 
 impl MovedTrigger {
+    /// For right before a drop that is somebody's stop, like [`CallScope::stop`].
+    pub fn note_stop(&self, by: Cutter) {
+        let _ = self.stopped.set(by);
+    }
+
     /// The work ended with its final reply, not a stop. A batch whose last
     /// child settles queues that child's highlight right as it returns, so
     /// the highlight must outlive the call, just like for a call that never
@@ -314,6 +344,47 @@ mod tests {
             scope.move_to(home(MakiId::generate())),
             Err(AlreadyMoved)
         ));
+    }
+
+    fn open_under(scope: &CallScope) -> Arc<SessionControl> {
+        let control = Arc::new(SessionControl::new(scope.cancel()));
+        scope.add_session(SessionStub {
+            ui_id: CALL_ID.to_owned(),
+            plugin: Arc::from(PLUGIN),
+            name: String::new(),
+            control: Arc::clone(&control),
+        });
+        control
+    }
+
+    /// What came first counts, so a stop behind an Esc is still the Esc.
+    #[test_case(false, EndReason::Stopped(Cutter::User) ; "by_a_stop")]
+    #[test_case(true, EndReason::Cancelled ; "by_esc_and_then_a_stop")]
+    fn a_session_opened_too_late_hears_what_ended_its_call(esc: bool, heard: EndReason) {
+        let (run_trigger, run) = CancelToken::new();
+        let (scope, _guard) = scope_under(&run);
+        if esc {
+            run_trigger.cancel();
+        }
+        scope.stop(Cutter::User);
+
+        assert_eq!(open_under(&scope).ended(), Some(heard));
+    }
+
+    /// Siblings share the id of their call, and the scope of a moved call lives
+    /// for as long as its work.
+    #[test]
+    fn a_closed_session_is_let_go_and_its_sibling_still_hears_a_stop() {
+        let (_run_trigger, run) = CancelToken::new();
+        let (scope, _guard) = scope_under(&run);
+        let [closed, open] = [open_under(&scope), open_under(&scope)];
+
+        scope.remove_session(&closed);
+        assert_eq!(Arc::strong_count(&closed), 1);
+        scope.stop(Cutter::User);
+
+        assert_eq!(open.ended(), Some(EndReason::Stopped(Cutter::User)));
+        assert_eq!(closed.ended(), Some(EndReason::Cancelled));
     }
 
     #[tokio::test]

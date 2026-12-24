@@ -11,6 +11,7 @@ use std::future::{Future, ready};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use maki_agent::cancel::CancelSlot;
 use maki_agent::permissions::TaggedAnswer;
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
@@ -19,8 +20,8 @@ use maki_agent::tools::{
 };
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Delivery, Envelope, EventSender, InputSource,
-    SessionControl, SessionDefaults, SessionMailbox, SharedBuf, SnapshotLine, SubagentInfo,
-    TaskEnd, TaskHome, TaskLabel, ToolDoneEvent, ToolOutput,
+    SessionControl, SessionDefaults, SessionMailbox, SessionStub, SharedBuf, SnapshotLine,
+    SubagentInfo, TaskEnd, TaskHome, TaskLabel, ToolDoneEvent, ToolOutput,
 };
 use maki_config::ToolKey;
 use maki_providers::{RequestOptions, ThinkingConfig};
@@ -378,10 +379,7 @@ impl ToolInvocation for LiveCall {
 /// message it takes is consumed as a real subagent's turn boundary does.
 async fn hold_subagent(ctx: &ToolContext) -> Option<AgentInput> {
     let call = ctx.tool_use_id.clone().unwrap_or_default();
-    let control = Arc::new(SessionControl::new(&ctx.cancel));
-    let slot = ctx
-        .subagent_cancels
-        .insert_handle(call.clone(), control.handle());
+    let (control, slot) = open_session(ctx, &call);
     let info = SubagentInfo {
         parent_tool_use_id: call.clone(),
         name: SUBAGENT_NAME.into(),
@@ -632,6 +630,24 @@ impl ToolInvocation for OutliveCall {
     }
 }
 
+/// Opens a session under the call as `maki.agent.session` does, where a stop of
+/// the call and one by its own `id` find it.
+fn open_session(ctx: &ToolContext, id: &str) -> (Arc<SessionControl>, CancelSlot) {
+    let control = Arc::new(SessionControl::new(&ctx.cancel));
+    let slot = ctx
+        .subagent_cancels
+        .insert_handle(id.to_owned(), control.handle());
+    if let Some(call) = &ctx.call {
+        call.add_session(SessionStub {
+            ui_id: id.to_owned(),
+            plugin: Arc::from(PLUGIN),
+            name: SUBAGENT_NAME.into(),
+            control: Arc::clone(&control),
+        });
+    }
+    (control, slot)
+}
+
 /// One under a call is also stopped by the run's cancel map until the run
 /// ends, and names that call. Closes its stream once it is stopped. Cases open
 /// it in the session's first run, whose id a plugin's own session can speak
@@ -645,9 +661,7 @@ fn open_outliving(ctx: &ToolContext, under: Outliving) -> Weak<SessionControl> {
     let control = match under {
         Outliving::PluginSession => Arc::default(),
         Outliving::Task | Outliving::Nested => {
-            let control = Arc::new(SessionControl::new(&ctx.cancel));
-            ctx.subagent_cancels
-                .insert_handle(id.clone(), control.handle());
+            let (control, _) = open_session(ctx, &id);
             control
         }
     };

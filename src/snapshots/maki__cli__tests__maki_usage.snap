@@ -1,0 +1,38 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Token usage per model and provider by day, week, month or year
+
+Usage: maki usage [OPTIONS]
+
+Options:
+      --by <BY>
+          Bucket size: day, week, month (default) or year
+          
+          [default: month]
+          [possible values: month, day, week, year]
+
+  -g, --global
+          Include sessions from all projects, not just the current one
+
+      --project <CWD>
+          Only this project directory (default: the current one)
+
+      --model <MODEL>
+          Only models whose spec contains this substring
+
+      --provider <PROVIDER>
+          Only models from this provider (the part before the first '/')
+
+      --since <DATE>
+          Only sessions started on or after this date (YYYY, YYYY-MM or YYYY-MM-DD)
+
+      --before <DATE>
+          Only sessions started before this date (YYYY, YYYY-MM or YYYY-MM-DD)
+
+      --json
+          Print JSON instead of a table
+
+  -h, --help
+          Print help

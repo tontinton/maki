@@ -42,6 +42,11 @@ local Runner = {}
 
 local opts = maki.api.register_options({
   max_concurrent = { default = 8, min = 1, desc = "Max concurrently running subagents." },
+  keep_days = {
+    default = 7,
+    min = -1,
+    desc = "Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever.",
+  },
   live = { default = true, desc = "Show what the subagent is doing on the task row while it runs." },
   live_lines = {
     default = 3,
@@ -83,7 +88,7 @@ local schema = {
     },
     resume = {
       type = "string",
-      description = "Failed task id. Reuses the original input and tool results.",
+      description = "Failed, interrupted or lost task id. Reuses the original input and tool results.",
     },
     subagent_type = {
       type = "string",
@@ -123,6 +128,7 @@ if opts.allow_background then
 end
 
 Runner.allow_background = opts.allow_background
+Runner.keep_days = opts.keep_days
 Runner.live = opts.live
 Runner.live_lines = opts.live_lines
 Runner.schema = schema
@@ -130,14 +136,16 @@ Runner.schema = schema
 local slots = maki.async.semaphore(opts.max_concurrent)
 
 -- {on_wait} runs only when every slot is taken, right before the call parks
--- for one.
+-- for one. A cancel there raises a bare traceback, so it becomes nil: the prompt
+-- that follows fails at once and says who cancelled.
 function Runner.acquire_slot(on_wait)
   local permit = slots:try_acquire()
   if permit then
     return permit
   end
   on_wait()
-  return slots:acquire()
+  local ok, queued = pcall(slots.acquire, slots)
+  return ok and queued or nil
 end
 
 local function bounded_errors(errors)

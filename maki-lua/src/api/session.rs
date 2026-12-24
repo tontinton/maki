@@ -2240,6 +2240,7 @@ mod tests {
             thinking: None,
             fast: false,
             plugin: None,
+            parent_call: None,
             cost: None,
             started_at: None,
             ended_at: None,
@@ -2258,7 +2259,7 @@ mod tests {
 
     /// What a compaction or rewind leaves of the state whose turns it dropped.
     fn prune(session: &mut StoredSession) {
-        session.prune_orphans(|message| {
+        session.prune_orphans([], |message| {
             message
                 .tool_uses()
                 .map(|(id, _, _)| id.to_owned())

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, tab_ending};
+use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
 use crate::chat::{Chat, DONE_TEXT, history_to_display};
 use crate::components::command::PROMPT_NEEDS;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
@@ -12,13 +12,13 @@ use crate::components::rewind_picker::{RewindEntry, drops_receipt};
 use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
-use maki_agent::session::SessionHeader;
+use maki_agent::session::{SessionHeader, tool_use_ids};
 use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{Cursor, CursorSide, MessageId, SessionView};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage};
-use maki_server::persist::rules_to_stored;
+use maki_server::persist::{rules_to_stored, unnamed_tasks};
 use maki_server::stored_message_id;
 use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
@@ -76,12 +76,29 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
     PluginReach::new(permissions)
 }
 
+/// The tasks at work with their [`task_ids`], see
+/// [`SessionKeeper::checkpoint`](maki_server::persist::SessionKeeper::checkpoint).
+pub(super) fn running_ids<'a>(chats: impl IntoIterator<Item = &'a Chat>) -> Vec<String> {
+    let running = chats.into_iter().filter(|chat| !chat.is_finished());
+    running.flat_map(task_ids).map(str::to_owned).collect()
+}
+
+/// A task with the calls it made and the one it runs under.
+fn task_ids(chat: &Chat) -> impl Iterator<Item = &str> {
+    chat.task_id().into_iter().flat_map(|task| {
+        let owned_by = chat.receipt().into_iter().chain([task]);
+        owned_by.map(|id| &**id).chain(chat.tool_ids())
+    })
+}
+
 /// Cuts the transcript right before `turn_index`, with the state only the
 /// cut turns held. Rewind and fork both go through here so they never
-/// disagree about what a cut leaves behind.
-fn truncate_to_turn(session: &mut AppSession, turn_index: usize) {
+/// disagree about what a cut leaves behind. `running` is what the cut leaves at
+/// work, see [`running_ids`].
+fn truncate_to_turn(session: &mut AppSession, turn_index: usize, running: Vec<String>) {
+    let unnamed = unnamed_tasks(session, &HashSet::new());
     session.truncate_messages(turn_index);
-    session.prune_orphans(|m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect());
+    session.prune_orphans([running, unnamed].concat(), tool_use_ids);
 }
 
 /// How each call in {messages} that moved to the background ended. A receipt
@@ -156,6 +173,11 @@ impl App {
             .filter(|_| self.pending_rewind.is_none())
             .map(|h| h.load_full());
         let meta = self.build_meta();
+        let outlived = match &snapshot {
+            Some(_) => mem::take(&mut self.outlived),
+            None => self.outlived.clone(),
+        };
+        let chats = &self.chats;
         self.keeper.checkpoint(
             &mut self.state.session,
             &self.state.claim,
@@ -163,6 +185,7 @@ impl App {
             meta,
             self.state.token_usage,
             soft_delay,
+            || [running_ids(chats), outlived.clone()].concat(),
         );
     }
 
@@ -221,6 +244,7 @@ impl App {
                     thinking: chat.opts.map(|o| o.thinking.into()),
                     fast: chat.opts.is_some_and(|o| o.fast),
                     plugin: chat.plugin.clone(),
+                    parent_call: chat.parent.as_ref().map(|parent| parent.call().to_string()),
                     cost: chat.cost,
                     started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
                     ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
@@ -340,6 +364,9 @@ impl App {
             );
             chat.set_restore_channel(self.restore_event_tx.clone());
             chat.plugin = sa.plugin;
+            chat.parent = sa
+                .parent_call
+                .map(|call| TaskParent::Started(Arc::from(call)));
             chat.cost = sa.cost;
             chat.model_id = sa.model;
             chat.opts = sa.thinking.map(|thinking| RequestOptions {
@@ -482,6 +509,7 @@ impl App {
         self.start_view();
         self.shared_history = None;
         self.pending_rewind = None;
+        self.outlived.clear();
         self.keeper.detach();
     }
 
@@ -624,7 +652,8 @@ impl App {
                 entry.turn_index,
                 forked.meta.context_size,
             );
-            truncate_to_turn(forked, entry.turn_index);
+            // The copy runs nothing.
+            truncate_to_turn(forked, entry.turn_index, Vec::new());
             forked.meta.context_size = context_size;
             forked.meta.input_draft_writers = turn_writers(&entry.prompt_text);
             forked.meta.input_draft = Some(entry.prompt_text);
@@ -739,13 +768,13 @@ impl App {
                 }
             }
         }
-        let dropped: HashSet<Arc<str>> = self
-            .chats
-            .iter()
-            .filter_map(Chat::task_id)
-            .filter(|id| drops_receipt(messages, entry.turn_index, id))
-            .cloned()
-            .collect();
+        let dropped = self.chats.iter().filter(|chat| {
+            chat.receipt()
+                .is_some_and(|call| drops_receipt(messages, entry.turn_index, call))
+        });
+        let dropped_ids: HashSet<&str> = dropped.clone().flat_map(task_ids).collect();
+        self.outlived.retain(|id| !dropped_ids.contains(&**id));
+        let dropped: HashSet<Arc<str>> = dropped.filter_map(Chat::task_id).cloned().collect();
         let actions: Vec<Action> = dropped
             .iter()
             .filter_map(|id| self.stop_task(id).ok())
@@ -753,19 +782,24 @@ impl App {
         let badges = self.chats[MAIN_CHAT].background_badges();
         let deleted = mem::take(&mut self.deleted_tasks);
 
+        // A tool task still running belongs to a turn that is over.
+        let stays = |chat: &Chat| {
+            chat.task_id().is_some_and(|id| !dropped.contains(id))
+                && (chat.plugin.is_some() || chat.is_finished())
+        };
+        let running = running_ids(self.chats.iter().filter(|chat| stays(chat)));
         // The prune and the rebuild below read the meta.
         self.sync_subagents();
+        let usage = self.state.token_usage;
+        self.keeper
+            .save_before_cut(&mut self.state.session, &self.state.claim, usage);
         let session = self.state.session_mut();
-        truncate_to_turn(session, entry.turn_index);
+        truncate_to_turn(session, entry.turn_index, running);
         session.update_title_if_default(None);
         self.leave_run(through);
         self.queue.leave(through);
 
-        // A tool task still running belongs to a turn that is over.
-        self.reset_ui_chrome_keeping(|chat| {
-            chat.task_id().is_some_and(|id| !dropped.contains(id))
-                && (chat.plugin.is_some() || chat.is_finished())
-        });
+        self.reset_ui_chrome_keeping(stays);
         self.deleted_tasks = deleted;
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));

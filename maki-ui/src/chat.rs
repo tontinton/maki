@@ -673,6 +673,10 @@ impl Chat {
         self.finish.map(|(outcome, _)| outcome)
     }
 
+    pub(crate) fn tool_ids(&self) -> impl Iterator<Item = &str> {
+        self.messages_panel.tool_ids()
+    }
+
     /// The call this tab is a part of, see [`TaskParent::Part`].
     pub(crate) fn part_of(&self) -> Option<&Arc<str>> {
         match &self.parent {

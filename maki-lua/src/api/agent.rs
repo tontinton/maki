@@ -45,10 +45,12 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tracing::info;
 
 use crate::api::card::{Card, Painter, SessionActivity, View, owed_paints};
+use crate::api::checkpoint_file::{self, CheckpointFile};
+use crate::api::fs::make_absolute;
 use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
@@ -302,8 +304,8 @@ struct Adoption {
 impl Adoption {
     /// A session that closed has nothing left to stop. A top-level `task`
     /// shares its id with the call, whose entry is not ours to retire.
-    fn release(&self) {
-        self.call.remove_session(&self.id);
+    fn release(&self, control: &Arc<SessionControl>) {
+        self.call.remove_session(control);
         if self.call.home().is_some() && self.call.id() != self.id {
             self.registry.remove(&self.id);
         }
@@ -551,15 +553,14 @@ impl IntoLua for Progress {
 /// Usage goes live on the tool header while the run goes on (last turn's tokens
 /// plus the run's summed cost). `done_tx` tells `prompt` when the relay has seen
 /// the end of its last run. Upstream hears `Done` stamped, so a host ends the
-/// subagent's own run with its real outcome and bill, never the root's. A chat
-/// hears `Error` the same way, since nothing else would tell its task the run
-/// ended. A parent agent does not: it learns that from the tool result. A
-/// nested session's ends stay here: its events go up under this session's
-/// stamp, which is still open. Upstream hears `StreamClosed`, stamped, once the
-/// session is gone. The registry adds up every turn it sees, compactions and
-/// nested subagents too, each under the model that ran it. Nested relays hand
-/// their turns up here instead of billing them, and `Done` only repeats the
-/// run's total, so no turn gets paid twice.
+/// subagent's own run with its real outcome and bill, never the root's. It hears
+/// `Error` the same way, or a host would tell a failed run as cancelled. What
+/// stays here is in [`stays_here`], the ends of a nested session among it: its
+/// events go up under this session's stamp, which is still open. Upstream hears
+/// `StreamClosed`, stamped, once the session is gone. The registry adds up every
+/// turn it sees, compactions and nested subagents too, each under the model that
+/// ran it. Nested relays hand their turns up here instead of billing them, and
+/// `Done` only repeats the run's total, so no turn gets paid twice.
 ///
 /// A ctx session switches to the chat between two events once its call moved,
 /// so none is reordered. The parent's run is still live at the switch, so the
@@ -572,6 +573,11 @@ impl IntoLua for Progress {
 ///
 /// A nested session whose own call moved still reports through here, so it
 /// goes up under this session's stamp as it did before the move.
+///
+/// The session's own turns and tool results are its cue to save. The agent
+/// sends both just before it appends them, so a save may miss the newest
+/// round, but the next request's turn always finds it in place: a round is
+/// on disk once the model answers the request it went out with.
 async fn relay_session_events(
     mut sub_events: SessionEvents,
     mut upstream: Upstream,
@@ -579,6 +585,7 @@ async fn relay_session_events(
     done_tx: watch::Sender<(u64, SessionStats)>,
     live_sink: Option<UnboundedSender<ToolLive>>,
     feed: Option<watch::Receiver<Option<PromptFeed>>>,
+    checkpoints: Arc<CheckpointFile>,
 ) {
     let mut cost = None;
     let mut stats = SessionStats::default();
@@ -603,6 +610,9 @@ async fn relay_session_events(
         }
         match &envelope.event {
             AgentEvent::TurnComplete(turn) => {
+                if !handed_up {
+                    checkpoints.nudge();
+                }
                 add_cost(&mut cost, turn.cost);
                 if let Some(sink) = &live_sink {
                     let _ = sink.send(ToolLive::Usage(turn.usage.format_total_cost(cost)));
@@ -615,6 +625,7 @@ async fn relay_session_events(
                     registry.update(id, |e| e.info.cost = cost);
                 }
             }
+            AgentEvent::ToolResultsSubmitted { .. } if !handed_up => checkpoints.nudge(),
             AgentEvent::Done { .. } | AgentEvent::Error { .. } if !handed_up => {
                 done_tx.send_replace((envelope.run_id, stats.clone()));
             }
@@ -1121,8 +1132,9 @@ async fn dispatch_child(
 ///     session has ended.
 ///   `scope` (string?) - only without a ctx: `"task"` (default) or
 ///     `"session"`, see above.
-///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`.
-///     Requires `session_read`. Tools and permissions still come from the new session.
+///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`
+///     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
+///     permissions still come from the new session.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
@@ -1354,6 +1366,7 @@ async fn session(
     {
         let _ = sink.send(ToolLive::Task(ui_id.clone()));
     }
+    let checkpoints = Arc::new(CheckpointFile::default());
     tokio::spawn(relay_session_events(
         sub_events,
         upstream.clone(),
@@ -1361,6 +1374,7 @@ async fn session(
         done_tx,
         agent_ctx.live_sink.clone(),
         Some(subscription),
+        Arc::clone(&checkpoints),
     ));
 
     // The control owns the session's token and the map only a handle: the run
@@ -1380,9 +1394,7 @@ async fn session(
             name: name.clone(),
             control: Arc::clone(&control),
         };
-        if let Some(stub) = adoption.call.add_session(stub)
-            && let Some(home) = adoption.call.home()
-        {
+        if let Some(home) = adoption.call.add_session(stub.clone()) {
             adopt_session(&adoption.registry, home, stub);
         }
     }
@@ -1397,12 +1409,18 @@ async fn session(
         mailbox: SessionMailbox::register(MakiId::generate()),
         adoption,
         plugin: Arc::clone(&plugin),
+        checkpoints,
     });
     if let Some(session) = &agent_ctx.session_id {
         cancellation
             .mailbox
             .track_task(&cancellation.ui_id, session.id());
     }
+    // Their calls died with the session that moved them, and the model would
+    // wait for them forever.
+    cancellation
+        .mailbox
+        .restore_lost(&unsettled_receipts(history.as_slice()), history.as_slice());
     cancellation.end_mailbox_on_cancel();
     let background = match owner {
         Some((session, task, cancel)) => {
@@ -1526,6 +1544,7 @@ async fn session(
             card: None,
         })),
         cancellation,
+        perms,
     })?;
     Ok((Some(sess), None))
 }
@@ -1645,7 +1664,7 @@ lua_table! {
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
         resolve_model, system_prompt, tools, callable_tools, call_tool,
-        session(plugin, perms), list,
+        session(plugin, perms), list, load_checkpoint(perms),
     ]
 }
 
@@ -1876,6 +1895,20 @@ fn messages_since(history: &History, start: usize) -> &[Message] {
     &history.as_slice()[start.min(history.len())..]
 }
 
+fn unsettled_receipts(history: &[Message]) -> Vec<String> {
+    let settled: HashSet<&String> = history
+        .iter()
+        .filter_map(Message::settles)
+        .map(|settled| &settled.task)
+        .collect();
+    history
+        .iter()
+        .flat_map(|message| &message.receipts)
+        .filter(|id| !settled.contains(id))
+        .cloned()
+        .collect()
+}
+
 /// Hooks one `:prompt()` into [`run_turns`]. For a background session it also
 /// keeps the tab told how each run went.
 struct PromptHost<'a> {
@@ -1919,6 +1952,8 @@ struct LuaSession {
     /// Kept outside the lock, which a running prompt holds for the whole run,
     /// so `send` and `close` still reach the session.
     cancellation: Arc<SessionCancellation>,
+    /// The opening plugin's grants, since a method gets none of its own.
+    perms: PluginPermissions,
 }
 
 struct SessionCancellation {
@@ -1938,6 +1973,9 @@ struct SessionCancellation {
     adoption: Option<Adoption>,
     /// See [`SubagentInfo::plugin`].
     plugin: Arc<str>,
+    /// Out here with the rest of what the relay and `close` share, since a
+    /// running prompt holds the session lock.
+    checkpoints: Arc<CheckpointFile>,
 }
 
 impl SessionCancellation {
@@ -1956,7 +1994,7 @@ impl SessionCancellation {
         }
         self.end_mailbox();
         if let Some(adoption) = &self.adoption {
-            adoption.release();
+            adoption.release(&self.control);
         }
     }
 
@@ -1989,16 +2027,28 @@ impl Drop for SessionCancellation {
     }
 }
 
+impl LuaSession {
+    /// A task of its own, because the host can drop a handler that awaits
+    /// `:close()` on a slow disk, and the history would never reach the parent.
+    fn finish(&self) -> JoinHandle<()> {
+        let inner = Arc::clone(&self.inner);
+        let checkpoints = Arc::clone(&self.cancellation.checkpoints);
+        tokio::spawn(async move {
+            let mut state = inner.lock().await;
+            checkpoints.finish().await;
+            state.run.close();
+        })
+    }
+}
+
 impl Drop for LuaSession {
     fn drop(&mut self) {
         self.cancellation.close();
         match self.inner.try_lock() {
             Ok(mut s) => s.run.close(),
-            // Prompt still in flight: close asynchronously so history
-            // and cancel entry are never silently leaked.
+            // A prompt is still in flight, and a drop cannot wait for it.
             Err(_) => {
-                let inner = Arc::clone(&self.inner);
-                tokio::spawn(async move { inner.lock().await.run.close() });
+                self.finish();
             }
         }
     }
@@ -2324,6 +2374,37 @@ struct SessionCheckpoint(Arc<HistorySnapshot>);
 
 impl UserData for SessionCheckpoint {}
 
+/// Read a conversation a session kept with `Session:save_to()`, in this process
+/// or an earlier one, to pass as `checkpoint` to `maki.agent.session`. Requires
+/// `fs_read` and `session_read`.
+///
+/// @param path string The file given to `Session:save_to()`.
+/// @return (userdata?, string?) A checkpoint, or `(nil, err)` when the file is
+/// missing, unreadable or holds no messages.
+/// @example
+/// local saved, err = maki.agent.load_checkpoint(path)
+/// if not saved then return nil, err end
+/// local sess, open_err = maki.agent.session(ctx, { checkpoint = saved })
+/// if not sess then return nil, open_err end
+/// local _, save_err = sess:save_to(path)
+/// if save_err then maki.log.warn(save_err) end
+#[lua_fn]
+async fn load_checkpoint(
+    lua: Lua,
+    #[ctx] perms: PluginPermissions,
+    path: String,
+) -> LuaResult<Pair<SessionCheckpoint>> {
+    require(&lua, &perms, Permission::FsRead)?;
+    require(&lua, &perms, Permission::SessionRead)?;
+    let path = try_pair!(make_absolute(&path));
+    let read = spawn_blocking(move || checkpoint_file::load(&path))
+        .await
+        .map_err(mlua::Error::external)?;
+    Ok(pair(
+        read.map(|snapshot| SessionCheckpoint(Arc::new(snapshot))),
+    ))
+}
+
 /// Keep an in-memory copy of the conversation to continue after `:close()`.
 /// Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
 /// messages and their request prefix, not the running agent or its tools.
@@ -2337,6 +2418,46 @@ fn checkpoint(_lua: &Lua, this: &LuaSession) -> LuaResult<Option<SessionCheckpoi
         && control.activity() == Activity::Idle
         && !history.messages.is_empty())
     .then_some(SessionCheckpoint(history)))
+}
+
+/// Keep the conversation in a file while the session runs. The file is
+/// rewritten after every round and once more at `:close()`, so a process that
+/// dies mid-run leaves the finished rounds, except possibly the newest one.
+/// Read it back with `maki.agent.load_checkpoint`. Requires `fs_write`.
+///
+/// Call it before the first prompt. A session opened from a `checkpoint` has
+/// its messages on disk once this returns. A failed write never stops the
+/// session, and later rounds try again. A second call moves on to a new file.
+///
+/// @param path string File to write. Only this call creates its missing parent
+/// directories, so one removed later stays gone.
+/// @return (true?, string?) `true`, or nil and an error, also when the session
+/// has ended.
+/// @example
+/// local sess, err = maki.agent.session(ctx, { tools = tools })
+/// if not sess then error(err) end
+/// local _, save_err = sess:save_to(maki.fs.joinpath(dir, sess:id() .. ".json"))
+/// if save_err then maki.log.warn(save_err) end
+/// local r, prompt_err = sess:prompt("Find the bug.")
+/// sess:close()
+#[lua_fn]
+async fn save_to(
+    lua: Lua,
+    this: mlua::UserDataRef<LuaSession>,
+    path: String,
+) -> LuaResult<Pair<bool>> {
+    require(&lua, &this.perms, Permission::FsWrite)?;
+    let cancellation = Arc::clone(&this.cancellation);
+    drop(this);
+    if let Some(reason) = cancellation.control.ended() {
+        return Ok(err_pair(reason));
+    }
+    let path = try_pair!(make_absolute(&path));
+    let saved = cancellation
+        .checkpoints
+        .keep(path, Arc::clone(cancellation.control.transcript()))
+        .await;
+    Ok(pair(saved.map(|()| true)))
 }
 
 /// Close the session and flush its history back to the parent agent. Calling
@@ -2369,10 +2490,9 @@ async fn close(
         this.cancellation.control.report(result);
     }
     this.cancellation.close();
-    let inner = Arc::clone(&this.inner);
+    let finished = this.finish();
     drop(this);
-    inner.lock().await.run.close();
-    Ok(())
+    finished.await.map_err(mlua::Error::external)
 }
 
 /// The task id of this session. A session opened by chat session id goes by
@@ -2396,7 +2516,7 @@ lua_class! {
     /// Always call `:close()` when you are done, on error paths too. The
     /// garbage collector is a fallback that may never run while the VM sits
     /// idle, so a session you only drop can stay open for the rest of the run.
-    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, close, id]
+    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, save_to, close, id]
 }
 
 /// Weak Lua ref avoids a reference cycle when the session is stored in userdata.
@@ -2436,6 +2556,7 @@ mod tests {
     use std::iter;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, channel};
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::time::timeout;
@@ -2453,6 +2574,7 @@ mod tests {
     const TOOL_OUTPUT: &str = "auth lives in src/auth.rs";
     const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
     const CLOSE_SESSION: &str = "function(sess) sess:close() end";
+    const CHECKPOINT_FILE: &str = "toolu_1.json";
     const THINKING_BUDGET: u32 = 2048;
     const CALL_ID: &str = "toolu_call";
     const CALL_TOOL: &str = "task";
@@ -2651,6 +2773,51 @@ mod tests {
             .control
             .result();
         assert_eq!(reported, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn a_close_dropped_mid_wait_still_hands_the_history_upstream() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(CHECKPOINT_FILE).display().to_string();
+        let lua = Lua::new();
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, RUN_ID);
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(PARENT_ID));
+        let sess = native_session(&lua, &ctx).await;
+        let (saved, error) = save_to(lua.clone(), sess.borrow().unwrap(), path.clone())
+            .await
+            .unwrap();
+        assert_eq!(saved, Some(true), "{error:?}");
+
+        drop(close(lua.clone(), sess.borrow().unwrap(), None).now_or_never());
+        timeout(SESSION_TIMEOUT, async {
+            while !matches!(
+                events.recv().await.unwrap().event,
+                AgentEvent::SubagentHistory { .. }
+            ) {}
+        })
+        .await
+        .expect("the dropped close left the history behind");
+
+        let (saved, error) = save_to(lua.clone(), sess.borrow().unwrap(), path)
+            .await
+            .unwrap();
+        assert_eq!(saved, None);
+        assert_eq!(error, Some(EndReason::Closed.to_string()));
+    }
+
+    #[test]
+    fn only_receipts_nothing_settled_count_as_unsettled() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(CALL_ID);
+        mailbox.settle(CALL_ID, Some(moved_call_notice(false)));
+        let mut history = vec![Message {
+            receipts: vec![CALL_ID.into(), MOVED_CALL_ID.into()],
+            ..Default::default()
+        }];
+        history.extend(mailbox.drain());
+
+        assert_eq!(unsettled_receipts(&history), [MOVED_CALL_ID]);
     }
 
     #[test_case(false ; "close_during_prompt")]
@@ -3342,6 +3509,7 @@ mod tests {
             watch::channel((0, SessionStats::default())).0,
             None,
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3371,6 +3539,7 @@ mod tests {
             watch::channel((0, SessionStats::default())).0,
             None,
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3396,6 +3565,7 @@ mod tests {
             done_tx,
             Some(live_tx),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3451,7 +3621,16 @@ mod tests {
         }
         drop(guard);
 
-        relay_session_events(sub_events, upstream, subagent_info(), done_tx, None, None).await;
+        relay_session_events(
+            sub_events,
+            upstream,
+            subagent_info(),
+            done_tx,
+            None,
+            None,
+            Arc::default(),
+        )
+        .await;
 
         assert_eq!(done_rx.borrow().0, 0);
         let forwarded = iter::from_fn(|| parent_rx.try_recv().ok())
@@ -3579,7 +3758,16 @@ mod tests {
         drop(guard);
         let (done_tx, done_rx) = watch::channel((0, SessionStats::default()));
 
-        relay_session_events(outer_events, outer, subagent_info(), done_tx, None, None).await;
+        relay_session_events(
+            outer_events,
+            outer,
+            subagent_info(),
+            done_tx,
+            None,
+            None,
+            Arc::default(),
+        )
+        .await;
 
         assert_eq!(done_rx.borrow().0, 0);
         event_names(&task_events(&mut host_rx))
@@ -3619,6 +3807,7 @@ mod tests {
             done_tx,
             None,
             None,
+            Arc::default(),
         )
         .await;
 
@@ -3674,7 +3863,15 @@ mod tests {
 
         let ((before, _trigger), ()) = futures::future::join(
             moving,
-            relay_session_events(sub_events, upstream, subagent_info(), done_tx, None, None),
+            relay_session_events(
+                sub_events,
+                upstream,
+                subagent_info(),
+                done_tx,
+                None,
+                None,
+                Arc::default(),
+            ),
         )
         .await;
 
@@ -3707,7 +3904,16 @@ mod tests {
         let (done_tx, done_rx) = watch::channel((0, SessionStats::default()));
         let (upstream, mut host_rx) = chat_upstream(true);
 
-        relay_session_events(sub_events, upstream, subagent_info(), done_tx, None, None).await;
+        relay_session_events(
+            sub_events,
+            upstream,
+            subagent_info(),
+            done_tx,
+            None,
+            None,
+            Arc::default(),
+        )
+        .await;
 
         assert_eq!(done_rx.borrow().0, RUN_ID);
         let events = task_events(&mut host_rx);
@@ -3732,7 +3938,16 @@ mod tests {
         let (done_tx, done_rx) = watch::channel((0, SessionStats::default()));
         let (upstream, mut parent_rx) = parent_upstream();
 
-        relay_session_events(sub_events, upstream, subagent_info(), done_tx, None, None).await;
+        relay_session_events(
+            sub_events,
+            upstream,
+            subagent_info(),
+            done_tx,
+            None,
+            None,
+            Arc::default(),
+        )
+        .await;
 
         assert_eq!(done_rx.borrow().0, RUN_ID);
         assert_eq!(event_names(&task_events(&mut parent_rx)), ["stream_closed"]);
@@ -3823,6 +4038,7 @@ mod tests {
                 }))
                 .1
             }),
+            Arc::default(),
         )
         .await;
 
@@ -4038,6 +4254,7 @@ mod tests {
             done_tx,
             None,
             Some(subscription),
+            Arc::default(),
         )
         .await;
         let seen = lua.create_table().unwrap();
@@ -4414,9 +4631,9 @@ mod tests {
     /// The runtime's move commit, minus the call's own entry.
     fn move_call(lua: &Lua, call: &CallScope, chat: MakiId) -> MovedTrigger {
         let home = home(chat, CALL_ID);
-        let trigger = call.move_to(home.clone()).unwrap();
+        let (claim, trigger) = call.claim_move().unwrap();
         let registry = BackgroundTasks::of(lua);
-        for stub in call.take_sessions() {
+        for stub in claim.land(home.clone()) {
             adopt_session(&registry, &home, stub);
         }
         trigger
@@ -4555,6 +4772,35 @@ mod tests {
         assert!(registry.list(chat).is_empty());
         let (_, error) = send(&lua, &sess.borrow().unwrap(), NUDGE.into(), None).unwrap();
         assert_eq!(error, Some(EndReason::Stopped(Cutter::User).to_string()));
+    }
+
+    /// A host stops the call by its id alone, and each session under it has to
+    /// hear who it was, whenever it opened.
+    #[test_case(None ; "of_a_call_that_never_moved")]
+    #[test_case(Some(Opened::BeforeTheMove) ; "opened_before_the_move")]
+    #[test_case(Some(Opened::AfterTheMove) ; "opened_after_the_move")]
+    #[tokio::test]
+    async fn a_stop_of_the_call_reaches_the_sessions_under_it(opened: Option<Opened>) {
+        let lua = Lua::new();
+        let (chat, mailbox, _seed) = live_chat();
+        let (_run_trigger, run) = CancelToken::new();
+        let (ctx, call) = call_ctx(&run, None);
+        let _hold = mailbox.hold_call(&call);
+        let (sess, _call_trigger) = match opened {
+            None => (native_session(&lua, &ctx).await, None),
+            Some(opened) => {
+                let (sess, trigger) = open_under_moved_call(&lua, &ctx, &call, chat, opened).await;
+                (sess, Some(trigger))
+            }
+        };
+
+        assert!(mailbox.cancel_call(CALL_ID));
+
+        let ended = sess.borrow::<LuaSession>().unwrap();
+        let ended = ended.cancellation.control.ended();
+        assert_eq!(ended, Some(EndReason::Stopped(Cutter::User)));
+        assert!(call.cancel().is_cancelled());
+        assert!(!mailbox.cancel_call(CALL_ID));
     }
 
     /// A top-level `task` shares its id with the call, so the call's entry

@@ -27,6 +27,7 @@ use maki_server::clock::{epoch_ms, now_ms};
 use maki_server::projection::{Child, Input, Projected, Projection};
 use maki_storage::id::MakiId;
 
+use super::session::running_ids;
 use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, RESTORE_RUN_ID};
 #[cfg(test)]
 use crate::agent::Told;
@@ -333,6 +334,9 @@ impl App {
         if is_root {
             self.least_run = self.least_run.max(envelope.run_id);
             end = self.tapped.end_of_run(&envelope.event);
+            if matches!(envelope.event, AgentEvent::HistoryReplaced { .. }) {
+                self.outlived.extend(running_ids(&self.chats));
+            }
         }
         let is_followed = self.records(&envelope);
         if is_followed {

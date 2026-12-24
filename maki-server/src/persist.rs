@@ -4,8 +4,10 @@
 //! [`StorageWriter`] is a coalescing write-behind cache with incremental
 //! JSONL persistence. The host posts session snapshots keyed by session id;
 //! the writer task drains the newest snapshot of every session per wake and
-//! performs O(delta) appends. Deletes travel through the same per-session
-//! slot as saves, so whichever the host asked for last is what reaches disk.
+//! performs O(delta) appends. The ones from right before a cut are written
+//! first, or the archive would miss what only they have. Deletes travel
+//! through the same per-session slot as saves, so whichever the host asked for
+//! last is what reaches disk.
 //!
 //! Every entry carries the claim it is written under, and the writer holds
 //! none of its own. A session stays locked exactly while its owner has it open
@@ -43,7 +45,10 @@ use maki_agent::{AgentEvent, Envelope, HistorySnapshot, SessionMailbox};
 use maki_config::{Effect, PermissionRule};
 use maki_providers::TokenUsage;
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SessionClaim, SessionError, SessionMeta, StoredEffect, StoredRule};
+use maki_storage::sessions::{
+    SessionClaim, SessionError, SessionMeta, StoredEffect, StoredRule, StoredSubagent,
+    has_same_head,
+};
 use maki_storage::{StateDir, StorageError, blocking};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -75,7 +80,44 @@ type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
 
 type Job = Box<dyn FnOnce(&StateDir) + Send>;
 
-type Save = (Arc<StoredSession>, SessionClaim);
+/// What the disk has yet to get of a session.
+struct Save {
+    /// The snapshots from right before a cut, oldest first. A cut parks the log
+    /// it finds, so what only these have must be in there by then.
+    before: Vec<Arc<StoredSession>>,
+    session: Arc<StoredSession>,
+    claim: SessionClaim,
+}
+
+impl Save {
+    fn new(session: Arc<StoredSession>, claim: SessionClaim) -> Self {
+        Self {
+            before: Vec::new(),
+            session,
+            claim,
+        }
+    }
+
+    /// Takes the place of `older`, which the disk never got.
+    fn follow(&mut self, older: Self) {
+        let next = self.before.first().unwrap_or(&self.session);
+        let is_cut = next.has_dropped_since(&older.session);
+        let older = older
+            .before
+            .into_iter()
+            .chain(is_cut.then_some(older.session));
+        self.before.splice(..0, older);
+    }
+
+    /// What landed does not go out again if the rest fails.
+    fn persist(&mut self) -> Result<(), SessionError> {
+        while let Some(oldest) = self.before.first() {
+            self.claim.persist_before_cut(&**oldest)?;
+            self.before.remove(0);
+        }
+        self.claim.persist(&*self.session)
+    }
+}
 
 enum Wake {
     /// Something is to go at once.
@@ -214,14 +256,14 @@ impl StorageWriter {
 
     /// Writes the session at once.
     pub fn send(&self, session: Arc<StoredSession>, claim: SessionClaim) {
-        self.save((session, claim), Wake::Write);
+        self.save(Save::new(session, claim), Wake::Write);
     }
 
     /// Writes the session once the disk had its rest from the last flush, or
     /// with the first flush before that. For a caller that comes back often, so
     /// a slow disk is not kept busy.
     pub fn offer(&self, session: Arc<StoredSession>, claim: SessionClaim) {
-        self.save((session, claim), Wake::Offer);
+        self.save(Save::new(session, claim), Wake::Offer);
     }
 
     /// Writes at once what [`Self::offer`] left waiting.
@@ -229,11 +271,14 @@ impl StorageWriter {
         let _ = self.wake.send(Wake::Write);
     }
 
-    fn save(&self, save: Save, wake: Wake) {
-        let id = save.0.id;
+    fn save(&self, mut save: Save, wake: Wake) {
+        let id = save.session.id;
         {
             let mut queue = lock(&self.queue);
-            queue.failed.remove(&id);
+            let failed = queue.failed.remove(&id).map(Entry::Save);
+            if let Some(Entry::Save(older)) = queue.pending.remove(&id).or(failed) {
+                save.follow(older);
+            }
             queue.pending.insert(id, Entry::Save(save));
         }
         let _ = self.wake.send(wake);
@@ -412,26 +457,26 @@ impl Writer {
         }
     }
 
-    fn save(&mut self, queue: &Mutex<Queue>, id: MakiId, save: Save) {
+    fn save(&mut self, queue: &Mutex<Queue>, id: MakiId, mut save: Save) {
         let started = time::Instant::now();
         #[cfg(test)]
         tests::wait_while_held(id);
-        let (session, claim) = &save;
-        let result = claim.persist(&**session);
+        let result = save.persist();
         self.wrote += started.elapsed();
         {
             let mut queue = lock(queue);
             let queue = &mut *queue;
             queue.writing.remove(&id);
             // `checkpoint` never resends an unchanged revision, so a dropped
-            // snapshot would miss disk for good. A newer op wins, and the
-            // shutdown flush is the last retry. The claim stays queued with it,
-            // so the session stays locked while a write is owed.
+            // snapshot would miss disk for good. A newer op wins, but for what
+            // only a cut took out of it, and the shutdown flush is the last
+            // retry. The claim stays queued with it, so the session stays
+            // locked while a write is owed.
             match (&result, queue.pending.get_mut(&id)) {
                 (Ok(()), _) => {
                     queue.told.remove(&id);
                 }
-                (Err(_), Some(Entry::Save(_))) => {}
+                (Err(_), Some(Entry::Save(newer))) => newer.follow(save),
                 (Err(_), Some(Entry::Delete(delete))) => {
                     delete.replaced.get_or_insert(save);
                 }
@@ -475,11 +520,11 @@ impl Writer {
     ) -> Result<(), SessionError> {
         let claim = match (claim, replaced) {
             (Some(claim), _) => claim.clone(),
-            (None, Some((_, claim))) if claim.is_shared() => {
+            (None, Some(save)) if save.claim.is_shared() => {
                 let owner = Some(process::id());
                 return Err(SessionError::Busy { id, owner });
             }
-            (None, Some((_, claim))) => claim.clone(),
+            (None, Some(save)) => save.claim.clone(),
             (None, None) => SessionClaim::acquire(id, &self.dir)?,
         };
         match StoredSession::delete(&claim, &self.dir) {
@@ -513,17 +558,71 @@ pub fn session_has_content(session: &StoredSession) -> bool {
 }
 
 /// Takes the calls a cut dropped out of `session`, with all that hung off them:
-/// their state, their subagents, and the answers they were still owed.
-pub(crate) fn remove_calls(session: &mut StoredSession, gone: &HashSet<String>) {
-    // The prune spares what a plugin opened, under a call that went too.
-    for id in gone {
-        session.remove_subagent(id, tool_use_ids);
-    }
+/// their state, their subagents, and the answers they were still owed. `roots`
+/// stay, see [`unnamed_tasks`].
+pub(crate) fn remove_calls(
+    session: &mut StoredSession,
+    gone: &HashSet<String>,
+    roots: Vec<String>,
+) {
     session
         .meta
         .pending_background
         .retain(|id| !gone.contains(id));
-    session.prune_orphans(tool_use_ids);
+    session.prune_orphans(roots, tool_use_ids);
+}
+
+/// The stored tasks whose call neither the chat nor a stored transcript names,
+/// for a cut to keep. A plugin runs one beside the chat, a compaction took the
+/// call of another while it ran, and an older build stored a nested one without
+/// its owner, which nobody can tell any more.
+///
+/// Ask before the cut: a task whose call it takes is named until then, or in
+/// `gone` if the session has not heard of the call. `plugin` is no help, since a
+/// host stores it for every subagent.
+pub fn unnamed_tasks(session: &StoredSession, gone: &HashSet<String>) -> Vec<String> {
+    let transcripts = session.subagent_messages().values();
+    let messages = session.messages().iter();
+    let named: HashSet<String> = messages
+        .chain(transcripts.flat_map(|transcript| transcript.iter()))
+        .flat_map(tool_use_ids)
+        .collect();
+    let is_named = |task: &StoredSubagent| {
+        let call = task.parent_call.as_ref().unwrap_or(&task.tool_use_id);
+        named.contains(call) || gone.contains(call)
+    };
+    let tasks = session.subagents().iter();
+    tasks
+        .filter(|task| !is_named(task))
+        .map(|task| task.tool_use_id.clone())
+        .collect()
+}
+
+/// The [`unnamed_tasks`] to spare as `session` adopts `next`. None for one that
+/// only grew, which prunes nothing. A mirror can show a cut before its owner heard
+/// of it, and adopting that spares them all, as the cut does. A compaction takes
+/// what a plugin finished beside the chat, but no task that may still be in it.
+fn spared_tasks(
+    session: &StoredSession,
+    next: &HistorySnapshot,
+    gone: &HashSet<String>,
+) -> Vec<String> {
+    if Arc::ptr_eq(session.shared_messages(), &next.messages) {
+        return Vec::new();
+    }
+    let (held, next) = (session.messages(), &next.messages);
+    let is_compacted = !has_same_head(held, next);
+    if !is_compacted && next.len() >= held.len() {
+        return Vec::new();
+    }
+    let mut spared = unnamed_tasks(session, gone);
+    if is_compacted {
+        let tasks = session.subagents().iter();
+        let ownerless = tasks.filter(|task| task.plugin.is_none() && task.parent_call.is_none());
+        let ownerless: HashSet<&String> = ownerless.map(|task| &task.tool_use_id).collect();
+        spared.retain(|id| ownerless.contains(id));
+    }
+    spared
 }
 
 /// Stores a session no owner keeps open. The write lands before this
@@ -618,6 +717,8 @@ struct Handed {
     /// The keeper held this revision back, so its write is owed even if the
     /// loop adds nothing.
     unsent: bool,
+    /// What ran at that checkpoint, see [`SessionKeeper::checkpoint`].
+    running: Vec<String>,
 }
 
 impl HostFacts {
@@ -703,6 +804,7 @@ impl HostFacts {
             claim,
             writer,
             unsent,
+            mut running,
         }) = handed
         else {
             return;
@@ -714,7 +816,15 @@ impl HostFacts {
             let mut meta = session.meta.clone();
             self.stamp(&mut meta);
             let (usage, revision) = (session.token_usage, session.revision());
-            StoredSession::checkpoint(&mut session, Some(transcript), meta, usage, tool_use_ids);
+            running.extend(spared_tasks(&session, transcript, &HashSet::new()));
+            StoredSession::checkpoint(
+                &mut session,
+                Some(transcript),
+                meta,
+                usage,
+                tool_use_ids,
+                || running,
+            );
             if let Some(stopped) = lock(&self.stopped).as_mut() {
                 stopped.settled = Some(Arc::clone(&session));
             }
@@ -828,6 +938,10 @@ impl SessionKeeper {
     /// bump, and `checkpoint` never resends a revision it already sent. Once
     /// the host is stopping the loop, it gets each checkpoint to finish, see
     /// [`HostFacts::settle`].
+    ///
+    /// `running` names the tasks at work and the calls they made, whose state a
+    /// compaction must spare: their transcripts are not stored yet.
+    #[allow(clippy::too_many_arguments)]
     pub fn checkpoint(
         &mut self,
         session: &mut Arc<StoredSession>,
@@ -836,11 +950,19 @@ impl SessionKeeper {
         mut meta: SessionMeta,
         usage: TokenUsage,
         soft_delay: Duration,
+        running: impl Fn() -> Vec<String>,
     ) {
         if let Some(host) = &self.host {
             host.stamp(&mut meta);
         }
-        StoredSession::checkpoint(session, transcript, meta, usage, tool_use_ids);
+        if transcript.is_some_and(|next| session.loses_turns_to(next)) {
+            self.save_before_cut(session, claim, usage);
+        }
+        let spared = transcript.map(|next| spared_tasks(session, next, &HashSet::new()));
+        let spared = spared.unwrap_or_default();
+        StoredSession::checkpoint(session, transcript, meta, usage, tool_use_ids, || {
+            [running(), spared].concat()
+        });
         self.write(session, claim, soft_delay);
         if let Some(host) = &self.host {
             let unsent = self
@@ -852,8 +974,22 @@ impl SessionKeeper {
                 claim: claim.clone(),
                 writer: Arc::downgrade(&self.writer),
                 unsent,
+                running: running(),
             });
         }
+    }
+
+    /// For right before `session` loses turns. What came since the last
+    /// checkpoint may go with them, and the archive has only what was written.
+    pub fn save_before_cut(
+        &mut self,
+        session: &mut Arc<StoredSession>,
+        claim: &SessionClaim,
+        usage: TokenUsage,
+    ) {
+        let meta = session.meta.clone();
+        StoredSession::checkpoint(session, None, meta, usage, tool_use_ids, Vec::new);
+        self.write(session, claim, Duration::ZERO);
     }
 
     fn write(&mut self, session: &Arc<StoredSession>, claim: &SessionClaim, soft_delay: Duration) {
@@ -936,9 +1072,10 @@ mod tests {
 
     use futures::FutureExt;
     use maki_agent::ToolOutput;
-    use maki_providers::Message;
+    use maki_providers::{ContentBlock, Message, Role};
     use maki_storage::model::{persist_model, push_recent, read_model, read_recents};
-    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
+    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -956,6 +1093,9 @@ mod tests {
     const RESUMED_MSG: &str = "resumed";
     const TOOL_ID: &str = "tool-1";
     const TOOL_TEXT: &str = "tool output";
+    const BESIDE: &str = "session-monitor";
+    const BESIDE_CALL: &str = "tool-0";
+    const GONE_CALL: &str = "tool-2";
     const TITLE: &str = "renamed after reload";
     const OWED_WRITE_HOLDS: &str = "a session with a write still owed must stay claimed";
     const LANDED_RELEASES: &str = "a session let go is free once its last snapshot landed";
@@ -967,6 +1107,14 @@ mod tests {
     const QUEUE_KEPT: &str = "a message queued when the host stopped must reach disk";
     const KEEPER_LET_GO: &str = "a dropped keeper holds no writer reference";
     const STALE_MEASURE: &str = "only this runtime's runs measure its transcript";
+    pub(super) const NOT_ARCHIVED: &str = "what a cut drops must be in the archive";
+    /// An unknown block in a message, and an unknown record.
+    const NEWER_RECORDS: &str = concat!(
+        r#"{"t":"msg","d":{"role":"user","content":[{"type":"hologram","payload":[1]}]}}"#,
+        "\n",
+        r#"{"t":"hologram","d":{"payload":[2]}}"#,
+        "\n",
+    );
     const NOT_WIPED: &str = "an empty history must not replace the transcript it came from";
     const LAST_WORDS: &str = "what the loop added while it stopped must reach disk";
     const SETTLE_WAITS: &str = "settle returns only once its write landed";
@@ -983,7 +1131,7 @@ mod tests {
     const BOTH_ANSWERED: &str = "each caller of a delete must hear how it went";
     const SAVE_LOST: &str = "only a delete that went through may drop a save";
     const RUNS_FROM: u64 = 3;
-    const SLOW_FLUSH: Duration = Duration::from_secs(1);
+    pub(super) const SLOW_FLUSH: Duration = Duration::from_secs(1);
     const HUNG_FLUSH: Duration = Duration::from_secs(3_600);
     const A_MOMENT: Duration = Duration::from_millis(1);
     const LONG_OUTAGE: Duration = Duration::from_secs(600);
@@ -1057,6 +1205,7 @@ mod tests {
             meta,
             usage,
             Duration::ZERO,
+            Vec::new,
         );
     }
 
@@ -1090,7 +1239,7 @@ mod tests {
 
     /// A disk that takes `held` for a write, by the paused clock. Returns once it
     /// is done.
-    async fn stall(writer: &StorageWriter, dir: &StateDir, held: Duration) {
+    pub(super) async fn stall(writer: &StorageWriter, dir: &StateDir, held: Duration) {
         let (_, release) = hold(writer, dir).await;
         time::advance(held).await;
         drop(release);
@@ -1740,6 +1889,7 @@ mod tests {
             SessionMeta::default(),
             TokenUsage::default(),
             Duration::ZERO,
+            Vec::new,
         );
         drop(keeper);
         drain(Arc::into_inner(writer).expect(KEEPER_LET_GO)).await;
@@ -1773,6 +1923,7 @@ mod tests {
             SessionMeta::default(),
             TokenUsage::default(),
             Duration::ZERO,
+            Vec::new,
         );
         drop(keeper);
         let stopped = HistorySnapshot::new(vec![user_message(0), user_message(1)]);
@@ -1793,6 +1944,182 @@ mod tests {
             message_texts(&saved),
             "{SETTLED_ADOPTED}"
         );
+    }
+
+    /// The loop's last word can be a summary, or a cut the tab left before it
+    /// heard of it, with or without a new prompt. What ran at the tab's last
+    /// checkpoint outlives all, and only a cut spares the task that ended beside
+    /// the chat.
+    #[test_case(&[1], &[TOOL_ID] ; "summarized")]
+    #[test_case(&[0], &[BESIDE_CALL, TOOL_ID] ; "cut")]
+    #[test_case(&[0, 1], &[BESIDE_CALL, TOOL_ID] ; "cut_and_prompted")]
+    #[tokio::test]
+    async fn a_session_settles_with_what_ran_at_its_last_checkpoint(left: &[usize], kept: &[&str]) {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let writer = Arc::new(writer);
+        let (mut session, claim) = fresh(&dir);
+        let id = session.id;
+        let calling = |call: &str| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(call, TOOL_ID, Value::Null)],
+            ..Message::default()
+        };
+        let output = || Arc::new(ToolOutput::Plain(TOOL_TEXT.into()));
+        for call in [TOOL_ID, BESIDE_CALL, GONE_CALL] {
+            session.insert_tool_output(call.into(), output());
+        }
+        session.set_subagent_messages(BESIDE.into(), vec![calling(BESIDE_CALL)], tool_use_ids);
+        session.set_subagents(vec![StoredSubagent {
+            tool_use_id: BESIDE.into(),
+            name: BESIDE.into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: Some(Arc::from(BESIDE)),
+            parent_call: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        }]);
+        let facts = host_facts(id, Vec::new(), 0);
+        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
+        keeper.attach(Arc::clone(&facts));
+
+        facts.withdraw_queue();
+        keeper.checkpoint(
+            &mut Arc::new(session),
+            &claim,
+            Some(&HistorySnapshot::new(vec![
+                user_message(0),
+                calling(GONE_CALL),
+                user_message(2),
+            ])),
+            SessionMeta::default(),
+            TokenUsage::default(),
+            Duration::ZERO,
+            || vec![TOOL_ID.to_owned()],
+        );
+        let left = left.iter().copied().map(user_message).collect();
+        facts.settle(&HistorySnapshot::new(left)).await;
+
+        let saved = StoredSession::load(id, &dir).unwrap();
+        let mut outputs: Vec<&String> = saved.tool_outputs().keys().collect();
+        outputs.sort_unstable();
+        assert_eq!(outputs, kept);
+    }
+
+    /// A frame can block for long, and then one checkpoint gets both what a task
+    /// left and the summary that dropped it.
+    #[tokio::test]
+    async fn a_tab_archives_what_came_with_the_summary_that_drops_it() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let writer = Arc::new(writer);
+        let (session, claim) = fresh(&dir);
+        let id = session.id;
+        let mut session = Arc::new(session);
+        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
+        let turn = HistorySnapshot::new(vec![user_message(0)]);
+        keep(&mut keeper, &mut session, &claim, &turn);
+
+        let output = Arc::new(ToolOutput::Plain(TOOL_TEXT.into()));
+        Arc::make_mut(&mut session).insert_tool_output(TOOL_ID.into(), output);
+        let summary = HistorySnapshot::new(vec![user_message(1)]);
+        keep(&mut keeper, &mut session, &claim, &summary);
+        writer.flush().await;
+
+        let live = StoredSession::load(id, &dir).unwrap();
+        assert!(live.tool_outputs().is_empty());
+        let [window] = StoredSession::archive_windows(id, &dir)[..] else {
+            panic!("{NOT_ARCHIVED}");
+        };
+        let archived = StoredSession::archive(id, window.seq, &dir).unwrap();
+        let archived = archived.expect(NOT_ARCHIVED);
+        assert!(
+            archived.tool_outputs().contains_key(TOOL_ID),
+            "{NOT_ARCHIVED}"
+        );
+    }
+
+    /// What only a newer build can read is lost with the first rewrite, so the
+    /// archive takes the file before that, and only once if it has all there is.
+    #[test_case(false, true ; "a_summary")]
+    #[test_case(false, false ; "a_rewind")]
+    #[test_case(true, true ; "a_summary_after_a_new_turn")]
+    #[test_case(true, false ; "a_rewind_after_a_new_turn")]
+    #[tokio::test]
+    async fn a_first_cut_archives_the_file_as_it_was_found(has_more: bool, is_summary: bool) {
+        let (_tmp, dir) = state_dir();
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        claim.persist(&*session).unwrap();
+        drop(claim);
+        let log = sessions_dir(&dir).join(format!("{id}.jsonl"));
+        let mut found = std::fs::read_to_string(&log).unwrap();
+        found.push_str(NEWER_RECORDS);
+        std::fs::write(&log, &found).unwrap();
+
+        let (session, claim) = StoredSession::claim_and_load(id, &dir).unwrap();
+        assert_eq!(session.messages().len(), 2);
+        let mut session = Arc::new(session);
+        let (writer, _warn_rx) = writer(&dir);
+        let writer = Arc::new(writer);
+        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
+        if has_more {
+            Arc::make_mut(&mut session).push_message(user_message(2));
+        }
+        if is_summary {
+            let summary = HistorySnapshot::new(vec![user_message(3)]);
+            keep(&mut keeper, &mut session, &claim, &summary);
+        } else {
+            keeper.save_before_cut(&mut session, &claim, TokenUsage::default());
+            Arc::make_mut(&mut session).truncate_messages(1);
+            writer.send(session, claim);
+        }
+        writer.flush().await;
+
+        assert_eq!(StoredSession::load(id, &dir).unwrap().messages().len(), 1);
+        let archive = sessions_dir(&dir).join(ARCHIVE_DIR).join(id.to_string());
+        let windows = StoredSession::archive_windows(id, &dir);
+        assert_eq!(windows.len(), 1 + usize::from(has_more));
+        let first = archive.join(format!("{}.jsonl", windows[0].seq));
+        assert_eq!(std::fs::read_to_string(first).unwrap(), found);
+        if has_more {
+            let last = StoredSession::archive(id, windows[1].seq, &dir).unwrap();
+            let last = last.expect(NOT_ARCHIVED);
+            assert_eq!(message_texts(&last)[2], msg_text(2), "{NOT_ARCHIVED}");
+        }
+    }
+
+    /// A disk that fails has the same to catch up on, in the same order.
+    #[tokio::test]
+    async fn a_failed_write_keeps_what_only_it_has() {
+        let (_tmp, dir) = state_dir();
+        let (writer, mut warn_rx) = writer(&dir);
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        let blocker = block_log(&dir, id);
+        let mut session = StoredSession::clone(&session);
+        for nth in 1..4 {
+            writer.send(Arc::new(session.clone()), claim.clone());
+            writer.flush().await;
+            session.replace_messages(vec![user_message(nth)]);
+        }
+        writer.send(Arc::new(session), claim);
+        next_warning(&mut warn_rx).await;
+        std::fs::remove_dir(blocker).unwrap();
+        drain(writer).await;
+
+        let live = StoredSession::load(id, &dir).unwrap();
+        assert_eq!(message_texts(&live), [msg_text(3)]);
+        let windows = StoredSession::archive_windows(id, &dir).into_iter();
+        let archived = windows.map(|window| {
+            let window = StoredSession::archive(id, window.seq, &dir).unwrap();
+            message_texts(&window.expect(NOT_ARCHIVED))
+        });
+        let expected: Vec<_> = (0..3).map(|nth| vec![msg_text(nth)]).collect();
+        assert_eq!(archived.collect::<Vec<_>>(), expected, "{NOT_ARCHIVED}");
     }
 
     /// An empty history, like a restore repaired down to nothing, may not
@@ -1896,6 +2223,7 @@ mod tests {
             SessionMeta::default(),
             TokenUsage::default(),
             Duration::ZERO,
+            Vec::new,
         );
         if rewound {
             facts.observe(&Envelope {

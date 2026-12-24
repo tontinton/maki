@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep_until};
 use tracing::{info, warn};
 
+use super::call_ids::CallIds;
 use super::frame::{NewFrame, RunContextBuilder, new_frame};
 use super::history::{
     History, SentPrefix, UNAVAILABLE_RESULT, close_dangling_tool_calls,
@@ -41,7 +42,7 @@ use crate::{
 
 /// Used only when no `agent.compact` layer brings its own words, so they stay
 /// short and name no tool a user may have turned off.
-const FALLBACK_SYSTEM: &str = "You summarize a conversation between a user and an AI coding agent, so the agent can carry on from the summary alone.";
+const FALLBACK_SYSTEM: &str = "You summarize a conversation between a user and an AI coding agent, so the agent can carry on from the summary alone. Respond with text only. Do not call any tools. Produce the summary as your response.";
 const FALLBACK_PROMPT: &str = "Summarize the conversation so far: the goal, what was done, the current state, and the next steps. Keep file paths, names, and decisions exact.";
 pub(super) const FALLBACK_RESUME: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
 const SUMMARY_QUESTION: &str = "What did we do so far?";
@@ -73,6 +74,8 @@ const PREPARE_TEXT_MAX: usize = 4 * 1024;
 /// Overflow pruning and the empty and cut summary retries share this budget.
 const MAX_SUMMARY_ATTEMPTS: u32 = 3;
 const SHORTER_SUMMARY: &str = "\n\nYour last summary ran past its output limit. Write a shorter one and keep where the work stands now.";
+const TEXT_ONLY_SUMMARY: &str = "You called a tool. Tool calls are not allowed here. Respond with a text summary only, no tool calls.";
+const TOOL_CALL_REFUSED: &str = "Error: tool calls are not allowed in a summary request.";
 
 pub(super) const FIELD_SKIP: &str = "skip";
 const FIELD_REASON: &str = "reason";
@@ -946,6 +949,8 @@ impl Summarizer<'_> {
         );
         let mut retried_empty = false;
         let mut retried_cut = false;
+        let mut retried_called = false;
+        let mut called_tool_message: Option<Message> = None;
         let mut attempt = 0;
 
         loop {
@@ -970,6 +975,9 @@ impl Summarizer<'_> {
                         model.billed_cost(&usage, opts.fast),
                         model.list_cost(&usage, opts.fast),
                     );
+                    if answered.response.message.has_tool_calls() {
+                        called_tool_message = Some(answered.response.message.clone());
+                    }
                     match finish_compact(
                         answered,
                         model,
@@ -1010,6 +1018,48 @@ impl Summarizer<'_> {
                 SummaryFault::Empty if summary_route && can_retry && !retried_empty => {
                     retried_empty = true;
                     warn!(attempt, model = %model.id, "compaction returned no summary text, retrying");
+                }
+                SummaryFault::CalledTools if summary_route && can_retry && !retried_called => {
+                    retried_called = true;
+                    warn!(attempt, model = %model.id, "compaction summary contained a tool call, retrying with the call shown and a text-only instruction");
+                    if let Some(mut msg) = called_tool_message.take() {
+                        // Get the summary prompt text before pushing the model's
+                        // response, since last() would then be the assistant message.
+                        let prompt_text = messages
+                            .last()
+                            .and_then(|m| m.user_text())
+                            .unwrap_or_default()
+                            .to_owned();
+                        // The call came with the provider's own id, which one in
+                        // the transcript may have too.
+                        let call_ids = CallIds::default();
+                        call_ids.claim(&messages);
+                        let tool_results: Vec<ContentBlock> = msg
+                            .content
+                            .iter_mut()
+                            .filter_map(|b| match b {
+                                ContentBlock::ToolUse { id, .. } => {
+                                    *id = call_ids.take(id);
+                                    Some(ContentBlock::tool_result(
+                                        id.clone(),
+                                        TOOL_CALL_REFUSED,
+                                        true,
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        messages.push(msg);
+                        let mut content = tool_results;
+                        content.push(ContentBlock::Text {
+                            text: format!("{prompt_text}\n\n{TEXT_ONLY_SUMMARY}"),
+                        });
+                        messages.push(Message {
+                            role: Role::User,
+                            content,
+                            ..Default::default()
+                        });
+                    }
                 }
                 SummaryFault::Truncated if retries_cut => {
                     retried_cut = true;
@@ -1655,6 +1705,7 @@ mod tests {
     const OLD_RESULT: &str = "old";
     const NEW_RESULT: &str = "new result";
     const KEPT_TEXT: &str = "keep me";
+    const REPEATED_CALL: &str = "tc_1";
     /// These tests assert on the transcript and on gauge sizes relative to each
     /// other, so the baseline would only add noise.
     const NO_SYSTEM: &str = "";
@@ -2038,6 +2089,7 @@ mod tests {
         Overflow,
         Empty,
         Summary,
+        ToolCall,
     }
 
     fn scripted(reply: &Reply) -> Result<StreamResponse, AgentError> {
@@ -2060,6 +2112,25 @@ mod tests {
                 usage,
                 ..text_response(StopReason::EndTurn)
             }),
+            Reply::ToolCall => Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "Let me compact this session.".into(),
+                        },
+                        ContentBlock::tool_use(
+                            REPEATED_CALL,
+                            "compact",
+                            serde_json::json!({"instructions": "summarize"}),
+                        ),
+                    ],
+                    ..Default::default()
+                },
+                usage,
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            }),
         }
     }
 
@@ -2068,6 +2139,8 @@ mod tests {
     #[test_case(&[Reply::Empty, Reply::Summary], true ; "empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Empty, Reply::Summary], true ; "overflow_then_empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Overflow, Reply::Empty], false ; "no_retry_past_the_attempt_budget")]
+    #[test_case(&[Reply::ToolCall, Reply::Summary], true ; "tool_call_then_summary")]
+    #[test_case(&[Reply::ToolCall, Reply::ToolCall], false ; "tool_call_twice_fails")]
     #[tokio::test]
     async fn empty_summary_retry(replies: &[Reply], summarised: bool) {
         let provider = MockProvider::new(replies.iter().map(scripted).collect());
@@ -2140,6 +2213,93 @@ mod tests {
         } else {
             assert!(matches!(result, Err(AgentError::EmptySummary)));
         }
+        // When a tool call triggered a retry, the second request should show
+        // the model's tool call followed by error results and a correction.
+        if replies.iter().any(|r| matches!(r, Reply::ToolCall)) {
+            let requests = provider.requests.lock().unwrap();
+            if requests.len() > 1 {
+                let second = &requests[1];
+                let has_tool_call = second
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.has_tool_calls());
+                assert!(has_tool_call, "second request should include the tool call");
+                let has_tool_result = second.iter().any(|m| {
+                    m.content
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                });
+                assert!(
+                    has_tool_result,
+                    "second request should include tool results"
+                );
+                let last = second.last().unwrap();
+                assert_eq!(last.role, Role::User);
+                let text = last
+                    .content
+                    .iter()
+                    .find_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                assert!(
+                    text.ends_with(TEXT_ONLY_SUMMARY),
+                    "last message should end with TEXT_ONLY_SUMMARY"
+                );
+                assert!(
+                    !text.contains("Let me compact this session"),
+                    "last message should not contain the model's response text"
+                );
+            }
+        }
+    }
+
+    /// The transcript can hold the id the refused call comes with, since some
+    /// providers count theirs from the start in each reply.
+    #[tokio::test]
+    async fn a_refused_call_goes_back_under_an_id_of_its_own() {
+        let replies = [Reply::ToolCall, Reply::Summary];
+        let provider = MockProvider::new(replies.iter().map(scripted).collect());
+        let answered = Message {
+            content: vec![tool_result(REPEATED_CALL)],
+            ..Message::default()
+        };
+        let mut history = History::new(vec![
+            Message::user(KEPT_TEXT.into()),
+            tool_use(REPEATED_CALL),
+            answered,
+        ]);
+
+        summarize(
+            &provider,
+            &mut history,
+            &mut ContextGauge::default(),
+            &AgentConfig::default(),
+            None,
+            &CancelToken::none(),
+        )
+        .await
+        .unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        let retry = requests[1].iter();
+        let calls: Vec<&str> = retry
+            .clone()
+            .flat_map(|m| m.tool_uses().map(|(id, ..)| id))
+            .collect();
+        let results: Vec<&str> = retry
+            .flat_map(|m| &m.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, results);
+        let [first, refused] = calls[..] else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(first, REPEATED_CALL);
+        assert_ne!(refused, REPEATED_CALL);
     }
 
     #[tokio::test]

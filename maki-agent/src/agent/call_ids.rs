@@ -69,7 +69,7 @@ impl CallIds {
     }
 
     /// `raw` itself unless it is used, then an id made from it.
-    fn take(&self, raw: &str) -> String {
+    pub(super) fn take(&self, raw: &str) -> String {
         let mut used = self.lock();
         let id = if used.contains(raw) {
             let id = fresh_id(raw, &used);

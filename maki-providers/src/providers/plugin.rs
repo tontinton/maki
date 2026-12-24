@@ -1466,7 +1466,6 @@ pub fn create(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, Agent
 fn codec_options(entry: &PluginEntry, protocol: Protocol) -> CodecOptions {
     let decl = &entry.decl;
     CodecOptions {
-        api_key_env: decl.api_key_env.clone().unwrap_or_default().into(),
         base_url: decl.base_url.clone().unwrap_or_default().into(),
         provider_name: decl.display_name.clone().into(),
         system_prefix: decl.system_prefix.clone(),

@@ -183,6 +183,10 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
 
+A subagent cut with the turn can go on in a later run. Its error is saved in the session with the resume id, so run Maki again with `-r <id>` or `-c` and a prompt such as `continue`. See [Resume a subagent](/docs/context/#resume-a-subagent).
+
+After SIGKILL, a crash or a second signal, the session holds the running turn up to its last save, but a subagent's call comes back without the subagent's own error and its resume id, so the model does not know the id. Put it in your prompt: it is the `task_id` of the subagent's [`task_started`](#subagents) message in `stream-json`. Only a run killed before the model's first answer leaves no session to resume.
+
 In SDK mode, an `interrupt` control request cancels every message sent before it, queued ones included. Each still gets an `error_during_execution` result, except one that joined a run, which shares that run's result.
 
 ## Running on Another Machine

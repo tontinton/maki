@@ -476,6 +476,7 @@ mod tests {
             thinking: None,
             fast: false,
             plugin: None,
+            parent_call: None,
             cost: None,
             started_at: None,
             ended_at: None,
@@ -625,6 +626,7 @@ mod tests {
             SessionMeta::default(),
             TokenUsage::default(),
             tool_use_ids,
+            Vec::new,
         );
         let stored = Arc::unwrap_or_clone(stored);
         let reopened = track_of(Resumed::stored(SessionRef::from(stored.id), stored));

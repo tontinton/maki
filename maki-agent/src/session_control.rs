@@ -180,6 +180,13 @@ impl SessionControl {
         first
     }
 
+    /// [`Self::end`] for a session that opened under work somebody had stopped.
+    /// Its token could fire before there was anyone to write down why.
+    pub(crate) fn opened_stopped(&self, by: Cutter) {
+        self.lock().ended.get_or_insert(EndReason::Stopped(by));
+        self.cancel.handle().fire();
+    }
+
     /// Durations count from here, since a host can first hear of the session
     /// as late as its first finished turn.
     pub fn opened(&self) -> Instant {

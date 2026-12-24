@@ -1852,8 +1852,9 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
-  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`.
-    Requires `session_read`. Tools and permissions still come from the new session.
+  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`
+    or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
+    permissions still come from the new session.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
@@ -1928,6 +1929,36 @@ Each entry has these fields:
 for _, s in ipairs(maki.agent.list({ session = id })) do
   print(s.plugin, s.name, s.status, os.time() - s.started_at)
 end
+```
+
+---
+
+### `maki.agent.load_checkpoint()` {#maki-agent-load_checkpoint}
+
+```lua
+maki.agent.load_checkpoint({path})
+```
+
+Read a conversation a session kept with `Session:save_to()`, in this process
+or an earlier one, to pass as `checkpoint` to `maki.agent.session`. Requires
+`fs_read` and `session_read`.
+
+**Parameters:**
+
+- `{path}` (`string`) The file given to `Session:save_to()`.
+
+**Returns:** (`userdata?`, `string?`) A checkpoint, or `(nil, err)` when the file is
+missing, unreadable or holds no messages.
+
+**Example:**
+
+```lua
+local saved, err = maki.agent.load_checkpoint(path)
+if not saved then return nil, err end
+local sess, open_err = maki.agent.session(ctx, { checkpoint = saved })
+if not sess then return nil, open_err end
+local _, save_err = sess:save_to(path)
+if save_err then maki.log.warn(save_err) end
 ```
 
 
@@ -2080,6 +2111,42 @@ Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
 messages and their request prefix, not the running agent or its tools.
 
 **Returns:** (`userdata?`) A checkpoint, or nil for an empty, active or ended session.
+
+---
+
+### `Session:save_to()` {#Session-save_to}
+
+```lua
+Session:save_to({path})
+```
+
+Keep the conversation in a file while the session runs. The file is
+rewritten after every round and once more at `:close()`, so a process that
+dies mid-run leaves the finished rounds, except possibly the newest one.
+Read it back with `maki.agent.load_checkpoint`. Requires `fs_write`.
+
+Call it before the first prompt. A session opened from a `checkpoint` has
+its messages on disk once this returns. A failed write never stops the
+session, and later rounds try again. A second call moves on to a new file.
+
+**Parameters:**
+
+- `{path}` (`string`) File to write. Only this call creates its missing parent
+  directories, so one removed later stays gone.
+
+**Returns:** (`true?`, `string?`) `true`, or nil and an error, also when the session
+has ended.
+
+**Example:**
+
+```lua
+local sess, err = maki.agent.session(ctx, { tools = tools })
+if not sess then error(err) end
+local _, save_err = sess:save_to(maki.fs.joinpath(dir, sess:id() .. ".json"))
+if save_err then maki.log.warn(save_err) end
+local r, prompt_err = sess:prompt("Find the bug.")
+sess:close()
+```
 
 ---
 
@@ -10177,11 +10244,15 @@ function Toast.show(text: unknown, opts: Opts?)
 -- with notes only the model reads: how to resume the task, and why it ran in
 -- the foreground. The line after them says why the task ended.
 ToolView.RESUME_LEAD = "After the problem clears, call task with "
+
+-- The cut may be the user's own Esc, so the model has to wait for them.
+ToolView.CUT_RESUME_LEAD = "If the user asks to continue, call task with "
 ToolView.FOREGROUND_LEAD = "[Could not start in the background ("
 
 -- A subagent someone stopped on purpose (Esc in its tab, `/tasks`,
 -- `task_stop`) did not fail, and batch draws it as stopped.
 ToolView.STOPPED_LEAD = "sub-agent stopped by "
+function ToolView.is_resume_hint(line: string): boolean
 
 -- The reason a task's reply gives, past the model's notes, and the lines
 -- that follow it.

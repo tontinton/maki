@@ -872,6 +872,15 @@ that already came.
   control, as it reaches their inbox, and says the user did it. The call a nested one runs
   under goes on. A plugin that keeps an idle session open closes it in its own time, so
   its end can come after the ack, and a second cancel until then gets `NotRunning`.
+- The host notes on a subagent's control that the user stopped it, before it cancels
+  anything, and for `Tool` on every subagent that runs under the call. A bare cancel reads
+  as a turn that was cut, and then the `task` plugin keeps its checkpoint and tells the
+  model how to resume it. `Run`, `Item`, `All` and the close of a session stay such a cancel.
+- A call holds the controls of its subagents itself. One that waits for a free slot has sent
+  no event yet, so the host could not name it. One that opens after the stop, because its
+  model took long to look up, hears of it from the call.
+- Either way the moved call of a stopped `task` ends as cancelled and wakes nobody, and a task
+  that was about to resume an older one leaves nothing of that either.
 - Only root calls are named: before decision 32 ids could repeat across sessions of the
   tree, so a child's call is reached by cancelling the child.
 - The host decides "not running" from what it can stop now, not from the fold alone, so
@@ -1691,13 +1700,14 @@ waiting for the next prompt.
 **Decision.** A host has one `Recorder` per session it owns. It takes in every agent event
 before the fold does, and after each step of the driver it hands the writer a snapshot when
 something changed. The first one goes out as soon as the disk had its rest and the next ones
-1 s apart. The end of a run and the close of a session wait for neither.
+1 s apart. The end of a run, the start of a compaction, a rewind and the close of a session
+wait for neither.
 
 After each flush the writer lets the disk rest for 10 times as long as its writes took, at
 most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest.
 
-The file has no new record, field or format version. Files of older builds load, and those
-builds open ours.
+The recorder adds no record, field or format version to the file. Files of older builds load,
+and those builds open ours.
 
 **Why.** A hosted session was saved when a run ended, so a crash lost the whole run. Nothing
 saved the tool outputs, the subagents or the cost by model, so a `-p` session looked empty in
@@ -1728,6 +1738,23 @@ a tab.
 - **One writer.** The recorder holds the session's claim. `Recorder::take` hands both back and
   seals it, and a sealed one never writes, however late it is asked. A session whose frontend
   still saves it has one that is sealed from the start.
+- **A compaction, a rewind and a fork** store no more than something still reaches: a call
+  of the transcript, one of a kept subagent, or work that still runs. A subagent is reached
+  through the call it ran under, stored as `parent_call`. A rewind and a fork also keep the
+  tasks whose call nobody knows, like the session a plugin runs beside the chat. A compaction
+  keeps of those only the ones an older build stored without that call, since it may still be
+  in the chat. The archive of the old log has the rest. Naming or repairing the messages of
+  an older file as it opens is no compaction.
+- **What a cut drops is on disk first.** The recorder hands over the session as it was right
+  before a compaction or a rewind, and no later snapshot takes the place of one the disk never
+  got, so on a slow disk the archive has those turns too. Neither the agent nor the client waits
+  for that write, so a crash in between can still take it. A file this process has only read
+  so far goes to the archive as it is, with the records only a newer build knows. A write that
+  is no cut still loses those, as it always did.
+
+  Three things never get to the archive: what a run says once a rewind was asked for, turns
+  that a plugin's summary replaces before the host read them, and what a TUI tab, which writes
+  its own file, did not see because both came within one frame.
 - **A rewind** cuts the outputs and subagents of the calls it drops, and what those calls
   still say later is not stored. The model is owed no answer to them any more. An answer it
   cuts without its receipt goes back to the mailbox. It wakes nobody, and the next run reads it

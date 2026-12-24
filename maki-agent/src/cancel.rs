@@ -19,13 +19,15 @@ struct Shared {
 }
 
 impl Shared {
+    /// Children first: whoever wakes up here may start work under a child, and
+    /// must find that one cancelled too.
     fn fire(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.event.notify_waiters();
         let children = std::mem::take(&mut *self.children());
         for child in children.iter().filter_map(Weak::upgrade) {
             child.fire();
         }
+        self.event.notify_waiters();
     }
 
     fn children(&self) -> MutexGuard<'_, Vec<Weak<Shared>>> {
@@ -305,6 +307,10 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::Context;
+
+    use futures::task::{ArcWake, waker};
     use test_case::test_case;
     use tokio::sync::oneshot;
 
@@ -320,6 +326,39 @@ mod tests {
         trigger.cancel();
         token.cancelled().await;
         assert!(token.is_cancelled());
+    }
+
+    /// Looks at a child as its parent's waiter wakes up.
+    struct Witness {
+        child: CancelToken,
+        saw_it_cancelled: AtomicBool,
+    }
+
+    impl ArcWake for Witness {
+        fn wake_by_ref(witness: &Arc<Self>) {
+            let is_cancelled = witness.child.is_cancelled();
+            witness
+                .saw_it_cancelled
+                .store(is_cancelled, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn whoever_a_cancel_wakes_finds_the_children_cancelled() {
+        let (parent_trigger, parent_token) = CancelToken::new();
+        let (_child_trigger, child) = parent_token.child();
+        let witness = Arc::new(Witness {
+            child,
+            saw_it_cancelled: AtomicBool::new(false),
+        });
+        let waker = waker(Arc::clone(&witness));
+        let mut waiting = pin!(parent_token.cancelled());
+        let polled = waiting.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+
+        parent_trigger.cancel();
+
+        assert!(witness.saw_it_cancelled.load(Ordering::Acquire));
     }
 
     #[tokio::test]

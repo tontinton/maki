@@ -349,7 +349,7 @@ exit code: Some(0)
       "view_image",
       "list"
     ],
-    "schemas": "[digest 34ab0ef79f2a2b5e]"
+    "schemas": "[digest e748ae46fc281a32]"
   },
   "model": "claude-sonnet-4-5",
   "stream": true

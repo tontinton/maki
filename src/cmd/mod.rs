@@ -7,6 +7,7 @@ mod serve;
 mod session;
 mod subcmd;
 mod tui;
+mod usage;
 
 use std::env;
 use std::path::PathBuf;
@@ -91,6 +92,35 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
                 SessionAction::Export { session_id } => session::export(&session_id, &storage)?,
                 SessionAction::Import { file } => session::import(file.as_deref(), &storage)?,
             }
+        }
+        Some(Command::Usage {
+            by,
+            global,
+            project,
+            model,
+            provider,
+            since,
+            before,
+            json,
+        }) => {
+            let storage = StateDir::resolve().context("resolve data directory")?;
+            // Pricing resolves each session's model against the registry, so
+            // plugin providers and the catalog must load first, as in `maki
+            // models`.
+            let _host = subcommand_stack(cli.no_plugins, cli.no_jit, trust_mode).await?;
+            usage::run(
+                usage::Options {
+                    period: by,
+                    global,
+                    project,
+                    model,
+                    provider,
+                    since,
+                    before,
+                    json,
+                },
+                &storage,
+            )?;
         }
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;

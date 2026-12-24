@@ -12,6 +12,7 @@
 //! around the transcript and the outputs, at most once per write.
 
 use std::collections::HashSet;
+use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -24,7 +25,7 @@ use maki_agent::{
     owe_cut_answers,
 };
 use maki_protocol::{
-    CommittedMessage, Mode, QueueItem, QueuedWork, SessionConfig, SessionView, Subagent,
+    CommittedMessage, Mode, QueueItem, QueuedWork, SessionConfig, SessionView, Subagent, ToolStatus,
 };
 use maki_providers::{Message, Model, Role, TokenUsage, add_cost, model_cost};
 use maki_storage::sessions::{
@@ -32,7 +33,10 @@ use maki_storage::sessions::{
 };
 use tokio::time::Instant;
 
-use super::{StorageWriter, lock, measured, remove_calls, rules_to_stored, session_has_content};
+use super::{
+    StorageWriter, lock, measured, remove_calls, rules_to_stored, session_has_content,
+    spared_tasks, unnamed_tasks,
+};
 
 /// The shortest gap between two writes. A crash loses no more than this, or the
 /// rest a slow disk gets if that is longer, see [`StorageWriter::offer`].
@@ -117,15 +121,49 @@ struct Record {
     /// The calls and subagents a rewind cut. What still runs of them says
     /// things that no longer belong to the session.
     cut: HashSet<String>,
+    /// What ran as the agent last replaced its transcript, until that is adopted.
+    /// It waits for a rewind on its way, and work that ends meanwhile was still
+    /// at it when a compaction took its call.
+    outlived: Vec<String>,
     /// The items a run took off the queue, until the transcript has them.
     handed: Vec<QueueItem>,
+    /// Those of a run that is over, until its transcript is adopted. A rewind on
+    /// its way holds that back.
+    left: Vec<QueueItem>,
     /// The host has queued something, so the queue as loaded is over.
     has_queued: bool,
-    /// The run ended, so what it left goes out at once.
-    run_ended: bool,
+    /// The next write waits for nothing: a run ended, or turns are about to go
+    /// or just went.
+    is_urgent: bool,
     sent: Sent,
     /// When a change held back by a gap may go.
     due: Option<Instant>,
+}
+
+/// What runs beside the transcript, for a prune to spare: each subagent at work
+/// with the calls it made, and each root call that is open or moved. The outputs
+/// of a running subagent are stored before the transcript that names them.
+fn running(told: &SessionView, cut: &HashSet<String>) -> Vec<String> {
+    let calls = told.root.calls.values().map(|state| &state.call);
+    let at_work = calls.filter(|call| {
+        call.backgrounded || matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
+    });
+    let at_work = at_work.map(|call| &call.id.0);
+    let mut running: Vec<String> = at_work.filter(|id| !cut.contains(*id)).cloned().collect();
+    for (child, subagent) in &told.subagents {
+        let opened_by = iter::once(&subagent.origin.parent_tool_call);
+        let owners = opened_by.chain(&subagent.parent_call).map(|call| &call.0);
+        if subagent.ended.is_some() || owners.clone().any(|id| cut.contains(id)) {
+            continue;
+        }
+        running.extend(owners.cloned());
+        if let Some(thread) = told.children.get(child) {
+            running.extend(thread.calls.keys().map(|call| call.0.clone()));
+            let said = thread.transcript.iter();
+            running.extend(said.flat_map(|committed| tool_use_ids(&committed.message)));
+        }
+    }
+    running
 }
 
 /// What was spent on each model that has no price yet.
@@ -176,8 +214,7 @@ impl Recorder {
         if session.token_usage != TokenUsage::default() {
             unpriced = settle_spend(Arc::make_mut(&mut session), &model);
         }
-        let (meta, usage) = (session.meta.clone(), session.token_usage);
-        StoredSession::checkpoint(&mut session, Some(&restored), meta, usage, tool_use_ids);
+        StoredSession::adopt_opened(&mut session, &restored);
         let recorder = Self(Arc::new(Mutex::new(Some(Record {
             keep,
             claim,
@@ -193,9 +230,11 @@ impl Recorder {
             ran: None,
             unborn: is_new && keep == Keep::Headless,
             cut: HashSet::new(),
+            outlived: Vec::new(),
             handed: Vec::new(),
+            left: Vec::new(),
             has_queued: false,
-            run_ended: false,
+            is_urgent: false,
             sent: Sent::of(&session, None),
             due: None,
             session,
@@ -256,7 +295,7 @@ impl Recorder {
         self.with(|record| {
             record.adopt(told, cutting);
             // What a run left while a rewind is on its way is adopted after it.
-            let paced = cutting || !mem::take(&mut record.run_ended);
+            let paced = cutting || !mem::take(&mut record.is_urgent);
             record.write(paced);
         });
     }
@@ -368,19 +407,25 @@ impl Record {
                     self.mailbox.landed(&settled.task);
                 }
             }
-            AgentEvent::HistoryReplaced { .. } => self.got_going(),
+            AgentEvent::HistoryReplaced { .. } => {
+                self.got_going();
+                self.outlived.extend(running(told, &self.cut));
+            }
+            // The turns a summary will drop are on disk before it lands.
+            AgentEvent::CompactionStarted => self.is_urgent = true,
             AgentEvent::HistoryCut { keep_through, .. } => {
                 self.cut_through(keep_through.as_deref(), told);
+                self.is_urgent = true;
             }
             // A run that failed before any model answered gives no birth.
             AgentEvent::Done { .. } => {
                 self.unborn &= self.transcript.load().messages.is_empty();
-                self.handed.clear();
-                self.run_ended = true;
+                self.left.append(&mut self.handed);
+                self.is_urgent = true;
             }
             AgentEvent::Error { .. } => {
-                self.handed.clear();
-                self.run_ended = true;
+                self.left.append(&mut self.handed);
+                self.is_urgent = true;
             }
             _ => {}
         }
@@ -409,12 +454,14 @@ impl Record {
     /// the calls that went. Those of the run the cut ended may only be in
     /// `told`, since no transcript is adopted while a cut is on its way.
     fn cut_through(&mut self, through: Option<&str>, told: &SessionView) {
+        self.offer_before_cut();
+        self.left.clear();
         let committed = |committed: &CommittedMessage, id: &str| committed.id.0 == id;
         let kept = kept_through(&told.root.transcript, through, committed);
-        let gone = told.root.transcript[kept..]
-            .iter()
-            .flat_map(|committed| tool_use_ids(&committed.message));
-        self.cut.extend(gone);
+        let (kept, gone) = told.root.transcript.split_at(kept);
+        let calls = |committed: &CommittedMessage| tool_use_ids(&committed.message);
+        let kept_calls = kept.iter().flat_map(calls);
+        self.cut.extend(gone.iter().flat_map(calls));
         let nested: Vec<String> = told
             .subagents
             .values()
@@ -430,11 +477,17 @@ impl Record {
         let messages = Arc::clone(self.session.shared_messages());
         let kept = kept_through(&messages, through, named);
         let (kept, cut) = messages.split_at(kept);
+        // The transcript stored here can be behind the one the cut leaves.
+        self.outlived.retain(|id| !self.cut.contains(id));
+        let mut roots = running(told, &self.cut);
+        roots.extend(self.outlived.iter().cloned());
+        roots.extend(kept_calls);
+        roots.extend(unnamed_tasks(&self.session, &self.cut));
         let session = Arc::make_mut(&mut self.session);
         // Another cut may be on its way, and until then nothing asks the mailbox.
         owe_cut_answers(&mut session.meta, kept, cut);
         session.truncate_messages(kept.len());
-        remove_calls(session, &self.cut);
+        remove_calls(session, &self.cut, roots);
         self.unborn |= self.keep == Keep::Headless && !session_has_content(&self.session);
     }
 
@@ -457,6 +510,7 @@ impl Record {
                 .and_then(|options| StoredThinking::parse_setting(&options.thinking).ok()),
             fast: options.is_some_and(|options| options.fast),
             plugin: subagent.plugin.as_deref().map(Arc::from),
+            parent_call: subagent.parent_call.as_ref().map(|call| call.0.clone()),
             cost: told
                 .children
                 .get(&subagent.origin.child)
@@ -518,12 +572,36 @@ impl Record {
         if self.keep == Keep::Tab {
             meta.session_rules = rules_to_stored(&self.permissions.session_rules_snapshot());
             meta.yolo = self.permissions.persisted_yolo();
+            if !cutting {
+                self.left.clear();
+            }
             self.settle_queue(&mut meta, told, &messages);
         }
+        let snapshot: Option<&HistorySnapshot<Message>> = snapshot.as_deref();
+        if snapshot.is_some_and(|next| self.session.loses_turns_to(next)) {
+            self.offer_before_cut();
+        }
+        let spared = snapshot.map(|next| {
+            let tasks = spared_tasks(&self.session, next, &self.cut);
+            [mem::take(&mut self.outlived), tasks].concat()
+        });
+        let spared = spared.unwrap_or_default();
+        let usage = self.spent();
+        let cut = &self.cut;
+        StoredSession::checkpoint(
+            &mut self.session,
+            snapshot,
+            meta,
+            usage,
+            tool_use_ids,
+            || [running(told, cut), spared].concat(),
+        );
+    }
+
+    fn spent(&self) -> TokenUsage {
         let mut usage = self.opened_usage;
         usage += self.heard.usage;
-        let snapshot: Option<&HistorySnapshot<Message>> = snapshot.as_deref();
-        StoredSession::checkpoint(&mut self.session, snapshot, meta, usage, tool_use_ids);
+        usage
     }
 
     fn owed(&self, messages: &[Message]) -> Vec<String> {
@@ -538,7 +616,8 @@ impl Record {
     /// in both or in neither. A queue the session was loaded with stays until
     /// the host queues something.
     fn settle_queue(&mut self, meta: &mut SessionMeta, told: &SessionView, messages: &[Message]) {
-        if self.handed.is_empty() && told.queue.is_empty() && !self.has_queued {
+        let holds_none = self.left.is_empty() && self.handed.is_empty();
+        if holds_none && told.queue.is_empty() && !self.has_queued {
             return;
         }
         self.has_queued = true;
@@ -549,8 +628,9 @@ impl Record {
         self.handed
             .retain(|item| !landed.contains(item.id.0.as_str()));
         meta.queued_messages = self
-            .handed
+            .left
             .iter()
+            .chain(&self.handed)
             .chain(&told.queue)
             .filter(|item| !landed.contains(item.id.0.as_str()))
             .filter_map(|item| match &item.work {
@@ -566,6 +646,15 @@ impl Record {
         if !paced && let Some(writer) = self.writer.upgrade() {
             writer.hurry();
         }
+    }
+
+    /// For right before a change that drops something: the archive has only what
+    /// was written, and the writer skips no snapshot from before a cut. The rows
+    /// by model are ahead of the bill until a checkpoint, so that comes along.
+    fn offer_before_cut(&mut self) {
+        let (meta, usage) = (self.session.meta.clone(), self.spent());
+        StoredSession::checkpoint(&mut self.session, None, meta, usage, tool_use_ids, Vec::new);
+        self.offer(false);
     }
 
     fn offer(&mut self, paced: bool) {
@@ -697,6 +786,7 @@ mod tests {
     use tokio::time::{sleep, sleep_until};
 
     use super::*;
+    use crate::persist::tests::{NOT_ARCHIVED, SLOW_FLUSH, stall};
     use crate::persist::{MAX_RETRY_DELAY, SAVE_FAILED_PREFIX, SAVE_RECOVERED};
     use crate::projection::{Child, Input, Projection};
     use crate::testing::ScriptedProvider;
@@ -722,6 +812,8 @@ mod tests {
     const INNER_CALL: &str = "toolu_inner";
     const NESTED_TASK: &str = "nested";
     const OTHER_TASK: &str = "toolu_other";
+    const RUNNING_TASK: &str = "toolu_running";
+    const RUNNING_CALL: &str = "toolu_running_inner";
     const OUTPUT: &str = "tool output";
     const HELPER: &str = "helper";
     const CONTEXT: u32 = 42_000;
@@ -750,7 +842,7 @@ mod tests {
     const CUT_CAME_BACK: &str = "what a cut call still says must not come back";
     const NOT_A_REWIND: &str = "the archive of a rewind must say so";
     const LOST_TOO_MUCH: &str = "a crash must lose no more than the gap between two writes";
-    const RUN_END_WAITS: &str = "the end of a run must not wait for the gap";
+    const CUT_OR_END_WAITS: &str = "the end of a run and a cut must not wait for the gap";
     const TAKEN_LATE: &str = "a session taken back must be on disk as it was handed over";
     const EARLIER_COST: &str = "what a session cost before it was resumed must stay in its file";
     const ONE_BILL: &str = "the bill of a session must be what its models spent";
@@ -770,6 +862,22 @@ mod tests {
 {"t":"msg","d":{"role":"assistant","content":[{"type":"text","text":"Fixed: the session cookie expired early."}],"created_at":1765000003000}}
 {"t":"meta","title":"fix the login bug","token_usage":{"input_tokens":1200,"output_tokens":300,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"updated_at":1765000003,"subagents":[{"tool_use_id":"toolu_task","name":"find the cookie","model":"anthropic/claude-haiku-4","thinking":{"kind":"off"},"cost":0.0012,"started_at":1765000001,"ended_at":1765000002}],"usage_by_spec":{"anthropic/claude-sonnet-4":{"input":1200,"output":300,"cache_creation":0,"cache_read":0,"cost":0.0081},"anthropic/claude-haiku-4":{"input":200,"output":40,"cache_creation":0,"cache_read":0,"cost":0.0012}},"mode":"build","plan_path":null,"plan_written":false,"session_rules":[{"tool":"bash","scope":"cargo test","effect":"allow"}],"context_size":18000,"input_draft":"now the tests","queued_messages":["and update the docs"],"thinking":{"kind":"adaptive"},"pending_background":["toolu_bg"]}
 "#;
+    /// The same session as 0.8.2 writes it, with a task that ran in a `batch`,
+    /// which that build ties to its call.
+    const NESTED_FIXTURE: &str = r#"{"t":"header","v":3,"id":"CNK1hV6GWoysH3KQMm5zq","model":"anthropic/claude-sonnet-4","cwd":"/home/user/project","created_at":1765000000}
+{"t":"msg","d":{"role":"user","content":[{"type":"text","text":"fix the login bug"}]}}
+{"t":"msg","d":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_read","name":"read","input":{"path":"src/auth.rs"}},{"type":"tool_use","id":"toolu_task","name":"task","input":{"prompt":"find the cookie"}},{"type":"tool_use","id":"toolu_batch","name":"batch","input":{"tool_calls":[{"tool":"task","parameters":{"prompt":"find the expiry"}}]}}],"created_at":1765000001000}}
+{"t":"msg","d":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_read","content":"fn login() {}"},{"type":"tool_result","tool_use_id":"toolu_task","content":"in src/cookie.rs"},{"type":"tool_result","tool_use_id":"toolu_batch","content":"in src/expiry.rs"}],"created_at":1765000002000}}
+{"t":"out","id":"toolu_read","d":{"Plain":{"text":"fn login() {}","state":{"rows":1}}}}
+{"t":"out","id":"toolu_grep","d":{"Plain":{"text":"src/expiry.rs:3"}}}
+{"t":"sub_msg","sub":"toolu_task","d":{"role":"user","content":[{"type":"text","text":"find the cookie"}]}}
+{"t":"sub_msg","sub":"toolu_task","d":{"role":"assistant","content":[{"type":"text","text":"in src/cookie.rs"}],"created_at":1765000001500}}
+{"t":"sub_msg","sub":"session-7Hq2mVtXb4RkPzNcYw9sLd","d":{"role":"user","content":[{"type":"text","text":"find the expiry"}]}}
+{"t":"sub_msg","sub":"session-7Hq2mVtXb4RkPzNcYw9sLd","d":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_grep","name":"grep","input":{"pattern":"expiry"}}],"created_at":1765000001600}}
+{"t":"meta","title":"fix the login bug","token_usage":{"input_tokens":900,"output_tokens":120,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"updated_at":1765000002,"mode":"build","plan_path":null,"plan_written":false,"session_rules":[],"context_size":9000,"thinking":{"kind":"adaptive"}}
+{"t":"msg","d":{"role":"assistant","content":[{"type":"text","text":"Fixed: the session cookie expired early."}],"created_at":1765000003000}}
+{"t":"meta","title":"fix the login bug","token_usage":{"input_tokens":1200,"output_tokens":300,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"updated_at":1765000003,"subagents":[{"tool_use_id":"toolu_task","name":"find the cookie","model":"anthropic/claude-haiku-4","thinking":{"kind":"off"},"cost":0.0012,"started_at":1765000001,"ended_at":1765000002},{"tool_use_id":"session-7Hq2mVtXb4RkPzNcYw9sLd","name":"find the expiry","thinking":{"kind":"off"},"parent_call":"toolu_batch","started_at":1765000001,"ended_at":1765000002}],"usage_by_spec":{"anthropic/claude-sonnet-4":{"input":1200,"output":300,"cache_creation":0,"cache_read":0,"cost":0.0081},"anthropic/claude-haiku-4":{"input":200,"output":40,"cache_creation":0,"cache_read":0,"cost":0.0012}},"mode":"build","plan_path":null,"plan_written":false,"session_rules":[{"tool":"bash","scope":"cargo test","effect":"allow"}],"context_size":18000,"input_draft":"now the tests","queued_messages":["and update the docs"],"thinking":{"kind":"adaptive"},"pending_background":["toolu_bg"]}
+"#;
     const FIXTURE_ID: &str = "CNK1hV6GWoysH3KQMm5zq";
     const FIXTURE_TITLE: &str = "fix the login bug";
     const FIXTURE_PROMPT: &str = "fix the login bug";
@@ -782,6 +890,8 @@ mod tests {
     const FIXTURE_CALL: &str = "toolu_read";
     const FIXTURE_ROWS: &str = "rows";
     const FIXTURE_TASK: &str = "toolu_task";
+    const FIXTURE_NESTED_TASK: &str = "session-7Hq2mVtXb4RkPzNcYw9sLd";
+    const FIXTURE_BATCH: &str = "toolu_batch";
     const FIXTURE_TASK_MESSAGES: usize = 2;
     const FIXTURE_TASK_COST: f64 = 0.0012;
     const FIXTURE_TASK_MODEL: &str = "anthropic/claude-haiku-4";
@@ -1031,6 +1141,17 @@ mod tests {
             self.say(done());
         }
 
+        fn last_id(&self) -> String {
+            let last = self.history.as_slice().last().unwrap();
+            last.message_id.clone().unwrap()
+        }
+
+        /// A compaction that keeps nothing but `summary`.
+        fn summarize(&mut self, summary: &str) {
+            self.history.replace(vec![Message::user(summary.into())]);
+            self.hear();
+        }
+
         fn rewind(&mut self, through: Option<&str>) {
             self.cutting = true;
             let cut = self
@@ -1075,6 +1196,15 @@ mod tests {
 
         fn load(&self) -> StoredSession {
             StoredSession::load(self.id, &self.dir).expect(BORN)
+        }
+
+        fn archived(&self) -> Vec<StoredSession> {
+            let windows = StoredSession::archive_windows(self.id, &self.dir).into_iter();
+            windows
+                .filter_map(|window| {
+                    StoredSession::archive(self.id, window.seq, &self.dir).unwrap()
+                })
+                .collect()
         }
 
         fn is_stored(&self) -> bool {
@@ -1440,8 +1570,9 @@ mod tests {
     }
 
     /// The tool state of the turns a summary dropped goes with them, or it
-    /// rides every later rewrite and lands in each archive again. A run beside
-    /// the chat, which the transcript never named, keeps its state.
+    /// rides every later rewrite and lands in each archive again. So does what
+    /// nothing names any more. A subagent at work keeps its state, though its
+    /// calls are not in any transcript yet.
     #[tokio::test(start_paused = true)]
     async fn a_compaction_drops_the_state_of_the_turns_it_dropped() {
         let mut rig = rig(Keep::Headless);
@@ -1453,19 +1584,272 @@ mod tests {
         }
         work_as(&mut rig, &subagent(TASK_CALL, None, None), INNER_CALL);
         rig.say(tool_done(NESTED_TASK));
+        let at_work = subagent(RUNNING_TASK, None, Some(HELPER));
+        rig.tell(tool_done(RUNNING_CALL), Some(&at_work));
 
         let kept = calling(OTHER_TASK);
         rig.history.replace(vec![Message::user(TITLE.into()), kept]);
         rig.hear();
 
         let stored = rig.stored().await;
-        assert_eq!(sorted_outputs(&stored), [NESTED_TASK, OTHER_TASK]);
-        assert!(stored.subagents().is_empty());
+        assert_eq!(sorted_outputs(&stored), [OTHER_TASK, RUNNING_CALL]);
+        assert_eq!(subagent_ids(&stored), [RUNNING_TASK]);
         assert!(stored.subagent_messages().is_empty());
         let [window] = StoredSession::archive_windows(rig.id, &rig.dir)[..] else {
             panic!("the dropped turns must be in the archive");
         };
         assert_eq!(window.sealed_by, SealedBy::Compaction);
+    }
+
+    /// What works while a summary takes its call out of the chat.
+    #[derive(Clone, Copy, PartialEq)]
+    enum AtWork {
+        /// A `task` that moved.
+        Subagent,
+        /// One in a `batch` that moved, beside one that finished.
+        InBatch,
+        /// A moved call with no subagent.
+        Call,
+    }
+
+    /// It stays for as long as it works, with all it did so far. The first
+    /// summary after its end takes it, as it takes any other.
+    #[test_case(AtWork::Subagent ; "a_subagent")]
+    #[test_case(AtWork::InBatch ; "a_task_in_a_batch")]
+    #[test_case(AtWork::Call ; "a_moved_call")]
+    #[tokio::test(start_paused = true)]
+    async fn a_compaction_spares_what_still_works(work: AtWork) {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        rig.push(calling(TASK_CALL));
+        rig.say(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            backgrounded: true,
+            ..ToolDoneEvent::new(
+                TASK_CALL.into(),
+                Arc::from(TOOL),
+                ToolOutput::Plain(OUTPUT.into()),
+                false,
+            )
+        })));
+        let task = match work {
+            AtWork::Subagent => Some(subagent(TASK_CALL, None, Some(HELPER))),
+            AtWork::InBatch => {
+                let sibling = subagent(OTHER_TASK, Some(TASK_CALL), Some(HELPER));
+                work_as(&mut rig, &sibling, CALL);
+                Some(subagent(NESTED_TASK, Some(TASK_CALL), Some(HELPER)))
+            }
+            AtWork::Call => None,
+        };
+        if let Some(task) = &task {
+            rig.tell(tool_done(INNER_CALL), Some(task));
+        }
+        rig.summarize(TITLE);
+        let stored = rig.stored().await;
+        let (outputs, tasks): (&[_], &[_]) = match work {
+            AtWork::Subagent => (&[INNER_CALL, TASK_CALL], &[TASK_CALL]),
+            AtWork::InBatch => (&[CALL, INNER_CALL, TASK_CALL], &[OTHER_TASK, NESTED_TASK]),
+            AtWork::Call => (&[TASK_CALL], &[]),
+        };
+        assert_eq!(sorted_outputs(&stored), outputs);
+        assert_eq!(subagent_ids(&stored), tasks);
+        let finished = stored.subagent_messages().contains_key(OTHER_TASK);
+        assert_eq!(finished, work == AtWork::InBatch);
+
+        if let Some(task) = &task {
+            work_as(&mut rig, task, INNER_CALL);
+        }
+        rig.say(AgentEvent::MovedCallEnded {
+            id: TASK_CALL.into(),
+            end: TaskEnd::Finished,
+            done: None,
+        });
+        rig.summarize(DRAFT);
+        let stored = rig.stored().await;
+        assert!(stored.tool_outputs().is_empty());
+        assert!(stored.subagents().is_empty());
+        assert!(stored.subagent_messages().is_empty());
+    }
+
+    /// A rewind on its way holds the summary back, and a task can end until it is
+    /// adopted. It worked when the summary took its call, so it stays.
+    #[tokio::test(start_paused = true)]
+    async fn a_compaction_held_back_spares_what_worked_then() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.push(calling(TASK_CALL));
+        rig.push(result_of(TASK_CALL));
+        let task = subagent(TASK_CALL, None, Some(HELPER));
+        rig.tell(tool_done(INNER_CALL), Some(&task));
+        rig.settle().await;
+
+        rig.cutting = true;
+        rig.summarize(TITLE);
+        work_as(&mut rig, &task, INNER_CALL);
+        rig.cutting = false;
+        rig.say(AgentEvent::RewindMissed);
+
+        let stored = rig.stored().await;
+        assert_eq!(texts(&stored), [TITLE]);
+        assert_eq!(subagent_ids(&stored), [TASK_CALL]);
+        assert!(stored.subagent_messages().contains_key(TASK_CALL));
+        assert_eq!(sorted_outputs(&stored), [INNER_CALL]);
+    }
+
+    /// What takes turns out of a session.
+    #[derive(Clone, Copy)]
+    enum Cut {
+        Summary,
+        Rewind,
+        /// With a new turn as long as the one it cut.
+        RewindAndGoOn,
+    }
+
+    /// The turns before a cut can be too young to have gone to the writer, or
+    /// wait there for the disk, and then the next snapshot takes their place.
+    #[test_case(false, &[Cut::Summary] ; "a_summary")]
+    #[test_case(false, &[Cut::Rewind] ; "a_rewind")]
+    #[test_case(false, &[Cut::RewindAndGoOn] ; "a_rewind_and_a_new_turn")]
+    #[test_case(true, &[Cut::Summary] ; "a_summary_on_a_slow_disk")]
+    #[test_case(true, &[Cut::Rewind] ; "a_rewind_on_a_slow_disk")]
+    #[test_case(true, &[Cut::RewindAndGoOn] ; "a_rewind_and_a_new_turn_on_a_slow_disk")]
+    #[test_case(true, &[Cut::RewindAndGoOn, Cut::Summary, Cut::Rewind] ; "one_after_the_other_on_a_slow_disk")]
+    #[tokio::test(start_paused = true)]
+    async fn the_archive_has_all_a_cut_dropped(is_slow: bool, cuts: &[Cut]) {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.settle().await;
+        if is_slow {
+            stall(&rig.writer, &rig.dir, SLOW_FLUSH).await;
+        }
+        let mut dropped = Vec::new();
+        for (nth, cut) in cuts.iter().enumerate() {
+            let before = rig.last_id();
+            let [task, call] = [TASK_CALL, INNER_CALL].map(|id| format!("{id}-{nth}"));
+            rig.push(calling(&task));
+            rig.push(result_of(&task));
+            work_as(&mut rig, &subagent(&task, None, Some(HELPER)), &call);
+            match cut {
+                Cut::Summary => {
+                    // The agent is ahead of what it tells, the bill included.
+                    rig.history.replace(vec![Message::user(TITLE.into())]);
+                    rig.say(turn_complete(HELPER));
+                    rig.hear();
+                }
+                Cut::Rewind | Cut::RewindAndGoOn => rig.rewind(Some(&before)),
+            }
+            if matches!(cut, Cut::RewindAndGoOn) {
+                rig.prompt(&format!("{SECOND_PROMPT}-{nth}"));
+                rig.answered();
+            }
+            dropped.push((task, call));
+        }
+
+        let stored = rig.stored().await;
+        assert_eq!(stored.messages(), rig.history.as_slice());
+        assert!(stored.subagents().is_empty());
+        let archived = rig.archived();
+        for (task, call) in dropped {
+            let has_all = |old: &StoredSession| {
+                old.messages()
+                    .iter()
+                    .flat_map(tool_use_ids)
+                    .any(|id| id == task)
+                    && subagent_ids(old).contains(&task.as_str())
+                    && old.subagent_messages().contains_key(&task)
+                    && old.tool_outputs().contains_key(&call)
+            };
+            assert!(archived.iter().any(has_all), "{NOT_ARCHIVED}: {task}");
+        }
+        for old in &archived {
+            assert_eq!(rows_of(old), old.token_usage, "{ONE_BILL}");
+        }
+    }
+
+    /// A task goes with the `batch` above the one that ran it, and no sooner.
+    #[test_case(true ; "behind_the_batch")]
+    #[test_case(false ; "over_the_batch")]
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(kept: bool) {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        let before = rig.last_id();
+        rig.prompt(SECOND_PROMPT);
+        rig.push(calling(TASK_CALL));
+        rig.push(result_of(TASK_CALL));
+        let nested = subagent(NESTED_TASK, Some(TASK_CALL), Some(HELPER));
+        work_as(&mut rig, &nested, INNER_CALL);
+        let deep = subagent(OTHER_TASK, Some(INNER_CALL), Some(HELPER));
+        work_as(&mut rig, &deep, CALL);
+        let behind = rig.last_id();
+        rig.prompt(OBSERVATION);
+        rig.answered();
+        rig.end();
+
+        let stored = rig.stored().await;
+        let owners = stored.subagents().iter().map(|task| &task.parent_call);
+        let owners: Vec<Option<&str>> = owners.map(Option::as_deref).collect();
+        assert_eq!(owners, [Some(TASK_CALL), Some(INNER_CALL)]);
+
+        rig.rewind(Some(if kept { &behind } else { &before }));
+        let stored = rig.stored().await;
+        let (outputs, tasks): (&[_], &[_]) = match kept {
+            true => (&[CALL, INNER_CALL], &[NESTED_TASK, OTHER_TASK]),
+            false => (&[], &[]),
+        };
+        assert_eq!(sorted_outputs(&stored), outputs);
+        assert_eq!(subagent_ids(&stored), tasks);
+        assert_eq!(stored.subagent_messages().len(), tasks.len());
+    }
+
+    /// A cut keeps the task a plugin runs beside the chat, and the one an older
+    /// build stored without its owner, which may well be in what the cut left. So
+    /// does a compaction with the second, but it takes the first.
+    #[test_case(true, &[OTHER_TASK, NESTED_TASK], &[CALL, INNER_CALL] ; "a_rewind")]
+    #[test_case(false, &[NESTED_TASK], &[INNER_CALL] ; "a_compaction")]
+    #[tokio::test(start_paused = true)]
+    async fn the_tasks_no_call_is_known_of_are_spared(
+        is_cut: bool,
+        kept: &[&str],
+        outputs: &[&str],
+    ) {
+        let mut stored = stored_as_a_tab();
+        let tasks = [
+            (OTHER_TASK, Some(HELPER), CALL),
+            (NESTED_TASK, None, INNER_CALL),
+        ];
+        for (id, _, call) in tasks {
+            stored.set_subagent_messages(id.into(), vec![calling(call)], tool_use_ids);
+            stored.insert_tool_output(call.into(), output());
+        }
+        let subagents = tasks.map(|(id, plugin, _)| StoredSubagent {
+            tool_use_id: id.into(),
+            name: HELPER.into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: plugin.map(Arc::from),
+            parent_call: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        });
+        stored.set_subagents(subagents.to_vec());
+        let mut rig = reopened(Keep::Headless, stored);
+        let before = rig.last_id();
+        rig.prompt(SECOND_PROMPT);
+        rig.answered();
+        rig.end();
+        match is_cut {
+            true => rig.rewind(Some(&before)),
+            false => rig.summarize(DRAFT),
+        }
+
+        let stored = rig.stored().await;
+        assert_eq!(subagent_ids(&stored), kept);
+        assert_eq!(stored.subagent_messages().len(), kept.len());
+        assert_eq!(sorted_outputs(&stored), outputs);
     }
 
     /// A hard link keeps the inode of the first write, which a rewrite would
@@ -1571,9 +1955,11 @@ mod tests {
     }
 
     /// Whoever waits for a run to end may look at its file next, or kill the
-    /// process.
+    /// process. A summary drops what was said before it, so that goes out as it
+    /// starts.
     #[test_case(done() ; "done")]
     #[test_case(failed() ; "failed")]
+    #[test_case(AgentEvent::CompactionStarted ; "a_summary_starts")]
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_run_is_written_at_once(end: AgentEvent) {
         let mut rig = rig(Keep::Headless);
@@ -1585,8 +1971,24 @@ mod tests {
         rig.say(end);
         rig.written().await;
 
-        assert_eq!(started.elapsed(), Duration::ZERO, "{RUN_END_WAITS}");
-        assert!(rig.recorder.deadline().is_none(), "{RUN_END_WAITS}");
+        assert_eq!(started.elapsed(), Duration::ZERO, "{CUT_OR_END_WAITS}");
+        assert!(rig.recorder.deadline().is_none(), "{CUT_OR_END_WAITS}");
+        assert_eq!(rig.load().messages(), rig.history.as_slice());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rewind_is_written_at_once() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.written().await;
+        let through = rig.last_id();
+        rig.push(calling(CALL));
+        let started = Instant::now();
+        rig.rewind(Some(&through));
+        rig.written().await;
+
+        assert_eq!(started.elapsed(), Duration::ZERO, "{CUT_OR_END_WAITS}");
         assert_eq!(rig.load().messages(), rig.history.as_slice());
     }
 
@@ -1607,7 +2009,7 @@ mod tests {
         assert_eq!(
             rig.load().messages(),
             rig.history.as_slice(),
-            "{RUN_END_WAITS}"
+            "{CUT_OR_END_WAITS}"
         );
     }
 
@@ -1937,6 +2339,39 @@ mod tests {
         check(&mut rig, true).await;
     }
 
+    /// The file keeps the transcript from before while a rewind is on its way, so
+    /// it also keeps the prompts that are not in there yet.
+    #[test_case(true ; "the_rewind_cuts_it")]
+    #[test_case(false ; "the_rewind_misses")]
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_of_a_run_that_ends_beside_a_rewind_is_kept_once(is_cut: bool) {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.end();
+        let through = rig.last_id();
+        rig.settle().await;
+
+        rig.cutting = true;
+        rig.recorder.hand_over([queued(SECOND_PROMPT)]);
+        rig.prompt(SECOND_PROMPT);
+        rig.end();
+        let stored = rig.stored().await;
+        assert!(!texts(&stored).contains(&SECOND_PROMPT));
+        assert_eq!(stored.meta.queued_messages, [SECOND_PROMPT], "{ONCE}");
+
+        match is_cut {
+            true => rig.rewind(Some(&through)),
+            false => {
+                rig.cutting = false;
+                rig.say(AgentEvent::RewindMissed);
+            }
+        }
+        let stored = rig.stored().await;
+        assert_eq!(texts(&stored).contains(&SECOND_PROMPT), !is_cut);
+        assert!(stored.meta.queued_messages.is_empty(), "{ONCE}");
+    }
+
     /// While a cut is on its way the session stands still, or the cut would
     /// pass for a compaction. What a cut call still does in the background, a
     /// session a plugin opened under it included, no longer belongs here, but
@@ -2206,7 +2641,6 @@ mod tests {
         assert!(state.is_some_and(|state| state[FIXTURE_ROWS] == 1));
         let transcript = &session.subagent_messages()[FIXTURE_TASK];
         assert_eq!(transcript.len(), FIXTURE_TASK_MESSAGES);
-        assert_eq!(subagent_ids(session), [FIXTURE_TASK]);
         assert_eq!(session.subagents()[0].cost, Some(FIXTURE_TASK_COST));
         let task_usage = session.usage_by_spec()[FIXTURE_TASK_MODEL];
         assert_eq!(task_usage.cost, Some(FIXTURE_TASK_COST));
@@ -2218,15 +2652,24 @@ mod tests {
     /// build wrote it, content blocks and the header's version included, and the
     /// new messages carry only what the release build writes, so the release
     /// build resumes it.
+    #[test_case(RELEASE_FIXTURE, &[(FIXTURE_TASK, None)] ; "before_owners_were_stored")]
+    #[test_case(NESTED_FIXTURE, &[(FIXTURE_TASK, None), (FIXTURE_NESTED_TASK, Some(FIXTURE_BATCH))] ; "with_the_owner_of_a_nested_task")]
     #[tokio::test(start_paused = true)]
-    async fn a_host_written_session_resumes_in_the_release_build() {
+    async fn a_host_written_session_resumes_in_the_release_build(
+        fixture: &str,
+        tasks: &[(&str, Option<&str>)],
+    ) {
         let (tmp, dir) = root_dir();
         let id = fixture_id();
         let path = log_path(&dir, id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, RELEASE_FIXTURE).unwrap();
+        std::fs::write(&path, fixture).unwrap();
         let mut rig = reopen(Keep::Headless, tmp, dir, id);
-        assert_fixture_session(&StoredSession::load(id, &rig.dir).expect(FIXTURE_LOADS));
+        let loaded = StoredSession::load(id, &rig.dir).expect(FIXTURE_LOADS);
+        assert_fixture_session(&loaded);
+        let owned = loaded.subagents().iter();
+        let owned = owned.map(|task| (&*task.tool_use_id, task.parent_call.as_deref()));
+        assert_eq!(owned.collect::<Vec<_>>(), tasks);
         // One that reports to no host names no message, as the release build.
         let mut history = History::restored(rig.history.as_slice().to_vec());
         let opened = rig.transcript.load_full();
@@ -2242,7 +2685,7 @@ mod tests {
         }
         assert!(rig.warnings.is_empty());
 
-        let mut expected = records(RELEASE_FIXTURE);
+        let mut expected = records(fixture);
         let last_meta = expected.last().cloned().unwrap();
         expected.retain(|record| record["t"] != META_RECORD);
         let new = |message: &Message| {
@@ -2259,9 +2702,18 @@ mod tests {
             unreachable!("both were pushed");
         };
         expected.extend([new(first), last_meta.clone()]);
-        expected.sort_by_key(|record| RECORD_ORDER.iter().position(|kind| record["t"] == *kind));
+        // The outputs and the subagents come in no order of their own.
+        let rewritten = expected.len();
+        let sort = |records: &mut [Value]| {
+            records.sort_by_key(|record| {
+                let kind = RECORD_ORDER.iter().position(|kind| record["t"] == *kind);
+                (kind, record["id"].to_string(), record["sub"].to_string())
+            });
+        };
+        sort(&mut expected);
         expected.extend([new(second), last_meta]);
-        let written = records(&std::fs::read_to_string(&path).unwrap());
+        let mut written = records(&std::fs::read_to_string(&path).unwrap());
+        sort(&mut written[..rewritten]);
         assert_eq!(written, expected, "{RELEASE_READS_IT}");
 
         let reloaded = StoredSession::load(id, &rig.dir).expect(HOST_WRITE_LOADS);

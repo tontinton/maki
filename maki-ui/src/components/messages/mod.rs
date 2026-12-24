@@ -249,7 +249,7 @@ impl MessagesPanel {
         self.pending_restores = self.tool_ids().map(str::to_owned).collect();
     }
 
-    fn tool_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
+    pub(crate) fn tool_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.messages.iter().filter_map(|msg| match &msg.role {
             DisplayRole::Tool(role) => Some(role.id.as_str()),
             _ => None,

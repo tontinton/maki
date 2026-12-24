@@ -13,6 +13,7 @@ use std::time::Duration;
 use futures::future::join;
 use futures::{FutureExt, StreamExt};
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
+use maki_agent::{Cutter, EndReason as ControlEnd};
 use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode, BtwId,
@@ -21,7 +22,7 @@ use maki_protocol::{
     ExcludedTools, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin,
     PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode,
     ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind,
+    SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, SubagentEnd,
     SubagentStatus, SubscribeRequest, Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall,
     ToolCallId, ToolStatus, UiEvent, UiRequest, UiSupport, WinId, feature,
 };
@@ -194,6 +195,9 @@ pub enum Case {
     IdsSurviveAReopen,
     ForkCutsWhereAsked,
     CancelToolStopsOneCall,
+    CancelToolStopsItsSubagent,
+    CancelToolStopsANestedSubagent,
+    CancelAllCutsTheSubagent,
     CancelSubagentStopsIt,
     SubagentSendReachesIt,
     McpServersAreCheckedAtOpen,
@@ -269,6 +273,9 @@ macro_rules! every_case {
         #[test_case::test_case(Case::IdsSurviveAReopen ; "ids_survive_a_reopen")]
         #[test_case::test_case(Case::ForkCutsWhereAsked ; "fork_cuts_where_asked")]
         #[test_case::test_case(Case::CancelToolStopsOneCall ; "cancel_tool_stops_one_call")]
+        #[test_case::test_case(Case::CancelToolStopsItsSubagent ; "cancel_tool_stops_its_subagent")]
+        #[test_case::test_case(Case::CancelToolStopsANestedSubagent ; "cancel_tool_stops_a_nested_subagent")]
+        #[test_case::test_case(Case::CancelAllCutsTheSubagent ; "cancel_all_cuts_the_subagent")]
         #[test_case::test_case(Case::CancelSubagentStopsIt ; "cancel_subagent_stops_it")]
         #[test_case::test_case(Case::SubagentSendReachesIt ; "subagent_send_reaches_it")]
         #[test_case::test_case(Case::McpServersAreCheckedAtOpen ; "mcp_servers_are_checked_at_open")]
@@ -338,6 +345,7 @@ impl Case {
                 vec![Turn::Text(REPLY)]
             }
             Self::CancelToolStopsOneCall => held_then_reply(false).into(),
+            Self::CancelToolStopsItsSubagent => outlive_then_reply(Outliving::Task).into(),
             Self::MovedCallFinishes => moved_then_reply(DetachedEnd::Finished).into(),
             Self::MovedCallIsCancelled | Self::MovedCallEndsWithItsSession => {
                 moved_then_reply(DetachedEnd::Stopped).into()
@@ -347,13 +355,15 @@ impl Case {
                 .chain([Turn::Text(REPLY)])
                 .collect(),
             Self::MovedCallEndsAsItMoves => moved_then_reply(DetachedEnd::LostAsItMoves).into(),
-            Self::CancelSubagentStopsIt | Self::SubagentSendReachesIt => {
-                held_then_reply(true).into()
-            }
+            Self::CancelSubagentStopsIt
+            | Self::CancelAllCutsTheSubagent
+            | Self::SubagentSendReachesIt => held_then_reply(true).into(),
             Self::CancelSubagentStopsAPluginSession => {
                 outlive_then_reply(Outliving::PluginSession).into()
             }
-            Self::CancelSubagentStopsANestedSession => outlive_then_reply(Outliving::Nested).into(),
+            Self::CancelToolStopsANestedSubagent | Self::CancelSubagentStopsANestedSession => {
+                outlive_then_reply(Outliving::Nested).into()
+            }
             Self::AutoRunNeverAllowsAMovedSubagent
             | Self::AutoRunNeverAllowsAGoneClientsSubagent
             | Self::AutoAllowCoversItsMovedSubagent
@@ -477,6 +487,10 @@ impl Case {
             Self::IdsSurviveAReopen => ids_survive_a_reopen(api, cwd).await,
             Self::ForkCutsWhereAsked => fork_cuts_where_asked(api, cwd).await,
             Self::CancelToolStopsOneCall => cancel_tool_stops_one_call(api, cwd).await,
+            Self::CancelToolStopsItsSubagent | Self::CancelToolStopsANestedSubagent => {
+                cancel_tool_stops_the_subagent_under_it(api, cwd).await;
+            }
+            Self::CancelAllCutsTheSubagent => cancel_all_cuts_the_subagent(api, cwd).await,
             Self::CancelSubagentStopsIt => cancel_subagent_stops_it(api, cwd).await,
             Self::SubagentSendReachesIt => subagent_send_reaches_it(api, cwd).await,
             Self::McpServersAreCheckedAtOpen => mcp_servers_are_checked_at_open(api, cwd).await,
@@ -2512,20 +2526,86 @@ async fn cancel_tool_stops_one_call(api: &dyn SessionApi, cwd: &Path) {
     api.close(info.id).await.expect(CLOSE_FAILED);
 }
 
-async fn subagent_ended(watch: &mut Watch, child: &SessionId) -> SubagentStatus {
-    let (status, started_at, ended_at) = watch
+async fn subagent_ended(watch: &mut Watch, child: &SessionId) -> SubagentEnd {
+    let (end, started_at) = watch
         .find(|event| match &event.event {
             SessionEvent::Subagent {
                 origin,
                 started_at,
                 ended: Some(end),
                 ..
-            } if origin.child == *child => Some((end.status.clone(), *started_at, end.ended_at)),
+            } if origin.child == *child => Some((end.clone(), *started_at)),
             _ => None,
         })
         .await;
-    assert!(ended_at >= Some(started_at), "{NO_END_TIME}");
-    status
+    assert!(end.ended_at >= Some(started_at), "{NO_END_TIME}");
+    SubagentEnd {
+        ended_at: None,
+        ..end
+    }
+}
+
+/// The next subagent the host announces.
+async fn announced_child(watch: &mut Watch) -> SessionId {
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::Subagent {
+                origin,
+                ended: None,
+                ..
+            } => Some(origin.child.clone()),
+            _ => None,
+        })
+        .await
+}
+
+/// The end of a subagent whose control says `reason`, which its parent goes by: a
+/// stop is final, and what was cut can be resumed.
+fn cut_as(reason: ControlEnd) -> SubagentEnd {
+    SubagentEnd {
+        status: SubagentStatus::Cancelled,
+        summary: Some(reason.to_string()),
+        ended_at: None,
+    }
+}
+
+fn stopped_by_user() -> SubagentEnd {
+    cut_as(ControlEnd::Stopped(Cutter::User))
+}
+
+/// A stop of a moved call is one of all that runs under it: the subagent that is
+/// its own `task`, and the one `nested` in it.
+async fn cancel_tool_stops_the_subagent_under_it(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = moved_run(api, cwd).await;
+    let child = watch.view.subagents.keys().next().expect(NOT_ANNOUNCED);
+    let child = child.clone();
+
+    let stopped = api
+        .send(&watch.id, key(SECOND), stop_call(MOVED_CALL))
+        .await;
+    assert_eq!(stopped, Ok(CommandAck::Accepted));
+    assert_eq!(subagent_ended(&mut watch, &child).await, stopped_by_user());
+    moved_call_ended(&mut watch).await;
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// Esc cuts the turn, and its subagent with it. Nobody stopped that one, so it
+/// ends as cancelled.
+async fn cancel_all_cuts_the_subagent(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let child = announced_child(&mut watch).await;
+
+    let target = CancelTarget::All;
+    api.send(&watch.id, key(SECOND), Command::Cancel { target })
+        .await
+        .expect(SEND_FAILED);
+    let ended = subagent_ended(&mut watch, &child).await;
+    assert_eq!(ended, cut_as(ControlEnd::Cancelled));
+    api.close(session).await.expect(CLOSE_FAILED);
 }
 
 /// A subagent that outlived the run it was opened in, which no longer holds
@@ -2541,10 +2621,7 @@ async fn cancel_stops_an_outliving_subagent(api: &dyn SessionApi, cwd: &Path, ne
         .send(&watch.id, key(SECOND), stop_subagent(&child))
         .await;
     assert_eq!(stopped, Ok(CommandAck::Accepted));
-    assert_eq!(
-        subagent_ended(&mut watch, &child).await,
-        SubagentStatus::Cancelled
-    );
+    assert_eq!(subagent_ended(&mut watch, &child).await, stopped_by_user());
     assert_eq!(watch.view.background.len(), usize::from(nested));
 
     let again = api.send(&watch.id, key(THIRD), stop_subagent(&child)).await;
@@ -2820,25 +2897,13 @@ async fn cancel_subagent_stops_it(api: &dyn SessionApi, cwd: &Path) {
     api.send(&watch.id, key(FIRST), prompt())
         .await
         .expect(SEND_FAILED);
-    let child = watch
-        .find(|event| match &event.event {
-            SessionEvent::Subagent {
-                origin,
-                ended: None,
-                ..
-            } => Some(origin.child.clone()),
-            _ => None,
-        })
-        .await;
+    let child = announced_child(&mut watch).await;
 
     let stopped = api
         .send(&watch.id, key(SECOND), stop_subagent(&child))
         .await;
     assert_eq!(stopped, Ok(CommandAck::Accepted));
-    assert_eq!(
-        subagent_ended(&mut watch, &child).await,
-        SubagentStatus::Cancelled
-    );
+    assert_eq!(subagent_ended(&mut watch, &child).await, stopped_by_user());
     let (outcome, _) = watch.run_ended().await;
     assert!(ended_on_its_own(&outcome), "{outcome:?}");
     let again = api.send(&watch.id, key(THIRD), stop_subagent(&child)).await;
@@ -2875,16 +2940,7 @@ async fn subagent_send_reaches_it(api: &dyn SessionApi, cwd: &Path) {
     api.send(&watch.id, key(FIRST), prompt())
         .await
         .expect(SEND_FAILED);
-    let child = watch
-        .find(|event| match &event.event {
-            SessionEvent::Subagent {
-                origin,
-                ended: None,
-                ..
-            } => Some(origin.child.clone()),
-            _ => None,
-        })
-        .await;
+    let child = announced_child(&mut watch).await;
 
     let sent = api
         .send(&watch.id, key(SECOND), send_to_subagent(&child))

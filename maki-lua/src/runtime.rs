@@ -1377,9 +1377,7 @@ impl LiveTask {
             id: self.id.clone(),
             plugin: Arc::clone(&self.plugin),
         };
-        claim.land(home.clone());
-        // Sessions opened from here on find the home and register themselves.
-        for stub in call.take_sessions() {
+        for stub in claim.land(home.clone()) {
             adopt_session(&registry, &home, stub);
         }
         drop(self.answer.slot.take());

@@ -585,6 +585,11 @@ pub struct App {
     /// The rewind the host has yet to confirm or refuse, see
     /// [`Self::rewind_to`].
     pub(super) pending_rewind: Option<PendingRewind>,
+    /// What ran as the agent last replaced its transcript, see `running_ids`, until
+    /// the tab adopts that. A blocked frame or a rewind on its way can hold it up,
+    /// and work that ends meanwhile was still at it when a compaction took its
+    /// call.
+    pub(super) outlived: Vec<String>,
     /// What the tab sends goes under no lower run id: a rewind asked for cuts
     /// those before it, and a cancel covers all the host gave out so far, the
     /// runs of other clients included. See [`Self::queue_run`].
@@ -767,6 +772,7 @@ impl App {
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             rewind_picker: RewindPicker::new(),
             pending_rewind: None,
+            outlived: Vec::new(),
             least_run: 0,
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),

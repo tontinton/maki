@@ -501,9 +501,9 @@ impl SessionRuntime {
         self.handle.canceller.clone()
     }
 
-    /// Stops one running call of the root session, a moved one too, and the
-    /// run goes on with its cancelled result. `false` when none runs under
-    /// `call`.
+    /// The user stops one running call of the root session, a moved one too, with
+    /// the subagents under it, and the run goes on with its cancelled result.
+    /// `false` when none runs under `call`.
     pub(crate) fn cancel_call(&self, call: &str) -> bool {
         self.handle.mailbox.cancel_call(call)
     }

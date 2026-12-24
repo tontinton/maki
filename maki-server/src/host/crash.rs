@@ -12,8 +12,12 @@
 //!   flush. So every prompt is there once and in order.
 //! - Its spend by model is one the session really had, no older than that, and
 //!   adds up to its bill.
-//! - Every output, subagent transcript and title is what the host told, and
-//!   none that was flushed is missing while its call is there.
+//! - Every output, subagent transcript and title is what the host told.
+//! - None of that is missing that was flushed, unless a compaction or a rewind
+//!   since then left nothing that reaches it: no call of the transcript, no work
+//!   still going on, and for a rewind no task beside the chat. A nested task is
+//!   reached through the call it ran under. Then the archive has it, and each
+//!   message that is gone too.
 //! - What was told longer ago than the gap between two writes, and all of a run
 //!   that ended before now, counts as flushed, on a disk that works. The paused
 //!   clock stands still while the writer is at a file, so a write takes no time
@@ -23,7 +27,7 @@
 //! - A tab's prompt is in the transcript or in the queue, once.
 //!
 //! What a session closed in peace leaves is all its host told and what it spent
-//! untold, and nothing of what a rewind cut.
+//! untold, and nothing of what a rewind cut or left unreached.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -56,9 +60,10 @@ use maki_agent::{
 use maki_config::ModelPolicy;
 use maki_protocol::{
     ApiError, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
-    CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, ExcludedTools, Mode, OpenSession,
-    Policy, PromptInput, QuestionMode, QueuedWork, Sequenced, SessionApi, SessionEvent, SessionId,
-    SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription, ToolCallId, UiSupport,
+    CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, ExcludedTools,
+    Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionView, StartConfig, Subagent, SubscribeRequest, Subscriber,
+    Subscription, ToolCallId, ToolStatus, UiSupport,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
 use maki_providers::{
@@ -67,7 +72,7 @@ use maki_providers::{
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::{SESSIONS_DIR, StoredTokenUsage};
+use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR, StoredTokenUsage};
 use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::option;
@@ -122,6 +127,7 @@ const MAX_ROUNDS: usize = 200;
 const WORK: &str = "work";
 const KIND: &str = "kind";
 const INNER: &str = "i";
+const SESSION: &str = "s";
 const RECEIPT: &str = "moved to the background";
 const STOPPED: &str = "stopped";
 const REFUSED: &str = "the model refused";
@@ -149,6 +155,10 @@ enum Kind {
     Moved,
     Task,
     MovedTask,
+    /// Moves with two tasks nested in it, one of them done at once.
+    Batch,
+    /// Done at once, but the session its plugin opened beside the chat works on.
+    Session,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -353,6 +363,8 @@ impl Tool for Work {
             Kind::Moved,
             Kind::Task,
             Kind::MovedTask,
+            Kind::Batch,
+            Kind::Session,
             Kind::Quick,
         ];
         let kind = kinds.into_iter().find(|kind| format!("{kind:?}") == named);
@@ -371,14 +383,30 @@ impl ToolInvocation for WorkCall {
         if kind == Kind::Quick {
             return Box::pin(ready(ToolExecResult::from(Ok(output_of(&id)))));
         }
-        let moving = matches!(kind, Kind::Moved | Kind::MovedTask).then(|| Moving::of(ctx));
-        let moving = moving.flatten();
+        if kind == Kind::Session {
+            let session = format!("{SESSION}{}", next_name());
+            let helper = Helper::open(ctx, &session, None, &CancelToken::none());
+            tokio::spawn(work(session, CancelToken::none(), Some(helper)));
+            return Box::pin(ready(ToolExecResult::from(Ok(output_of(&id)))));
+        }
+        let moves = matches!(kind, Kind::Moved | Kind::MovedTask | Kind::Batch);
+        let moving = moves.then(|| Moving::of(ctx)).flatten();
         let cancel = match &moving {
             Some(moving) => moving.cancel.clone(),
             None => ctx.cancel.clone(),
         };
-        let subagent = matches!(kind, Kind::Task | Kind::MovedTask);
-        let subagent = subagent.then(|| Helper::open(ctx, &id, &cancel));
+        let nested = || {
+            let task = format!("{SESSION}{}", next_name());
+            Helper::open(ctx, &task, Some(&id), &cancel)
+        };
+        let subagent = match kind {
+            Kind::Task | Kind::MovedTask => Some(Helper::open(ctx, &id, None, &cancel)),
+            Kind::Batch => {
+                nested().close();
+                Some(nested())
+            }
+            _ => None,
+        };
         let work = work(id, cancel, subagent);
         Box::pin(async move {
             match moving {
@@ -428,7 +456,7 @@ struct Helper {
 }
 
 impl Helper {
-    fn open(ctx: &ToolContext, id: &str, cancel: &CancelToken) -> Self {
+    fn open(ctx: &ToolContext, id: &str, under: Option<&str>, cancel: &CancelToken) -> Self {
         let inner = format!("{INNER}{}", next_name());
         let calling = Message {
             role: Role::Assistant,
@@ -444,8 +472,8 @@ impl Helper {
                 opts: None,
                 answer_tx: None,
                 control: Arc::new(SessionControl::new(cancel)),
-                parent_call: None,
-                plugin: None,
+                parent_call: under.map(str::to_owned),
+                plugin: Some(Arc::from(WORK)),
             },
             events: ctx.event_tx.clone(),
             transcript: vec![Message::user(format!("for {id}")), calling.clone()],
@@ -568,6 +596,86 @@ impl Moving {
 
 type Spent = HashMap<String, StoredTokenUsage>;
 
+/// A subagent as far as it was told.
+#[derive(Default)]
+struct Told {
+    /// The call it ran under, if that is not its own.
+    under: Option<String>,
+    has_ended: bool,
+    /// A file cut short can hold its transcript without the record that lists it,
+    /// and then nobody can open it.
+    is_stray: bool,
+    /// The calls it made. Once it ended only its transcript names them.
+    calls: HashSet<String>,
+}
+
+impl Told {
+    fn owner<'a>(&'a self, id: &'a String) -> &'a String {
+        self.under.as_ref().unwrap_or(id)
+    }
+}
+
+/// What the file of a session and its archive hold between them, by the names of
+/// the messages, the calls and the subagents.
+#[derive(Default)]
+struct Held {
+    messages: HashSet<String>,
+    outputs: HashSet<String>,
+    transcripts: HashSet<String>,
+    subagents: HashSet<String>,
+}
+
+impl Held {
+    fn of(loaded: &StoredSession, dir: &StateDir) -> Result<Self, String> {
+        let mut held = Self::default();
+        held.add(loaded);
+        for window in StoredSession::archive_windows(loaded.id, dir) {
+            let archived = StoredSession::archive(loaded.id, window.seq, dir);
+            let archived = archived.map_err(|e| format!("an archive does not load: {e}"))?;
+            held.add(&archived.ok_or("an archive is gone")?);
+        }
+        Ok(held)
+    }
+
+    fn add(&mut self, session: &StoredSession) {
+        let messages = session.messages().iter();
+        self.messages
+            .extend(messages.filter_map(|m| m.message_id.clone()));
+        self.outputs.extend(session.tool_outputs().keys().cloned());
+        self.transcripts
+            .extend(session.subagent_messages().keys().cloned());
+        let subagents = session.subagents().iter();
+        self.subagents
+            .extend(subagents.map(|kept| kept.tool_use_id.clone()));
+    }
+
+    /// All but the messages.
+    fn state(&mut self) -> [&mut HashSet<String>; 3] {
+        [
+            &mut self.outputs,
+            &mut self.transcripts,
+            &mut self.subagents,
+        ]
+    }
+
+    /// Whether all of `flushed` is there.
+    fn check(&self, flushed: &Self) -> Checked {
+        let parts = [
+            ("message", &self.messages, &flushed.messages),
+            ("output", &self.outputs, &flushed.outputs),
+            ("transcript", &self.transcripts, &flushed.transcripts),
+            ("subagent", &self.subagents, &flushed.subagents),
+        ];
+        for (what, held, flushed) in parts {
+            let gone = flushed.difference(held).next();
+            ensure(gone.is_none(), || {
+                format!("the {what} {gone:?} was flushed and is gone")
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Everything the session was, as its host told it, oldest first.
 #[derive(Default)]
 struct Past {
@@ -578,13 +686,24 @@ struct Past {
     spent: Vec<Spent>,
     /// What each call answered, as first told. A moved one keeps its receipt.
     outputs: HashMap<String, String>,
-    /// Whose outputs were told since the open, oldest first.
+    /// Whose outputs were told since the open, oldest first. Not of a call a
+    /// rewind had cut by then.
     answered: Vec<String>,
+    /// The calls and the subagents told before the last rewind to nothing, which
+    /// took the file and its archive.
+    forgotten: HashSet<String>,
     marks: Vec<Mark>,
     /// When each rewind was asked for that did not cut yet.
     rewinds: VecDeque<Instant>,
-    /// The calls a rewind cut, and what ran under them.
+    /// The calls a rewind cut.
     cut: HashSet<String>,
+    /// Every subagent by its call or its session.
+    tasks: HashMap<String, Told>,
+    /// What nothing reached at some compaction or rewind since the open, so the
+    /// file may be without it.
+    unreached: HashSet<String>,
+    /// What a rewind left unreached, so the file must be without it.
+    swept: HashSet<String>,
     dropped: HashSet<String>,
     /// The model of the last run that got going.
     model: Option<String>,
@@ -603,6 +722,8 @@ struct Mark {
 #[derive(Clone, Default)]
 struct Floor {
     transcript: usize,
+    /// Each transcript that was the newest one the disk had to have.
+    flushed: Vec<usize>,
     spent: usize,
     session: Option<Arc<StoredSession>>,
     /// How many outputs were told by then.
@@ -640,6 +761,57 @@ struct World {
 type Checked = Result<(), String>;
 
 impl Past {
+    /// All that a prune to `kept` reaches, which has `at_work` beside it, and
+    /// notes the rest. A `cut` also spares the tasks nobody knows a call of.
+    fn prune(&mut self, kept: &[String], at_work: Vec<String>, held: Option<&[String]>) {
+        let is_cut = |id: &String| self.cut.contains(id);
+        let mut reached: HashSet<&String> = kept.iter().chain(&at_work).collect();
+        let running =
+            |id: &String, task: &Told| !task.has_ended && !is_cut(id) && !is_cut(task.owner(id));
+        for (id, task) in &self.tasks {
+            if running(id, task) {
+                reached.extend([id, task.owner(id)]);
+            }
+        }
+        if let Some(held) = held {
+            let made = self.tasks.values().flat_map(|task| &task.calls);
+            let named: HashSet<&String> = held.iter().chain(made).chain(&self.cut).collect();
+            let unnamed = self.tasks.iter();
+            let unnamed = unnamed.filter(|(_, task)| !task.is_stray);
+            let unnamed = unnamed.filter(|(id, task)| !named.contains(task.owner(id)));
+            reached.extend(unnamed.map(|(id, _)| id));
+        }
+        let mut before = 0;
+        while reached.len() > before {
+            before = reached.len();
+            for (id, task) in &self.tasks {
+                if reached.contains(id) || reached.contains(task.owner(id)) {
+                    reached.insert(id);
+                    reached.extend(&task.calls);
+                }
+            }
+        }
+        let tasks = self.tasks.iter();
+        let tasks = tasks.flat_map(|(id, task)| iter::once(id).chain(&task.calls));
+        let lost = self.outputs.keys().chain(tasks);
+        let lost: Vec<String> = lost.filter(|id| !reached.contains(id)).cloned().collect();
+        self.tasks.retain(|id, _| !lost.contains(id));
+        if held.is_some() {
+            // One that ended just before a compaction may have outlived that, and
+            // then no call is known of it.
+            let known = lost.iter().filter(|id| !self.unreached.contains(*id));
+            self.swept.extend(known.cloned());
+        }
+        self.unreached.extend(lost);
+    }
+
+    /// Whether a rewind cut the call the subagent runs under.
+    fn is_cut(&self, subagent: &Subagent) -> bool {
+        let opened_by = &subagent.origin.parent_tool_call;
+        let mut owners = subagent.parent_call.iter().chain([opened_by]);
+        owners.any(|call| self.cut.contains(&call.0))
+    }
+
     fn newest_stored(&self) -> usize {
         match self.transcripts.len() - 1 {
             newest if newest == self.opened => 0,
@@ -803,6 +975,7 @@ impl World {
     fn hear(&mut self, told: &Sequenced) {
         trace(format!("  {:?}", told.event));
         let root = told.origin.is_none();
+        self.note_task(told);
         match &told.event {
             SessionEvent::HistoryReset { keep_through, .. } if root => {
                 self.note_reset(keep_through.as_ref().map(|id| id.0.as_str()), &told.event);
@@ -810,9 +983,13 @@ impl World {
             SessionEvent::ToolCall { call } => {
                 if let Some(output) = &call.output {
                     let id = &call.id.0;
+                    let by = told.origin.as_ref();
+                    let by = by.and_then(|by| self.view.subagents.get(&by.child));
+                    let is_cut =
+                        self.past.cut.contains(id) || by.is_some_and(|by| self.past.is_cut(by));
                     let told = self.past.outputs.entry(id.clone());
                     told.or_insert_with(|| output.text.clone());
-                    if !self.past.answered.contains(id) {
+                    if !is_cut && !self.past.answered.contains(id) {
                         self.past.answered.push(id.clone());
                     }
                 }
@@ -866,20 +1043,76 @@ impl World {
         });
     }
 
+    fn note_task(&mut self, told: &Sequenced) {
+        match (&told.event, &told.origin) {
+            (
+                SessionEvent::Subagent {
+                    origin,
+                    parent_call,
+                    ended,
+                    ..
+                },
+                _,
+            ) => {
+                let id = &origin.parent_tool_call.0;
+                let task = self.past.tasks.entry(id.clone()).or_default();
+                task.under = parent_call.as_ref().map(|call| call.0.clone());
+                task.has_ended = ended.is_some();
+                if task.has_ended {
+                    let calls = |said: &Vec<Message>| said.iter().flat_map(tool_use_ids).collect();
+                    let handed = HANDED.with_borrow(|handed| handed.get(id).map(calls));
+                    task.calls = handed.unwrap_or_default();
+                }
+            }
+            (SessionEvent::ToolCall { call }, Some(origin)) => {
+                let id = &origin.parent_tool_call.0;
+                let task = self.past.tasks.entry(id.clone()).or_default();
+                task.calls.insert(call.id.0.clone());
+            }
+            _ => {}
+        }
+    }
+
     fn note_reset(&mut self, keep_through: Option<&str>, event: &SessionEvent) {
         let SessionEvent::HistoryReset { messages, .. } = event else {
             return;
         };
+        let calls = |told: &[CommittedMessage]| -> Vec<String> {
+            let messages = told.iter().map(|committed| &committed.message);
+            messages.flat_map(tool_use_ids).collect()
+        };
+        let transcript = &self.view.root.transcript;
+        let at_work = self.view.root.calls.values().map(|state| &state.call);
+        let at_work = at_work.filter(|call| {
+            call.backgrounded || matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
+        });
+        let mut at_work: Vec<String> = at_work.map(|call| call.id.0.clone()).collect();
         if !messages.is_empty() {
+            at_work.retain(|id| !self.past.cut.contains(id));
+            self.past.prune(&calls(messages), at_work, None);
             return;
         }
-        let transcript = &self.view.root.transcript;
         let kept = keep_through
             .and_then(|id| transcript.iter().position(|kept| kept.id.0 == id))
             .map_or(0, |last| last + 1);
-        let gone = transcript[kept..].iter();
-        let gone = gone.flat_map(|committed| tool_use_ids(&committed.message));
-        self.past.cut.extend(gone);
+        let (kept, gone) = transcript.split_at(kept);
+        if kept.is_empty() {
+            let subagents = self.view.subagents.values();
+            let subagents = subagents.map(|subagent| &subagent.origin.parent_tool_call.0);
+            let told = subagents.chain(&self.past.answered).cloned();
+            self.past.forgotten.extend(told);
+            let mut flushed = Held::default();
+            if let Some(session) = &self.floor.session {
+                flushed.add(session);
+            }
+            for flushed in flushed.state() {
+                self.past.forgotten.extend(flushed.drain());
+            }
+        }
+        self.past.cut.extend(calls(gone));
+        at_work.retain(|id| !self.past.cut.contains(id));
+        self.past
+            .prune(&calls(kept), at_work, Some(&calls(transcript)));
         // The session stood still since the rewind was asked for, and what came
         // meanwhile went with it.
         let asked = self.past.rewinds.pop_front().unwrap_or_else(Instant::now);
@@ -1089,7 +1322,9 @@ impl World {
         ensure(billed == spent, || {
             format!("billed {billed} for a spend of {spent}")
         })?;
+        let held = Held::of(&loaded, &dir)?;
         self.check_state(&loaded, torn)?;
+        self.check_flushed(&loaded, &held)?;
         self.check_listed(&loaded, &dir)?;
         self.check_receipts(&loaded)?;
         if self.keep == Keep::Tab {
@@ -1143,45 +1378,52 @@ impl World {
             });
             ensure(is_handed, || format!("the transcript of {id} is another"))?;
         }
-        let named: HashSet<String> = loaded.messages().iter().flat_map(tool_use_ids).collect();
-        let mut due = self.past.answered[..self.floor.answered].iter();
-        let late = due.find(|id| named.contains(*id) && !loaded.tool_outputs().contains_key(*id));
-        ensure(late.is_none(), || {
-            format!("the output of {late:?} should be stored by now")
-        })?;
-        let Some(floor) = &self.floor.session else {
-            return Ok(());
+        Ok(())
+    }
+
+    /// What the disk had and the file is without, nothing reaches any more, and
+    /// an archive has it. A rewind to nothing took the archive too, and what a run
+    /// says once a rewind was asked for is never stored.
+    fn check_flushed(&self, loaded: &StoredSession, held: &Held) -> Checked {
+        let Self { past, floor, .. } = self;
+        let emptied = past.transcripts.iter().rposition(Vec::is_empty);
+        let is_since = |at: usize| emptied.is_none_or(|emptied| at > emptied);
+        let mut flushed = Held::default();
+        let answered = &past.answered[..floor.answered];
+        flushed.outputs.extend(answered.iter().cloned());
+        if let Some(session) = &floor.session {
+            flushed.add(session);
+            ensure(loaded.title == session.title, || {
+                format!("the title {:?} became {:?}", session.title, loaded.title)
+            })?;
+        }
+        let mut reached = Held {
+            messages: flushed.messages.clone(),
+            ..Held::default()
         };
-        ensure(loaded.title == floor.title, || {
-            format!("the title {:?} became {:?}", floor.title, loaded.title)
-        })?;
-        for id in &named {
-            let is_missing = |had: bool, has: bool| had && !has;
-            let lost = [
-                (
-                    "output",
-                    is_missing(
-                        floor.tool_outputs().contains_key(id),
-                        loaded.tool_outputs().contains_key(id),
-                    ),
-                ),
-                (
-                    "transcript",
-                    is_missing(
-                        floor.subagent_messages().contains_key(id),
-                        loaded.subagent_messages().contains_key(id),
-                    ),
-                ),
-                (
-                    "subagent",
-                    is_missing(has_subagent(floor, id), has_subagent(loaded, id)),
-                ),
-            ];
-            if let Some((what, _)) = lost.iter().find(|(_, lost)| *lost) {
-                return Err(format!("the {what} of {id} was flushed and is gone"));
+        reached.add(loaded);
+        for reached in reached.state() {
+            reached.extend(past.unreached.iter().cloned());
+        }
+        reached
+            .check(&flushed)
+            .map_err(|why| format!("{why}, and something still reaches it"))?;
+
+        for flushed in flushed.state() {
+            flushed.retain(|id| !past.forgotten.contains(id));
+        }
+        if !is_since(floor.transcript) {
+            flushed.messages.clear();
+        }
+        for &due in floor.flushed.iter().filter(|due| is_since(**due)) {
+            let transcript = &past.transcripts[due];
+            if self.is_born(transcript) {
+                let named = transcript.iter().filter_map(|m| m.message_id.clone());
+                flushed.messages.extend(named);
             }
         }
-        Ok(())
+        held.check(&flushed)
+            .map_err(|why| format!("{why}, and no archive has it"))
     }
 
     /// Every receipt is answered or owed, never both and never twice.
@@ -1284,20 +1526,21 @@ impl World {
                 format!("the output of {call} is gone")
             })?;
         }
+        let held = Held::of(&loaded, &storage(&self.state))?;
         for subagent in self.view.subagents.values() {
             let id = &subagent.origin.parent_tool_call.0;
             let kept = loaded
                 .subagents()
                 .iter()
                 .find(|kept| kept.tool_use_id == *id);
-            let is_named = loaded
-                .messages()
-                .iter()
-                .flat_map(tool_use_ids)
-                .any(|call| call == *id);
-            ensure(kept.is_some() || !is_named, || {
+            let is_unreached = self.past.unreached.contains(id);
+            ensure(kept.is_some() || is_unreached, || {
                 format!("subagent {id} is gone")
             })?;
+            let is_held = held.subagents.contains(id)
+                || self.past.is_cut(subagent)
+                || self.past.forgotten.contains(id);
+            ensure(is_held, || format!("no archive has subagent {id}"))?;
             if let Some(kept) = kept {
                 let cost = self.view.children.get(&subagent.origin.child);
                 let cost = cost.and_then(|thread| thread.totals.cost);
@@ -1312,10 +1555,13 @@ impl World {
         }
         let kept = loaded.subagents().iter().map(|kept| &kept.tool_use_id);
         let kept = kept.chain(loaded.subagent_messages().keys());
-        let kept = kept.chain(&loaded.meta.pending_background);
+        let mut kept = kept.chain(loaded.tool_outputs().keys());
+        let gone = |id: &&String| self.past.cut.contains(*id) || self.past.swept.contains(*id);
+        // An answer can be owed with nothing left of its call.
+        let mut owed = loaded.meta.pending_background.iter();
         let back = kept
-            .chain(loaded.tool_outputs().keys())
-            .find(|id| self.past.cut.contains(*id));
+            .find(gone)
+            .or_else(|| owed.find(|id| self.past.cut.contains(*id)));
         ensure(back.is_none(), || format!("{back:?} was cut and came back"))?;
         if let Some(model) = &self.past.model
             && self.keep == Keep::Headless
@@ -1420,6 +1666,21 @@ impl World {
             }
         };
         self.past.outputs = past.outputs;
+        let mut tasks: HashMap<String, Told> = HashMap::new();
+        if let Some(loaded) = &loaded {
+            for (id, said) in loaded.subagent_messages() {
+                let task = tasks.entry(id.clone()).or_default();
+                task.is_stray = !has_subagent(loaded, id);
+                task.calls = said.iter().flat_map(tool_use_ids).collect();
+            }
+            for kept in loaded.subagents() {
+                let task = tasks.entry(kept.tool_use_id.clone()).or_default();
+                task.under.clone_from(&kept.parent_call);
+            }
+            for task in tasks.values_mut() {
+                task.has_ended = true;
+            }
+        }
         self.floor = Floor {
             log: fs::read(self.log()).unwrap_or_default(),
             session: loaded.map(Arc::new),
@@ -1430,6 +1691,9 @@ impl World {
         // Nothing of the restore is written before something happens.
         self.past.opened = self.past.transcripts.len() - 1;
         self.past.answered.clear();
+        self.past.forgotten.clear();
+        self.past.unreached.clear();
+        self.past.tasks = tasks;
         self.past.marks.clear();
         self.was_blocked = false;
         // A tab sends what waited again.
@@ -1448,6 +1712,7 @@ impl World {
             let floor = &mut self.floor;
             let since = floor.transcript..floor.transcript.max(mark.transcript);
             floor.transcript = since.end;
+            floor.flushed.push(mark.transcript);
             // A rewind to nothing took the file with it.
             if self.past.transcripts[since].iter().any(Vec::is_empty) {
                 floor.session = None;
@@ -1471,6 +1736,12 @@ impl World {
         if !log.exists() {
             let _ = fs::copy(self.log(), &log);
         }
+        // It only grows, so taken after the file it has all the file is without.
+        let archive = Path::new(SESSIONS_DIR).join(ARCHIVE_DIR);
+        copy_dir(
+            &self.state.path().join(&archive),
+            &copy.path().join(&archive),
+        );
         let torn = tear(&log, &self.floor.log, cut);
         self.block(false);
         // The copy may be ahead of what was told. All that comes is.
@@ -1631,6 +1902,8 @@ fn any_reply() -> impl Strategy<Value = Reply> {
         2 => Just(Kind::Moved),
         2 => Just(Kind::Task),
         2 => Just(Kind::MovedTask),
+        2 => Just(Kind::Batch),
+        1 => Just(Kind::Session),
     ];
     prop_oneof![
         4 => Just(Reply::Text),
@@ -1712,6 +1985,7 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), Restart, Prompt, Answer(Reply::Text), Turns(30), Restart] ; "a_subagent_cut_at_the_close")]
 #[test_case(Keep::Tab, &[Prompt, Switch(1), Answer(Reply::Piece), Restart, Prompt, Answer(Reply::Text)] ; "a_turn_cut_on_the_model_before")]
 #[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Held, Kind::Moved])), Prompt, Save, Prompt, Wait(1), Crash(None), Prompt, Rewind(1), Rewind(0)] ; "a_lost_answer_whose_call_never_got_its_receipt")]
+#[test_case(Keep::Headless, &[Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Turns(5), Cancel, Turns(9), Compact, Rewind(3), Answer(Reply::Text), Restart] ; "a_task_that_ends_as_a_rewind_holds_a_compaction_back")]
 fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
     if let Err(why) = play(keep, steps) {
         panic!("{why}\n{}", traced());

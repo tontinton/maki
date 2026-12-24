@@ -22,7 +22,7 @@ use crate::types::{EffortDialect, ThinkingFallback, dialect};
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig};
 use maki_storage::id::SessionRef;
 
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai_compat::{DEFAULT_MAX_TOKENS_FIELD, OpenAiCompatConfig, OpenAiCompatProvider};
 use super::{ResolvedAuth, Timeouts, google, plugin};
 
 const HOST_ENV: &str = "APERTURE_HOST";
@@ -37,7 +37,6 @@ pub(crate) const SLUG: &str = "aperture";
 const DISPLAY_NAME: &str = "Aperture";
 /// Tailscale handles auth, so there is no key and no login URL.
 const NO_ENV_VAR: &str = "";
-const MAX_TOKENS_FIELD: &str = "max_tokens";
 const DOC_API_URL: &str = "Aperture gateway (set APERTURE_HOST)";
 const FEATURES: &str =
     "Tailscale Aperture LLM gateway; set APERTURE_HOST or configure in providers.toml";
@@ -50,9 +49,8 @@ const DISCOVERY_NOTE: &str = "Aperture discovers models from your gateway. Set `
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(SLUG),
-    api_key_env: Cow::Borrowed(NO_ENV_VAR),
     base_url: Cow::Borrowed(""),
-    max_tokens_field: Cow::Borrowed(MAX_TOKENS_FIELD),
+    max_tokens_field: Cow::Borrowed(DEFAULT_MAX_TOKENS_FIELD),
     include_stream_usage: true,
     usage_cost: false,
     provider_name: Cow::Borrowed(DISPLAY_NAME),
@@ -453,10 +451,7 @@ fn parse_models(body: &Value, overrides: &Overrides) -> Vec<ModelInfo> {
                     .supports_thinking
                     .or_else(|| routed_spec(provider_id, &ov).map(|spec| spec.supports_thinking)),
                 supports_vision: ov.supports_vision,
-                tier: None,
-                provider_info: None,
-                extra: None,
-                effort: None,
+                ..Default::default()
             })
         })
         .collect()

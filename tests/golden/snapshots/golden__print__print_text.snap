@@ -474,10 +474,21 @@ session: [SESSION_ID]
     },
     {
       "name": "memory",
-      "description": "Persistent, project-scoped scratchpad for learnings, patterns, decisions, and gotchas across sessions.\n\n- Notes are retrieved by tag; reuse the tags from your system prompt when they fit.\n- Save important context before compaction or to build up project knowledge.\n- Keep entries concise and current. Delete outdated information.\n- Notes are plain files, and `list` and `read` report the dir.\n- To update a note, use `append` to add to the end without reading it first, or the `edit` tool on `<dir>/<name>` for targeted changes. `write` replaces the whole note and discards everything not in `content`, so reserve it for new notes and deliberate rewrites.",
+      "description": "Persistent, project-scoped scratchpad for learnings, patterns, decisions, and gotchas across sessions.\n\n- Notes are retrieved by tag; reuse the tags from your system prompt when they fit.\n- Save important context before compaction or to build up project knowledge.\n- Keep entries concise and current. Delete outdated information.\n- Notes are plain files, and `list` and `read` report the dir.\n- To update a note, use `append` to add to the end without reading it first, or the `edit` tool on `<dir>/<name>` for targeted changes. `write` replaces the whole note and discards everything not in `content`; an existing note needs `force = true` to be replaced, so reserve it for new notes and deliberate rewrites.",
       "input_schema": {
         "type": "object",
         "properties": {
+          "path": {
+            "type": "string",
+            "description": "Relative path, e.g. 'architecture.md'."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem)."
+          },
           "command": {
             "type": "string",
             "enum": [
@@ -487,22 +498,15 @@ session: [SESSION_ID]
               "append",
               "delete"
             ],
-            "description": "- `list`: tag-grouped index, no bodies; optional `tags`.\n- `read`: one body by `path`, or collated bodies by `tags`.\n- `write`: create `path` with `content`, or replace its whole body and discard what was there. Optional `tags`.\n- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.\n- `delete`: `path`."
+            "description": "- `list`: tag-grouped index, no bodies; optional `tags`.\n- `read`: one body by `path`, or collated bodies by `tags`.\n- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.\n- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write` using `force = true`.\n- `delete`: `path`."
           },
-          "path": {
-            "type": "string",
-            "description": "Relative path, e.g. 'architecture.md'."
+          "force": {
+            "type": "boolean",
+            "description": "Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites."
           },
           "content": {
             "type": "string",
             "description": "Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter."
-          },
-          "tags": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem)."
           }
         },
         "additionalProperties": false,
@@ -523,7 +527,7 @@ session: [SESSION_ID]
           },
           "resume": {
             "type": "string",
-            "description": "Failed task id. Reuses the original input and tool results."
+            "description": "Failed, interrupted or lost task id. Reuses the original input and tool results."
           },
           "description": {
             "type": "string",
@@ -563,7 +567,7 @@ session: [SESSION_ID]
     },
     {
       "name": "code_execution",
-      "description": "Execute Python in a sandbox where every tool is an async function.\n\nUse for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!\n\n- All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.\n- Tool results are complete. Only what you print/return is capped.\n- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.\n- Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.\n- Fresh sandbox each run: no state persists between executions.\n- 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.\n- Skip it when a single tool call needs no transformation.\n- NOT a thinking scratchpad. Reason in your response text.\n\n\nAvailable tools (async Python functions, keyword args only):\n- index(path: str) -> str\n- webfetch(url: str, format: str = None, timeout: int = None) -> str\n- websearch(query: str, num_results: int = None) -> str\n- bash(command: str, background: bool = None, description: str = None, timeout: int = None, workdir: str = None) -> str\n- grep(pattern: str, context_after: int = None, context_before: int = None, count: bool = None, exclude: str = None, include: str = None, limit: int = None, path: str = None) -> str\n- glob(pattern: str, path: str = None) -> str\n- skill(name: str) -> str\n- read(limit: int, path: str, offset: int = None) -> str\n- write(content: str, path: str, append: bool = None) -> str\n- edit(new_string: str, old_string: str, path: str, replace_all: bool = None) -> str\n- multiedit(edits: list, path: str) -> str\n- edit_lines(end: int, expect: str, new_string: str, path: str, start: int) -> str\n- memory(command: str, content: str = None, path: str = None, tags: list = None) -> str\n- list(path: str) -> str\n\nNot callable: task\n",
+      "description": "Execute Python in a sandbox where every tool is an async function.\n\nUse for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!\n\n- All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.\n- Tool results are complete. Only what you print/return is capped.\n- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.\n- Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.\n- Fresh sandbox each run: no state persists between executions.\n- 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.\n- Skip it when a single tool call needs no transformation.\n- NOT a thinking scratchpad. Reason in your response text.\n\n\nAvailable tools (async Python functions, keyword args only):\n- index(path: str) -> str\n- webfetch(url: str, format: str = None, timeout: int = None) -> str\n- websearch(query: str, num_results: int = None) -> str\n- bash(command: str, background: bool = None, description: str = None, timeout: int = None, workdir: str = None) -> str\n- grep(pattern: str, context_after: int = None, context_before: int = None, count: bool = None, exclude: str = None, include: str = None, limit: int = None, path: str = None) -> str\n- glob(pattern: str, path: str = None) -> str\n- skill(name: str) -> str\n- read(limit: int, path: str, offset: int = None) -> str\n- write(content: str, path: str, append: bool = None) -> str\n- edit(new_string: str, old_string: str, path: str, replace_all: bool = None) -> str\n- multiedit(edits: list, path: str) -> str\n- edit_lines(end: int, expect: str, new_string: str, path: str, start: int) -> str\n- memory(command: str, content: str = None, force: bool = None, path: str = None, tags: list = None) -> str\n- list(path: str) -> str\n\nNot callable: task\n",
       "input_schema": {
         "type": "object",
         "properties": {

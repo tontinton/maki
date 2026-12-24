@@ -16,6 +16,7 @@ local format_read_entry = h.format_read_entry
 local cap_read_output = h.cap_read_output
 local validate_write_tags = h.validate_write_tags
 local validate_write_size = h.validate_write_size
+local check_replace_gate = h.check_replace_gate
 local validate_input = h.validate_input
 local append_note = h.append_note
 
@@ -255,6 +256,17 @@ case("validate_write_size", function()
   eq(validate_write_size(string.rep("a", max)), nil, "content exactly at cap accepted")
   local err = validate_write_size(string.rep("x", max + 1))
   assert(err and err:find("exceeds " .. max) and err:find("got " .. (max + 1)), "over cap rejected with both sizes")
+end)
+
+case("check_replace_gate", function()
+  eq(check_replace_gate(nil, false), nil, "no existing file passes")
+  eq(check_replace_gate({ size = 0 }, false), nil, "empty existing file passes")
+  eq(check_replace_gate({ size = 42 }, true), nil, "force bypasses the gate")
+  local err = check_replace_gate({ size = 42 }, false)
+  assert(err and err:find("memory already holds 42 bytes"), "gate reports the existing size")
+  assert(err and err:find("force = true"), "gate mentions the force escape hatch")
+  assert(err and err:find("append"), "gate points at append")
+  assert(err and err:find("edit"), "gate points at edit")
 end)
 
 case("validate_write_tags", function()
@@ -744,6 +756,7 @@ case_tmp("append_note_refuses_deltas_that_would_outgrow_the_read_cap", function(
   assert(res == nil, "an over-cap append must not report success")
   assert(err:find("over the " .. h.MAX_FILE_BYTES .. " byte cap", 1, true), err)
   assert(err:find("condense it with `write`", 1, true), err)
+  assert(err:find("force = true", 1, true), err)
   eq(maki.fs.read(maki.fs.joinpath(dir, "big.md")), seed, "the note is left unchanged")
 end)
 

@@ -36,6 +36,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
+use crate::AppSession;
 use crate::app::{App, RESTORE_RUN_ID};
 
 pub(crate) use self::host::{HostUpdate, Resync, Told};
@@ -159,6 +160,9 @@ impl TabSession {
         app.answer_tx = Some(self.answer_tx.clone());
         app.mailbox = Some(self.mailbox.clone());
         app.shared_history = Some(Arc::clone(&self.history));
+        // What the host repaired as it opened the session is no compaction, which
+        // the first checkpoint would take it for.
+        AppSession::adopt_opened(&mut app.state.session, &self.history.load());
         app.keeper.attach(Arc::clone(&self.facts));
         app.queue.set_shared(self.queue.clone());
         let restore_tx = EventSender::new(self.agent_tx.clone(), RESTORE_RUN_ID);
@@ -506,7 +510,9 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_config::{PermissionsConfig, ToolKey};
     use maki_lua::MoveOutcome;
-    use maki_lua::test_support::{probed_event_handle, runtime, wait_next, wait_reply};
+    use maki_lua::test_support::{
+        BundledLoad, load_source_as_bundled, probed_event_handle, runtime, wait_next, wait_reply,
+    };
     use maki_protocol::{
         CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
         PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
@@ -520,6 +526,7 @@ mod tests {
     use maki_server::{AttachedStack, HostParams, LocalHost};
     use maki_storage::StateDir;
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -529,10 +536,12 @@ mod tests {
     use self::harness::{Step, World, answer, call};
     use super::shared_queue::{QueueItem, QueuedInput, mint_key};
     use super::*;
+    use crate::OpenSession;
     use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
-        MOVED_ID, RESEARCH_NAME, SLOW_TOOL, cancel_app, draft_plan, drawn_chats, enter_runtime,
-        moved_done, subagent_info, test_app, tool_start,
+        MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, draft_plan, drawn_chats,
+        enter_runtime, moved_done, store_work_beside, subagent_info, test_app, tool_start,
+        whole_tasks,
     };
     use crate::app::{
         AUTH_EXPIRED_MSG, Attention, Mode, Msg, Notification, QueuedMessage, SubmitOutcome,
@@ -542,7 +551,6 @@ mod tests {
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, DisplayRole, ExitRequest, Status, key, test_model};
     use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
-    use crate::{AppSession, OpenSession};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -590,6 +598,9 @@ maki.api.register_tool({
     const HELPER_CALL: &str = "toolu_helper";
     const HELPER_ANSWER: &str = "nothing in the attic";
     const HELPER_BODY: &str = "asking around";
+    const TASK_PLUGIN: &str = "task";
+    const TASK_SOURCE: &str = include_str!("../../../plugins/task/init.lua");
+    const TASK_CALL: &str = "toolu_task";
     const RECORDER_TOOL: &str = "recording-provider";
     const TURN_OVER: &str = "model recorded, nothing left to stream";
     const NO_CALL: &str = "the agent never reached the provider";
@@ -1229,6 +1240,38 @@ maki.api.register_tool({
             }
             said.push(envelope);
         }
+    }
+
+    /// A quit cuts a blocking task as Esc does. Its error is the only place the
+    /// model learns the resume id from, and it comes after the tab's last
+    /// checkpoint.
+    #[test]
+    fn a_quit_saves_the_resume_id_of_the_task_it_cuts() {
+        let task = json!({ "description": RESEARCH_NAME, "prompt": SECOND_PROMPT });
+        let steps = vec![Step::new(call(TASK_CALL, TASK_PLUGIN, task)), Step::stuck()];
+        let mut world = World::start(ECHO_PLUGIN, ECHO_SOURCE, steps);
+        let saved = TempDir::new().unwrap();
+        let saved_in = saved.path().join(TASK_PLUGIN);
+        // The subagent runs on the scripted model of its chat.
+        let source = format!(
+            "maki.agent.resolve_model = function() return {{}} end\n\
+             maki.session.data_dir = function() return {saved_in:?} end\n{TASK_SOURCE}"
+        );
+        load_source_as_bundled(&world.host, TASK_PLUGIN, &source, BundledLoad::default()).unwrap();
+        world.prompt(1, FIRST_PROMPT);
+        world.next_request();
+        assert_eq!(world.next_request().prompts(), [SECOND_PROMPT]);
+
+        let quit = world.quit();
+
+        let blocks = quit.saved.messages().iter().flat_map(|m| &m.content);
+        let told = blocks.filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        });
+        let told: Vec<&str> = told.collect();
+        let resume = format!(r#"{{"resume":"{TASK_CALL}""#);
+        assert!(told.len() == 1 && told[0].contains(&resume), "{told:?}");
     }
 
     /// The images of a reply, the usage on the last call's row and the answer
@@ -2185,6 +2228,42 @@ maki.api.register_tool({
         let messages = reopened.session.messages().iter();
         let mut said = messages.filter_map(Message::first_text_content);
         assert!(said.any(|text| text.starts_with(FIRST_ANSWER)));
+    }
+
+    /// A build before message ids and stored owners wrote it. The names an open
+    /// gives, or the result it drops that no call asked for, are no compaction,
+    /// and there is no archive to get the tasks beside the chat back from.
+    #[test_case(false ; "named")]
+    #[test_case(true ; "named_and_repaired")]
+    fn an_old_session_keeps_the_work_beside_it_as_it_opens(repaired: bool) {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut old = AppSession::new(&test_model().spec(), HOST_CWD);
+        if repaired {
+            let orphan = ContentBlock::tool_result(ECHO_CALL, FIRST_ANSWER, false);
+            old.push_message(Message {
+                content: vec![orphan],
+                ..Default::default()
+            });
+        }
+        old.push_message(Message::user(RESUMED_HISTORY_TEXT.into()));
+        old.push_message(answer(FIRST_ANSWER).message);
+        store_work_beside(&mut old);
+        let id = old.id;
+        OpenSession::claimed(old, &storage).store(&storage).unwrap();
+
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        let open = OpenSession::load(id, &storage).unwrap();
+        let history = app.apply_loaded_session(open, &test_model());
+        handles.attach(history, &mut app);
+        app.checkpoint();
+
+        let session = &app.state.session;
+        assert_eq!(session.messages().len(), 2);
+        assert!(session.messages().iter().all(|m| m.message_id.is_some()));
+        assert_eq!(whole_tasks(session), WORK_BESIDE);
     }
 
     /// The host starts from what the file holds, so the tab neither draws the

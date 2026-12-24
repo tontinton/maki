@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, now_millis, save_tokens};
-use reqwest::Client;
 use serde::Deserialize;
 use tokio::time::sleep;
 use tracing::{debug, error, warn};
@@ -16,13 +15,10 @@ use crate::providers::managed_auth::OAuthFlow;
 use crate::providers::oauth_loopback::{
     self, LoginMethod, LoginPage, LoginSite, LoginUi, Loopback, TerminalUi,
 };
-use crate::providers::{
-    KeyPool, ResolvedAuth, UNAUTHORIZED_STATUS, client_builder, status_and_text, urlenc,
-};
+use crate::providers::{KeyPool, ResolvedAuth, UNAUTHORIZED_STATUS, status_and_text, urlenc};
 
 use super::catalog;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -93,16 +89,6 @@ struct DeviceTokenError {
     interval: Option<u64>,
 }
 
-pub(super) fn http_client(timeout: Duration) -> Result<Client, AgentError> {
-    client_builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("http client: {e}"),
-        })
-}
-
 fn oauth_form_headers() -> Vec<(&'static str, String)> {
     vec![
         ("content-type", "application/x-www-form-urlencoded".into()),
@@ -118,7 +104,7 @@ async fn post_form(url: &str, body: &str, timeout: Duration) -> Result<(u16, Str
             message: "refusing to send xAI credentials to an untrusted endpoint".into(),
         });
     }
-    let client = http_client(timeout)?;
+    let client = oauth_loopback::side_client(timeout)?;
     let mut builder = client.post(url);
     for (key, value) in oauth_form_headers() {
         builder = builder.header(key, value);
@@ -284,7 +270,7 @@ async fn finish_login(
 ) -> Result<(), AgentError> {
     save_tokens(dir, PROVIDER, &tokens)?;
     ui.say("Authenticated successfully.");
-    match catalog::refresh(&tokens.access).await {
+    match catalog::list_models(&tokens.access, true).await {
         Ok(models) => {
             ui.say(&format!(
                 "Loaded {} models from your xAI catalog.",

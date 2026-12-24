@@ -59,7 +59,9 @@ use self::ui::CallHold;
 pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
-use crate::persist::{Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls};
+use crate::persist::{
+    Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
+};
 use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
 use crate::services::login::{HostLogins, Logins};
@@ -1329,6 +1331,8 @@ fn fork_stored(
         .flat_map(tool_use_ids)
         .filter(|call| !kept.contains(call))
         .collect();
+    // Nothing runs in the copy, so no running work is among the roots.
+    let roots = unnamed_tasks(&base, &gone);
     let (kept, cut) = messages.split_at(keep);
     let told_or_not = Arc::clone(base.shared_messages());
     owe_cut_answers(&mut base.meta, kept, cut.iter().chain(&*told_or_not));
@@ -1342,7 +1346,7 @@ fn fork_stored(
     fork.meta.context_size = context_size;
     fork.replace_messages(messages);
     if !gone.is_empty() {
-        remove_calls(&mut fork, &gone);
+        remove_calls(&mut fork, &gone, roots);
     }
     fork.save(&claim, storage).map_err(|e| internal(&e))?;
     Ok((fork, claim, cwd))
@@ -1594,6 +1598,7 @@ fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::future::{pending, ready};
     use std::iter;
     use std::path::Path;
     use std::slice;
@@ -1602,14 +1607,19 @@ mod tests {
     use futures::{FutureExt, StreamExt};
     use maki_agent::tools::ToolRegistry;
     use maki_agent::{Cutter, InputSource, InterruptSource, TaskEnd, ToolOutput};
+    use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, ExcludedTools, MessageId,
         PermissionAnswer, PromptInput, Sequenced, SessionEvent, TokenUsage, ToolCall, ToolCallId,
         ToolStatus, UiEvent, UiSupport, WinId,
     };
-    use maki_providers::{ContentBlock, Role, TaskAnswer, TaskSettled};
-    use maki_storage::sessions::{SESSIONS_DIR, StoredTokenUsage};
+    use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
+    use maki_providers::{
+        AgentError, ContentBlock, ModelInfo, ProviderEvent, RequestOptions, Role, StopReason,
+        StreamResponse, TaskAnswer, TaskSettled, Timeouts,
+    };
+    use maki_storage::sessions::{DATA_DIR, SESSIONS_DIR, StoredSubagent, StoredTokenUsage};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1660,6 +1670,12 @@ mod tests {
     const EMPTIED_KEPT: &str = "a rewind to nothing must take the session off disk";
     const UNTOLD_CALL: &str = "toolu_untold";
     const SUMMARIZED_CALL: &str = "toolu_summarized";
+    const NESTED_TASK: &str = "session-nested";
+    const NESTED_CALL: &str = "toolu_nested";
+    const DEEP_TASK: &str = "session-deep";
+    const DEEP_CALL: &str = "toolu_deep";
+    const MONITOR_TASK: &str = "session-monitor";
+    const MONITOR_CALL: &str = "toolu_monitor";
     const ANSWERS_NO_CALL: &str = "a fork must be owed no answer to a call it never made";
     const STAYS_DELETED: &str = "a deleted session must not come back with a write still owed";
     const QUEUED_WRITE_DELETED: &str = "the delete took what a prompt queued behind it stored";
@@ -1668,6 +1684,17 @@ mod tests {
     const KEPT_PAST_GRACE: &str = "an ended log outlived its last grace";
     const KEPT_UNASKED: &str = "a host whose clients cannot rebind kept an ended log";
     const TEST_PLUGIN: &str = "host-tests";
+    const TASK_PLUGIN: &str = "task";
+    const CHAT_DIR: &str = "chat";
+    const TASK_PLUGIN_SRC: &str = include_str!("../../../plugins/task/init.lua");
+    const BATCH_PLUGIN: &str = "batch";
+    const BATCH_PLUGIN_SRC: &str = include_str!("../../../plugins/batch/init.lua");
+    const DELEGATED_CALL: &str = "toolu_delegated";
+    const TASK_PROMPT: &str = "find the cookie";
+    const STOPPED_BY_USER: &str = "stopped by user";
+    /// Both of the task plugin's resume hints say it.
+    const RESUME_CALL: &str = "call task with ";
+    const SETTLE_POLL: Duration = Duration::from_millis(10);
     const PARK_TOOL: &str = "park";
     const PARKED_CALL: &str = "toolu_parked";
     /// What the plugin's own cancel hook answers, see [`PARK_SRC`].
@@ -1913,7 +1940,7 @@ maki.api.register_tool({
     /// What the stream says up to the first event `last` holds for.
     async fn events_until(
         subscription: &mut Subscription,
-        last: impl Fn(&Sequenced) -> bool,
+        mut last: impl FnMut(&Sequenced) -> bool,
     ) -> Vec<Sequenced> {
         let mut seen = Vec::new();
         let read = async {
@@ -1989,6 +2016,10 @@ maki.api.register_tool({
         (info.id, subscription)
     }
 
+    fn moved_a_call(event: &Sequenced) -> bool {
+        matches!(&event.event, SessionEvent::Background { tasks } if !tasks.is_empty())
+    }
+
     /// The calls each background list names.
     fn background_lists(events: &[Sequenced]) -> Vec<Vec<&str>> {
         events
@@ -2000,6 +2031,234 @@ maki.api.register_tool({
                 _ => None,
             })
             .collect()
+    }
+
+    /// The model of a chat and of the subagent it starts. The first request of
+    /// the chat makes `call`, and the subagent never gets an answer. Neither does
+    /// a chat that `hangs` once its call has one.
+    #[derive(Clone)]
+    struct Delegating {
+        call: ContentBlock,
+        hangs: bool,
+    }
+
+    impl Provider for Delegating {
+        fn stream_message<'a>(
+            &'a self,
+            _model: &'a Model,
+            messages: &'a [Message],
+            _system: &'a str,
+            _tools: &'a Value,
+            _event_tx: &'a UnboundedSender<ProviderEvent>,
+            _opts: RequestOptions,
+            _session_id: Option<&'a SessionRef>,
+        ) -> ProviderFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                if messages[0].user_text() == Some(TASK_PROMPT) {
+                    pending::<()>().await;
+                }
+                let is_first = messages.iter().all(|m| m.role == Role::User);
+                if self.hangs && !is_first {
+                    pending::<()>().await;
+                }
+                let (block, stop_reason) = match is_first {
+                    true => (self.call.clone(), StopReason::ToolUse),
+                    false => (
+                        ContentBlock::Text { text: REPLY.into() },
+                        StopReason::EndTurn,
+                    ),
+                };
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![block],
+                        ..Message::default()
+                    },
+                    stop_reason: Some(stop_reason),
+                    ..StreamResponse::default()
+                })
+            })
+        }
+
+        fn list_models(&self) -> ProviderFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(ready(Ok(Vec::new())))
+        }
+    }
+
+    impl Connector for Delegating {
+        fn connect<'a>(
+            &'a self,
+            _model: &'a mut Model,
+            _timeouts: Timeouts,
+        ) -> ProviderFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            Box::pin(ready(Ok(Arc::new(self.clone()) as Arc<dyn Provider>)))
+        }
+    }
+
+    /// Whether the call of a task holds up its run.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Called {
+        Blocks,
+        /// It moves, and the run ends.
+        Moves,
+        /// It moves, and the run goes on.
+        MovesAhead,
+    }
+
+    /// What cuts a subagent short.
+    #[derive(Clone, Copy)]
+    enum CutBy {
+        StopOfTheSubagent,
+        StopOfTheCall,
+        Esc,
+        Close,
+    }
+
+    /// The `task` plugin asks the session's own reason what to tell the model. A
+    /// stop is the user's choice, so the model gets no way back and nothing stays
+    /// on disk. What Esc or the end of the chat cut can be resumed.
+    ///
+    /// On the real clock, since Lua runs on its own thread.
+    #[test_case(CutBy::StopOfTheSubagent, TASK_PLUGIN, Called::Blocks, true ; "a_stopped_task")]
+    #[test_case(CutBy::StopOfTheSubagent, TASK_PLUGIN, Called::Moves, true ; "a_stopped_moved_task")]
+    #[test_case(CutBy::StopOfTheSubagent, TASK_PLUGIN, Called::MovesAhead, true ; "a_stopped_moved_task_with_its_run_open")]
+    #[test_case(CutBy::StopOfTheSubagent, BATCH_PLUGIN, Called::Moves, true ; "a_task_stopped_in_a_moved_batch")]
+    #[test_case(CutBy::StopOfTheCall, TASK_PLUGIN, Called::Blocks, true ; "the_call_of_a_task")]
+    #[test_case(CutBy::StopOfTheCall, TASK_PLUGIN, Called::Moves, true ; "the_moved_call_of_a_task")]
+    #[test_case(CutBy::StopOfTheCall, BATCH_PLUGIN, Called::Moves, true ; "a_moved_batch_with_a_task")]
+    #[test_case(CutBy::Esc, TASK_PLUGIN, Called::Blocks, false ; "esc")]
+    #[test_case(CutBy::Close, TASK_PLUGIN, Called::Moves, false ; "the_end_of_the_session")]
+    #[test_case(CutBy::Close, BATCH_PLUGIN, Called::Moves, false ; "the_end_of_the_session_with_a_batch")]
+    #[tokio::test]
+    async fn only_a_task_nobody_stopped_can_be_resumed(
+        cut: CutBy,
+        tool: &'static str,
+        called: Called,
+        stopped: bool,
+    ) {
+        let background = called != Called::Blocks;
+        let task = json!({
+            "description": NESTED_TASK, "prompt": TASK_PROMPT, "background": background,
+        });
+        let input = match tool {
+            BATCH_PLUGIN => {
+                json!({"tool_calls": [{"tool": TASK_PLUGIN, "parameters": task}]})
+            }
+            _ => task,
+        };
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let plugins = PluginHost::start(Arc::clone(&registry), Interaction::None, true).unwrap();
+        // The subagent runs on the model of its chat, which no provider lists, and
+        // its files stay out of the state dir of whoever runs the test.
+        let saved = state.path().join(DATA_DIR).join(CHAT_DIR).join(TASK_PLUGIN);
+        let task_source = format!(
+            "maki.agent.resolve_model = function() return {{}} end\n\
+             maki.session.data_dir = function() return {saved:?} end\n{TASK_PLUGIN_SRC}"
+        );
+        for (name, source) in [
+            (TASK_PLUGIN, &*task_source),
+            (BATCH_PLUGIN, BATCH_PLUGIN_SRC),
+        ] {
+            load_source_as_bundled(&plugins, name, source, BundledLoad::default()).unwrap();
+        }
+        let provider = Delegating {
+            call: ContentBlock::tool_use(DELEGATED_CALL, tool, input),
+            hangs: called == Called::MovesAhead,
+        };
+        let stack = ScriptedStack::with_registry(provider, registry);
+        let host = LocalHost::new(HostParams {
+            lua: Some(LuaHost::shared(plugins.event_handle())),
+            ..HostParams::new(
+                Arc::new(stack),
+                StateDir::from_path(state.path().to_path_buf()),
+            )
+        });
+        let (session, mut subscription) = detached(&host, &cwd).await;
+
+        send(&host, &subscription, FIRST, prompt()).await;
+        let mut child = None;
+        // A task that moved can be announced after the run it left ended.
+        let mut waits_for_run = called == Called::Moves;
+        let mut waits_for_move = called == Called::MovesAhead;
+        let mut heard = events_until(&mut subscription, |event| {
+            if let SessionEvent::Subagent { origin, .. } = &event.event {
+                child = Some(origin.child.clone());
+            }
+            waits_for_run &= !root_run_ended(event);
+            waits_for_move &= !moved_a_call(event);
+            child.is_some() && !waits_for_run && !waits_for_move
+        })
+        .await;
+        let child = child.unwrap();
+        let target = match cut {
+            CutBy::StopOfTheSubagent => Some(CancelTarget::Subagent {
+                child: child.clone(),
+            }),
+            CutBy::StopOfTheCall => Some(CancelTarget::Tool {
+                call: ToolCallId(DELEGATED_CALL.into()),
+            }),
+            CutBy::Esc => Some(CancelTarget::All),
+            CutBy::Close => None,
+        };
+        if let Some(target) = target {
+            send(&host, &subscription, SECOND, Command::Cancel { target }).await;
+            heard.extend(
+                events_until(&mut subscription, |event| {
+                    matches!(&event.event, SessionEvent::ToolCall { call }
+                            if call.id.0 == DELEGATED_CALL && !call.backgrounded
+                                && call.output.is_some())
+                })
+                .await,
+            );
+        }
+        host.close(session).await.unwrap();
+        let rest = time::timeout(HANG_GUARD, subscription.events.by_ref().collect::<Vec<_>>());
+        heard.extend(rest.await.expect(HUNG));
+
+        let summary = heard.iter().find_map(|event| match &event.event {
+            SessionEvent::Subagent {
+                origin,
+                ended: Some(end),
+                ..
+            } if origin.child == child => end.summary.clone(),
+            _ => None,
+        });
+        let is_a_stop = summary
+            .as_ref()
+            .is_some_and(|why| why.contains(STOPPED_BY_USER));
+        assert_eq!(is_a_stop, stopped, "{summary:?}");
+        let told: Vec<&str> = heard
+            .iter()
+            .filter_map(|event| match &event.event {
+                SessionEvent::ToolCall { call } => Some(&*call.output.as_ref()?.text),
+                _ => None,
+            })
+            .collect();
+        let offers = told.iter().any(|text| text.contains(RESUME_CALL));
+        if stopped && background && tool == TASK_PLUGIN {
+            let mut ends = heard.iter().filter_map(|event| match &event.event {
+                SessionEvent::ToolCall { call } if call.id.0 == DELEGATED_CALL => {
+                    call.ended_at.map(|_| &call.status)
+                }
+                _ => None,
+            });
+            assert_eq!(ends.next_back(), Some(&ToolStatus::Cancelled));
+        }
+        // The end of a session comes too late for its model to hear of it.
+        let is_told = !stopped && !matches!(cut, CutBy::Close);
+        assert_eq!(offers, is_told, "{told:?}");
+        // Both files, once the plugin is through with them.
+        let left = if stopped { 0 } else { 2 };
+        let files = || fs::read_dir(&saved).into_iter().flatten().flatten().count();
+        time::timeout(HANG_GUARD, async {
+            while files() != left {
+                time::sleep(SETTLE_POLL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} files of the subagent are left", files()));
     }
 
     /// The suite's detached tool stands in for the plugins' registry. Here a
@@ -2664,6 +2923,83 @@ maki.api.register_tool({
         assert_eq!(fork.messages(), messages.as_slice());
         assert!(fork.tool_outputs().contains_key(GUARDED_CALL));
         assert_eq!(fork.meta.context_size, KEPT_CONTEXT);
+    }
+
+    /// The copy takes a task with the `batch` two levels above it, on either side
+    /// of the cut. What a plugin ran beside the chat goes along, and so does a
+    /// task an older build stored without its owner.
+    #[test_case(false, true ; "stored_behind_the_batch")]
+    #[test_case(false, false ; "stored_over_the_batch")]
+    #[test_case(true, true ; "live_behind_the_batch")]
+    #[test_case(true, false ; "live_over_the_batch")]
+    fn a_fork_takes_a_nested_task_only_with_its_batch(is_live: bool, kept: bool) {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let mut messages = mid_call();
+        let result = ContentBlock::tool_result(GUARDED_CALL, REPLY, false);
+        messages.push(named(
+            ANSWERED,
+            Message {
+                content: vec![result],
+                ..Message::default()
+            },
+        ));
+        messages.push(named(SECOND, Message::user(REPLY.into())));
+        let calling = |call: &str| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(call, GUARDED_CALL, Value::Null)],
+            ..Message::default()
+        };
+        // The id of each, the call it ran under and the one it made.
+        let tasks = [
+            (DEEP_TASK, Some(NESTED_CALL), DEEP_CALL),
+            (NESTED_TASK, Some(GUARDED_CALL), NESTED_CALL),
+            (MONITOR_TASK, None, MONITOR_CALL),
+        ];
+        let mut stored = store(&storage, state.path(), messages.clone());
+        for (id, _, call) in tasks {
+            stored.set_subagent_messages(id.into(), vec![calling(call)], tool_use_ids);
+            let output = ToolOutput::Plain(REPLY.into());
+            stored.insert_tool_output(call.into(), Arc::new(output));
+        }
+        let subagents = tasks.map(|(id, under, _)| StoredSubagent {
+            tool_use_id: id.into(),
+            name: id.into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: Some(Arc::from(TEST_PLUGIN)),
+            parent_call: under.map(str::to_owned),
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        });
+        stored.set_subagents(subagents.to_vec());
+        let source_claim = SessionClaim::acquire(stored.id, &storage).unwrap();
+        stored.save(&source_claim, &storage).unwrap();
+        let live = is_live.then(|| {
+            let transcript = Transcript {
+                messages,
+                context_size: KEPT_CONTEXT,
+                model: OTHER_MODEL.into(),
+                kept: Some(Arc::new(stored.clone())),
+            };
+            (transcript, state.path().to_path_buf())
+        });
+
+        let source = SessionId(stored.id.to_string());
+        let at = at(if kept { ANSWERED } else { PROMPTED }, CursorSide::After);
+        let claim = SessionClaim::fresh(&storage);
+        let (fork, ..) = fork_stored(&source, live, None, at.as_ref(), claim, &storage).unwrap();
+
+        for (id, under, call) in tasks {
+            let found = [
+                fork.subagents().iter().any(|task| task.tool_use_id == id),
+                fork.subagent_messages().contains_key(id),
+                fork.tool_outputs().contains_key(call),
+            ];
+            assert_eq!(found, [kept || under.is_none(); 3], "{id}");
+        }
     }
 
     /// A shorter copy measures only what it kept, or its first prompt

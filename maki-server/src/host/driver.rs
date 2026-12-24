@@ -774,8 +774,10 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// Ends the subagent `call` opened, for one whose stop the runtime no
-    /// longer holds. `false` when it had ended.
+    /// Ends the subagent `call` opened, as stopped by the user. The runtime's
+    /// own stops only cancel, which reads as a turn cut from above, and the
+    /// parent would be told how to resume what the user just stopped. `false`
+    /// when it had ended.
     fn end_subagent(&self, call: &str) -> bool {
         self.inboxes
             .get(call)
@@ -1895,7 +1897,8 @@ impl Driver {
                     .map(|subagent| subagent.origin.parent_tool_call.0.clone())
                     .ok_or_else(not_running)?;
                 let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
-                if !runtime.cancel_subagent(&call) && !self.end_subagent(&call) {
+                let ended = self.end_subagent(&call);
+                if !runtime.cancel_subagent(&call) && !ended {
                     return Err(not_running());
                 }
             }

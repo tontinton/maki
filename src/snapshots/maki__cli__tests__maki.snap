@@ -10,6 +10,7 @@ Commands:
   auth      Manage API authentication
   models    List all available models
   session   Manage sessions
+  usage     Token usage per model and provider by day, week, month or year
   index     Run the index tool on a file to see how it looks like
   mcp       Manage MCP server authentication
   update    Update maki to the latest version

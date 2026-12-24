@@ -57,6 +57,7 @@ pub(crate) const SLUG: &str = "anthropic";
 pub(crate) const DISPLAY_NAME: &str = "Anthropic";
 const ENV_VAR: &str = "ANTHROPIC_API_KEY";
 pub(crate) const API_KEY_HEADER: &str = "x-api-key";
+const KEY_HEADER: KeyHeader = KeyHeader::Raw(API_KEY_HEADER);
 const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4-6";
 const LOGIN_URL: &str = "https://console.anthropic.com/settings/keys";
 /// The messages endpoint, which is what the docs quote; the provider itself
@@ -382,21 +383,6 @@ fn usage_eligible(
             .is_none_or(|url| first_party(url, configured_override))
 }
 
-fn resolve_anthropic_base_url() -> Option<String> {
-    let config = maki_config::providers::ProvidersConfig::load();
-    maki_config::providers::resolve_base_url("anthropic", config.get("anthropic"))
-}
-
-fn resolve_auth_from_key(
-    key: &str,
-    base_url: Option<String>,
-) -> Result<super::ResolvedAuth, AgentError> {
-    Ok(
-        super::ResolvedAuth::new("anthropic", vec![(API_KEY_HEADER.into(), key.to_string())])?
-            .with_base_url(base_url),
-    )
-}
-
 pub struct Anthropic {
     client: Client,
     auth: Arc<Mutex<super::ResolvedAuth>>,
@@ -417,9 +403,11 @@ pub struct Anthropic {
 
 impl Anthropic {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve("anthropic", ENV_VAR)?;
-        let resolved_base_url = resolve_anthropic_base_url();
-        let resolved = resolve_auth_from_key(pool.current(), resolved_base_url.clone())?;
+        let pool = KeyPool::resolve(SLUG, ENV_VAR)?;
+        let resolved_base_url = super::resolve_base_url(SLUG);
+        let resolved = KEY_HEADER
+            .auth(SLUG, pool.current())?
+            .with_base_url(resolved_base_url.clone());
         debug!(keys = pool.len(), "using API key authentication");
         Ok(Self {
             client: super::http_client(timeouts),
@@ -643,7 +631,7 @@ impl Provider for Anthropic {
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        KeyRotation::over(&self.key_pool, &self.auth, KeyHeader::Raw(API_KEY_HEADER))
+        KeyRotation::over(&self.key_pool, &self.auth, KEY_HEADER)
     }
 
     fn prompt_cache_ttl(&self) -> Option<Duration> {
@@ -745,6 +733,7 @@ pub(crate) async fn parse_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::NOT_AN_OBJECT;
     use crate::test_support::{Canned, serve, sse_body, sse_event};
     use crate::{
         ContentBlock, EMPTY_RESPONSE_MARKER, InputTransformation, ProviderEvent, Role, StopReason,
@@ -1848,9 +1837,20 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
         }
     }
 
+    #[test_case("{broken", "line 1" ; "malformed_json")]
+    #[test_case("null", NOT_AN_OBJECT ; "json_null")]
     #[tokio::test]
-    async fn parse_sse_malformed_tool_json_keeps_the_error_for_dispatch() {
-        let sse_data = "\
+    async fn parse_sse_bad_tool_input_keeps_the_error_for_dispatch(
+        partial_json: &str,
+        error: &str,
+    ) {
+        let delta = json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
+        });
+        let sse_data = [
+            "\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\
 \n\
@@ -1858,13 +1858,17 @@ event: content_block_start\n\
 data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"read\"}}\n\
 \n\
 event: content_block_delta\n\
-data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{broken\"}}\n\
+data: ",
+            &delta.to_string(),
+            "\n\
 \n\
 event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+        ]
+        .concat();
 
         let (tx, _rx) = unbounded_channel();
         let resp = parse_sse(
@@ -1880,7 +1884,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
         assert_eq!(tools[0].1, "read");
         assert_eq!(*tools[0].2, Value::Object(Default::default()));
         assert!(
-            tools[0].3.is_some_and(|e| e.contains("line 1")),
+            tools[0].3.is_some_and(|e| e.contains(error)),
             "input error: {:?}",
             tools[0].3
         );

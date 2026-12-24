@@ -334,6 +334,26 @@ struct ToolAccumulator {
     arguments: String,
 }
 
+fn accumulator<'a>(
+    accumulators: &'a mut [ToolAccumulator],
+    event: &Value,
+) -> Option<&'a mut ToolAccumulator> {
+    match event["output_index"].as_u64() {
+        Some(index) => accumulators
+            .iter_mut()
+            .find(|acc| acc.output_index == index),
+        None => accumulators.last_mut(),
+    }
+}
+
+fn text_or_json(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(text) => Cow::Borrowed(text.as_str()),
+        Value::Object(object) => Cow::Owned(serde_json::to_string(object).unwrap_or_default()),
+        _ => Cow::Borrowed(""),
+    }
+}
+
 pub(crate) async fn parse_sse(
     mut events: SseBody,
     event_tx: &UnboundedSender<ProviderEvent>,
@@ -359,7 +379,7 @@ pub(crate) async fn parse_sse(
                 .as_str()
                 .unwrap_or("unknown error")
                 .to_string();
-            return Err(AgentError::api(500, message));
+            return Err(AgentError::api(FAILED_RESPONSE_STATUS, message));
         }
 
         let Ok(parsed) = serde_json::from_str::<Value>(data) else {
@@ -408,22 +428,11 @@ pub(crate) async fn parse_sse(
             }
 
             "response.function_call_arguments.delta" => {
-                let delta: Cow<'_, str> = if let Some(s) = parsed["delta"].as_str() {
-                    Cow::Borrowed(s)
-                } else if let Some(obj) = parsed["delta"].as_object() {
-                    Cow::Owned(serde_json::to_string(obj).unwrap_or_default())
-                } else {
-                    Cow::Borrowed("")
-                };
-                if !delta.is_empty() {
-                    let acc = if let Some(idx) = parsed["output_index"].as_u64() {
-                        tool_accumulators.iter_mut().find(|a| a.output_index == idx)
-                    } else {
-                        tool_accumulators.last_mut()
-                    };
-                    if let Some(acc) = acc {
-                        acc.arguments.push_str(&delta);
-                    }
+                let delta = text_or_json(&parsed["delta"]);
+                if !delta.is_empty()
+                    && let Some(acc) = accumulator(&mut tool_accumulators, &parsed)
+                {
+                    acc.arguments.push_str(&delta);
                 }
             }
 
@@ -445,21 +454,8 @@ pub(crate) async fn parse_sse(
                 if item["type"].as_str() == Some("function_call") {
                     let call_id = item["call_id"].as_str().unwrap_or_default().to_string();
                     let name = item["name"].as_str().unwrap_or_default().to_string();
-                    let arguments = if let Some(s) = item["arguments"].as_str() {
-                        s.to_string()
-                    } else if let Some(obj) = item["arguments"].as_object() {
-                        serde_json::to_string(obj).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    let acc = if let Some(idx) = parsed["output_index"].as_u64() {
-                        tool_accumulators
-                            .iter_mut()
-                            .find(|acc| acc.output_index == idx)
-                    } else {
-                        tool_accumulators.last_mut()
-                    };
-                    if let Some(acc) = acc {
+                    let arguments = text_or_json(&item["arguments"]).into_owned();
+                    if let Some(acc) = accumulator(&mut tool_accumulators, &parsed) {
                         let should_emit_start = acc.name.is_empty() && !name.is_empty();
                         if acc.call_id.is_empty() {
                             acc.call_id = call_id.clone();

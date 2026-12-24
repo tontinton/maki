@@ -4,6 +4,7 @@ return {
   ["maki.agent.call_tool"] = true,
   ["maki.agent.callable_tools"] = true,
   ["maki.agent.list"] = true,
+  ["maki.agent.load_checkpoint"] = true,
   ["maki.agent.resolve_model"] = true,
   ["maki.agent.session"] = true,
   ["maki.agent.system_prompt"] = true,

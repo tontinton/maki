@@ -1448,8 +1448,7 @@ pub(super) async fn process_tool_calls(
         let hold = ctx
             .mailbox
             .as_ref()
-            .zip(scope.handle())
-            .map(|(mailbox, handle)| mailbox.hold_call(&id, handle));
+            .map(|mailbox| mailbox.hold_call(&scope));
         let guard = CallGuard::new(scope);
         ids.push(id.clone());
         // Abort on drop, so a run that ends mid-turn takes its calls with it.

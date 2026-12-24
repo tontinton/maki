@@ -11,12 +11,13 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::agent::{CallIds, default_instruction_files};
-use crate::cancel::{CancelHandle, CancelToken};
+use crate::call_scope::CallScope;
+use crate::cancel::CancelToken;
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
 use crate::tools::registry::HeaderFuture;
 use crate::tools::{BackgroundFor, FileAccess, ToolContext, ToolRegistry, interpreter_ctx};
-use crate::{AgentConfig, AgentMode, EventSender, ModelSlot, RunLedger, ToolOutputLines};
+use crate::{AgentConfig, AgentMode, Cutter, EventSender, ModelSlot, RunLedger, ToolOutputLines};
 
 pub const BACKGROUND_PLAN_WRITE_DENIED: &str =
     "the chat is in plan mode, so background sessions can't change files";
@@ -56,7 +57,7 @@ struct LiveSession {
     changed: Notify,
     /// The model calls running now, a moved one until its work settles, by
     /// call id, so a host stops one of them and nothing else.
-    calls: Mutex<HashMap<String, CancelHandle>>,
+    calls: Mutex<HashMap<String, Arc<CallScope>>>,
 }
 
 /// Besides the notices, it tracks every background receipt the model holds
@@ -628,7 +629,7 @@ impl SessionMailbox {
     /// tracks is dropped, so a result never answers a call the model no
     /// longer made.
     pub fn settle(&self, id: &str, notice: Option<BackgroundNotice<'_>>) {
-        lock(&self.live.calls).remove(id);
+        self.release_call(id);
         self.change(|state| {
             if !state.untrack(id) {
                 tracing::debug!(id, "result of a background task nobody waits for");
@@ -662,21 +663,28 @@ impl SessionMailbox {
         })
     }
 
-    /// Makes the model call `id` stoppable by [`Self::cancel_call`] while it
-    /// runs. A call that moved stays so until its work settles here.
-    pub fn hold_call(&self, id: &str, call: CancelHandle) -> CallHold {
-        lock(&self.live.calls).insert(id.to_owned(), call);
+    /// Makes a model call stoppable by [`Self::cancel_call`] while it runs. A call
+    /// that moved stays so until its work settles here.
+    pub fn hold_call(&self, call: &Arc<CallScope>) -> CallHold {
+        let id = call.id().to_owned();
+        lock(&self.live.calls).insert(id.clone(), Arc::clone(call));
         CallHold {
             mailbox: Some(self.clone()),
-            id: id.to_owned(),
+            id,
         }
     }
 
-    /// Stops the running call `id`, moved or not, and only it. `false` when
-    /// no call of this session runs under that id.
+    /// The user stops the running call `id`, moved or not, with the sessions
+    /// under it, and nothing else. `false` when no call of this session runs
+    /// under that id.
     pub fn cancel_call(&self, id: &str) -> bool {
-        let call = lock(&self.live.calls).remove(id);
-        call.inspect(CancelHandle::fire).is_some()
+        let call = self.release_call(id);
+        call.inspect(|call| call.stop(Cutter::User)).is_some()
+    }
+
+    /// Handed out, so the lock is free by the time the scope drops.
+    fn release_call(&self, id: &str) -> Option<Arc<CallScope>> {
+        lock(&self.live.calls).remove(id)
     }
 
     /// The receipt for `id` left the history (a rewind): nothing may answer it.
@@ -817,6 +825,7 @@ impl SessionMailbox {
     /// The work behind `id` died without a result, with the plugin host that
     /// ran it (`/reload`, exit). Nothing else would ever settle it.
     pub fn lose(&self, id: &str, label: &TaskLabel) {
+        self.release_call(id);
         self.change(|state| {
             if state.untrack(id) {
                 state.push_lost(id, label);
@@ -901,7 +910,7 @@ impl CallHold {
 impl Drop for CallHold {
     fn drop(&mut self) {
         if let Some(mailbox) = &self.mailbox {
-            lock(&mailbox.live.calls).remove(&self.id);
+            mailbox.release_call(&self.id);
         }
     }
 }

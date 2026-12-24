@@ -96,9 +96,8 @@ pub(crate) struct BackgroundTask {
     pub(crate) session: MakiId,
     /// `None` under session scope: nothing but the chat and the plugin ends it.
     pub(crate) task: Option<u64>,
-    /// Who stopped it. Only [`Self::stop`] writes it, the first stop sticks,
-    /// and it is written before the cancel fires, so the work cut short can
-    /// tell who did it.
+    /// Who ended it early. The first one sticks, and it is written before the
+    /// cancel fires, so the work can tell who cut it.
     pub(crate) stopped: Option<Cutter>,
     /// The subagent session it runs. A session's own entry has it from the
     /// start. A moved `task` call gets it when the session it runs under the
@@ -131,6 +130,9 @@ impl BackgroundTask {
         if let Some(control) = &self.control {
             control.end(EndReason::Stopped(by));
         }
+        if let Fire::Call(trigger) = &self.cancel {
+            trigger.note_stop(by);
+        }
     }
 
     /// The session a moved call runs under its own id, opened before or after
@@ -140,6 +142,17 @@ impl BackgroundTask {
             control.end(EndReason::Stopped(by));
         }
         self.control = Some(control);
+    }
+
+    /// Who stopped it past the registry: a host by the call's id, or by the
+    /// session the call runs, which leaves the call's own token alone. A call that
+    /// did not fail got by without that session.
+    fn stopped_elsewhere(&self, failed: bool) -> Option<Cutter> {
+        let control = self.control.as_ref().filter(|_| failed);
+        match control.and_then(|control| control.ended()) {
+            Some(EndReason::Stopped(by)) => Some(by),
+            _ => self.cancel.stopped_by_host().then_some(Cutter::User),
+        }
     }
 
     fn label(&self, tool: &str) -> TaskLabel {
@@ -451,7 +464,8 @@ impl BackgroundTasks {
     /// The stop is recorded before the work is cut short, so the work sees
     /// who stopped it. A moved call stays listed until [`Self::deliver`],
     /// which needs its session, plugin and stop. Its work is fired right away,
-    /// outside the lock.
+    /// outside the lock. Nested sessions get the stop too: the token alone reads
+    /// as a cancel, and a `task` in a stopped `batch` would offer a resume.
     pub(crate) fn stop(&self, id: &str, by: Cutter) {
         let fired = {
             let mut entries = self.locked();
@@ -459,7 +473,11 @@ impl BackgroundTasks {
                 return;
             };
             entry.stop(by);
-            entry.is_call().then(|| entry.cancel.disarm())
+            let fired = entry.is_call().then(|| entry.cancel.disarm());
+            for nested in entries.iter_mut().filter(|e| e.parent() == Some(id)) {
+                nested.stop(by);
+            }
+            fired
         };
         if fired.is_none() {
             self.remove(id);
@@ -543,8 +561,8 @@ impl BackgroundTasks {
             tracing::debug!(id, "final reply of a background task that already settled");
             return;
         };
-        if task.cancel.stopped_by_host() {
-            task.stopped.get_or_insert(Cutter::User);
+        if let Some(by) = task.stopped_elsewhere(done.is_error) {
+            task.stopped.get_or_insert(by);
         }
         task.cancel.finish();
         let output = done.output.as_text();
@@ -730,10 +748,12 @@ impl BackgroundTasks {
             .collect()
     }
 
-    /// A moved call ends as a user stop does: fired now and kept until its
-    /// final reply, so [`Self::deliver`] stays the one place that settles its
-    /// receipt and closes its task tab. [`Self::lose_all`] covers a host that
-    /// dies before the reply.
+    /// A moved call is fired now and kept until its final reply, so
+    /// [`Self::deliver`] stays the one place that settles its receipt and
+    /// closes its task tab. [`Self::lose_all`] covers a host that dies first.
+    ///
+    /// Nobody chose to stop the work, so its session must end as cancelled and
+    /// not as stopped: a `task` keeps its checkpoint only then.
     fn retire(&self, doomed: impl Fn(&BackgroundTask) -> bool) {
         let (fired, retired): (Vec<_>, Vec<_>) = {
             let mut entries = self.locked();
@@ -741,7 +761,7 @@ impl BackgroundTasks {
                 .iter_mut()
                 .filter(|e| doomed(e) && is_running_call(e))
                 .map(|e| {
-                    e.stop(Cutter::User);
+                    e.stopped = Some(Cutter::User);
                     e.cancel.disarm()
                 })
                 .collect();
@@ -773,9 +793,9 @@ impl BackgroundTasks {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use maki_agent::ToolOutput;
     use maki_agent::cancel::CancelToken;
     use maki_agent::tools::test_support::stub_seed;
+    use maki_agent::{SessionStub, ToolOutput};
     use maki_providers::{RequestOptions, TaskSettled};
     use std::collections::BTreeSet;
     use std::iter;
@@ -1393,6 +1413,19 @@ pub(crate) mod tests {
         assert!(!registry.contains(NESTED_ID));
     }
 
+    #[test]
+    fn stopping_a_call_stops_the_sessions_nested_in_it() {
+        let chat = MakiId::generate();
+        let _live = live(chat);
+        let (registry, controls) = registry_with_nested(chat);
+
+        registry.stop(CALL_ID, Cutter::User);
+
+        for control in controls {
+            assert_eq!(control.ended(), Some(EndReason::Stopped(Cutter::User)));
+        }
+    }
+
     /// The session a moved call runs hears of the call's stop whichever came
     /// first, and the stop still counts when that session was already over.
     #[test_case(true, false ; "session_attached_before_the_stop")]
@@ -1446,14 +1479,14 @@ pub(crate) mod tests {
         assert_eq!(chat_mailbox.unsettled(), [OTHER_CALL_ID]);
     }
 
-    /// Retiring ends a moved call the way a user stop does, so its final
-    /// reply still settles the receipt quietly and closes its task tab.
     #[test_case(Retire::Session ; "session_end")]
     #[test_case(Retire::Mailbox ; "run_end")]
     fn a_retired_moved_call_reports_its_end_quietly(retire: Retire) {
         let session = MakiId::generate();
         let (mailbox, _seed) = live(session);
         let (registry, token) = registry_with_call(session);
+        let control = Arc::new(SessionControl::new(&token));
+        registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
         let (tx, mut rx) = unbounded_channel();
 
         match retire {
@@ -1462,6 +1495,7 @@ pub(crate) mod tests {
         }
 
         assert!(token.is_cancelled());
+        assert_eq!(control.ended(), Some(EndReason::Cancelled));
         assert_eq!(registry.stopped_by(CALL_ID), Some(Cutter::User));
         assert!(registry.contains(CALL_ID), "{KEPT_UNTIL_DELIVER}");
 
@@ -1625,19 +1659,26 @@ pub(crate) mod tests {
         );
     }
 
-    /// A host's cancel reaches the work by the call's id alone, and still
-    /// reads as the user's stop: quiet, and cancelled rather than failed.
-    #[test]
-    fn a_call_the_host_cancelled_ends_cancelled_and_quiet() {
+    /// A host's stop reaches the work by the call's id alone, or by the session
+    /// the call runs. Either reads as the user's: quiet, and cancelled rather than
+    /// failed.
+    #[test_case(false ; "by_its_id")]
+    #[test_case(true ; "by_its_session")]
+    fn a_call_the_host_stopped_ends_cancelled_and_quiet(by_session: bool) {
         let session = MakiId::generate();
         let (mailbox, _seed) = live(session);
         let (call, _run, _) = call_scope(false);
-        let handle = call.handle().expect("running");
         let trigger = call.move_to(moved_home()).expect("first move");
         let (registry, mut events) = registry_with_hosted_call(session, Some(Fire::Call(trigger)));
 
-        handle.fire();
-        assert!(call.cancel().is_cancelled());
+        if by_session {
+            let control = Arc::new(SessionControl::new(call.cancel()));
+            registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
+            control.end(EndReason::Stopped(Cutter::User));
+        } else {
+            call.stop(Cutter::User);
+        }
+        assert_eq!(call.cancel().is_cancelled(), !by_session);
         registry.deliver(CALL_ID, done(OUTPUT, true), None);
 
         assert_eq!(
@@ -1647,5 +1688,51 @@ pub(crate) mod tests {
         assert!(mailbox.claim_wake().is_empty());
         let settled = mailbox.drain();
         assert_eq!(settled[0].settles().unwrap().end, TaskEnd::Cancelled);
+    }
+
+    /// A handler can open two sessions under its one call, and do well without
+    /// the one somebody stopped.
+    #[test]
+    fn a_call_that_did_well_without_its_stopped_session_still_reports() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, mut events) = registry_with_hosted_call(session, None);
+        let control = Arc::new(SessionControl::default());
+        registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
+
+        control.end(EndReason::Stopped(Cutter::User));
+        registry.deliver(CALL_ID, done(OUTPUT, false), None);
+
+        assert_eq!(
+            host_ends(&mut events),
+            [(TaskEnd::Finished, Some(OUTPUT.to_owned()))]
+        );
+        assert_eq!(mailbox.claim_wake().len(), 1);
+    }
+
+    /// A child of a moved `batch` whose model took long to look up. The end of
+    /// the chat is no stop, so it leaves that child something to resume.
+    #[test_case(|registry, _| registry.stop(CALL_ID, Cutter::Parent), EndReason::Stopped(Cutter::Parent) ; "stopped")]
+    #[test_case(BackgroundTasks::end_session, EndReason::Cancelled ; "cut_with_its_chat")]
+    fn a_session_opened_late_hears_how_its_moved_call_ended(
+        end: fn(&BackgroundTasks, MakiId),
+        heard: EndReason,
+    ) {
+        let session = MakiId::generate();
+        let _live = live(session);
+        let (call, _run, _) = call_scope(false);
+        let trigger = call.move_to(moved_home()).expect("first move");
+        let (registry, _events) = registry_with_hosted_call(session, Some(Fire::Call(trigger)));
+
+        end(&registry, session);
+        let control = Arc::new(SessionControl::new(call.cancel()));
+        call.add_session(SessionStub {
+            ui_id: NESTED_ID.to_owned(),
+            plugin: Arc::from(PLUGIN),
+            name: String::new(),
+            control: Arc::clone(&control),
+        });
+
+        assert_eq!(control.ended(), Some(heard));
     }
 }
