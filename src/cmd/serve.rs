@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,8 +193,7 @@ async fn run_here(
         };
         if let Some(code) = code {
             eprintln!("{e}");
-            maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
-            process::exit(code);
+            crate::exit(code);
         }
     }
     served?;

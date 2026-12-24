@@ -1,7 +1,6 @@
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
-use std::process;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,7 +15,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_server::{AttachedStack, AttachingHost, HostParams};
 use maki_ui::{OpenSession, RunOutcome};
 
-use crate::TELEMETRY_SHUTDOWN_TIMEOUT;
+use crate::FAILURE_EXIT_CODE;
 use crate::bootstrap::{self, Bootstrap, Mode};
 use crate::claude_stream::Headless;
 use crate::cli::Cli;
@@ -26,9 +25,6 @@ use crate::remote::Target;
 use crate::resume::{self, Resolved};
 use crate::sdk_mode;
 use crate::setup;
-
-/// What `-p` exits with when its result is an error, as Claude Code does.
-const FAILED_RESULT_EXIT_CODE: i32 = 1;
 
 fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
     if disable {
@@ -98,8 +94,7 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
 /// on a stream cut off before its session ended.
 fn exit_unless_answered(answered: bool) {
     if !answered {
-        maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
-        process::exit(FAILED_RESULT_EXIT_CODE);
+        crate::exit(FAILURE_EXIT_CODE);
     }
 }
 
@@ -252,8 +247,7 @@ async fn run_ui(
                 }
                 teardown.finish(stack.plugin_host);
                 if code != 0 {
-                    maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
-                    process::exit(code);
+                    crate::exit(code);
                 }
                 return Ok(());
             }

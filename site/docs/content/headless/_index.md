@@ -44,13 +44,17 @@ JSON output includes `type`, `subtype`, `is_error`, `duration_ms`, `num_turns`, 
 | `error_max_turns` | `--max-turns` stopped the run |
 | `error_max_budget_usd` | `--max-budget-usd` stopped the run |
 
-Every subtype except `success` sets `"is_error":true`, and a `-p` run then exits with 1, in `text` output too. After a provider error, `result` holds the error message and `stop_reason` is `null`.
+Every subtype except `success` sets `"is_error":true`. After a provider error, `result` holds the error message and `stop_reason` is `null`.
 
 `usage` totals the whole run rather than the last turn. On a multi-turn run
 `input_tokens` is near zero and `cache_read_input_tokens` carries the volume,
 because every turn after the first reads the prompt from cache.
 
 Add `--verbose` to include full turn-by-turn messages in the output.
+
+The exit code is 0 when the run succeeds and 1 when it ends with
+`"is_error":true`, in every output format. A run [stopped by a
+signal](#stopping-a-run) has its own exit codes.
 
 ## Sessions
 
