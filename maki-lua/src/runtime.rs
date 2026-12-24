@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
@@ -39,6 +40,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle as LocalJoinHandle, LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -3320,6 +3322,15 @@ impl SpawnQueue {
     }
 }
 
+/// Takes a message that is already there. Use this on the Lua thread instead of
+/// tokio's `try_recv`, which parks the thread when it meets a half-finished
+/// send. That park shares its wake-up with the host's `block_on` and can eat the
+/// one meant for the `LocalSet`, which can then sleep for good. Such a send
+/// counts as not there yet here.
+pub(crate) fn recv_ready<T>(rx: &mut UnboundedReceiver<T>) -> Option<T> {
+    unconstrained(rx.recv()).now_or_never().flatten()
+}
+
 /// A queue's receiving end, kept next to its sender until the dispatcher
 /// takes it, so the queue has exactly one reader.
 pub(crate) struct QueueRx<T>(RefCell<Option<UnboundedReceiver<T>>>);
@@ -3792,7 +3803,7 @@ async fn drain_barrier(
     loop {
         gate.drain().await;
         let mut held = false;
-        while let Ok(task) = spawn_rx.try_recv() {
+        while let Some(task) = recv_ready(spawn_rx) {
             held |= matches!(task.lifetime, TaskLifetime::Held);
             spawn_async_task(lua, gate, task);
         }
@@ -6005,10 +6016,10 @@ pub fn spawn(
 
             runtime.block_on(local.run_until(async {
                 loop {
-                    while let Ok(task) = spawn_rx.try_recv() {
+                    while let Some(task) = recv_ready(&mut spawn_rx) {
                         spawn_async_task(&rt.lua, &gate, task);
                     }
-                    while let Ok(cb) = defer_rx.try_recv() {
+                    while let Some(cb) = recv_ready(&mut defer_rx) {
                         spawn_deferred_callback(&rt.lua, &gate, cb);
                     }
                     // Nothing to serve, so spend the lull on native codegen.
@@ -6494,7 +6505,6 @@ mod tests {
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
-    use futures::FutureExt;
     use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
     use maki_agent::cancel::CancelTrigger;
     use std::future::poll_fn;
@@ -8950,5 +8960,54 @@ mod tests {
 
         assert!(suffix.contains(&receipt_tag(MOVED_CALL_ID)), "{suffix}");
         assert_eq!(suffix.contains(STOP_TOOL), offers_stop, "{suffix}");
+    }
+
+    /// Lost wake-ups are a race inside tokio's channel (#2006), so this keeps
+    /// sends landing while the drains run. Every round waits for its answer,
+    /// which makes a single lost wake-up stop the whole test.
+    #[test]
+    fn draining_a_channel_keeps_the_local_set_awake() {
+        const CHANNELS: usize = 4;
+        const SENDERS: usize = 3;
+        const ROUNDS: usize = 20_000;
+        const BURST: usize = 8;
+        const LIMIT: Duration = Duration::from_secs(120);
+        const LOCAL_SET_ASLEEP: &str = "the LocalSet lost a wake-up";
+
+        let (done_tx, done_rx) = sync_channel(1);
+        thread::spawn(move || {
+            let local = LocalSet::new();
+            let drains = TaskTracker::new();
+            for _ in 0..CHANNELS {
+                let (tx, mut rx) = unbounded_channel::<Arc<Semaphore>>();
+                for _ in 0..SENDERS {
+                    let tx = tx.clone();
+                    HOST_RUNTIME.spawn(async move {
+                        let answered = Arc::new(Semaphore::new(0));
+                        for _ in 0..ROUNDS {
+                            for _ in 0..BURST {
+                                tx.send(Arc::clone(&answered)).unwrap();
+                            }
+                            let answers = answered.acquire_many(BURST as u32).await;
+                            answers.unwrap().forget();
+                        }
+                    });
+                }
+                drains.spawn_local_on(
+                    async move {
+                        while let Some(first) = rx.recv().await {
+                            iter::once(first)
+                                .chain(iter::from_fn(|| recv_ready(&mut rx)))
+                                .for_each(|answered| answered.add_permits(1));
+                        }
+                    },
+                    &local,
+                );
+            }
+            drains.close();
+            HOST_RUNTIME.block_on(local.run_until(drains.wait()));
+            let _ = done_tx.send(());
+        });
+        done_rx.recv_timeout(LIMIT).expect(LOCAL_SET_ASLEEP);
     }
 }

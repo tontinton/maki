@@ -2,6 +2,8 @@
 //! source, real `maki.json` / `maki.async`, with model I/O replaced by
 //! scriptable Lua stubs.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::fs;

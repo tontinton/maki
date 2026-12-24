@@ -1,5 +1,7 @@
 //! Async agent loop with tools.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod agent;
 pub mod call_scope;
 pub mod cancel;

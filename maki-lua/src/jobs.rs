@@ -26,7 +26,7 @@ use crate::agent_autocmd::HostEvent;
 use crate::api::fs::{Line, LineCutter, MAX_READ_BYTES, expand_tilde};
 use crate::loader::EventHandle;
 use crate::plugin_permissions::Ceiling;
-use crate::runtime::{Narrowed, with_jobs};
+use crate::runtime::{Narrowed, recv_ready, with_jobs};
 
 const DEFAULT_TAIL: usize = 20;
 pub(crate) const MAX_TAIL_LINES: usize = 1024;
@@ -1027,7 +1027,7 @@ pub(crate) struct JobEvents {
 
 impl JobEvents {
     fn try_recv(&self) -> Option<JobEvent> {
-        let event = self.rx.try_lock().ok()?.try_recv().ok()?;
+        let event = recv_ready(&mut *self.rx.try_lock().ok()?)?;
         self.queue.popped(&event);
         Some(event)
     }

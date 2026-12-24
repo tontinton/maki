@@ -3,4 +3,6 @@ disallowed-methods = [
   { path = "uuid::Uuid::new_v7", reason = "use maki_storage::id::MakiId::generate (base58-encoded UUIDv7)", allow-invalid = true },
   { path = "uuid::Uuid::now_v7", reason = "use maki_storage::id::MakiId::generate (base58-encoded UUIDv7)", allow-invalid = true },
   { path = "mlua::Thread::into_async", reason = "abandoned coroutines would drop their futures inside the GC; use Function::call_async (see AGENTS.md, Drop invariant)", allow-invalid = true },
+  { path = "tokio::sync::mpsc::Receiver::try_recv", reason = "parks on the parker `block_on` uses and can eat its wake-up (#2006); use `recv_ready` in maki-lua, or await `recv`", allow-invalid = true },
+  { path = "tokio::sync::mpsc::UnboundedReceiver::try_recv", reason = "parks on the parker `block_on` uses and can eat its wake-up (#2006); use `recv_ready` in maki-lua, or await `recv`", allow-invalid = true },
 ]

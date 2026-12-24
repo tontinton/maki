@@ -2,6 +2,8 @@
 //! parker tool registers a move hook and waits, standing in for a long
 //! command.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use maki_lua::test_support::wait_next;

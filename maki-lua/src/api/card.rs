@@ -28,6 +28,7 @@ use crate::api::agent::{Progress, SessionStats};
 use crate::api::tool::compact_line;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
+use crate::runtime::recv_ready;
 
 const MIN_LINES: usize = 1;
 pub(crate) const DEFAULT_LINES: usize = 3;
@@ -1289,7 +1290,7 @@ impl<'a> Painter<'a> {
 fn waiting(
     feed: &mut UnboundedReceiver<SessionActivity>,
 ) -> impl Iterator<Item = SessionActivity> + '_ {
-    iter::from_fn(|| feed.try_recv().ok())
+    iter::from_fn(|| recv_ready(feed))
 }
 
 fn take_in(

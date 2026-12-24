@@ -1,3 +1,7 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "runs on a tokio worker, which has a parker of its own"
+)]
 use std::future::Future;
 use std::iter;
 use std::mem;

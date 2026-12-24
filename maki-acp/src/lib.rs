@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod commands;
 pub mod elicitation;
 pub mod methods;
