@@ -247,6 +247,7 @@ impl App {
             ("results", !self.tapped.results.is_empty()),
             ("unannounced", !self.tapped.unannounced.is_empty()),
             ("pending_rewind", self.pending_rewind.is_some()),
+            ("unforgotten", !self.unforgotten.is_empty()),
             ("retry_info", self.retry_info.is_some()),
         ]
         .into_iter()

@@ -1625,6 +1625,12 @@ waiting for the next prompt.
   a client sets is the session's, and the last one wins. `by` names who changed the title, the
   folder, the plan file, the draft or the task list. A hold is the exception and belongs to its
   sender.
+- **A client says only what its own user changed.** It never answers what another one set, or two
+  tabs on one session would answer each other for good. The one exception is the thinking level
+  after a switch of the model, which the host leaves to its frontend (decision 24). Each tab names
+  its own once, and nobody answers a level. A TUI sends its draft when its input box changed, at
+  once and then at most every 200 ms, and what was held back before it leaves the session. It does
+  not show another client's draft, plan file or folder yet, and says nothing about them.
 - **Drafts have acks of their own.** One comes with every keystroke, and they would push out the
   acks of prompts. A draft that is resent sets nothing again, or it would replace what another
   client typed since.
@@ -1658,9 +1664,11 @@ waiting for the next prompt.
   in, which is the recorded one for a `Resume` that names none.
 - **Who changes the directory.** Tools run in the cwd of the host's process, which every session
   of that process shares. The host only records the folder and tells it. The TUI, whose host runs
-  in its own process, then changes the directory itself, for all its tabs, and only once the host
-  accepted. So a refused `SetCwd` moves nothing. A host whose process no client shares would have
-  to change the directory itself before it could list `set_cwd`.
+  in its own process, changes the directory itself, for all its tabs, and then tells the host. So
+  `/cd` answers at once, and a `!ls` typed right behind it runs in the new folder. The system
+  refuses nearly all the paths the host would, and then nothing is sent. If the host refuses one
+  all the same, like a name that is no UTF-8, the TUI says so and stays where it went. A host whose
+  process no client shares would have to change the directory itself before it could list `set_cwd`.
 - **Plan file.** It is what the TUI stores as `plan_path` and `plan_written`: the file, and
   whether the user was shown the finished plan. The event tells other clients, also after a
   reconnect, that there is a plan to offer, and that there is none once one of them implemented
@@ -1684,7 +1692,9 @@ waiting for the next prompt.
   own. One that still runs, or that a plugin keeps open, is `still_running`: its agent would go on
   writing to a task that is gone. With `part` only that piece has to be finished, and the others
   may run on. `not_running` says the opposite, hence a code of its own. A task of an earlier
-  process is in no fold, only in the file, and is told as forgotten all the same.
+  process is in no fold, only in the file, and is told as forgotten all the same. A TUI shows a
+  task as ended from the stop on, so its user can delete one that still winds down. It then waits
+  with the command until its fold says that the work is over.
 - **What the fold keeps of it.** The subagent and its thread go. The call stays, since the
   transcript still draws its row. `SessionView::forgotten` holds the mark, for the call or for a
   part, and a forgotten call takes its parts along. A subagent of one piece of the call is a task
@@ -1761,6 +1771,10 @@ a tab.
   the earliest, or 1 s when only the session's meta moved. A prompt a run took counts as queued
   until the transcript has its `message_id`, so each write holds it once. No session uses it
   yet, as the TUI still writes its own.
+- **What the user asked his model for** is what a tab's file keeps of the thinking level and fast
+  mode. `Config` says what the model runs, and one that cannot do the level yet runs another. So the
+  TUI tells its host the wish with a request in process (`LocalSession::ask_for`), which no wire has:
+  for any other client the host settles the level (decision 24).
 - **A session somebody only looks at** keeps its file byte by byte. What the open changed, like
   a repaired message, a price, or in a tab a model that is gone, stays in memory and goes out
   with the first real change. That holds only if the file has the session, so whoever opens a

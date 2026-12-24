@@ -65,7 +65,7 @@ pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
-    Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
+    Asked, Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
 };
 use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
@@ -310,6 +310,13 @@ pub enum LocalInput {
     },
 }
 
+/// A command as [`LocalSession::post`] takes it.
+pub struct LocalPost {
+    pub key: CommandKey,
+    pub command: Command,
+    pub local: Option<LocalWork>,
+}
+
 impl LocalSession {
     fn subscription(&self) -> MutexGuard<'_, SubscriptionId> {
         self.subscription
@@ -327,6 +334,45 @@ impl LocalSession {
         command: Command,
         local: Option<LocalWork>,
     ) -> impl Future<Output = Result<CommandAck, ApiError>> + Send + 'static {
+        let send = &mut |request| self.requests.send(request).is_ok();
+        self.post_with(
+            LocalPost {
+                key,
+                command,
+                local,
+            },
+            send,
+        )
+    }
+
+    /// [`Self::post`] for several at once. The session takes them in one step, so
+    /// no save has some of them queued and the rest nowhere.
+    pub fn post_all(
+        &self,
+        posts: Vec<LocalPost>,
+    ) -> Vec<impl Future<Output = Result<CommandAck, ApiError>> + Send + use<>> {
+        let mut requests = Vec::with_capacity(posts.len());
+        let acks = posts.into_iter().map(|post| {
+            self.post_with(post, &mut |request| {
+                requests.push(request);
+                true
+            })
+        });
+        let acks = acks.collect();
+        // A session that ended drops them, and their acks say so.
+        let _ = self.requests.send(Request::Together(requests));
+        acks
+    }
+
+    fn post_with(
+        &self,
+        LocalPost {
+            key,
+            command,
+            local,
+        }: LocalPost,
+        send: &mut dyn FnMut(Request) -> bool,
+    ) -> impl Future<Output = Result<CommandAck, ApiError>> + Send + use<> {
         let (reply, answer) = oneshot::channel();
         let (model, refused) = match &command {
             Command::Config {
@@ -373,11 +419,10 @@ impl LocalSession {
         let sent = if refused.is_some() {
             false
         } else if holds_order {
-            self.steering.post(item, prompt, |posted| {
-                self.requests.send(request(posted)).is_ok()
-            })
+            self.steering
+                .post(item, prompt, |posted| send(request(posted)))
         } else {
-            self.requests.send(request(Posted::Aside)).is_ok()
+            send(request(Posted::Aside))
         };
         let session = self.info.id.clone();
         async move {
@@ -389,6 +434,12 @@ impl LocalSession {
             }
             answer.await.map_err(|_| ended(&session))?
         }
+    }
+
+    /// What the user wants of his model, for the session file. No client on a wire
+    /// has a say in it, since there the host settles the level (decision 24).
+    pub fn ask_for(&self, asked: Asked) {
+        let _ = self.requests.send(Request::Asked(asked));
     }
 
     /// The frontend is stopping the session: the host takes nothing more
@@ -618,6 +669,10 @@ enum Request {
         posted: Posted,
         reply: oneshot::Sender<Result<CommandAck, ApiError>>,
     },
+    /// Commands the session takes in one step, see [`LocalSession::post_all`].
+    Together(Vec<Request>),
+    /// See [`LocalSession::ask_for`].
+    Asked(Asked),
     Detach {
         subscription: SubscriptionId,
         reply: oneshot::Sender<Result<(), ApiError>>,
@@ -765,8 +820,17 @@ impl LocalHost {
         }
     }
 
+    fn writer_slot(&self) -> MutexGuard<'_, Weak<StorageWriter>> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`AttachingHost::save_through`].
+    fn save_through(&self, writer: &Arc<StorageWriter>) {
+        *self.writer_slot() = Arc::downgrade(writer);
+    }
+
     fn writer(&self) -> Arc<StorageWriter> {
-        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut writer = self.writer_slot();
         writer.upgrade().unwrap_or_else(|| {
             let spawned = Arc::new(StorageWriter::new(
                 self.params.storage.clone(),

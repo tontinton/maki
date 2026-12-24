@@ -890,6 +890,10 @@ impl TabHost {
                 } => Some(HostUpdate::AnswerLost { id }),
                 _ => None,
             },
+            Asked::Cwd => match error {
+                ApiError::Ended { .. } => None,
+                _ => Some(HostUpdate::Refused { message }),
+            },
         };
         if let Some(update) = update {
             self.tell(update);

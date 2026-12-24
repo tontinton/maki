@@ -109,6 +109,16 @@ pub struct Leaving {
     pub forgotten: Vec<String>,
 }
 
+/// What the user of a tab asked its model for. The model may not do it yet, so
+/// the config of a run can say another level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Asked {
+    pub thinking: StoredThinking,
+    /// Somebody picked `thinking`, so no config moves it any more.
+    pub thinking_explicit: bool,
+    pub fast: bool,
+}
+
 /// A session handed back, for whoever opens it next.
 pub struct Taken {
     pub session: Arc<StoredSession>,
@@ -194,6 +204,8 @@ struct Record {
     /// Somebody picked the session's thinking level, so it does not follow the
     /// config any more.
     is_thinking_picked: bool,
+    /// Goes over what the config says, once a frontend told it.
+    asked: Option<Asked>,
     /// The run that started last, until the transcript hears of it: one that
     /// never got going leaves the session on what the last one ran under.
     starting: Option<Started>,
@@ -339,6 +351,7 @@ impl Recorder {
             writer,
             context_size: session.meta.context_size,
             is_thinking_picked: session.meta.thinking_explicit,
+            asked: None,
             starting: None,
             ran: None,
             unborn,
@@ -460,6 +473,11 @@ impl Recorder {
     /// with it.
     pub fn pick_thinking(&self, is_picked: bool) {
         self.with(|record| record.is_thinking_picked = is_picked);
+    }
+
+    /// The next checkpoint stores what the user asked for, whatever his model runs.
+    pub fn ask_for(&self, asked: Asked) {
+        self.with(|record| record.asked = Some(asked));
     }
 
     /// A run took `items` off the queue. They count as queued until the
@@ -839,6 +857,11 @@ impl Record {
                 self.edit().set_model(config.model.clone());
             }
         }
+        if let Some(asked) = self.asked {
+            meta.thinking = Some(asked.thinking);
+            meta.thinking_explicit = asked.thinking_explicit;
+            meta.fast = asked.fast;
+        }
         if snapshot.is_some_and(|next| self.session.loses_turns_to(next)) {
             self.offer_before_cut();
         }
@@ -1137,7 +1160,7 @@ mod tests {
     use maki_storage::StateDir;
     use maki_storage::frame::StoredFrame;
     use maki_storage::id::MakiId;
-    use maki_storage::sessions::{SESSIONS_DIR, SealedBy, StoredEffect, StoredRule};
+    use maki_storage::sessions::{Effort, SESSIONS_DIR, SealedBy, StoredEffect, StoredRule};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1442,6 +1465,15 @@ mod tests {
 
         fn configure(&mut self, config: SessionConfig) {
             self.publish(SessionEvent::Config { config });
+        }
+
+        fn asked(&mut self, thinking: StoredThinking, thinking_explicit: bool) {
+            self.recorder.ask_for(super::Asked {
+                thinking,
+                thinking_explicit,
+                fast: true,
+            });
+            self.recorder.checkpoint(&self.view, self.cutting);
         }
 
         fn draft(&mut self, text: &str, writers: Option<DraftWriters>) {
@@ -3039,6 +3071,37 @@ mod tests {
         let stored = rig.stored().await;
         assert_eq!(subagent_ids(&stored), [OTHER_TASK], "{CUT_CAME_BACK}");
         assert!(stored.meta.pending_background.is_empty(), "{CUT_CAME_BACK}");
+    }
+
+    /// The config of a run says what the model does, which is not what the user
+    /// asked for if the model cannot do it yet. A mode switch says the config again.
+    #[test_case(true ; "a_level_somebody_picked")]
+    #[test_case(false ; "a_level_that_follows_the_config")]
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_keeps_what_its_user_asked_for(explicit: bool) {
+        const WISH: StoredThinking = StoredThinking::Effort {
+            level: Effort::High,
+        };
+        let clamped = |mode| SessionConfig {
+            thinking: Some(StoredThinking::Off.to_string()),
+            fast: false,
+            ..config(MODEL, mode)
+        };
+        let mut rig = rig(Keep::Tab);
+        rig.configure(clamped(Mode::Build));
+        rig.prompt(PROMPT);
+        rig.asked(WISH, explicit);
+        rig.recorder.pick_thinking(!explicit);
+        rig.configure(clamped(plan()));
+        rig.answered();
+        rig.end();
+
+        let meta = rig.stored().await.meta;
+        assert_eq!(meta.mode, Some(StoredMode::Plan));
+        assert_eq!(
+            (meta.thinking, meta.thinking_explicit, meta.fast),
+            (Some(WISH), explicit, true)
+        );
     }
 
     /// The model waits again for an answer the rewind took. Another cut can be on

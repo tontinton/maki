@@ -11,6 +11,7 @@ use maki_agent::headless::{AttachedParams, Connector, PromptSlots};
 use maki_agent::mcp;
 use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::PermissionManager;
+use maki_agent::session::StoredSession;
 use maki_agent::user_shell::{self, ShellEvent};
 use maki_agent::{
     AgentConfig, AgentMode, AgentSeed, CallIds, CancelToken, Envelope, EventSender,
@@ -37,7 +38,7 @@ use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, usage_log, with_plan_file,
 };
-use crate::persist::Recorder;
+use crate::persist::{Recorder, StorageWriter};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
 
@@ -46,7 +47,7 @@ use crate::services::commands::SessionCommands;
 pub struct AttachedStack {
     pub config: AgentConfig,
     pub tool_output_lines: ToolOutputLines,
-    /// Each tab forks its own, so session rules stay per session.
+    /// Each session a tab takes gets a fork, so its rules stay its own.
     pub permissions: Arc<PermissionManager>,
     /// One set of servers for every session, which the host stops.
     pub mcp: Option<McpHandle>,
@@ -65,13 +66,16 @@ pub struct AttachRequest {
     /// The settings the frontend starts the session with. `model` names
     /// [`Self::model`].
     pub config: SessionConfig,
-    /// The tab's own, which outlive the session until WP15 moves the session
-    /// rules onto the host.
+    /// The session's own. The tab shows and changes them too, until WP15 moves the
+    /// session rules onto the host.
     pub permissions: Arc<PermissionManager>,
     /// What the session's models connect through, `None` for the providers
     /// the process registered.
     pub connector: Option<Arc<dyn Connector>>,
     pub mailbox: SessionMailbox,
+    /// The session `transcript` came out of, with the receipts the last process
+    /// left unanswered. `None` for one nothing was stored for.
+    pub stored: Option<Arc<StoredSession>>,
     /// What the session starts from, and the prefix it was sent under.
     pub transcript: Vec<Message>,
     pub frame: Option<Arc<StoredFrame>>,
@@ -156,6 +160,7 @@ impl AttachingHost {
             permissions,
             connector,
             mailbox,
+            stored,
             transcript,
             frame,
             call_ids,
@@ -172,6 +177,11 @@ impl AttachingHost {
             title,
             subscriber,
         } = request;
+        // Ahead of the first run, which reads them, and of whoever asks the mailbox
+        // what is owed.
+        if let Some(stored) = stored {
+            mailbox.restore_lost(&stored.meta.pending_background, &transcript);
+        }
         let host = &self.host;
         let stack = &self.stack;
         let session = SessionId(session_ref.to_string());
@@ -285,6 +295,14 @@ impl AttachingHost {
             events: subscription,
             feed,
         }
+    }
+
+    /// From here on the host writes and deletes through the frontend's writer, so
+    /// both use the one slot a session has there, and what fails is told in the
+    /// frontend and not on stderr. The host only borrows it, so the frontend can
+    /// still shut it down.
+    pub fn save_through(&self, writer: &Arc<StorageWriter>) {
+        self.host.save_through(writer);
     }
 
     /// Where another client reaches the sessions attached here.
@@ -431,21 +449,27 @@ async fn authenticate_mcp(mcp: McpHandle) {
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+
     use futures::StreamExt;
     use maki_agent::headless::no_prompt_slots;
     use maki_agent::permissions::PermissionCheck;
-    use maki_agent::{AgentEvent, CancelTrigger, HistorySnapshot, PermissionsConfig};
+    use maki_agent::{
+        AgentEvent, AgentInput, CancelTrigger, HistorySnapshot, InputSource, PermissionsConfig,
+    };
     use maki_config::ToolKey;
     use maki_config::project::{self, TrustMode};
     use maki_protocol::{
         ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PromptInput, RejectCode, SessionApi, SessionEvent, SessionView,
+        ConfigChange, PromptInput, QueueItemId, RejectCode, SessionApi, SessionEvent, SessionView,
         SubscribeRequest, UiSupport, feature,
     };
+    use maki_providers::ThinkingConfig;
     use maki_storage::sessions::SESSIONS_DIR;
     use maki_storage::usage::usage_scan;
     use tempfile::TempDir;
 
+    use super::super::{LocalInput, LocalPost, LocalWork};
     use super::*;
     use crate::testing::{ScriptedProvider, Turn};
 
@@ -457,6 +481,8 @@ mod tests {
     const WRITE: &str = "write";
     const ELSEWHERE: &str = "elsewhere";
     const NO_GRANT: &str = "a folder the session moved to must still ask for a write";
+    const ONE_STEP: &str = "prompts posted together must reach the host as one request";
+    const ONLY_BORROWED: &str = "a frontend must still be able to shut its writer down";
     const ONCE: &str = "a round is billed once, where the session was by then";
     const UNBILLED: &str = "the end must name what the runs spent";
 
@@ -526,6 +552,7 @@ mod tests {
             permissions: Arc::clone(&permissions),
             connector: Some(Arc::new(ScriptedProvider::new(script))),
             mailbox: SessionMailbox::register(id),
+            stored: None,
             transcript: Vec::new(),
             frame: None,
             call_ids: CallIds::default(),
@@ -629,6 +656,88 @@ mod tests {
         let rows = rows.remove(&id).unwrap();
         let billed: Vec<&str> = rows.iter().map(|row| &*row.cwd).collect();
         assert_eq!(billed, [billed_in], "{ONCE}");
+    }
+
+    fn prompt(key: &str, run: InputId) -> LocalPost {
+        let input = PromptInput {
+            text: key.into(),
+            images: Vec::new(),
+        };
+        let built = AgentInput {
+            message: key.into(),
+            mode: AgentMode::Build,
+            images: Vec::new(),
+            preamble: Vec::new(),
+            earlier: Vec::new(),
+            thinking: ThinkingConfig::default(),
+            fast: false,
+            workflow: false,
+            prompt: None,
+            source: InputSource::Tui,
+        };
+        LocalPost {
+            key: CommandKey(key.into()),
+            command: Command::Prompt { input },
+            local: Some(LocalWork {
+                run,
+                input: LocalInput::Prompt {
+                    input: built,
+                    shown: false,
+                },
+            }),
+        }
+    }
+
+    /// The host takes them in one step, so no save has only some of them. None is
+    /// lost or runs twice.
+    #[tokio::test]
+    async fn prompts_posted_together_stay_together() {
+        let mut rig = rig(Vec::new());
+        let session = &mut rig.attached.session;
+        let (requests, mut posted) = unbounded_channel();
+        let host = mem::replace(&mut session.requests, requests);
+        let acks = session.post_all(vec![prompt(FIRST, 1), prompt(SECOND, 1)]);
+        assert!(host.send(posted.try_recv().expect(ONE_STEP)).is_ok());
+        assert!(posted.try_recv().is_err(), "{ONE_STEP}");
+        session.requests = host;
+        let behind = rig.send(REPLY, Command::Compact { instructions: None });
+        for (ack, key) in acks.into_iter().zip([FIRST, SECOND]) {
+            let item = QueueItemId(key.into());
+            assert_eq!(ack.await, Ok(CommandAck::Queued { item }));
+        }
+        behind.await.unwrap();
+
+        let mut events = rig.attached.events.events;
+        let mut heard: Vec<String> = Vec::new();
+        while heard.len() < 3 {
+            let told = events.next().await.expect(REPLY);
+            let SessionEvent::Queue { items } = told.event else {
+                continue;
+            };
+            for item in items.into_iter().map(|item| item.id.0) {
+                if !heard.contains(&item) {
+                    heard.push(item);
+                }
+            }
+        }
+        assert_eq!(heard, [FIRST, SECOND, REPLY]);
+    }
+
+    /// Two writers would not know of each other's saves, and one would bring back
+    /// what the other deleted.
+    #[tokio::test]
+    async fn the_host_borrows_the_writer_of_its_frontend() {
+        let rig = rig(Vec::new());
+        let (told, mut warnings) = unbounded_channel();
+        let storage = StateDir::from_path(rig.state.path().to_path_buf());
+        let writer = Arc::new(StorageWriter::new(storage, told));
+        rig.host.save_through(&writer);
+
+        assert!(Arc::ptr_eq(&rig.host.host.writer(), &writer));
+        let missing = SessionId(MakiId::generate().to_string());
+        assert!(rig.host.api().delete(missing).await.is_err());
+        assert!(Arc::into_inner(writer).is_some(), "{ONLY_BORROWED}");
+        assert!(warnings.try_recv().is_err());
     }
 
     /// The frontend is this process and may plan in any file. Another client

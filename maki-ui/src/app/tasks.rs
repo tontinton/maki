@@ -882,10 +882,30 @@ impl App {
             return Err(format!("{RUNNING_DELETE_ERR}{id}"));
         }
 
+        let call = self.chats[pos].part_of().map_or(id, |call| call);
+        let part = id
+            .strip_prefix(call)
+            .and_then(|part| part.strip_prefix(PART_SEP));
+        let named = (ToolCallId(call.to_owned()), part.map(str::to_owned));
+        self.unforgotten.push(named);
         self.remove_chat_at(pos);
         self.state.session_mut().remove_subagent(id, tool_use_ids);
         self.deleted_tasks.insert(id.to_owned());
+        self.forget_ended_tasks();
         Ok(())
+    }
+
+    /// Has the host forget the deleted tasks that are over by now. After Esc the tab
+    /// shows a task as ended while its work still stops, and until then its host
+    /// would refuse.
+    pub(super) fn forget_ended_tasks(&mut self) {
+        let view = &self.view;
+        let ended = |(call, part): &mut (ToolCallId, Option<String>)| {
+            !view.runs_task(call, part.as_deref())
+        };
+        for (call, part) in self.unforgotten.extract_if(.., ended) {
+            self.queue.forget_task(call, part);
+        }
     }
 
     /// Takes out every chat {doomed} picks, the main chat never among them.

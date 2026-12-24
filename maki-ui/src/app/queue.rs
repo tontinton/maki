@@ -2,17 +2,20 @@
 //! inbox a message typed in a subagent's chat goes to instead.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, SessionMailbox,
 };
 use maki_protocol::{
     Cursor, DoneReason, Image, PromptInput, QueueItem as HostItem, QueueItemId, QueuedWork,
-    RunCause, RunId, RunOutcome, RunRecord, SessionId,
+    RunCause, RunId, RunOutcome, RunRecord, SessionId, ToolCallId,
 };
 
 use super::{Action, App, Status};
 
+use crate::agent::DRAFT_GAP;
 use crate::agent::shared_queue::{Compaction, QueueItem, QueuedInput, Shown, TabQueue};
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
@@ -70,6 +73,22 @@ struct InFlight {
 }
 
 impl InFlight {
+    fn of(item: QueueItemId, queued: &QueueItem) -> Self {
+        let (bubble, drawn) = match queued {
+            QueueItem::Message(prompt) => (Bubble::of(prompt), prompt.displayed),
+            QueueItem::Compact(_) => (None, false),
+        };
+        Self {
+            item,
+            sent_under: Some(queued.run_id()),
+            bubble,
+            drawn,
+            resend: Some(queued.waiting()),
+            awaited: true,
+            lost: false,
+        }
+    }
+
     /// Drawn as it was typed, before the tab heard of its run.
     fn is_drawn_ahead(&self) -> bool {
         self.drawn && (self.awaited || self.lost) && self.sent_under.is_some()
@@ -98,24 +117,22 @@ impl MessageQueue {
         let Some(shared) = &self.shared else {
             return false;
         };
-        let sent_under = Some(queued.run_id());
-        let (bubble, drawn) = match &queued {
-            QueueItem::Message(prompt) => (Bubble::of(prompt), prompt.displayed),
-            QueueItem::Compact(_) => (None, false),
-        };
-        let resend = Some(queued.waiting());
+        let sent = queued.clone();
         if let Some(item) = shared.push(queued) {
-            self.in_flight.push(InFlight {
-                item,
-                sent_under,
-                bubble,
-                drawn,
-                resend,
-                awaited: true,
-                lost: false,
-            });
+            self.in_flight.push(InFlight::of(item, &sent));
         }
         true
+    }
+
+    /// See [`TabQueue::push_all`].
+    fn post_all(&mut self, queued: Vec<QueueItem>) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        let items = shared.push_all(queued.clone());
+        let sent = items.into_iter().zip(&queued);
+        let sent = sent.filter_map(|(item, queued)| Some(InFlight::of(item?, queued)));
+        self.in_flight.extend(sent);
     }
 
     /// A run is about to take `queued`. What the tab sent itself it knows
@@ -459,6 +476,24 @@ impl MessageQueue {
         self.shared.as_ref().map_or(vec![], |s| s.text_messages())
     }
 
+    pub(super) fn set_title(&self, title: String) {
+        if let Some(shared) = &self.shared {
+            shared.set_title(title);
+        }
+    }
+
+    pub(crate) fn set_cwd(&self, cwd: PathBuf) {
+        if let Some(shared) = &self.shared {
+            shared.set_cwd(cwd);
+        }
+    }
+
+    pub(super) fn forget_task(&self, call: ToolCallId, part: Option<String>) {
+        if let Some(shared) = &self.shared {
+            shared.forget_task(call, part);
+        }
+    }
+
     /// See [`TabQueue::subagent`].
     pub(crate) fn subagent(&self, call: &str) -> Option<SessionId> {
         self.shared.as_ref()?.subagent(call)
@@ -617,16 +652,42 @@ impl App {
     /// takes it, which draws it, see [`Self::run_takes`]. Returns
     /// false when there is no shared queue, meaning the message was dropped.
     pub(super) fn queue_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        let input = self.build_agent_input(&msg);
-        if let Some(shared) = &self.queue.shared {
-            shared.sync_config(self.session_config());
-        }
-        self.queue.send(QueuedInput {
+        self.sync_host();
+        let queued = self.waiting_prompt(msg);
+        self.queue.send(queued)
+    }
+
+    fn waiting_prompt(&self, msg: QueuedMessage) -> QueuedInput {
+        QueuedInput {
+            input: self.build_agent_input(&msg),
             text: msg.text,
-            input,
             run_id: self.queue_run(),
             displayed: false,
-        })
+        }
+    }
+
+    /// Tells the host what of the session it does not know yet, the settings first.
+    /// The event loop calls this on every pass and before anything goes out, so code
+    /// that changes any of it never has to remember to, and an idle tab says
+    /// nothing.
+    pub(crate) fn sync_host(&self) {
+        self.sync_host_within(DRAFT_GAP);
+    }
+
+    /// With the draft of a keystroke ago too, for a session the tab is about to
+    /// leave.
+    pub(crate) fn sync_host_now(&self) {
+        self.sync_host_within(Duration::ZERO);
+    }
+
+    fn sync_host_within(&self, draft_gap: Duration) {
+        // Between a swap and its attach the queue still leads to the session before,
+        // which must hear nothing of this one.
+        let attached = self.live_mailbox().and(self.queue.shared.as_ref());
+        if let Some(shared) = attached {
+            shared.sync_config(self.session_config());
+            shared.sync_kept(self.kept(), draft_gap);
+        }
     }
 
     /// Push restored queue items only here, never in `restore_display`: on
@@ -636,14 +697,18 @@ impl App {
         // The live queue owns the text from here on, so the recovery
         // snapshot must stop overriding it on save.
         self.recoverable_queue.clear();
+        self.sync_host();
         // Read, not taken: the live queue is what the next checkpoint mirrors
         // back into the session, so emptying it here changes nothing on disk.
-        for text in self.state.session.meta.queued_messages.clone() {
-            self.queue_and_notify(QueuedMessage {
-                text,
+        let stored = self.state.session.meta.queued_messages.iter();
+        let waiting = stored.map(|text| {
+            QueueItem::Message(self.waiting_prompt(QueuedMessage {
+                text: text.clone(),
                 images: Vec::new(),
-            });
-        }
+            }))
+        });
+        let waiting = waiting.collect();
+        self.queue.post_all(waiting);
     }
 
     /// A queued compaction looks like running work to Esc and the status bar.
@@ -652,10 +717,7 @@ impl App {
     }
 
     pub(crate) fn queue_compact(&mut self, trigger: CompactTrigger) {
-        let Some(shared) = &self.queue.shared else {
-            return;
-        };
-        shared.sync_config(self.session_config());
+        self.sync_host();
         let compaction = Compaction {
             run_id: self.queue_run(),
             trigger,

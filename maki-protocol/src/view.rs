@@ -284,6 +284,29 @@ impl SessionView {
             .any(|(of, piece)| of == call && (piece.is_none() || piece.as_deref() == part))
     }
 
+    /// Whether the task of `call`, or one `part` of it, is at work, or a plugin
+    /// keeps it open. `TaskForget` is refused until it ended.
+    pub fn runs_task(&self, call: &ToolCallId, part: Option<&str>) -> bool {
+        let at_work = self.root.calls.get(call).map(|state| &state.call);
+        let at_work = at_work.filter(|call| call.backgrounded || is_open(&call.status));
+        match part {
+            Some(part) => at_work.is_some_and(|call| {
+                let mut parts = call.parts.iter();
+                parts.any(|listed| listed.id == part && is_open(&listed.status))
+            }),
+            None => {
+                let mut opened = self.tasks_of(call);
+                at_work.is_some() || opened.any(|subagent| subagent.ended.is_none())
+            }
+        }
+    }
+
+    /// The subagents `call` opened itself.
+    pub fn tasks_of<'a>(&'a self, call: &'a ToolCallId) -> impl Iterator<Item = &'a Subagent> {
+        let subagents = self.subagents.values();
+        subagents.filter(move |subagent| subagent.origin.parent_tool_call == *call)
+    }
+
     /// The thread an event with this `origin` changed.
     pub fn thread(&self, origin: Option<&Origin>) -> Option<&ThreadView> {
         match origin {

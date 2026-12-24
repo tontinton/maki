@@ -4,7 +4,7 @@ use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
-use crate::agent::shared_queue;
+use crate::agent::{Resync, Told, shared_queue};
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
 use crate::components::btw_modal::BtwEvent;
@@ -64,8 +64,9 @@ use maki_lua::{
     Split, TextEdit, UiAction, WinCommand, WinEvent, WinEventTx,
 };
 use maki_protocol::{
-    AskId, Cursor, CursorSide, MessageId, PermissionAsk, ProjectAnswers as HostProjectAnswers,
-    SessionConfig, SessionId, ToolCallId,
+    AskId, CommandKey, CommittedMessage, Cursor, CursorSide, MessageId, PermissionAsk,
+    ProjectAnswers as HostProjectAnswers, Seq, Sequenced, SessionConfig, SessionEvent, SessionId,
+    SessionView, ToolCallId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -5169,6 +5170,133 @@ fn rewind_forgets_a_moved_subagent_with_its_receipt() {
     assert!(app.chat_of_task(RECEIPT_TURN_ID).is_err());
 }
 
+/// A summary names none of the calls it took, so a rewind that keeps it keeps
+/// their tasks, and one to nothing leaves nobody who knows of them. A session a
+/// plugin runs beside the chat stays.
+#[test_case(1, true ; "to_the_summary")]
+#[test_case(0, false ; "to_nothing")]
+fn a_rewind_takes_a_summarized_call_only_with_its_summary(turn_index: usize, kept: bool) {
+    let mut app = build_rewind_app();
+    let mailbox = hold_mailbox(&mut app);
+    move_receipt_turn_call(&mut app, true);
+    mailbox.track(RECEIPT_TURN_ID);
+    open_plugin_task(&mut app, MONITOR_ID, MONITOR_PLUGIN);
+    let summary = ["summary", "second prompt"].map(|text| Message::user(text.into()));
+    adopt_history(&mut app, summary.to_vec());
+
+    app.rewind_to(entry_at(turn_index));
+    // A prompt typed behind the rewind ran before the tab heard of the cut.
+    mailbox.track(CUT_TURN_ID);
+    let actions = app.rewound(SMALL_HISTORY, !kept);
+
+    let stops = |action: &Action| matches!(action, Action::CancelPluginTask { .. });
+    assert_eq!(actions.iter().any(stops), !kept);
+    assert_eq!(app.chat_of_task(RECEIPT_TURN_ID).is_ok(), kept);
+    assert!(app.chat_of_task(MONITOR_ID).is_ok());
+    let mut unsettled = mailbox.unsettled();
+    assert_eq!(unsettled.pop().as_deref(), Some(CUT_TURN_ID));
+    assert_eq!(unsettled.is_empty(), !kept);
+    app.checkpoint();
+    let mut stored = app.state.session.subagents().iter();
+    let is_stored = stored.any(|task| task.tool_use_id == RECEIPT_TURN_ID);
+    assert_eq!(is_stored, kept);
+}
+
+/// The first Enter names the tasks a rewind stops. The question a compaction puts
+/// ahead of its summary is a turn like any other, and nothing is left before it.
+#[test]
+fn a_rewind_asks_before_it_stops_a_summarized_call() {
+    let mut app = build_rewind_app();
+    move_receipt_turn_call(&mut app, true);
+    open_plugin_task(&mut app, MONITOR_ID, MONITOR_PLUGIN);
+    let summary = ["question", "second prompt"].map(|text| Message::user(text.into()));
+    adopt_history(&mut app, summary.to_vec());
+
+    app.open_rewind_picker();
+    let rewinds = |app: &mut App| {
+        let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+        actions.iter().any(|it| matches!(it, Action::Rewind(_)))
+    };
+    app.update(Msg::Key(key(KeyCode::Down)));
+    assert!(!rewinds(&mut app));
+    assert!(rewinds(&mut app));
+}
+
+/// What the tab hears of a call made after it asked for the rewind.
+#[derive(Clone, Copy, PartialEq)]
+enum CutHeard {
+    Told,
+    /// A rebuilt catch-up came in place of the cut.
+    InAGap,
+}
+
+/// The tab's copy of the session ends where it asked, and by the time it hears of
+/// the cut its host has nothing older than that. Only the fold names the call.
+#[test_case(CutHeard::Told ; "told")]
+#[test_case(CutHeard::InAGap ; "in_a_gap")]
+fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
+    let mut app = test_app();
+    let mailbox = hold_mailbox(&mut app);
+    let named = |id: &str, message: Message| CommittedMessage {
+        id: MessageId(id.into()),
+        message: Message {
+            message_id: Some(id.into()),
+            ..message
+        },
+    };
+    let prompt = |id: &str| named(id, Message::user(id.into()));
+    let kept = [FIRST_PROMPT_ID, SECOND_PROMPT_ID].map(prompt);
+    let session = app.state.session_mut();
+    session.replace_messages(kept.iter().map(|told| told.message.clone()).collect());
+    let tell = |app: &mut App, event| app.follow(told_alone(event), |_| {});
+    let reset =
+        |messages: &[CommittedMessage], keep_through: Option<&str>| SessionEvent::HistoryReset {
+            keep_through: keep_through.map(|id| MessageId(id.into())),
+            messages: messages.to_vec(),
+        };
+    tell(&mut app, reset(&kept, None));
+
+    app.rewind_to(entry_at(1));
+    let key = CommandKey(REWIND_KEY.into());
+    app.pending_rewind.as_mut().unwrap().key = Some(key.clone());
+    let call = named(CUT_TURN_ID, tool_use_msg(CUT_TURN_ID));
+    tell(&mut app, SessionEvent::MessageCommitted(call));
+    mailbox.track(CUT_TURN_ID);
+    mailbox.track(RECEIPT_TURN_ID);
+    match cut {
+        CutHeard::Told => {
+            tell(&mut app, reset(&[], Some(FIRST_PROMPT_ID)));
+            app.rewound(SMALL_HISTORY, false);
+        }
+        CutHeard::InAGap => {
+            let mut view = Box::<SessionView>::default();
+            let left = told_alone(reset(&kept[..1], None)).event;
+            view.apply(&left);
+            app.resync(Resync {
+                view,
+                run: None,
+                attached: false,
+                missed_end: false,
+                rewind_taken: Some(key),
+            });
+        }
+    }
+
+    assert!(app.pending_rewind.is_none());
+    assert_eq!(app.state.session.messages().len(), 1);
+    assert_eq!(mailbox.unsettled(), [RECEIPT_TURN_ID]);
+}
+
+fn told_alone(event: SessionEvent) -> Told {
+    let event = Sequenced {
+        seq: Seq(0),
+        origin: None,
+        by: None,
+        event,
+    };
+    Told { event, run: None }
+}
+
 fn entry_at(turn_index: usize) -> RewindEntry {
     RewindEntry {
         turn_index,
@@ -5454,16 +5582,19 @@ fn a_pending_wake_is_work_only_while_it_may_run(
 }
 
 /// Receipts the stored session left unanswered come back as lost notices,
-/// once however often it is installed, and the meta keeps them until a run
+/// once however often it is attached, and the meta keeps them until a run
 /// takes them.
 #[test]
-fn restore_resumed_session_queues_lost_notices_the_meta_keeps_until_drained() {
+fn the_meta_keeps_lost_notices_until_drained() {
     let mut app = test_app();
     let mailbox = hold_mailbox(&mut app);
-    app.state.session_mut().meta.pending_background = vec![LOST_ID.into()];
+    let lost = vec![LOST_ID.to_owned()];
+    app.state.session_mut().meta.pending_background = lost.clone();
 
+    // As the host does while it attaches the session.
+    mailbox.restore_lost(&lost, &[]);
+    mailbox.restore_lost(&lost, &[]);
     app.restore_resumed_session();
-    app.restore_lost_background();
     app.checkpoint();
     assert_eq!(app.state.session.meta.pending_background, [LOST_ID]);
 
@@ -5959,6 +6090,8 @@ fn seed_rewind_session(session: &mut AppSession) {
 
 const REWIND_EXPECTED: &str = "a rewind must ask the host to cut at the chosen prompt";
 const FIRST_PROMPT_ID: &str = "first-prompt";
+const SECOND_PROMPT_ID: &str = "second-prompt";
+const REWIND_KEY: &str = "rewind";
 const RUN_LEFT_SHOWING: &str = "a rewind must stop showing the run it cut";
 const CUT_BEFORE_THE_HOST: &str = "the tab must change nothing until the host cut";
 const SKIPPED_REWIND: &str = "the history changed before the rewind landed";
@@ -8360,6 +8493,42 @@ fn a_level_another_client_took_back_stays_the_tabs() {
 
     assert_eq!(app.session_config(), shown);
     assert_eq!(known, host);
+}
+
+/// Another client moves two tabs to a model neither level of theirs is for. Each
+/// answers with its own, and an answer is a level alone, which nobody answers.
+#[test]
+fn two_tabs_answer_a_model_switch_once() {
+    let _settings = LeveledModels::install();
+    let mut tabs: Vec<App> = iter::repeat_with(test_app).take(2).collect();
+    let picked = StoredThinking::Effort {
+        level: Effort::Medium,
+    };
+    tabs[1].state.pick_thinking(picked.into());
+    let mut host = SessionConfig {
+        model: LeveledModels::HIGH.into(),
+        thinking: None,
+        ..tabs[0].session_config()
+    };
+
+    let mut news = vec![host.clone()];
+    let mut answers = 0;
+    while !news.is_empty() {
+        for config in mem::take(&mut news) {
+            for tab in tabs.iter_mut().filter(|tab| tab.session_config() != config) {
+                let known = tab.adopt_config(&config);
+                let own = tab.session_config();
+                if own != known {
+                    host.thinking.clone_from(&own.thinking);
+                    news.push(host.clone());
+                    answers += 1;
+                }
+            }
+        }
+        assert!(answers <= tabs.len());
+    }
+    assert_eq!(answers, tabs.len());
+    assert!(tabs.iter().all(|tab| tab.session_config() == host));
 }
 
 fn open_permission_prompt(app: &mut App) {

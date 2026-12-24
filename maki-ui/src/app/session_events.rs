@@ -11,15 +11,18 @@ use std::time::{Duration, Instant};
 use maki_agent::ToolOutput;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    CallBody, CallState, CommandKey, CompactionStage, Origin, PromptInput, QueueItemId, Sequenced,
-    SessionEvent, SessionId, SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId,
-    ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin, PromptInput,
+    QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subagent,
+    SubagentEnd, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
 use maki_providers::{Message, TokenUsage, add_cost};
 
 use super::queue::Bubble;
+use super::session::cut_calls;
 use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
-use super::{App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION};
+use super::{
+    App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind,
+};
 use crate::agent::{Resync, Told};
 use crate::chat::{ChatEventResult, DONE_TEXT, ERROR_TEXT, history_to_display};
 use crate::components::messages::CallFacts;
@@ -101,6 +104,15 @@ fn whole(body: &CallBody) -> ToolBodyPatch {
     }
 }
 
+/// The fold drops all of `transcript` but the first `keep`, and the rewind on its
+/// way is why, or takes them too.
+fn note_cut(asked: &mut Option<PendingRewind>, transcript: &[CommittedMessage], keep: usize) {
+    if let Some(asked) = asked {
+        let messages = transcript.iter().map(|committed| &committed.message);
+        asked.cut.extend(cut_calls(messages, keep));
+    }
+}
+
 /// Whether the run got past the failure it was about to retry.
 fn ends_retry(event: &SessionEvent) -> bool {
     match event {
@@ -142,6 +154,7 @@ impl App {
         }
         let left = self.about_to_replace(&told);
         self.view.apply(&told);
+        self.forget_ended_tasks();
         let Sequenced {
             origin, event, by, ..
         } = told;
@@ -220,6 +233,19 @@ impl App {
                 let thread = self.view.thread(origin);
                 let known = thread.and_then(|thread| thread.calls.get(&call.id));
                 return EndOutput::of(known, call, stored);
+            }
+            // Only a cut sends no messages.
+            SessionEvent::HistoryReset {
+                keep_through,
+                messages,
+            } if messages.is_empty() && told.origin.is_none() => {
+                let transcript = &self.view.root.transcript;
+                let keep = keep_through.as_ref().map_or(0, |last| {
+                    let mut ids = transcript.iter().map(|told| &told.id);
+                    ids.position(|id| id == last)
+                        .map_or(transcript.len(), |at| at + 1)
+                });
+                note_cut(&mut self.pending_rewind, transcript, keep);
             }
             _ => {}
         }
@@ -670,6 +696,16 @@ impl App {
         if attached {
             return;
         }
+        self.forget_ended_tasks();
+        if let Some(asked) = &self.pending_rewind {
+            // The word of its cut may be in the gap, and what it took is in the fold
+            // from before.
+            let transcript = &before.root.transcript;
+            let mut ids = transcript.iter().map(|told| &told.id);
+            if let Some(keep) = ids.position(|id| *id == asked.cursor.message) {
+                note_cut(&mut self.pending_rewind, transcript, keep);
+            }
+        }
         for handed in &before.queue {
             if !self.view.queue.iter().any(|queued| queued.id == handed.id) {
                 self.queue.handed(handed);
@@ -756,13 +792,14 @@ impl App {
     /// what the tab goes back to.
     pub(crate) fn settle_rewind(&mut self, taken: Option<&CommandKey>) {
         let asked = self.pending_rewind.as_ref();
-        let asked = asked.filter(|asked| asked.resynced && asked.key.as_ref() == taken);
-        let Some(cursor) = asked.and_then(|asked| self.cursor_before(asked.entry.turn_index))
-        else {
+        let Some(asked) = asked.filter(|it| it.resynced && it.key.as_ref() == taken) else {
             return;
         };
         let transcript = &self.view.root.transcript;
-        if !transcript.iter().any(|told| told.id == cursor.message) {
+        if !transcript
+            .iter()
+            .any(|told| told.id == asked.cursor.message)
+        {
             let emptied = transcript.is_empty();
             let context = self.view.context.as_ref();
             let context_size = context.and_then(|context| context.size);

@@ -23,8 +23,8 @@ use maki_lua::test_support::{RequestProbe, probed_event_handle};
 use maki_lua::{HintReader, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
-    PromptInput, QueueItemId, RunId, RunRecord, SessionApi, SessionEvent, SessionId, SessionView,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    PlanFile, PromptInput, QueueItemId, RunId, RunRecord, SessionApi, SessionEvent, SessionId,
+    SessionView, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role, Timeouts};
 use maki_server::{AttachedStack, AttachingHost};
@@ -36,10 +36,10 @@ use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
 
 use super::Step::{
-    Call, CallInBackground, Cancel, EndWork, Fail, Finish, Hear, HearAll, New, Overload, Pass,
-    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneMove, PhonePrompt,
-    PhoneRemove, PhoneRewind, PhoneSteer, Remove, Rewind, Run, RunAll, Say, Tap, Type, TypeCompact,
-    TypeInPlanMode, Wait,
+    Call, CallInBackground, Cancel, Draft, EndWork, Fail, Finish, Hear, HearAll, New, Overload,
+    Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
+    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, Remove, Rewind, Run, RunAll, Say, Tap, Type,
+    TypeCompact, TypeInPlanMode, Wait,
 };
 use super::script::{PLUGIN, Probe, Script, TOOL, Work, end_work, forget_work};
 use super::{Feed, Step, outline, pick, trace};
@@ -57,6 +57,8 @@ const CWD: &str = "/tmp";
 const PHONE: &str = "phone";
 const NEW_COMMAND: &str = "/new!";
 const COMPACT_COMMAND: &str = "/compact";
+const DRAFT_KEY: char = 'd';
+const PHONE_DRAFT: &str = "typed on the phone";
 const REFUSED: &str = "the model refused";
 const OVERLOADED: u16 = 529;
 const INPUT_HISTORY_SIZE: usize = 100;
@@ -121,7 +123,7 @@ impl Phone {
 
     /// Reads what reached it by now. A stream the host dropped starts over
     /// from the fold.
-    async fn look(&mut self) -> &SessionView {
+    pub(super) async fn look(&mut self) -> &SessionView {
         for _ in 0..MAX_ROUNDS {
             match self.subscription.events.next().now_or_never() {
                 Some(Some(told)) => self.view.apply(&told),
@@ -267,9 +269,13 @@ pub(super) struct Left {
     pub(super) said: HashSet<String>,
     /// Its transcript, which its host brings to an end.
     pub(super) history: SharedMessages,
+    /// The other client, which hears it to its end, and what it has to hear of the
+    /// plan file. `None` if its stream may drop.
+    pub(super) heard: Option<(Phone, Option<PlanFile>)>,
 }
 
 pub(super) struct World {
+    feed: Feed,
     pub(super) tab: SessionTab,
     pub(super) script: Script,
     pub(super) phone: Phone,
@@ -312,6 +318,8 @@ pub(super) struct World {
     /// What the summaries say, which are no replies.
     pub(super) summaries: HashSet<String>,
     pub(super) rewound: bool,
+    /// The phone set the draft of a session, this one or one left.
+    phone_drafts: bool,
     pub(super) failed: Option<String>,
     pub(super) left: Vec<Left>,
     pub(super) writer: Arc<StorageWriter>,
@@ -353,6 +361,7 @@ impl World {
             host_prompt: HostPrompt::default(),
         };
         let host = Arc::new(AttachingHost::new(feed.params(storage.clone()), stack));
+        host.save_through(&writer);
         let script = Script::default();
         let model = test_model();
         let open = OpenSession::fresh(&model.spec(), CWD, &storage);
@@ -394,6 +403,7 @@ impl World {
         let phone = Phone::attach(&host, SessionId(id.to_string())).await;
         sleep(A_TICK).await;
         Self {
+            feed,
             tab: SessionTab::new(app, session),
             script,
             phone,
@@ -420,6 +430,7 @@ impl World {
             compacted: false,
             summaries: HashSet::new(),
             rewound: false,
+            phone_drafts: false,
             failed: None,
             left: Vec::new(),
             writer,
@@ -579,6 +590,14 @@ impl World {
             PhoneCompact => {
                 let compact = Command::Compact { instructions: None };
                 self.phone_items.push(self.phone.send(compact));
+            }
+            Draft => self.press(KeyCode::Char(DRAFT_KEY)),
+            PhoneDraft => {
+                self.phone_drafts = true;
+                self.phone.send(Command::SetDraft {
+                    text: PHONE_DRAFT.into(),
+                    writers: None,
+                });
             }
             PhoneCancelRun => {
                 let open = open_run(self.phone.look().await).map(|open| open.run.clone());
@@ -749,6 +768,7 @@ impl World {
     async fn start_new(&mut self) {
         let before = self.tab.session.mailbox().clone();
         let history = Arc::clone(&self.tab.session.history);
+        let plan = self.tab.app.kept().plan;
         self.type_command(NEW_COMMAND);
         let id = self.tab.app.state.session.id;
         if id == before.session_id() {
@@ -769,6 +789,7 @@ impl World {
             prompts: kept.map(|it| it.text.clone()).collect(),
             said: mem::take(&mut self.said),
             history,
+            heard: None,
         });
         self.stale
             .extend(self.said_in.drain().map(|(word, _)| word));
@@ -783,7 +804,16 @@ impl World {
         self.compacted = false;
         self.rewound = false;
         let host = Arc::clone(&self.phone.host);
-        self.phone = Phone::attach(&host, SessionId(id.to_string())).await;
+        let phone = Phone::attach(&host, SessionId(id.to_string())).await;
+        let left = mem::replace(&mut self.phone, phone);
+        if let Some(session) = self.left.last_mut().filter(|_| self.feed == Feed::Kept) {
+            session.heard = Some((left, plan));
+        }
+    }
+
+    /// Whether a session has `draft` as the tab left it.
+    pub(super) fn is_tabs_draft(&self, draft: &str, of_tab: &str) -> bool {
+        draft == of_tab || (self.phone_drafts && draft == PHONE_DRAFT)
     }
 
     /// `false` once the agent has nothing more to tell the tab.
@@ -941,7 +971,7 @@ impl World {
         let status = SessionStatus::of(&self.tab.app);
         let _ = self.tab.notifications.reconcile(&status);
         self.tab.app.checkpoint();
-        self.tab.session.sync_config(&self.tab.app);
+        self.tab.app.sync_host();
     }
 
     /// The items the tab sent since the last look, by prompt.

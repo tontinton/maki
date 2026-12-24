@@ -41,6 +41,7 @@ use crate::app::{App, RESTORE_RUN_ID};
 
 pub(crate) use self::host::{HostUpdate, Resync, Told};
 use self::host::{TabHost, TabStream};
+pub(crate) use self::settings::{DRAFT_GAP, Kept};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 
 const CLIENT_NAME: &str = "maki";
@@ -90,6 +91,19 @@ impl TabStart {
             permissions: Arc::clone(&app.permissions),
             usage_cwd: Arc::new(ArcSwap::from_pointee(app.state.session.cwd.clone())),
         }
+    }
+}
+
+/// The session of `app` for its host to go on with, from `history`.
+pub(crate) fn resumed(app: &App, history: Vec<Message>) -> Resumed {
+    let session = &app.state.session;
+    Resumed {
+        id: SessionRef::from(session.id),
+        history,
+        context_size: app.state.context_size,
+        frame: session.frame().cloned(),
+        session: Some(Arc::clone(session)),
+        call_ids: CallIds::stored(session),
     }
 }
 
@@ -178,14 +192,6 @@ impl TabSession {
         }
     }
 
-    /// The host owns the session's settings. The event loop calls this on
-    /// every pass and before anything goes out, so code that changes one in
-    /// the tab never has to remember to tell the host, and only what changed
-    /// goes out.
-    pub(crate) fn sync_config(&self, app: &App) {
-        self.queue.sync_config(app.session_config());
-    }
-
     /// Connects the session's model again at its next run, which is how a
     /// login or new provider settings reach it.
     pub(crate) fn reconnect(&self, app: &App) {
@@ -234,14 +240,7 @@ impl TabSession {
         // lives here so no caller can swap without it.
         app.run_id = app.queue_run().max(self.queue.close()) + 1;
         app.runs_from = app.run_id;
-        let resumed = Resumed {
-            id: SessionRef::from(app.state.session.id),
-            history,
-            context_size: app.state.context_size,
-            frame: app.state.session.frame().cloned(),
-            session: None,
-            call_ids: CallIds::stored(&app.state.session),
-        };
+        let resumed = resumed(app, history);
         let new = attach_session(
             (
                 self.agent_tx.clone(),
@@ -258,9 +257,6 @@ impl TabSession {
         // Repoint the app at the new queue before the restored items go in,
         // so they land where the new host serves them.
         self.apply_to_app(app);
-        // The first restored prompt can start a run at once, and that run
-        // has to drain the lost notices with it. A new session has none.
-        app.restore_lost_background();
         app.flush_restored_queue();
         old.cancel_all();
         let session = old.mailbox.session_id();
@@ -328,7 +324,9 @@ impl TabQueue {
             return;
         };
         if shown != app.session_config() {
+            self.sync_kept(app.kept(), DRAFT_GAP);
             self.adopted_config(app.adopt_config(&shown));
+            self.adopted_plan(app.kept().plan);
         }
     }
 }
@@ -374,7 +372,7 @@ fn attach_session(
         context_size,
         frame,
         call_ids,
-        session: _,
+        session: stored,
     } = resumed;
     let TabStart {
         model,
@@ -401,6 +399,7 @@ fn attach_session(
         permissions,
         connector: deps.connector.clone(),
         mailbox: mailbox.clone(),
+        stored,
         transcript: history,
         frame,
         call_ids,
@@ -510,7 +509,7 @@ mod tests {
     use maki_agent::channel::try_recv;
     use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
-    use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
+    use maki_agent::permissions::{PermissionAnswer, PermissionCheck, TaggedAnswer};
     use maki_agent::{
         AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, BufferSnapshot, CompactTrigger,
         HostPrompt, InputSource, ModelSlot, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
@@ -533,7 +532,7 @@ mod tests {
     };
     use maki_server::{AttachedStack, HostParams, LocalHost};
     use maki_storage::StateDir;
-    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::sessions::{SESSIONS_DIR, StoredEffect};
     use maki_storage::usage::usage_scan;
     use serde_json::json;
     use tempfile::TempDir;
@@ -547,6 +546,7 @@ mod tests {
     use super::shared_queue::{QueueItem, QueuedInput, mint_key};
     use super::*;
     use crate::OpenSession;
+    use crate::app::mode::PlanState;
     use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
         MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, draft_plan, drawn_chats,
@@ -604,6 +604,26 @@ maki.api.register_tool({
   end,
 })
 "#;
+    const GUARDED_TOOL: &str = "guarded_probe";
+    const GUARDED_CALL: &str = "toolu_guarded";
+    const GUARDED_SOURCE: &str = r#"
+maki.api.register_tool({
+  name = "guarded_probe",
+  description = "Asks before it answers",
+  schema = { type = "object", properties = { target = { type = "string", required = true } } },
+  permission = "run",
+  permission_scopes = "target",
+  handler = function()
+    return "done"
+  end,
+})
+"#;
+    const DRAFT: &str = "half a thought";
+    const PHONE_DRAFT: &str = "typed on the phone";
+    const PHONE_TITLE: &str = "named on the phone";
+    const NAMED: &str = "named in the tab";
+    const OWN_RULES: &str = "a session keeps the rules its own user gave it";
+    const ANSWERS_BACK: &str = "a tab must not answer what another client set";
     const DELEGATE_TOOL: &str = "delegate_probe";
     const DELEGATE_CALL: &str = "toolu_delegate";
     /// The call, its subagent, the session beside the chat and the answer.
@@ -2258,6 +2278,217 @@ maki.api.register_tool({
         id
     }
 
+    /// The user answers the ask of the one guarded call the model makes, with `keys`.
+    /// Returns once the queue drained.
+    fn run_guarded(app: &mut App, world: &mut World, keys: [char; 2]) {
+        submit(app, FIRST_PROMPT, Vec::new());
+        let said = said_until(&mut world.handles, |update| {
+            matches!(update, HostUpdate::Ask { .. })
+        });
+        take(app, &world.handles, said, Order::InTurn);
+        let press = |typed| app.update(Msg::Key(key(KeyCode::Char(typed))));
+        let answers = keys.into_iter().flat_map(press);
+        for action in answers.collect::<Vec<_>>() {
+            let Action::AnswerAsk { ask, answer } = action else {
+                panic!("{NOT_ANSWERED}");
+            };
+            world.handles.queue.answer(ask, answer);
+        }
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        take(app, &world.handles, said, Order::InTurn);
+    }
+
+    /// The user allows a tool for the session, types `/new` and denies it there. What
+    /// the old session still does goes by its own answer, and so do both files.
+    #[test]
+    fn each_session_of_a_tab_has_rules_of_its_own() {
+        let guarded = || {
+            let input = json!({ "target": GUARDED_TOOL });
+            Step::new(call(GUARDED_CALL, GUARDED_TOOL, input))
+        };
+        let steps = vec![
+            guarded(),
+            Step::new(answer(FIRST_ANSWER)),
+            guarded(),
+            Step::new(answer(LAST_ANSWER)),
+        ];
+        let mut world = World::start(GUARDED_TOOL, GUARDED_SOURCE, steps);
+        world.handles.stream.keep_deltas_from_the_tab();
+        let mut app = tab_of(&world);
+        let allows = load_blank(&mut app, &mut world.handles);
+        run_guarded(&mut app, &mut world, ['s', 'y']);
+        let left = Arc::clone(&app.permissions);
+
+        let actions = type_line(&mut app, "/new!");
+        assert!(matches!(actions[..], [Action::NewSession]));
+        let history = app.state.session.messages().to_vec();
+        world.handles.attach(history, &mut app);
+        let denies = app.state.session.id;
+        assert_ne!(allows, denies);
+        run_guarded(&mut app, &mut world, ['d', 'y']);
+        app.checkpoint();
+
+        let tool = ToolKey::native(GUARDED_TOOL);
+        let goes_on = left.check(&tool, GUARDED_TOOL, None);
+        assert!(
+            matches!(goes_on, PermissionCheck::Allowed),
+            "{OWN_RULES}: {goes_on:?}"
+        );
+        load_blank(&mut app, &mut world.handles);
+        for (session, effect) in [(allows, StoredEffect::Allow), (denies, StoredEffect::Deny)] {
+            if let Some(let_go) = world.handles.leaving(session) {
+                runtime().block_on(let_go.cancelled());
+            }
+            let stored = OpenSession::load(session, &app.storage).expect(NOT_LET_GO);
+            let rules = stored.session.meta.session_rules.iter();
+            let effects: Vec<_> = rules.map(|rule| rule.effect).collect();
+            assert_eq!(effects, [effect], "{OWN_RULES}");
+        }
+    }
+
+    fn type_line(app: &mut App, line: &str) -> Vec<Action> {
+        for typed in line.chars() {
+            app.update(Msg::Key(key(KeyCode::Char(typed))));
+        }
+        app.update(Msg::Key(key(KeyCode::Enter)))
+    }
+
+    /// All the tab keeps reaches its host, and what another client sets of it since
+    /// stays as that client said, or two tabs on one session would go on for good.
+    #[test]
+    fn a_tab_tells_what_it_keeps_and_answers_nobody() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        load_blank(&mut app, &mut handles);
+        let elsewhere = TempDir::new().unwrap();
+        let folder = elsewhere.path().canonicalize().unwrap();
+        app.set_mode(Mode::Plan);
+        app.set_title(NAMED.into());
+        type_line(&mut app, &format!("/cd {}", folder.display()));
+        app.update(Msg::Paste(DRAFT.into()));
+        app.sync_host();
+
+        let mut phone = Phone::attach(&handles);
+        assert_eq!(phone.view.draft, DRAFT);
+        assert_eq!(phone.view.title.as_deref(), Some(NAMED));
+        assert_eq!(phone.view.cwd.as_ref(), Some(&folder));
+        let plan = phone.view.plan_file.clone().expect(DRAFT);
+        assert_eq!(app.state.plan.path(), Some(plan.path.as_path()));
+
+        app.set_mode(Mode::Build);
+        app.sync_host();
+        let said = Command::SetDraft {
+            text: PHONE_DRAFT.into(),
+            writers: None,
+        };
+        phone.send(said);
+        phone.send(Command::SetTitle {
+            title: PHONE_TITLE.into(),
+        });
+        phone.send(Command::SetCwd {
+            cwd: env::temp_dir(),
+        });
+        phone.send(Command::Config {
+            change: ConfigChange::Mode {
+                mode: SessionMode::Plan {
+                    path: Some(plan.path.clone()),
+                },
+            },
+        });
+        phone.send(Command::SetPlanFile {
+            path: Some(plan.path),
+            shown: true,
+        });
+        let last =
+            |event: &SessionEvent| matches!(event, SessionEvent::PlanFile { shown, .. } if *shown);
+        let said = said_until(&mut handles, |update| is_told(update, last));
+        take(&mut app, &handles, said, Order::InTurn);
+        phone = Phone::attach(&handles);
+        for _ in 0..2 {
+            app.sync_host_now();
+        }
+        let after = Phone::attach(&handles);
+        assert_eq!(after.view.draft, PHONE_DRAFT, "{ANSWERS_BACK}");
+        assert_eq!(after.view.title, phone.view.title, "{ANSWERS_BACK}");
+        assert_eq!(after.view.cwd, phone.view.cwd, "{ANSWERS_BACK}");
+        assert_eq!(after.view.plan_file, phone.view.plan_file, "{ANSWERS_BACK}");
+        assert!(after.view.plan_file.is_some_and(|plan| plan.shown));
+
+        app.update(Msg::Key(key(KeyCode::Char(ALLOW_ONCE_KEY))));
+        app.sync_host_now();
+        let typed = format!("{DRAFT}{ALLOW_ONCE_KEY}");
+        assert_eq!(Phone::attach(&handles).view.draft, typed);
+
+        // As the user implements the plan. The host refuses to drop the file while
+        // it is in plan mode.
+        app.set_mode(Mode::Build);
+        app.state.plan = PlanState::None;
+        app.sync_host();
+        assert_eq!(Phone::attach(&handles).view.plan_file, None);
+    }
+
+    /// The process is in the folder by then, so all the user gets is why the session
+    /// does not say so.
+    #[test]
+    fn a_folder_the_host_refuses_is_told() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        load_blank(&mut app, &mut handles);
+        let gone = TempDir::new().unwrap().path().join(LOST_ID);
+        app.queue.set_cwd(gone);
+        let refused = |update: &HostUpdate| matches!(update, HostUpdate::Refused { .. });
+        let said = said_until(&mut handles, refused);
+        take(&mut app, &handles, said, Order::InTurn);
+        assert!(app.flash_text().is_some());
+    }
+
+    /// After a stop the tab shows the task as ended, so the user can delete it, while
+    /// its work still winds down. The host forgets it once that is over, and nothing
+    /// brings it back.
+    #[test]
+    fn a_deleted_task_that_still_stops_does_not_come_back() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        load_blank(&mut app, &mut handles);
+        let (stream, run_id) = (handles.stream.sender(), app.run_id);
+        let say = |event| {
+            let envelope = Envelope {
+                event,
+                subagent: None,
+                run_id,
+            };
+            stream.send(envelope).unwrap();
+        };
+        say(tool_start(MOVED_ID, SLOW_TOOL));
+        say(moved_done(MOVED_ID));
+        let moved = |event: &SessionEvent| matches!(event, SessionEvent::ToolCall { call } if call.moved_at.is_some());
+        let said = said_until(&mut handles, |update| is_told(update, moved));
+        take(&mut app, &handles, said, Order::InTurn);
+        app.stop_task(MOVED_ID).unwrap();
+        app.remove_task(MOVED_ID).unwrap();
+        app.sync_host();
+        let call = ToolCallId(MOVED_ID.into());
+        let view = Phone::attach(&handles).view;
+        assert!(!view.is_forgotten(&call, None), "{MOVED_ID}");
+
+        say(AgentEvent::MovedCallEnded {
+            id: MOVED_ID.into(),
+            end: TaskEnd::Cancelled,
+            done: None,
+        });
+        let ended = |event: &SessionEvent| matches!(event, SessionEvent::ToolCall { call } if call.ended_at.is_some());
+        let said = said_until(&mut handles, |update| is_told(update, ended));
+        take(&mut app, &handles, said, Order::InTurn);
+        let forgotten = |event: &SessionEvent| matches!(event, SessionEvent::TaskForgotten { call, .. } if call.0 == MOVED_ID);
+        let said = said_until(&mut handles, |update| is_told(update, forgotten));
+        take(&mut app, &handles, said, Order::InTurn);
+        assert!(app.told().is_forgotten(&call, None));
+        assert!(app.tracked().is_empty());
+    }
+
     /// Every round of the tab's session has one row in its ledger: its runs', its
     /// subagents', those of a session a plugin opened beside it and its
     /// compactions'. Opening it again adds none.
@@ -2704,7 +2935,7 @@ maki.api.register_tool({
         let mut handles = open_for(&app, RefusesModelB { provider });
         app.state.update_model(&named_model(MODEL_A));
 
-        handles.sync_config(&app);
+        handles.queue.sync_config(app.session_config());
 
         assert_eq!(
             drive_turn(&mut handles, &reported, 1, FIRST_PROMPT),
@@ -2723,7 +2954,7 @@ maki.api.register_tool({
         let mut handles = open_for(&app, RefusesModelB { provider });
         app.state.update_model(&named_model(MODEL_B));
 
-        handles.sync_config(&app);
+        handles.queue.sync_config(app.session_config());
         push_prompt(&handles, 1, FIRST_PROMPT);
 
         while app.state.model.spec() != kept {

@@ -6,22 +6,24 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandAck, CommandKey, ConfigChange,
-    Cursor, DropReason, Image, PermissionAnswer, PromptInput, QueueItemId, RunCause, RunId,
-    RunRecord, SessionConfig, SessionId, SubscriptionId, ToolCallId,
+    Cursor, DropReason, Image, PermissionAnswer, PlanFile, PromptInput, QueueItemId, RunCause,
+    RunId, RunRecord, SessionConfig, SessionId, SubscriptionId, ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::SteeredQueue;
-use maki_server::{LocalInput, LocalSession, LocalWork};
+use maki_server::{LocalInput, LocalPost, LocalSession, LocalWork};
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::settings::Settings;
+use super::settings::{Kept, Said, Settings};
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
@@ -138,6 +140,8 @@ pub(crate) enum Asked {
     SubagentSend,
     /// The tab's answer to a host ask, which then did not count.
     Answer(AskId),
+    /// The folder the user went to. The process is there all the same.
+    Cwd,
 }
 
 /// What the panel shows of an item.
@@ -413,6 +417,7 @@ struct Shared {
     host: Option<Arc<LocalSession>>,
     /// The session's settings as the tab shows them, `None` with no host.
     settings: Option<Mutex<Settings>>,
+    said: Mutex<Said>,
 }
 
 impl Shared {
@@ -423,6 +428,23 @@ impl Shared {
     fn settings(&self) -> Option<MutexGuard<'_, Settings>> {
         let settings = self.settings.as_ref()?;
         Some(settings.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn said(&self) -> MutexGuard<'_, Said> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lists `queued` under the item `key` names. `None` when Esc already covers
+    /// its run or the session is stopping, and then it goes nowhere.
+    fn list(&self, key: &CommandKey, queued: &QueueItem) -> Option<QueueItemId> {
+        let item = QueueItemId(key.0.clone());
+        let mut entries = self.entries();
+        if entries.withdrawn || queued.run_id() < entries.first_live {
+            return None;
+        }
+        entries.items.push(Entry::of(item.clone(), queued));
+        entries.runs.insert(item.clone(), queued.run_id());
+        Some(item)
     }
 }
 
@@ -465,6 +487,7 @@ pub(crate) fn queue(
         entries: Mutex::default(),
         host,
         settings,
+        said: Mutex::default(),
     });
     (
         TabQueue {
@@ -482,15 +505,7 @@ impl TabQueue {
     /// stopping, and then it goes nowhere.
     pub(crate) fn push(&self, queued: QueueItem) -> Option<QueueItemId> {
         let key = mint_key();
-        let item = QueueItemId(key.0.clone());
-        {
-            let mut entries = self.shared.entries();
-            if entries.withdrawn || queued.run_id() < entries.first_live {
-                return None;
-            }
-            entries.items.push(Entry::of(item.clone(), &queued));
-            entries.runs.insert(item.clone(), queued.run_id());
-        }
+        let item = self.shared.list(&key, &queued)?;
         if let Some(host) = &self.shared.host {
             let (command, local) = command_of(queued);
             let ack = Box::pin(host.post(key, command, Some(local)));
@@ -500,6 +515,35 @@ impl TabQueue {
             });
         }
         Some(item)
+    }
+
+    /// [`Self::push`] for several at once. The host queues all of them in one
+    /// step, so no save of its has only some.
+    pub(crate) fn push_all(&self, queued: Vec<QueueItem>) -> Vec<Option<QueueItemId>> {
+        let mut posts = Vec::with_capacity(queued.len());
+        let list = |queued: QueueItem| {
+            let key = mint_key();
+            let item = self.shared.list(&key, &queued)?;
+            let (command, local) = command_of(queued);
+            let local = Some(local);
+            posts.push(LocalPost {
+                key,
+                command,
+                local,
+            });
+            Some(item)
+        };
+        let items: Vec<_> = queued.into_iter().map(list).collect();
+        if let Some(host) = self.shared.host.as_ref().filter(|_| !posts.is_empty()) {
+            let sent = items.iter().flatten().cloned();
+            for (item, ack) in sent.zip(host.post_all(posts)) {
+                let _ = self.posted.send(Posted {
+                    asked: Asked::Item(item),
+                    ack: Box::pin(ack),
+                });
+            }
+        }
+        items
     }
 
     /// By its place in the panel.
@@ -686,6 +730,39 @@ impl TabQueue {
         for (key, change) in edits {
             self.ask_change(key, change);
         }
+    }
+
+    /// Tells the host what else the session keeps and it does not know yet, see
+    /// [`Said::news`]. Called after [`Self::sync_config`], since in plan mode the
+    /// host takes no plan file but the one its mode names.
+    pub(crate) fn sync_kept(&self, kept: Kept, draft_gap: Duration) {
+        let Some(host) = &self.shared.host else {
+            return;
+        };
+        let (asked, commands) = self.shared.said().news(kept, draft_gap);
+        if let Some(asked) = asked {
+            host.ask_for(asked);
+        }
+        for command in commands {
+            self.post(command);
+        }
+    }
+
+    /// See [`Said::adopted_plan`].
+    pub(crate) fn adopted_plan(&self, plan: Option<PlanFile>) {
+        self.shared.said().adopted_plan(plan);
+    }
+
+    pub(crate) fn set_title(&self, title: String) {
+        self.post(Command::SetTitle { title });
+    }
+
+    pub(crate) fn set_cwd(&self, cwd: PathBuf) {
+        self.ask(mint_key(), Command::SetCwd { cwd }, Asked::Cwd);
+    }
+
+    pub(crate) fn forget_task(&self, call: ToolCallId, part: Option<String>) {
+        self.post(Command::TaskForget { call, part });
     }
 
     /// The host's settings under the tab's changes it has not shown yet.

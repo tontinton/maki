@@ -34,9 +34,9 @@ pub(crate) fn drops_receipt(messages: &[Message], turn_index: usize, id: &str) -
 
 /// The names come last: the line is cut at the picker's edge, and what to
 /// press must survive the cut.
-fn stop_notice(stopped: &[&(Arc<str>, String)]) -> String {
+fn stop_notice(stopped: &[&RunningTask]) -> String {
     let count = count_phrase(stopped.len(), ONE_TASK, MANY_TASKS_SUFFIX);
-    let names: Vec<&str> = stopped.iter().map(|(_, name)| name.as_str()).collect();
+    let names: Vec<&str> = stopped.iter().map(|task| task.name.as_str()).collect();
     format!(
         "{CONFIRM_PREFIX}{count}{NAMES_OPEN}{}{NAMES_CLOSE}",
         names.join(NAMES_SEP)
@@ -48,6 +48,15 @@ pub enum RewindPickerAction {
     Select(RewindEntry),
     Fork(RewindEntry),
     Close,
+}
+
+/// A background task a rewind may stop.
+pub struct RunningTask {
+    /// The call whose receipt the model holds for it.
+    pub call: Arc<str>,
+    pub name: String,
+    /// It goes with the last of the chat, though a summary may have taken its call.
+    pub is_of_chat: bool,
 }
 
 pub struct RewindEntry {
@@ -80,11 +89,7 @@ impl RewindPicker {
         }
     }
 
-    pub fn open(
-        &mut self,
-        messages: &[Message],
-        running: &[(Arc<str>, String)],
-    ) -> Result<(), String> {
+    pub fn open(&mut self, messages: &[Message], running: &[RunningTask]) -> Result<(), String> {
         let mut turn_num = 0usize;
         let mut entries: Vec<RewindEntry> = Vec::new();
         // Context updates go out right before the prompt they came with, so
@@ -126,11 +131,12 @@ impl RewindPicker {
         self.stops = entries
             .iter()
             .filter_map(|entry| {
-                let stopped: Vec<_> = running
-                    .iter()
-                    .filter(|(id, _)| drops_receipt(messages, entry.turn_index, id))
-                    .collect();
-                (!stopped.is_empty()).then(|| (entry.turn_index, stop_notice(&stopped)))
+                let turn = entry.turn_index;
+                let stops = |task: &&RunningTask| {
+                    (turn == 0 && task.is_of_chat) || drops_receipt(messages, turn, &task.call)
+                };
+                let stopped: Vec<_> = running.iter().filter(stops).collect();
+                (!stopped.is_empty()).then(|| (turn, stop_notice(&stopped)))
             })
             .collect();
         self.armed = None;
@@ -372,6 +378,14 @@ mod tests {
         picker.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    fn running(call: &str, name: &str) -> RunningTask {
+        RunningTask {
+            call: call.into(),
+            name: name.into(),
+            is_of_chat: true,
+        }
+    }
+
     fn picker_with_receipt_in_first_turn() -> RewindPicker {
         let mut picker = RewindPicker::new();
         let receipt = Message {
@@ -383,7 +397,7 @@ mod tests {
             )],
             ..Default::default()
         };
-        let running = [(Arc::from(RECEIPT_ID), TASK_NAME.to_owned())];
+        let running = [running(RECEIPT_ID, TASK_NAME)];
         picker
             .open(&[user_msg("first"), receipt, user_msg("second")], &running)
             .unwrap();
@@ -431,8 +445,8 @@ mod tests {
         };
         let long_name = "x".repeat(usize::from(NARROW));
         let running = [
-            (Arc::from(RECEIPT_ID), long_name.clone()),
-            (Arc::from(OTHER_RECEIPT_ID), long_name),
+            running(RECEIPT_ID, &long_name),
+            running(OTHER_RECEIPT_ID, &long_name),
         ];
         let mut picker = RewindPicker::new();
         picker

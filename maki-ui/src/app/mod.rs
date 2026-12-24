@@ -81,7 +81,7 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
-use maki_protocol::{AskId, BtwId, CommandKey, SessionView};
+use maki_protocol::{AskId, BtwId, CommandKey, Cursor, SessionView, ToolCallId};
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
 use maki_storage::StateDir;
@@ -550,6 +550,11 @@ pub enum Msg {
 /// A rewind the tab asked for.
 pub(super) struct PendingRewind {
     entry: RewindEntry,
+    /// Where the host cuts.
+    cursor: Cursor,
+    /// The calls that go with the cut. Those of the transcript as the user asked,
+    /// and what the fold had to drop since.
+    cut: HashSet<String>,
     /// The command that asks for it, once it went out.
     key: Option<CommandKey>,
     /// A rebuilt catch-up came since, which may have swallowed the host's word of
@@ -575,6 +580,9 @@ pub struct App {
     /// so the user can delete it before its last events arrive. Those events
     /// would bring it back, so we drop them.
     pub(super) deleted_tasks: HashSet<String>,
+    /// Those of them whose work the host still has at it, by the call and the part
+    /// of it. It refuses to forget one until it ended.
+    pub(super) unforgotten: Vec<(ToolCallId, Option<String>)>,
     pub(crate) input_box: InputBox,
     pub(super) command_palette: CommandPalette,
     pub(super) theme_picker: ThemePicker,
@@ -767,6 +775,7 @@ impl App {
             active_chat: 0,
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
+            unforgotten: Vec::new(),
             input_box,
             command_palette: CommandPalette::new(
                 custom_commands,

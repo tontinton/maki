@@ -253,6 +253,7 @@ impl App {
         self.save_input_history();
         match env::set_current_dir(&path) {
             Ok(()) => {
+                // The process moves first, so what the user types next runs there.
                 if let Ok(canonical) = env::current_dir() {
                     let max_entries = self.input_box.history().max_entries();
                     self.input_box.set_history(InputHistory::load(
@@ -266,6 +267,7 @@ impl App {
                     if let Some(cell) = &self.usage_cwd {
                         cell.store(Arc::new(canonical.to_string_lossy().into_owned()));
                     }
+                    self.queue.set_cwd(canonical.clone());
                     self.fire_session_event(HostEvent::SessionCwdChanged {
                         cwd: &canonical.to_string_lossy(),
                     });

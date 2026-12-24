@@ -28,6 +28,8 @@ const HOST_STILL_QUEUES: &str = "the host still has prompts queued";
 const HOST_STILL_RUNS: &str = "the host still has a run open";
 const OTHER_FOLD: &str = "the tab's fold has another transcript than its host";
 const OTHER_FILE: &str = "the session keeps another transcript";
+const OTHER_DRAFT: &str = "the host has another draft than the tab";
+const OTHER_PLAN: &str = "the host has another plan file than the tab";
 const NEVER_IDLE: &str = "the tab works for good";
 const PANEL_NOT_EMPTY: &str = "the panel still lists prompts";
 const NEVER_DRAINED: &str = "the tab never heard the queue drained";
@@ -178,6 +180,14 @@ impl World {
         );
         check!(!app.is_working(), "{NEVER_IDLE}");
         check!(app.queue.panel_len() == 0, "{PANEL_NOT_EMPTY}");
+        let kept = app.kept();
+        check!(
+            self.is_tabs_draft(&view.draft, &kept.draft),
+            "{OTHER_DRAFT}: {:?}, not {:?}",
+            view.draft,
+            kept.draft
+        );
+        check!(view.plan_file == kept.plan, "{OTHER_PLAN}");
         check!(!self.undrained, "{NEVER_DRAINED}");
         check!(
             !self.tab.notifications.waiting_for_drain(),
@@ -228,11 +238,21 @@ impl World {
     }
 
     /// `/new` leaves every prompt in the file of the session it was for.
-    async fn check_left(&self) -> Checked {
+    async fn check_left(&mut self) -> Checked {
         if self.left.is_empty() {
             return Ok(());
         }
         self.writer.flush().await;
+        let heard = self.left.iter_mut().filter_map(|left| left.heard.take());
+        for (mut phone, plan) in heard.collect::<Vec<_>>() {
+            let view = phone.look().await;
+            check!(
+                self.is_tabs_draft(&view.draft, ""),
+                "{OTHER_DRAFT}: {:?} in a session left",
+                view.draft
+            );
+            check!(view.plan_file == plan, "{OTHER_PLAN} in a session left");
+        }
         for left in &self.left {
             let saved = AppSession::load(left.id, &self.storage);
             let is_empty = left.history.load().messages.is_empty();

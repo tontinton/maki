@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use crate::agent::Kept;
 use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
 use crate::chat::{Chat, DONE_TEXT, history_to_display};
 use crate::components::command::PROMPT_NEEDS;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
-use crate::components::rewind_picker::{RewindEntry, drops_receipt};
+use crate::components::rewind_picker::{RewindEntry, RunningTask, drops_receipt};
 use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
@@ -16,13 +17,11 @@ use maki_agent::session::{SessionHeader, tool_use_ids};
 use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
-use maki_protocol::{Cursor, CursorSide, MessageId, SessionView};
+use maki_protocol::{Cursor, CursorSide, MessageId, PlanFile, SessionView};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage};
-use maki_server::persist::{rules_to_stored, unnamed_tasks};
+use maki_server::persist::{Asked, rules_to_stored, unnamed_tasks};
 use maki_server::stored_message_id;
-use maki_storage::sessions::{
-    SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
-};
+use maki_storage::sessions::{SessionClaim, SessionMeta, StoredSubagent, StoredWriters};
 
 use crate::{AppSession, OpenSession};
 
@@ -94,11 +93,32 @@ fn task_ids(chat: &Chat) -> impl Iterator<Item = &str> {
 /// Cuts the transcript right before `turn_index`, with the state only the
 /// cut turns held. Rewind and fork both go through here so they never
 /// disagree about what a cut leaves behind. `running` is what the cut leaves at
-/// work, see [`running_ids`].
-fn truncate_to_turn(session: &mut AppSession, turn_index: usize, running: Vec<String>) {
-    let unnamed = unnamed_tasks(session, &HashSet::new());
+/// work, see [`running_ids`], and `gone` what else it takes, see [`cut_calls`].
+fn truncate_to_turn(
+    session: &mut AppSession,
+    turn_index: usize,
+    running: Vec<String>,
+    gone: &HashSet<String>,
+) {
+    let unnamed = unnamed_tasks(session, gone);
     session.truncate_messages(turn_index);
     session.prune_orphans([running, unnamed].concat(), tool_use_ids);
+}
+
+/// The calls that go when only the first `keep` of `messages` stay. With none of
+/// them left nobody knows of a call any more that only a notice still names, since
+/// a summary took the call itself.
+pub(super) fn cut_calls<'a>(
+    messages: impl Iterator<Item = &'a Message> + Clone,
+    keep: usize,
+) -> HashSet<String> {
+    let kept: HashSet<String> = messages.clone().take(keep).flat_map(tool_use_ids).collect();
+    let cut = messages.clone().skip(keep).flat_map(tool_use_ids);
+    let mut cut: HashSet<String> = cut.filter(|call| !kept.contains(call)).collect();
+    if keep == 0 {
+        cut.extend(messages.filter_map(|it| Some(it.settles()?.task.clone())));
+    }
+    cut
 }
 
 /// How each call in {messages} that moved to the background ended. A receipt
@@ -138,12 +158,11 @@ impl App {
     /// file, but it is still worth keeping when the picker wants this tab for
     /// another session.
     pub(crate) fn is_blank(&self) -> bool {
-        let session = &self.state.session;
-        let meta = &session.meta;
-        !session_has_content(session)
-            && meta.input_draft.is_none()
-            && meta.queued_messages.is_empty()
-            && meta.mode == Some(StoredMode::Build)
+        !session_has_content(&self.state.session)
+            && self.main_draft().0.is_empty()
+            && self.queue.text_messages().is_empty()
+            && self.recoverable_queue.is_empty()
+            && self.state.mode == Mode::Build
     }
 
     /// The event loop runs this once per frame per session. The tab proposes
@@ -198,25 +217,29 @@ impl App {
     /// rides along, held back by the keeper's soft delay.
     fn build_meta(&self) -> SessionMeta {
         let state = &self.state;
-        let (draft, writers) = self.main_draft();
-        let has_draft = !draft.is_empty();
+        let Kept {
+            draft,
+            writers,
+            plan,
+            asked,
+        } = self.kept();
         SessionMeta {
             mode: Some(state.mode.into()),
-            plan_path: state.plan.path().map(|p| p.to_string_lossy().into_owned()),
-            plan_written: state.plan.is_ready(),
+            plan_written: plan.as_ref().is_some_and(|plan| plan.shown),
+            plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
             session_rules: rules_to_stored(&self.permissions.session_rules_snapshot()),
             context_size: state.context_size,
             context_window: state.context_window,
-            input_draft_writers: stored_writers(writers).filter(|_| has_draft),
-            input_draft: has_draft.then_some(draft),
+            input_draft_writers: writers,
+            input_draft: Some(draft).filter(|draft| !draft.is_empty()),
             queued_messages: if self.recoverable_queue.is_empty() {
                 self.queue.text_messages()
             } else {
                 self.recoverable_queue.clone()
             },
-            thinking: Some(state.thinking_intent().into()),
-            thinking_explicit: state.thinking_explicit,
-            fast: state.fast_intent(),
+            thinking: Some(asked.thinking),
+            thinking_explicit: asked.thinking_explicit,
+            fast: asked.fast,
             workflow: state.workflow,
             yolo: self.permissions.persisted_yolo(),
             pending_background: self.live_mailbox().map_or_else(
@@ -224,6 +247,31 @@ impl App {
                 SessionMailbox::unsettled,
             ),
         }
+    }
+
+    /// What of it the host cannot know unless the tab says so.
+    pub(crate) fn kept(&self) -> Kept {
+        let state = &self.state;
+        let (draft, writers) = self.main_draft();
+        Kept {
+            writers: stored_writers(writers).filter(|_| !draft.is_empty()),
+            draft,
+            plan: state.plan.path().map(|path| PlanFile {
+                path: path.to_path_buf(),
+                shown: state.plan.is_ready(),
+            }),
+            asked: Asked {
+                thinking: state.thinking_intent().into(),
+                thinking_explicit: state.thinking_explicit,
+                fast: state.fast_intent(),
+            },
+        }
+    }
+
+    /// The user names the session. The host has a copy of its own to name.
+    pub(crate) fn set_title(&mut self, title: String) {
+        self.state.session_mut().set_title(title.clone());
+        self.queue.set_title(title);
     }
 
     /// Mirrors every subagent tab into the session meta. Walks `chats`, not
@@ -385,12 +433,20 @@ impl App {
         }
     }
 
+    /// A session gets a manager of its own as it takes the tab. The one before may
+    /// still be at a call, which goes on under its own rules, and its file keeps
+    /// them.
+    fn take_permissions(&mut self, meta: &SessionMeta) {
+        self.permissions = Arc::new(self.permissions.fork());
+        self.apply_stored_permissions(meta);
+    }
+
     /// The one funnel from a session's meta to the manager that enforces it,
-    /// `App::new` included. A tab keeps one manager while sessions come and go
-    /// under it, and a new tab forks the prototype the process started with, so
-    /// whoever takes a session has to state its answer in full, rules and yolo
-    /// both, or it runs on what the last one was granted. A session that stored
-    /// no yolo falls back to `--yolo` and `always_yolo`.
+    /// `App::new` included. The manager is a fork of the one of the session before,
+    /// or for a new tab of the prototype the process started with, so whoever takes
+    /// a session has to state its answer in full, rules and yolo both, or it runs on
+    /// what the last one was granted. A session that stored no yolo falls back to
+    /// `--yolo` and `always_yolo`.
     pub(super) fn apply_stored_permissions(&self, meta: &SessionMeta) {
         self.permissions
             .load_session_rules(stored_to_rules(&meta.session_rules));
@@ -402,24 +458,11 @@ impl App {
     /// this history, so no attach follows and the restored queue must be
     /// flushed here.
     pub(crate) fn restore_resumed_session(&mut self) {
-        self.restore_lost_background();
         self.restore_display();
         self.rebadge_moves();
         self.flush_restored_queue();
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
-        }
-    }
-
-    /// Receipts the stored session left unanswered come back as lost notices,
-    /// so the model stops waiting for them. Only for a session installed from
-    /// its stored copy: anywhere else the ids are this process's own. The
-    /// mailbox skips ids it still tracks, such as those a `/reload` already
-    /// reported lost when it shut the old Lua host down.
-    pub(crate) fn restore_lost_background(&self) {
-        if let Some(mailbox) = self.live_mailbox() {
-            let session = &self.state.session;
-            mailbox.restore_lost(&session.meta.pending_background, session.messages());
         }
     }
 
@@ -499,6 +542,7 @@ impl App {
         self.shared_history = None;
         self.pending_rewind = None;
         self.outlived.clear();
+        self.unforgotten.clear();
         self.keeper.detach();
     }
 
@@ -587,6 +631,7 @@ impl App {
     }
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
+        self.sync_host_now();
         self.keeper.leave();
         self.checkpoint_now();
         self.state.token_usage = TokenUsage::default();
@@ -605,7 +650,7 @@ impl App {
         // Swapping the claim is what gives the old session back: the snapshot
         // `checkpoint_now` just queued holds its own clone until it lands.
         let OpenSession { session, claim } = self.blank_session();
-        self.apply_stored_permissions(&session.meta);
+        self.take_permissions(&session.meta);
         self.state.session = Arc::new(session);
         self.state.claim = claim;
         self.reset_ui_chrome();
@@ -646,7 +691,7 @@ impl App {
                 forked.meta.context_size,
             );
             // The copy runs nothing.
-            truncate_to_turn(forked, entry.turn_index, Vec::new());
+            truncate_to_turn(forked, entry.turn_index, Vec::new(), &HashSet::new());
             forked.meta.context_size = context_size;
             forked.meta.input_draft_writers = turn_writers(&entry.prompt_text);
             forked.meta.input_draft = Some(entry.prompt_text);
@@ -654,8 +699,9 @@ impl App {
     }
 
     fn fork_session_with(&mut self, adjust: impl FnOnce(&mut AppSession)) -> Vec<Action> {
-        // The last frame's snapshot still has `/fork` in the input box, and it
-        // can miss what the agent wrote since, so take a fresh one.
+        // The last frame's snapshot still has `/fork` in the input box, as the host
+        // has, and it can miss what the agent wrote since, so take a fresh one.
+        self.sync_host_now();
         self.checkpoint_now();
         let mut copy = AppSession::clone(&self.state.session);
         adjust(&mut copy);
@@ -677,15 +723,21 @@ impl App {
         vec![Action::OpenFork(Box::new(OpenSession { session, claim }))]
     }
 
-    /// Each running task, keyed by the call whose receipt a rewind would drop.
-    fn background_task_names(&self) -> Vec<(Arc<str>, String)> {
-        self.running_background_tasks()
-            .filter_map(|chat| Some((Arc::clone(chat.receipt()?), chat.name.clone())))
-            .collect()
+    fn tasks_a_rewind_may_stop(&self) -> Vec<RunningTask> {
+        let calls = self.every_call();
+        let tasks = self.running_background_tasks().filter_map(|chat| {
+            let call = Arc::clone(chat.receipt()?);
+            Some(RunningTask {
+                is_of_chat: calls.contains(&*call),
+                name: chat.name.clone(),
+                call,
+            })
+        });
+        tasks.collect()
     }
 
     pub(super) fn open_rewind_picker(&mut self) -> Vec<Action> {
-        let running = self.background_task_names();
+        let running = self.tasks_a_rewind_may_stop();
         match self
             .rewind_picker
             .open(self.state.session.messages(), &running)
@@ -712,8 +764,14 @@ impl App {
         };
         let through = self.queue_run();
         self.least_run = through + 1;
+        let mut cut = cut_calls(self.state.session.messages().iter(), entry.turn_index);
+        if entry.turn_index == 0 {
+            cut.extend(self.every_call());
+        }
         self.pending_rewind = Some(PendingRewind {
+            cut,
             entry,
+            cursor: cursor.clone(),
             key: None,
             resynced: false,
             through,
@@ -724,7 +782,7 @@ impl App {
     /// Where the host cuts to keep everything before the message at
     /// `index`. A message stored before ids were kept goes by the name the
     /// host gives it.
-    pub(super) fn cursor_before(&self, index: usize) -> Option<Cursor> {
+    fn cursor_before(&self, index: usize) -> Option<Cursor> {
         let session = &self.state.session;
         let id = stored_message_id(session.messages(), session.id, index)?;
         Some(Cursor {
@@ -743,28 +801,30 @@ impl App {
     /// every such receipt before that, so neither the result of a stop nor a
     /// notice still queued reaches the next run. Its late events find no tab
     /// to bring back. Every other task keeps its tab as it was, ending and
-    /// all, and its receipt row in the rebuilt main chat keeps its badge.
+    /// all, and its receipt row in the rebuilt main chat keeps its badge. A rewind
+    /// that keeps nothing drops every call, see [`Self::every_call`].
     ///
     /// A prompt sent since the tab asked runs after the cut, so it stays.
     pub(crate) fn rewound(&mut self, context_size: u32, emptied: bool) -> Vec<Action> {
-        let Some(PendingRewind { entry, through, .. }) = self.pending_rewind.take() else {
+        let Some(PendingRewind {
+            entry,
+            through,
+            cut,
+            ..
+        }) = self.pending_rewind.take()
+        else {
             // The tab settled it by a fold that another client had cut first.
             // What ran since went with this cut.
             self.cut_elsewhere();
             return vec![];
         };
-        let messages = self.state.session.messages();
         if let Some(mailbox) = self.live_mailbox() {
-            for id in mailbox.unsettled() {
-                if drops_receipt(messages, entry.turn_index, &id) {
-                    mailbox.forget(&id);
-                }
+            for id in mailbox.unsettled().iter().filter(|id| cut.contains(*id)) {
+                mailbox.forget(id);
             }
         }
-        let dropped = self.chats.iter().filter(|chat| {
-            chat.receipt()
-                .is_some_and(|call| drops_receipt(messages, entry.turn_index, call))
-        });
+        let is_dropped = |chat: &&Chat| chat.receipt().is_some_and(|call| cut.contains(&**call));
+        let dropped = self.chats.iter().filter(is_dropped);
         let dropped_ids: HashSet<&str> = dropped.clone().flat_map(task_ids).collect();
         self.outlived.retain(|id| !dropped_ids.contains(&**id));
         let dropped: HashSet<Arc<str>> = dropped.filter_map(Chat::task_id).cloned().collect();
@@ -787,7 +847,7 @@ impl App {
         self.keeper
             .save_before_cut(&mut self.state.session, &self.state.claim, usage);
         let session = self.state.session_mut();
-        truncate_to_turn(session, entry.turn_index, running);
+        truncate_to_turn(session, entry.turn_index, running, &cut);
         session.update_title_if_default(None);
         self.leave_run(through);
         self.queue.leave(through);
@@ -814,6 +874,24 @@ impl App {
             self.delete_if_emptied();
         }
         actions
+    }
+
+    /// Every call of the chat the tab knows of, for a rewind that keeps nothing, not
+    /// even the summary that took some of them. A session a plugin runs beside the
+    /// chat answers to no call, and stays. Read as the user asks: by the time the tab
+    /// hears of the cut, a prompt behind it may have moved calls of its own.
+    fn every_call(&self) -> HashSet<String> {
+        let mailbox = self.live_mailbox();
+        let owed = mailbox.map(SessionMailbox::unsettled);
+        let mut calls: HashSet<String> = owed.unwrap_or_default().into_iter().collect();
+        calls.extend(self.view.root.calls.keys().map(|call| call.0.clone()));
+        let of_a_call = self.chats.iter().filter(|chat| {
+            chat.called_in.is_none()
+                && (chat.plugin.is_none() || chat.parent.is_some() || chat.backs_moved_call)
+        });
+        let of_a_call = of_a_call.filter_map(Chat::receipt);
+        calls.extend(of_a_call.map(|call| call.to_string()));
+        calls
     }
 
     /// Adopts the mirror first, which holds a prompt queued behind the rewind
@@ -853,9 +931,10 @@ impl App {
         model: &Model,
     ) -> Vec<Message> {
         let previous = self.state.session.id;
+        self.sync_host_now();
         self.keeper.leave();
         self.checkpoint_now();
-        self.apply_stored_permissions(&open.session.meta);
+        self.take_permissions(&open.session.meta);
         self.state = SessionState::from_session(open, model, &self.storage, self.session_defaults);
         if previous != self.state.session.id {
             self.lua_event_handle

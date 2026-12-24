@@ -2,10 +2,85 @@
 //! tab shows the host's settings with its own changes laid over them, each
 //! until the host shows it or refuses it. So two clients editing at once
 //! never undo each other, and a refusal takes back only what it refused.
+//!
+//! What else the session keeps ([`Kept`]) the tab only says, and only when it
+//! changed in the tab itself. It never answers what another client set, or two
+//! tabs on one session would answer each other for good.
 
 use std::mem;
+use std::time::Duration;
 
-use maki_protocol::{CommandKey, ConfigChange, SessionConfig};
+use maki_protocol::{Command, CommandKey, ConfigChange, DraftWriters, PlanFile, SessionConfig};
+use maki_server::persist::Asked;
+use maki_storage::sessions::StoredWriters;
+use tokio::time::Instant;
+
+/// The shortest gap between two drafts, so a fast typist costs a few events a
+/// second and not one per key.
+pub(crate) const DRAFT_GAP: Duration = Duration::from_millis(200);
+
+/// What the session file keeps that is no setting, as the tab has it.
+pub(crate) struct Kept {
+    pub(crate) draft: String,
+    pub(crate) writers: Option<StoredWriters>,
+    pub(crate) plan: Option<PlanFile>,
+    pub(crate) asked: Asked,
+}
+
+/// What of [`Kept`] the tab said last.
+#[derive(Default)]
+pub(super) struct Said {
+    draft: (String, Option<StoredWriters>),
+    plan: Option<PlanFile>,
+    asked: Option<Asked>,
+    drafted_at: Option<Instant>,
+}
+
+impl Said {
+    /// What changed in the tab since it last said it. A draft waits until the last
+    /// one is `draft_gap` old.
+    pub(super) fn news(
+        &mut self,
+        kept: Kept,
+        draft_gap: Duration,
+    ) -> (Option<Asked>, Vec<Command>) {
+        let Kept {
+            draft: text,
+            writers,
+            plan,
+            asked,
+        } = kept;
+        let mut commands = Vec::new();
+        if self.plan != plan {
+            commands.push(Command::SetPlanFile {
+                path: plan.as_ref().map(|plan| plan.path.clone()),
+                shown: plan.as_ref().is_some_and(|plan| plan.shown),
+            });
+            self.plan = plan;
+        }
+        let draft = (text, writers);
+        let may_go = |at: Instant| at.elapsed() >= draft_gap;
+        if self.draft != draft && self.drafted_at.is_none_or(may_go) {
+            commands.push(Command::SetDraft {
+                text: draft.0.clone(),
+                writers: writers.map(|writers| match writers {
+                    StoredWriters::Agent => DraftWriters::Agent,
+                    StoredWriters::Unknown => DraftWriters::Unvouched,
+                }),
+            });
+            self.draft = draft;
+            self.drafted_at = Some(Instant::now());
+        }
+        let asked = Some(asked).filter(|asked| self.asked != Some(*asked));
+        self.asked = asked.or(self.asked);
+        (asked, commands)
+    }
+
+    /// The tab took `plan` over from the host's plan mode, so it need not go back.
+    pub(super) fn adopted_plan(&mut self, plan: Option<PlanFile>) {
+        self.plan = plan;
+    }
+}
 
 /// A change the tab sent that the host has not shown yet.
 struct Pending {
@@ -158,15 +233,21 @@ fn apply(config: &mut SessionConfig, change: &ConfigChange) {
 #[cfg(test)]
 mod tests {
     use maki_protocol::Mode;
+    use maki_storage::sessions::StoredThinking;
+    use tokio::time::advance;
 
     use super::*;
 
+    const PLAN: &str = "plan.md";
+    const DRAFT: &str = "half a thought";
+    const LONGER_DRAFT: &str = "half a thought more";
     const MODEL_A: &str = "anthropic/model-a";
     const MODEL_B: &str = "anthropic/model-b";
     const MODEL_C: &str = "openai/model-c";
     const CAP: u32 = 50_000;
     const FIRST: &str = "first";
     const SECOND: &str = "second";
+    const NOT_A_DRAFT: &str = "nothing but the draft changed";
     const OUT_OF_KEYS: &str = "a case sends two changes at most";
 
     fn start() -> SessionConfig {
@@ -188,6 +269,71 @@ mod tests {
 
     fn key(name: &str) -> CommandKey {
         CommandKey(name.into())
+    }
+
+    fn kept(draft: &str) -> Kept {
+        Kept {
+            draft: draft.into(),
+            writers: (!draft.is_empty()).then_some(StoredWriters::Unknown),
+            plan: None,
+            asked: Asked {
+                thinking: StoredThinking::Adaptive,
+                thinking_explicit: true,
+                fast: false,
+            },
+        }
+    }
+
+    fn drafts(said: &mut Said, draft: &str, gap: Duration) -> Vec<String> {
+        let (_, commands) = said.news(kept(draft), gap);
+        let drafts = commands.into_iter().map(|command| match command {
+            Command::SetDraft { text, .. } => text,
+            other => panic!("{NOT_A_DRAFT}: {other:?}"),
+        });
+        drafts.collect()
+    }
+
+    /// The first key goes out at once and the last one within the gap, however
+    /// fast somebody types. A session about to be left waits for none.
+    #[tokio::test(start_paused = true)]
+    async fn drafts_are_paced_but_never_lost() {
+        let mut said = Said::default();
+        assert!(drafts(&mut said, "", DRAFT_GAP).is_empty());
+        assert_eq!(drafts(&mut said, DRAFT, DRAFT_GAP), [DRAFT]);
+        assert!(drafts(&mut said, LONGER_DRAFT, DRAFT_GAP).is_empty());
+        advance(DRAFT_GAP).await;
+        assert_eq!(drafts(&mut said, LONGER_DRAFT, DRAFT_GAP), [LONGER_DRAFT]);
+        assert_eq!(drafts(&mut said, "", Duration::ZERO), [""]);
+        advance(DRAFT_GAP).await;
+        assert!(drafts(&mut said, "", DRAFT_GAP).is_empty());
+    }
+
+    /// An idle tab says nothing, and a plan mode the host named is no news to it.
+    #[test]
+    fn what_the_tab_keeps_is_said_once() {
+        let mut said = Said::default();
+        let plan = |shown| {
+            Some(PlanFile {
+                path: PLAN.into(),
+                shown,
+            })
+        };
+        let planned = |shown| Kept {
+            plan: plan(shown),
+            ..kept("")
+        };
+        said.adopted_plan(plan(false));
+        let asked = planned(false).asked;
+        assert_eq!(
+            said.news(planned(false), DRAFT_GAP),
+            (Some(asked), Vec::new())
+        );
+        let shown = Command::SetPlanFile {
+            path: Some(PLAN.into()),
+            shown: true,
+        };
+        assert_eq!(said.news(planned(true), DRAFT_GAP), (None, vec![shown]));
+        assert_eq!(said.news(planned(true), DRAFT_GAP), (None, Vec::new()));
     }
 
     /// Only what changed goes to the host, the model ahead of the rest.

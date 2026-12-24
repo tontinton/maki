@@ -26,11 +26,10 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::session::Resumed;
 use maki_agent::user_shell::ShellEvent;
 use maki_agent::{
-    AgentInput, CallIds, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox,
-    Transcript, UiWaker,
+    AgentInput, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox, Transcript,
+    UiWaker,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, PermissionRule, SessionDefaults, UiConfig};
@@ -50,7 +49,7 @@ use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::{Message, Model, ModelTier, Role};
 use maki_server::AttachingHost;
-use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
+use maki_storage::id::{MakiId, MakiIdParseError};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
 use maki_storage::sessions::{SessionError, normalize_title};
 use maki_storage::{StateDir, blocking};
@@ -65,7 +64,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
 use crate::agent::{
-    AgentDeps, HostUpdate, TabQueue, TabSession, TabStart, shared_queue::QueuedInput,
+    AgentDeps, HostUpdate, TabQueue, TabSession, TabStart, resumed, shared_queue::QueuedInput,
 };
 use crate::app::mode::Mode;
 use crate::app::tasks::TaskWatch;
@@ -534,7 +533,7 @@ impl SessionTab {
     pub(crate) fn send(&mut self, mut input: AgentInput) {
         self.reset_run_notifications();
         prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
-        self.session.sync_config(&self.app);
+        self.app.sync_host();
         self.app.queue.send(QueuedInput {
             text: input.message.clone(),
             input,
@@ -564,7 +563,7 @@ impl SessionTab {
     /// The compaction a plugin asked for, then the run of a pending wake.
     /// `None` when neither is due.
     pub(crate) fn wake(&mut self) -> Option<Vec<Action>> {
-        self.session.sync_config(&self.app);
+        self.app.sync_host();
         let request = self.app.take_requested_compact();
         let compacts = request.is_some();
         if let Some(request) = request {
@@ -666,19 +665,6 @@ struct SpawnCtx {
 
 impl SpawnCtx {
     fn spawn_runtime(&self, open: OpenSession, model: &Model) -> SessionTab {
-        let session = &open.session;
-        let resumed = Resumed {
-            id: SessionRef::from(session.id),
-            history: session.messages().to_vec(),
-            context_size: session.meta.context_size,
-            frame: session.frame().cloned(),
-            // The tab owns the session and persists it through
-            // `StorageWriter`, so the agent only gets the transcript and
-            // the frame it was sent under.
-            session: None,
-            call_ids: CallIds::stored(session),
-        };
-        let restored = !resumed.history.is_empty();
         let mut app = App::new(
             model,
             open,
@@ -700,9 +686,11 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
         );
         app.trust = self.trust.clone();
+        let history = app.state.session.messages().to_vec();
+        let restored = !history.is_empty();
         let session = TabSession::open(
             TabStart::of(&app),
-            resumed,
+            resumed(&app, history),
             self.lua_event_handle.clone(),
             AgentDeps {
                 #[cfg(test)]
@@ -1063,6 +1051,7 @@ impl<'t> EventLoop<'t> {
         let model_policy = Arc::clone(host.model_policy());
         let bg = spawn_model_fetch(Arc::clone(&host));
         let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
+        host.save_through(&storage_writer);
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
         let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
@@ -1200,7 +1189,7 @@ impl<'t> EventLoop<'t> {
             }
             self.checkpoint_all();
             for rt in &self.sessions {
-                rt.session.sync_config(&rt.app);
+                rt.app.sync_host();
             }
             let paint_in = last_paint.map_or(Duration::ZERO, |at| {
                 FRAME_BUDGET.saturating_sub(at.elapsed())
@@ -1877,7 +1866,7 @@ impl<'t> EventLoop<'t> {
                     }
                 };
                 if let Some(i) = self.position(id) {
-                    self.sessions[i].app.state.session_mut().set_title(title);
+                    self.sessions[i].app.set_title(title);
                     let _ = reply_tx.send(Ok(json!(true)));
                     return;
                 }
@@ -2764,6 +2753,7 @@ impl<'t> EventLoop<'t> {
             .await;
         let session_end_ms = lap();
         for rt in &self.sessions {
+            rt.app.sync_host_now();
             rt.session.cancel_all();
         }
         let mut stopping = Vec::with_capacity(self.sessions.len());

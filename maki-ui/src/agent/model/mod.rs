@@ -38,6 +38,9 @@
 //!   while the tab was behind.
 //! - A prompt that ran has its bubble, unless it was cut, removed or dropped, or
 //!   a compaction summed it up.
+//! - The host has the draft and the plan file of the tab, unless another client set
+//!   the draft since. The tab leaves that alone, or the two would go on for good. A
+//!   session `/new` left has them as they were by then.
 //! - A session a rewind emptied is off disk, unless a prompt filled it again.
 //! - `/new` leaves each prompt in the file of its session, as said or as queued.
 //!   Gone are those cut, removed or dropped, those a summary stands for, and all
@@ -63,10 +66,10 @@ use test_case::test_case;
 use tokio::runtime::Builder;
 
 use self::Step::{
-    Call, CallInBackground, Cancel, EndWork, Fail, Finish, Hear, HearAll, New, Overload, Pass,
-    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneMove, PhonePrompt,
-    PhoneRemove, PhoneRewind, PhoneSteer, Remove, Rewind, Run, RunAll, Say, Tap, Type, TypeCompact,
-    TypeInPlanMode, Wait,
+    Call, CallInBackground, Cancel, Draft, EndWork, Fail, Finish, Hear, HearAll, New, Overload,
+    Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
+    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, Remove, Rewind, Run, RunAll, Say, Tap, Type,
+    TypeCompact, TypeInPlanMode, Wait,
 };
 use self::checks::Checked;
 use self::world::World;
@@ -107,9 +110,12 @@ enum Step {
     Cancel,
     Rewind(u8),
     New,
+    /// The user types a key into the input and leaves it there.
+    Draft,
     PhonePrompt,
     PhoneSteer,
     PhoneCompact,
+    PhoneDraft,
     PhoneCancelRun,
     PhoneCancelItem(u8),
     PhoneCancelAll,
@@ -249,6 +255,8 @@ fn any_step() -> impl Strategy<Value = Step> {
         4 => Just(Cancel),
         2 => PICKS.prop_map(Rewind),
         1 => Just(New),
+        2 => Just(Draft),
+        1 => Just(PhoneDraft),
         3 => Just(PhonePrompt),
         2 => Just(PhoneSteer),
         1 => Just(PhoneCompact),

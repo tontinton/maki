@@ -30,8 +30,8 @@ use maki_protocol::{
     ConfigChange, Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin,
     PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode,
     ResumePoint, RunCause, RunId, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals,
-    SessionView, SteerKind, Subagent, Subscriber, Subscription, SubscriptionId, ToolCall,
-    ToolCallId, ToolInfo, ToolStatus, feature,
+    SessionView, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId,
+    ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
@@ -1486,6 +1486,12 @@ impl Driver {
                     self.offer_steering();
                 }
             }
+            Request::Together(requests) => {
+                for request in requests {
+                    self.on_request(request);
+                }
+            }
+            Request::Asked(asked) => self.recorder.ask_for(asked),
             Request::Detach {
                 subscription,
                 reply,
@@ -2093,7 +2099,7 @@ impl Driver {
     ) -> Result<CommandAck, ApiError> {
         self.takes_changes()?;
         let view = &self.log.view;
-        if still_runs(view, &call, part.as_deref()) {
+        if view.runs_task(&call, part.as_deref()) {
             return Err(rejected(RejectCode::StillRunning, TASK_RUNNING));
         }
         let is_told = view.is_forgotten(&call, part.as_deref());
@@ -2571,24 +2577,6 @@ fn cut_to_row(title: &str) -> String {
     normalize_title(&title[..end.unwrap_or_default()])
 }
 
-/// Whether the task of `call`, or one `part` of it, is at work, or a plugin keeps
-/// it open.
-fn still_runs(view: &SessionView, call: &ToolCallId, part: Option<&str>) -> bool {
-    let is_open = |status: &ToolStatus| matches!(status, ToolStatus::Pending | ToolStatus::Running);
-    let at_work = view.root.calls.get(call).map(|state| &state.call);
-    let at_work = at_work.filter(|call| call.backgrounded || is_open(&call.status));
-    match part {
-        Some(part) => at_work.is_some_and(|call| {
-            let mut parts = call.parts.iter();
-            parts.any(|listed| listed.id == part && is_open(&listed.status))
-        }),
-        None => {
-            let mut opened = tasks_of(view, call);
-            at_work.is_some() || opened.any(|subagent| subagent.ended.is_none())
-        }
-    }
-}
-
 /// Whether the fold has the task, or the `part` of it.
 fn has_task(view: &SessionView, call: &ToolCallId, part: Option<&str>) -> bool {
     let state = view.root.calls.get(call);
@@ -2596,13 +2584,8 @@ fn has_task(view: &SessionView, call: &ToolCallId, part: Option<&str>) -> bool {
         Some(part) => {
             state.is_some_and(|state| state.call.parts.iter().any(|listed| listed.id == part))
         }
-        None => state.is_some() || tasks_of(view, call).next().is_some(),
+        None => state.is_some() || view.tasks_of(call).next().is_some(),
     }
-}
-
-fn tasks_of<'a>(view: &'a SessionView, call: &'a ToolCallId) -> impl Iterator<Item = &'a Subagent> {
-    let subagents = view.subagents.values();
-    subagents.filter(move |subagent| subagent.origin.parent_tool_call == *call)
 }
 
 /// Whether `event` only streams a piece of what a later one says whole.
@@ -2766,7 +2749,7 @@ mod tests {
         expected: (bool, bool),
     ) {
         let (view, call) = (batch(ends), ToolCallId(CALL.into()));
-        let asked = (still_runs(&view, &call, part), has_task(&view, &call, part));
+        let asked = (view.runs_task(&call, part), has_task(&view, &call, part));
         assert_eq!(asked, expected);
     }
 

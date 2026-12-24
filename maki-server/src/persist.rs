@@ -60,7 +60,7 @@ use crate::clock::until;
 
 #[cfg(test)]
 pub(crate) use recorder::GAP;
-pub use recorder::{Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
+pub use recorder::{Asked, Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
