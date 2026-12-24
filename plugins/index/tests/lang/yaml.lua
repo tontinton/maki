@@ -1,5 +1,6 @@
 local th = require("maki.test_helpers")
 local helpers = require("tests.helpers")
+local indexer = require("indexer")
 local case = th.case
 local idx = helpers.idx
 local has = helpers.has
@@ -220,8 +221,7 @@ case("yaml_comments_only", function()
   local src = [==[
 # just a comment
 ]==]
-  local out = idx(src, "yaml")
-  assert(out == "", "expected empty output for comment-only document")
+  th.eq(idx(src, "yaml"), indexer.NO_ENTRIES_NOTE .. "\n")
 end)
 
 case("yaml_explicit_document_marker", function()

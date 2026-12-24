@@ -2,6 +2,7 @@ local FIELD_TRUNCATE_THRESHOLD = 8
 local LINE_WRAP_THRESHOLD = 120
 local MAX_INT = math.maxinteger or (2 ^ 53)
 local PARSE_ERROR_NOTE = "[no entries: file has syntax errors - use the read tool instead]"
+local NO_ENTRIES_NOTE = "[no entries: nothing to index in this file - use the read tool instead]"
 local LANGUAGES_SLOT = "index.languages"
 local UNSUPPORTED_FMT =
   "Unsupported file type: %s. Use the read tool instead. More types: https://maki.sh/docs/language-packs/"
@@ -62,6 +63,20 @@ local EXT_TO_LANG = {
   yaml = "yaml",
   yml = "yaml",
   json = "json",
+}
+
+local FILENAME_TO_LANG = {
+  [".bash_aliases"] = "bash",
+  [".bash_login"] = "bash",
+  [".bash_logout"] = "bash",
+  [".bash_profile"] = "bash",
+  [".bashrc"] = "bash",
+  [".profile"] = "bash",
+  [".zlogin"] = "bash",
+  [".zlogout"] = "bash",
+  [".zprofile"] = "bash",
+  [".zshenv"] = "bash",
+  [".zshrc"] = "bash",
 }
 
 -- JavaScript goes through the TSX grammar because that grammar is a superset
@@ -1169,7 +1184,7 @@ local function file_of(path)
 end
 
 local function default_languages(file)
-  return { spec_for(EXT_TO_LANG[file.ext]) }
+  return { spec_for(FILENAME_TO_LANG[file.name] or EXT_TO_LANG[file.ext]) }
 end
 
 -- Asks the {languages} chain what can index {path}. Every layer returns a
@@ -1272,7 +1287,8 @@ end
 -- Picks the first item that indexes a tree with no syntax error, or else the
 -- first that indexes at all. That way an extension two languages share goes
 -- to the one that understands the file. A broken item only loses its turn,
--- and its error shows only when no item works.
+-- and its error shows only when no item works. An empty skeleton reads as an
+-- empty file, so a note takes its place.
 local function index_specs(source, items)
   local trees, errors = {}, {}
   local dirty
@@ -1281,7 +1297,7 @@ local function index_specs(source, items)
     if not ok then
       errors[#errors + 1] = tostring(skeleton)
     elseif not has_error then
-      return skeleton, meta
+      return skeleton == "" and NO_ENTRIES_NOTE .. "\n" or skeleton, meta
     elseif not dirty then
       dirty = { skeleton = skeleton, meta = meta }
     end
@@ -1289,8 +1305,6 @@ local function index_specs(source, items)
   if not dirty then
     return nil, table.concat(errors, "\n")
   end
-  -- An empty skeleton reads as "this file declares nothing", and that is the
-  -- wrong story to tell when the parser choked on the file instead.
   if dirty.skeleton == "" then
     return PARSE_ERROR_NOTE .. "\n", dirty.meta
   end
@@ -1306,9 +1320,12 @@ local function index_source(source, lang_name)
 end
 
 -- A Makefile or Dockerfile has no extension, so the highlighter goes by the
--- whole filename.
+-- whole filename. It also knows `.bashrc` by its whole name, not as `bashrc`.
 local function highlight_ext(path)
   local file = file_of(path)
+  if FILENAME_TO_LANG[file.name] then
+    return file.name
+  end
   return file.ext or file.name
 end
 
@@ -1323,6 +1340,7 @@ return {
   EXT_TO_LANG = EXT_TO_LANG,
   TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
   PARSE_ERROR_NOTE = PARSE_ERROR_NOTE,
+  NO_ENTRIES_NOTE = NO_ENTRIES_NOTE,
   LANGUAGES_SLOT = LANGUAGES_SLOT,
   SPEC_VERSION = SPEC_VERSION,
   NO_EXTENSION = NO_EXTENSION,
