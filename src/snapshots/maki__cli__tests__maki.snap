@@ -41,8 +41,8 @@ Options:
   -c, --continue
           Resume the most recent session in this directory
 
-  -r, --resume <RESUME>
-          Resume a specific session by its ID
+  -r, --resume [<RESUME>]
+          Resume a specific session by its ID, or open the session picker when no ID is given
           
           [aliases: -s, --session]
 

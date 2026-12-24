@@ -468,6 +468,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     let mut handed_over = Vec::new();
     let mut warnings = startup_warnings;
     let mut initial_prompt = read_initial_prompt(cli.initial_prompt.take())?;
+    let mut pick_session = matches!(cli.resume, Some(None));
     let launch = Launch {
         cli: &cli,
         cwd: &cwd,
@@ -509,6 +510,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                     .into_iter()
                     .flatten()
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
+                pick_session: std::mem::take(&mut pick_session),
                 storage: storage.clone(),
                 config: stack.config.agent.clone(),
                 ui_config: stack.config.ui.clone(),
