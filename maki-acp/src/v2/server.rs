@@ -1132,7 +1132,6 @@ mod tests {
         EndReason, HostInfo, ListFilter, LoginFlow, LoginRequest, Sequenced, SessionSummary,
         SessionTotals,
     };
-    use maki_server::services::models::ModelCatalog;
     use maki_server::testing::{
         self, EXCLUDED_MODEL, LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL,
         SIGNED_IN_PROVIDER, ScriptedProvider, Turn, WRONG_PASTE, guarded_call,
@@ -1374,11 +1373,9 @@ mod tests {
                 logouts: Mutex::default(),
                 logins: Mutex::default(),
             });
-            let (catalog, _) = watch::channel(ModelCatalog::default());
             let weak = Arc::downgrade(&links);
             let service = Service {
                 host: links,
-                catalog: Arc::new(catalog),
                 launch_dir: cwd.path().to_path_buf(),
                 child_env: Vec::new(),
                 relay: false,

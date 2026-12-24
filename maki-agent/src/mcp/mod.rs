@@ -382,6 +382,8 @@ pub struct McpHandle {
     /// Nothing is ever sent on it. `run` drops the sender once the first
     /// connect pass has published, and that disconnect is the signal.
     ready_rx: watch::Receiver<()>,
+    /// `run` sends on it after each publish of its own.
+    changes_rx: watch::Receiver<()>,
 }
 
 /// Who keeps a deferred definition out of the model's context until it is
@@ -719,6 +721,12 @@ impl McpHandle {
         McpSnapshotReader(Arc::clone(&self.snapshot))
     }
 
+    /// Changes each time a new snapshot is there for [`Self::reader`], which may
+    /// equal the last one. It closes once the servers are shut down.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes_rx.clone()
+    }
+
     /// Where wire names (`server__tool`, what providers send) and internal names
     /// (`server.tool`, what the index holds) meet. Returns the index's qualified
     /// name every other MCP entry point takes, or `None` when no server publishes
@@ -814,6 +822,7 @@ impl McpHandle {
             snapshot: Arc::new(ArcSwap::from_pointee(McpSnapshot::default())),
             defer_tools: 0,
             ready_rx: watch::channel(()).1,
+            changes_rx: watch::channel(()).1,
         }
     }
 }
@@ -869,17 +878,19 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
 
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (ready_tx, ready_rx) = watch::channel(());
+    let (changes_tx, changes_rx) = watch::channel(());
     let handle = McpHandle {
         cmd_tx,
         index: Arc::clone(&index),
         snapshot: Arc::clone(&snapshot),
         defer_tools,
         ready_rx,
+        changes_rx,
     };
 
     info!(total = inner.entries.len(), "MCP servers connecting");
 
-    tokio::spawn(run(inner, index, snapshot, cmd_rx, ready_tx));
+    tokio::spawn(run(inner, index, snapshot, cmd_rx, ready_tx, changes_tx));
     Some(handle)
 }
 
@@ -898,6 +909,7 @@ async fn run(
     snapshot: Arc<ArcSwap<McpSnapshot>>,
     mut cmd_rx: UnboundedReceiver<McpCommand>,
     ready_tx: watch::Sender<()>,
+    changes_tx: watch::Sender<()>,
 ) {
     let (connected_tx, mut connected_rx) = unbounded_channel();
     // Held: dropping the set aborts a pending connect, which drops the
@@ -945,11 +957,13 @@ async fn run(
         }
         inner.generation += 1;
         publish(&inner, &index, &snapshot);
+        changes_tx.send_replace(());
     }
     drop(connects);
     shutdown_all(&mut inner).await;
     inner.generation += 1;
     publish(&inner, &index, &snapshot);
+    changes_tx.send_replace(());
     if let Some(tx) = ack {
         let _ = tx.send(());
     }
@@ -1349,6 +1363,7 @@ pub mod test_support {
                 snapshot,
                 defer_tools: 0,
                 ready_rx: watch::channel(()).1,
+                changes_rx: watch::channel(()).1,
             },
             &[],
         )
@@ -1639,6 +1654,7 @@ mod tests {
             snapshot,
             defer_tools,
             ready_rx: watch::channel(()).1,
+            changes_rx: watch::channel(()).1,
         };
         (inner, McpSession::new(handle, &[]))
     }
@@ -2369,6 +2385,7 @@ mod tests {
             Arc::clone(&snapshot),
             cmd_rx,
             watch::channel(()).0,
+            watch::channel(()).0,
         ));
 
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -2398,6 +2415,7 @@ mod tests {
             Arc::new(ArcSwap::from_pointee(ToolIndex::default())),
             Arc::new(ArcSwap::from_pointee(McpSnapshot::default())),
             cmd_rx,
+            watch::channel(()).0,
             watch::channel(()).0,
         ));
 

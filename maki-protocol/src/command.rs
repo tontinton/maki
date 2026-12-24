@@ -198,6 +198,8 @@ pub enum Command {
     RemovePermissionRule {
         rule: Box<PermissionRule>,
     },
+    /// The ack comes ahead of what it does, since a server can take long to
+    /// start. `SessionEvent::Mcp` tells every client.
     McpToggle {
         server: String,
         enabled: bool,

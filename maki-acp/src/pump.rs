@@ -15,14 +15,12 @@ use agent_client_protocol_schema::v1::{
 use futures::StreamExt;
 use maki_protocol::{
     Ask, AskAnswer, AskId, ChunkKind, Command, CommandKey, DropReason, EventStream, Failure,
-    FailureKind, Origin, PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome, Sequenced,
-    SessionApi, SessionEvent, SessionView, SubscriptionId, ToolCall,
+    FailureKind, ModelInfo, Origin, PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome,
+    Sequenced, SessionApi, SessionEvent, SessionView, SubscriptionId, ToolCall,
 };
-use maki_server::services::models::ModelCatalog;
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
@@ -32,6 +30,33 @@ use crate::{commands, elicitation, methods, permissions, translate};
 const SESSION_UPDATE: &str = "session/update";
 
 pub(crate) type SharedPrompt = Arc<Mutex<Option<PendingPrompt>>>;
+/// The answer to a switch goes out before the pump hears of the switch, so both
+/// tell the client from this one.
+pub(crate) type SharedOffer = Arc<Mutex<Offer>>;
+
+/// The model in use and those the client may switch to.
+pub(crate) struct Offer {
+    /// `None` only for a session that never opened, as the host publishes the
+    /// config at open.
+    pub(crate) current: Option<String>,
+    models: Vec<ModelInfo>,
+}
+
+impl Offer {
+    pub(crate) fn new(view: &SessionView) -> Self {
+        Self {
+            current: view.config.as_ref().map(|config| config.model.clone()),
+            models: view.models.clone(),
+        }
+    }
+
+    pub(crate) fn options(&self) -> Vec<SessionConfigOption> {
+        self.current
+            .iter()
+            .map(|current| methods::model_config_option(current, &self.models))
+            .collect()
+    }
+}
 
 /// The client's outstanding `session/prompt`, answered by its item's one
 /// terminal fact: the end of the run that took it, so a background wake
@@ -53,28 +78,7 @@ pub(crate) struct PumpParams {
     /// Folded through the catch-up, which the pump does not tell again.
     pub(crate) view: SessionView,
     pub(crate) prompt: SharedPrompt,
-    pub(crate) models: watch::Receiver<ModelCatalog>,
-}
-
-impl PumpParams {
-    /// Empty only for a session that never opened, as the host publishes
-    /// the config at open.
-    /// The process's catalog, then what the session's host offers besides,
-    /// which is all a host in another process offers, as under `maki acp
-    /// --attach`.
-    pub(crate) fn model_options(&self) -> Vec<SessionConfigOption> {
-        let mut specs = self.models.borrow().specs().to_vec();
-        for model in &self.view.models {
-            if !specs.contains(&model.spec) {
-                specs.push(model.spec.clone());
-            }
-        }
-        self.view
-            .config
-            .iter()
-            .map(|config| methods::model_config_option(&config.model, &specs))
-            .collect()
-    }
+    pub(crate) offer: SharedOffer,
 }
 
 struct Pump {
@@ -124,21 +128,9 @@ impl Pump {
         for pending in self.params.view.asks.clone() {
             self.forward(pending.id, &pending.ask, pending.origin.as_ref());
         }
-        let mut catalog_open = true;
-        loop {
-            tokio::select! {
-                event = events.next() => {
-                    let Some(event) = event else {
-                        break;
-                    };
-                    if self.on_event(event).is_break() {
-                        break;
-                    }
-                }
-                changed = self.params.models.changed(), if catalog_open => match changed {
-                    Ok(()) => self.announce_models(),
-                    Err(_) => catalog_open = false,
-                },
+        while let Some(event) = events.next().await {
+            if self.on_event(event).is_break() {
+                break;
             }
         }
     }
@@ -162,7 +154,10 @@ impl Pump {
                 return ControlFlow::Break(());
             }
             _ if origin.is_some() => {}
-            SessionEvent::Models { .. } => self.announce_models(),
+            SessionEvent::Models { models } => self.announce_models(models),
+            SessionEvent::Config { config } => {
+                lock(&self.params.offer).current = Some(config.model);
+            }
             SessionEvent::RunEnded { run, outcome, .. } => self.run_ended(&run, &outcome),
             SessionEvent::ItemDropped { item, reason } => self.item_dropped(&item, &reason),
             // A moved call can end during one, and its end is told only once.
@@ -361,8 +356,12 @@ impl Pump {
         )
     }
 
-    fn announce_models(&self) {
-        let options = self.params.model_options();
+    /// Holds the offer until the client is told, so the answer to a switch
+    /// meanwhile comes after.
+    fn announce_models(&self, models: Vec<ModelInfo>) {
+        let mut offer = lock(&self.params.offer);
+        offer.models = models;
+        let options = offer.options();
         if !options.is_empty() {
             self.notify(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
                 options,
@@ -549,7 +548,6 @@ mod tests {
         let client = Connection::new(PEER, client_read, client_write, |_| Hearing(heard_tx));
         let answer = client.request(PROMPT_METHOD, Value::Null);
         let request = requests.recv().await.unwrap();
-        let (_, models) = watch::channel(ModelCatalog::default());
         let host: Weak<dyn SessionApi> = Weak::<LocalHost>::new();
         let prompt = PendingPrompt {
             item: QueueItemId(OURS.into()),
@@ -565,7 +563,7 @@ mod tests {
                 home: None,
                 view: SessionView::default(),
                 prompt: Arc::new(Mutex::new(Some(prompt))),
-                models,
+                offer: Arc::new(Mutex::new(Offer::new(&SessionView::default()))),
             },
             asks: HashMap::new(),
         };

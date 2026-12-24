@@ -954,6 +954,7 @@ maki.api.register_tool({
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
                 mcp_handle: None,
+                mcp_error: None,
                 initial_wd: tmp.path().to_path_buf(),
                 resumed: Resumed::empty(SessionRef::from(id)),
                 yolo: false,

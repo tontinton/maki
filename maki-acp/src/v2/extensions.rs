@@ -362,9 +362,7 @@ mod tests {
     use maki_protocol::{
         Ask, AskKinds, LoginSite, Origin, PromptInput, Seq, Sequenced, SessionEvent, SessionInfo,
     };
-    use maki_server::services::models::ModelCatalog;
     use test_case::test_case;
-    use tokio::sync::watch;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -477,10 +475,8 @@ mod tests {
                 host: host(features),
             };
             let host = Arc::new(FakeHost::new(info, Vec::new()));
-            let (catalog, _) = watch::channel(ModelCatalog::default());
             let service = Service {
                 host: host.clone(),
-                catalog: Arc::new(catalog),
                 launch_dir: PathBuf::from(CWD),
                 child_env: Vec::new(),
                 relay: false,

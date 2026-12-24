@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use super::driver::{Driver, Opening};
+use super::lists::Lists;
 use super::paths::{Plans, named_plan};
 use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
@@ -246,6 +247,8 @@ impl AttachingHost {
             is_thinking_picked: false,
             commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
             mcp: stack.mcp.clone(),
+            // The frontend read the config files, and shows what is wrong there.
+            lists: Lists::new(host.params.models.clone(), stack.mcp.clone(), None),
             storage: host.params.storage.clone(),
             usage_cwd: Some(usage_cwd),
             history: prefix,

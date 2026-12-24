@@ -28,7 +28,6 @@ use maki_protocol::{
     UiSupport,
 };
 use maki_providers::Role;
-use maki_server::services::models::ModelCatalog;
 use maki_server::testing::{self, ScriptedProvider, Turn, guarded_call};
 use maki_server::{ENDED_LOG_BYTES, HostSettings};
 use maki_storage::StateDir;
@@ -39,7 +38,6 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::io::{copy_bidirectional, duplex, empty, split};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
@@ -226,7 +224,6 @@ impl Workers {
         });
         let service = Service {
             host,
-            catalog: Arc::new(watch::channel(ModelCatalog::default()).0),
             launch_dir: folder.to_path_buf(),
             child_env: Vec::new(),
             relay: false,

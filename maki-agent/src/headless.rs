@@ -614,6 +614,8 @@ pub struct SessionSetup {
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
     pub mcp_handle: Option<McpHandle>,
+    /// Which MCP config files could not be read, for people.
+    pub mcp_error: Option<String>,
     pub initial_wd: PathBuf,
     pub resumed: Resumed,
     pub yolo: bool,
@@ -2610,6 +2612,7 @@ mod tests {
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
                 mcp_handle: None,
+                mcp_error: None,
                 initial_wd: tmp.path().to_path_buf(),
                 resumed,
                 yolo: false,

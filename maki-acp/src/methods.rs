@@ -5,7 +5,7 @@ use agent_client_protocol_schema::v1::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
 };
-use maki_protocol::Mode;
+use maki_protocol::{Mode, ModelInfo};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -57,12 +57,12 @@ pub fn mode_id(mode: Option<&Mode>) -> &'static str {
     }
 }
 
-pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOption {
-    let mut options: Vec<SessionConfigSelectOption> = specs
+pub fn model_config_option(current: &str, models: &[ModelInfo]) -> SessionConfigOption {
+    let mut options: Vec<SessionConfigSelectOption> = models
         .iter()
-        .map(|spec| SessionConfigSelectOption::new(spec.clone(), spec.clone()))
+        .map(|model| SessionConfigSelectOption::new(model.spec.clone(), model.spec.clone()))
         .collect();
-    if !specs.iter().any(|spec| spec == current) {
+    if !models.iter().any(|model| model.spec == current) {
         options.insert(
             0,
             SessionConfigSelectOption::new(current.to_string(), current.to_string()),

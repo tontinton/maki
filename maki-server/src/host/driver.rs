@@ -44,6 +44,7 @@ use tokio::time;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::acks::{Acks, digest};
+use super::lists::Lists;
 use super::log::{EventLog, Gone};
 use super::paths::Found;
 use super::ui::{PluginLists, PluginUi};
@@ -108,6 +109,7 @@ pub(super) struct Opening {
     /// Whose prompts join the commands once its servers are up, and whose
     /// servers a client turns on and off.
     pub(super) mcp: Option<McpHandle>,
+    pub(super) lists: Lists,
     /// Where plan files start.
     pub(super) storage: StateDir,
     /// The project the session's rounds are billed in, which moves with its
@@ -267,6 +269,7 @@ pub(super) struct Driver {
     /// Taken once its servers are up, when their prompts join `commands`.
     mcp_pending: Option<McpHandle>,
     mcp: Option<McpHandle>,
+    lists: Lists,
     btws: Btws,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
@@ -395,6 +398,7 @@ impl Driver {
             is_thinking_picked,
             commands,
             mcp,
+            mut lists,
             storage,
             usage_cwd,
             history,
@@ -432,6 +436,7 @@ impl Driver {
         let plugin_commands = lists_of(plugin_ui.as_ref()).commands;
         let offered = catalog(commands.list().0, &plugin_commands);
         log.publish(None, None, SessionEvent::Commands { commands: offered });
+        lists.tell(&mut log);
         let messages: Vec<CommittedMessage> = history
             .into_iter()
             .map(|mut message| CommittedMessage {
@@ -505,6 +510,7 @@ impl Driver {
             commands,
             mcp_pending: mcp.clone(),
             mcp,
+            lists,
             btws: Btws::default(),
             storage,
             usage_cwd,
@@ -582,6 +588,11 @@ impl Driver {
                 () = mcp_ready(self.mcp_pending.as_ref()), if self.mcp_pending.is_some() => {
                     self.mcp_pending = None;
                     self.publish_commands();
+                }
+                // A session on its way out shuts its servers down, which is no
+                // news of theirs.
+                () = self.lists.changed(), if matches!(self.lifecycle, Lifecycle::Running(_)) => {
+                    self.lists.tell(&mut self.log);
                 }
                 cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(&cost),
                 request = self.requests.recv(), if !self.requests_ended => match request {

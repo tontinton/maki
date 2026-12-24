@@ -1950,6 +1950,13 @@ session is the wrong machine.
 - **Sizes.** The host cuts the output of `!` as it cuts a tool's (50 KiB by default), a single
   long line included. It leaves `content` out above 256 KiB. Rules are as many as their files have,
   since a client that got only some could not remove the others.
+- **Who tells `Models` and `Mcp`.** A host says each as a session opens and when it changed, and
+  nothing when it is as it was. `Mcp` comes from every host. `Models` comes from the one that looks
+  for models anyway, `maki acp`, which the workers of `maki serve` are too. `-p`, the SDK and the
+  TUI tell none, so they ask no provider for more than today. An ACP client of either version is
+  offered what the session's host told. The ack of `McpToggle` does not wait for the server, and
+  the `Mcp` that follows names no sender. A session on its way out says nothing of the servers it
+  shuts down.
 - **An older client** reads the new events as `Unknown`, folds nothing from them and hands them on
   as they came. A server that is `needs_auth` it lists with a status it cannot name. It reads past
   the new fields.

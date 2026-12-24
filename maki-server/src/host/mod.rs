@@ -11,6 +11,7 @@ mod attached;
 #[cfg(test)]
 mod crash;
 mod driver;
+mod lists;
 mod log;
 mod paths;
 mod ui;
@@ -58,6 +59,7 @@ use tokio::time::sleep_until;
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 pub use self::driver::WRITER_DRAIN;
 use self::driver::{Carried, Driver, Opening, PendingCost};
+use self::lists::Lists;
 use self::log::{Ended, EndedLogs};
 use self::paths::{Found, Plans, named_plan};
 use self::ui::CallHold;
@@ -70,6 +72,7 @@ use crate::persist::{
 use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
 use crate::services::login::{HostLogins, Logins};
+use crate::services::models::ModelCatalog;
 use crate::services::trust::FolderAnswer;
 use crate::services::{mcp, trust};
 
@@ -233,6 +236,9 @@ pub struct HostParams {
     pub trusted: Option<bool>,
     /// Whose sessions these are, which says what they store.
     pub keep: Keep,
+    /// What `SessionEvent::Models` tells, as it grows. The default is empty for
+    /// good and tells nothing, since finding models takes requests.
+    pub models: watch::Receiver<ModelCatalog>,
 }
 
 impl HostParams {
@@ -247,6 +253,7 @@ impl HostParams {
             settings: HostSettings::default(),
             trusted: None,
             keep: Keep::Headless,
+            models: watch::channel(ModelCatalog::default()).1,
         }
     }
 
@@ -1062,6 +1069,8 @@ impl LocalHost {
         .await;
         let model = setup.model.clone();
         let (defaults, mcp) = (setup.defaults, setup.mcp_handle.clone());
+        let models = self.params.models.clone();
+        let lists = Lists::new(models, mcp.clone(), setup.mcp_error.take());
         let window = setup.model.context_window;
         let context_window = context_cap.map_or(window, |cap| cap.min(window));
         let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
@@ -1101,6 +1110,7 @@ impl LocalHost {
             is_thinking_picked: picked.is_some(),
             commands,
             mcp,
+            lists,
             storage: self.params.storage.clone(),
             usage_cwd: (self.params.keep == Keep::Tab).then_some(cell),
             history,

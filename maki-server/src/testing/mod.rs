@@ -129,6 +129,7 @@ impl SessionFactory for ScriptedStack {
             permissions_config: PermissionsConfig::default(),
             timeouts: Timeouts::default(),
             mcp_handle: None,
+            mcp_error: None,
             initial_wd: cwd,
             resumed,
             yolo: false,

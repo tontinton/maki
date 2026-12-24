@@ -24,7 +24,6 @@ use color_eyre::eyre::eyre;
 use futures::future::{BoxFuture, join, join_all, join3};
 use futures::{StreamExt, stream};
 use maki_agent::CancelToken;
-use maki_config::ModelPolicy;
 use maki_otel::emit::{START_FRESH, START_RESUME, session_started};
 use maki_protocol::{
     ApiError, CancelTarget, Command, ConfigChange, EventStream, ListFilter, LoginSite, OpenSession,
@@ -32,13 +31,12 @@ use maki_protocol::{
     SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
     SubscriptionId, TokenUsage,
 };
-use maki_server::LocalHost;
-use maki_server::services::models::{self, ModelCatalog};
+use maki_server::services::models;
+use maki_server::{HostParams, LocalHost};
 use maki_storage::{paths, stdin};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, stdout};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::io::StreamReader;
 use tokio_util::task::AbortOnDropHandle;
@@ -49,7 +47,10 @@ use crate::front::{
     self, ByPeer, Front, Held, Incoming, Leftover, Methods, api_error, invalid_params, not_found,
     parse,
 };
-use crate::pump::{self, PendingPrompt, PumpParams, SharedPrompt, command_key, encode, rpc_error};
+use crate::pump::{
+    self, Offer, PendingPrompt, PumpParams, SharedOffer, SharedPrompt, command_key, encode,
+    rpc_error,
+};
 use crate::router::{Owner, Protocol, Router};
 use crate::v2::{self, Negotiated};
 use crate::{AcpParams, AttachParams, methods, native, translate};
@@ -88,6 +89,7 @@ struct Session {
     /// its stream still held.
     pumps: Vec<AbortOnDropHandle<()>>,
     prompt: SharedPrompt,
+    offer: SharedOffer,
 }
 
 impl Session {
@@ -161,7 +163,6 @@ impl Owner for Local {
 /// What the client connection is served with, whatever it runs over.
 pub(crate) struct Service {
     pub(crate) host: Arc<dyn SessionApi>,
-    pub(crate) catalog: Arc<watch::Sender<ModelCatalog>>,
     pub(crate) launch_dir: PathBuf,
     pub(crate) child_env: Vec<(OsString, OsString)>,
     pub(crate) relay: bool,
@@ -179,7 +180,6 @@ struct Server {
     host: Arc<dyn SessionApi>,
     home: Option<PathBuf>,
     background: bool,
-    catalog: Arc<watch::Sender<ModelCatalog>>,
     subscriber: Arc<Mutex<Subscriber>>,
     sessions: Sessions,
     /// Closes still winding down, so a reload of one waits for it, and
@@ -197,13 +197,12 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         login_site,
         stop,
     } = params;
-    let model_policy = host.factory.model_policy();
-    let (catalog, _) = watch::channel(ModelCatalog::offline(&model_policy));
-    let catalog = Arc::new(catalog);
-    discover_models(model_policy, Arc::downgrade(&catalog));
+    let host = HostParams {
+        models: models::discover(host.factory.model_policy()),
+        ..host
+    };
     let service = Service {
         host: Arc::new(LocalHost::new(host)),
-        catalog,
         launch_dir,
         child_env,
         relay,
@@ -239,7 +238,6 @@ pub(crate) fn attached(
 ) -> Service {
     Service {
         host,
-        catalog: Arc::new(watch::channel(ModelCatalog::default()).0),
         launch_dir,
         child_env: Vec::new(),
         relay: false,
@@ -258,7 +256,6 @@ pub(crate) async fn serve_on(
 ) -> color_eyre::Result<()> {
     let Service {
         host,
-        catalog,
         launch_dir,
         child_env,
         relay,
@@ -310,7 +307,6 @@ pub(crate) async fn serve_on(
         host,
         home,
         background,
-        catalog,
         subscriber,
         sessions,
         closing: HashMap::new(),
@@ -344,17 +340,6 @@ fn client_input(stop: CancelToken) -> impl AsyncRead + Send + Unpin + 'static {
     StreamReader::new(Box::pin(
         lines.take_until(async move { stop.cancelled().await }),
     ))
-}
-
-/// Every batch that adds something reaches each session's pump, which
-/// announces the fuller list. Merged even with no session yet, since
-/// `session/new` builds its selector from this list.
-fn discover_models(policy: Arc<ModelPolicy>, catalog: Weak<watch::Sender<ModelCatalog>>) {
-    models::discover(policy, move |batch| {
-        if let Some(catalog) = catalog.upgrade() {
-            catalog.send_if_modified(|catalog| catalog.merge(batch));
-        }
-    });
 }
 
 impl Server {
@@ -445,7 +430,7 @@ impl Server {
         session_started(START_FRESH, Some(info.id.0.as_str()));
         let opened = self.attach(&info, None).await?;
         let answer = methods::new_session_response(&info.id.0, current_mode(&opened.params.view))
-            .config_options(opened.params.model_options());
+            .config_options(lock(&opened.params.offer).options());
         Ok((encode(answer)?, opened))
     }
 
@@ -501,7 +486,7 @@ impl Server {
             pump::session_update(&self.conn, &opened.params.session, update);
         }
         let answer = methods::load_session_response(current_mode(view))
-            .config_options(opened.params.model_options());
+            .config_options(lock(&opened.params.offer).options());
         Ok((encode(answer)?, opened))
     }
 
@@ -536,11 +521,9 @@ impl Server {
             host: Arc::downgrade(&self.host),
             cwd: info.cwd.clone(),
             home: self.home.clone(),
+            offer: Arc::new(Mutex::new(Offer::new(&view))),
             view,
             prompt: SharedPrompt::default(),
-            // Taken before the answer reads the model list, so a list that
-            // grows after it still reaches the pump as a change.
-            models: self.catalog.subscribe(),
         };
         Ok(Opened {
             params,
@@ -558,11 +541,13 @@ impl Server {
         let sid = params.session.clone();
         let subscription = params.subscription.clone();
         let prompt = Arc::clone(&params.prompt);
+        let offer = Arc::clone(&params.offer);
         pumps.push(pump::spawn(params, events));
         let session = Session {
             subscription,
             pumps,
             prompt,
+            offer,
         };
         self.sessions().insert(sid, session);
     }
@@ -669,8 +654,14 @@ impl Server {
             model: model.clone(),
         };
         self.configure(&request.session_id, change).await?;
-        let option = methods::model_config_option(&model, self.catalog.borrow().specs());
-        encode(SetSessionConfigOptionResponse::new(vec![option]))
+        let offer = self
+            .sessions()
+            .get(&request.session_id)
+            .map(|session| Arc::clone(&session.offer))
+            .ok_or_else(|| not_found(&request.session_id.0))?;
+        let mut offer = lock(&offer);
+        offer.current = Some(model);
+        encode(SetSessionConfigOptionResponse::new(offer.options()))
     }
 
     async fn configure(&self, sid: &SessionId, change: ConfigChange) -> Result<(), RpcError> {
@@ -730,13 +721,21 @@ fn carried_spend(view: &SessionView) -> Option<SessionUpdate> {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::{AskAnswer, PermissionAnswer, PromptInput};
+    use maki_protocol::testing::FakeHost;
+    use maki_protocol::{
+        AskAnswer, HostInfo, Mode, ModelInfo, PermissionAnswer, PromptInput, Seq, Sequenced,
+        SessionConfig,
+    };
     use maki_server::HostSettings;
-    use maki_server::testing::{self, EXCLUDED_MODEL, ScriptedProvider, Turn, Watch, guarded_call};
+    use maki_server::services::models::ModelCatalog;
+    use maki_server::testing::{
+        self, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, Watch, guarded_call,
+    };
     use maki_storage::StateDir;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::sync::watch;
 
     use super::*;
     use crate::connection::{CANCEL_REQUEST, ID, METHOD};
@@ -772,6 +771,13 @@ mod tests {
     const AGENT_CHUNK: &str = "agent_message_chunk";
     const COMMANDS_UPDATE: &str = "available_commands_update";
     const USAGE_UPDATE: &str = "usage_update";
+    const CONFIG_UPDATE: &str = "config_option_update";
+    const OFFERED: &str = "scripted/offered";
+    const FOUND_LATER: &str = "scripted/found-later";
+    const SWITCHED_TO: &str = "anthropic/claude-sonnet-4-5";
+    const OPTION_VALUES: &str = "/configOptions/0/options";
+    const UPDATE_MODEL: &str = "/params/update/configOptions/0/currentValue";
+    const FAKE_SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const RESULT_VERSION: &str = "/result/protocolVersion";
     const RESULT_SESSION: &str = "/result/sessionId";
     const RESULT_MODE: &str = "/result/modes/currentModeId";
@@ -809,24 +815,28 @@ mod tests {
         /// As `maki acp --attach` serves an editor: every session runs on
         /// a host in another process, reached over the native wire.
         async fn start_attached(script: Vec<Turn>) -> Self {
-            let (host, cwd, state) = scripted(script);
+            Self::attached_to(scripted(script)).await
+        }
+
+        async fn attached_to((host, cwd, state): Hosting) -> Self {
             let pipes: Arc<dyn Dialer> = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
             let remote = RemoteHost::connect(pipes, HostSettings::default().feed_capacity)
                 .await
                 .expect(NOT_ATTACHED);
             let service = attached(Arc::new(remote), cwd.path().to_path_buf(), false, None);
-            let mut agent = Self::serve(service, &host, cwd, state);
+            let mut agent = Self::serve(service, Arc::downgrade(&host), cwd, state);
             agent.initialize().await;
             agent
         }
 
         /// Serving, with no `initialize` sent yet.
         fn spawn(script: Vec<Turn>) -> Self {
-            let (host, cwd, state) = scripted(script);
-            let (catalog, _) = watch::channel(ModelCatalog::default());
+            Self::spawn_on(scripted(script))
+        }
+
+        fn spawn_on((host, cwd, state): Hosting) -> Self {
             let service = Service {
                 host: host.clone(),
-                catalog: Arc::new(catalog),
                 launch_dir: cwd.path().to_path_buf(),
                 child_env: Vec::new(),
                 relay: false,
@@ -834,14 +844,14 @@ mod tests {
                 home: None,
                 login_site: LoginSite::Local,
             };
-            Self::serve(service, &host, cwd, state)
+            Self::serve(service, Arc::downgrade(&host), cwd, state)
         }
 
-        fn serve(service: Service, host: &Arc<LocalHost>, cwd: TempDir, state: TempDir) -> Self {
+        fn serve(service: Service, host: Weak<LocalHost>, cwd: TempDir, state: TempDir) -> Self {
             let (reader, writer, peer) = pipe();
             Self {
                 peer,
-                host: Arc::downgrade(host),
+                host,
                 served: tokio::spawn(serve_on(service, reader, writer)),
                 cwd,
                 _state: state,
@@ -973,9 +983,32 @@ mod tests {
         }
     }
 
-    /// A host whose model follows `script`, the folder its sessions work
-    /// in, and the one it keeps them in.
-    fn scripted(script: Vec<Turn>) -> (Arc<LocalHost>, TempDir, TempDir) {
+    /// A host, the folder its sessions work in, and the one it keeps them in.
+    type Hosting = (Arc<LocalHost>, TempDir, TempDir);
+
+    /// It runs nothing and offers `models`.
+    fn offering(models: watch::Receiver<ModelCatalog>) -> Hosting {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let stack = ScriptedStack::new(ScriptedProvider::new(Vec::new()));
+        let host = LocalHost::new(HostParams {
+            models,
+            ..HostParams::new(Arc::new(stack), storage)
+        });
+        (Arc::new(host), TempDir::new().unwrap(), state)
+    }
+
+    fn offered(options: &Value) -> Vec<&str> {
+        let options = options.pointer(OPTION_VALUES).and_then(Value::as_array);
+        options
+            .unwrap()
+            .iter()
+            .filter_map(|option| option["value"].as_str())
+            .collect()
+    }
+
+    /// Its model follows `script`.
+    fn scripted(script: Vec<Turn>) -> Hosting {
         let state = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
         // Custom commands come off the user's own disk.
@@ -1130,6 +1163,101 @@ mod tests {
             answer(&seen).pointer(ERROR_CODE),
             Some(&json!(INVALID_PARAMS))
         );
+        agent.finish().await;
+    }
+
+    /// At open, as the host finds more, which is told once, and in the answer to
+    /// a switch.
+    #[test_case(false ; "in_this_process")]
+    #[test_case(true ; "in_another_process")]
+    #[tokio::test]
+    async fn a_client_is_offered_the_models_of_the_host(attached: bool) {
+        let (models, known) = watch::channel(ModelCatalog::new(vec![OFFERED.into()]));
+        let mut agent = if attached {
+            Agent::attached_to(offering(known)).await
+        } else {
+            let mut agent = Agent::spawn_on(offering(known));
+            agent.initialize().await;
+            agent
+        };
+        let params = json!({"cwd": agent.cwd.path(), "mcpServers": []});
+        let seen = agent.call(NEW_ID, SESSION_NEW, params).await;
+        agent.expect_commands().await;
+        let opened = answer(&seen);
+        assert!(offered(&opened["result"]).contains(&OFFERED), "{opened}");
+
+        models.send_modify(|catalog| assert!(catalog.merge(vec![FOUND_LATER.into()])));
+        let grown = agent.peer.recv().await;
+        assert_eq!(grown.pointer(UPDATE_KIND), Some(&json!(CONFIG_UPDATE)));
+        let found = offered(&grown["params"]["update"]).contains(&FOUND_LATER);
+        assert!(found, "{grown}");
+
+        let params = json!({
+            "sessionId": opened.pointer(RESULT_SESSION),
+            "configId": methods::MODEL_CONFIG_ID,
+            "value": SWITCHED_TO,
+        });
+        let seen = agent
+            .call(CONFIG_ID, SESSION_SET_CONFIG_OPTION, params)
+            .await;
+        let [switched] = seen.as_slice() else {
+            panic!("the models are told once: {seen:?}");
+        };
+        for spec in [OFFERED, FOUND_LATER, SWITCHED_TO] {
+            assert!(offered(&switched["result"]).contains(&spec), "{switched}");
+        }
+        agent.finish().await;
+    }
+
+    /// Editors pick their default model right after the open, while the list
+    /// still grows. This host acks the switch and has not told it yet, as when
+    /// the pump is behind.
+    #[tokio::test]
+    async fn a_growing_list_names_the_model_just_picked() {
+        let cwd = TempDir::new().unwrap();
+        let info = SessionInfo {
+            id: HostSessionId(FAKE_SESSION.into()),
+            cwd: cwd.path().to_path_buf(),
+            history_cwd: None,
+            host: HostInfo::default(),
+        };
+        let told = |seq, event| Sequenced {
+            seq: Seq(seq),
+            origin: None,
+            by: None,
+            event,
+        };
+        let config = SessionConfig {
+            model: OFFERED.into(),
+            mode: Mode::Build,
+            thinking: None,
+            fast: false,
+            yolo: false,
+            workflow: false,
+            context_window: None,
+        };
+        let opened = told(1, SessionEvent::Config { config });
+        let host = Arc::new(FakeHost::new(info, vec![opened]));
+        let service = attached(host.clone(), cwd.path().to_path_buf(), false, None);
+        let mut agent = Agent::serve(service, Weak::new(), cwd, TempDir::new().unwrap());
+        agent.initialize().await;
+        let session = agent.open().await;
+        let params = json!({
+            "sessionId": session,
+            "configId": methods::MODEL_CONFIG_ID,
+            "value": SWITCHED_TO,
+        });
+        agent
+            .call(CONFIG_ID, SESSION_SET_CONFIG_OPTION, params)
+            .await;
+
+        let models = [OFFERED, SWITCHED_TO].map(|spec| ModelInfo { spec: spec.into() });
+        let models = models.into();
+        host.push(told(2, SessionEvent::Models { models }));
+
+        let grown = agent.peer.recv().await;
+        assert_eq!(grown.pointer(UPDATE_KIND), Some(&json!(CONFIG_UPDATE)));
+        assert_eq!(grown.pointer(UPDATE_MODEL), Some(&json!(SWITCHED_TO)));
         agent.finish().await;
     }
 

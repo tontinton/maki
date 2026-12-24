@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use maki_config::ModelPolicy;
 use maki_providers::provider::{available_model_specs, fetch_all_models};
+use tokio::sync::watch;
 
 /// The model specs a session can switch to.
 #[derive(Debug, Default)]
@@ -10,11 +11,8 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
-    /// What the static manifests know, before any discovery lands.
-    pub fn offline(policy: &ModelPolicy) -> Self {
-        Self {
-            specs: available_model_specs(policy),
-        }
+    pub fn new(specs: Vec<String>) -> Self {
+        Self { specs }
     }
 
     pub fn specs(&self) -> &[String] {
@@ -35,13 +33,19 @@ impl ModelCatalog {
     }
 }
 
-/// Static manifests miss providers that only list their models over the wire
-/// (OpenRouter and friends), so the same discovery the TUI runs happens here,
-/// in the background. Each batch goes to `on_batch` the moment it lands: the
-/// slowest source is a cold catalog download, and a provider the user could
-/// already pick from should not wait behind it.
-pub fn discover(policy: Arc<ModelPolicy>, mut on_batch: impl FnMut(Vec<String>) + Send + 'static) {
+/// Starts with what the static manifests know. They miss providers that only
+/// list their models over the wire (OpenRouter and friends), so the same
+/// discovery the TUI runs happens here, in the background. Each batch lands the
+/// moment it is there: the slowest source is a cold catalog download, and a
+/// provider the user could already pick from should not wait behind it.
+pub fn discover(policy: Arc<ModelPolicy>) -> watch::Receiver<ModelCatalog> {
+    let offline = ModelCatalog::new(available_model_specs(&policy));
+    let (catalog, known) = watch::channel(offline);
     tokio::spawn(async move {
-        fetch_all_models(&policy, |batch| on_batch(batch.models)).await;
+        fetch_all_models(&policy, |batch| {
+            catalog.send_if_modified(|catalog| catalog.merge(batch.models));
+        })
+        .await;
     });
+    known
 }

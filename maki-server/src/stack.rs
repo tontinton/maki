@@ -63,7 +63,8 @@ impl SessionFactory for StackFactory {
         } = request;
         let project_config =
             trust::session_project_config(&cwd, &self.storage, self.trust_mode, &self.trust_policy);
-        let mcp_handle = mcp::start(&cwd, &mcp_servers, project_config.clone(), self.mcp).await;
+        let (mcp_handle, mcp_error) =
+            mcp::start(&cwd, &mcp_servers, project_config.clone(), self.mcp).await;
         Ok(SessionSetup {
             model: self.model.clone(),
             registry: Arc::clone(ToolRegistry::global_arc()),
@@ -71,6 +72,7 @@ impl SessionFactory for StackFactory {
             permissions_config: load_permissions(&project_config),
             timeouts: self.timeouts,
             mcp_handle,
+            mcp_error,
             initial_wd: cwd,
             resumed,
             yolo: self.yolo,

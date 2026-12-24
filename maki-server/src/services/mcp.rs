@@ -3,9 +3,10 @@ use std::iter;
 use std::path::Path;
 
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
-use maki_agent::mcp::{self, McpHandle};
+use maki_agent::mcp::{self, McpHandle, McpSnapshot};
+use maki_agent::{McpServerInfo, McpServerStatus};
 use maki_config::{MAX_SERVER_NAME_LEN, ProjectConfig};
-use maki_protocol::{ApiError, McpServerConfig, NameValue, RejectCode};
+use maki_protocol::{ApiError, McpServer, McpServerConfig, McpStatus, NameValue, RejectCode};
 use serde_json::Value;
 use tracing::warn;
 
@@ -13,6 +14,9 @@ const MCP_CONFIG_ERROR: &str = "MCP config error";
 const NAME_FIELD: &str = "name";
 const TRANSPORT_FIELD: &str = "type";
 const UNSPOKEN_TRANSPORT: &str = "maki speaks only stdio and http to MCP server";
+/// A server can answer with a whole page, and its error is told to every client
+/// again with each change.
+const MAX_ERROR_BYTES: usize = 1024;
 const NAME_TAKEN: &str = "another MCP server of the session is named";
 
 /// When [`start`] returns, and who hears of a broken config.
@@ -27,24 +31,51 @@ pub enum McpStartup {
 }
 
 /// MCP is per session: the frontend picks the cwd and may bring its own
-/// servers, named as its client likes.
+/// servers, named as its client likes. The error names the config files that
+/// could not be read.
 pub async fn start(
     cwd: &Path,
     servers: &[McpServerConfig],
     project_config: ProjectConfig,
     startup: McpStartup,
-) -> Option<McpHandle> {
+) -> (Option<McpHandle>, Option<String>) {
     let (handle, errors) = mcp::start_with_extra(cwd, project_config, injected(servers)).await;
-    if !errors.is_empty() {
-        warn!(%errors, "MCP config errors");
+    let error = (!errors.is_empty()).then(|| errors.to_string());
+    if let Some(error) = &error {
+        warn!(errors = %error, "MCP config errors");
         if matches!(startup, McpStartup::Ready) {
-            eprintln!("{MCP_CONFIG_ERROR}: {errors}");
+            eprintln!("{MCP_CONFIG_ERROR}: {error}");
         }
     }
     if let (McpStartup::Ready, Some(handle)) = (startup, &handle) {
         handle.ready().await;
     }
-    handle
+    (handle, error)
+}
+
+/// The servers as clients are told of them.
+pub(crate) fn listed(snapshot: &McpSnapshot) -> Vec<McpServer> {
+    snapshot.infos.iter().map(server).collect()
+}
+
+fn server(info: &McpServerInfo) -> McpServer {
+    let status = match &info.status {
+        McpServerStatus::Connecting => McpStatus::Connecting,
+        McpServerStatus::Running => McpStatus::Connected {
+            tools: info.tool_count as u32,
+            prompts: info.prompt_count as u32,
+        },
+        McpServerStatus::Disabled => McpStatus::Disabled,
+        McpServerStatus::Failed(error) => McpStatus::Failed {
+            error: error[..error.floor_char_boundary(MAX_ERROR_BYTES)].to_owned(),
+        },
+        McpServerStatus::NeedsAuth { .. } => McpStatus::NeedsAuth,
+    };
+    McpServer {
+        name: info.name.clone(),
+        status,
+        transport: Some(info.transport_kind.to_owned()),
+    }
 }
 
 /// Refuses the servers a client brings that maki would not run as asked:
@@ -155,6 +186,36 @@ mod tests {
     const URL: &str = "https://mcp.example.com";
     const DOTTED: &str = "kan.dev";
     const DASHED: &str = "kan-dev";
+
+    #[test_case(McpServerStatus::Connecting, McpStatus::Connecting ; "connecting")]
+    #[test_case(McpServerStatus::Running, McpStatus::Connected { tools: 3, prompts: 2 } ; "running")]
+    #[test_case(McpServerStatus::Disabled, McpStatus::Disabled ; "disabled")]
+    #[test_case(McpServerStatus::NeedsAuth { url: Some(URL.into()) }, McpStatus::NeedsAuth ; "needs_auth")]
+    #[test_case(McpServerStatus::Failed(NAME.into()), McpStatus::Failed { error: NAME.into() } ; "failed")]
+    #[test_case(McpServerStatus::Failed("é".repeat(MAX_ERROR_BYTES)), McpStatus::Failed { error: "é".repeat(MAX_ERROR_BYTES / 2) } ; "a_long_error_is_cut")]
+    fn a_server_is_told_as_it_is(kept: McpServerStatus, status: McpStatus) {
+        let info = McpServerInfo {
+            name: NAME.into(),
+            transport_kind: COMMAND,
+            tool_count: 3,
+            prompt_count: 2,
+            status: kept,
+            config_path: COMMAND.into(),
+            url: Some(URL.into()),
+            oauth: None,
+            ca_file: None,
+        };
+        let snapshot = McpSnapshot {
+            infos: vec![info],
+            ..McpSnapshot::default()
+        };
+        let expected = McpServer {
+            name: NAME.into(),
+            status,
+            transport: Some(COMMAND.into()),
+        };
+        assert_eq!(listed(&snapshot), [expected]);
+    }
 
     #[test_case("kan.dev/mcp", "kan-dev-mcp" ; "punctuation_becomes_dashes")]
     #[test_case("local", "local" ; "valid_name_kept")]

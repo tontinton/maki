@@ -15,12 +15,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::join;
 use maki_protocol::{LoginSite, SessionApi};
-use maki_server::services::models::ModelCatalog;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, copy_bidirectional, duplex,
     split,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -89,7 +88,6 @@ impl Pipes {
     pub(crate) fn service(&self) -> Service {
         Service {
             host: Arc::clone(&self.host),
-            catalog: Arc::new(watch::channel(ModelCatalog::default()).0),
             launch_dir: self.cwd.clone(),
             child_env: Vec::new(),
             relay: false,

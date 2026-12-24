@@ -280,7 +280,8 @@ pub enum SessionEvent {
     Clients {
         clients: Vec<AttachedClient>,
     },
-    /// The models the session can switch to, replacing the last list.
+    /// The models the session can switch to, replacing the last list. It grows
+    /// while the host still asks providers for theirs.
     Models {
         models: Vec<ModelInfo>,
     },
