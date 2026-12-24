@@ -29,7 +29,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::Resumed;
 use maki_agent::{
     AgentConfig, AgentEvent, CancelToken, CompactTrigger, Envelope, HostPrompt, McpCommand,
-    McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
+    McpConfigErrors, McpHandle, SessionMailbox, SpanStyle, Transcript, UiWaker, mcp,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, PermissionRule, ProjectConfig, SessionDefaults, UiConfig};
@@ -962,6 +962,37 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
     }
 }
 
+/// The `UiAction::SetThemeStyle` arm on its own, so a test can run the hop
+/// from a plugin's call to the theme and the reply it waits for.
+pub(crate) fn apply_theme_style_override(
+    session: MakiId,
+    plugin: Arc<str>,
+    name: String,
+    style: Option<SpanStyle>,
+    reply_tx: oneshot::Sender<Result<(), String>>,
+) {
+    let result = crate::theme::set_style_override(session, &plugin, &name, style);
+    if let Err(error) = &result {
+        warn!(%error, %name, %plugin, "failed to override a theme style");
+    }
+    let _ = reply_tx.send(result);
+}
+
+/// The session a plugin paint belongs to: the one it names — which must be
+/// live, the convention every other session-keyed request follows — or, when
+/// it names none, the focused tab.
+pub(crate) fn resolve_paint_session(
+    live: &[MakiId],
+    focused: MakiId,
+    session: Option<MakiId>,
+) -> Result<MakiId, String> {
+    match session {
+        Some(id) if live.contains(&id) => Ok(id),
+        Some(id) => Err(format!("{NOT_LIVE_ERR}: {id}")),
+        None => Ok(focused),
+    }
+}
+
 impl<'t> EventLoop<'t> {
     pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
@@ -1103,7 +1134,7 @@ impl<'t> EventLoop<'t> {
             app.open_alert(alert);
         }
 
-        Ok(Self {
+        let loop_ = Self {
             terminal,
             sessions: runtimes,
             focused,
@@ -1127,7 +1158,12 @@ impl<'t> EventLoop<'t> {
             stored_writes: TaskTracker::new(),
             cwd_lost: false,
             _model_fetch_task: bg.task,
-        })
+        };
+        // The restored tabs are known only now, after the focused index was
+        // clamped, so the focused session's plugin paints are the ones that
+        // show from the first frame.
+        loop_.sync_theme_layer();
+        Ok(loop_)
     }
 
     fn focused_app(&mut self) -> &mut App {
@@ -1440,6 +1476,24 @@ impl<'t> EventLoop<'t> {
             UiAction::Flash(msg) => {
                 self.focused_app().flash(msg);
             }
+            UiAction::SetThemeStyle {
+                session,
+                plugin,
+                name,
+                style,
+                reply_tx,
+            } => {
+                let live: Vec<MakiId> = self.sessions.iter().map(|rt| rt.id()).collect();
+                match resolve_paint_session(&live, self.sessions[self.focused].id(), session) {
+                    Ok(session) => {
+                        apply_theme_style_override(session, plugin, name, style, reply_tx)
+                    }
+                    Err(error) => {
+                        warn!(%error, "set_theme_style named a session that is not live");
+                        let _ = reply_tx.send(Err(error));
+                    }
+                }
+            }
             UiAction::SetWindowTitle(title) => {
                 if let Err(error) = terminal::set_window_title(&title) {
                     warn!(%error, "failed to set window title");
@@ -1531,6 +1585,7 @@ impl<'t> EventLoop<'t> {
                 for rt in &mut self.sessions {
                     rt.app.clear_plugin_marks(&plugin);
                 }
+                crate::theme::clear_style_overrides(&plugin);
             }
             UiAction::ChatItem { session, item } => {
                 // A straggler after `/new` finds no tab and is dropped.
@@ -2179,6 +2234,7 @@ impl<'t> EventLoop<'t> {
         if idx < self.focused {
             self.focused -= 1;
         }
+        crate::theme::drop_session_layer(rt.id());
         rt
     }
 
@@ -2195,6 +2251,14 @@ impl<'t> EventLoop<'t> {
         if let Ok([from, to]) = self.sessions.get_disjoint_mut([left, idx]) {
             from.app.hand_typeahead_to(&mut to.app);
         }
+        self.sync_theme_layer();
+    }
+
+    /// The focused session's plugin paints are the ones that show. Called at
+    /// every focus change; `theme::focus_layer` skips the repaint when the
+    /// newly focused session's layer is the one already applied.
+    fn sync_theme_layer(&self) {
+        crate::theme::focus_layer(self.sessions[self.focused].id());
     }
 
     fn push_runtime(&mut self, rt: SessionRuntime) -> usize {
@@ -2335,12 +2399,16 @@ impl<'t> EventLoop<'t> {
             && SessionStatus::of(&focused.app) == SessionStatus::Idle
             && focused.app.is_blank()
         {
+            // The opened session takes the blank tab's place; its paints went
+            // with the retired id inside apply_loaded_session, so only the
+            // focus follows here.
             let idx = self.focused;
             let history = self.sessions[idx]
                 .app
                 .apply_loaded_session(open, &slot.model);
             self.apply_model(idx, slot);
             self.respawn_agent(idx, history, Respawn::Load);
+            self.sync_theme_layer();
         } else {
             let idx = self.push_runtime(self.ctx.spawn_runtime(open, slot));
             self.set_focused(idx);
@@ -2583,7 +2651,16 @@ impl<'t> EventLoop<'t> {
                 self.ctx.lua_event_handle.cancel_plugin_session(&id);
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
-            Action::RestartAgent(history) => self.respawn_agent(idx, history, Respawn::Restart),
+            Action::RestartAgent(history) => {
+                self.respawn_agent(idx, history, Respawn::Restart);
+                // `/new` may have traded this tab's session id in place, so
+                // the theme's focused session follows the new id: without
+                // the sync a later paint in this tab lands in a layer the
+                // stale focus never shows.
+                if idx == self.focused {
+                    self.sync_theme_layer();
+                }
+            }
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(spec, PickOrigin::Picker),
             Action::ReapplyModel => self.apply_model(idx, Arc::clone(&self.sessions[idx].base)),
@@ -3538,4 +3615,69 @@ mod tests {
                 .is_ok_and(|next| next.is_none())
         );
     }
+}
+
+/// The one hop no other test covers: a plugin's `set_theme_style` action
+/// painting the theme and answering the caller waiting on the reply.
+#[test]
+fn a_set_theme_style_action_paints_the_theme_and_answers() {
+    use maki_agent::SpanColor;
+    use maki_agent::types::InlineStyle;
+
+    const PAINT_PLUGIN: &str = "paint";
+    const BAD_NAME: &str = "nope";
+    const PAINT_SESSION: &str = "11111111-1111-1111-1111-111111111111";
+
+    let _lock = crate::theme::theme_test_lock();
+    crate::theme::clear_all_style_overrides_for_test();
+    crate::theme::set(
+        crate::theme::load_by_name(crate::theme::BUNDLED_THEMES[0].name)
+            .expect("the bundled default theme must parse"),
+    );
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    apply_theme_style_override(
+        PAINT_SESSION.parse().unwrap(),
+        Arc::from(PAINT_PLUGIN),
+        "separator".to_owned(),
+        Some(SpanStyle::Inline(InlineStyle {
+            fg: Some(SpanColor::Rgb((1, 2, 3))),
+            ..Default::default()
+        })),
+        reply_tx,
+    );
+    assert_eq!(reply_rx.blocking_recv(), Ok(Ok(())));
+    assert_eq!(
+        crate::theme::current().separator.map(|s| s.fg),
+        Some(Some(ratatui::style::Color::Rgb(1, 2, 3)))
+    );
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    apply_theme_style_override(
+        PAINT_SESSION.parse().unwrap(),
+        Arc::from(PAINT_PLUGIN),
+        BAD_NAME.to_owned(),
+        Some(SpanStyle::Default),
+        reply_tx,
+    );
+    let refusal = reply_rx.blocking_recv().unwrap().unwrap_err();
+    assert!(refusal.contains(BAD_NAME), "{refusal}");
+}
+
+/// The session a plugin paint belongs to: named must be live, unnamed means
+/// the focused tab.
+#[test]
+fn a_paint_session_is_the_named_live_one_or_the_focused_tab() {
+    let a: MakiId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+    let b: MakiId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
+    let dead: MakiId = "33333333-3333-3333-3333-333333333333".parse().unwrap();
+    let live = [a, b];
+
+    assert_eq!(resolve_paint_session(&live, a, Some(b)), Ok(b));
+    assert_eq!(resolve_paint_session(&live, a, None), Ok(a));
+    let refusal = resolve_paint_session(&live, a, Some(dead)).unwrap_err();
+    assert!(
+        refusal.contains(NOT_LIVE_ERR) && refusal.contains(&dead.to_string()),
+        "{refusal}"
+    );
 }

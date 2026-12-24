@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
-use maki_agent::{Envelope, SharedBuf, SubagentInfo, TaskEnd, Transcript};
+use maki_agent::{Envelope, SharedBuf, SpanStyle, SubagentInfo, TaskEnd, Transcript};
 use maki_storage::id::MakiId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use strum::{EnumString, IntoStaticStr, VariantNames};
@@ -789,6 +789,18 @@ pub enum UiAction {
         cmd_rx: UnboundedReceiver<WinCommand>,
     },
     Flash(String),
+    /// `maki.ui.set_theme_style`: `[ui] {name}` takes {style} until the plugin
+    /// clears it with `None` or unloads. `reply_tx` answers the refusal a
+    /// bad name or style is, so the Lua caller sees it as `(nil, err)`.
+    SetThemeStyle {
+        /// The session whose theme the paint belongs to. `None` means the
+        /// focused tab; the loop resolves and validates it.
+        session: Option<MakiId>,
+        plugin: Arc<str>,
+        name: String,
+        style: Option<SpanStyle>,
+        reply_tx: oneshot::Sender<Result<(), String>>,
+    },
     SetWindowTitle(String),
     OpenEditor {
         path: PathBuf,

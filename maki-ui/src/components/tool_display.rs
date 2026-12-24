@@ -22,10 +22,9 @@ use jiff::tz::TimeZone;
 use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncation_notice};
 use maki_agent::tools::is_timeout_annotation;
 use maki_agent::{
-    BufferSnapshot, InstructionBlock, SnapshotSpan, SpanColor, SpanStyle, ToolInput, ToolOutput,
-    parse_reveal,
+    BufferSnapshot, InstructionBlock, SnapshotSpan, SpanStyle, ToolInput, ToolOutput, parse_reveal,
 };
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::render_worker::RenderWorker;
@@ -718,42 +717,11 @@ fn finished_style(indicator: Indicator) -> Style {
     }
 }
 
-fn span_color(c: SpanColor) -> Option<Color> {
-    theme::segment_slot(theme::segment_color_from_span(c))
-}
-
 pub(crate) fn resolve_span_style(style: &SpanStyle) -> Style {
     match style {
         SpanStyle::Default => theme::current().tool,
         SpanStyle::Named(name) => theme::style_by_name(name),
-        SpanStyle::Inline(inline) => {
-            let mut s = Style::default();
-            if let Some(fg) = inline.fg.and_then(span_color) {
-                s = s.fg(fg);
-            }
-            if let Some(bg) = inline.bg.and_then(span_color) {
-                s = s.bg(bg);
-            }
-            if inline.bold {
-                s = s.bold();
-            }
-            if inline.italic {
-                s = s.italic();
-            }
-            if inline.underline {
-                s = s.underlined();
-            }
-            if inline.dim {
-                s = s.dim();
-            }
-            if inline.strikethrough {
-                s = s.crossed_out();
-            }
-            if inline.reversed {
-                s = s.reversed();
-            }
-            s
-        }
+        SpanStyle::Inline(inline) => theme::inline_style(inline),
     }
 }
 
@@ -1020,9 +988,11 @@ mod tests {
     use crate::components::{DisplayRole, ToolRole};
     use crate::markdown::TRUNCATION_PREFIX;
     use crate::theme::Theme;
+    use maki_agent::SpanColor;
     use maki_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_TOOL_NAME};
     use maki_agent::types::{DefaultColor, InlineStyle};
     use maki_agent::{SnapshotLine, SnapshotSpan, TextOutput, ToolInput, ToolOutput};
+    use ratatui::style::Color;
     use std::time::Duration;
     use test_case::test_case;
 
