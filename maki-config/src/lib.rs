@@ -73,6 +73,8 @@ pub fn model_thinking_default(spec: &str) -> Option<StoredThinking> {
         .or_else(|| provider_entry(provider).and_then(|entry| entry.thinking))
 }
 
+pub mod codex;
+
 pub mod project;
 pub use project::{GatedFile, ProjectConfig, policy_grant};
 
