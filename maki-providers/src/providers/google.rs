@@ -616,7 +616,7 @@ async fn parse_sse(
             for part in parts {
                 if let Some(func_call) = part.function_call {
                     let id = format!("call_{}_{}", func_call.name, MakiId::generate());
-                    let input = func_call.args.unwrap_or_default();
+                    let input = func_call.args.unwrap_or_else(|| json!({}));
                     let thought_signature = func_call.thought_signature.or(part.thought_signature);
                     event_tx.send(ProviderEvent::ToolUseStart {
                         id: id.clone(),
@@ -1163,6 +1163,17 @@ mod tests {
             &result.message.content[0],
             ContentBlock::ToolUse { name, .. } if name == "bash"
         ));
+    }
+
+    #[tokio::test]
+    async fn parse_sse_tool_call_without_args_has_an_empty_object() {
+        let data = r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"todo_read"}}]}}]}"#;
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(format!("{data}\n\n")), &tx)
+            .await
+            .unwrap();
+        let inputs: Vec<_> = result.message.tool_uses().map(|(_, _, i)| i).collect();
+        assert_eq!(inputs, [&json!({})]);
     }
 
     #[test_case(

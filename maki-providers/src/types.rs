@@ -479,10 +479,12 @@ pub enum ContentBlock {
     ToolUse {
         id: String,
         name: String,
+        #[serde(deserialize_with = "tool_input")]
         input: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
-        /// Set when the provider could not decode the call's JSON arguments.
+        /// Set when the provider could not decode the call's JSON arguments, or
+        /// the stream ended before they were complete.
         /// Dispatch reads it before the call reaches history, and providers
         /// reject it as an unknown wire field, so it never leaves memory.
         #[serde(skip)]
@@ -508,6 +510,14 @@ pub enum ContentBlock {
     /// Must stay the last variant (see [`KNOWN_BLOCK_TYPES`]).
     #[serde(skip)]
     Unknown(Value),
+}
+
+/// Older builds saved `input: null` for a call the stream had cut off and for
+/// a Gemini call without args. Anthropic answers every request that replays
+/// one with a 400, so without this such a session could never be resumed.
+fn tool_input<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    let input = Value::deserialize(deserializer)?;
+    Ok(if input.is_null() { json!({}) } else { input })
 }
 
 fn block_type(raw: &Value) -> Option<&str> {
@@ -619,8 +629,8 @@ impl ContentBlock {
         }
     }
 
-    /// A call whose JSON arguments the provider could not decode. `error` is
-    /// what the dispatcher reports in the tool result.
+    /// A call whose JSON arguments the provider could not decode, or never got
+    /// in full. `error` is what the dispatcher reports in the tool result.
     pub fn invalid_tool_use(id: impl Into<String>, name: impl Into<String>, error: String) -> Self {
         Self::ToolUse {
             id: id.into(),
@@ -2369,6 +2379,13 @@ mod tests {
             (Some(error), Some(detail)) => assert!(error.contains(detail), "{error}"),
             (error, detail) => panic!("strict error {error:?}, expected {detail:?}"),
         }
+    }
+
+    #[test]
+    fn stored_tool_call_with_a_null_input_reads_as_an_empty_object() {
+        let stored = json!({ "type": "tool_use", "id": "t1", "name": "read", "input": null });
+        let loaded: ContentBlock = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded, ContentBlock::tool_use("t1", "read", json!({})));
     }
 
     /// A name strum derives but serde does not parse would turn every block
