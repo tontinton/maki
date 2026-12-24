@@ -19,7 +19,7 @@ use tokio::task::spawn_blocking;
 use tracing::warn;
 
 use crate::agent_autocmd::HostEvent;
-use crate::api::util::convert::{TableExt, bytes_arg};
+use crate::api::util::convert::{TableExt, bytes_arg, parse_string_or_seq};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::loader::EventHandle;
 use crate::plugin_permissions::PluginPermissions;
@@ -723,21 +723,10 @@ fn parents(lua: &Lua, path: String) -> LuaResult<Table> {
 /// if root then print("project root: " .. root) end
 #[lua_fn(guard = FsRead)]
 async fn root(_lua: Lua, source: String, marker: Value) -> LuaResult<Option<String>> {
-    let markers: Vec<String> = match marker {
-        Value::String(s) => vec![s.to_str()?.to_owned()],
-        Value::Table(t) => {
-            let mut v = Vec::new();
-            for pair in t.sequence_values::<String>() {
-                v.push(pair?);
-            }
-            v
-        }
-        _ => {
-            return Err(mlua::Error::runtime(
-                "fs.root: marker must be a string or list of strings",
-            ));
-        }
-    };
+    let markers = parse_string_or_seq(
+        marker,
+        "fs.root: marker must be a string or list of strings",
+    )?;
 
     spawn_blocking(move || {
         let start = Path::new(&source);
@@ -934,14 +923,8 @@ async fn atomic_write(_lua: Lua, path: String, content: Value) -> LuaResult<Pair
 #[lua_fn(guard = FsWrite)]
 async fn rm(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
     let abs = try_pair!(make_absolute(&path));
-    let recursive = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("recursive"))
-        .unwrap_or(false);
-    let force = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("force"))
-        .unwrap_or(false);
+    let recursive = opts.as_ref().opt_bool("recursive").unwrap_or(false);
+    let force = opts.as_ref().opt_bool("force").unwrap_or(false);
     let removed = abs.clone();
     let result = spawn_blocking(move || -> IoResult<()> {
         let meta = match std::fs::symlink_metadata(&abs) {
@@ -998,10 +981,7 @@ async fn rename(_lua: Lua, from: String, to: String) -> LuaResult<Pair<bool>> {
 #[lua_fn(guard = FsWrite)]
 async fn mkdir(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
     let abs = try_pair!(make_absolute(&path));
-    let parents = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("parents"))
-        .unwrap_or(false);
+    let parents = opts.as_ref().opt_bool("parents").unwrap_or(false);
     let result = if parents {
         tokio::fs::create_dir_all(&abs).await
     } else {
@@ -1110,28 +1090,14 @@ async fn touched<E>(path: PathBuf, result: Result<(), E>) -> Result<(), E> {
 /// for _, f in ipairs(files) do print(f) end
 #[lua_fn(guard = FsRead)]
 async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let patterns: Vec<String> = match pattern {
-        Value::String(s) => vec![s.to_str()?.to_owned()],
-        Value::Table(t) => {
-            let mut v = Vec::new();
-            for val in t.sequence_values::<String>() {
-                v.push(val?);
-            }
-            v
-        }
-        _ => {
-            return Err(mlua::Error::runtime(
-                "glob: patterns must be a string or array of strings",
-            ));
-        }
-    };
+    let patterns = parse_string_or_seq(
+        pattern,
+        "glob: patterns must be a string or array of strings",
+    )?;
 
     let path = opts.as_ref().and_then(|t| t.get::<String>("path").ok());
     let limit = opts.as_ref().and_then(|t| t.get::<usize>("limit").ok());
-    let gitignore = opts
-        .as_ref()
-        .and_then(|t| t.opt_bool("gitignore"))
-        .unwrap_or(true);
+    let gitignore = opts.as_ref().opt_bool("gitignore").unwrap_or(true);
     let sort = opts.as_ref().and_then(|t| t.get::<String>("sort").ok());
     let sort_mtime = sort.as_deref() == Some("mtime");
 
@@ -1520,10 +1486,7 @@ async fn fuzzy_files(
         .and_then(|o| o.get::<usize>("limit").ok())
         .unwrap_or(DEFAULT_FILE_RESULTS)
         .min(MAX_FILE_RESULTS);
-    let highlights = opts
-        .as_ref()
-        .and_then(|o| o.opt_bool("highlights"))
-        .unwrap_or(false);
+    let highlights = opts.as_ref().opt_bool("highlights").unwrap_or(false);
     let path = opts.as_ref().and_then(|o| o.get::<String>("path").ok());
 
     let cancel = supersede(&plugin);
@@ -1643,6 +1606,14 @@ mod tests {
 
     const OUTPUT_LIMITS_SRC: &str = include_str!("../../../plugins/lib/maki/output_limits.lua");
 
+    fn fs_table(lua: &Lua) -> Table {
+        create_fs_table(lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap()
+    }
+
+    fn fs_fn(lua: &Lua, name: &str) -> mlua::Function {
+        fs_table(lua).get(name).unwrap()
+    }
+
     #[test]
     fn full_output_ceiling_matches_the_read_limit() {
         let lua = Lua::new();
@@ -1660,9 +1631,7 @@ mod tests {
         std::fs::write(&file, "world").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let read: mlua::Function = tbl.get("read").unwrap();
+        let read = fs_fn(&lua, "read");
         let result: String = read.call_async(file.to_str().unwrap()).await.unwrap();
         assert_eq!(result, "world");
     }
@@ -1670,8 +1639,7 @@ mod tests {
     #[tokio::test]
     async fn read_missing_returns_nil_err() {
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
+        let tbl = fs_table(&lua);
 
         for func_name in ["read", "read_bytes", "read_lines"] {
             let f: mlua::Function = tbl.get(func_name).unwrap();
@@ -1902,9 +1870,7 @@ mod tests {
         file.set_len(MAX_READ_BYTES + 1).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let f: mlua::Function = tbl.get(func_name).unwrap();
+        let f = fs_fn(&lua, func_name);
         let (value, err): (Value, Option<String>) =
             f.call_async(path.to_str().unwrap()).await.unwrap();
         assert_eq!(value, Value::Nil);
@@ -1943,9 +1909,7 @@ mod tests {
         std::fs::write(&path, contents).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let f: mlua::Function = tbl.get("read_bytes").unwrap();
+        let f = fs_fn(&lua, "read_bytes");
         let (buffer, err): (Buffer, Option<String>) =
             f.call_async(path.to_str().unwrap()).await.unwrap();
         assert_eq!(buffer.to_vec(), contents);
@@ -1959,9 +1923,7 @@ mod tests {
         std::fs::write(&path, b"\xff").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let f: mlua::Function = tbl.get("read").unwrap();
+        let f = fs_fn(&lua, "read");
         let (text, err): (Option<String>, Option<String>) =
             f.call_async(path.to_str().unwrap()).await.unwrap();
         assert_eq!(text, None);
@@ -1984,9 +1946,7 @@ mod tests {
         std::fs::write(&file, WINDOW_LOG_CONTENT).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let read: mlua::Function = tbl.get("read").unwrap();
+        let read = fs_fn(&lua, "read");
 
         let opts = lua.create_table().unwrap();
         opts.set("offset", offset).unwrap();
@@ -2009,9 +1969,7 @@ mod tests {
         std::fs::write(&file, WINDOW_LOG_CONTENT).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let read: mlua::Function = tbl.get("read").unwrap();
+        let read = fs_fn(&lua, "read");
 
         let opts = lua.create_table().unwrap();
         opts.set("limit", 1).unwrap();
@@ -2031,9 +1989,7 @@ mod tests {
         std::fs::write(&file, b"alpha\n\xff\n").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let read: mlua::Function = tbl.get("read").unwrap();
+        let read = fs_fn(&lua, "read");
 
         let opts = lua.create_table().unwrap();
         opts.set("offset", 2).unwrap();
@@ -2093,9 +2049,7 @@ mod tests {
         file.write_all(OVERSIZED_TAIL.as_bytes()).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let f: mlua::Function = tbl.get(func_name).unwrap();
+        let f = fs_fn(&lua, func_name);
         let opts = lua.create_table().unwrap();
         opts.set("offset", offset).unwrap();
 
@@ -2122,9 +2076,7 @@ mod tests {
         std::fs::write(&file, BYTE_WINDOW_CONTENT).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let read_bytes: mlua::Function = tbl.get("read_bytes").unwrap();
+        let read_bytes = fs_fn(&lua, "read_bytes");
 
         let opts = lua.create_table().unwrap();
         opts.set("offset", offset).unwrap();
@@ -2147,9 +2099,7 @@ mod tests {
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let dir: mlua::Function = tbl.get("dir").unwrap();
+        let dir = fs_fn(&lua, "dir");
         let (result, err): (Table, mlua::Value) = dir
             .call_async::<(Table, mlua::Value)>(tmp.path().to_str().unwrap())
             .await
@@ -2176,9 +2126,7 @@ mod tests {
         std::fs::write(tmp.path().join("d/nested.txt"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let dir: mlua::Function = tbl.get("dir").unwrap();
+        let dir = fs_fn(&lua, "dir");
 
         let opts = lua.create_table().unwrap();
         opts.set("depth", 2).unwrap();
@@ -2206,9 +2154,7 @@ mod tests {
     async fn dir_nonexistent_returns_nil_err() {
         let tmp = TempDir::new().unwrap();
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let dir: mlua::Function = tbl.get("dir").unwrap();
+        let dir = fs_fn(&lua, "dir");
         let missing = tmp.path().join("does_not_exist");
         let (val, err): (mlua::Value, mlua::Value) = dir
             .call_async::<(mlua::Value, mlua::Value)>(missing.to_str().unwrap())
@@ -2243,9 +2189,7 @@ mod tests {
         let path = locked.to_str().unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let call: mlua::Function = tbl.get(function).unwrap();
+        let call = fs_fn(&lua, function);
         let opts = lua.create_table().unwrap();
         opts.set("path", path).unwrap();
         let args = match function {
@@ -2269,9 +2213,7 @@ mod tests {
         std::fs::write(&file, "hello").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let metadata: mlua::Function = tbl.get("metadata").unwrap();
+        let metadata = fs_fn(&lua, "metadata");
 
         let f: Table = metadata
             .call_async::<Table>(file.to_str().unwrap())
@@ -2307,9 +2249,7 @@ mod tests {
         std::os::unix::fs::symlink(&real_dir, tmp.path().join("link")).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let dir: mlua::Function = tbl.get("dir").unwrap();
+        let dir = fs_fn(&lua, "dir");
 
         let opts = lua.create_table().unwrap();
         opts.set("depth", 2u32).unwrap();
@@ -2340,9 +2280,7 @@ mod tests {
         std::os::unix::fs::symlink("/nonexistent_target_xyz", tmp.path().join("broken")).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let dir: mlua::Function = tbl.get("dir").unwrap();
+        let dir = fs_fn(&lua, "dir");
 
         let (result, err): (Table, mlua::Value) = dir
             .call_async::<(Table, mlua::Value)>(tmp.path().to_str().unwrap())
@@ -2372,9 +2310,7 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path(), child.join("loop")).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let dir: mlua::Function = tbl.get("dir").unwrap();
+        let dir = fs_fn(&lua, "dir");
 
         let opts = lua.create_table().unwrap();
         opts.set("depth", 10u32).unwrap();
@@ -2398,9 +2334,7 @@ mod tests {
         let file = tmp.path().join("new.txt");
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let write: mlua::Function = tbl.get("write").unwrap();
+        let write = fs_fn(&lua, "write");
 
         let (ok, err): (mlua::Value, mlua::Value) = write
             .call_async((file.to_str().unwrap(), "first"))
@@ -2426,9 +2360,7 @@ mod tests {
         let file = tmp.path().join("bytes.bin");
         std::fs::write(&file, FIRST_CONTENT).unwrap();
         let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let write: mlua::Function = table.get(method).unwrap();
+        let write = fs_fn(&lua, method);
         let content = lua.create_buffer(BINARY_CONTENT).unwrap();
         let (ok, error): (bool, Option<String>) = write
             .call_async((file.to_str().unwrap(), content))
@@ -2449,9 +2381,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("state.json");
         let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let atomic_write: mlua::Function = table.get("atomic_write").unwrap();
+        let atomic_write = fs_fn(&lua, "atomic_write");
 
         for content in [FIRST_CONTENT, REPLACEMENT_CONTENT] {
             let (ok, err): (Value, Value) = atomic_write
@@ -2469,9 +2399,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("missing/state.json");
         let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let atomic_write: mlua::Function = table.get("atomic_write").unwrap();
+        let atomic_write = fs_fn(&lua, "atomic_write");
 
         let (ok, err): (Value, Value) = atomic_write
             .call_async((file.to_str().unwrap(), FIRST_CONTENT))
@@ -2483,16 +2411,18 @@ mod tests {
         assert!(!file.exists());
     }
 
+    #[test_case("atomic_write" ; "atomic_write")]
+    #[test_case("append" ; "append")]
     #[tokio::test]
-    async fn atomic_write_requires_fs_write_permission() {
+    async fn file_writes_require_fs_write_permission(method: &str) {
         let tmp = TempDir::new().unwrap();
-        let file = tmp.path().join("state.json");
+        let file = tmp.path().join("out.log");
         let lua = Lua::new();
         let table =
             create_fs_table(&lua, &PluginPermissions::denied(), Arc::from(TEST_PLUGIN)).unwrap();
-        let atomic_write: mlua::Function = table.get("atomic_write").unwrap();
+        let write: mlua::Function = table.get(method).unwrap();
 
-        let error = atomic_write
+        let error = write
             .call_async::<(Value, Value)>((file.to_str().unwrap(), FIRST_CONTENT))
             .await
             .unwrap_err();
@@ -2506,9 +2436,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("out.log");
         let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let append: mlua::Function = table.get("append").unwrap();
+        let append = fs_fn(&lua, "append");
 
         let (ok, err): (Value, Value) = append
             .call_async((file.to_str().unwrap(), FIRST_CONTENT))
@@ -2535,9 +2463,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("missing/out.log");
         let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let append: mlua::Function = table.get("append").unwrap();
+        let append = fs_fn(&lua, "append");
 
         let (ok, err): (Value, Value) = append
             .call_async((file.to_str().unwrap(), FIRST_CONTENT))
@@ -2546,24 +2472,6 @@ mod tests {
 
         assert_eq!(ok, Value::Nil);
         assert!(matches!(err, Value::String(_)));
-        assert!(!file.exists());
-    }
-
-    #[tokio::test]
-    async fn append_requires_fs_write_permission() {
-        let tmp = TempDir::new().unwrap();
-        let file = tmp.path().join("out.log");
-        let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::denied(), Arc::from(TEST_PLUGIN)).unwrap();
-        let append: mlua::Function = table.get("append").unwrap();
-
-        let error = append
-            .call_async::<(Value, Value)>((file.to_str().unwrap(), FIRST_CONTENT))
-            .await
-            .unwrap_err();
-
-        assert!(error.to_string().contains(FS_WRITE_PERMISSION));
         assert!(!file.exists());
     }
 
@@ -2579,9 +2487,7 @@ mod tests {
             std::fs::write(&to, REPLACEMENT_CONTENT).unwrap();
         }
         let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rename: mlua::Function = table.get("rename").unwrap();
+        let rename = fs_fn(&lua, "rename");
 
         let (ok, err): (Value, Value) = rename
             .call_async((from.to_str().unwrap(), to.to_str().unwrap()))
@@ -2598,9 +2504,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let to = tmp.path().join("to.txt");
         let lua = Lua::new();
-        let table =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rename: mlua::Function = table.get("rename").unwrap();
+        let rename = fs_fn(&lua, "rename");
 
         let (ok, err): (Value, Value) = rename
             .call_async((
@@ -2643,9 +2547,7 @@ mod tests {
         std::fs::write(&file, "bye").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let (ok, _): (mlua::Value, mlua::Value) =
             rm.call_async(file.to_str().unwrap()).await.unwrap();
         assert!(matches!(ok, mlua::Value::Boolean(true)));
@@ -2658,9 +2560,7 @@ mod tests {
         let file = tmp.path().join("ghost.txt");
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let (ok, err): (mlua::Value, mlua::Value) =
             rm.call_async(file.to_str().unwrap()).await.unwrap();
         assert!(
@@ -2676,9 +2576,7 @@ mod tests {
         let file = tmp.path().join("ghost.txt");
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let opts = lua.create_table().unwrap();
         opts.set("force", true).unwrap();
         let (ok, err): (mlua::Value, mlua::Value) =
@@ -2696,9 +2594,7 @@ mod tests {
         let dir = tmp.path().join("never_existed");
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let opts = lua.create_table().unwrap();
         opts.set("recursive", true).unwrap();
         opts.set("force", true).unwrap();
@@ -2715,9 +2611,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let (ok, _): (mlua::Value, mlua::Value) =
             rm.call_async(dir.to_str().unwrap()).await.unwrap();
         assert!(matches!(ok, mlua::Value::Boolean(true)));
@@ -2732,9 +2626,7 @@ mod tests {
         std::fs::write(dir.join("child.txt"), "x").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let (ok, err): (mlua::Value, mlua::Value) =
             rm.call_async(dir.to_str().unwrap()).await.unwrap();
         assert!(
@@ -2755,9 +2647,7 @@ mod tests {
         std::fs::write(dir.join("sub/deeper/c.txt"), "c").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let opts = lua.create_table().unwrap();
         opts.set("recursive", true).unwrap();
         let (ok, _): (mlua::Value, mlua::Value) =
@@ -2776,9 +2666,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let (ok, _): (mlua::Value, mlua::Value) =
             rm.call_async(link.to_str().unwrap()).await.unwrap();
         assert!(matches!(ok, mlua::Value::Boolean(true)));
@@ -2797,9 +2685,7 @@ mod tests {
         std::os::unix::fs::symlink(&real_dir, &link).unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+        let rm = fs_fn(&lua, "rm");
         let opts = lua.create_table().unwrap();
         opts.set("recursive", true).unwrap();
         let (ok, _): (mlua::Value, mlua::Value) =
@@ -2819,9 +2705,7 @@ mod tests {
         let dir = tmp.path().join("newdir");
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
+        let mkdir = fs_fn(&lua, "mkdir");
         let (ok, _): (mlua::Value, mlua::Value) =
             mkdir.call_async(dir.to_str().unwrap()).await.unwrap();
         assert!(matches!(ok, mlua::Value::Boolean(true)));
@@ -2834,9 +2718,7 @@ mod tests {
         let dir = tmp.path().join("a/b/c");
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
+        let mkdir = fs_fn(&lua, "mkdir");
         let (ok, err): (mlua::Value, mlua::Value) =
             mkdir.call_async(dir.to_str().unwrap()).await.unwrap();
         assert!(
@@ -2852,9 +2734,7 @@ mod tests {
         let dir = tmp.path().join("x/y/z");
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
+        let mkdir = fs_fn(&lua, "mkdir");
         let opts = lua.create_table().unwrap();
         opts.set("parents", true).unwrap();
         let (ok, _): (mlua::Value, mlua::Value) = mkdir
@@ -2873,9 +2753,7 @@ mod tests {
         let dir_str = tmp.path().to_string_lossy().to_string();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let opts = lua.create_table().unwrap();
         opts.set("path", dir_str.as_str()).unwrap();
@@ -2911,9 +2789,7 @@ mod tests {
         std::fs::write(tmp.path().join("c.py"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let patterns = lua.create_table().unwrap();
         patterns.set(1, "*.rs").unwrap();
@@ -2946,9 +2822,7 @@ mod tests {
         }
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let opts = lua.create_table().unwrap();
         opts.set("path", tmp.path().to_str().unwrap()).unwrap();
@@ -2975,9 +2849,7 @@ mod tests {
         std::fs::write(tmp.path().join("sub/ignored.log"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let opts = lua.create_table().unwrap();
         opts.set("path", tmp.path().to_str().unwrap()).unwrap();
@@ -2996,9 +2868,7 @@ mod tests {
     #[tokio::test]
     async fn glob_invalid_pattern_type_errors() {
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let result = glob
             .call_async::<Table>((mlua::Value::Integer(42), mlua::Nil))
@@ -3009,9 +2879,7 @@ mod tests {
     #[tokio::test]
     async fn glob_invalid_pattern_returns_nil_err() {
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let opts = lua.create_table().unwrap();
         opts.set("path", "/tmp").unwrap();
@@ -3034,9 +2902,7 @@ mod tests {
         std::fs::write(&file, "i am a file").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let dir: mlua::Function = tbl.get("dir").unwrap();
+        let dir = fs_fn(&lua, "dir");
 
         let (val, err): (mlua::Value, mlua::Value) = dir
             .call_async::<(mlua::Value, mlua::Value)>(file.to_str().unwrap())
@@ -3073,9 +2939,7 @@ mod tests {
             .unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let opts = lua.create_table().unwrap();
         opts.set("path", tmp.path().to_str().unwrap()).unwrap();
@@ -3102,9 +2966,7 @@ mod tests {
         std::fs::write(tmp.path().join("outer.rs"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
-        let glob: mlua::Function = tbl.get("glob").unwrap();
+        let glob = fs_fn(&lua, "glob");
 
         let opts = lua.create_table().unwrap();
         opts.set("path", sub.to_str().unwrap()).unwrap();
@@ -3143,8 +3005,7 @@ mod tests {
         std::fs::write(tmp.path().join("other.txt"), "no hits here\n").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
+        let tbl = fs_table(&lua);
 
         // basic match: hits data.txt, skips other.txt
         let opts = lua.create_table().unwrap();
@@ -3236,8 +3097,7 @@ mod tests {
         std::fs::write(tmp.path().join("x.txt"), "hello\n").unwrap();
 
         let lua = Lua::new();
-        let tbl =
-            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
+        let tbl = fs_table(&lua);
 
         let opts = lua.create_table().unwrap();
         opts.set("path", tmp.path().to_str().unwrap()).unwrap();
@@ -3366,10 +3226,6 @@ mod tests {
             .iter()
             .map(|item| item.get::<String>("path").unwrap())
             .collect()
-    }
-
-    fn fs_table(lua: &Lua) -> Table {
-        create_fs_table(lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap()
     }
 
     /// A tree with one path the highlight query reaches and one it cannot, so

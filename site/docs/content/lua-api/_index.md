@@ -1855,7 +1855,7 @@ session, so opening one fails with "session not live". The
   - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`
     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
     permissions still come from the new session.
-  - `model_spec` (`string?`) model spec string to use instead of the parent model.
+  - `model_spec` (`string?`) model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
   - `local_tools` (`table?`) map of `name -> spec` for Lua-backed tools. Each spec
@@ -4232,7 +4232,9 @@ assert(errs == nil)
 
 ## maki.json.SchemaValidator {#maki-json-SchemaValidator}
 
-A compiled JSON Schema validator. Create one with `maki.json.schema_validator()` and reuse it to validate many values without recompiling the schema each time.
+A compiled JSON Schema validator. Create one with
+`maki.json.schema_validator()` and reuse it to validate many values
+without recompiling the schema each time.
 
 ---
 
@@ -4242,7 +4244,9 @@ A compiled JSON Schema validator. Create one with `maki.json.schema_validator()`
 SchemaValidator:validate({value})
 ```
 
-Check {value} against the compiled schema. Returns nil when the value is valid. When validation fails, returns a list of human-readable error strings.
+Check {value} against the compiled schema. Returns nil when the value is
+valid. When validation fails, returns a list of human-readable error
+strings.
 
 **Parameters:**
 
@@ -4255,7 +4259,7 @@ Check {value} against the compiled schema. Returns nil when the value is valid. 
 ```lua
 local errs = validator:validate({ name = 123 })
 if errs then
-for _, msg in ipairs(errs) do print(msg) end
+  for _, msg in ipairs(errs) do print(msg) end
 end
 ```
 
@@ -8529,12 +8533,16 @@ local win = maki.ui.open_win(buf, {
 maki.ui.set_status_hint({spans}, {opts?})
 ```
 
-Shows your plugin's key hints in the status bar. Other plugins' hints are not affected. By default the hints show in every tab, even when set from a tool call. With `opts.session` they show only in that session's tab, replacing your every-tab hints there, and are cleared when the session leaves the tab.
+Shows your plugin's key hints in the status bar. Other plugins' hints are
+not affected. By default the hints show in every tab, even when set from a
+tool call. With `opts.session` they show only in that session's tab,
+replacing your every-tab hints there, and are cleared when the session
+leaves the tab.
 
 **Parameters:**
 
 - `{spans}` (`table|nil`) Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.
-- `{opts}` (`table?`) `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
+- `{opts?}` (`table?`) `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
 
 **Example:**
 

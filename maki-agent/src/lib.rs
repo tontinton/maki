@@ -61,7 +61,7 @@ pub use maki_providers::{
     EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, TaskEnd, ThinkingConfig,
 };
 pub use types::{
-    AgentEvent, BufWatch, BufferSnapshot, CallRecord, CostTally, DoneReason, Envelope, EventSender,
+    AgentEvent, BufWatch, BufferSnapshot, CallRecord, DoneReason, Envelope, EventSender,
     EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId, InstructionBlock,
     LineLayout, NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker,
     SessionEndReason, SessionEvents, SessionSpend, SharedBuf, SnapshotLine, SnapshotSpan,
@@ -190,6 +190,8 @@ impl AgentInput {
     /// What a host with no toggle UI sends. `-p`, the SDK and ACP know nothing
     /// about the toggles beyond what config says, so they all build their input
     /// here and a knob added to [`SessionDefaults`] reaches every one of them.
+    /// The host has settled `defaults.thinking` for the model by then, see
+    /// [`SessionDefaults::thinking_for`].
     pub fn from_defaults(
         message: String,
         mode: AgentMode,

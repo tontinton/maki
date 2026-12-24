@@ -142,15 +142,6 @@ impl From<Result<ToolOutput, String>> for ToolExecResult {
     }
 }
 
-impl ToolExecResult {
-    pub fn with_written_path(mut self, path: Option<String>) -> Self {
-        if self.output.is_ok() {
-            self.written_path = path;
-        }
-        self
-    }
-}
-
 pub type ExecFuture<'a> = Pin<Box<dyn Future<Output = ToolExecResult> + Send + 'a>>;
 
 #[derive(Debug, Clone)]
@@ -896,17 +887,5 @@ mod tests {
         );
         assert_eq!(names_for(ToolAudience::RESEARCH_SUB), vec!["everywhere"]);
         assert_eq!(names_for(ToolAudience::GENERAL_SUB), vec!["everywhere"]);
-    }
-
-    #[test_case(Err("boom".into()), Some("/tmp/foo".into()), None          ; "clears_on_error")]
-    #[test_case(Ok(ToolOutput::Plain("ok".into())), Some("/tmp/foo".into()), Some("/tmp/foo") ; "sets_on_success")]
-    fn with_written_path(
-        base: Result<ToolOutput, String>,
-        path: Option<String>,
-        expected: Option<&str>,
-    ) {
-        let result: ToolExecResult = base.into();
-        let result = result.with_written_path(path);
-        assert_eq!(result.written_path.as_deref(), expected);
     }
 }

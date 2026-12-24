@@ -53,7 +53,7 @@ use crate::api::checkpoint_file::{self, CheckpointFile};
 use crate::api::fs::make_absolute;
 use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
-use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
+use crate::api::tool::{audiences_to_lua, format_name, manifest_keys, parse_audience};
 use crate::api::ui::buf::{BufHandle, default_click};
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
@@ -149,14 +149,28 @@ fn required_opts(opts: Option<Table>) -> LuaResult<Table> {
 /// asks for can't go above the parent's. We clamp to the model once, right
 /// here, so the status badge, `AgentInput` and the request all agree on what
 /// this session really runs.
+///
+/// A level the plugin left out starts from what `provider.models` pins for this
+/// model instead of the parent's, so a child on a cheaper model is not stuck at
+/// the level the parent runs. The parent is still the ceiling.
+///
+/// A child on the parent's own model inherits instead, since the level there may
+/// be a `/thinking` the user ran rather than the entry for the model.
 fn session_opts(
     thinking: Option<ThinkingConfig>,
     fast: Option<bool>,
     parent: RequestOptions,
+    parent_spec: &str,
     model: &Model,
 ) -> RequestOptions {
+    let asked = thinking.or_else(|| {
+        if model.spec() == parent_spec {
+            return None;
+        }
+        maki_config::model_thinking_default(&model.spec()).map(ThinkingConfig::from)
+    });
     RequestOptions {
-        thinking: thinking.map_or(parent.thinking, |t| t.clamp_to(parent.thinking)),
+        thinking: asked.map_or(parent.thinking, |t| t.clamp_to(parent.thinking)),
         fast: fast.unwrap_or(parent.fast),
         ..parent
     }
@@ -250,11 +264,6 @@ fn delegated_reach(
         clauses.join("; "),
         fixes.join(", ")
     ))
-}
-
-fn manifest_keys(perms: &[Permission]) -> String {
-    let keys: Vec<&str> = perms.iter().map(|perm| perm.manifest_key()).collect();
-    keys.join(", ")
 }
 
 /// Task scope remembers the opening task so its end can retire the entry.
@@ -687,7 +696,7 @@ fn unattended_answer(event: &AgentEvent) -> Option<String> {
 #[lua_fn]
 async fn resolve_model(
     lua: Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    ctx: UserDataRef<LuaCtx>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "resolve_model"));
@@ -735,11 +744,7 @@ async fn resolve_model(
 /// })
 /// if err then error(err) end
 #[lua_fn]
-async fn system_prompt(
-    lua: Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
-    opts: Table,
-) -> LuaResult<Pair<String>> {
+async fn system_prompt(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> LuaResult<Pair<String>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "system_prompt"));
     let slots = Arc::clone(&agent.prompt_slots);
     let instructions_config = agent.config.instructions.clone();
@@ -918,7 +923,7 @@ async fn tools(
 ///   print(t.source, t.alias or t.name)
 /// end
 #[lua_fn]
-async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pair<Table>> {
+async fn callable_tools(lua: Lua, ctx: UserDataRef<LuaCtx>) -> LuaResult<Pair<Table>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "callable_tools"));
     let out = lua.create_table()?;
     for (i, tool) in tool_dispatch::callable(&agent.to_tool_context())
@@ -985,7 +990,7 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
 #[lua_fn]
 async fn call_tool(
     lua: Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    ctx: UserDataRef<LuaCtx>,
     name: String,
     input: LuaValue,
     opts: Option<Table>,
@@ -1006,7 +1011,7 @@ async fn call_tool(
 
 async fn dispatch_child(
     lua: &Lua,
-    ctx: mlua::UserDataRef<LuaCtx>,
+    ctx: UserDataRef<LuaCtx>,
     name: &str,
     input: &LuaValue,
     opts: Option<Table>,
@@ -1135,7 +1140,7 @@ async fn dispatch_child(
 ///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`
 ///     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
 ///     permissions still come from the new session.
-///   `model_spec` (string?) - model spec string to use instead of the parent model.
+///   `model_spec` (string?) - model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
 ///   `local_tools` (table?) - map of `name -> spec` for Lua-backed tools. Each spec
@@ -1219,16 +1224,24 @@ async fn session(
     let fast: Option<bool> = opts.opt("fast")?;
     let mcp_enabled: bool = opts.opt::<bool>("mcp")?.unwrap_or(false);
 
-    let (model, provider): (Model, Arc<dyn provider::Provider>) = if let Some(ref spec) = model_spec
-    {
-        let mut m = try_pair!(Model::from_spec_with_policy(spec, &agent_ctx.model_policy).await);
-        let p = try_pair!(provider::from_model_async(&mut m, agent_ctx.timeouts).await);
-        (m, Arc::from(p))
-    } else {
-        (
+    let (model, provider): (Model, Arc<dyn provider::Provider>) = match model_spec.as_deref() {
+        // Re-resolving the parent's own spec would drop what the spec cannot
+        // carry, like a session context cap, so the child keeps the parent's
+        // resolved model.
+        Some(spec) if spec == agent_ctx.model.spec() => (
             Model::clone(&agent_ctx.model),
             Arc::clone(&agent_ctx.provider),
-        )
+        ),
+        Some(spec) => {
+            let mut m =
+                try_pair!(Model::from_spec_with_policy(spec, &agent_ctx.model_policy).await);
+            let p = try_pair!(provider::from_model_async(&mut m, agent_ctx.timeouts).await);
+            (m, Arc::from(p))
+        }
+        None => (
+            Model::clone(&agent_ctx.model),
+            Arc::clone(&agent_ctx.provider),
+        ),
     };
     // Only a model other than the parent's is news. A standalone task shows
     // it via SubagentInfo on the header; a dispatching caller (batch) gets
@@ -1309,7 +1322,13 @@ async fn session(
             }
         }
     };
-    let opts = session_opts(requested_thinking, fast, agent_ctx.opts, &model);
+    let opts = session_opts(
+        requested_thinking,
+        fast,
+        agent_ctx.opts,
+        &agent_ctx.model.spec(),
+        &model,
+    );
 
     let (stream_guard, sub_events) = event_stream();
     let sub_event_tx = stream_guard.sender(0);
@@ -2071,7 +2090,7 @@ pub(crate) fn plugin_input(message: String, opts: RequestOptions) -> AgentInput 
 
 /// How a sent message reaches the subagent, from `{ interrupt = bool }`.
 pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
-    if opts.and_then(|opts| opts.opt_bool(INTERRUPT_OPT)) == Some(true) {
+    if opts.opt_bool(INTERRUPT_OPT) == Some(true) {
         Delivery::Interrupt
     } else {
         Delivery::NextTurn
@@ -2141,7 +2160,7 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 #[lua_fn]
 async fn prompt(
     lua: Lua,
-    this: mlua::UserDataRef<LuaSession>,
+    this: UserDataRef<LuaSession>,
     message: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
@@ -2181,10 +2200,12 @@ async fn prompt(
         let Some(seed) = AgentSeed::live(background.session) else {
             return Ok(err_pair(not_live(background.session)));
         };
+        let chat_spec = seed.model_slot.load().model.spec();
         s.opts = session_opts(
             background.thinking,
             background.fast,
             seed.chat_opts(),
+            &chat_spec,
             &s.params.model,
         );
     }
@@ -2475,11 +2496,7 @@ async fn save_to(
 /// @param result table? `{ llm_output, is_error }`, the shape a tool handler returns.
 /// @return
 #[lua_fn]
-async fn close(
-    _lua: Lua,
-    this: mlua::UserDataRef<LuaSession>,
-    result: Option<Table>,
-) -> LuaResult<()> {
+async fn close(_lua: Lua, this: UserDataRef<LuaSession>, result: Option<Table>) -> LuaResult<()> {
     if let Some(result) = result {
         let text = result.opt::<String>("llm_output")?.unwrap_or_default();
         let result = if result.opt_bool("is_error") == Some(true) {
@@ -2533,6 +2550,11 @@ fn call_local_tool(
 
 #[cfg(test)]
 mod tests {
+    const CHILD_TAKES_ITS_ENTRY: &str =
+        "a child with no level takes the entry for its own model, under the parent ceiling";
+    const CHILD_PARENT_SPEC: &str = "llama-cpp/other";
+    const SAME_MODEL_INHERITS: &str =
+        "a child on the parent's own model inherits, so a picked level is not dropped";
     use futures::FutureExt;
     use futures::future::select;
     use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
@@ -2546,7 +2568,7 @@ mod tests {
     use maki_providers::model::ThinkingSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
-        AgentError, ContentBlock, Message, ModelInfo, ProviderEvent, Role, StopReason,
+        AgentError, ContentBlock, FactSource, Message, ModelInfo, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
     use maki_storage::id::SessionRef;
@@ -2603,9 +2625,76 @@ mod tests {
     const TOOL_HINT: &str = "Call hinted_tool first.";
     const SESSION_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const ASSIGNED_SPEC: &str = "zai/glm-5";
+    const CAPPED_WINDOW: u32 = 128_000;
+    const CAP_KEPT: &str = "a child on the parent's model keeps its session cap";
     // Malformed on purpose: an unknown slug would warm the catalog, which
     // fetches models.dev.
     const STALE_SPEC: &str = "removed-model";
+
+    /// Every model resolution reads the installed settings, so a test that
+    /// installs one has to put the empty table back.
+    struct RestoreModelSettings;
+
+    impl Drop for RestoreModelSettings {
+        fn drop(&mut self) {
+            maki_config::install_model_settings(None, std::collections::BTreeMap::new());
+        }
+    }
+
+    /// A level the plugin left out starts from what `provider.models` pins for
+    /// the child's model, so a cheap model is not stuck at the parent's level.
+    #[test]
+    fn a_child_with_no_level_takes_its_own_models_entry() {
+        let _restore = RestoreModelSettings;
+        maki_config::install_model_settings(
+            None,
+            std::collections::BTreeMap::from([(
+                "llama-cpp/default".to_string(),
+                maki_config::ModelDefaults {
+                    thinking: Some(maki_storage::sessions::StoredThinking::Effort {
+                        level: Effort::High,
+                    }),
+                    context_window: None,
+                },
+            )]),
+        );
+        let mut model = Model::from_spec("llama-cpp/default").unwrap();
+        model.thinking_override = Some(ThinkingSupport::Yes);
+        let parent = |level| RequestOptions {
+            thinking: ThinkingConfig::Effort(level),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            session_opts(None, None, parent(Effort::Max), CHILD_PARENT_SPEC, &model).thinking,
+            ThinkingConfig::Effort(Effort::High),
+            "{CHILD_TAKES_ITS_ENTRY}"
+        );
+        assert_eq!(
+            session_opts(
+                Some(ThinkingConfig::Effort(Effort::Medium)),
+                None,
+                parent(Effort::Max),
+                CHILD_PARENT_SPEC,
+                &model
+            )
+            .thinking,
+            ThinkingConfig::Effort(Effort::Medium),
+            "{CHILD_TAKES_ITS_ENTRY}"
+        );
+        assert_eq!(
+            session_opts(None, None, parent(Effort::Low), CHILD_PARENT_SPEC, &model).thinking,
+            ThinkingConfig::Effort(Effort::Low),
+            "{CHILD_TAKES_ITS_ENTRY}"
+        );
+        // A child on the parent's own model inherits rather than taking the
+        // entry, so a level the user raised the parent to reaches it.
+        assert_eq!(
+            session_opts(None, None, parent(Effort::Max), "llama-cpp/default", &model).thinking,
+            ThinkingConfig::Effort(Effort::Max),
+            "{SAME_MODEL_INHERITS}"
+        );
+    }
 
     #[test_case(ThinkingConfig::Effort(Effort::Low), json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Low) ; "toggle_keeps_ancestor_effort_ceiling")]
     #[test_case(ThinkingConfig::Adaptive, json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Max) ; "explicit_adaptive_stays_unbounded")]
@@ -2629,13 +2718,14 @@ mod tests {
         };
 
         for requested in [None, Some(ThinkingConfig::Adaptive)] {
-            let child = session_opts(requested, None, root, &intermediate);
+            let child = session_opts(requested, None, root, "llama-cpp/default", &intermediate);
             assert_eq!(child.thinking, parent);
             assert_eq!(child.thinking.shown(&intermediate), shown);
             let grandchild = session_opts(
                 Some(ThinkingConfig::Effort(Effort::Max)),
                 None,
                 child,
+                "llama-cpp/default",
                 &model,
             );
             assert_eq!(grandchild.thinking, expected_grandchild);
@@ -2689,6 +2779,49 @@ mod tests {
         .unwrap();
         assert!(error.is_none(), "{error:?}");
         session.unwrap()
+    }
+
+    /// The task plugin names the parent's spec even when the child runs the
+    /// parent's own model, so re-resolving that spec would drop the session cap.
+    #[tokio::test]
+    async fn a_child_named_with_the_parent_model_keeps_the_session_cap() {
+        let lua = Lua::new();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut capped = (*ctx.model).clone();
+        capped.context_window = CAPPED_WINDOW;
+        capped.sources.context_window = FactSource::Session;
+        ctx.model = Arc::new(capped.clone());
+
+        let opts = lua.create_table().unwrap();
+        opts.set("model_spec", capped.spec()).unwrap();
+        lua.set_app_data(Arc::clone(ToolRegistry::global_arc()));
+        let ctx = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        let (session, error) = session(
+            lua.clone(),
+            Arc::from(PLUGIN),
+            PluginPermissions::trusted(),
+            LuaEither::Left(ctx.borrow().unwrap()),
+            Some(opts),
+        )
+        .await
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+
+        let sess = session.unwrap();
+        let model = {
+            let state = sess.borrow::<LuaSession>().unwrap();
+            state.inner.lock().await.run.params.model.clone()
+        };
+        assert_eq!(model.context_window, CAPPED_WINDOW, "{CAP_KEPT}");
+        assert_eq!(
+            model.sources.context_window,
+            FactSource::Session,
+            "{CAP_KEPT}"
+        );
+
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
     }
 
     #[test_case(false ; "close")]

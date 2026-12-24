@@ -33,7 +33,7 @@ use maki_protocol::{
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
-use maki_storage::sessions::SAVE_FAILED;
+use maki_storage::sessions::{SAVE_FAILED, StoredThinking};
 use maki_storage::{StateDir, paths};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
@@ -88,6 +88,11 @@ pub(super) struct Opening {
     /// With its plan file named.
     pub(super) mode: Mode,
     pub(super) defaults: SessionDefaults,
+    /// What the config asks for, which gives each model its thinking level
+    /// until somebody picks one. `None` for an attached session, whose frontend
+    /// settles it.
+    pub(super) configured: Option<SessionDefaults>,
+    pub(super) is_thinking_picked: bool,
     /// Read once at open, like the TUI does at launch.
     pub(super) commands: SessionCommands,
     /// Whose prompts join the commands once its servers are up, and whose
@@ -97,7 +102,7 @@ pub(super) struct Opening {
     pub(super) storage: StateDir,
     pub(super) history: Vec<Message>,
     pub(super) title: Option<String>,
-    /// The window of the model it runs on.
+    /// The window it runs with.
     pub(super) context_window: u32,
     /// The session's own cap on that window.
     pub(super) context_cap: Option<u32>,
@@ -242,6 +247,9 @@ pub(super) struct Driver {
     settled: SessionTotals,
     pricing: Option<Pricing>,
     defaults: SessionDefaults,
+    /// See [`Opening::configured`].
+    configured: Option<SessionDefaults>,
+    is_thinking_picked: bool,
     commands: SessionCommands,
     /// Taken once its servers are up, when their prompts join `commands`.
     mcp_pending: Option<McpHandle>,
@@ -358,6 +366,8 @@ impl Driver {
             model,
             mode,
             defaults,
+            configured,
+            is_thinking_picked,
             commands,
             mcp,
             storage,
@@ -461,6 +471,8 @@ impl Driver {
             settled,
             pricing,
             defaults,
+            configured,
+            is_thinking_picked,
             commands,
             mcp_pending: mcp.clone(),
             mcp,
@@ -1976,12 +1988,15 @@ impl Driver {
                 message: NO_CONFIG.into(),
             })?;
         let mut defaults = self.defaults;
+        let mut is_picked = self.is_thinking_picked;
         match change {
             ConfigChange::Model { model: spec } => {
                 let switched = model.ok_or_else(|| internal(&UNRESOLVED_MODEL))?;
                 runtime
                     .switch_model(switched)
                     .map_err(|_| ended(&self.session))?;
+                defaults.thinking = self.level_on(&spec);
+                config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
                 config.model = spec;
             }
             ConfigChange::Mode { mode } => {
@@ -1995,7 +2010,9 @@ impl Driver {
                 config.yolo = on;
             }
             ConfigChange::Thinking { thinking } => {
-                defaults.thinking = thinking.as_deref().map(parse_thinking).transpose()?;
+                let picked = thinking.as_deref().map(parse_thinking).transpose()?;
+                is_picked = picked.is_some();
+                defaults.thinking = picked.or_else(|| self.configured?.thinking_for(&config.model));
                 config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
             }
             ConfigChange::Fast { on } => {
@@ -2014,6 +2031,8 @@ impl Driver {
         }
         runtime.set_chat_opts(chat_options(&defaults));
         self.defaults = defaults;
+        self.is_thinking_picked = is_picked;
+        self.recorder.pick_thinking(is_picked);
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Config { config });
         Ok(CommandAck::Accepted)
@@ -2099,6 +2118,14 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
+    /// The thinking level of the session on the model `spec`: what the config
+    /// asks for there, unless somebody picked one.
+    fn level_on(&self, spec: &str) -> Option<StoredThinking> {
+        self.configured
+            .filter(|_| !self.is_thinking_picked)
+            .map_or(self.defaults.thinking, |asked| asked.thinking_for(spec))
+    }
+
     /// A switch the session could not connect leaves it on the model it
     /// had, so the host takes back what it announced. Nobody asked for
     /// this, so it names no sender, and the session's notice says why.
@@ -2110,10 +2137,15 @@ impl Driver {
         if config.model == kept {
             return;
         }
+        self.defaults.thinking = self.level_on(&kept);
         let config = SessionConfig {
             model: kept,
+            thinking: self.defaults.thinking.map(|thinking| thinking.to_string()),
             ..config.clone()
         };
+        if let Some(runtime) = self.runtime() {
+            runtime.set_chat_opts(chat_options(&self.defaults));
+        }
         self.log
             .publish(None, None, SessionEvent::Config { config });
     }

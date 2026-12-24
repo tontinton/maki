@@ -54,13 +54,16 @@ Notes:
 4. Tell it to return concise summaries with file:line refs, not full file contents.
 ]]
 
-local examples = {
-  {
-    description = "Find auth middleware",
-    prompt = "Search the codebase for authentication middleware. Return file paths and a summary of how auth is implemented.",
-    model_tier = "weak",
-  },
+local example = {
+  description = "Find auth middleware",
+  prompt = "Search the codebase for authentication middleware. Return file paths and a summary of how auth is implemented.",
 }
+-- A model copies the fields of an example, so one must not name a parameter
+-- the schema hides.
+if Runner.allow_model_tier then
+  example.model_tier = "weak"
+end
+local examples = { example }
 
 local function output_lines(ctx)
   local tol = ctx:tool_output_lines()

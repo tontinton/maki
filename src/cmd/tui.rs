@@ -157,8 +157,13 @@ async fn run_ui(
 
     loop {
         for OpenSession { session, .. } in &mut tabs {
+            // `seed` leaves a level the user picked alone, so a tab that has not
+            // spoken yet can be seeded on every pass.
             if session.messages().is_empty() {
-                stack.config.session_defaults.seed(&mut session.meta);
+                stack
+                    .config
+                    .session_defaults
+                    .seed(&mut session.meta, &session.model);
             }
         }
 
@@ -206,6 +211,7 @@ async fn run_ui(
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
                 storage: launch.storage.clone(),
                 ui_config: stack.config.ui.clone(),
+                session_defaults: stack.config.session_defaults,
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
                 host: Arc::clone(&host),

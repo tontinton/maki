@@ -14,13 +14,14 @@ local Log = {}
 Log.__index = Log
 
 --- Creates the log file (and its directories), emptying any older file there.
+--- `atomic_write` gives a new file mode 0600, since output can hold secrets.
 --- Returns the log, or nil plus an error message.
 function M.open(path, max_bytes)
   local made, err = maki.fs.mkdir(maki.fs.dirname(path), { parents = true })
   if not made then
     return nil, err
   end
-  local emptied, write_err = maki.fs.write(path, "")
+  local emptied, write_err = maki.fs.atomic_write(path, "")
   if not emptied then
     return nil, write_err
   end
@@ -86,13 +87,14 @@ end
 --- loses it but still holds the cap.
 function Log:rotate()
   local renamed, err = maki.fs.rename(self.path, self.path .. ROTATED_SUFFIX)
+  local empty = renamed and maki.fs.atomic_write or maki.fs.write
   if renamed then
     self.rotated_path = self.path .. ROTATED_SUFFIX
   else
     self.truncated = true
     maki.log.warn(("bash: cannot rotate %s: %s"):format(self.path, tostring(err)))
   end
-  local emptied, write_err = maki.fs.write(self.path, "")
+  local emptied, write_err = empty(self.path, "")
   if not emptied then
     self:fail("empty", write_err)
     return

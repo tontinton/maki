@@ -353,8 +353,8 @@ pub enum ConfigChange {
         mode: Mode,
     },
     /// Spelled as the `thinking` setting is, like `off`, `adaptive`, `high` or
-    /// `8192`, as `SessionConfig::thinking` is. `None` returns to the model's
-    /// default.
+    /// `8192`, as `SessionConfig::thinking` is. `None` takes the choice
+    /// back, and the level follows the host's config again.
     Thinking {
         thinking: Option<String>,
     },

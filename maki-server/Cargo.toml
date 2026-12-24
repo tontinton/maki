@@ -16,6 +16,7 @@ maki-protocol = { workspace = true }
 maki-lua = { workspace = true }
 maki-providers = { workspace = true }
 maki-storage = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 proptest = { workspace = true, optional = true }

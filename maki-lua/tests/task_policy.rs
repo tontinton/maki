@@ -627,6 +627,86 @@ fn model_spec_ignored_when_allow_model_off() {
     );
 }
 
+#[test]
+fn model_tier_not_advertised_when_allow_model_tier_off() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("allow_model_tier".into(), json!(false));
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let entry = reg.get(TASK_TOOL).expect("task tool missing");
+    assert!(
+        entry.tool.schema()["properties"]
+            .get("model_tier")
+            .is_none(),
+        "model_tier must not be advertised when the tier choice is off"
+    );
+    let examples = entry.tool.examples().expect("examples missing");
+    for example in examples.as_array().expect("examples are an array") {
+        assert!(
+            example.get("model_tier").is_none(),
+            "an example must not name a hidden parameter"
+        );
+    }
+
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["model_tier"] = json!(ASSIGNED_TIER);
+    exec_tool(&reg, TASK_TOOL, input).expect("task failed");
+
+    let snap = probe(&reg);
+    let resolve_opts = snap["resolve_opts"]
+        .as_object()
+        .expect("resolve_opts missing");
+    assert!(
+        resolve_opts.get("tier").is_none_or(Value::is_null),
+        "tier should not be forwarded when the tier choice is off"
+    );
+}
+
+#[test]
+fn model_input_kept_when_allow_model_tier_off() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("allow_model_tier".into(), json!(false));
+    opts.insert("allow_model".into(), json!(true));
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let entry = reg.get(TASK_TOOL).expect("task tool missing");
+    assert!(
+        entry.tool.schema()["properties"].get("model").is_some(),
+        "allow_model must keep the model input when the tier choice is off"
+    );
+    let description = entry.tool.schema()["properties"]["model"]["description"]
+        .as_str()
+        .expect("model description missing")
+        .to_owned();
+    assert!(
+        !description.contains("Overrides model_tier"),
+        "the tier note must go with the tier input, got: {description}"
+    );
+
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["model"] = json!(FULL_MODEL_SPEC);
+    exec_tool(&reg, TASK_TOOL, input).expect("task failed");
+
+    let snap = probe(&reg);
+    assert_eq!(
+        snap["resolve_opts"]["spec"],
+        json!(FULL_MODEL_SPEC),
+        "the exact model must still reach resolve_model when the tier is hidden"
+    );
+}
+
+#[test]
+fn default_tier_still_applies_when_allow_model_tier_off() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("allow_model_tier".into(), json!(false));
+    opts.insert("default_tier".into(), json!(DEFAULT_TIER));
+    let (reg, _host) = load_task_host_with_opts(opts);
+    exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PLAIN, None)).expect("task failed");
+    assert_eq!(
+        probe(&reg)["resolve_opts"]["tier"],
+        json!(DEFAULT_TIER),
+        "default_tier should still pick the model when the tier choice is off"
+    );
+}
+
 fn answer_schema() -> Value {
     json!({
         "type": "object",

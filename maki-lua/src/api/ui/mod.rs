@@ -17,13 +17,12 @@ use crate::api::keymap::{
     CursorShape, CursorStyle, InputMode, accept_key, switch_cursor, switch_mode,
 };
 use crate::api::util::command::{
-    Anchor, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
+    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
     HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit,
-    SegmentEntry, Split, TextEdit, TitlePos, UiAction, ui_json_roundtrip, ui_roundtrip, ui_send,
+    SegmentEntry, TextEdit, UiAction, ui_json_roundtrip, ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
-use crate::docs::{FnDoc, ParamDoc};
 use crate::key::Key;
 use crate::plugin_permissions::{PluginReach, SENDS_PROMPT, require};
 pub(crate) mod blit;
@@ -50,7 +49,7 @@ const STATUS_SEGMENT_ID_ERR: &str = "status_segment: id must be a non-blank stri
 const STATUS_SEGMENT_TEXT_ERR: &str = "status_segment: 'text' is required unless removing";
 const STATUS_SEGMENT_DEFAULT_STYLE: &str = "status_dim";
 use float::Floats;
-use win::WinHandle;
+use win::{WinHandle, parse_config_patch};
 use wire::{UiTarget, float_options, session_id};
 
 /// `fg`, `bg` and six modifiers.
@@ -104,6 +103,7 @@ const FOCUSED_CLAIM_ERR: &str =
 /// Each plugin gets one slot that shows in every tab, and one more for each
 /// session it names. One plugin serves all the tabs, so without the session
 /// in the key a hint about one chat would show up in all of them.
+#[derive(Default)]
 pub(crate) struct HintStore {
     hints: BTreeMap<HintSlot, Vec<(String, String)>>,
     /// Plugin-keyed status bar segments, id-keyed within a plugin and a
@@ -116,13 +116,6 @@ pub(crate) struct HintStore {
 type HintSlot = (Arc<str>, Option<MakiId>);
 
 impl HintStore {
-    pub fn new() -> Self {
-        Self {
-            hints: BTreeMap::new(),
-            segments: BTreeMap::new(),
-        }
-    }
-
     /// Empty {spans} clear. Without a session they wipe every slot of the
     /// plugin, so a plain `set_status_hint(nil)` still hides all it shows,
     /// like it did back when a plugin had only one hint.
@@ -156,20 +149,10 @@ impl HintStore {
     /// the copy that shows in every tab. A tab's segment is its own, so
     /// clearing one leaves the other tabs alone.
     pub fn remove_segment(&mut self, plugin: &str, session: Option<MakiId>, id: &str) {
-        let slots: Vec<HintSlot> = self
-            .segments
-            .keys()
-            .filter(|(owner, owner_session)| owner.as_ref() == plugin && *owner_session == session)
-            .cloned()
-            .collect();
-        for slot in slots {
-            let empty = if let Some(by_id) = self.segments.get_mut(&slot) {
-                by_id.remove(id);
-                by_id.is_empty()
-            } else {
-                false
-            };
-            if empty {
+        let slot: HintSlot = (Arc::from(plugin), session);
+        if let Some(by_id) = self.segments.get_mut(&slot) {
+            by_id.remove(id);
+            if by_id.is_empty() {
                 self.segments.remove(&slot);
             }
         }
@@ -334,7 +317,7 @@ fn buf(lua: &Lua, opts: Option<Table>) -> LuaResult<buf::BufHandle> {
     let scratch = opts.and_then(|t| t.opt_bool("scratch")).unwrap_or(false);
     with_task_bufs(lua, |store| {
         if scratch {
-            store.create()
+            buf::BufHandle::scratch()
         } else {
             store.create_live()
         }
@@ -651,6 +634,12 @@ fn set_cursor_shape(
     Ok(())
 }
 
+fn non_blank(opts: &Table, key: &str, err: &'static str) -> LuaResult<String> {
+    opts.opt::<String>(key)?
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| mlua::Error::runtime(err))
+}
+
 /// Adds or updates a plugin-owned item in the transcript of one chat
 /// session. Call with `status = "running"` to create it, then with a
 /// terminal status to close it. A terminal call for an id the transcript has
@@ -690,24 +679,14 @@ fn chat_item(
     #[ctx] plugin: Arc<str>,
     opts: Table,
 ) -> LuaResult<()> {
-    let id: String = opts
-        .opt("id")?
-        .ok_or_else(|| mlua::Error::runtime(CHAT_ITEM_ID_ERR))?;
-    if id.trim().is_empty() {
-        return Err(mlua::Error::runtime(CHAT_ITEM_ID_ERR));
-    }
+    let id = non_blank(&opts, "id", CHAT_ITEM_ID_ERR)?;
     let session_raw: String = opts
         .opt("session")?
         .ok_or_else(|| mlua::Error::runtime(CHAT_ITEM_SESSION_ERR))?;
     let session: MakiId = session_raw
         .parse()
-        .map_err(|e: maki_storage::id::MakiIdParseError| mlua::Error::runtime(e.to_string()))?;
-    let title: String = opts
-        .opt("title")?
-        .ok_or_else(|| mlua::Error::runtime(CHAT_ITEM_TITLE_ERR))?;
-    if title.trim().is_empty() {
-        return Err(mlua::Error::runtime(CHAT_ITEM_TITLE_ERR));
-    }
+        .map_err(|e: MakiIdParseError| mlua::Error::runtime(e.to_string()))?;
+    let title = non_blank(&opts, "title", CHAT_ITEM_TITLE_ERR)?;
     let label: Option<String> = opts.opt("label")?;
     let detail: Option<String> = opts.opt("detail")?;
     let status = match opts.opt::<String>("status")? {
@@ -774,12 +753,7 @@ fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> Lu
         publish_hint_snapshot(lua);
         return Ok(());
     };
-    let id: String = opts
-        .opt("id")?
-        .ok_or_else(|| mlua::Error::runtime(STATUS_SEGMENT_ID_ERR))?;
-    if id.trim().is_empty() {
-        return Err(mlua::Error::runtime(STATUS_SEGMENT_ID_ERR));
-    }
+    let id = non_blank(&opts, "id", STATUS_SEGMENT_ID_ERR)?;
     let remove: bool = opts.opt_bool("remove").unwrap_or(false);
     let text = if remove {
         String::new()
@@ -1403,49 +1377,20 @@ fn open_win(
 ) -> LuaResult<WinHandle> {
     let buf_handle = buf.borrow::<buf::BufHandle>()?;
     let session = session_opt(OPEN_WIN, &opts)?.or_else(|| Lineage::current(lua).session);
-    let title: String = opts.get("title").unwrap_or_default();
-    let cursor_line = opts.opt_bool("cursor_line").unwrap_or(false);
-    let footer = parse_footer(&opts)?;
-    let reserved_bottom: usize = opts.get("reserved_bottom").unwrap_or(0);
-    let reserved_top: usize = opts.get("reserved_top").unwrap_or(0);
     let focus = opts.opt_bool("focus").unwrap_or(true);
-    let keys = parse_claimed_keys(&opts, focus)?;
-    let zindex: u16 = opts.get("zindex").unwrap_or(50);
-
-    let width = parse_dimension(&opts, "width", Dimension::Percent(60));
-    let height = parse_dimension(&opts, "height", Dimension::Percent(70));
-    let row: Option<i16> = opts.opt("row").ok().flatten();
-    let col: Option<i16> = opts.opt("col").ok().flatten();
-    let anchor = parse_anchor(&opts);
-    let border = parse_border(&opts);
-    let title_pos = parse_title_pos(&opts);
-    let split = parse_split(&opts);
-    let order: u16 = opts.get("order").unwrap_or(50);
     let visible = opts.opt_bool("visible").unwrap_or(true);
-    let needs_input = opts.opt_bool("needs_input").unwrap_or(false);
-    let stack = opts.opt_bool("stack").unwrap_or(false);
 
-    let config = FloatConfig {
-        width,
-        height,
-        row,
-        col,
-        anchor,
-        border,
-        title,
-        title_pos,
-        footer,
-        zindex,
-        cursor_line,
-        reserved_bottom,
-        reserved_top,
-        split,
-        order,
+    let mut config = FloatConfig {
+        footer: parse_footer(&opts)?,
+        row: opts.opt("row").ok().flatten(),
+        col: opts.opt("col").ok().flatten(),
+        reserved_bottom: opts.get("reserved_bottom").unwrap_or(0),
         visible,
-        needs_input,
-        stack,
-        keys,
+        stack: opts.opt_bool("stack").unwrap_or(false),
+        keys: parse_claimed_keys(&opts, focus)?,
+        ..FloatConfig::default()
     };
+    config.apply_patch(parse_config_patch(&opts));
 
     let (term_cols, term_rows) = terminal_cells();
     let border_chrome = match config.border {
@@ -1481,28 +1426,69 @@ fn open_win(
     Ok(WinHandle::new(win, floats, events, est_w, est_h, visible))
 }
 
-#[allow(non_upper_case_globals)]
-pub(crate) const set_status_hint__doc: FnDoc = FnDoc {
-    name: "set_status_hint",
-    args: "{spans}, {opts?}",
-    desc: "Shows your plugin's key hints in the status bar. Other plugins' hints are not affected. By default the hints show in every tab, even when set from a tool call. With `opts.session` they show only in that session's tab, replacing your every-tab hints there, and are cleared when the session leaves the tab.",
-    params: &[
-        ParamDoc {
-            name: "{spans}",
-            ty: "table|nil",
-            desc: "Sequence of {key, label} pairs, e.g. `{{\"q\", \"quit\"}, {\"j\", \"down\"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.",
-        },
-        ParamDoc {
-            name: "{opts}",
-            ty: "table?",
-            desc: "`session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.",
-        },
-    ],
-    returns: "",
-    guard: None,
-    value: false,
-    example: "maki.ui.set_status_hint({ {\"q\", \"quit\"}, {\"j\", \"down\"} })\n-- later, clear them:\nmaki.ui.set_status_hint(nil)\n\n-- Only in the tab of the session that is running a turn:\nmaki.api.create_autocmd(\"TurnStart\", {\n  callback = function(ev)\n    maki.ui.set_status_hint({ {\"Esc\", \"cancel\"} }, { session = ev.data.session_id })\n  end,\n})\nmaki.api.create_autocmd(\"TurnEnd\", {\n  callback = function(ev)\n    maki.ui.set_status_hint(nil, { session = ev.data.session_id })\n  end,\n})",
-};
+/// Shows your plugin's key hints in the status bar. Other plugins' hints are
+/// not affected. By default the hints show in every tab, even when set from a
+/// tool call. With `opts.session` they show only in that session's tab,
+/// replacing your every-tab hints there, and are cleared when the session
+/// leaves the tab.
+///
+/// @param spans table|nil Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.
+/// @param opts table? `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
+/// @return
+/// @example
+/// maki.ui.set_status_hint({ {"q", "quit"}, {"j", "down"} })
+/// -- later, clear them:
+/// maki.ui.set_status_hint(nil)
+///
+/// -- Only in the tab of the session that is running a turn:
+/// maki.api.create_autocmd("TurnStart", {
+///   callback = function(ev)
+///     maki.ui.set_status_hint({ {"Esc", "cancel"} }, { session = ev.data.session_id })
+///   end,
+/// })
+/// maki.api.create_autocmd("TurnEnd", {
+///   callback = function(ev)
+///     maki.ui.set_status_hint(nil, { session = ev.data.session_id })
+///   end,
+/// })
+#[lua_fn]
+fn set_status_hint(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    spans: mlua::Value,
+    opts: Option<Table>,
+) -> LuaResult<()> {
+    let session = match &opts {
+        Some(opts) => {
+            reject_unknown_fields(opts, &[SESSION_OPT], SET_STATUS_HINT)?;
+            session_opt(SET_STATUS_HINT, opts)?
+        }
+        None => None,
+    };
+    let spans = match spans {
+        mlua::Value::Nil => Vec::new(),
+        mlua::Value::Table(tbl) => tbl
+            .sequence_values::<Table>()
+            .map(|entry| {
+                let entry = entry?;
+                Ok((
+                    entry.get::<String>(1)?,
+                    entry.get::<String>(2).unwrap_or_default(),
+                ))
+            })
+            .collect::<LuaResult<_>>()?,
+        _ => {
+            return Err(mlua::Error::runtime(
+                "set_status_hint expects a table or nil",
+            ));
+        }
+    };
+    if let Some(mut store) = lua.app_data_mut::<HintStore>() {
+        store.set(plugin, session, spans);
+    }
+    publish_hint_snapshot(lua);
+    Ok(())
+}
 
 lua_table! {
     /// Functions for building interactive UI. Create buffers to hold
@@ -1719,42 +1705,7 @@ pub(crate) fn create_ui_table(
     input_submit__register(&t, lua, ui_action_tx.clone(), reach)?;
     open_win__register(&t, lua, Arc::clone(&plugin))?;
 
-    let p = Arc::clone(&plugin);
-    t.set(
-        SET_STATUS_HINT,
-        lua.create_function(move |lua, (value, opts): (mlua::Value, Option<Table>)| {
-            let session = match &opts {
-                Some(opts) => {
-                    reject_unknown_fields(opts, &[SESSION_OPT], SET_STATUS_HINT)?;
-                    session_opt(SET_STATUS_HINT, opts)?
-                }
-                None => None,
-            };
-            let spans = match value {
-                mlua::Value::Nil => Vec::new(),
-                mlua::Value::Table(tbl) => tbl
-                    .sequence_values::<Table>()
-                    .map(|entry| {
-                        let entry = entry?;
-                        Ok((
-                            entry.get::<String>(1)?,
-                            entry.get::<String>(2).unwrap_or_default(),
-                        ))
-                    })
-                    .collect::<LuaResult<_>>()?,
-                _ => {
-                    return Err(mlua::Error::runtime(
-                        "set_status_hint expects a table or nil",
-                    ));
-                }
-            };
-            if let Some(mut store) = lua.app_data_mut::<HintStore>() {
-                store.set(Arc::clone(&p), session, spans);
-            }
-            publish_hint_snapshot(lua);
-            Ok(())
-        })?,
-    )?;
+    set_status_hint__register(&t, lua, plugin)?;
 
     Ok(t)
 }
@@ -1772,34 +1723,6 @@ pub(crate) fn try_parse_dimension(tbl: &Table, key: &str) -> Option<Dimension> {
     None
 }
 
-pub(crate) fn parse_dimension(tbl: &Table, key: &str, default: Dimension) -> Dimension {
-    try_parse_dimension(tbl, key).unwrap_or(default)
-}
-
-fn parse_anchor(tbl: &Table) -> Anchor {
-    tbl.get::<String>("anchor")
-        .map(|s| Anchor::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_split(tbl: &Table) -> Split {
-    tbl.get::<String>("split")
-        .map(|s| Split::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_border(tbl: &Table) -> Border {
-    tbl.get::<String>("border")
-        .map(|s| Border::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_title_pos(tbl: &Table) -> TitlePos {
-    tbl.get::<String>("title_pos")
-        .map(|s| TitlePos::parse(&s))
-        .unwrap_or_default()
-}
-
 /// Palette colors stay symbolic (`"4"`, `"12"`, `"default"`) so the terminal
 /// picks the actual shade; only true RGB is written as hex. Every spelling
 /// here round-trips back through a span's `fg`/`bg`.
@@ -1809,6 +1732,23 @@ fn segment_color_to_lua(c: SegmentColor) -> String {
         SegmentColor::Ansi(i) => i.to_string(),
         SegmentColor::Default => DEFAULT_COLOR_NAME.to_owned(),
     }
+}
+
+fn highlight_style(
+    lua: &Lua,
+    fg: SegmentColor,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+) -> LuaResult<Table> {
+    let style = lua.create_table_with_capacity(0, 4)?;
+    style.raw_set("fg", segment_color_to_lua(fg))?;
+    for (name, on) in [("bold", bold), ("italic", italic), ("underline", underline)] {
+        if on {
+            style.raw_set(name, true)?;
+        }
+    }
+    Ok(style)
 }
 
 fn segments_to_lua_lines(
@@ -1821,18 +1761,10 @@ fn segments_to_lua_lines(
         for (j, seg) in segs.iter().enumerate() {
             let span = lua.create_table_with_capacity(2, 0)?;
             span.raw_set(1, seg.text.as_str())?;
-            let style = lua.create_table_with_capacity(0, 4)?;
-            style.raw_set("fg", segment_color_to_lua(seg.fg))?;
-            if seg.bold {
-                style.raw_set("bold", true)?;
-            }
-            if seg.italic {
-                style.raw_set("italic", true)?;
-            }
-            if seg.underline {
-                style.raw_set("underline", true)?;
-            }
-            span.raw_set(2, style)?;
+            span.raw_set(
+                2,
+                highlight_style(lua, seg.fg, seg.bold, seg.italic, seg.underline)?,
+            )?;
             line_tbl.raw_set(i32::try_from(j + 1).unwrap(), span)?;
         }
         result.raw_set(i32::try_from(i + 1).unwrap(), line_tbl)?;
@@ -1856,11 +1788,14 @@ fn markdown_lines_to_lua(lua: &Lua, lines: Vec<MarkdownLine>) -> LuaResult<Table
 mod tests {
     use super::*;
     use crate::api::ui::marks::CONTROL_CHAR_ERR;
-    use crate::api::util::command::{HintSnapshot, NO_UI_ERR, UiReply, WinEvent};
+    use crate::api::util::command::{
+        Anchor, HintSnapshot, NO_UI_ERR, Split, TitlePos, UiReply, WinEvent,
+    };
     use crate::api::util::convert::{REQUIRED_ERR, UNKNOWN_FIELD_ERR, lua_to_json};
     use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
     use crate::runtime::mark_loaded;
     use maki_agent::SharedBuf;
+    use maki_agent::UiWaker;
     use maki_highlight::StyledSegment;
     use mlua::Lua;
     use test_case::test_case;
@@ -1868,6 +1803,12 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
     const MISSING_KEY: &str = "missing";
+    const EVERY_WIN_OPTION: &str = r#"{
+        width = 40, height = "50%", row = 2, col = -3, anchor = "SE", border = "none",
+        title = "t", title_pos = "center", footer = { { "q", "quit" } }, zindex = 7,
+        cursor_line = true, reserved_top = 1, reserved_bottom = 2, split = "panel", order = 9,
+        focus = false, keys = { "<Tab>" }, visible = false, needs_input = true, stack = true,
+    }"#;
     const ORANGE_HEX: &str = "#ff8000";
 
     fn footer_entry(lua: &Lua, key: &str, label: &str) -> Table {
@@ -2040,71 +1981,72 @@ mod tests {
         assert!(try_parse_dimension(&tbl, "width").is_none());
     }
 
-    #[test]
-    fn parse_dimension_missing_key_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        let default = Dimension::Percent(60);
-        assert_eq!(parse_dimension(&tbl, MISSING_KEY, default), default);
+    fn every_win_option() -> FloatConfig {
+        FloatConfig {
+            width: Dimension::Abs(40),
+            height: Dimension::Percent(50),
+            row: Some(2),
+            col: Some(-3),
+            anchor: Anchor::SE,
+            border: Border::None,
+            title: "t".into(),
+            title_pos: TitlePos::Center,
+            footer: vec![("q".into(), "quit".into())],
+            zindex: 7,
+            cursor_line: true,
+            reserved_bottom: 2,
+            reserved_top: 1,
+            split: Split::Panel,
+            order: 9,
+            visible: false,
+            needs_input: true,
+            stack: true,
+            keys: vec![Key::parse("<Tab>").unwrap()],
+        }
     }
 
-    #[test]
-    fn parse_dimension_invalid_value_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("width", "garbage").unwrap();
-        let default = Dimension::Abs(80);
-        assert_eq!(parse_dimension(&tbl, "width", default), default);
+    fn default_win_config() -> FloatConfig {
+        FloatConfig {
+            width: Dimension::Percent(60),
+            height: Dimension::Percent(70),
+            row: None,
+            col: None,
+            anchor: Anchor::NW,
+            border: Border::Rounded,
+            title: String::new(),
+            title_pos: TitlePos::Left,
+            footer: Vec::new(),
+            zindex: 50,
+            cursor_line: false,
+            reserved_bottom: 0,
+            reserved_top: 0,
+            split: Split::None,
+            order: 50,
+            visible: true,
+            needs_input: false,
+            stack: false,
+            keys: Vec::new(),
+        }
     }
 
-    #[test_case("NW", Anchor::NW ; "nw")]
-    #[test_case("NE", Anchor::NE ; "ne")]
-    #[test_case("SW", Anchor::SW ; "sw")]
-    #[test_case("SE", Anchor::SE ; "se")]
-    #[test_case("input_caret", Anchor::InputCaret ; "input_caret")]
-    #[test_case("garbage", Anchor::NW ; "invalid_falls_back_to_default")]
-    fn parse_anchor_cases(input: &str, expected: Anchor) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("anchor", input).unwrap();
-        assert_eq!(parse_anchor(&tbl), expected);
-    }
+    #[test_case("{}", default_win_config() ; "bare_opts_take_the_defaults")]
+    #[test_case(r#"{ row = "x", col = "y" }"#, FloatConfig::default() ; "mistyped_offsets_are_ignored")]
+    #[test_case(EVERY_WIN_OPTION, every_win_option() ; "every_option_is_read")]
+    fn open_win_reads_its_config(opts: &str, expected: FloatConfig) {
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        let lua = lua_with_ui(None);
+        lua.set_app_data(WinStore::new(Floats::in_process(tx, UiWaker::default())));
+        let buf = lua.create_userdata(buf::BufHandle::scratch()).unwrap();
+        lua.globals().set("buf", buf).unwrap();
 
-    #[test]
-    fn parse_anchor_missing_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert_eq!(parse_anchor(&tbl), Anchor::default());
-    }
+        lua.load(format!("ui.open_win(buf, {opts})"))
+            .exec()
+            .unwrap();
 
-    #[test_case("none", Border::None ; "none")]
-    #[test_case("single", Border::Single ; "single")]
-    #[test_case("double", Border::Double ; "double")]
-    #[test_case("rounded", Border::Rounded ; "rounded")]
-    #[test_case("garbage", Border::Rounded ; "invalid_falls_back_to_default")]
-    fn parse_border_cases(input: &str, expected: Border) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("border", input).unwrap();
-        assert_eq!(parse_border(&tbl), expected);
-    }
-
-    #[test]
-    fn parse_border_missing_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert_eq!(parse_border(&tbl), Border::default());
-    }
-
-    #[test_case("left", TitlePos::Left ; "left")]
-    #[test_case("center", TitlePos::Center ; "center")]
-    #[test_case("right", TitlePos::Right ; "right")]
-    #[test_case("garbage", TitlePos::Left ; "invalid_falls_back_to_default")]
-    fn parse_title_pos_cases(input: &str, expected: TitlePos) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("title_pos", input).unwrap();
-        assert_eq!(parse_title_pos(&tbl), expected);
+        let Ok(UiAction::OpenFloat(opened)) = rx.try_recv() else {
+            panic!("expected a float to open");
+        };
+        assert_eq!(opened.config, expected);
     }
 
     fn seg(text: &str, bold: bool) -> StyledSegment {
@@ -2549,7 +2491,7 @@ mod tests {
     #[test_case(false, &[] ; "without_session_clears_every_slot")]
     #[test_case(true, &[None] ; "with_session_clears_only_its_slot")]
     fn hint_store_empty_spans_clear(with_session: bool, left: &[Option<MakiId>]) {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         let session = MakiId::generate();
         store.set(Arc::from("plug"), None, spans("a"));
         store.set(Arc::from("plug"), Some(session), spans("b"));
@@ -2566,7 +2508,7 @@ mod tests {
 
     #[test]
     fn hint_store_deterministic_order() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         store.set(Arc::from("zzz"), None, spans("z"));
         store.set(Arc::from("aaa"), None, spans("a"));
         let entries = store.snapshot_entries();
@@ -2591,7 +2533,7 @@ mod tests {
 
     #[test]
     fn segment_updates_and_removes_by_exact_id() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         store.set_segment(
             Arc::from("plug"),
             None,
@@ -2618,7 +2560,7 @@ mod tests {
 
     #[test]
     fn a_segment_belongs_to_one_session() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         let session = MakiId::generate();
         store.set_segment(
             Arc::from("plug"),
@@ -2678,7 +2620,7 @@ mod tests {
     /// Clearing one tab's segment leaves the other tabs alone.
     #[test]
     fn clearing_a_segment_leaves_the_other_tabs_alone() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         let session = MakiId::generate();
         for owner in [None, Some(session)] {
             store.set_segment(
@@ -2706,7 +2648,7 @@ mod tests {
 
     #[test]
     fn clearing_one_plugins_segments_never_takes_a_prefix_neighbor() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         for plugin in ["git", "github"] {
             store.set_segment(
                 Arc::from(plugin),
@@ -2730,7 +2672,7 @@ mod tests {
 
     #[test]
     fn unloading_a_plugin_loses_its_segments_and_hints_together() {
-        let mut store = HintStore::new();
+        let mut store = HintStore::default();
         store.set(Arc::from("plug"), None, vec![("a".into(), "b".into())]);
         store.set_segment(
             Arc::from("plug"),
@@ -2776,7 +2718,7 @@ mod tests {
     #[test]
     fn status_segment_requires_text_unless_removing() {
         let lua = lua_with_ui(None);
-        lua.set_app_data(HintStore::new());
+        lua.set_app_data(HintStore::default());
 
         let missing_text = lua
             .load("ui.status_segment({ id = 'jobs' })")

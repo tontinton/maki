@@ -9,7 +9,7 @@ use crate::theme;
 use maki_agent::{AgentInput, AgentMode, InputSource};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_protocol::{Mode as SessionMode, SessionConfig};
-use maki_providers::{Model, RequestOptions, ThinkingConfig};
+use maki_providers::{Model, RequestOptions};
 use maki_storage::StateDir;
 use maki_storage::plans;
 use maki_storage::sessions::StoredThinking;
@@ -196,8 +196,12 @@ impl App {
     }
 
     /// Takes over the settings the host has, which another client changed
-    /// or the host kept when it refused the tab's change.
-    pub(crate) fn adopt_config(&mut self, config: &SessionConfig) {
+    /// or the host kept when it refused the tab's change. Returns what the host
+    /// now knows of the tab's settings. A thinking level that followed the model,
+    /// or that another client took back, is not among them, so it goes out as the
+    /// tab's own change.
+    pub(crate) fn adopt_config(&mut self, config: &SessionConfig) -> SessionConfig {
+        let is_same_level = config.thinking == self.session_config().thinking;
         if config.model != self.state.model.spec() {
             match Model::from_spec(&config.model) {
                 Ok(model) => self.state.update_model(&model),
@@ -219,10 +223,10 @@ impl App {
         if let Some(thinking) = config
             .thinking
             .as_deref()
+            .filter(|_| !is_same_level)
             .and_then(|setting| StoredThinking::parse_setting(setting).ok())
         {
-            self.state.thinking = ThinkingConfig::from(thinking).clamped(&self.state.model);
-            self.state.pending_thinking = None;
+            self.state.pick_thinking(thinking.into());
         }
         if config.fast != self.state.fast {
             self.state.set_fast(config.fast);
@@ -236,6 +240,11 @@ impl App {
             let model = self.state.catalog_model().clone();
             self.state.update_model(&model);
         }
+        let mut known = self.session_config();
+        if is_same_level || config.thinking.is_none() {
+            known.thinking.clone_from(&config.thinking);
+        }
+        known
     }
 
     pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {

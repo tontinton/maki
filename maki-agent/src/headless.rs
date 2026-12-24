@@ -15,6 +15,7 @@ use maki_providers::provider::{self, BoxFuture, Provider};
 use maki_providers::{ContextGauge, Message, RequestOptions, Timeouts};
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::usage::UsageLog;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -649,6 +650,9 @@ pub struct InteractiveParams {
     /// What a run in flight may take at a turn boundary, out of the host's
     /// queue. `None` for a host that queues nothing behind a run.
     pub interrupts: Option<Arc<dyn InterruptSource>>,
+    /// Where every round the session pays for is recorded, its subagents' and
+    /// compactions' too. `None` records nothing.
+    pub usage: Option<Arc<UsageLog>>,
 }
 
 /// A host's way to end its session, for a host whose stop is not a signal
@@ -990,6 +994,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         background,
         connector,
         interrupts,
+        usage,
     } = params;
     let vars = template::env_vars();
     let cwd = vars.apply("{cwd}").into_owned();
@@ -1058,15 +1063,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
     let subagent_cancels = Arc::new(CancelMap::new());
     let session_subagents = Arc::clone(&subagent_cancels);
     let handle_mailbox = mailbox.clone();
-    let spend = SessionSpend {
-        runs: Arc::new(
-            params
-                .config
-                .max_budget_usd
-                .map_or_else(RunLedger::default, RunLedger::capped),
-        ),
-        ..SessionSpend::default()
-    };
+    let spend = SessionSpend::recorded(params.config.max_budget_usd, usage);
     let apart = Arc::clone(&spend.apart);
     let track = SessionTrack::open(params.resumed, spend.clone(), base_tx.clone(), &working_dir);
     let transcript = Arc::clone(track.transcript());
@@ -1232,6 +1229,8 @@ pub struct AttachedParams {
     /// Ends the session, never a mere cancel. The session never closes the
     /// mailbox: a session attached under the same id shares it.
     pub stop: CancelToken,
+    /// See [`InteractiveParams::usage`].
+    pub usage: Option<Arc<UsageLog>>,
 }
 
 /// Says a session's last word on its frontend's stream as it drops, so the
@@ -1290,6 +1289,7 @@ pub fn spawn_attached(
         prompt_slots,
         runs_from,
         stop,
+        usage,
     } = params;
     let (
         input_tx,
@@ -1320,7 +1320,7 @@ pub fn spawn_attached(
         provider: Arc::from(provider::unconfigured(CONNECTING.into())),
     }));
     // Its frontend bills the runs, so only what plugins spend lands here.
-    let spend = SessionSpend::default();
+    let spend = SessionSpend::recorded(None, usage.clone());
     let seed = AgentSeed::new(
         session_id.clone(),
         Arc::clone(&slot),
@@ -1399,6 +1399,7 @@ pub fn spawn_attached(
                 history,
                 gauge,
                 workflow: false,
+                usage,
             })),
             context: Context::Live(Box::new(context)),
             mailbox,
@@ -1632,6 +1633,7 @@ struct MirroredTranscript {
     gauge: ContextGauge,
     /// The last turn's, which a compaction's frame keeps.
     workflow: bool,
+    usage: Option<Arc<UsageLog>>,
 }
 
 /// One run against a [`Keeper`]'s transcript.
@@ -1709,7 +1711,7 @@ impl MirroredTranscript {
         KeptTurn::Mirrored {
             history: &mut self.history,
             gauge: &mut self.gauge,
-            ledger: Arc::default(),
+            ledger: Arc::new(RunLedger::default().with_usage(self.usage.clone())),
             workflow: self.workflow,
         }
     }
@@ -2119,17 +2121,11 @@ fn relay_cancel(
     }))
 }
 
-/// Waits for a session task, then tears its MCP down. The task itself is
-/// never bounded: one with work left would drop prompts stdin already queued.
-pub async fn await_shutdown(task: SessionTask) -> Option<SessionTrack> {
-    task.await.expect("session task panicked").shut_down().await
-}
-
-/// [`await_shutdown`] for a stopped session. A stop ends the run in flight
-/// cooperatively, but an await that does not race it (an MCP prompt preamble,
-/// a provider connect on a model switch) can outlast it, so a task still
-/// running after {grace} is aborted. Its run's ending is lost with it. What its
-/// transcript held is still in [`InteractiveHandle::transcript`].
+/// Waits for the task of a stopped session, then tears its MCP down. A stop
+/// ends the run in flight cooperatively, but an await that does not race it (an
+/// MCP prompt preamble, a provider connect on a model switch) can outlast it, so
+/// a task still running after {grace} is aborted. Its run's ending is lost with
+/// it. What its transcript held is still in [`InteractiveHandle::transcript`].
 pub async fn await_stopped(mut task: SessionTask, grace: Duration) -> Option<SessionTrack> {
     let ended = match timeout(grace, &mut task).await {
         Ok(ended) => ended,
@@ -2163,7 +2159,7 @@ impl SessionEnd {
 }
 
 /// Runs a session body and ends its event stream with it. Teardown is
-/// [`await_shutdown`]'s: a wedged shutdown must neither keep a consumer
+/// [`await_stopped`]'s: a wedged shutdown must neither keep a consumer
 /// waiting for events that can no longer come nor hold on to the track.
 async fn run_session(
     guard: EventStreamGuard,
@@ -2237,8 +2233,8 @@ mod tests {
     const TRACK_RETURNED: &str = "shutting down must hand back the track";
     const PROVIDER_ERROR: &str = "provider error";
     const BODY_EVENT: &str = "the body's event must be delivered before the close";
-    const STILL_WORKING: &str = "await_shutdown must not return while the task still works";
-    const TASK_DROPPED: &str = "await_shutdown dropped a task that had work left";
+    const STILL_WORKING: &str = "await_stopped must not return while the task still works";
+    const TASK_DROPPED: &str = "await_stopped dropped a task that had work left";
     const PROMPT_ARRIVES: &str = "a sent prompt is the next input";
     const PROMPT_ANSWERED_BY_ERROR: &str = "a failed switch answers a prompt with its error";
     const NO_WAKE_WHILE_OPEN: &str = "a result must ride the next prompt while input is open";
@@ -2625,6 +2621,7 @@ mod tests {
             background,
             connector: None,
             interrupts: None,
+            usage: None,
         })
         .await
     }
@@ -3787,11 +3784,9 @@ mod tests {
         assert!(keep_alive.next_input().await.is_none());
     }
 
-    /// `await_shutdown` bounds teardown, not the session: a task with work left
-    /// runs to completion. Dropping it here would cancel prompts stdin already
-    /// queued.
+    /// Within its grace a task with work left runs to completion.
     #[tokio::test]
-    async fn await_shutdown_waits_for_a_task_that_still_works() {
+    async fn await_stopped_waits_for_a_task_that_still_works() {
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let finished = Arc::new(AtomicBool::new(false));
         let task = AbortOnDropHandle::new(tokio::spawn({
@@ -3803,7 +3798,7 @@ mod tests {
             }
         }));
 
-        let mut shutdown = pin!(await_shutdown(task));
+        let mut shutdown = pin!(await_stopped(task, LONG_WAIT));
         assert!(
             shutdown.as_mut().now_or_never().is_none(),
             "{STILL_WORKING}"

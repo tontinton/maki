@@ -70,6 +70,9 @@ waits up to 30 seconds for its last save. If that is not done by then, Maki prin
 `maki: failed to save session <id>` on stderr. The exit code ignores save
 failures, so check stderr before a script resumes with `-c`.
 
+A thinking level picked with `/thinking` stays with its session, so a resume with
+`--print`, the SDK or ACP uses it too. No flag overrides it.
+
 `--session-id <ID>` picks the id up front. It fails if a session already exists
 under that id. To build on a session that exists:
 

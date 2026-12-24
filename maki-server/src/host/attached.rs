@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwap;
 use maki_agent::headless::{AttachedParams, Connector, PromptSlots};
 use maki_agent::mcp;
 use maki_agent::mcp::oauth::{self, Interaction};
@@ -33,7 +34,7 @@ use tracing::{info, warn};
 use super::driver::{Driver, Opening};
 use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
-    opened_history, with_plan_file,
+    opened_history, usage_log, with_plan_file,
 };
 use crate::persist::Recorder;
 use crate::runtime::SessionRuntime;
@@ -88,6 +89,9 @@ pub struct AttachRequest {
     pub runs_from: InputId,
     pub stop: CancelToken,
     pub cwd: PathBuf,
+    /// The project the session's rounds are billed in. The frontend changes it
+    /// as its user moves on.
+    pub usage_cwd: Arc<ArcSwap<String>>,
     pub title: Option<String>,
     pub subscriber: Subscriber,
 }
@@ -163,6 +167,7 @@ impl AttachingHost {
             runs_from,
             stop,
             cwd,
+            usage_cwd,
             title,
             subscriber,
         } = request;
@@ -190,6 +195,7 @@ impl AttachingHost {
             .with_mirror(Arc::clone(&mirror))
             .reporting_to(EventSender::new(events.clone(), runs_from));
         let prefix = history.as_slice().to_vec();
+        let usage = usage_log(&host.params.storage, session_ref.id(), usage_cwd);
         let (runtime, events, feed) = SessionRuntime::attach(AttachedParams {
             session_id: session_ref,
             model,
@@ -213,6 +219,7 @@ impl AttachingHost {
             prompt_slots,
             runs_from,
             stop,
+            usage: Some(usage),
         });
         let steering = runtime.steering();
         let opening = Opening {
@@ -221,6 +228,8 @@ impl AttachingHost {
             model: config.model,
             mode,
             defaults,
+            configured: None,
+            is_thinking_picked: false,
             commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
             mcp: stack.mcp.clone(),
             storage: host.params.storage.clone(),

@@ -42,6 +42,6 @@ impl ModelCatalog {
 /// already pick from should not wait behind it.
 pub fn discover(policy: Arc<ModelPolicy>, mut on_batch: impl FnMut(Vec<String>) + Send + 'static) {
     tokio::spawn(async move {
-        fetch_all_models(&policy, |batch| on_batch(batch.models), None).await;
+        fetch_all_models(&policy, |batch| on_batch(batch.models)).await;
     });
 }

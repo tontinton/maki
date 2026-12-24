@@ -576,6 +576,12 @@ pub struct SessionMeta {
     pub queued_messages: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<StoredThinking>,
+    /// The user chose `thinking` for this session, so a `provider.models` entry
+    /// for a model they switch to must not put its own level over it. A level
+    /// the config seeded carries false, which is what lets a switch follow the
+    /// entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thinking_explicit: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2208,15 +2214,16 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
 
 const TAIL_BUF: u64 = 4096;
 
+fn read_header<H: DeserializeOwned>(file: &File) -> Option<H> {
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim_end()).ok()
+}
+
 /// `written_at` is the time of a session whose log tells none.
 fn scan_jsonl_header(path: &Path, written_at: u64) -> Option<ScannedHeader> {
     let mut file = File::open(path).ok()?;
-    let header: JsonlHeader = {
-        let mut reader = BufReader::new(&file);
-        let mut line = String::new();
-        reader.read_line(&mut line).ok()?;
-        serde_json::from_str(line.trim_end()).ok()?
-    };
+    let header: JsonlHeader = read_header(&file)?;
     check_log_format(header.v).ok()?;
 
     let ListedMeta { title, updated_at } = read_last_meta(&mut file).unwrap_or(ListedMeta {
@@ -2334,12 +2341,7 @@ struct UsageMeta {
 
 fn scan_usage_jsonl(path: &Path) -> Option<SessionUsage> {
     let mut file = File::open(path).ok()?;
-    let header: UsageScanHeader = {
-        let mut reader = BufReader::new(&file);
-        let mut line = String::new();
-        reader.read_line(&mut line).ok()?;
-        serde_json::from_str(line.trim_end()).ok()?
-    };
+    let header: UsageScanHeader = read_header(&file)?;
     check_log_format(header.v).ok()?;
 
     let UsageMeta {
@@ -2974,10 +2976,7 @@ where
 
     pub fn started_at_in(id: MakiId, dir: &Path) -> Option<u64> {
         let path = locate_session_file(dir, id)?;
-        let mut file = File::open(path).ok()?;
-        let mut line = String::new();
-        BufReader::new(&mut file).read_line(&mut line).ok()?;
-        let header: JsonlHeader = serde_json::from_str(line.trim_end()).ok()?;
+        let header: JsonlHeader = read_header(&File::open(path).ok()?)?;
         Some(header.created_at)
     }
 
@@ -3133,6 +3132,9 @@ where
                 warn!(error = %e, dir = kind, session_id = %id, "session files remain after delete");
             }
         }
+        // The usage ledger outlives the session on purpose. A report reads it
+        // as a spending record, so clearing out old chats must not make an
+        // earlier month look cheaper.
         if !removed {
             return Err(StorageError::NotFound(id.to_string()).into());
         }

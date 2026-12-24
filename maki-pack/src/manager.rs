@@ -262,18 +262,13 @@ impl Manager {
         // The recorded source must match before an installed directory counts.
         // Pointing a name at a different repository has to fetch that
         // repository, not keep serving whatever was installed under the name.
-        let source_matches = lock
-            .get(&spec.name)
-            .is_some_and(|entry| entry.src == spec.src);
+        let entry = lock.get(&spec.name).filter(|entry| entry.src == spec.src);
 
-        if source_matches && let Some(dir) = self.resolve_async(lock, &spec.name).await {
-            let rev = lock
-                .get(&spec.name)
-                .expect("resolved from this entry")
-                .rev
-                .clone();
+        if let Some(entry) = entry
+            && let Some(dir) = self.resolve_async(lock, &spec.name).await
+        {
             return Ok(Installed {
-                rev,
+                rev: entry.rev.clone(),
                 dir,
                 changed: false,
             });
@@ -288,9 +283,7 @@ impl Manager {
         // the commit that was committed, not whatever `version` resolves to
         // today. Only a matching source counts, since a changed source makes
         // the old revision meaningless.
-        let recorded = lock
-            .get(&spec.name)
-            .filter(|entry| entry.src == spec.src)
+        let recorded = entry
             .map(|entry| {
                 if revision_is_safe_component(&entry.rev) {
                     Ok(entry.rev.clone())

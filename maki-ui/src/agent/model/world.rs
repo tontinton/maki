@@ -18,7 +18,7 @@ use maki_agent::{
     SharedMessages, ToolOutputLines,
 };
 use maki_config::project::{self, TrustMode};
-use maki_config::{PermissionsConfig, UiConfig};
+use maki_config::{PermissionsConfig, SessionDefaults, UiConfig};
 use maki_lua::test_support::{RequestProbe, probed_event_handle};
 use maki_lua::{HintReader, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
@@ -372,6 +372,7 @@ impl World {
             InputRulesReader::empty(),
             Arc::clone(&writer),
             UiConfig::default(),
+            SessionDefaults::default(),
             INPUT_HISTORY_SIZE,
             permissions,
             Arc::from([]),

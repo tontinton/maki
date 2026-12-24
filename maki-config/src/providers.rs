@@ -666,13 +666,16 @@ pub fn configured_base_url(slug: &str, def: Option<&ProviderDef>) -> Option<Stri
         .or_else(|| plan_base_url(slug, def))
 }
 
-pub fn plan_base_url(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
-    let plan_name = def?.plan.as_ref()?;
+fn builtin_plan(slug: &str, name: &str) -> Option<&'static ProviderPlan> {
     builtin_provider(slug)?
         .plans?
         .iter()
-        .find(|(key, _)| key == plan_name)
-        .map(|(_, plan)| plan.base_url.to_string())
+        .find(|(key, _)| *key == name)
+        .map(|(_, plan)| plan)
+}
+
+pub fn plan_base_url(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
+    builtin_plan(slug, def?.plan.as_deref()?).map(|plan| plan.base_url.to_string())
 }
 
 pub fn resolve_base_url(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
@@ -789,40 +792,17 @@ pub fn resolve_display_name(slug: &str, def: Option<&ProviderDef>) -> String {
 }
 
 pub fn resolve_default_model(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
-    if let Some(d) = def {
-        if let Some(m) = &d.default_model {
-            return Some(m.clone());
-        }
-        if let Some(plan_name) = &d.plan
-            && let Some(builtin) = builtin_provider(slug)
-            && let Some(plans) = builtin.plans
-        {
-            for (key, plan) in plans {
-                if key == plan_name
-                    && let Some(m) = &plan.default_model
-                {
-                    return Some(m.to_string());
-                }
-            }
-        }
-    }
-    builtin_provider(slug)?.default_model.map(str::to_owned)
+    def.and_then(|d| d.default_model.clone()).or_else(|| {
+        def.and_then(|d| builtin_plan(slug, d.plan.as_deref()?)?.default_model)
+            .or_else(|| builtin_provider(slug)?.default_model)
+            .map(str::to_owned)
+    })
 }
 
 pub fn resolve_login_url(slug: &str, plan: Option<&str>) -> Option<String> {
-    if let Some(plan_name) = plan
-        && let Some(builtin) = builtin_provider(slug)
-        && let Some(plans) = builtin.plans
-    {
-        for (key, plan) in plans {
-            if *key == plan_name
-                && let Some(url) = plan.login_url
-            {
-                return Some(url.to_string());
-            }
-        }
-    }
-    builtin_provider(slug).and_then(|b| b.login_url.map(|u| u.to_string()))
+    plan.and_then(|name| builtin_plan(slug, name)?.login_url)
+        .or_else(|| builtin_provider(slug)?.login_url)
+        .map(str::to_owned)
 }
 
 /// The `top_p` configured for `slug`. Read with `load_or_default` so a

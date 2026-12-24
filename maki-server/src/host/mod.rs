@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use maki_agent::headless::{Connector, SessionSetup, batch_key};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
@@ -44,7 +45,8 @@ use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
-use maki_storage::sessions::{SessionClaim, SessionError, StoredThinking};
+use maki_storage::sessions::{SESSIONS_DIR, SessionClaim, SessionError, StoredThinking};
+use maki_storage::usage::UsageLog;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
@@ -873,6 +875,12 @@ impl LocalHost {
         let context_cap = stored
             .as_ref()
             .and_then(|stored| stored.meta.context_window);
+        let picked = thinking.or_else(|| {
+            let meta = &stored.as_ref()?.meta;
+            meta.thinking.filter(|_| meta.thinking_explicit)
+        });
+        let cell = Arc::new(ArcSwap::from_pointee(cwd.to_string_lossy().into_owned()));
+        let usage = usage_log(&self.params.storage, resumed.id.id(), cell);
         let history = resumed.history.clone();
         let mut setup = self
             .params
@@ -887,9 +895,9 @@ impl LocalHost {
         if let Some(model) = model {
             setup.model = model;
         }
-        if thinking.is_some() {
-            setup.defaults.thinking = thinking;
-        }
+        let configured = setup.defaults;
+        setup.defaults.thinking =
+            picked.or_else(|| setup.defaults.thinking_for(&setup.model.spec()));
         if let Some(fast) = config.fast {
             setup.defaults.fast = fast;
         }
@@ -919,13 +927,15 @@ impl LocalHost {
         .await;
         let model = setup.model.clone();
         let (defaults, mcp) = (setup.defaults, setup.mcp_handle.clone());
-        let context_window = setup.model.context_window;
+        let window = setup.model.context_window;
+        let context_window = context_cap.map_or(window, |cap| cap.min(window));
         let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
             setup,
             policy,
             mode: start_mode.clone(),
             lua: self.params.lua.clone(),
             connector: self.params.factory.connector(),
+            usage: Some(usage),
         })
         .await;
         let writer = self.writer();
@@ -942,6 +952,7 @@ impl LocalHost {
             spend: runtime.spend().clone(),
             writer: Arc::downgrade(&writer),
         });
+        recorder.pick_thinking(picked.is_some());
         let settled = recorder.session().filter(|_| is_stored);
         let carried = settled.map(|settled| carried(&settled, unpriced));
         let opening = Opening {
@@ -950,6 +961,8 @@ impl LocalHost {
             model: model.spec(),
             mode,
             defaults,
+            configured: Some(configured),
+            is_thinking_picked: picked.is_some(),
             commands,
             mcp,
             storage: self.params.storage.clone(),
@@ -1472,6 +1485,12 @@ fn model_now(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiError> {
     Model::from_spec(spec).map_err(|e| refused(&e))
 }
 
+/// The usage ledger of the session `id`, beside its file. It names each round's
+/// project by what `cwd` holds then.
+fn usage_log(storage: &StateDir, id: MakiId, cwd: Arc<ArcSwap<String>>) -> Arc<UsageLog> {
+    Arc::new(UsageLog::new(storage.path().join(SESSIONS_DIR), id, cwd))
+}
+
 /// What background work thinks with, from the session's settings.
 fn chat_options(defaults: &SessionDefaults) -> RequestOptions {
     RequestOptions {
@@ -1607,19 +1626,21 @@ mod tests {
     use futures::{FutureExt, StreamExt};
     use maki_agent::tools::ToolRegistry;
     use maki_agent::{Cutter, InputSource, InterruptSource, TaskEnd, ToolOutput};
+    use maki_config::{ModelDefaults, install_model_settings};
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, ExcludedTools, MessageId,
-        PermissionAnswer, PromptInput, Sequenced, SessionEvent, TokenUsage, ToolCall, ToolCallId,
-        ToolStatus, UiEvent, UiSupport, WinId,
+        PermissionAnswer, PromptInput, Sequenced, SessionConfig, SessionEvent, TokenUsage,
+        ToolCall, ToolCallId, ToolStatus, UiEvent, UiSupport, WinId,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
         AgentError, ContentBlock, ModelInfo, ProviderEvent, RequestOptions, Role, StopReason,
         StreamResponse, TaskAnswer, TaskSettled, Timeouts,
     };
-    use maki_storage::sessions::{DATA_DIR, SESSIONS_DIR, StoredSubagent, StoredTokenUsage};
+    use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent, StoredTokenUsage};
+    use maki_storage::usage::usage_scan;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1658,6 +1679,7 @@ mod tests {
     const FORK_MEASURED_ALL: &str = "a fork at a cursor kept the source's whole measure";
     const NOT_CUT: &str = "the stream ended before the rewind's cut and its measure";
     const FOURTH: &str = "k-4";
+    const FIFTH: &str = "k-5";
     const RUN_NEVER_ENDED: &str = "the stream ended before the run did";
     const NOT_REPAIRED: &str = "the open must close the call the file left open";
     const NAMED_TWICE: &str = "every message must have a name of its own";
@@ -1745,6 +1767,40 @@ maki.api.register_tool({
   end,
 })
 "#;
+    const DELEGATE_TOOL: &str = "delegate";
+    const DELEGATE_CALL: &str = "toolu_delegate";
+    /// The call, its subagent, the session beside the chat and the reply.
+    const DELEGATE_ROUNDS: usize = 4;
+    const DELEGATE_SRC: &str = r#"
+maki.api.register_tool({
+  name = "delegate",
+  description = "asks a subagent, and a session of the plugin's own",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function(_, ctx)
+    local sub = assert(maki.agent.session(ctx, { name = "sub" }))
+    assert(sub:prompt("look around"))
+    sub:close()
+    local own = assert(maki.agent.session({ session = ctx:session_id(), name = "own" }))
+    assert(own:prompt("look around"))
+    own:close()
+    return "asked"
+  end,
+})
+"#;
+    const LEVELED: &str = "anthropic/claude-sonnet-4-6";
+    const UNLEVELED: &str = "anthropic/claude-opus-4-6";
+    const UNREACHED: &str = "anthropic/claude-haiku-4-5";
+    const LEVELED_PROVIDER: &str = "anthropic";
+    const HIGH: StoredThinking = StoredThinking::Effort {
+        level: Effort::High,
+    };
+    const MEDIUM: StoredThinking = StoredThinking::Effort {
+        level: Effort::Medium,
+    };
+    const LOW: StoredThinking = StoredThinking::Effort { level: Effort::Low };
+    const PINNED_WINDOW: u32 = 77_000;
+    const NOT_ONCE: &str = "the ledger must have each round once";
     const SPEND_MOVED: &str = "a session costs the same live, closed and opened again";
     const NOT_SEEN: &str = "the stream ended before the event the test waits for";
     const HUNG: &str = "the event the test waits for never came";
@@ -2342,6 +2398,370 @@ maki.api.register_tool({
         .await;
         assert_eq!(last_usage(&caught_up).1, live, "{SPEND_MOVED}");
         host.close(resumed).await.unwrap();
+    }
+
+    /// The thinking level a request asked for, on a model of that window.
+    type Asked = (StoredThinking, u32);
+
+    /// Answers every request at once, and keeps what the last one asked for.
+    #[derive(Clone, Default)]
+    struct Attentive(Arc<Mutex<Option<Asked>>>);
+
+    impl Attentive {
+        fn last(&self) -> Asked {
+            self.0.lock().unwrap().expect(NOT_SEEN)
+        }
+    }
+
+    impl Provider for Attentive {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            _messages: &'a [Message],
+            _system: &'a str,
+            _tools: &'a Value,
+            _event_tx: &'a UnboundedSender<ProviderEvent>,
+            opts: RequestOptions,
+            _session_id: Option<&'a SessionRef>,
+        ) -> ProviderFuture<'a, Result<StreamResponse, AgentError>> {
+            let asked = (opts.thinking.into(), model.context_window);
+            *self.0.lock().unwrap() = Some(asked);
+            Box::pin(ready(Ok(StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text { text: REPLY.into() }],
+                    ..Message::default()
+                },
+                stop_reason: Some(StopReason::EndTurn),
+                ..StreamResponse::default()
+            })))
+        }
+
+        fn list_models(&self) -> ProviderFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(ready(Ok(Vec::new())))
+        }
+    }
+
+    impl Connector for Attentive {
+        /// One model cannot be reached, so a switch to it fails.
+        fn connect<'a>(
+            &'a self,
+            model: &'a mut Model,
+            _timeouts: Timeouts,
+        ) -> ProviderFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            let connected: Result<Arc<dyn Provider>, AgentError> = match model.spec() == UNREACHED {
+                true => Err(AgentError::Config {
+                    message: REFUSED.into(),
+                }),
+                false => Ok(Arc::new(self.clone())),
+            };
+            Box::pin(ready(connected))
+        }
+    }
+
+    /// `provider.models` as a config load leaves it, for as long as this lives.
+    struct ModelSettings;
+
+    impl ModelSettings {
+        fn install(models: &[(&str, Option<StoredThinking>, Option<u32>)]) -> Self {
+            let models = models.iter().map(|&(key, thinking, context_window)| {
+                let entry = ModelDefaults {
+                    thinking,
+                    context_window,
+                };
+                (key.to_owned(), entry)
+            });
+            install_model_settings(None, models.collect());
+            Self
+        }
+    }
+
+    impl Drop for ModelSettings {
+        fn drop(&mut self) {
+            install_model_settings(None, BTreeMap::new());
+        }
+    }
+
+    /// The settings of `provider.models` for each kind of hosted client: a
+    /// session opens on its model's level and window, a switch takes those of
+    /// the model it moves to, and one that fails gives them back.
+    #[tokio::test]
+    async fn a_session_follows_the_level_and_window_its_config_names() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let _settings = ModelSettings::install(&[
+            (LEVELED, Some(HIGH), Some(PINNED_WINDOW)),
+            (UNREACHED, Some(LOW), None),
+            (LEVELED_PROVIDER, Some(MEDIUM), None),
+        ]);
+        let model = Attentive::default();
+        let host = attentive_host(&model, &state);
+        let (session, mut subscription) = opened_on(&host, &cwd, LEVELED, None).await;
+
+        assert_eq!(run_on(&host, &mut subscription, &model, FIRST).await, HIGH);
+        assert_eq!(model.last().1, PINNED_WINDOW);
+        let config = switch(&host, &mut subscription, UNLEVELED).await;
+        assert_eq!(config.thinking, Some(MEDIUM.to_string()));
+        assert_eq!(
+            run_on(&host, &mut subscription, &model, THIRD).await,
+            MEDIUM
+        );
+
+        let config = switch(&host, &mut subscription, UNREACHED).await;
+        assert_eq!(config.thinking, Some(LOW.to_string()));
+        // The run that was to connect it fails, and the session stays on the model
+        // it had.
+        send(&host, &subscription, SECOND, prompt()).await;
+        let config = announced(&mut subscription, UNLEVELED).await;
+        assert_eq!(config.thinking, Some(MEDIUM.to_string()));
+        events_until(&mut subscription, root_run_ended).await;
+        assert_eq!(
+            run_on(&host, &mut subscription, &model, FOURTH).await,
+            MEDIUM
+        );
+        host.close(session.clone()).await.unwrap();
+
+        let stored =
+            StoredSession::read_only(session_ref(&session).unwrap().id(), &host.params.storage);
+        assert!(!stored.unwrap().meta.thinking_explicit);
+    }
+
+    /// A level somebody picked beats the config, on a switch and once the
+    /// session is opened again, whether they picked it as it opened or later.
+    #[test_case(true ; "at_the_open")]
+    #[test_case(false ; "in_the_session")]
+    #[tokio::test]
+    async fn a_picked_level_outlives_a_switch_and_a_reopen(at_the_open: bool) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let _settings =
+            ModelSettings::install(&[(LEVELED, Some(HIGH), None), (UNLEVELED, Some(MEDIUM), None)]);
+        let model = Attentive::default();
+        let host = attentive_host(&model, &state);
+        let picked = at_the_open.then_some(LOW);
+        let (session, mut subscription) = opened_on(&host, &cwd, LEVELED, picked).await;
+        if !at_the_open {
+            let change = ConfigChange::Thinking {
+                thinking: Some(LOW.to_string()),
+            };
+            send(&host, &subscription, THIRD, Command::Config { change }).await;
+        }
+
+        switch(&host, &mut subscription, UNLEVELED).await;
+        assert_eq!(run_on(&host, &mut subscription, &model, FIRST).await, LOW);
+        host.close(session.clone()).await.unwrap();
+
+        let resumed = resume_id(&host, session).await;
+        let mut subscription = attach(&host, &resumed, interactive()).await;
+        // A resume starts on the model of the host.
+        switch(&host, &mut subscription, LEVELED).await;
+        assert_eq!(run_on(&host, &mut subscription, &model, SECOND).await, LOW);
+        host.close(resumed).await.unwrap();
+    }
+
+    /// `None` takes a pick back: the session follows the config again on its
+    /// model, on the next one and once it is opened again.
+    #[tokio::test]
+    async fn a_level_taken_back_follows_the_config_again() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let _settings =
+            ModelSettings::install(&[(LEVELED, Some(HIGH), None), (UNLEVELED, Some(MEDIUM), None)]);
+        let model = Attentive::default();
+        let host = attentive_host(&model, &state);
+        let is_picked = |session: &SessionId| {
+            let id = session_ref(session).unwrap().id();
+            let stored = StoredSession::read_only(id, &host.params.storage);
+            stored.unwrap().meta.thinking_explicit
+        };
+        let (session, mut subscription) = opened_on(&host, &cwd, UNLEVELED, Some(LOW)).await;
+        assert_eq!(run_on(&host, &mut subscription, &model, FIRST).await, LOW);
+        host.close(session.clone()).await.unwrap();
+        assert!(is_picked(&session));
+
+        let resumed = resume_id(&host, session).await;
+        let mut subscription = attach(&host, &resumed, interactive()).await;
+        let config = switch(&host, &mut subscription, LEVELED).await;
+        assert_eq!(config.thinking, Some(LOW.to_string()));
+        let change = ConfigChange::Thinking { thinking: None };
+        send(&host, &subscription, SECOND, Command::Config { change }).await;
+        let config = announced(&mut subscription, LEVELED).await;
+        assert_eq!(config.thinking, Some(HIGH.to_string()));
+        assert_eq!(run_on(&host, &mut subscription, &model, THIRD).await, HIGH);
+        switch(&host, &mut subscription, UNLEVELED).await;
+        assert_eq!(
+            run_on(&host, &mut subscription, &model, FOURTH).await,
+            MEDIUM
+        );
+        host.close(resumed.clone()).await.unwrap();
+        assert!(!is_picked(&resumed));
+
+        let resumed = resume_id(&host, resumed).await;
+        let mut subscription = attach(&host, &resumed, interactive()).await;
+        switch(&host, &mut subscription, LEVELED).await;
+        assert_eq!(run_on(&host, &mut subscription, &model, FIFTH).await, HIGH);
+        host.close(resumed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resume_tells_the_window_the_session_was_capped_to() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let model = Attentive::default();
+        let host = attentive_host(&model, &state);
+        let (session, mut subscription) = opened_on(&host, &cwd, LEVELED, None).await;
+        let change = ConfigChange::ContextWindow {
+            tokens: Some(PINNED_WINDOW),
+        };
+        send(&host, &subscription, FIRST, Command::Config { change }).await;
+        run_on(&host, &mut subscription, &model, SECOND).await;
+        assert_eq!(model.last().1, PINNED_WINDOW);
+        host.close(session.clone()).await.unwrap();
+
+        let resumed = resume_id(&host, session).await;
+        let mut subscription = attach(&host, &resumed, interactive()).await;
+        let told = events_until(&mut subscription, |event| {
+            matches!(event.event, SessionEvent::Usage { .. })
+        })
+        .await;
+        let window = told.last().map(|event| match &event.event {
+            SessionEvent::Usage { context_window, .. } => *context_window,
+            other => panic!("{NOT_SEEN}: {other:?}"),
+        });
+        assert_eq!(window, Some(PINNED_WINDOW));
+        host.close(resumed).await.unwrap();
+    }
+
+    fn attentive_host(model: &Attentive, state: &TempDir) -> LocalHost {
+        let stack = ScriptedStack::with_registry(model.clone(), Arc::new(ToolRegistry::new()));
+        LocalHost::new(HostParams::new(
+            Arc::new(stack),
+            StateDir::from_path(state.path().to_path_buf()),
+        ))
+    }
+
+    async fn opened_on(
+        host: &LocalHost,
+        cwd: &TempDir,
+        model: &str,
+        thinking: Option<StoredThinking>,
+    ) -> (SessionId, Subscription) {
+        let open = OpenSession::New {
+            id: None,
+            cwd: cwd.path().to_path_buf(),
+            policy: policy(),
+            config: StartConfig {
+                model: Some(model.into()),
+                thinking: thinking.map(|thinking| thinking.to_string()),
+                ..StartConfig::default()
+            },
+            mcp_servers: Vec::new(),
+        };
+        let id = host.open(open).await.unwrap().id;
+        let subscription = attach(host, &id, interactive()).await;
+        (id, subscription)
+    }
+
+    /// Runs one prompt, and says what level its request asked for.
+    async fn run_on(
+        host: &LocalHost,
+        subscription: &mut Subscription,
+        model: &Attentive,
+        key: &str,
+    ) -> StoredThinking {
+        send(host, subscription, key, prompt()).await;
+        events_until(subscription, root_run_ended).await;
+        model.last().0
+    }
+
+    /// Switches to `model`, and says what the host announced for it.
+    async fn switch(
+        host: &LocalHost,
+        subscription: &mut Subscription,
+        model: &str,
+    ) -> SessionConfig {
+        let change = ConfigChange::Model {
+            model: model.into(),
+        };
+        let key = format!("k-{model}");
+        send(host, subscription, &key, Command::Config { change }).await;
+        announced(subscription, model).await
+    }
+
+    /// The settings the host announces next with `model`.
+    async fn announced(subscription: &mut Subscription, model: &str) -> SessionConfig {
+        let seen = events_until(subscription, |event| {
+            matches!(&event.event, SessionEvent::Config { config } if config.model == model)
+        })
+        .await;
+        match seen.last().map(|event| &event.event) {
+            Some(SessionEvent::Config { config }) => config.clone(),
+            other => panic!("{NOT_SEEN}: {other:?}"),
+        }
+    }
+
+    /// Every round the session pays for has one row in its ledger, whoever ran
+    /// it, and only the round that ran adds one. A fork bills to its own.
+    #[tokio::test]
+    async fn every_round_of_a_session_is_in_its_ledger_once() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let mut script = vec![Turn::tool(DELEGATE_CALL, DELEGATE_TOOL, json!({}))];
+        script.extend((0..DELEGATE_ROUNDS + 3).map(|_| Turn::Text(REPLY)));
+        let provider = ScriptedProvider::new(script);
+        let (_plugins, host) = plugin_host(DELEGATE_SRC, provider.clone(), &state);
+        let ledger = |id: &SessionId| {
+            let id = session_ref(id).unwrap().id();
+            let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
+            rows.remove(&id).unwrap_or_default()
+        };
+        let (session, mut subscription) = detached(&host, &cwd).await;
+
+        send(&host, &subscription, FIRST, prompt()).await;
+        let ran = events_until(&mut subscription, root_run_ended).await;
+        let rows = ledger(&session);
+        assert_eq!(rows.len(), DELEGATE_ROUNDS, "{NOT_ONCE}");
+        let input = rows.iter().map(|row| row.usage.input).sum::<u64>();
+        assert_eq!(input, last_usage(&ran).1.input);
+        let folder = cwd.path().to_string_lossy();
+        assert!(rows.iter().all(|row| row.cwd == folder));
+        let spec = ScriptedProvider::model().spec();
+        assert!(rows.iter().all(|row| row.model == spec));
+
+        let compact = Command::Compact { instructions: None };
+        send(&host, &subscription, SECOND, compact).await;
+        events_until(&mut subscription, root_run_ended).await;
+        assert_eq!(ledger(&session).len(), DELEGATE_ROUNDS + 1, "{NOT_ONCE}");
+
+        host.close(session.clone()).await.unwrap();
+        let resumed = resume_id(&host, session.clone()).await;
+        assert_eq!(ledger(&session).len(), DELEGATE_ROUNDS + 1, "{NOT_ONCE}");
+        let mut subscription = attach(&host, &resumed, interactive()).await;
+        send(&host, &subscription, THIRD, prompt()).await;
+        events_until(&mut subscription, root_run_ended).await;
+        let to = at(THIRD, CursorSide::Before).unwrap();
+        send(&host, &subscription, FOURTH, Command::Rewind { to }).await;
+        next_cut(&mut subscription).await;
+
+        let fork = OpenSession::Fork {
+            source: session.clone(),
+            id: None,
+            cwd: None,
+            at: None,
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let fork = host.open(fork).await.unwrap().id;
+        assert!(ledger(&fork).is_empty(), "{NOT_ONCE}");
+        let mut subscription = attach(&host, &fork, interactive()).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        events_until(&mut subscription, root_run_ended).await;
+        assert_eq!(ledger(&fork).len(), 1, "{NOT_ONCE}");
+        assert_eq!(ledger(&session).len(), DELEGATE_ROUNDS + 2, "{NOT_ONCE}");
+        assert_eq!(provider.requests(), DELEGATE_ROUNDS + 3);
+        host.close(fork).await.unwrap();
+        host.close(session).await.unwrap();
     }
 
     fn live() -> ListFilter {

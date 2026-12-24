@@ -830,18 +830,6 @@ pub async fn start(
     (start_with_config(config), config_errors)
 }
 
-/// `start` for callers with no frame to protect, who want the tools up front.
-pub async fn start_connected(
-    cwd: &Path,
-    project_config: ProjectConfig,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    let (handle, config_errors) = start(cwd, project_config).await;
-    if let Some(handle) = &handle {
-        handle.ready().await;
-    }
-    (handle, config_errors)
-}
-
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
 /// runtime server can never swap out the credentials the user configured or
 /// revive one they disabled.

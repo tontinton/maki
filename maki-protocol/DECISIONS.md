@@ -843,6 +843,15 @@ starts before its config lands runs with the wrong one.
   (decision 6).
 - `Mode::Plan { path: None }` asks the host for a fresh plan file. A client never names a
   host path it cannot know. What the host reports always names the file.
+- **The thinking level follows the host's config** until somebody names one: the level
+  `provider.models` states for the model, then the one for its provider, then
+  `always_thinking`, then the last `/thinking` on that machine. So the `Config` that
+  announces a new model can carry a new `thinking` too, and one that takes back a model the
+  session could not connect gives the old level back. A level in a `StartConfig` or a
+  `ConfigChange::Thinking` is a choice, which stays on every later switch and, once a run
+  used it, on a `Resume`. A `ConfigChange::Thinking` that names no level takes the choice
+  back, which a `Resume` knows once a run came after it. A session that a frontend attached
+  leaves this to its frontend, which sends the level it wants as a change of its own.
 - The host passes the open to its `SessionFactory` as one `SetupRequest`, MCP servers
   included, so no factory keeps per-open state.
 
@@ -1780,7 +1789,8 @@ a tab.
   Where the filesystem has no locks it can, and the writer then leaves the session deleted and
   reports the write as failed.
 - **Files are private.** Each rewrite gives a session file mode 0600, whatever it had before. A
-  directory maki makes for it has 0700, and one that is there keeps its mode.
+  directory maki makes for it has 0700, and one that is there keeps its mode. A new usage
+  log and a new output log of `bash` start with 0600 too.
 
 ## 37. Text that types out has a style name
 

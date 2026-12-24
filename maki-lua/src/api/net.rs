@@ -68,8 +68,8 @@ const MAX_POOLED_CLIENTS: usize = 8;
 const CLIENT_IDLE_TTL: Duration = Duration::from_secs(120);
 const CLIENT_ERROR: &str = "client error";
 const INVALID_LINE_MATCH: &str = "invalid line_match";
-/// Methods whose requests carry no body at all when the caller gave none.
-const BODYLESS_METHODS: &[&str] = &["GET", "HEAD"];
+/// Reads: no body when the caller gave none, and a 301-303 keeps their method.
+const BODYLESS_METHODS: &[&str] = &[GET, "HEAD"];
 const HEADER_VALUE_SEPARATOR: &str = ", ";
 const ALLOWLIST_HINT: &str = "add it to `net.allowed_private_hosts` in your init.lua to allow it";
 const UNDECLARED_HOST_HINT: &str = "add it to `net_hosts` under `[permissions]` in plugin.toml";
@@ -484,24 +484,13 @@ async fn open_stream(
         Some(vetted) => vetted,
         None => lookup(host, port).await?,
     };
-    let stream = dial(&addrs)
+    let stream = TcpStream::connect(&addrs[..])
         .await
         .map_err(|e| format!("cannot connect to {host}:{port}: {e}"))?;
     stream
         .set_nodelay(true)
         .map_err(|e| format!("cannot set TCP_NODELAY: {e}"))?;
     Ok(stream)
-}
-
-async fn dial(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
-    let mut last_err = io::Error::from(io::ErrorKind::AddrNotAvailable);
-    for addr in addrs {
-        match TcpStream::connect(*addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
 }
 
 /// The byte stream behind a `Conn`. Both kinds are driven through their
@@ -811,16 +800,12 @@ async fn extract_request_params(
         .and_then(|o| o.get::<String>("method").ok())
         .map_or_else(|| GET.to_owned(), |method| method.to_ascii_uppercase());
 
-    let headers = if let Some(tbl) = opts.and_then(|o| o.get::<Table>("headers").ok()) {
-        let mut h = Vec::new();
-        for pair in tbl.pairs::<String, String>() {
-            let (k, v) = pair.map_err(|e| format!("invalid header: {e}"))?;
-            h.push((k, v));
-        }
-        h
-    } else {
-        Vec::new()
-    };
+    let headers = opts
+        .and_then(|o| o.get::<Table>("headers").ok())
+        .map(|tbl| tbl.pairs::<String, String>().collect::<LuaResult<Vec<_>>>())
+        .transpose()
+        .map_err(|e| format!("invalid header: {e}"))?
+        .unwrap_or_default();
 
     let body = opts
         .map(|o| o.opt::<LuaValue>("body"))
@@ -864,6 +849,12 @@ async fn extract_request_params(
     })
 }
 
+fn is_bodyless(method: &str) -> bool {
+    BODYLESS_METHODS
+        .iter()
+        .any(|bodyless| method.eq_ignore_ascii_case(bodyless))
+}
+
 fn build_request(
     client: &Client,
     url: &str,
@@ -886,10 +877,7 @@ fn build_request(
     // hyper sends no `content-length` for an empty body, whatever the method.
     // That is how every other client sends a GET or HEAD, but servers answer a
     // POST without one with a 411, so the other methods state their zero.
-    let bodyless = BODYLESS_METHODS
-        .iter()
-        .any(|bodyless| method.eq_ignore_ascii_case(bodyless));
-    if body.is_empty() && !bodyless {
+    if body.is_empty() && !is_bodyless(method) {
         header_map.insert(CONTENT_LENGTH, HeaderValue::from(0));
     }
 
@@ -907,18 +895,21 @@ fn build_request(
 async fn send_with_retries(client: &Client, params: &RequestParams) -> Result<Response, NetError> {
     let is_get = params.method.eq_ignore_ascii_case(GET);
     let (user_agent, fallback_user_agent) = params.route.user_agents();
+    let build = |user_agent: &str| {
+        build_request(
+            client,
+            &params.url,
+            user_agent,
+            &params.method,
+            &params.headers,
+            params.body.clone(),
+        )
+    };
     let mut last_err = None;
 
     'retry: {
         for attempt in 0..=params.retries {
-            let req = build_request(
-                client,
-                &params.url,
-                user_agent,
-                &params.method,
-                &params.headers,
-                params.body.clone(),
-            )?;
+            let req = build(user_agent)?;
             match client.execute(req).await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -933,14 +924,7 @@ async fn send_with_retries(client: &Client, params: &RequestParams) -> Result<Re
                         && is_get
                         && let Some(fallback_user_agent) = fallback_user_agent
                     {
-                        let req = build_request(
-                            client,
-                            &params.url,
-                            fallback_user_agent,
-                            &params.method,
-                            &params.headers,
-                            params.body.clone(),
-                        )?;
+                        let req = build(fallback_user_agent)?;
                         match client.execute(req).await {
                             Ok(resp) => break 'retry Ok(resp),
                             Err(e) => last_err = Some(e),
@@ -1247,10 +1231,8 @@ impl RequestParams {
 
         // 301, 302 and 303 turn anything that is not a read into a `GET`, the
         // way browsers and curl do it. 307 and 308 keep method and body.
-        let is_read =
-            self.method.eq_ignore_ascii_case("GET") || self.method.eq_ignore_ascii_case("HEAD");
-        if matches!(status, 301..=303) && !is_read {
-            self.method = "GET".to_string();
+        if matches!(status, 301..=303) && !is_bodyless(&self.method) {
+            self.method = GET.to_owned();
             self.body.clear();
         }
         self.url = target;

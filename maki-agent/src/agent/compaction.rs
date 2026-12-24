@@ -970,11 +970,15 @@ impl Summarizer<'_> {
                     let usage = answered.response.usage;
                     // Banked before the text is checked, because an unusable
                     // summary was still paid for.
-                    self.ledger.add(
+                    let billed = model.billed_cost(&usage, opts.fast);
+                    self.ledger.record(
+                        &model.spec(),
                         usage,
-                        model.billed_cost(&usage, opts.fast),
-                        model.list_cost(&usage, opts.fast),
+                        billed,
+                        model.subsidised_list_cost(&usage, opts.fast),
                     );
+                    self.ledger
+                        .add(usage, billed, model.list_cost(&usage, opts.fast));
                     if answered.response.message.has_tool_calls() {
                         called_tool_message = Some(answered.response.message.clone());
                     }
@@ -1595,14 +1599,17 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use arc_swap::ArcSwap;
     use maki_providers::model::FastSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
         ContentBlock, FastPricing, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
         RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
-    use maki_storage::id::SessionRef;
+    use maki_storage::id::{MakiId, SessionRef};
+    use maki_storage::usage::{UsageLog, usage_scan};
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1706,6 +1713,7 @@ mod tests {
     const NEW_RESULT: &str = "new result";
     const KEPT_TEXT: &str = "keep me";
     const REPEATED_CALL: &str = "tc_1";
+    const LEDGER_PROJECT: &str = "/home/dev/maki";
     /// These tests assert on the transcript and on gauge sizes relative to each
     /// other, so the baseline would only add noise.
     const NO_SYSTEM: &str = "";
@@ -3835,6 +3843,51 @@ mod tests {
         let totals = ledger.totals();
         assert_eq!(totals.cost, model.billed_cost(&usage, true));
         assert_eq!(totals.list_cost, model.list_cost(&usage, true));
+    }
+
+    /// A summary is billed to the session like any other round, so it reaches
+    /// the ledger under the model that wrote it.
+    #[tokio::test]
+    async fn a_compaction_round_reaches_the_session_ledger() {
+        const INPUT_TOKENS: u64 = 1_000;
+        const OUTPUT_TOKENS: u64 = 100;
+        let tmp = TempDir::new().unwrap();
+        let id = MakiId::generate();
+        let ledger = RunLedger::default().with_usage(Some(Arc::new(UsageLog::new(
+            tmp.path().to_path_buf(),
+            id,
+            Arc::new(ArcSwap::from_pointee(LEDGER_PROJECT.to_owned())),
+        ))));
+        let provider = MockProvider::new(vec![Ok(StreamResponse {
+            usage: TokenUsage {
+                input: INPUT_TOKENS,
+                output: OUTPUT_TOKENS,
+                ..Default::default()
+            },
+            ..text_response(StopReason::EndTurn)
+        })])
+        .warm();
+        let mut history = History::new(vec![Message::user(KEPT_TEXT.into())]);
+
+        let (result, _) = compact_events(
+            &provider,
+            &mut history,
+            &ledger,
+            &CancelToken::none(),
+            &bare_context(),
+            &ToolRegistry::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), DoneReason::Compact);
+
+        let rows = usage_scan(tmp.path()).unwrap();
+        let recorded = rows.get(&id).expect("the round is recorded");
+        let [row] = recorded.as_slice() else {
+            panic!("expected one row, got {}", recorded.len());
+        };
+        assert_eq!(row.model, default_model().spec());
+        assert_eq!(row.usage.input, INPUT_TOKENS);
+        assert_eq!(row.usage.output, OUTPUT_TOKENS);
     }
 
     #[tokio::test]

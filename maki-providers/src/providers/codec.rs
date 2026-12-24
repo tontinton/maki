@@ -332,7 +332,7 @@ fn serialize_dialect<S: Serializer>(
     dialect: &&'static EffortDialect<'static>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    dialect::name_of(dialect).serialize(serializer)
+    dialect.name.serialize(serializer)
 }
 
 fn deserialize_dialect<'de, D: Deserializer<'de>>(

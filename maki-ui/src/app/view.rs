@@ -20,14 +20,15 @@ use super::{App, KeyboardOwner};
 /// only this hint to say how to get out and where to stop it.
 pub(super) const NO_INPUT_TAB_HINT: &str = " esc back · ctrl+x tasks ";
 
-struct ViewLayout {
-    msg_area: Rect,
+#[derive(Debug, PartialEq)]
+pub(super) struct ViewLayout {
+    pub(super) msg_area: Rect,
     bottom_area: Rect,
-    status_area: Rect,
+    pub(super) status_area: Rect,
     queue_area: Rect,
     panel_windows: Vec<(usize, Rect)>,
-    input_area: Rect,
-    splits: SplitLayout,
+    pub(super) input_area: Rect,
+    pub(super) splits: SplitLayout,
     bottom_takeover: bool,
 }
 
@@ -132,7 +133,7 @@ impl App {
         self.keymap_reader.cursor_style()
     }
 
-    fn compute_layout(&self, area: Rect) -> ViewLayout {
+    pub(super) fn compute_layout(&self, area: Rect) -> ViewLayout {
         let prompt_open = self.prompt_open();
 
         // Carve the full-width status bar first so the split carving below only
@@ -153,6 +154,15 @@ impl App {
 
         let below_active = splits.rect(Split::Below).is_some();
         let bottom_takeover = self.form_visible() || below_active;
+        let (queue_height, panel_reqs) = if bottom_takeover {
+            (0, Vec::new())
+        } else {
+            (
+                queue_panel::height(self.active_queue_len()),
+                self.float_mgr.panel_reqs(),
+            )
+        };
+        let panel_height: u16 = panel_reqs.iter().map(|(_, h)| *h).sum();
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
         let bottom_height = if self.permission_prompt.is_open() {
             self.permission_prompt.height(inner.width).min(max_bottom)
@@ -163,31 +173,15 @@ impl App {
         } else if self.form_visible() {
             self.plan_form.height(max_bottom).min(max_bottom)
         } else if self.chat_accepts_input() {
-            let panel_h: u16 = self.float_mgr.panel_reqs().iter().map(|(_, h)| *h).sum();
-            queue_panel::height(self.active_queue_len())
-                + panel_h
-                + self.input_box.height(inner.width).min(max_bottom)
+            queue_height + panel_height + self.input_box.height(inner.width).min(max_bottom)
         } else {
-            let panel_h: u16 = self.float_mgr.panel_reqs().iter().map(|(_, h)| *h).sum();
-            if panel_h > 0 { panel_h + 1 } else { 1 }
+            panel_height + 1
         };
 
         // The `below` split lives outside `inner` (drawn by render_splits), so
         // the bottom panel only ever splits the chat region.
         let [msg_area, bottom_area] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(bottom_height)]).areas(inner);
-
-        let panel_reqs = if bottom_takeover {
-            Vec::new()
-        } else {
-            self.float_mgr.panel_reqs()
-        };
-
-        let queue_height = if bottom_takeover {
-            0
-        } else {
-            queue_panel::height(self.active_queue_len())
-        };
 
         let mut constraints = vec![Constraint::Length(queue_height)];
         for &(_, h) in &panel_reqs {
@@ -384,42 +378,32 @@ impl App {
     fn render_top_modals(
         &mut self,
         frame: &mut Frame,
-        mut overlay_rect: Rect,
+        overlay_rect: Rect,
         caret: Option<Position>,
     ) -> Rect {
         let full = frame.area();
-        let r = self.btw_modal.view(frame, full);
-        if r.width > 0 {
-            overlay_rect = r;
-        }
-        let r = self.help_modal.view(frame, full, &self.keymap_reader);
-        if r.width > 0 {
-            overlay_rect = r;
-        }
-        if self.usage_modal.is_open() {
-            let ctx = UsageModalContext {
-                total: &self.state.token_usage,
-                total_cost: self.state.cost,
-                total_list_cost: self.state.subsidised_list_cost,
-                by_model: self.state.session.usage_by_spec(),
-                model: &self.state.model,
-                fast: self.state.fast,
-                clock_format: self.ui_config.clock_format,
-            };
-            let r = self.usage_modal.view(frame, full, &ctx);
-            if r.width > 0 {
-                overlay_rect = r;
-            }
-        }
-        let r = self.float_mgr.view(frame, full, caret);
-        if r.width > 0 {
-            overlay_rect = r;
-        }
-        let r = self.alert_modal.view(frame, full);
-        if r.width > 0 {
-            overlay_rect = r;
-        }
-        overlay_rect
+        [
+            self.btw_modal.view(frame, full),
+            self.help_modal.view(frame, full, &self.keymap_reader),
+            self.usage_modal.view(
+                frame,
+                full,
+                &UsageModalContext {
+                    total: &self.state.token_usage,
+                    total_cost: self.state.cost,
+                    total_list_cost: self.state.subsidised_list_cost,
+                    by_model: self.state.session.usage_by_spec(),
+                    model: &self.state.model,
+                    fast: self.state.fast,
+                    clock_format: self.ui_config.clock_format,
+                },
+            ),
+            self.float_mgr.view(frame, full, caret),
+            self.alert_modal.view(frame, full),
+        ]
+        .into_iter()
+        .rfind(|rect| rect.width > 0)
+        .unwrap_or(overlay_rect)
     }
 
     fn render_status_bar(&mut self, frame: &mut Frame, status_area: Rect, render_chat: usize) {
@@ -541,20 +525,6 @@ impl App {
             let sel = *sel;
             self.copy_selection(frame.buffer_mut(), &sel, render_chat, thumbs);
         }
-    }
-
-    /// Layout geometry for tests: `(msg_area, bottom_area, status_area,
-    /// input_area, splits)`.
-    #[cfg(test)]
-    pub(super) fn layout_geometry(&self, area: Rect) -> (Rect, Rect, Rect, Rect, SplitLayout) {
-        let layout = self.compute_layout(area);
-        (
-            layout.msg_area,
-            layout.bottom_area,
-            layout.status_area,
-            layout.input_area,
-            layout.splits,
-        )
     }
 
     fn lua_hint_line(&self) -> Option<Line<'static>> {

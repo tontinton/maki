@@ -4178,6 +4178,7 @@ dependencies = [
 name = "maki-server"
 version = "0.8.2"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "futures",
  "maki-agent",
@@ -4199,6 +4200,7 @@ dependencies = [
 name = "maki-storage"
 version = "0.8.2"
 dependencies = [
+ "arc-swap",
  "bs58",
  "etcetera",
  "futures",

@@ -25,38 +25,41 @@ const KNOWN_PREDICATES: &[&str] = &[
     "has-parent?",
 ];
 
+const ITER_ARGS: &str = "{node}, {source}, {start_row?}, {stop_row?}, {opts?}";
+const ITER_PARAMS: &[ParamDoc] = &[
+    ParamDoc {
+        name: "{node}",
+        ty: "Node",
+        desc: "Root node to search within.",
+    },
+    ParamDoc {
+        name: "{source}",
+        ty: "string",
+        desc: "Source text the tree was parsed from.",
+    },
+    ParamDoc {
+        name: "{start_row?}",
+        ty: "integer",
+        desc: "Only match rows >= this value (0-based).",
+    },
+    ParamDoc {
+        name: "{stop_row?}",
+        ty: "integer",
+        desc: "Only match rows < this value (0-based).",
+    },
+    ParamDoc {
+        name: "{opts?}",
+        ty: "table",
+        desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
+    },
+];
+
 #[allow(non_upper_case_globals)]
 const iter_captures__doc: FnDoc = FnDoc {
     name: "iter_captures",
-    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
+    args: ITER_ARGS,
     desc: "Iterates over every capture matched by this query. Each call to the returned iterator yields `(capture_index, node, metadata, match, active)`. Use this when you care about individual captures rather than whole pattern matches.",
-    params: &[
-        ParamDoc {
-            name: "{node}",
-            ty: "Node",
-            desc: "Root node to search within.",
-        },
-        ParamDoc {
-            name: "{source}",
-            ty: "string",
-            desc: "Source text the tree was parsed from.",
-        },
-        ParamDoc {
-            name: "{start_row?}",
-            ty: "integer",
-            desc: "Only match rows >= this value (0-based).",
-        },
-        ParamDoc {
-            name: "{stop_row?}",
-            ty: "integer",
-            desc: "Only match rows < this value (0-based).",
-        },
-        ParamDoc {
-            name: "{opts?}",
-            ty: "table",
-            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
-        },
-    ],
+    params: ITER_PARAMS,
     returns: "(function) Iterator yielding (integer, Node, table, table, integer).",
     guard: None,
     value: false,
@@ -66,35 +69,9 @@ const iter_captures__doc: FnDoc = FnDoc {
 #[allow(non_upper_case_globals)]
 const iter_matches__doc: FnDoc = FnDoc {
     name: "iter_matches",
-    args: "{node}, {source}, {start_row?}, {stop_row?}, {opts?}",
+    args: ITER_ARGS,
     desc: "Iterates over every full pattern match in this query. Each call to the returned iterator yields `(pattern_index, captures, metadata, active)` where captures is a table keyed by capture index. Use this when you need all captures for a pattern together.",
-    params: &[
-        ParamDoc {
-            name: "{node}",
-            ty: "Node",
-            desc: "Root node to search within.",
-        },
-        ParamDoc {
-            name: "{source}",
-            ty: "string",
-            desc: "Source text the tree was parsed from.",
-        },
-        ParamDoc {
-            name: "{start_row?}",
-            ty: "integer",
-            desc: "Only match rows >= this value (0-based).",
-        },
-        ParamDoc {
-            name: "{stop_row?}",
-            ty: "integer",
-            desc: "Only match rows < this value (0-based).",
-        },
-        ParamDoc {
-            name: "{opts?}",
-            ty: "table",
-            desc: "`max_start_depth` (integer?) only match patterns that start at most this deep below {node}. 0 matches at {node} itself, 1 also at its children.",
-        },
-    ],
+    params: ITER_PARAMS,
     returns: "(function) Iterator yielding (integer, table, table, integer).",
     guard: None,
     value: false,

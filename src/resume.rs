@@ -425,7 +425,7 @@ fn refused(error: ApiError, host: &HostInfo, target: Option<&SessionRef>, forkin
     }
 }
 
-fn parse_id<T: FromStr<Err: Display>>(raw: &str) -> Result<T> {
+pub(crate) fn parse_id<T: FromStr<Err: Display>>(raw: &str) -> Result<T> {
     raw.parse()
         .map_err(|e| eyre!("invalid session id {raw:?}: {e}"))
 }

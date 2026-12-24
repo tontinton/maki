@@ -166,10 +166,14 @@ jobs:
         run: just lint --message-format=json | .github/scripts/stamp-used-artifacts.sh
 
   test:
-    name: Test
+    name: Test${{ matrix.os == 'macos-latest' && ' (macOS)' || '' }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     env:
       NEXTEST_PROFILE: ci
     steps:
@@ -184,7 +188,10 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: just,cargo-nextest
-      - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - if: runner.os == 'Linux'
+        run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
+      - if: runner.os == 'macOS'
+        run: brew install ripgrep
       - run: just test
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'

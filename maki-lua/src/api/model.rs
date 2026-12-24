@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::util::command::{ModelRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
-use crate::api::util::pair::{Pair, err_pair};
+use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
 const SET_ARG_ERR: &str = "expected a model spec string or an options table";
@@ -127,14 +127,10 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
 /// if m and m.subsidised_by then print(m.subsidised_by, m.pricing.input) end
 #[lua_fn]
 fn info(lua: &Lua, spec: String) -> LuaResult<Pair<Table>> {
-    match Model::from_spec(&spec) {
-        Ok(mut model) => {
-            // A provider that cannot be built here leaves the model as resolved.
-            let _ = adjust_model(&mut model, Timeouts::default());
-            Ok((Some(model_info_table(lua, &model)?), None))
-        }
-        Err(e) => Ok(err_pair(e)),
-    }
+    let mut model = try_pair!(Model::from_spec(&spec));
+    // A provider that cannot be built here leaves the model as resolved.
+    let _ = adjust_model(&mut model, Timeouts::default());
+    Ok((Some(model_info_table(lua, &model)?), None))
 }
 
 /// The model maki uses for a tier, the same one a subagent asking for that
@@ -161,18 +157,15 @@ fn info(lua: &Lua, spec: String) -> LuaResult<Pair<Table>> {
 /// if m then maki.model.set(m.spec) end
 #[lua_fn]
 async fn tier(lua: Lua, name: String, provider: Option<String>) -> LuaResult<Pair<Table>> {
-    let tier: ModelTier = match name.parse() {
-        Ok(tier) => tier,
-        Err(e) => return Ok(err_pair(e)),
+    let tier: ModelTier = try_pair!(name.parse());
+    let Some(spec) = model_registry::resolve_tier(provider.as_deref(), tier) else {
+        return Ok((None, None));
     };
-    let spec = match model_registry::resolve_tier(provider.as_deref(), tier) {
-        Some(spec) => spec,
-        None => return Ok((None, None)),
-    };
-    let model = match Model::from_spec_or_warm_catalog(&spec).await {
-        Ok(model) => model,
-        Err(e) => return Ok(err_pair(stale_tier_err(tier, &spec, e))),
-    };
+    let model = try_pair!(
+        Model::from_spec_or_warm_catalog(&spec)
+            .await
+            .map_err(|e| stale_tier_err(tier, &spec, e))
+    );
     let tbl = model_info_table(&lua, &model)?;
     tbl.set(
         "assigned",

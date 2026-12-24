@@ -64,14 +64,9 @@ pub(crate) fn fenced(text: &str) -> String {
 }
 
 pub fn tool_kind(name: &str) -> ToolKind {
-    let entry = match ToolRegistry::global().get(name) {
-        Some(e) => e,
-        None => return ToolKind::Other,
-    };
-    entry
-        .tool
-        .tool_kind()
-        .map(parse_tool_kind)
+    ToolRegistry::global()
+        .get(name)
+        .and_then(|entry| entry.tool.tool_kind().map(parse_tool_kind))
         .unwrap_or(ToolKind::Other)
 }
 
@@ -154,13 +149,10 @@ pub fn tool_call(
 }
 
 fn tool_start(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpdate {
-    let mut fields = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
-    if let Some(summary) = &call.summary {
-        fields = fields.title(summary.clone());
-    }
-    if let Some(raw) = &call.raw_input {
-        fields = fields.raw_input(raw.clone());
-    }
+    let mut fields = ToolCallUpdateFields::new()
+        .status(ToolCallStatus::InProgress)
+        .title(call.summary.clone())
+        .raw_input(call.raw_input.clone());
 
     let locations = tool_locations(&call.tool, call.raw_input.as_ref(), cwd, home);
     if !locations.is_empty() {
@@ -249,7 +241,7 @@ fn tool_locations(
     home: Option<&Path>,
 ) -> Vec<ToolCallLocation> {
     input_spot(tool, raw_input, cwd, home)
-        .map(|spot| location(spot.path, spot.line.map(|line| line - 1)))
+        .map(|spot| ToolCallLocation::new(spot.path).line(spot.line.map(|line| line - 1)))
         .into_iter()
         .collect()
 }
@@ -334,14 +326,6 @@ fn as_number(v: &serde_json::Value) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
-fn location(path: PathBuf, line: Option<u32>) -> ToolCallLocation {
-    let mut loc = ToolCallLocation::new(path);
-    if let Some(l) = line {
-        loc = loc.line(l);
-    }
-    loc
-}
-
 /// A finished call's location comes from what it wrote. File tools already
 /// reported that path at start, sometimes with a line, and an update replaces
 /// locations instead of merging them, so re-reporting would drop the line the
@@ -354,7 +338,7 @@ fn done_locations(
     home: Option<&Path>,
 ) -> Vec<ToolCallLocation> {
     written_path(call, failed, cwd, home)
-        .map(|resolved| location(resolved, None))
+        .map(ToolCallLocation::new)
         .into_iter()
         .collect()
 }
@@ -593,11 +577,10 @@ pub fn usage_update(
     cost: Option<f64>,
 ) -> SessionUpdate {
     let used = context_size.map_or_else(|| context_tokens(turn), u64::from);
-    let mut update = UsageUpdate::new(used, u64::from(context_window));
-    if let Some(cost) = cost {
-        update = update.cost(Cost::new(cost, CURRENCY));
-    }
-    SessionUpdate::UsageUpdate(update)
+    SessionUpdate::UsageUpdate(
+        UsageUpdate::new(used, u64::from(context_window))
+            .cost(cost.map(|cost| Cost::new(cost, CURRENCY))),
+    )
 }
 
 fn context_tokens(usage: &TokenUsage) -> u64 {

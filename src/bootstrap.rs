@@ -14,7 +14,7 @@ use maki_agent::CancelToken;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
-    Config, ProjectConfig, install_context_ceiling, load_env_files, load_permissions,
+    Config, ProjectConfig, install_model_settings, load_env_files, load_permissions,
 };
 use maki_lua::{
     Declared, DiscoveredPackage, InitFiles, Interaction, PackPlan, PackReport, PluginHost,
@@ -364,7 +364,10 @@ pub async fn subcommand_stack(
                 .context("invalid config")?;
             config.permissions = load_permissions(&trust.project_config);
             config.validate()?;
-            install_context_ceiling(config.context_window);
+            install_model_settings(
+                config.context_window,
+                config.provider.model_defaults.clone(),
+            );
             Ok(config)
         },
     )
@@ -508,7 +511,10 @@ fn load_config(
     config.agent.max_turns = cli.max_turns;
     config.agent.max_budget_usd = cli.max_budget_usd;
     config.validate()?;
-    install_context_ceiling(config.context_window);
+    install_model_settings(
+        config.context_window,
+        config.provider.model_defaults.clone(),
+    );
     Ok(config)
 }
 

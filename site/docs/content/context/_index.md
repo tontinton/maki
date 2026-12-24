@@ -232,11 +232,13 @@ maki -r <session-id>
 - `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
 - `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.
 
-The same window can be set in config:
+The same window can be set in config, most specific first:
 
 | Where | Effect |
 |-------|--------|
+| `context_window` under [`provider.models`](/docs/configuration/#provider-models) for a `provider/model-id` | That model's window, above a `providers.toml` row |
 | `context_window` on a model row in [`providers.toml`](/docs/providers/#providers-toml) | That model's window, above or below what the provider reports. Ollama and llama.cpp keep the number their server reports |
+| `context_window` under `provider.models` for a provider slug | Only lowers a model without a row, since a number written for one large model must not hand a smaller one a limit it cannot serve. Name the model to raise one |
 | `context_window` on a provider in `providers.toml` | Ceiling for that provider's models without a row |
 | `context_window` in [`maki.setup`](/docs/configuration/) | Ceiling for every provider that sets none |
 | `/context <tokens>` | Ceiling for this session, on top of the above |

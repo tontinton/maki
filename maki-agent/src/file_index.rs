@@ -566,14 +566,7 @@ impl FileIndex {
         walk.generation += 1;
         walk.len = paths.len();
         walk.batches = vec![paths.into_iter().map(String::into_boxed_str).collect()];
-        self.shared.corpus.store(Arc::new(Corpus {
-            batches: walk.batches.clone(),
-            len: walk.len,
-            generation: walk.generation,
-            complete,
-            crashed: false,
-            truncated: false,
-        }));
+        self.shared.corpus.store(corpus_of(&walk, complete));
     }
 
     /// Appends to what the index knows, the way a walk in progress does,
@@ -586,14 +579,7 @@ impl FileIndex {
         walk.len += paths.len();
         walk.batches
             .push(paths.into_iter().map(String::into_boxed_str).collect());
-        self.shared.corpus.store(Arc::new(Corpus {
-            batches: walk.batches.clone(),
-            len: walk.len,
-            generation: walk.generation,
-            complete,
-            crashed: false,
-            truncated: false,
-        }));
+        self.shared.corpus.store(corpus_of(&walk, complete));
     }
 
     /// Whether a corpus may be published by hand here. A real walk owns its
@@ -1155,6 +1141,17 @@ fn push(shared: &Shared, mut batch: Vec<Box<str>>) -> WalkState {
     }
 }
 
+fn corpus_of(walk: &Walk, complete: bool) -> Arc<Corpus> {
+    Arc::new(Corpus {
+        batches: walk.batches.clone(),
+        len: walk.len,
+        generation: walk.generation,
+        complete,
+        crashed: false,
+        truncated: false,
+    })
+}
+
 /// Shows what the walk has read so far, unless there is a finished list to
 /// lose by doing so.
 ///
@@ -1169,14 +1166,7 @@ fn publish_progress(shared: &Shared, walk: &Walk) {
     if shared.corpus.load().complete {
         return;
     }
-    shared.corpus.store(Arc::new(Corpus {
-        batches: walk.batches.clone(),
-        len: walk.len,
-        generation: walk.generation,
-        complete: false,
-        crashed: false,
-        truncated: false,
-    }));
+    shared.corpus.store(corpus_of(walk, false));
 }
 
 fn finish(shared: &Shared) {

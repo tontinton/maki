@@ -21,7 +21,7 @@ use super::queue::Bubble;
 use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
 use super::{App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION};
 use crate::agent::{Resync, Told};
-use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, history_to_display};
+use crate::chat::{ChatEventResult, DONE_TEXT, ERROR_TEXT, history_to_display};
 use crate::components::messages::CallFacts;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
@@ -564,14 +564,7 @@ impl App {
         if is_left && !is_plugin_session && self.moved_with(subagent).is_none() {
             return None;
         }
-        let mut chat = Chat::new(
-            self.state.session.id,
-            Some(id),
-            subagent.name.clone(),
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        chat.set_restore_channel(self.restore_event_tx.clone());
+        let mut chat = self.new_chat(Some(id), subagent.name.clone());
         chat.clock = Some(TaskClock::started_at_ms(subagent.started_at));
         let idx = self.chats.len();
         if is_plugin_session {
@@ -929,6 +922,7 @@ impl App {
             &messages,
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
+            self.ui_config.clock_format,
         );
         // The transcript shows a call without a result as done, and one still
         // to start would open a second row beside that.
@@ -1023,7 +1017,6 @@ impl App {
             ChatEventResult::Done => {
                 self.status_bar.clear_flash();
                 self.terminalize_turn(MISSING_TOOL_COMPLETION);
-                self.chat_index.clear();
                 self.status = Status::Idle;
                 if let Some(ExitOnDone { background_wait }) = self.exit_on_done {
                     self.exit_request = ExitRequest::Success;
@@ -1044,7 +1037,6 @@ impl App {
                     self.recoverable_queue = self.queue.text_messages();
                     self.queue.clear();
                 }
-                self.chat_index.clear();
                 if self.exits_on_done() {
                     self.exit_request = ExitRequest::Error;
                 }
@@ -1087,6 +1079,9 @@ mod tests {
     use super::*;
     use crate::app::Msg;
     use crate::app::queue::{QueuedMessage, SubmitOutcome};
+    use crate::chat::Chat;
+    use crate::components::tool_display::format_timestamp;
+    use jiff::Timestamp;
 
     const PROMPT: &str = "run the build";
     const NEXT_PROMPT: &str = "never mind, run the tests";
@@ -1127,6 +1122,7 @@ mod tests {
     const MAX_EDITS: usize = 40;
     /// How often a restore comes before an edit.
     const RESTORES: f64 = 0.1;
+    const CALLED_AT_MS: u64 = 1_700_003_600_000;
     const CUT_RUN_SHOWN: &str = "a run the tab stopped following still draws";
 
     fn from_run(app: &mut App, run_id: u64, event: AgentEvent) {
@@ -2363,6 +2359,34 @@ mod tests {
             assert_eq!(drawn(&mut app), whole, "after {heard}");
             assert_eq!(app.status, Status::Streaming);
         }
+    }
+
+    #[test]
+    fn a_resync_keeps_the_clock_of_each_call() {
+        let mut app = test_app();
+        let mut view = Box::<SessionView>::default();
+        view.root.transcript = vec![CommittedMessage {
+            id: MessageId(REPLY.into()),
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(CALL, SLOW_TOOL, json!({}))],
+                created_at: Some(CALLED_AT_MS),
+                ..Message::default()
+            },
+        }];
+
+        app.resync(Resync {
+            view,
+            run: None,
+            attached: false,
+            missed_end: false,
+            rewind_taken: None,
+        });
+
+        let called_at = Timestamp::from_millisecond(CALLED_AT_MS as i64).unwrap();
+        let shown = format_timestamp(called_at, app.ui_config.clock_format);
+        let row = app.main_chat().tool_message(CALL).unwrap();
+        assert_eq!(row.timestamp, Some(shown));
     }
 
     /// The host cut as asked, but the tab only learned it from the fold.

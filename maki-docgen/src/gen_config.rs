@@ -1,21 +1,41 @@
 use std::fmt::Write;
-use std::sync::Arc;
 
-use maki_agent::tools::ToolRegistry;
 use maki_config::{
-    AgentConfig, ConfigField, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, NetConfig,
-    ProviderConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig,
+    AgentConfig, ConfigField, ConfigValue, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES,
+    NetConfig, ProviderConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines,
+    UiConfig,
 };
-use maki_lua::{PluginHost, PluginOptionSpecs};
+use maki_lua::PluginOptionSpecs;
 
 use crate::gen_folder_trust::POLICY_EXAMPLE;
 use crate::gen_tools::SECTIONS as TOOL_SECTIONS;
-use crate::lua_util::in_registration_window;
+use crate::lua_util::{builtin_host, in_registration_window};
 
 const OTHER_FIELD: &str = "other";
 const OTHER_TOOLS: &str = "Every other tool, MCP tools included";
 /// Fixed so the generated docs don't depend on the build machine's OS.
 const EXAMPLE_MOUSE_SCROLL_LINES: u32 = 5;
+
+/// The two keys a `provider.models` entry takes. The table itself is a map,
+/// which `write_table` cannot describe, so the section is prose around it.
+const PROVIDER_MODEL_FIELDS: &[ConfigField] = &[
+    ConfigField {
+        name: "thinking",
+        ty: "bool | string",
+        default: ConfigValue::Str("none"),
+        min: None,
+        env: None,
+        description: "Level the session opens with: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left",
+    },
+    ConfigField {
+        name: "context_window",
+        ty: "u32",
+        default: ConfigValue::Str("none"),
+        min: None,
+        env: None,
+        description: "Window for that model in tokens. Beats a `context_window` in `providers.toml`. Under a provider key it only ever lowers, so name the model to raise one",
+    },
+];
 
 type ExtraColumn = (&'static str, fn(&ConfigField) -> String);
 
@@ -58,18 +78,63 @@ fn escape_pipes(ty: &str) -> String {
     ty.replace('|', "\\|")
 }
 
-fn lua_section_name(heading: &str) -> String {
-    heading
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string()
-}
-
-fn write_section(out: &mut String, heading: &str, fields: &[ConfigField]) {
-    let lua_name = lua_section_name(heading);
-    writeln!(out, "### `{lua_name}`\n").unwrap();
+fn write_section(out: &mut String, section: &str, fields: &[ConfigField]) {
+    writeln!(out, "### `{section}`\n").unwrap();
     write_table(out, fields);
     writeln!(out).unwrap();
+}
+
+fn write_provider_models_section(out: &mut String) {
+    writeln!(out, "### `provider.models`\n").unwrap();
+    writeln!(
+        out,
+        "A default for one model or for every model of one provider. A key is \
+         a provider slug or a qualified `provider/model-id` spec, and an exact \
+         spec wins over the slug for its provider:\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "\
+```lua
+maki.setup({{
+    provider = {{
+        models = {{
+            anthropic = {{ thinking = \"high\" }},
+            [\"anthropic/claude-opus-4-5\"] = {{ thinking = \"xhigh\", context_window = 400000 }},
+        }},
+    }},
+}})
+```
+"
+    )
+    .unwrap();
+    write_table(out, PROVIDER_MODEL_FIELDS);
+    writeln!(out).unwrap();
+    writeln!(
+        out,
+        "`thinking` sets the level a session opens with. It beats \
+         `always_thinking` and the level a previous `/thinking` left, and a \
+         `/thinking` you run in that session beats it.\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "`context_window` states the window for that model. A `providers.toml` \
+         model row beats the entry for the provider, so `/context model` keeps \
+         working beside a slug entry. Under a provider key the window only ever \
+         lowers, since a number written for one large model must not hand a \
+         smaller one a limit it cannot serve. Name the model to raise one. A \
+         session cap from `/context` lowers further still. See [window \
+         size](/docs/context/#window-size).\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "A project `init.lua` adds its own models beside the global ones, and \
+         an entry for a key both files set fills in only the fields it names.\n"
+    )
+    .unwrap();
 }
 
 fn write_plugin_options(out: &mut String, specs: &PluginOptionSpecs) {
@@ -97,9 +162,7 @@ fn write_plugin_options(out: &mut String, specs: &PluginOptionSpecs) {
 }
 
 fn collect_plugin_options() -> PluginOptionSpecs {
-    let host = in_registration_window(|| {
-        PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins")
-    });
+    let host = in_registration_window(builtin_host);
     let specs = host.plugin_options().expect("collecting plugin options");
     assert!(
         !specs.is_empty(),
@@ -208,7 +271,7 @@ fn write_theme_section(out: &mut String) {
 }
 
 fn write_net_section(out: &mut String) {
-    write_section(out, "[net]", NetConfig::FIELDS);
+    write_section(out, "net", NetConfig::FIELDS);
     writeln!(
         out,
         "`maki.net` refuses private, loopback and metadata addresses, because \
@@ -347,7 +410,7 @@ fn write_instructions_section(out: &mut String) {
 }
 
 fn write_telemetry_section(out: &mut String) {
-    write_section(out, "[telemetry]", TelemetryConfig::FIELDS);
+    write_section(out, "telemetry", TelemetryConfig::FIELDS);
     writeln!(
         out,
         "The Env column names the matching environment variable. For \
@@ -474,12 +537,13 @@ All fields are optional. Typos in field names cause an error right away.
     write_table(&mut out, TOP_LEVEL_FIELDS);
     writeln!(out).unwrap();
 
-    write_section(&mut out, "[ui]", UiConfig::FIELDS);
+    write_section(&mut out, "ui", UiConfig::FIELDS);
     write_theme_section(&mut out);
     write_tool_output_section(&mut out);
-    write_section(&mut out, "[agent]", AgentConfig::FIELDS);
-    write_section(&mut out, "[provider]", ProviderConfig::FIELDS);
-    write_section(&mut out, "[storage]", StorageConfig::FIELDS);
+    write_section(&mut out, "agent", AgentConfig::FIELDS);
+    write_section(&mut out, "provider", ProviderConfig::FIELDS);
+    write_provider_models_section(&mut out);
+    write_section(&mut out, "storage", StorageConfig::FIELDS);
     write_net_section(&mut out);
     write_trust_section(&mut out);
     write_serve_section(&mut out);

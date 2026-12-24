@@ -77,6 +77,9 @@ pub(crate) struct TabStart {
     pub(crate) model: Model,
     pub(crate) config: SessionConfig,
     pub(crate) permissions: Arc<PermissionManager>,
+    /// The project its rounds are billed in, see [`App::usage_cwd`]. Each
+    /// session has its own, as what the one before left running still bills.
+    pub(crate) usage_cwd: Arc<ArcSwap<String>>,
 }
 
 impl TabStart {
@@ -85,6 +88,7 @@ impl TabStart {
             model: app.state.catalog_model().clone(),
             config: app.session_config(),
             permissions: Arc::clone(&app.permissions),
+            usage_cwd: Arc::new(ArcSwap::from_pointee(app.state.session.cwd.clone())),
         }
     }
 }
@@ -116,6 +120,7 @@ pub(crate) struct TabSession {
     /// answers with a command, see [`HostUpdate::Ask`].
     pub(crate) answer_tx: UnboundedSender<String>,
     pub(crate) history: SharedMessages,
+    usage_cwd: Arc<ArcSwap<String>>,
     pub(crate) deps: AgentDeps,
     /// The tab's intents for the host: prompts, removals, rewinds and Esc,
     /// which is a watermark on the tab's run ids, and its settings.
@@ -160,6 +165,7 @@ impl TabSession {
         app.answer_tx = Some(self.answer_tx.clone());
         app.mailbox = Some(self.mailbox.clone());
         app.shared_history = Some(Arc::clone(&self.history));
+        app.usage_cwd = Some(Arc::clone(&self.usage_cwd));
         // What the host repaired as it opened the session is no compaction, which
         // the first checkpoint would take it for.
         AppSession::adopt_opened(&mut app.state.session, &self.history.load());
@@ -322,8 +328,7 @@ impl TabQueue {
             return;
         };
         if shown != app.session_config() {
-            app.adopt_config(&shown);
-            self.adopted_config(app.session_config());
+            self.adopted_config(app.adopt_config(&shown));
         }
     }
 }
@@ -375,6 +380,7 @@ fn attach_session(
         model,
         config,
         permissions,
+        usage_cwd,
     } = start;
     // Seeded empty because the host publishes the real snapshot
     // synchronously, before any handle escapes: a checkpoint adopting the
@@ -407,6 +413,7 @@ fn attach_session(
         runs_from,
         stop,
         cwd: env::current_dir().unwrap_or_default(),
+        usage_cwd: Arc::clone(&usage_cwd),
         title: None,
         subscriber: tui_subscriber(),
     });
@@ -440,6 +447,7 @@ fn attach_session(
         host_rx,
         answer_tx,
         history: mirror,
+        usage_cwd,
         deps,
         queue,
         teardown,
@@ -525,6 +533,8 @@ mod tests {
     };
     use maki_server::{AttachedStack, HostParams, LocalHost};
     use maki_storage::StateDir;
+    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::usage::usage_scan;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -594,6 +604,28 @@ maki.api.register_tool({
   end,
 })
 "#;
+    const DELEGATE_TOOL: &str = "delegate_probe";
+    const DELEGATE_CALL: &str = "toolu_delegate";
+    /// The call, its subagent, the session beside the chat and the answer.
+    const DELEGATE_ROUNDS: usize = 4;
+    const DELEGATE_SOURCE: &str = r#"
+maki.api.register_tool({
+  name = "delegate_probe",
+  description = "Asks a subagent, and a session of the plugin's own",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function(_, ctx)
+    local sub = assert(maki.agent.session(ctx, { name = "Sub" }))
+    assert(sub:prompt("look around"))
+    sub:close()
+    local own = assert(maki.agent.session({ session = ctx:session_id(), name = "Own" }))
+    assert(own:prompt("look around"))
+    own:close()
+    return "asked"
+  end,
+})
+"#;
+    const NOT_ONCE: &str = "the ledger must have each round once";
     const HELPER_TOOL: &str = "helper_probe";
     const HELPER_CALL: &str = "toolu_helper";
     const HELPER_ANSWER: &str = "nothing in the attic";
@@ -616,6 +648,7 @@ maki.api.register_tool({
         "a checkpoint right after attach must not see the seeded empty snapshot";
     const LOST_ID: &str = "toolu_lost_on_exit";
     const HOST_CWD: &str = "/tmp";
+    const LOADED_PROJECT: &str = "/tmp/loaded-project";
     const NOT_LEAVING: &str = "the tab forgot the session it just left";
     const NOT_LET_GO: &str = "the host still holds the session it let go of";
     const TURN_COST: f64 = 0.25;
@@ -693,6 +726,7 @@ maki.api.register_tool({
                 },
                 model,
                 permissions: Arc::clone(permissions),
+                usage_cwd: Arc::new(ArcSwap::from_pointee(HOST_CWD.to_owned())),
             };
             let connector = SlotConnector {
                 slot: Arc::clone(model_slot),
@@ -1063,6 +1097,26 @@ maki.api.register_tool({
             drive_turn(&mut handles, &reported, app.run_id, FIRST_PROMPT),
             MODEL_B
         );
+    }
+
+    /// A session loaded into a tab bills its rounds to the project it is in,
+    /// while what the session before it left running still bills to its own.
+    #[test]
+    fn a_loaded_session_reseeds_the_usage_cwd_cell() {
+        let _runtime = enter_runtime();
+        let (provider, _reported) = recorder();
+        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
+        let mut handles = spawn_on(&cell, Vec::new());
+        let left = Arc::clone(&handles.usage_cwd);
+        let mut app = test_app();
+        app.state.session_mut().set_cwd(LOADED_PROJECT.into());
+
+        handles.attach(Vec::new(), &mut app);
+
+        let shown = app.usage_cwd.as_ref().expect("the app has the cell");
+        assert!(Arc::ptr_eq(shown, &handles.usage_cwd));
+        assert_eq!(shown.load().as_str(), LOADED_PROJECT);
+        assert_eq!(left.load().as_str(), HOST_CWD);
     }
 
     /// The session connects a switch made mid-run at once, and the run
@@ -2202,6 +2256,55 @@ maki.api.register_tool({
         let history = app.apply_loaded_session(open, &test_model());
         handles.attach(history, app);
         id
+    }
+
+    /// Every round of the tab's session has one row in its ledger: its runs', its
+    /// subagents', those of a session a plugin opened beside it and its
+    /// compactions'. Opening it again adds none.
+    #[test]
+    fn every_round_of_a_tab_is_in_its_ledger_once() {
+        let mut steps = vec![Step::new(call(DELEGATE_CALL, DELEGATE_TOOL, json!({})))];
+        steps.extend((0..DELEGATE_ROUNDS + 2).map(|_| Step::new(answer(LAST_ANSWER))));
+        let mut world = World::start(ECHO_PLUGIN, DELEGATE_SOURCE, steps);
+        world.handles.stream.keep_deltas_from_the_tab();
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        world.handles.deps = AgentDeps {
+            connector: world.handles.deps.connector.clone(),
+            ..deps_on(HostParams::attached(storage))
+        };
+        let mut app = tab_of(&world);
+        let id = load_blank(&mut app, &mut world.handles);
+        let ledger = || {
+            let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
+            rows.remove(&id).unwrap_or_default()
+        };
+        let run = |app: &mut App, world: &mut World, prompt| {
+            submit(app, prompt, Vec::new());
+            let said = said_until(&mut world.handles, is_drained(app.run_id));
+            take(app, &world.handles, said, Order::InTurn);
+        };
+
+        run(&mut app, &mut world, FIRST_PROMPT);
+        let rows = ledger();
+        assert_eq!(rows.len(), DELEGATE_ROUNDS, "{NOT_ONCE}");
+        assert!(rows.iter().all(|row| row.cwd == HOST_CWD));
+        let spec = test_model().spec();
+        assert!(rows.iter().all(|row| row.model == spec));
+
+        app.queue_compact(CompactTrigger::Manual(None));
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        take(&mut app, &world.handles, said, Order::InTurn);
+        assert_eq!(ledger().len(), DELEGATE_ROUNDS + 1, "{NOT_ONCE}");
+
+        let history = app.state.session.messages().to_vec();
+        app.state.session_mut().set_cwd(LOADED_PROJECT.into());
+        world.handles.attach(history, &mut app);
+        run(&mut app, &mut world, SECOND_PROMPT);
+        let rows = ledger();
+        assert_eq!(rows.len(), DELEGATE_ROUNDS + 2, "{NOT_ONCE}");
+        let moved = rows.iter().filter(|row| row.cwd == LOADED_PROJECT);
+        assert_eq!(moved.count(), 1);
     }
 
     /// Whoever opens the session next finds it free, with the reply its end cut

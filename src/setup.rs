@@ -193,13 +193,7 @@ pub fn warn_ignored_provider_fields() {
 pub fn install_panic_log_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_owned()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "unknown panic payload".into()
-        };
+        let payload = info.payload_as_str().unwrap_or("unknown panic payload");
         let location = info.location().map(|l| l.to_string());
         tracing::error!(
             panic.payload = %payload,

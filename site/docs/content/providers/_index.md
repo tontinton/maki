@@ -415,7 +415,7 @@ Sources rank by how sure they are to describe the exact model you asked for:
 
 A curated row is checked against the provider's own pricing page, so it wins for the id it names. For a relative it loses to models.dev, because a rate nobody checked against the id you typed is only a guess.
 
-A `context_window` in `providers.toml` beats all of these. See [window size](/docs/context/#window-size).
+A `context_window` in `providers.toml`, or under [`provider.models`](/docs/configuration/#provider-models) in `maki.setup`, beats all of these. See [window size](/docs/context/#window-size).
 
 New models start at the **medium** tier until you assign one in the picker.
 

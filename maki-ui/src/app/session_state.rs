@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use maki_config::Effect;
+use maki_config::{Effect, SessionDefaults};
 use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
 use maki_storage::StateDir;
 use maki_storage::sessions::{SessionClaim, StoredEffect, StoredMode, StoredRule};
@@ -40,6 +40,12 @@ pub(crate) struct SessionState {
     pub warnings: Vec<String>,
     pub thinking: ThinkingConfig,
     pub pending_thinking: Option<ThinkingConfig>,
+    /// The user picked `thinking` here, so a model switch stops following the
+    /// `provider.models` entry for the model they move to.
+    pub thinking_explicit: bool,
+    /// What the config asks for, which a switch resolves the same way the
+    /// session opening did.
+    defaults: SessionDefaults,
     /// What we actually bill and send.
     pub fast: bool,
     /// A wish parked until discovery answers, so a `/fast` typed while the
@@ -94,7 +100,12 @@ impl SessionState {
     /// provider. Deciding again here is exactly how the app and the agent used
     /// to drift apart, so this adopts what it is handed and stays the only
     /// writer of `session.model`. Drawn, sent and stored then agree for free.
-    pub fn from_session(open: OpenSession, model: &Model, storage: &StateDir) -> Self {
+    pub fn from_session(
+        open: OpenSession,
+        model: &Model,
+        storage: &StateDir,
+        defaults: SessionDefaults,
+    ) -> Self {
         let OpenSession { mut session, claim } = open;
         session.set_model(model.spec());
         let catalog_model = model.clone();
@@ -152,6 +163,8 @@ impl SessionState {
         Self {
             thinking,
             pending_thinking,
+            defaults,
+            thinking_explicit: session.meta.thinking_explicit,
             fast,
             pending_fast,
             workflow: session.meta.workflow,
@@ -202,7 +215,39 @@ impl SessionState {
         ) = clamp(self.thinking_intent(), fast, &self.model);
     }
 
+    /// Somebody chose `level` for this session, so no config moves it any more.
+    pub fn pick_thinking(&mut self, level: ThinkingConfig) {
+        self.thinking = level.clamped(&self.model);
+        self.pending_thinking = None;
+        self.thinking_explicit = true;
+        // Seeding runs outside the app on tabs it does not own, and reads the
+        // meta, so the pick has to be there and not only in the state.
+        self.session_mut().meta.thinking_explicit = true;
+    }
+
     pub fn update_model(&mut self, model: &Model) {
+        // This also runs on a re-apply with the model the session already has,
+        // where discovery is answering, so only a real switch moves the level.
+        // A switch resolves the level the way the session opening did, so a
+        // model with no entry of its own falls back to what the config asks for
+        // instead of keeping the level of the model it came from. A level the
+        // user picked stays, and what the old model parked steps aside once
+        // something does state a level for the new one.
+        //
+        // A session saved before `provider.models` has no pick flag, so the
+        // fallback is only reached where an entry names a level for one of the
+        // two models. Otherwise a switch would move the level for a config that
+        // never named a model, which it never did before.
+        let entry_names_a_level = maki_config::model_thinking_default(&self.model.spec()).is_some()
+            || maki_config::model_thinking_default(&model.spec()).is_some();
+        if model.spec() != self.model.spec()
+            && !self.thinking_explicit
+            && entry_names_a_level
+            && let Some(level) = self.defaults.thinking_for(&model.spec())
+        {
+            self.pending_thinking = None;
+            self.thinking = level.into();
+        }
         (
             self.thinking,
             self.pending_thinking,
@@ -320,11 +365,179 @@ mod tests {
         "adopting the model the session already runs on changes no header, so the cursor must live";
     const OLD_SPEC_STAYS_ON_DISK: &str = "the model lives in the header record, which only a rewrite touches, so adopting a new one must void the append cursor";
     const APPEND_FAILED: &str = "append failed for an unrelated reason";
+    const A_SWITCH_MOVES_NO_LEVEL_WITHOUT_AN_ENTRY: &str = "a switch must not move the level when no entry names one, or a session saved before provider.models loses what the user set";
+    const A_SWITCH_WITHOUT_AN_ENTRY_FOLLS_BACK: &str = "a model with no entry of its own must fall back to the config level, not keep the level of the model it came from";
+    const SWITCH_FOLLOWS_THE_ENTRY: &str =
+        "a switch follows the entry for the model it moves to, unless the user picked the level";
+    const REAPPLY_LEAVES_THE_LEVEL: &str =
+        "a re-apply carries the model the session already has, so the level must not move";
+    const PARKED_LEVEL_STEPS_ASIDE: &str =
+        "a level parked for a model that could not hold it must not answer for the next one";
 
     fn resumed(session: AppSession, model: &Model) -> SessionState {
+        resumed_with(session, model, SessionDefaults::default())
+    }
+
+    fn resumed_with(session: AppSession, model: &Model, defaults: SessionDefaults) -> SessionState {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
-        SessionState::from_session(OpenSession::claimed(session, &storage), model, &storage)
+        SessionState::from_session(
+            OpenSession::claimed(session, &storage),
+            model,
+            &storage,
+            defaults,
+        )
+    }
+
+    /// Every model resolution reads the installed settings, so a test that
+    /// installs one has to put the empty table back.
+    struct RestoreModelSettings;
+
+    impl Drop for RestoreModelSettings {
+        fn drop(&mut self) {
+            maki_config::install_model_settings(None, std::collections::BTreeMap::new());
+        }
+    }
+
+    fn entry_for(spec: &str, level: Effort) {
+        maki_config::install_model_settings(
+            None,
+            std::collections::BTreeMap::from([(
+                spec.to_string(),
+                maki_config::ModelDefaults {
+                    thinking: Some(StoredThinking::Effort { level }),
+                    context_window: None,
+                },
+            )]),
+        );
+    }
+
+    /// A model under another id on the same provider, so a switch has a spec to
+    /// move to.
+    fn model_named(id: &str) -> Model {
+        let mut model = test_model();
+        model.id = id.into();
+        model.thinking_override = Some(ThinkingSupport::Yes);
+        model
+    }
+
+    /// A model with no entry of its own has to fall back to what the config
+    /// asks for, or a switch keeps the level of the model it came from.
+    #[test]
+    fn a_switch_to_a_model_without_an_entry_falls_back() {
+        let _restore = RestoreModelSettings;
+        entry_for("anthropic/configured", Effort::High);
+        let mut session = AppSession::new("anthropic/configured", "/tmp");
+        session.meta.thinking = Some(StoredThinking::Effort {
+            level: Effort::High,
+        });
+        let mut state = resumed_with(
+            session,
+            &model_named("configured"),
+            SessionDefaults {
+                thinking: Some(StoredThinking::Effort { level: Effort::Low }),
+                ..SessionDefaults::default()
+            },
+        );
+        state.update_model(&model_named("other"));
+        assert_eq!(
+            state.thinking,
+            ThinkingConfig::Effort(Effort::Low),
+            "{A_SWITCH_WITHOUT_AN_ENTRY_FOLLS_BACK}"
+        );
+    }
+
+    /// A switch moves the level only where `provider.models` names one. A
+    /// session saved before the table has no pick flag, so without this a
+    /// switch would move the level for a config that never named a model.
+    #[test]
+    fn a_switch_moves_no_level_when_no_entry_names_one() {
+        let _restore = RestoreModelSettings;
+        maki_config::install_model_settings(None, std::collections::BTreeMap::new());
+        let mut session = AppSession::new("anthropic/test-model", "/tmp");
+        session.meta.thinking = Some(StoredThinking::Effort {
+            level: Effort::High,
+        });
+        let mut state = resumed_with(
+            session,
+            &model_named("test-model"),
+            SessionDefaults {
+                thinking: Some(StoredThinking::Effort { level: Effort::Low }),
+                ..SessionDefaults::default()
+            },
+        );
+        state.update_model(&model_named("other"));
+        assert_eq!(
+            state.thinking,
+            ThinkingConfig::Effort(Effort::High),
+            "{A_SWITCH_MOVES_NO_LEVEL_WITHOUT_AN_ENTRY}"
+        );
+    }
+
+    /// A level the config seeded belongs to the model it names, so a switch
+    /// follows it. A level the user picked stays where they put it.
+    #[test_case(false, true ; "a_seeded_level_follows_the_switch")]
+    #[test_case(true, false ; "a_level_the_user_picked_stays")]
+    fn a_model_switch_follows_the_config_entry(explicit: bool, follows: bool) {
+        let _restore = RestoreModelSettings;
+        entry_for("anthropic/target", Effort::High);
+        let mut session = AppSession::new("test-model", "/tmp");
+        session.meta.thinking = Some(StoredThinking::Off);
+        session.meta.thinking_explicit = explicit;
+        let mut state = resumed(session, &model_named("test-model"));
+        state.update_model(&model_named("target"));
+        assert_eq!(
+            state.thinking,
+            if follows {
+                ThinkingConfig::Effort(Effort::High)
+            } else {
+                ThinkingConfig::Off
+            },
+            "{SWITCH_FOLLOWS_THE_ENTRY}"
+        );
+    }
+
+    /// A re-apply carries the model the session already has, which is what
+    /// discovery answering looks like, so the level must not move.
+    #[test]
+    fn a_reapply_with_the_same_model_leaves_the_level_alone() {
+        let _restore = RestoreModelSettings;
+        entry_for("anthropic/test-model", Effort::High);
+        let mut session = AppSession::new("test-model", "/tmp");
+        session.meta.thinking = Some(StoredThinking::Off);
+        let mut state = resumed(session, &model_named("test-model"));
+        state.update_model(&model_named("test-model"));
+        assert_eq!(
+            state.thinking,
+            ThinkingConfig::Off,
+            "{REAPPLY_LEAVES_THE_LEVEL}"
+        );
+    }
+
+    /// What the old model parked was held back because it could not hold it, so
+    /// an entry for the model it moves to beats it.
+    #[test]
+    fn an_entry_beats_the_level_parked_for_the_old_model() {
+        let _restore = RestoreModelSettings;
+        entry_for("anthropic/target", Effort::Medium);
+        let mut session = AppSession::new("test-model", "/tmp");
+        session.meta.thinking = Some(StoredThinking::Effort {
+            level: Effort::High,
+        });
+        let mut blind = test_model();
+        blind.thinking_override = Some(ThinkingSupport::No);
+        let mut state = resumed(session, &blind);
+        assert_eq!(
+            state.pending_thinking,
+            Some(ThinkingConfig::Effort(Effort::High)),
+            "{PARKED_LEVEL_STEPS_ASIDE}"
+        );
+        state.update_model(&model_named("target"));
+        assert_eq!(
+            state.thinking,
+            ThinkingConfig::Effort(Effort::Medium),
+            "{PARKED_LEVEL_STEPS_ASIDE}"
+        );
     }
 
     /// An old session: counters, no per-model breakdown.
@@ -459,6 +672,7 @@ mod tests {
             OpenSession::claimed(session, &storage),
             &test_model(),
             &storage,
+            SessionDefaults::default(),
         );
         assert_eq!(state.mode, Mode::Plan);
         assert!(state.plan.path().is_some(), "plan path should be allocated");
@@ -474,6 +688,7 @@ mod tests {
             OpenSession::claimed(session, &storage),
             &test_model(),
             &storage,
+            SessionDefaults::default(),
         );
         assert_eq!(state.mode, Mode::Plan);
         let path = state.plan.path().expect("plan path should be allocated");
@@ -496,6 +711,7 @@ mod tests {
             OpenSession::claimed(session, &storage),
             &test_model(),
             &storage,
+            SessionDefaults::default(),
         );
         assert_eq!(state.mode, Mode::Plan);
         assert_eq!(state.plan.path(), Some(plan_file.as_path()));
@@ -513,6 +729,7 @@ mod tests {
             OpenSession::claimed(session, &storage),
             &resolved,
             &storage,
+            SessionDefaults::default(),
         );
 
         assert_eq!(state.model.spec(), resolved.spec());
@@ -528,6 +745,7 @@ mod tests {
             OpenSession::claimed(session, &storage),
             &test_model(),
             &storage,
+            SessionDefaults::default(),
         );
         assert_eq!(state.mode, Mode::Build);
         assert!(state.plan.path().is_none());
@@ -583,6 +801,7 @@ mod tests {
     #[test_case(StoredThinking::Effort { level: Effort::High }, ThinkingSupport::No => ThinkingConfig::Off ; "unsupported_silences_effort")]
     #[test_case(StoredThinking::Adaptive, ThinkingSupport::Yes => ThinkingConfig::Adaptive ; "supported_preserves_adaptive")]
     #[test_case(StoredThinking::Effort { level: Effort::High }, ThinkingSupport::Yes => ThinkingConfig::Effort(Effort::High) ; "supported_preserves_effort")]
+    #[test_case(StoredThinking::Budget { tokens: 4096 }, ThinkingSupport::Yes => ThinkingConfig::Budget(4096) ; "supported_preserves_budget")]
     fn resume_clamps_stored_thinking_to_the_adopted_model(
         stored: StoredThinking,
         support: ThinkingSupport,
@@ -662,6 +881,7 @@ mod tests {
             },
             &model,
             &storage,
+            SessionDefaults::default(),
         );
 
         match log.append(&claim, &state.session) {

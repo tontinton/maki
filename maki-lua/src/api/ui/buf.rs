@@ -60,9 +60,8 @@ pub fn buf_id(buf: &Arc<SharedBuf>) -> BufId {
 
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
+#[derive(Default)]
 pub(crate) struct BufferStore {
-    buffers: HashMap<u32, Arc<SharedBuf>>,
-    next_id: u32,
     live_buf: Option<Arc<SharedBuf>>,
     slots: Vec<HandlerSlot>,
 }
@@ -100,46 +99,12 @@ fn track_slot(lua: &Lua, slot: HandlerSlot) {
 }
 
 impl BufferStore {
-    pub fn new() -> Self {
-        Self {
-            buffers: HashMap::new(),
-            next_id: 1,
-            live_buf: None,
-            slots: Vec::new(),
-        }
-    }
-
-    pub fn create(&mut self) -> BufHandle {
-        let buf = Arc::new(SharedBuf::new());
-        let id = self.next_id;
-        self.next_id += 1;
-        self.buffers.insert(id, Arc::clone(&buf));
-        BufHandle { id, buf }
-    }
-
     pub fn create_live(&mut self) -> BufHandle {
-        let handle = self.create();
+        let handle = BufHandle::scratch();
         if self.live_buf.is_none() {
             self.live_buf = Some(Arc::clone(&handle.buf));
         }
         handle
-    }
-
-    #[cfg(test)]
-    pub fn append_line(&mut self, id: u32, line: SnapshotLine) {
-        if let Some(buf) = self.buffers.get(&id) {
-            buf.append(line);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn len(&self, id: u32) -> usize {
-        self.buffers.get(&id).map_or(0, |b| b.len())
-    }
-
-    #[cfg(test)]
-    pub fn take(&mut self, id: u32) -> Option<maki_agent::BufferSnapshot> {
-        self.buffers.remove(&id).map(|b| b.take())
     }
 
     pub fn track(&mut self, slot: HandlerSlot) {
@@ -150,7 +115,6 @@ impl BufferStore {
         for slot in self.slots.drain(..) {
             slot.clear();
         }
-        self.buffers.clear();
         self.live_buf = None;
     }
 
@@ -164,21 +128,21 @@ impl BufferStore {
 /// `on_live_buf`) routes clicks to the one handler the owner registered.
 #[derive(Clone)]
 pub(crate) struct BufHandle {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub id: u32,
     pub buf: Arc<SharedBuf>,
 }
 
 impl BufHandle {
+    pub(crate) fn scratch() -> Self {
+        Self {
+            buf: Arc::new(SharedBuf::new()),
+        }
+    }
+
     /// Wraps a buf owned by another task, e.g. a child tool's live buf
     /// delivered through `on_live_buf`. Clicks still reach the owner's
     /// handler.
     pub(crate) fn foreign(buf: Arc<SharedBuf>) -> Self {
-        Self { id: 0, buf }
-    }
-
-    pub(crate) fn click_fn(&self) -> Option<ClickHandlers> {
-        click_fn(&self.buf)
+        Self { buf }
     }
 
     fn set_click(&self, f: Function) {
@@ -286,12 +250,7 @@ fn line(_lua: &Lua, this: &BufHandle, line: LuaValue) -> LuaResult<()> {
 /// })
 #[lua_fn]
 fn lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
-    let mut parsed = Vec::with_capacity(lines.raw_len());
-    for i in 1..=lines.raw_len() {
-        let val: LuaValue = lines.raw_get(i)?;
-        parsed.push(parse_line(&val)?);
-    }
-    for l in parsed {
+    for l in parse_lines(&lines)? {
         this.buf.append(l);
     }
     Ok(())
@@ -330,11 +289,7 @@ fn lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
 /// buf:set_lines({ "cargo test", "──────", "running 3 tests" }, { head = 1 })
 #[lua_fn]
 fn set_lines(_lua: &Lua, this: &BufHandle, lines: Table, opts: Option<Table>) -> LuaResult<()> {
-    let mut parsed = Vec::with_capacity(lines.raw_len());
-    for i in 1..=lines.raw_len() {
-        let val: LuaValue = lines.raw_get(i)?;
-        parsed.push(parse_line(&val)?);
-    }
+    let parsed = parse_lines(&lines)?;
     let head = match opts {
         Some(opts) => opts.opt::<usize>("head")?.unwrap_or(0),
         None => 0,
@@ -444,7 +399,7 @@ async fn click(_lua: Lua, this: mlua::UserDataRef<BufHandle>, ev: LuaValue) -> L
     // Extract the handler before the await: holding the UserDataRef
     // across it would block the handler's own calls back into this buf
     // (mlua `send` borrows are exclusive).
-    let f = this.click_fn();
+    let f = click_fn(&this.buf);
     drop(this);
     match f {
         Some(f) => f.call(ev).await,
@@ -604,6 +559,12 @@ fn layout_to_lua(lua: &Lua, layout: &LineLayout) -> LuaResult<Table> {
     Ok(tbl)
 }
 
+fn parse_lines(lines: &Table) -> LuaResult<Vec<SnapshotLine>> {
+    (1..=lines.raw_len())
+        .map(|i| parse_line(&lines.raw_get::<LuaValue>(i)?))
+        .collect()
+}
+
 fn parse_span(val: &LuaValue) -> LuaResult<SnapshotSpan> {
     let LuaValue::Table(t) = val else {
         return Err(mlua::Error::runtime("span must be a table {text, style?}"));
@@ -725,26 +686,6 @@ mod tests {
     const DISPLAY_TEXT: &str = "caf\u{fffd}";
 
     #[test]
-    fn take_removes_buffer_from_store() {
-        let mut store = BufferStore::new();
-        let id = store.create().id;
-        store.append_line(
-            id,
-            SnapshotLine {
-                spans: vec![SnapshotSpan {
-                    text: "hello".into(),
-                    style: SpanStyle::Default,
-                }],
-                layout: None,
-            },
-        );
-        let snap = store.take(id);
-        assert!(snap.is_some());
-        assert_eq!(snap.unwrap().lines.len(), 1);
-        assert!(store.take(id).is_none());
-    }
-
-    #[test]
     fn every_handle_of_one_buffer_names_it_alike() {
         let buf = Arc::new(SharedBuf::new());
         let (first, second) = (
@@ -755,40 +696,6 @@ mod tests {
 
         assert_eq!(buf_id(&first.buf), buf_id(&second.buf));
         assert_ne!(buf_id(&first.buf), buf_id(&other.buf));
-    }
-
-    #[test]
-    fn take_nonexistent_id_returns_none() {
-        let mut store = BufferStore::new();
-        assert!(store.take(999).is_none());
-    }
-
-    #[test]
-    fn append_to_nonexistent_id_is_noop() {
-        let mut store = BufferStore::new();
-        store.append_line(42, SnapshotLine::default());
-        assert_eq!(store.len(42), 0);
-    }
-
-    #[test]
-    fn clear_frees_all_buffers() {
-        let mut store = BufferStore::new();
-        let a = store.create().id;
-        let b = store.create().id;
-        store.append_line(a, SnapshotLine::default());
-        store.append_line(b, SnapshotLine::default());
-        store.clear();
-        assert!(store.take(a).is_none());
-        assert!(store.take(b).is_none());
-    }
-
-    #[test]
-    fn clear_does_not_reset_next_id() {
-        let mut store = BufferStore::new();
-        store.create();
-        store.create();
-        store.clear();
-        assert_eq!(store.create().id, 3);
     }
 
     #[test_case("#ff0000", Some((255, 0, 0))   ; "red")]
@@ -807,7 +714,7 @@ mod tests {
 
     fn test_lua() -> mlua::Lua {
         let lua = mlua::Lua::new();
-        lua.set_app_data(BufferStore::new());
+        lua.set_app_data(BufferStore::default());
         lua
     }
 
@@ -930,12 +837,7 @@ mod tests {
     #[test]
     fn buf_handle_line_and_len_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = BufHandle::scratch();
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -947,18 +849,12 @@ mod tests {
 
         let len: usize = lua.load("return buf:len()").eval().unwrap();
         assert_eq!(len, 2);
-
-        let store = lua.app_data_ref::<BufferStore>().unwrap();
-        assert_eq!(store.len(id), 2);
     }
 
     #[test]
     fn buf_handle_lines_adds_multiple() {
         let lua = test_lua();
-        let handle = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            store.create()
-        };
+        let handle = BufHandle::scratch();
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -971,12 +867,8 @@ mod tests {
     #[test]
     fn buf_handle_line_with_inline_style_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = BufHandle::scratch();
+        let buf = Arc::clone(&handle.buf);
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -985,8 +877,7 @@ mod tests {
             .exec()
             .unwrap();
 
-        let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-        let snap = store.take(id).unwrap();
+        let snap = buf.take();
         assert_eq!(snap.lines.len(), 1);
         assert_eq!(snap.lines[0].spans[0].text, "ERROR");
         match &snap.lines[0].spans[0].style {
@@ -999,21 +890,11 @@ mod tests {
     }
 
     #[test]
-    fn create_live_and_take() {
-        let mut store = BufferStore::new();
-        let handle = store.create_live();
-        let id = handle.id;
-        store.append_line(id, SnapshotLine::default());
-        assert!(store.take(id).is_some());
-        assert!(store.take(id).is_none());
-    }
-
-    #[test]
     fn create_live_second_call_does_not_overwrite_first() {
-        let mut store = BufferStore::new();
+        let mut store = BufferStore::default();
         let handle1 = store.create_live();
         let handle2 = store.create_live();
-        assert_ne!(handle1.id, handle2.id);
+        assert!(!Arc::ptr_eq(&handle1.buf, &handle2.buf));
         handle1.buf.append(SnapshotLine::default());
         let live = store.live_buf().unwrap();
         assert_eq!(live.len(), 1);
@@ -1021,7 +902,7 @@ mod tests {
 
     #[test]
     fn clear_resets_live_buf() {
-        let mut store = BufferStore::new();
+        let mut store = BufferStore::default();
         store.create_live();
         assert!(store.live_buf().is_some());
         store.clear();
@@ -1030,7 +911,7 @@ mod tests {
 
     #[test]
     fn live_buf_reflects_writes_through_handle() {
-        let mut store = BufferStore::new();
+        let mut store = BufferStore::default();
         let handle = store.create_live();
         handle.buf.append(SnapshotLine {
             spans: vec![SnapshotSpan {
@@ -1039,7 +920,6 @@ mod tests {
             }],
             layout: None,
         });
-        assert_eq!(store.len(handle.id), 1);
         assert_eq!(store.live_buf().unwrap().len(), 1);
     }
 
@@ -1047,7 +927,7 @@ mod tests {
     #[test_case(r#"buf:set_lines({ "cmd" }, { head = 1 }) buf:set_lines({ "out" })"#, 0 ; "cleared_by_a_redraw_without_it")]
     fn set_lines_head_names_the_leading_lines(script: &str, head: usize) {
         let lua = test_lua();
-        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let handle = BufHandle::scratch();
         let buf = Arc::clone(&handle.buf);
         lua.globals()
             .set("buf", lua.create_userdata(handle).unwrap())
@@ -1061,10 +941,7 @@ mod tests {
     #[test]
     fn set_lines_replaces_content() {
         let lua = test_lua();
-        let handle = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            store.create()
-        };
+        let handle = BufHandle::scratch();
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
 
@@ -1174,10 +1051,7 @@ mod tests {
     }
 
     fn set_buf_global(lua: &mlua::Lua) {
-        let handle = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            store.create()
-        };
+        let handle = BufHandle::scratch();
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
     }
@@ -1191,19 +1065,17 @@ mod tests {
             let ud: mlua::AnyUserData = lua.globals().get("buf").unwrap();
             ud.borrow::<BufHandle>().unwrap().clone()
         };
-        assert!(handle.click_fn().is_none());
+        assert!(click_fn(&handle.buf).is_none());
 
         lua.load(r#"buf:on("click", function() return 1 end)"#)
             .exec()
             .unwrap();
-        let first = handle.click_fn().expect("handler stored in handle slot");
+        let first = click_fn(&handle.buf).expect("handler stored in handle slot");
 
         lua.load(r#"buf:on("click", function() return 2 end)"#)
             .exec()
             .unwrap();
-        let second = handle
-            .click_fn()
-            .expect("second on() replaces, not removes");
+        let second = click_fn(&handle.buf).expect("second on() replaces, not removes");
         assert_ne!(
             first.custom.unwrap().call::<i64>(()).unwrap(),
             second.custom.unwrap().call::<i64>(()).unwrap()
@@ -1248,7 +1120,7 @@ mod tests {
             .exec_async()
             .await
             .unwrap();
-        assert!(handle.click_fn().is_some());
+        assert!(click_fn(&handle.buf).is_some());
     }
 
     #[tokio::test]

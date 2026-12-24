@@ -93,6 +93,7 @@ maki.api.register_tool({
 "#;
 
 const MOVER_SRC: &str = r#"
+local parked
 maki.api.register_tool({
   name = "self_mover",
   description = "moves itself to the background",
@@ -116,7 +117,7 @@ maki.api.register_tool({
       return "mover moved"
     end)
     ctx:set_deadline(0, { expire = "background" })
-    maki.async.await(1, function() end)
+    maki.async.await(1, function(resume) parked = resume end)
   end,
 })
 "#;

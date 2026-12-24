@@ -1,10 +1,12 @@
 //! `maki -p`: one prompt, one answer, in every output format.
 
-use serde_json::json;
+use std::fs;
+
+use serde_json::{Value, json};
 use test_case::test_case;
 
 use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas, WRITE_TOOL};
-use crate::scripted_provider::{ScriptedProvider, Turn};
+use crate::scripted_provider::{INPUT_TOKENS, ScriptedProvider, Turn};
 
 const PROMPT: &str = "Create hello.txt, then run echo hi";
 const FILE_NAME: &str = "hello.txt";
@@ -13,6 +15,12 @@ const COMMAND: &str = "echo hi";
 const ANSWER: &str = "Created hello.txt. Running echo was denied.";
 const PROVIDER_FAILURE: &str = "golden: the provider refused the request";
 const PRINT_FLAG: &str = "-p";
+const INIT_FILE: &str = ".config/maki/init.lua";
+const SESSIONS_DIR: &str = ".local/state/maki/sessions";
+const TASK_TOOL: &str = "task";
+const TIER_INPUT: &str = "model_tier";
+/// The call of the subagent, its answer and the run's own.
+const DELEGATED_ROUNDS: usize = 3;
 const MODEL_FLAG: &str = "-m";
 
 /// A write inside the project, allowed by default, then a command, which an
@@ -58,4 +66,57 @@ fn print_mode(
         format!("print_{name}"),
         sandbox.golden(&provider, run, schemas)
     );
+}
+
+/// What `init.lua` says of a model reaches the run and its subagent, and
+/// `maki usage` counts each round of both once.
+#[test]
+fn a_configured_run_and_its_subagent_are_in_the_usage_report() {
+    let sandbox = Sandbox::new();
+    let init = sandbox.home().join(INIT_FILE);
+    fs::create_dir_all(init.parent().unwrap()).unwrap();
+    let setup = format!(
+        "maki.setup({{ provider = {{ models = {{ [\"{MODEL}\"] = {{ thinking = \"high\" }} }} }}, \
+         plugins = {{ task = {{ allow_model_tier = false }} }} }})"
+    );
+    fs::write(init, setup).unwrap();
+    let task = json!({"description": FILE_NAME, "prompt": PROMPT});
+    let provider = ScriptedProvider::start(vec![
+        Turn::tool("toolu_task", TASK_TOOL, task),
+        Turn::Text(ANSWER),
+        Turn::Text(ANSWER),
+    ]);
+    let mut command = sandbox.command(&provider);
+    command.args([PRINT_FLAG, MODEL_FLAG, MODEL, PROMPT]);
+
+    let run = Peer::spawn(command).finish();
+
+    assert_eq!(run.exit_code(), Some(0), "{}", run.stderr());
+    let requests = provider.requests();
+    assert_eq!(requests.len(), DELEGATED_ROUNDS);
+    let thinks = |request: &Value| request["thinking"]["type"] == "enabled";
+    assert!(requests.iter().all(thinks), "{:#}", requests[0]["thinking"]);
+    let tools = requests[0]["tools"].as_array().unwrap();
+    let task = tools.iter().find(|tool| tool["name"] == TASK_TOOL).unwrap();
+    let inputs = task["input_schema"]["properties"].as_object().unwrap();
+    assert!(!inputs.contains_key(TIER_INPUT));
+
+    let input = || {
+        let mut command = sandbox.command(&provider);
+        command.args(["usage", "--json"]);
+        let report = Peer::spawn(command).finish();
+        let report = report.received().next().unwrap();
+        report["subtotals"][0]["input"].as_u64()
+    };
+    let billed = DELEGATED_ROUNDS as u64 * INPUT_TOKENS;
+    assert_eq!(input(), Some(billed));
+    // A session that is gone leaves only its ledger.
+    let sessions = sandbox.home().join(SESSIONS_DIR);
+    for entry in fs::read_dir(sessions).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    assert_eq!(input(), Some(billed));
 }

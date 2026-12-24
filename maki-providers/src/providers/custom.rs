@@ -483,13 +483,34 @@ async fn probe(
     def: &ProviderDef,
     provider: Result<Box<dyn Provider>, AgentError>,
 ) -> Result<Vec<String>, AgentError> {
-    let mut models = provider?.list_models().await?;
-    overlay_declared_tiers(def, &mut models);
-    model_registry::set_known_models(slug, models.clone());
+    let models = remember_listing(slug, def, provider?.as_ref()).await?;
     Ok(models
         .into_iter()
         .map(|m| format!("{slug}/{}", m.id))
         .collect())
+}
+
+/// A headless session never runs [`discover_models`], so it asks here for the
+/// one entry it talks to. Only an entry with `discover_models` is listed, like
+/// at startup.
+pub(crate) async fn discover_entry(slug: &str, provider: &dyn Provider) -> Result<(), AgentError> {
+    let owned = slug.to_owned();
+    let def = blocking(move || ProvidersConfig::load_or_default().providers.remove(&owned)).await;
+    match def.filter(|def| def.discover_models && def.protocol.is_some()) {
+        Some(def) => remember_listing(slug, &def, provider).await.map(drop),
+        None => Ok(()),
+    }
+}
+
+async fn remember_listing(
+    slug: &str,
+    def: &ProviderDef,
+    provider: &dyn Provider,
+) -> Result<Vec<ModelInfo>, AgentError> {
+    let mut models = provider.list_models().await?;
+    overlay_declared_tiers(def, &mut models);
+    model_registry::set_known_models(slug, models.clone());
+    Ok(models)
 }
 
 /// Discovery via the openai compat layer never reports tiers, so stored models

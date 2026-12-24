@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::Arc;
 
+use maki_agent::session::tool_use_ids;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{
     AgentEvent, Envelope, RunOrigin, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
@@ -359,7 +360,7 @@ impl App {
             } => self.state.session_mut().set_subagent_messages(
                 tool_use_id.clone(),
                 messages.clone(),
-                |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+                tool_use_ids,
             ),
             AgentEvent::ToolDone(done) => self
                 .state

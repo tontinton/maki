@@ -111,6 +111,9 @@ struct Record {
     writer: Weak<StorageWriter>,
     /// What the transcript last measured.
     context_size: u32,
+    /// Somebody picked the session's thinking level, so it does not follow the
+    /// config any more.
+    is_thinking_picked: bool,
     /// The run that started last, until the transcript hears of it: one that
     /// never got going leaves the session on what the last one ran under.
     starting: Option<Started>,
@@ -173,6 +176,8 @@ struct Started {
     config: SessionConfig,
     /// It is no compaction, which keeps the settings of the prompt before it.
     is_turn: bool,
+    /// Somebody picked the thinking level in `config`.
+    is_thinking_picked: bool,
 }
 
 /// How far along the session was when the writer last got it.
@@ -226,6 +231,7 @@ impl Recorder {
             heard: RunTotals::default(),
             writer,
             context_size: session.meta.context_size,
+            is_thinking_picked: session.meta.thinking_explicit,
             starting: None,
             ran: None,
             unborn: is_new && keep == Keep::Headless,
@@ -276,6 +282,12 @@ impl Recorder {
     /// The host announced a subagent, or something new of one.
     pub fn keep_subagent(&self, subagent: &Subagent, told: &SessionView) {
         self.with(|record| record.keep_subagent(subagent, told));
+    }
+
+    /// Whether somebody picked the thinking level, which the next run stores
+    /// with it.
+    pub fn pick_thinking(&self, is_picked: bool) {
+        self.with(|record| record.is_thinking_picked = is_picked);
     }
 
     /// A run took `items` off the queue. They count as queued until the
@@ -399,6 +411,7 @@ impl Record {
                 self.starting = told.config.clone().map(|config| Started {
                     config,
                     is_turn: origin.is_turn(),
+                    is_thinking_picked: self.is_thinking_picked,
                 });
             }
             AgentEvent::HistoryAppended { message } => {
@@ -547,6 +560,7 @@ impl Record {
             Keep::Tab => told.config.clone().map(|config| Started {
                 config,
                 is_turn: true,
+                is_thinking_picked: self.is_thinking_picked,
             }),
             Keep::Headless => self.ran.take(),
         };
@@ -560,13 +574,15 @@ impl Record {
             },
             ..self.session.meta.clone()
         };
-        if let Some(Started { config, is_turn }) = ran {
+        if let Some(ran) = ran {
+            let config = &ran.config;
             meta.context_window = config.context_window;
-            if is_turn {
-                settle_config(&mut meta, &config);
+            if ran.is_turn {
+                settle_config(&mut meta, config);
+                meta.thinking_explicit = ran.is_thinking_picked;
             }
             if self.session.model != config.model {
-                self.edit().set_model(config.model);
+                self.edit().set_model(config.model.clone());
             }
         }
         if self.keep == Keep::Tab {

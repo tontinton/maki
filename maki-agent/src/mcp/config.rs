@@ -53,10 +53,6 @@ impl McpConfigErrors {
         }
     }
 
-    fn add_error(&mut self, e: McpConfigError) {
-        self.errors.push(e);
-    }
-
     pub fn is_empty(&self) -> bool {
         self.errors.is_empty()
     }
@@ -258,37 +254,6 @@ impl McpConfig {
     pub fn is_empty(&self) -> bool {
         self.mcp.is_empty()
     }
-
-    pub fn preliminary_infos(&self, disabled: &[String]) -> Vec<McpServerInfo> {
-        self.mcp
-            .iter()
-            .map(|(name, raw)| {
-                let status = if !raw.enabled || disabled.contains(name) {
-                    McpServerStatus::Disabled
-                } else {
-                    McpServerStatus::Connecting
-                };
-                McpServerInfo {
-                    name: name.clone(),
-                    transport_kind: transport_kind(&raw.transport),
-                    tool_count: 0,
-                    prompt_count: 0,
-                    status,
-                    config_path: self.origins.get(name).cloned().unwrap_or_default(),
-                    url: match &raw.transport {
-                        RawTransport::Http(h) => Some(h.url.clone()),
-                        _ => None,
-                    },
-                    oauth: match &raw.transport {
-                        RawTransport::Http(h) => h.oauth.clone(),
-                        _ => None,
-                    },
-                    // The raw path is not resolved yet, and OAuth only starts from published infos.
-                    ca_file: None,
-                }
-            })
-            .collect()
-    }
 }
 
 fn unset_var(server: &str, field: &str, var: &str) -> McpError {
@@ -431,7 +396,7 @@ fn merge_config(merged: &mut McpConfig, errors: &mut McpConfigErrors, path: &Pat
             merged.defer_tools = cfg.defer_tools.or(merged.defer_tools);
             merged.mcp.extend(cfg.mcp);
         }
-        Err(e) => errors.add_error(e),
+        Err(e) => errors.errors.push(e),
     }
 }
 
@@ -918,29 +883,6 @@ enabled = true
         assert_eq!(doc["mcp"]["srv"]["enabled"].as_bool(), Some(false));
         assert!(doc["mcp"]["srv"]["command"].is_array());
         assert_eq!(doc["mcp"]["srv"]["timeout"].as_integer(), Some(5000));
-    }
-
-    #[test]
-    fn preliminary_infos_statuses() {
-        let mut off = stdio_raw(&["echo"]);
-        off.enabled = false;
-        let config = McpConfig {
-            mcp: [
-                ("enabled".into(), stdio_raw(&["echo"])),
-                ("disabled-config".into(), off),
-                ("disabled-runtime".into(), stdio_raw(&["echo"])),
-            ]
-            .into(),
-            origins: [("enabled".into(), PathBuf::from("/test.toml"))].into(),
-            ..Default::default()
-        };
-        let mut infos = config.preliminary_infos(&["disabled-runtime".into()]);
-        infos.sort_by(|a, b| a.name.cmp(&b.name));
-        assert_eq!(infos.len(), 3);
-        assert_eq!(infos[0].status, McpServerStatus::Disabled);
-        assert_eq!(infos[1].status, McpServerStatus::Disabled);
-        assert_eq!(infos[2].status, McpServerStatus::Connecting);
-        assert_eq!(infos[2].config_path, PathBuf::from("/test.toml"));
     }
 
     #[test_case("defer_tools = 7\n", Some(7) ; "project_overrides_global")]

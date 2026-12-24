@@ -306,7 +306,8 @@ impl Router {
     }
 
     /// The folder of the worker that runs session `sid`, if one does.
-    pub fn session_folder(&self, sid: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    fn session_folder(&self, sid: &str) -> Option<PathBuf> {
         let state = lock(&self.shared.state);
         let Route::Live(worker) = state.sessions.get(sid)?.route else {
             return None;

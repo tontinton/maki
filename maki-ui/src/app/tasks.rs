@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maki_agent::SessionMailbox;
+use maki_agent::session::tool_use_ids;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
@@ -431,14 +432,7 @@ impl App {
             .filter(|line| !line.is_empty())
             .unwrap_or(&call.tool)
             .to_owned();
-        let mut chat = Chat::new(
-            self.state.session.id,
-            Some(id),
-            name,
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        chat.set_restore_channel(self.restore_event_tx.clone());
+        let mut chat = self.new_chat(Some(id), name);
         chat.plugin = Some(tool_owner(&Arc::from(call.tool.as_str())));
         chat.backs_moved_call = true;
         chat.called_in = child.cloned();
@@ -889,11 +883,7 @@ impl App {
         }
 
         self.remove_chat_at(pos);
-        self.state.session_mut().remove_subagent(id, |m| {
-            m.tool_uses()
-                .map(|(tool_id, _, _)| tool_id.to_owned())
-                .collect()
-        });
+        self.state.session_mut().remove_subagent(id, tool_use_ids);
         self.deleted_tasks.insert(id.to_owned());
         Ok(())
     }
@@ -987,18 +977,14 @@ impl TaskWatch {
             if announce {
                 emit(task);
             }
-            let mut seen = seen.unwrap_or_else(|| SeenTask {
+            let mut name = seen.map(|seen| seen.name).unwrap_or_default();
+            task.name.clone_into(&mut name);
+            next.push(SeenTask {
                 id: Arc::clone(task.id),
-                name: String::new(),
+                name,
                 status: task.status,
-                plugin: None,
+                plugin: task.plugin.cloned(),
             });
-            if seen.name != task.name {
-                task.name.clone_into(&mut seen.name);
-            }
-            seen.status = task.status;
-            seen.plugin = task.plugin.cloned();
-            next.push(seen);
         }
         for gone in self.tasks.drain(..).filter(|seen| seen.status.is_live()) {
             emit(TaskState {

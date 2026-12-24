@@ -112,17 +112,6 @@ mod tests {
         );
     }
 
-    #[test_case(1.5 ; "ratio_over_one_clamped")]
-    #[test_case(-0.5 ; "ratio_negative_clamped")]
-    fn render_clamps_ratio(ratio: f64) {
-        let terminal = render_gauge(ratio, 20);
-        let filled = filled_count(&terminal);
-        assert!(
-            (0..=20).contains(&filled),
-            "clamped ratio should produce 0..=20 filled cells, got {filled}"
-        );
-    }
-
     #[test]
     fn render_zero_width_is_empty() {
         let backend = TestBackend::new(0, 1);

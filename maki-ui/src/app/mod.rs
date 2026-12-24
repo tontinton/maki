@@ -64,7 +64,7 @@ use crate::components::{
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::MAIN_TASK_ID;
@@ -72,8 +72,8 @@ use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{AgentEvent, Envelope};
 use maki_agent::{McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox, SharedMessages};
 use maki_config::PermissionRule;
-use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
+use maki_config::{SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BufId, BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate,
@@ -665,6 +665,9 @@ pub struct App {
     /// The side question the modal shows, and where its answer goes.
     pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
     pub(crate) shared_history: Option<SharedMessages>,
+    /// The session's live working directory, shared with its usage ledger so a
+    /// `/cd` re-stamps the rounds that follow. `None` when nothing records it.
+    pub(crate) usage_cwd: Option<Arc<ArcSwap<String>>>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     /// The host's half of every checkpoint, and the writer behind it. The tab
@@ -672,6 +675,9 @@ pub struct App {
     pub(crate) keeper: SessionKeeper,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
+    /// What the config asks a new session to run with, which a tab keeps so a
+    /// loaded session resolves its level the same way.
+    pub(crate) session_defaults: SessionDefaults,
     pub(crate) permissions: Arc<PermissionManager>,
     /// Rules `/permissions` removed from a permissions file. Every tab kept a
     /// session copy of each, so the event loop has to clear them from all tabs
@@ -727,13 +733,14 @@ impl App {
         input_rules_reader: InputRulesReader,
         storage_writer: Arc<StorageWriter>,
         ui_config: UiConfig,
+        session_defaults: SessionDefaults,
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
-        let state = SessionState::from_session(session, model, &storage);
+        let state = SessionState::from_session(session, model, &storage, session_defaults);
         let stored_spend = Spend::of(&state);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
@@ -820,11 +827,13 @@ impl App {
             usage_slot: Arc::new(ArcSwapOption::empty()),
             btw: None,
             shared_history: None,
+            usage_cwd: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
             keeper: SessionKeeper::new(storage_writer),
             shell: shell::ShellState::default(),
             ui_config,
+            session_defaults,
             permissions,
             saved_rule_removals: Vec::new(),
             lua_event_handle,
@@ -1042,10 +1051,8 @@ impl App {
         let current = Some(self.state.thinking)
             .filter(|&thinking| thinking != ThinkingConfig::Off.clamped(&self.state.model))
             .unwrap_or(ThinkingConfig::Off);
-        self.state.thinking = ThinkingConfig::parse(input.trim(), current)
-            .map_err(str::to_owned)?
-            .clamped(&self.state.model);
-        self.state.pending_thinking = None;
+        let level = ThinkingConfig::parse(input.trim(), current).map_err(str::to_owned)?;
+        self.state.pick_thinking(level);
         let stored = StoredThinking::from(self.state.thinking);
         self.keeper
             .writer()
@@ -2856,32 +2863,36 @@ impl App {
         ])
     }
 
+    /// A chat of this session that can ask Lua to restore its tool bodies.
+    fn new_chat(&self, id: Option<&str>, name: String) -> Chat {
+        let mut chat = Chat::new(
+            self.state.session.id,
+            id,
+            name,
+            self.ui_config.clone(),
+            self.lua_event_handle.clone(),
+        );
+        chat.set_restore_channel(self.restore_event_tx.clone());
+        chat
+    }
+
+    /// Marks the subagent chats of the turn that are still running as ended.
     fn finish_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.retain_resolved_subagents(outcome, text);
-        self.chat_index.clear();
+        for (_, idx) in self.chat_index.drain() {
+            if !self.chats[idx].is_finished() {
+                self.chats[idx].mark_finished(outcome, text);
+            }
+        }
     }
 
     /// Terminalizes every tool left in progress when a turn ends, sparing
     /// shell commands that outlive the agent.
     fn terminalize_turn(&mut self, message: &str) {
-        self.retain_resolved_subagents(TaskOutcome::Error, ERROR_TEXT);
+        self.finish_subagents(TaskOutcome::Error, ERROR_TEXT);
         self.chats[MAIN_CHAT].fail_in_progress_except(message.into(), self.shell.active_ids());
         for chat in self.chats.iter_mut().skip(1).filter(|c| c.plugin.is_none()) {
             chat.fail_in_progress_with_message(message.into());
         }
-    }
-
-    /// Marks unfinished subagent chats as ended and drops them from
-    /// `chat_index`.
-    fn retain_resolved_subagents(&mut self, outcome: TaskOutcome, text: &str) {
-        self.chat_index.retain(|_, &mut sub_idx| {
-            if self.chats[sub_idx].is_finished() {
-                true
-            } else {
-                self.chats[sub_idx].mark_finished(outcome, text);
-                false
-            }
-        });
     }
 
     /// A paste walks the steps of [`Self::handle_key`] as the `<Paste>` key.

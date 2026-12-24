@@ -94,7 +94,7 @@ Sources rank by how sure they are to describe the exact model you asked for:
 
 A curated row is checked against the provider's own pricing page, so it wins for the id it names. For a relative it loses to models.dev, because a rate nobody checked against the id you typed is only a guess.
 
-A `context_window` in `providers.toml` beats all of these. See [window size](/docs/context/#window-size).
+A `context_window` in `providers.toml`, or under [`provider.models`](/docs/configuration/#provider-models) in `maki.setup`, beats all of these. See [window size](/docs/context/#window-size).
 
 New models start at the **medium** tier until you assign one in the picker."#;
 
@@ -103,14 +103,12 @@ fn providers_toml_section() -> String {
     let mut plan_examples = String::new();
     let mut builtins: Vec<_> = maki_config::providers::all_builtins();
     builtins.sort_by_key(|b| b.slug);
-    let mut wrote_example = false;
     for b in builtins {
         let Some(plans) = b.plans.filter(|p| p.len() > 1) else {
             continue;
         };
-        if !wrote_example {
+        if plan_examples.is_empty() {
             let _ = writeln!(plan_examples, "```toml");
-            wrote_example = true;
         } else {
             let _ = writeln!(plan_examples);
         }
@@ -133,7 +131,7 @@ fn providers_toml_section() -> String {
             let _ = writeln!(plan_rows, "| {} | `{key}` | {detail} |", b.display_name);
         }
     }
-    if wrote_example {
+    if !plan_examples.is_empty() {
         let _ = writeln!(plan_examples, "```");
     }
 

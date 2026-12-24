@@ -33,7 +33,7 @@ use maki_agent::{
     Transcript, UiWaker,
 };
 use maki_config::project::TrustState;
-use maki_config::{ModelPolicy, PermissionRule, UiConfig};
+use maki_config::{ModelPolicy, PermissionRule, SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
@@ -139,6 +139,8 @@ pub struct EventLoopParams {
     pub startup_alert: Option<String>,
     pub storage: StateDir,
     pub ui_config: UiConfig,
+    /// What the config asks a new session to run with.
+    pub session_defaults: SessionDefaults,
     pub input_history_size: usize,
     /// Caps stderr.log, where the TUI sends fd 2.
     pub max_log_bytes: u64,
@@ -643,6 +645,7 @@ pub(crate) fn follow_host(
 struct SpawnCtx {
     storage: StateDir,
     ui_config: UiConfig,
+    session_defaults: SessionDefaults,
     input_history_size: usize,
     custom_commands: Arc<[CustomCommand]>,
     lua_command_reader: LuaCommandReader,
@@ -690,6 +693,7 @@ impl SpawnCtx {
             self.input_rules_reader.clone(),
             Arc::clone(&self.storage_writer),
             self.ui_config.clone(),
+            self.session_defaults,
             self.input_history_size,
             self.host.permissions(),
             Arc::clone(&self.custom_commands),
@@ -1018,6 +1022,7 @@ impl<'t> EventLoop<'t> {
             startup_alert,
             storage,
             ui_config,
+            session_defaults,
             input_history_size,
             max_log_bytes: _,
             host,
@@ -1070,6 +1075,7 @@ impl<'t> EventLoop<'t> {
             host,
             storage,
             ui_config,
+            session_defaults,
             input_history_size,
             custom_commands: Arc::from(commands),
             lua_command_reader,

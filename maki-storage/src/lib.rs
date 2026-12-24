@@ -17,6 +17,7 @@ pub mod sessions;
 pub mod stdin;
 pub mod theme;
 pub mod trusted_folders;
+pub mod usage;
 pub mod version;
 
 use std::fs::{self, DirBuilder, File, OpenOptions};

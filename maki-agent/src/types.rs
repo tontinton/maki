@@ -12,6 +12,7 @@ use maki_providers::{
     AgentError, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason, TaskEnd,
     TokenUsage, add_cost,
 };
+use maki_storage::usage::UsageLog;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use strum::{Display, VariantArray};
@@ -385,14 +386,6 @@ impl ToolOutput {
             | Self::GrepResult { .. }
             | Self::TodoList(_) => Some(self.as_display_text()),
             _ => None,
-        }
-    }
-
-    pub fn is_empty_result(&self) -> bool {
-        match self {
-            Self::GrepResult { entries } => entries.is_empty(),
-            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => t.text.is_empty(),
-            _ => false,
         }
     }
 
@@ -1472,41 +1465,6 @@ fn cost_since(now: Option<f64>, earlier: Option<f64>) -> Option<f64> {
         .filter(|spent| *spent > 0.0)
 }
 
-/// The cost a frontend reports: runs that ended plus the one still streaming.
-/// Turns land their cost as they go, but once a run ends its ledger is the
-/// truth, since it also counts compaction and what work moved off an earlier
-/// turn spent since, which no turn reported.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CostTally {
-    settled: Option<f64>,
-    running: Option<f64>,
-}
-
-impl CostTally {
-    pub fn starting_at(cost: Option<f64>) -> Self {
-        Self {
-            settled: cost,
-            running: None,
-        }
-    }
-
-    pub fn turn(&mut self, cost: Option<f64>) {
-        add_cost(&mut self.running, cost);
-    }
-
-    /// The run ended: `ledger` is the cost its `Done` or `Error` carries.
-    pub fn settle(&mut self, ledger: Option<f64>) {
-        self.running = None;
-        add_cost(&mut self.settled, ledger);
-    }
-
-    pub fn total(&self) -> Option<f64> {
-        let mut total = self.settled;
-        add_cost(&mut total, self.running);
-        total
-    }
-}
-
 /// Spend accumulator for one run, chained to the run that spawned it.
 ///
 /// A round is added where it was paid for and walks up the chain, so every
@@ -1521,6 +1479,10 @@ pub struct RunLedger {
     /// their spend up, so the root sees every run, subagent and compaction.
     cap: Option<f64>,
     warned_unpriced: AtomicBool,
+    /// The session's usage ledger, where every round is written as it is
+    /// billed. `None` where a run records nothing, which is what [`Default`]
+    /// gives.
+    usage: Option<Arc<UsageLog>>,
 }
 
 impl RunLedger {
@@ -1530,6 +1492,11 @@ impl RunLedger {
             cap: Some(limit_usd),
             ..Self::default()
         }
+    }
+
+    /// Attach the session's usage ledger, or `None` to record nothing.
+    pub fn with_usage(self, log: Option<Arc<UsageLog>>) -> Self {
+        Self { usage: log, ..self }
     }
 
     /// Whether this ledger or one above it has spent its cap. Spend is booked
@@ -1553,8 +1520,29 @@ impl RunLedger {
         Arc::new(Self {
             totals: Mutex::new(carried),
             parent: Some(Arc::clone(parent)),
+            // A subagent bills the session it works for, so its rounds go to
+            // the same ledger the run that spawned it writes to.
+            usage: parent.usage.clone(),
             ..Self::default()
         })
+    }
+
+    /// Write one billed round to the session's usage ledger, for reports that
+    /// price a round by the model it ran on. Separate from [`add`](Self::add),
+    /// which carries no model.
+    pub fn record(
+        &self,
+        model: &str,
+        usage: TokenUsage,
+        cost: Option<f64>,
+        subsidised_list_cost: Option<f64>,
+    ) {
+        if let Some(log) = &self.usage {
+            log.record(
+                model,
+                usage.billed_with_subsidised_list_cost(cost, subsidised_list_cost),
+            );
+        }
     }
 
     pub fn add(&self, usage: TokenUsage, cost: Option<f64>, list_cost: Option<f64>) {
@@ -1600,6 +1588,15 @@ pub struct SessionSpend {
 }
 
 impl SessionSpend {
+    /// `cap` is the runs' own, while the rounds of both go to `usage`.
+    pub fn recorded(cap: Option<f64>, usage: Option<Arc<UsageLog>>) -> Self {
+        let runs = cap.map_or_else(RunLedger::default, RunLedger::capped);
+        Self {
+            runs: Arc::new(runs.with_usage(usage.clone())),
+            apart: Arc::new(RunLedger::default().with_usage(usage)),
+        }
+    }
+
     pub fn totals(&self) -> RunTotals {
         let mut totals = self.runs.totals();
         totals += self.apart.totals();
@@ -1827,7 +1824,11 @@ impl SessionEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_swap::ArcSwap;
+    use maki_storage::id::MakiId;
+    use maki_storage::usage::{UsageLog, usage_scan};
     use std::pin::pin;
+    use tempfile::TempDir;
 
     use futures::FutureExt;
     use maki_providers::ImageMediaType;
@@ -2318,12 +2319,6 @@ mod tests {
         );
     }
 
-    #[test_case("", true  ; "plain_output_is_empty_for_empty_string")]
-    #[test_case("a.rs\nb.rs", false ; "plain_output_not_empty_for_content")]
-    fn plain_output_is_empty(text: &str, expected: bool) {
-        assert_eq!(ToolOutput::Plain(text.into()).is_empty_result(), expected);
-    }
-
     #[test]
     fn text_output_serde_legacy_bare_string() {
         const MSG: &str = "old sessions store Plain as a bare string";
@@ -2435,6 +2430,14 @@ mod tests {
     const CARRIED_ONCE_MSG: &str =
         "a carried balance shows on the child and stays counted once on the parent";
     const FLOAT_RESIDUE: f64 = 1e-12;
+    const LEDGER_MODEL: &str = "anthropic/claude-sonnet-4";
+    const LEDGER_PROJECT: &str = "/home/dev/maki";
+    const SUBSIDISED_COST: f64 = 1.5;
+    const ROUNDS_PER_SESSION: usize = 2;
+    const LEDGER_ROWS_MSG: &str = "every recorded round lands in the session ledger";
+    const ROW_MODEL_MSG: &str = "every recorded round names the model it ran on";
+    const ROW_TOKENS_MSG: &str = "recorded rounds carry the tokens the run billed";
+    const ROW_SUBSIDISED_MSG: &str = "a recorded round keeps the subsidised list price";
 
     fn usage(input: u64) -> TokenUsage {
         TokenUsage {
@@ -2460,18 +2463,6 @@ mod tests {
         assert_eq!(totals.list_cost, expected);
     }
 
-    #[test_case(Some(SECOND_COST), FIRST_COST + SECOND_COST ; "a_priced_ledger_replaces_its_turns")]
-    #[test_case(None, FIRST_COST ; "an_unpriced_ledger_adds_nothing")]
-    fn cost_tally_settles_a_run(ledger: Option<f64>, expected: f64) {
-        let mut tally = CostTally::starting_at(Some(FIRST_COST));
-        tally.turn(Some(FIRST_COST));
-        assert_eq!(tally.total(), Some(FIRST_COST * 2.0));
-
-        tally.settle(ledger);
-        tally.settle(None);
-        assert_eq!(tally.total(), Some(expected));
-    }
-
     #[test]
     fn ledger_child_spend_rolls_up_into_parent() {
         let parent = Arc::new(RunLedger::default());
@@ -2493,6 +2484,53 @@ mod tests {
             rolled_up.cost,
             Some(FIRST_COST + SECOND_COST),
             "{ROLLUP_MSG}"
+        );
+    }
+
+    #[test_case(false, Some(ROUNDS_PER_SESSION) ; "attached")]
+    #[test_case(true, None ; "unattached")]
+    fn recorded_rounds_reach_the_session_ledger(unattached: bool, expected: Option<usize>) {
+        let tmp = TempDir::new().unwrap();
+        let id = MakiId::generate();
+        let ledger = if unattached {
+            RunLedger::default()
+        } else {
+            RunLedger::default().with_usage(Some(Arc::new(UsageLog::new(
+                tmp.path().to_path_buf(),
+                id,
+                Arc::new(ArcSwap::from_pointee(LEDGER_PROJECT.to_owned())),
+            ))))
+        };
+        ledger.record(
+            LEDGER_MODEL,
+            usage(FIRST_INPUT),
+            Some(FIRST_COST),
+            Some(SUBSIDISED_COST),
+        );
+        // A subagent bills the session it works for, so its rounds land in the
+        // same ledger as the run that spawned it.
+        RunLedger::child(&Arc::new(ledger)).record(LEDGER_MODEL, usage(SECOND_INPUT), None, None);
+
+        let rows = usage_scan(tmp.path()).unwrap();
+        let recorded = rows.get(&id);
+        assert_eq!(recorded.map(Vec::len), expected, "{LEDGER_ROWS_MSG}");
+        let Some(recorded) = recorded else {
+            return;
+        };
+        assert!(
+            recorded.iter().all(|row| row.model == LEDGER_MODEL),
+            "{ROW_MODEL_MSG}"
+        );
+        assert_eq!(
+            recorded.iter().map(|row| row.usage.input).sum::<u64>(),
+            FIRST_INPUT + SECOND_INPUT,
+            "{ROW_TOKENS_MSG}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|row| row.usage.subsidised_list_cost == Some(SUBSIDISED_COST)),
+            "{ROW_SUBSIDISED_MSG}"
         );
     }
 

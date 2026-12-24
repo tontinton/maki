@@ -215,6 +215,7 @@ impl App {
                 self.recoverable_queue.clone()
             },
             thinking: Some(state.thinking_intent().into()),
+            thinking_explicit: state.thinking_explicit,
             fast: state.fast_intent(),
             workflow: state.workflow,
             yolo: self.permissions.persisted_yolo(),
@@ -277,14 +278,7 @@ impl App {
         self.set_active_chat(MAIN_CHAT);
         self.chats
             .retain(|chat| chat.task_id().is_some() && keep(chat));
-        let mut main = Chat::new(
-            self.state.session.id,
-            None,
-            "Main".into(),
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        main.set_restore_channel(self.restore_event_tx.clone());
+        let main = self.new_chat(None, "Main".into());
         self.chats.insert(MAIN_CHAT, main);
         self.active_chat = MAIN_CHAT;
         self.chat_index.clear();
@@ -315,6 +309,7 @@ impl App {
             self.state.session.messages(),
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
+            self.ui_config.clock_format,
         );
         self.main_chat().load_messages(display_msgs);
         let cost = self.state.cost;
@@ -349,20 +344,14 @@ impl App {
                 messages,
                 self.state.session.tool_outputs(),
                 &self.ui_config.tool_output_lines,
+                self.ui_config.clock_format,
             );
             // Plugin tasks are never routed through `chat_index`.
             if sa.plugin.is_none() {
                 self.chat_index
                     .insert(sa.tool_use_id.clone(), self.chats.len());
             }
-            let mut chat = Chat::new(
-                self.state.session.id,
-                Some(&sa.tool_use_id),
-                sa.name,
-                self.ui_config.clone(),
-                self.lua_event_handle.clone(),
-            );
-            chat.set_restore_channel(self.restore_event_tx.clone());
+            let mut chat = self.new_chat(Some(&sa.tool_use_id), sa.name);
             chat.plugin = sa.plugin;
             chat.parent = sa
                 .parent_call
@@ -541,6 +530,10 @@ impl App {
         open.session.meta = SessionMeta {
             mode: Some(self.state.mode.into()),
             thinking: Some(self.state.thinking_intent().into()),
+            // The level arrives from the parent, so its provenance comes with
+            // it. A switch in the new tab must not put a config entry over a
+            // level the user picked one session over.
+            thinking_explicit: self.state.thinking_explicit,
             fast: self.state.fast_intent(),
             workflow: self.state.workflow,
             plan_path: None,
@@ -863,7 +856,7 @@ impl App {
         self.keeper.leave();
         self.checkpoint_now();
         self.apply_stored_permissions(&open.session.meta);
-        self.state = SessionState::from_session(open, model, &self.storage);
+        self.state = SessionState::from_session(open, model, &self.storage, self.session_defaults);
         if previous != self.state.session.id {
             self.lua_event_handle
                 .end_session(previous, SessionEndReason::Load);

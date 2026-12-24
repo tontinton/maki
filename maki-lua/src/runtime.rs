@@ -373,14 +373,8 @@ impl LoadContext {
     /// any slug maki does not ship without a separate grant.
     pub fn config(plugin_dir: Option<PathBuf>, permissions: PluginPermissions) -> Self {
         Self {
-            plugin_dir,
-            permissions,
-            granted_providers: Arc::from(Vec::new()),
-            opts: PluginOpts::default(),
-            revision_guard: None,
-            package: false,
             authority: DeclAuthority::Config,
-            also_requires: Vec::new(),
+            ..Self::plain(plugin_dir, permissions)
         }
     }
 }
@@ -938,7 +932,7 @@ impl TaskCell {
             call: None,
             background_hook: None,
             deadline_changed: watch::Sender::new(()),
-            bufs: BufferStore::new(),
+            bufs: BufferStore::default(),
             live,
             root_buf: None,
             live_sink: None,
@@ -3998,7 +3992,7 @@ impl LuaRuntime {
         lua.set_app_data(KeymapStore::new());
         lua.set_app_data(ActionStore::default());
         lua.set_app_data(keymap_writer);
-        lua.set_app_data(HintStore::new());
+        lua.set_app_data(HintStore::default());
         lua.set_app_data(hint_writer);
         lua.set_app_data(PlanRowHandlers::default());
         lua.set_app_data(Arc::clone(&registry));
@@ -5082,23 +5076,15 @@ fn spawn_restore(
 }
 
 fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
+    let take_buf = |value: &LuaValue| {
+        let handle = value.as_userdata()?.borrow::<BufHandle>().ok()?;
+        Some(handle.buf.take())
+    };
     let (body, header) = match ret {
-        LuaValue::UserData(ud) => {
-            let h = ud.borrow::<BufHandle>().ok()?;
-            (Some(h.buf.take()), None)
-        }
+        LuaValue::UserData(_) => (Some(take_buf(ret)?), None),
         LuaValue::Table(t) => {
-            let body = t.get::<LuaValue>("body").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            let header = t.get::<LuaValue>("header").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            (body, header)
+            let field = |key: &str| take_buf(&t.get(key).ok()?);
+            (field("body"), field("header"))
         }
         // A nil restore leaves the output to the host, as a live call with no
         // body does. Returning None here would also lose the header that
@@ -6619,7 +6605,7 @@ mod tests {
 
     fn test_lua() -> Lua {
         let lua = Lua::new();
-        lua.set_app_data(BufferStore::new());
+        lua.set_app_data(BufferStore::default());
         lua
     }
 
@@ -7018,7 +7004,7 @@ mod tests {
         let scope = TaskScope::new(&lua, task_cell(None));
         let handle = {
             let _active = scope.enter();
-            let handle = with_task_bufs(&lua, |store| store.create()).unwrap();
+            let handle = BufHandle::scratch();
             lua.globals()
                 .set("buf", lua.create_userdata(handle.clone()).unwrap())
                 .unwrap();
@@ -7032,12 +7018,12 @@ mod tests {
         let shared = Arc::clone(&handle.buf);
         shared.append(SnapshotLine::default());
         assert!(lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_some());
+        assert!(click_fn(&shared).is_some());
         drop(scope);
         lua.globals().set("hit", false).unwrap();
         shared.append(SnapshotLine::default());
         assert!(!lua.globals().get::<bool>("hit").unwrap());
-        assert!(handle.click_fn().is_none());
+        assert!(click_fn(&shared).is_none());
     }
 
     fn task_cell(live: Option<LiveCtx>) -> TaskCell {

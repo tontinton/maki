@@ -47,6 +47,7 @@ const RUN_ID: u64 = 1;
 /// the handler stays parked and ignores the stop, so only the runtime's
 /// abandon timeout ends it.
 const PARKER_SRC: &str = r#"
+local parked
 maki.api.register_tool({
   name = "park",
   description = "waits until cancelled",
@@ -60,7 +61,7 @@ maki.api.register_tool({
       return "receipt: moved to the background"
     end)
     if not input.honor_cancel then
-      maki.async.await(1, function() end)
+      maki.async.await(1, function(resume) parked = resume end)
     end
     maki.async.on_cancel(function(reason)
       ctx:finish({ llm_output = "partial output so far: " .. reason })

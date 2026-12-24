@@ -7,6 +7,7 @@ mod common;
 use std::collections::HashMap;
 use std::fs;
 use std::iter;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -41,6 +42,7 @@ const BASH_DIR: &str = "bash";
 const MOVE_NOTE_SEPARATOR: &str = "\n\n";
 const ROTATED_SUFFIX: &str = ".1";
 const LOG_CAP_BYTES: u64 = 2048;
+const PRIVATE_FILE_MODE: u32 = 0o600;
 const TAIL_LINES: usize = 5;
 const BASH_TOOL: &str = "bash";
 const BATCH_TOOL: &str = "batch";
@@ -436,6 +438,10 @@ fn log_rotates_at_the_cap_and_the_reply_names_the_rotated_copy() {
     let rotated = format!("{}{ROTATED_SUFFIX}", run.log_path().display());
     assert_eq!(fs::read_to_string(&rotated).unwrap() + &run.log(), expected);
     assert!((run.log().len() as u64) < LOG_CAP_BYTES);
+    for log in [run.log_path(), PathBuf::from(&rotated)] {
+        let mode = fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, PRIVATE_FILE_MODE, "{}", log.display());
+    }
     let marker = format!("{EARLIER_IN_LOG} or {rotated}; the oldest may be gone]");
     assert!(notice.contains(&marker), "{notice}");
 }

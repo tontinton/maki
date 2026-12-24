@@ -30,6 +30,7 @@ use maki_protocol::{
 use maki_providers::RequestOptions;
 use maki_providers::model::Model;
 use maki_storage::id::SessionRef;
+use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -52,6 +53,8 @@ pub(crate) struct RuntimeParams {
     /// What the session's models talk to, `None` for the providers the
     /// process registered.
     pub(crate) connector: Option<Arc<dyn Connector>>,
+    /// See [`InteractiveParams::usage`].
+    pub(crate) usage: Option<Arc<UsageLog>>,
 }
 
 /// A hosted session's agent, as the host's driver runs it. Every
@@ -359,6 +362,7 @@ impl SessionRuntime {
             mode,
             lua,
             connector,
+            usage,
         } = params;
         // Before the session starts, so the snapshot is installed ahead of
         // every event it folds.
@@ -382,6 +386,7 @@ impl SessionRuntime {
             setup,
             connector,
             interrupts: Some(Arc::clone(&steering) as Arc<dyn InterruptSource>),
+            usage,
         })
         .await;
         let (reader, answered, events) = Reader::spawn(events, lua.clone(), false);
@@ -965,6 +970,7 @@ maki.api.register_tool({
             mode: AgentMode::Build,
             lua,
             connector: None,
+            usage: None,
         }
     }
 

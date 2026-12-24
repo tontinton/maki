@@ -61,6 +61,10 @@ local opts = maki.api.register_options({
     default = false,
     desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
   },
+  allow_model_tier = {
+    default = true,
+    desc = "Let the model pick the subagent's model tier. Off, the subagent runs on the session model, or the tier `default_tier` names.",
+  },
   default_tier = {
     type = "string",
     desc = "Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model.",
@@ -94,12 +98,6 @@ local schema = {
       type = "string",
       description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
     },
-    model_tier = {
-      type = "string",
-      description = "Model tier (optional, omit to use "
-        .. tier_when_omitted
-        .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
-    },
     thinking = {
       description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
     },
@@ -110,24 +108,35 @@ local schema = {
   },
 }
 
+if opts.allow_model_tier then
+  schema.properties.model_tier = {
+    type = "string",
+    description = "Model tier (optional, omit to use "
+      .. tier_when_omitted
+      .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
+  }
+end
+
 -- Only advertise `model` when the plugin opts in: it costs tokens in every
 -- task schema, and an off-by-default flag keeps the common path lean.
 if opts.allow_model then
+  local tier_note = opts.allow_model_tier and " Overrides model_tier." or ""
   schema.properties.model = {
     type = "string",
-    description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess. Overrides model_tier.',
+    description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess.' .. tier_note,
   }
 end
 
 if opts.allow_background then
   schema.properties.background = {
     type = "boolean",
-    description = "Run in the background. The result arrives as a message. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
+    description = "Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
     needs_background = true,
   }
 end
 
 Runner.allow_background = opts.allow_background
+Runner.allow_model_tier = opts.allow_model_tier
 Runner.keep_days = opts.keep_days
 Runner.live = opts.live
 Runner.live_lines = opts.live_lines
@@ -180,7 +189,7 @@ function Runner.prepare(input, ctx)
   end
 
   local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = input.model_tier or opts.default_tier,
+    tier = opts.allow_model_tier and input.model_tier or opts.default_tier,
     spec = opts.allow_model and input.model or nil,
   })
   if model_err then

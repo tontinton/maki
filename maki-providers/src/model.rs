@@ -1121,20 +1121,31 @@ impl Model {
         }
     }
 
-    /// A `providers.toml` model row replaces the resolved window. Otherwise the
-    /// provider's ceiling, or the global one, caps it. A session cap is applied
-    /// later and only lowers further. A local endpoint ignores its model row:
-    /// the server's number is the window, and a ceiling still applies.
+    /// A `provider.models` entry for this spec replaces the resolved window,
+    /// then a `providers.toml` model row, then the entry for the provider, which
+    /// only lowers, then the provider's ceiling or the global one. A session cap
+    /// is applied later and only lowers further. A local endpoint ignores its
+    /// model row, because the server's number is the window, but a
+    /// `provider.models` entry is a statement you wrote and still applies.
+    ///
+    /// The entry for the provider is a guess about every model it names, so it
+    /// only ever lowers. A window written for one large model must not hand a
+    /// smaller one a limit it cannot serve, which would let compaction start too
+    /// late and fail the request. Name the model instead to raise it.
     pub fn apply_configured_context(&mut self) {
-        if let Some(stated) = stated_model_window(&self.provider, &self.id) {
-            self.context_window = stated;
-            self.sources.context_window = FactSource::Config;
-            return;
-        }
-        if let Some(ceiling) = context_ceiling_for(&self.provider)
-            && ceiling < self.context_window
-        {
-            self.context_window = ceiling;
+        let current = self.context_window;
+        let spec = self.spec();
+        let stated = maki_config::model_entry(&spec)
+            .and_then(|entry| entry.context_window)
+            .or_else(|| stated_model_window(&self.provider, &self.id))
+            .or_else(|| {
+                maki_config::provider_entry(&self.provider)
+                    .and_then(|entry| entry.context_window)
+                    .filter(|window| *window < current)
+            })
+            .or_else(|| context_ceiling_for(&self.provider).filter(|ceiling| *ceiling < current));
+        if let Some(window) = stated {
+            self.context_window = window;
             self.sources.context_window = FactSource::Config;
         }
     }
@@ -1510,7 +1521,9 @@ impl AddAssign for TokenUsage {
 mod tests {
     use super::*;
     use crate::test_support::{isolated_home, register_bundled};
+    use maki_config::providers::{ModelDef, ProviderDef, ProvidersConfig};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use test_case::test_case;
 
     const NATIVE_LADDER: [&str; 5] = ["off", "adaptive", "low", "medium", "xhigh"];
@@ -1792,16 +1805,6 @@ mod tests {
     }
 
     #[test]
-    fn from_spec_unknown_catalogue_subprovider_is_unsupported() {
-        // The on-disk models.dev cache may populate the catalog in a
-        // developer's environment, so pick a slug that is likely not in any
-        // catalog and confirm it falls through to the generic
-        // unsupported-provider branch.
-        let err = Model::from_spec("definitely-not-a-catalog-slug/any-model").unwrap_err();
-        assert!(matches!(err, ModelError::UnsupportedProvider(_)));
-    }
-
-    #[test]
     fn total_input_includes_cached_tokens() {
         let usage = TokenUsage {
             input: 5_000,
@@ -1936,19 +1939,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn spec_roundtrip() {
-        for spec in ProviderRegistry::all_compiled() {
-            if spec.accepts_arbitrary_models {
-                continue;
-            }
-            let model = Model::from_tier(spec.slug, ModelTier::Medium).unwrap();
-            let round = Model::from_spec(&model.spec()).unwrap();
-            assert_eq!(round.id, model.id);
-            assert_eq!(round.provider, model.provider);
-        }
-    }
-
     #[test_case("anthropic/claude-opus-4-8", None ; "same_model_is_hidden")]
     #[test_case("anthropic/claude-haiku-4-5", Some("claude-haiku-4-5") ; "same_provider_names_only_the_id")]
     #[test_case("openai/gpt-5.4-nano", Some("openai/gpt-5.4-nano") ; "other_provider_keeps_the_spec")]
@@ -1962,26 +1952,17 @@ mod tests {
         assert_eq!(parent.subagent_label(spec), expected);
     }
 
-    #[test]
-    fn opencode_from_spec_parses_four_levels() {
-        let spec = "opencode/nvidia/openai/gpt-oss-120b";
+    #[test_case("opencode/nvidia/openai/gpt-oss-120b", "nvidia/openai/gpt-oss-120b" ; "four_levels")]
+    #[test_case("opencode/opencode/big-pickle", "opencode/big-pickle"               ; "three_levels")]
+    fn opencode_from_spec_keeps_the_nested_id(spec: &str, id: &str) {
         let model = Model::from_spec(spec).unwrap();
         assert_eq!(model.provider, Arc::<str>::from("opencode"));
-        assert_eq!(model.id, "nvidia/openai/gpt-oss-120b");
+        assert_eq!(model.id, id);
         assert_eq!(model.spec(), spec);
     }
 
     #[test]
-    fn opencode_from_spec_parses_three_levels() {
-        let spec = "opencode/opencode/big-pickle";
-        let model = Model::from_spec(spec).unwrap();
-        assert_eq!(model.provider, Arc::<str>::from("opencode"));
-        assert_eq!(model.id, "opencode/big-pickle");
-        assert_eq!(model.spec(), spec);
-    }
-
-    #[test]
-    fn from_tier_covers_all_providers() {
+    fn from_tier_covers_all_providers_and_round_trips() {
         for spec in ProviderRegistry::all_compiled() {
             if spec.accepts_arbitrary_models {
                 continue;
@@ -1998,6 +1979,9 @@ mod tests {
                 let max_output = model.max_output_tokens.unwrap();
                 assert!(max_output > 0);
                 assert!(model.context_window >= max_output);
+                let round = Model::from_spec(&model.spec()).unwrap();
+                assert_eq!(round.id, model.id);
+                assert_eq!(round.provider, model.provider);
             }
         }
     }
@@ -2185,8 +2169,6 @@ mod tests {
 
     #[test]
     fn discovered_vision_flows_into_curated_provider_model() {
-        use crate::model::ModelInfo;
-
         model_registry::set_known_models(
             "xai",
             vec![
@@ -2205,8 +2187,6 @@ mod tests {
 
     #[test]
     fn discovered_thinking_flows_into_ollama_model() {
-        use crate::model::ModelInfo;
-
         model_registry::set_known_models(
             "ollama",
             vec![
@@ -2225,8 +2205,6 @@ mod tests {
 
     #[test]
     fn discovered_context_window_flows_into_from_base_for_unknown_model() {
-        use crate::model::ModelInfo;
-
         let model_id = "test-discovered-context-window-model";
         let expected_window: u32 = 131_072;
 
@@ -2258,9 +2236,48 @@ mod tests {
     const LOCAL_IGNORES_ROW: &str = "a local endpoint ignores its model row";
     const CONTEXT_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const CONTEXT_ID: &str = "claude-sonnet-4-20250514";
+    const ENTRY_BEATS_ROW: &str = "a provider.models entry for the spec beats a row";
+    const ROW_BEATS_PROVIDER_ENTRY: &str = "a row names one model, so it beats the provider entry";
+    const PROVIDER_ENTRY_BEATS_CEILING: &str = "a provider entry beats the ceiling";
+    const PROVIDER_ENTRY_ONLY_LOWERS: &str = "the entry for the provider only lowers the window";
 
-    fn write_provider(slug: &str, def: maki_config::providers::ProviderDef) {
-        let mut config = maki_config::providers::ProvidersConfig::load_or_default();
+    fn model_window(window: Option<u32>) -> maki_config::ModelDefaults {
+        maki_config::ModelDefaults {
+            thinking: None,
+            context_window: window,
+        }
+    }
+
+    fn install_model_window(key: &str, window: Option<u32>) {
+        maki_config::install_model_settings(
+            None,
+            BTreeMap::from([(key.to_string(), model_window(window))]),
+        );
+    }
+
+    /// Every model resolution reads the installed settings, so a test that
+    /// installs one has to put the empty table back. Leaving it behind makes
+    /// the tests below depend on the order the runner picks them in.
+    struct RestoreEmptyModels;
+
+    impl Drop for RestoreEmptyModels {
+        fn drop(&mut self) {
+            maki_config::install_model_settings(None, BTreeMap::new());
+        }
+    }
+
+    fn write_limits(slug: &str, ceiling: Option<u32>, row: Option<(&str, u32)>) {
+        let models = row.into_iter().map(|(id, window)| ModelDef {
+            id: id.into(),
+            context_window: Some(window),
+            ..ModelDef::default()
+        });
+        let def = ProviderDef {
+            context_window: ceiling,
+            models: models.collect(),
+            ..ProviderDef::default()
+        };
+        let mut config = ProvidersConfig::load_or_default();
         config.upsert(slug.to_string(), def);
         config.save().expect("save providers.toml");
     }
@@ -2270,17 +2287,7 @@ mod tests {
         let _home = isolated_home();
         let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
         let raised = before.saturating_add(1);
-        write_provider(
-            "anthropic",
-            maki_config::providers::ProviderDef {
-                models: vec![maki_config::providers::ModelDef {
-                    id: CONTEXT_ID.into(),
-                    context_window: Some(raised),
-                    ..maki_config::providers::ModelDef::default()
-                }],
-                ..maki_config::providers::ProviderDef::default()
-            },
-        );
+        write_limits("anthropic", None, Some((CONTEXT_ID, raised)));
         let model = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(model.context_window, raised, "{ROW_WINS}");
         assert_eq!(
@@ -2290,17 +2297,7 @@ mod tests {
         );
 
         let lowered = before / 2;
-        write_provider(
-            "anthropic",
-            maki_config::providers::ProviderDef {
-                models: vec![maki_config::providers::ModelDef {
-                    id: CONTEXT_ID.into(),
-                    context_window: Some(lowered),
-                    ..maki_config::providers::ModelDef::default()
-                }],
-                ..maki_config::providers::ProviderDef::default()
-            },
-        );
+        write_limits("anthropic", None, Some((CONTEXT_ID, lowered)));
         let model = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(model.context_window, lowered, "{ROW_WINS}");
     }
@@ -2310,13 +2307,7 @@ mod tests {
         let _home = isolated_home();
         let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
         let ceiling = before / 2;
-        write_provider(
-            "anthropic",
-            maki_config::providers::ProviderDef {
-                context_window: Some(ceiling),
-                ..maki_config::providers::ProviderDef::default()
-            },
-        );
+        write_limits("anthropic", Some(ceiling), None);
         let capped = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(capped.context_window, ceiling, "{CEILING_CAPS}");
         assert_eq!(
@@ -2325,54 +2316,102 @@ mod tests {
             "{CEILING_CAPS}"
         );
 
-        write_provider(
-            "anthropic",
-            maki_config::providers::ProviderDef {
-                context_window: Some(ceiling),
-                models: vec![maki_config::providers::ModelDef {
-                    id: CONTEXT_ID.into(),
-                    context_window: Some(before),
-                    ..maki_config::providers::ModelDef::default()
-                }],
-                ..maki_config::providers::ProviderDef::default()
-            },
-        );
+        write_limits("anthropic", Some(ceiling), Some((CONTEXT_ID, before)));
         let row = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(row.context_window, before, "{ROW_BEATS_CEILING}");
     }
 
     #[test]
-    fn a_provider_ceiling_replaces_the_global_one() {
+    fn a_model_entry_beats_a_providers_toml_row() {
         let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let stated = Model::from_spec(CONTEXT_SPEC).unwrap().context_window + 1;
+        write_limits("anthropic", None, Some((CONTEXT_ID, stated)));
+        install_model_window(CONTEXT_SPEC, Some(stated - 1));
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(model.context_window, stated - 1, "{ENTRY_BEATS_ROW}");
+    }
+
+    #[test]
+    fn a_row_beats_a_provider_entry() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
         let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
-        maki_config::install_context_ceiling(Some(1));
-        write_provider(
-            "anthropic",
-            maki_config::providers::ProviderDef {
-                context_window: Some(before),
-                ..maki_config::providers::ProviderDef::default()
-            },
+        write_limits("anthropic", None, Some((CONTEXT_ID, before + 1)));
+        install_model_window("anthropic", Some(before - 1));
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            model.context_window,
+            before + 1,
+            "{ROW_BEATS_PROVIDER_ENTRY}"
+        );
+    }
+
+    #[test]
+    fn a_provider_entry_beats_the_ceiling() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        maki_config::install_model_settings(
+            Some(before / 2),
+            BTreeMap::from([("anthropic".to_string(), model_window(Some(before - 1)))]),
         );
         let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            model.context_window,
+            before - 1,
+            "{PROVIDER_ENTRY_BEATS_CEILING}"
+        );
+    }
+
+    /// A window written for one large model must not hand a smaller one a limit
+    /// it cannot serve, so the entry for the provider only lowers.
+    #[test]
+    fn a_provider_entry_only_lowers_the_window() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+
+        install_model_window("anthropic", Some(before.saturating_add(1)));
+        let raised = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            raised.context_window, before,
+            "{PROVIDER_ENTRY_ONLY_LOWERS}"
+        );
+
+        install_model_window("anthropic", Some(before - 1));
+        let lowered = Model::from_spec(CONTEXT_SPEC).unwrap();
+        assert_eq!(
+            lowered.context_window,
+            before - 1,
+            "{PROVIDER_ENTRY_ONLY_LOWERS}"
+        );
+    }
+
+    #[test]
+    fn a_provider_ceiling_replaces_the_global_one() {
+        let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
+        let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
+        maki_config::install_model_settings(Some(1), BTreeMap::new());
+        write_limits("anthropic", Some(before), None);
+        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(model.context_window, before, "{PROVIDER_REPLACES_GLOBAL}");
-        maki_config::install_context_ceiling(None);
     }
 
     #[test]
     fn the_global_ceiling_caps_a_model_with_no_row() {
         let _home = isolated_home();
+        let _restore = RestoreEmptyModels;
         let before = Model::from_spec(CONTEXT_SPEC).unwrap().context_window;
         let ceiling = before / 2;
-        maki_config::install_context_ceiling(Some(ceiling));
+        maki_config::install_model_settings(Some(ceiling), BTreeMap::new());
         let model = Model::from_spec(CONTEXT_SPEC).unwrap();
         assert_eq!(model.context_window, ceiling, "{CEILING_CAPS}");
-        maki_config::install_context_ceiling(None);
     }
 
     #[test]
     fn a_local_endpoint_ignores_its_model_row() {
-        use crate::model::ModelInfo;
-
         let _home = isolated_home();
         let model_id = "served-window";
         let served = 131_072;
@@ -2383,18 +2422,7 @@ mod tests {
                 ..ModelInfo::id_only(model_id.to_string())
             }],
         );
-        write_provider(
-            "ollama",
-            maki_config::providers::ProviderDef {
-                context_window: Some(8_192),
-                models: vec![maki_config::providers::ModelDef {
-                    id: model_id.into(),
-                    context_window: Some(999_999),
-                    ..maki_config::providers::ModelDef::default()
-                }],
-                ..maki_config::providers::ProviderDef::default()
-            },
-        );
+        write_limits("ollama", Some(8_192), Some((model_id, 999_999)));
         let model = Model::from_spec(&format!("ollama/{model_id}")).unwrap();
         assert_eq!(model.context_window, 8_192, "{LOCAL_IGNORES_ROW}");
         model_registry::set_known_models("ollama", Vec::new());

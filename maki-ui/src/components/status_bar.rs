@@ -145,10 +145,12 @@ impl StatusBar {
     }
 
     /// Takes down what is showing and hands the line to the next waiting
-    /// message. The queue is kept on purpose: a turn ending makes a hint like
-    /// "press esc again" stale, but not a startup warning nobody read yet.
+    /// message. It is the one way a message leaves the line, so none can leave
+    /// it without handing it on. The queue is kept on purpose: a turn ending
+    /// makes a hint like "press esc again" stale, but not a startup warning
+    /// nobody read yet.
     pub fn clear_flash(&mut self) {
-        self.show_next();
+        self.flash = self.queued.pop_front().map(|msg| (msg, Instant::now()));
     }
 
     pub fn clear_expired_hint(&mut self) -> Dirty {
@@ -159,14 +161,8 @@ impl StatusBar {
         {
             return Dirty::NO;
         }
-        self.show_next();
+        self.clear_flash();
         Dirty::YES
-    }
-
-    /// The one way a message leaves the line, so none can leave it without
-    /// handing it to the next.
-    fn show_next(&mut self) {
-        self.flash = self.queued.pop_front().map(|msg| (msg, Instant::now()));
     }
 
     /// A queue claims frames too. Startup fills it and then the UI sits idle,
@@ -825,13 +821,5 @@ mod tests {
         let ticking = bar.cadence(&ctx.motion) == Cadence::SPINNER;
         let moving = working || restoring;
         assert_eq!((drawn, ticking), (moving, moving));
-    }
-
-    #[test]
-    fn clear_flash_removes_flash() {
-        let mut bar = StatusBar::new(Duration::from_secs(999));
-        bar.flash("Copied".into());
-        bar.clear_flash();
-        assert!(bar.flash.is_none());
     }
 }

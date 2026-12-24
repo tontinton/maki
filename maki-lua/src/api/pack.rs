@@ -65,15 +65,30 @@ pub enum PackOp {
     Activate { name: String },
 }
 
+fn shown_source(src: &str) -> String {
+    crate::pack::sanitize_message(&maki_pack::git::redact(src))
+}
+
+fn string_field(table: &Table, key: &str) -> LuaResult<Option<String>> {
+    match table.get::<LuaValue>(key)? {
+        LuaValue::Nil => Ok(None),
+        LuaValue::String(value) => Ok(Some(value.to_str()?.to_owned())),
+        other => Err(mlua::Error::runtime(format!(
+            "pack.add: '{key}' must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 fn finish(spec: Spec) -> LuaResult<Spec> {
     if maki_pack::git::http_source_has_userinfo(&spec.src) {
-        let source = crate::pack::sanitize_message(&maki_pack::git::redact(&spec.src));
+        let source = shown_source(&spec.src);
         return Err(mlua::Error::runtime(format!(
             "pack.add: source {source:?} contains HTTP credentials; use a Git credential helper instead"
         )));
     }
     if !maki_pack::name_is_safe(&spec.name) {
-        let source = crate::pack::sanitize_message(&maki_pack::git::redact(&spec.src));
+        let source = shown_source(&spec.src);
         return Err(mlua::Error::runtime(format!(
             "pack.add: {:?} is not a usable package name for {source:?}; set 'name' explicitly",
             spec.name
@@ -103,54 +118,26 @@ fn parse_spec(lua: &Lua, value: LuaValue) -> LuaResult<(Spec, Option<Arc<Registr
     };
     reject_unknown_fields(&table, &["src", "name", "version", "data"], "pack.add spec")?;
 
-    let source = match table.get::<LuaValue>("src")? {
-        LuaValue::String(source) => source.to_str()?.to_owned(),
-        LuaValue::Nil => return Err(mlua::Error::runtime("pack.add: spec is missing 'src'")),
-        other => {
-            return Err(mlua::Error::runtime(format!(
-                "pack.add: 'src' must be a string, got {}",
-                other.type_name()
-            )));
-        }
-    };
+    let source = string_field(&table, "src")?
+        .ok_or_else(|| mlua::Error::runtime("pack.add: spec is missing 'src'"))?;
     if source.trim().is_empty() {
         return Err(mlua::Error::runtime("pack.add: 'src' must not be empty"));
     }
 
     let mut spec = Spec::new(source);
-    match table.get::<LuaValue>("name")? {
-        LuaValue::Nil => {}
-        LuaValue::String(name) => {
-            let name = name.to_str()?.to_owned();
-            if name.is_empty() {
-                return Err(mlua::Error::runtime("pack.add: 'name' must not be empty"));
-            }
-            spec = spec.with_name(name);
+    if let Some(name) = string_field(&table, "name")? {
+        if name.is_empty() {
+            return Err(mlua::Error::runtime("pack.add: 'name' must not be empty"));
         }
-        other => {
-            return Err(mlua::Error::runtime(format!(
-                "pack.add: 'name' must be a string, got {}",
-                other.type_name()
-            )));
-        }
+        spec = spec.with_name(name);
     }
-    match table.get::<LuaValue>("version")? {
-        LuaValue::Nil => {}
-        LuaValue::String(version) => {
-            let version = version.to_str()?.to_owned();
-            if version.trim().is_empty() {
-                return Err(mlua::Error::runtime(
-                    "pack.add: 'version' must not be empty",
-                ));
-            }
-            spec = spec.with_version(version);
+    if let Some(version) = string_field(&table, "version")? {
+        if version.trim().is_empty() {
+            return Err(mlua::Error::runtime(
+                "pack.add: 'version' must not be empty",
+            ));
         }
-        other => {
-            return Err(mlua::Error::runtime(format!(
-                "pack.add: 'version' must be a string, got {}",
-                other.type_name()
-            )));
-        }
+        spec = spec.with_version(version);
     }
     let data = match table.get::<LuaValue>("data")? {
         LuaValue::Nil => None,
@@ -199,8 +186,7 @@ fn add(lua: &Lua, specs: Table, opts: Option<Table>) -> LuaResult<()> {
             .find(|existing| existing.spec.name == declared.spec.name);
         match existing {
             Some(existing) if existing.spec != declared.spec => {
-                let source =
-                    crate::pack::sanitize_message(&maki_pack::git::redact(&existing.spec.src));
+                let source = shown_source(&existing.spec.src);
                 return Err(mlua::Error::runtime(format!(
                     "pack.add: {:?} {ALREADY_DECLARED} for {source:?}",
                     declared.spec.name
@@ -244,7 +230,11 @@ fn parse_options(lua: &Lua, opts: Option<Table>) -> LuaResult<(LoadMode, bool)> 
     Ok((load, confirm))
 }
 
-fn enqueue(lua: &Lua, name: String) -> LuaResult<()> {
+/// Load an installed package that is not active.
+///
+/// @param name string Package name.
+#[lua_fn]
+fn packadd(lua: &Lua, name: String) -> LuaResult<()> {
     if !maki_pack::name_is_safe(&name) {
         return Err(mlua::Error::runtime(format!(
             "pack: {name:?} is not a usable package name"
@@ -261,14 +251,6 @@ fn enqueue(lua: &Lua, name: String) -> LuaResult<()> {
         declarations.pending.push(operation);
     }
     Ok(())
-}
-
-/// Load an installed package that is not active.
-///
-/// @param name string Package name.
-#[lua_fn]
-fn packadd(lua: &Lua, name: String) -> LuaResult<()> {
-    enqueue(lua, name)
 }
 
 pub(crate) fn add_packadd(lua: &Lua, maki: &Table) -> LuaResult<()> {

@@ -14,6 +14,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 platform = { host = "cfg(unix)" }
 setup = "isolated-home"
 
+# 150 random sessions each, over a thousand flushes in all. macOS has no `/dev/shm` and flushes through to the disk, which can pass 5 minutes.
+[[profile.default.overrides]]
+platform = { host = 'cfg(target_os = "macos")' }
+filter = 'test(=host::crash::a_crash_loses_nothing_that_was_flushed) or test(=agent::model::a_tab_stays_in_step_in_any_order)'
+slow-timeout = { period = "60s", terminate-after = 20 }
+
 [profile.ci]
 test-threads = 64
 
@@ -30,6 +36,11 @@ threads-required = 'num-test-threads'
 # Each test starts a daemon, its login shell and a worker, and redials on real time, which 63 neighbours on 4 cores stretch past the login shell's 15s.
 [[profile.ci.overrides]]
 filter = 'binary(=golden) and test(/^remote::/)'
+threads-required = 'num-test-threads'
+
+# Each test runs a daemon with its workers on real time, and some its login shell, which 63 neighbours on 4 cores stretch past the tests' 30s and the login shell's 15s.
+[[profile.ci.overrides]]
+filter = 'package(=maki-acp) and test(/^daemon::tests::/)'
 threads-required = 'num-test-threads'
 
 # A 4 MiB line is wrapped in a single Lua slice, which 63 neighbours on 4 cores stretch past the Lua watchdog's 5s.
