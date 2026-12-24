@@ -40,9 +40,10 @@ static UNDECLARED_THINKING_FIELDS: LazyLock<ThinkingFields> = LazyLock::new(|| T
     ..ThinkingFields::default()
 });
 
-/// What an `openai` model sends when its entry says `supports_thinking = true`
-/// and no more. Without the effort the server falls back to its own default,
-/// so the level the user picked would vanish without a trace.
+/// What an `openai` model sends when its entry says that it thinks, with
+/// `supports_thinking` or `requires_thinking`, and no more. Without the effort
+/// the server falls back to its own default, so the level the user picked would
+/// vanish without a trace.
 static PINNED_THINKING_FIELDS: LazyLock<ThinkingFields> = LazyLock::new(|| ThinkingFields {
     levels: PINNED_LEVELS
         .into_iter()
@@ -239,7 +240,7 @@ fn model_from_def(
     } else {
         FactSource::Default
     };
-    let pinned_thinking = row.supports_thinking == Some(true);
+    let pinned_thinking = row.supports_thinking == Some(true) || row.requires_thinking;
     // Resolved here rather than left to `Model::supports_thinking`, which would
     // reach the same spec through `custom::base_spec` and so re-read
     // providers.toml on every call, and would answer from whatever the builtin
@@ -885,6 +886,7 @@ mod tests {
     #[test_case(PINNED_MODEL, ThinkingConfig::Effort(Max), json!({"model": "m", "reasoning_effort": "high"}) ; "pinned_max_drops_to_the_highest_level")]
     #[test_case(PINNED_MODEL, ThinkingConfig::Adaptive, json!({"model": "m"}) ; "pinned_adaptive_leaves_it_to_the_server")]
     #[test_case(r#"{"id":"m","supports_thinking":false}"#, ThinkingConfig::Effort(High), json!({"model": "m"}) ; "no_thinking_sends_nothing")]
+    #[test_case(r#"{"id":"m","requires_thinking":true}"#, ThinkingConfig::Effort(High), json!({"model": "m", "reasoning_effort": "high"}) ; "required_thinking_sends_the_effort")]
     #[test_case(PINNED_FIELDS_MODEL, ThinkingConfig::Effort(High), json!({"model": "m", "reasoning_effort": "xhigh"}) ; "declared_fields_outrank_the_pin")]
     #[test_case(FIELDS_MODEL, ThinkingConfig::Effort(High), json!({"model": "m", "reasoning_effort": "xhigh"}) ; "declared_level_merges")]
     #[test_case(FIELDS_MODEL, ThinkingConfig::Off, json!({"model": "m"}) ; "declared_without_off_sends_nothing")]
@@ -929,6 +931,14 @@ mod tests {
     const EFFORT_REFUSAL: Canned = Canned::json(
         400,
         r#"{"error":{"message":"unsupported parameter: reasoning_effort","type":"invalid_request_error"}}"#,
+    );
+    const HIGH_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning_effort"}}"#,
+    );
+    const RESPONSES_HIGH_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning.effort"}}"#,
     );
     const UNRELATED_REFUSAL: Canned = Canned::json(
         400,
@@ -1046,6 +1056,51 @@ mod tests {
         assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
         assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
         assert_eq!(gateway.sent(EFFORT_FIELD), [true, false, false]);
+    }
+
+    /// LiteLLM in front of Azure refuses the block and takes the effort, so one
+    /// refusal must not cost the other field.
+    #[test_case(LITELLM_REFUSAL, [ThinkingConfig::Off, ThinkingConfig::Effort(Low)], [THINKING_FIELD, EFFORT_FIELD] ; "block_refused_effort_still_sent")]
+    #[test_case(EFFORT_REFUSAL, [ThinkingConfig::Effort(Low), ThinkingConfig::Off], [EFFORT_FIELD, THINKING_FIELD] ; "effort_refused_block_still_sent")]
+    #[tokio::test]
+    async fn a_refusal_is_remembered_for_its_field_only(
+        refusal: Canned,
+        [refused_mode, taken_mode]: [ThinkingConfig; 2],
+        [refused, taken]: [&str; 2],
+    ) {
+        let script = Vec::leak(vec![refusal, ANSWER, ANSWER, ANSWER]);
+        let gateway = Gateway::serve_model(
+            json!({"id": GATEWAY_MODEL, "supports_thinking": true}),
+            script,
+        );
+
+        for mode in [refused_mode, taken_mode, refused_mode] {
+            assert!(gateway.ask_with(mode).await.is_ok());
+        }
+        assert_eq!(gateway.sent(refused), [true, false, false, false]);
+        assert_eq!(gateway.sent(taken), [false, false, true, false]);
+    }
+
+    /// A refused `high` must not silently cost the user `low` as well.
+    #[test_case(HIGH_REFUSAL ; "chat_spelling")]
+    #[test_case(RESPONSES_HIGH_REFUSAL ; "responses_spelling")]
+    #[tokio::test]
+    async fn a_refused_level_leaves_the_others(refusal: Canned) {
+        let script = Vec::leak(vec![refusal, ANSWER, ANSWER, ANSWER]);
+        let gateway = Gateway::serve_model(
+            json!({"id": GATEWAY_MODEL, "supports_thinking": true}),
+            script,
+        );
+
+        for level in [High, Low, High] {
+            assert!(
+                gateway
+                    .ask_with(ThinkingConfig::Effort(level))
+                    .await
+                    .is_ok()
+            );
+        }
+        assert_eq!(gateway.sent(EFFORT_FIELD), [true, false, true, false]);
     }
 
     #[tokio::test]

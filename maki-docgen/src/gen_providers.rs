@@ -221,7 +221,7 @@ supports_vision = false
 | `max_output_tokens` | u32 | protocol default | Max completion tokens |
 | `supports_tool_examples` | bool | protocol default | |
 | `supports_thinking` | bool | protocol default | On generic `openai` entries, `true` also sends the effort as `reasoning_effort` |
-| `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` or `supports_thinking = true` its only wire effect is that the `disabled` block is never sent |
+| `requires_thinking` | bool | false | For APIs that reject requests with thinking disabled. Implies `supports_thinking` and raises thinking to minimal effort when off (including compaction). On generic `openai` entries without `thinking_fields` it also sends the effort, as `supports_thinking = true` does, and the `disabled` block is never sent |
 | `thinking_fields` | table | unset | How this model spells each thinking mode on the wire. On generic `openai` entries it replaces what `supports_thinking = true` sends, and it implies `supports_thinking` |
 | `supports_vision` | bool | protocol default | When false, image input and `view_image` are off |
 | `pricing_input` / `pricing_output` | f64 | 0 | USD per 1M tokens |
@@ -251,7 +251,7 @@ max = {{ reasoning_effort = "xhigh" }}
 
 A mode you left out sends nothing. The built-in `ollama` slug needs no thinking keys, because it asks Ollama which levels each model takes (see [Ollama](#ollama)). To override that for a model, set `[ollama].base_url` (or `OLLAMA_HOST`) and give `[[ollama.models]]` the thinking keys. Only `supports_thinking`, `requires_thinking` and `thinking_fields` overlay onto a built-in slug. The rest of the entry stays ignored, and startup names the keys it dropped.
 
-Without `thinking_fields`, maki sends `"thinking": {{"type": "disabled"}}` when thinking is off. When it is on, maki sends nothing unless the entry has `supports_thinking = true`. GLM and Kimi gateways need this block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Some gateways, such as LiteLLM in front of Azure, reject the block or the effort. Maki then retries without the rejected field, and if the retry works, leaves both out for that model until restart.
+Without `thinking_fields`, maki sends `"thinking": {{"type": "disabled"}}` when thinking is off. When it is on, maki sends nothing unless the entry has `supports_thinking = true` or `requires_thinking = true`. GLM and Kimi gateways need this block to stop reasoning. Declaring `thinking_fields` replaces it, so add an `off` key if your gateway needs one. Some gateways, such as LiteLLM in front of Azure, reject the block or the effort. Maki then retries without the rejected field, and if the retry works, leaves it out for that model until restart. For the effort this counts per level, so a model that rejects `high` still gets `low`.
 
 You can also create a custom provider interactively with `maki auth login` and choosing the custom option. That writes a starter entry to this file.
 
@@ -304,7 +304,7 @@ like = "deepseek/deepseek-flash"
 like = "anthropic/claude-opus-5"
 ```
 
-A model without a native route goes out as chat completions, and claims thinking only with `supports_thinking = true`. It then sends the effort as chat's `reasoning_effort`, whatever `like` names. A gateway that refuses the field gets one replay without it, and Maki leaves the field out for that model until restart:
+A model without a native route goes out as chat completions, and claims thinking only with `supports_thinking = true`. It then sends the effort as chat's `reasoning_effort`, whatever `like` names. A gateway that refuses the field gets one replay without it, and Maki leaves that level out for that model until restart:
 
 ```toml
 [aperture.overrides.azureai.models."gpt-6.1-sol"]
