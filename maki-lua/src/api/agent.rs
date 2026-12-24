@@ -1802,7 +1802,8 @@ async fn dispatch_racing_live(
         tokio::select! {
             biased;
             done = &mut run => {
-                while let Ok(ev) = rx.try_recv() {
+                rx.close();
+                while let Some(ev) = rx.recv().await {
                     cbs.deliver(ev).await;
                 }
                 return done;

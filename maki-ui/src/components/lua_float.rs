@@ -330,6 +330,10 @@ impl FloatManager {
     /// a window raised over another and left where it was opened would be drawn
     /// in front while the one underneath went on taking the key. The sort is
     /// stable, so windows sharing a `zindex` keep open order.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the event loop polls every source again before it sleeps"
+    )]
     pub fn drain_commands(&mut self) -> Dirty {
         let mut closed_ids = Vec::new();
         let mut dirty = Dirty::NO;

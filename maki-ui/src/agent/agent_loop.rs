@@ -304,6 +304,10 @@ impl AgentLoop {
         // name the model that is current now.
         let slot = self.seed.model_slot.load();
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs on a tokio worker, which has a parker of its own"
+        )]
         while self.answer_rx.lock().await.try_recv().is_ok() {}
 
         let mut agent = Agent::new(

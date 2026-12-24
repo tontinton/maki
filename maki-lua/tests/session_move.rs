@@ -1,6 +1,8 @@
 //! Subagent sessions under a call that moved to the background: they report
 //! to the chat, outlive the run that started them, and stop by their own id.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use maki_lua::test_support::wait_next;

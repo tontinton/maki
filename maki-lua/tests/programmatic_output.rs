@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 #[cfg(unix)]
 use std::env;
 use std::fs;

@@ -2,6 +2,8 @@
 //! gates both `describe` text and the handler's fn-map, so what the model
 //! sees is exactly what the interpreter can call.
 
+#![allow(clippy::disallowed_methods)]
+
 use maki_lua::test_support::wait_next;
 use std::collections::HashMap;
 use std::iter;

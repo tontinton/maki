@@ -3,6 +3,8 @@
 //! `Action`s returned by `App::update()`. Scroll and drag events are coalesced from
 //! the queue to avoid jank.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod animation;
 pub mod app;
 mod appearance;

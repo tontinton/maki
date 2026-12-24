@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod cli;
 mod cmd;
 mod interrupt;

@@ -105,6 +105,10 @@ impl BtwModal {
         self.open
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the event loop polls every source again before it sleeps"
+    )]
     pub fn poll(&mut self) -> Dirty {
         let Some(ref mut rx) = self.rx else {
             return Dirty::NO;

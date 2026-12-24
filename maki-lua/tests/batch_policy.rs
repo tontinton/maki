@@ -1,6 +1,8 @@
 //! Tests the batch plugin's policy end-to-end: real plugin source, real
 //! `maki.async.gather`, with tool dispatch replaced by a scriptable Lua stub.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use maki_lua::test_support::wait_next;

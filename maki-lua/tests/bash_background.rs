@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 //! The bundled bash plugin moved to the background through the runtime's hook
 //! path: the receipt, the output log, the bounded tail and the timeout option.
