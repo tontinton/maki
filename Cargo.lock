@@ -3520,18 +3520,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jsonrepair"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbd084aab201d699b6da54bc10fbedf1ab92c984eeb306d40546fa675184ec06"
-dependencies = [
- "memchr",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "jsonschema"
 version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3870,7 +3858,6 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "jiff 1.1.0",
- "jsonrepair",
  "maki-config",
  "maki-otel",
  "maki-providers",

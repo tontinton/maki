@@ -13,9 +13,8 @@ use std::fmt::{self, Display, Formatter, Write};
 use std::slice;
 use std::sync::{LazyLock, Mutex};
 
-use jsonrepair::{Options as RepairOpts, loads as repair_loads};
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::warn;
 
 pub(crate) const PARAM_PREVIEW_MAX: usize = 120;
 
@@ -866,24 +865,9 @@ fn parse_bool_like(s: &str) -> Option<bool> {
 }
 
 fn coerce_str_to(s: &str, expected: ParamKind) -> Option<Value> {
-    let trimmed = s.trim();
-    if !matches!(trimmed.as_bytes().first(), Some(b'[' | b'{')) {
-        return None;
-    }
-
-    if let Ok(parsed) = serde_json::from_str::<Value>(s)
-        && ParamKind::of(&parsed) == expected
-    {
-        return Some(parsed);
-    }
-
-    let repaired = repair_loads(s, &RepairOpts::default()).ok()?;
-    if ParamKind::of(&repaired) == expected {
-        debug!(input = %preview(s), "repaired malformed JSON");
-        Some(repaired)
-    } else {
-        None
-    }
+    serde_json::from_str::<Value>(s)
+        .ok()
+        .filter(|parsed| ParamKind::of(parsed) == expected)
 }
 
 fn log_coercion(
@@ -1589,9 +1573,9 @@ mod tests {
     }
 
     #[test]
-    fn coerce_stringified_array_with_unescaped_inner_quotes_via_repair() {
-        let broken = r#"[{"old_string": "const x = { \"color\": 1 };", "new_string": "fixed"}]"#;
-        let input = json!({"path": "/x", "edits": broken});
+    fn coerce_stringified_array_with_escaped_inner_quotes() {
+        let edits = r#"[{"old_string": "const x = { \"color\": 1 };", "new_string": "fixed"}]"#;
+        let input = json!({"path": "/x", "edits": edits});
         let out = validate(&MULTIEDIT_LIKE, input).unwrap();
         assert_eq!(out["edits"][0]["new_string"], "fixed");
     }
@@ -1680,6 +1664,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test_case(&EDIT_ENTRY,  r#"{"tool": "bash">"#,                          ParamKind::Object ; "truncated_object")]
+    #[test_case(&EDITS_ARRAY, r#"[{"tool": "bash">"#,                         ParamKind::Array  ; "truncated_array")]
+    #[test_case(&EDIT_ENTRY,  r#"{"a": "b"c" >"#,                             ParamKind::Object ; "stray_quote_then_punctuation")]
+    #[test_case(&EDIT_ENTRY,  r#"{"old_string": "a", "new_string": "\d+"}"#,  ParamKind::Object ; "invalid_escape")]
+    fn malformed_stringified_json_is_a_type_error(
+        schema: &ParamSchema,
+        malformed: &str,
+        wanted: ParamKind,
+    ) {
+        let err = validate(schema, json!(malformed)).unwrap_err();
+        assert!(
+            matches!(
+                err.kind,
+                ToolInputErrorKind::TypeMismatch {
+                    expected,
+                    got: ParamKind::String,
+                    ..
+                } if expected == wanted
+            ),
+            "render: {err}"
+        );
     }
 
     const ALIAS_SCHEMA: ParamSchema = ParamSchema::Object {
