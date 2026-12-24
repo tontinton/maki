@@ -234,13 +234,13 @@ enum Next {
 
 /// What the session does next: a run, or a rewind between two runs.
 enum Step {
-    Run(Next),
+    Run(Box<Next>),
     Rewind(Option<String>),
 }
 
 impl Step {
     fn asked(id: InputId, input: SessionInput) -> Self {
-        Self::Run(match input {
+        Self::Run(Box::new(match input {
             SessionInput::Prompt(input) => Next::Prompt(id, input),
             SessionInput::Batch(batch) => Next::Batch(id, batch),
             SessionInput::Compact(guidance) => {
@@ -250,7 +250,7 @@ impl Step {
                 Next::Compact(id, trigger, Some(workflow))
             }
             SessionInput::Rewind { through } => return Self::Rewind(through),
-        })
+        }))
     }
 }
 
@@ -360,7 +360,7 @@ impl Inputs {
                 biased;
                 asked = self.host.recv() => asked.map(|(id, asked)| Step::asked(id, asked)),
                 request = keep_alive.mailbox.next_compact() => {
-                    Some(Step::Run(Next::Requested(request)))
+                    Some(Step::Run(Box::new(Next::Requested(request))))
                 }
             };
             if asked.is_some() {
@@ -374,7 +374,7 @@ impl Inputs {
                     .take_compact_or_close()
                     .map(Next::Requested),
             };
-            next.map(Step::Run)
+            next.map(|next| Step::Run(Box::new(next)))
         };
         let next = tokio::select! {
             biased;
@@ -1876,7 +1876,7 @@ impl Driver {
     async fn run(mut self) -> Option<SessionTrack> {
         while let Some(step) = self.inputs.next().await {
             let mut next = match step {
-                Step::Run(next) => next,
+                Step::Run(next) => *next,
                 Step::Rewind(through) => {
                     if !self.keeper.rewind(through.as_deref(), &self.mailbox) {
                         let _ = self.base_tx.send(AgentEvent::RewindMissed);
@@ -3529,7 +3529,7 @@ mod tests {
     impl Step {
         fn into_run(self) -> Next {
             match self {
-                Self::Run(next) => next,
+                Self::Run(next) => *next,
                 Self::Rewind(_) => panic!("{REWIND_OPENS_NO_RUN}"),
             }
         }

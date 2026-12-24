@@ -3,7 +3,9 @@
 //! machine.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use thiserror::Error;
@@ -39,6 +41,7 @@ pub enum TargetError {
     RelativeSocket,
 }
 
+#[cfg(any(unix, test))]
 impl Target {
     /// The folder the session works in on the host: the one named, else
     /// `here`, which a host of this machine shares.

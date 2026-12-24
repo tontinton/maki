@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+#[cfg(unix)]
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::env;
@@ -15,7 +16,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::store_new;
-use maki_protocol::{LiveState, SessionSummary as HostSummary};
+use maki_protocol::LiveState;
+#[cfg(unix)]
+use maki_protocol::SessionSummary as HostSummary;
 use maki_storage::id::MakiId;
 use maki_storage::paths;
 use maki_storage::sessions::{SessionClaim, SessionSummary};
@@ -55,6 +58,7 @@ const RUNNING_MARK: &str = "[running]";
 const WAITING_MARK: &str = "[waiting]";
 const UNREACHABLE_MARK: &str = "[unreachable]";
 const LIVE_MARK: &str = "[live]";
+#[cfg(unix)]
 const MILLIS_PER_SEC: u64 = 1000;
 
 /// What `maki serve` says of the sessions it runs, by id.
@@ -117,6 +121,7 @@ pub fn list(global: bool, json: bool, storage: &StateDir, live: &LiveSessions) -
 /// What `maki attach` lists: every session a daemon keeps, newest first,
 /// the ones it runs marked as `maki session list` marks them. `--json`
 /// prints the daemon's own summaries.
+#[cfg(unix)]
 pub fn list_remote(sessions: Vec<HostSummary>, json: bool) -> Result<()> {
     if json {
         let listed = serde_json::to_string(&sessions).context("serialize session summaries")?;

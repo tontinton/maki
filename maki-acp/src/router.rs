@@ -778,6 +778,7 @@ pub(crate) struct Supervised {
     pub(crate) stdout: Box<dyn AsyncRead + Send + Unpin>,
     /// Why it went away: its exit status and its last lines of stderr.
     pub(crate) exit: BoxFuture<'static, String>,
+    #[cfg(unix)]
     pub(crate) pid: Option<u32>,
     /// Dropping it kills the process.
     pub(crate) process: AbortOnDropHandle<()>,
@@ -792,6 +793,7 @@ pub(crate) fn supervise(child: ChildIo) -> Supervised {
         stderr,
         process,
     } = child;
+    #[cfg(unix)]
     let pid = process.as_ref().and_then(Process::id);
     let stderr_tail = tokio::spawn(copy_stderr(stderr));
     let (status_tx, status_rx) = oneshot::channel();
@@ -808,6 +810,7 @@ pub(crate) fn supervise(child: ChildIo) -> Supervised {
         stdin,
         stdout,
         exit: Box::pin(exit),
+        #[cfg(unix)]
         pid,
         process: AbortOnDropHandle::new(supervisor),
     }

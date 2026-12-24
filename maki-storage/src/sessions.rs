@@ -3248,6 +3248,7 @@ mod tests {
     const HALF_A_RECORD: usize = 40;
     const RECORD_AND_A_HALF: usize = 100;
     const FULL_DISK: &str = "no space left";
+    #[cfg(unix)]
     const ONLY_THEIRS: &str = "what another process wrote is archived, once, and nothing else";
     const TEMP_LEFT: &str = "a temp file goes exactly when no other process can be writing it";
     const STILL_GROWS: &str = "a log that cannot be rewritten must still take appends";

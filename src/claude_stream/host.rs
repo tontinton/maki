@@ -59,6 +59,10 @@ pub enum Host<'a> {
     /// A `LocalHost` of this process, built from its startup stack.
     Local(&'a Bootstrap),
     /// A host in another process, reached by `--remote`.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "only `cmd::attach` builds it, which is unix only")
+    )]
     Remote(Arc<dyn SessionApi>),
 }
 

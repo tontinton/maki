@@ -752,6 +752,7 @@ impl RemoteHost {
     /// why it went away. From then on every call fails with that, and every
     /// stream ends without `SessionEnded`. A handshake that outlasts
     /// `handshake` fails.
+    #[cfg(unix)]
     pub(crate) async fn single(
         name: String,
         reader: DialedReader,
@@ -795,11 +796,13 @@ impl RemoteHost {
         })
     }
 
+    #[cfg(unix)]
     pub(crate) fn is_gone(&self) -> bool {
         matches!(*self.shared.link.borrow(), Link::Gone(_))
     }
 
     /// Resolves once the host is out of reach for good.
+    #[cfg(any(unix, test))]
     pub(crate) async fn gone(&self) {
         let mut link = self.shared.link.subscribe();
         let _ = link.wait_for(|link| matches!(link, Link::Gone(_))).await;
