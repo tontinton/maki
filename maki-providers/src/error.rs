@@ -397,6 +397,8 @@ impl AgentError {
     /// `argument supplied: thinking`, `["body","thinking"]`), so we look for
     /// the name as a whole word. `-` and `_` count as part of a word, or the
     /// `kimi-k2-thinking` model id that servers echo back would match too.
+    /// A gateway that translates to the Responses API names `reasoning_effort`
+    /// as `reasoning.effort`.
     pub fn rejects_param(&self, param: &str) -> bool {
         let Self::Api {
             status, message, ..
@@ -405,9 +407,12 @@ impl AgentError {
             return false;
         };
         BODY_REFUSED_STATUSES.contains(status)
-            && message
+            && (message
                 .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
                 .any(|word| word == param)
+                || param
+                    .split_once('_')
+                    .is_some_and(|(parent, child)| message.contains(&format!("{parent}.{child}"))))
     }
 
     pub fn is_unsupported_reasoning_summary(&self) -> bool {
@@ -729,6 +734,15 @@ mod tests {
             api_msg(status, body).rejects_param(THINKING_PARAM),
             expected
         );
+    }
+
+    const EFFORT_PARAM: &str = "reasoning_effort";
+
+    #[test_case(r#"{"error":{"message":"unsupported parameter: reasoning_effort"}}"#, true ; "chat_spelling")]
+    #[test_case(r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning.effort"}}"#, true ; "responses_spelling")]
+    #[test_case(UNKNOWN_PARAMETER_BODY, false ; "other_reasoning_field")]
+    fn rejects_param_knows_both_effort_spellings(body: &str, expected: bool) {
+        assert_eq!(api_msg(400, body).rejects_param(EFFORT_PARAM), expected);
     }
 
     fn opencode_body(error_type: &str, message: &str) -> String {
