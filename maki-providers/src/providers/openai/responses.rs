@@ -757,6 +757,7 @@ mod tests {
             &tx,
             &ResolvedAuth::for_test(Some(base_url), Vec::new()),
             Duration::from_secs(1),
+            false,
         )
         .await
         .unwrap_err();
