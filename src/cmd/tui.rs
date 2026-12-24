@@ -212,11 +212,21 @@ async fn build_stack(
 }
 
 /// The tab a run opens on. Which session that is lives in [`crate::resume`],
-/// and the only step left here is the TUI-only one: an explicit `--model` is a
-/// choice about the session being opened, and a session's own spec is what
-/// every later switch reads.
-fn open_tab(resolved: Resolved, model: &str, explicit_model: bool, cwd: &str) -> OpenSession {
+/// and only the TUI-only steps are left here. Prompts still queued wait for the
+/// user, but with `--exit-on-done` nobody is there to press Enter, and maki
+/// would never exit. An explicit `--model` is a choice about the session being
+/// opened, and a session's own spec is what every later switch reads.
+fn open_tab(
+    resolved: Resolved,
+    model: &str,
+    explicit_model: bool,
+    exit_on_done: bool,
+    cwd: &str,
+) -> OpenSession {
     let mut tab = resolved.into_session(model, cwd);
+    if !exit_on_done {
+        tab.hold_queued_prompts();
+    }
     if explicit_model {
         tab.session.set_model(model.to_owned());
     }
@@ -462,6 +472,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         resolved,
         &stack.model.spec(),
         cli.model.is_some(),
+        cli.exit_on_done,
         &cwd_str,
     )];
     let mut focused = 0;
@@ -624,6 +635,7 @@ mod tests {
     use maki_agent::tools::ToolRegistry;
     use maki_config::RawConfig;
     use maki_providers::Message;
+    use maki_storage::id::MakiId;
     use maki_storage::sessions::SessionClaim;
     use maki_ui::AppSession;
     use std::fs;
@@ -636,6 +648,7 @@ mod tests {
     const STORED_SPEC: &str = "zai/glm-4.6";
     const CWD: &str = "/project";
     const STORED_MESSAGE: &str = "the turn the stored session already had";
+    const QUEUED_PROMPT: &str = "the prompt it never got to";
 
     fn no_names(_: &PluginHost) -> Result<Vec<String>> {
         Ok(Vec::new())
@@ -796,19 +809,13 @@ mod tests {
         plugin_host.begin_shutdown();
     }
 
-    /// A session's recorded spec is the single source of truth for the model
-    /// its tab runs on, so both directions matter. An explicit `--model` used
-    /// to be ignored on a resumed session, and without one the startup default
-    /// must not overwrite the recorded spec, or per tab models die on every
-    /// restart.
-    #[test_case(false, STORED_SPEC ; "a resumed tab keeps its own spec")]
-    #[test_case(true, STARTUP_SPEC ; "explicit model wins over a resumed spec")]
-    fn explicit_model_overrides_only_a_resumed_spec(explicit_model: bool, expected_spec: &str) {
+    fn resumed_session(explicit_model: bool, exit_on_done: bool) -> (MakiId, AppSession) {
         let dir = tempdir().expect("tempdir");
         let storage = StateDir::from_path(dir.path().join("state"));
         let cwd = dir.path().to_string_lossy().into_owned();
         let mut stored = AppSession::new(STORED_SPEC, &cwd);
         stored.push_message(Message::user(STORED_MESSAGE.to_owned()));
+        stored.meta.queued_messages = vec![QUEUED_PROMPT.to_owned()];
         let stored_id = stored.id;
         stored
             .save(
@@ -818,8 +825,36 @@ mod tests {
             .expect("write session to disk");
         let resolved = resume::resolve(&Cli::parse_from(["maki", "-c"]), &cwd, &storage)
             .expect("continue resolves");
+        let session = open_tab(resolved, STARTUP_SPEC, explicit_model, exit_on_done, &cwd).session;
+        (stored_id, session)
+    }
 
-        let session = open_tab(resolved, STARTUP_SPEC, explicit_model, &cwd).session;
+    #[test]
+    fn a_resumed_tab_does_not_send_its_queue() {
+        let (_, session) = resumed_session(false, false);
+
+        assert!(session.meta.queued_messages.is_empty());
+        let draft = session.meta.input_draft.as_deref().map(str::trim_end);
+        assert_eq!(draft, Some(QUEUED_PROMPT));
+    }
+
+    #[test]
+    fn exit_on_done_still_sends_the_queue() {
+        let (_, session) = resumed_session(false, true);
+
+        assert_eq!(session.meta.queued_messages, [QUEUED_PROMPT]);
+        assert_eq!(session.meta.input_draft, None);
+    }
+
+    /// A session's recorded spec is the single source of truth for the model
+    /// its tab runs on, so both directions matter. An explicit `--model` used
+    /// to be ignored on a resumed session, and without one the startup default
+    /// must not overwrite the recorded spec, or per tab models die on every
+    /// restart.
+    #[test_case(false, STORED_SPEC ; "a resumed tab keeps its own spec")]
+    #[test_case(true, STARTUP_SPEC ; "explicit model wins over a resumed spec")]
+    fn explicit_model_overrides_only_a_resumed_spec(explicit_model: bool, expected_spec: &str) {
+        let (stored_id, session) = resumed_session(explicit_model, false);
 
         assert_eq!(session.id, stored_id);
         assert_eq!(
@@ -842,7 +877,7 @@ mod tests {
         let storage = StateDir::from_path(dir.path().join("state"));
         let resolved = Resolved::fresh(&storage);
         let id = resolved.id.id();
-        let session = open_tab(resolved, STARTUP_SPEC, false, CWD).session;
+        let session = open_tab(resolved, STARTUP_SPEC, false, false, CWD).session;
 
         assert_eq!(session.id, id);
         assert!(session.messages().is_empty());

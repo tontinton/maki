@@ -33,6 +33,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
+const HELD_PROMPT_GAP: &str = "\n\n";
 
 /// What `App::checkpoint` last handed to the writer: which session, how far
 /// along it was, and when. The id is part of it because a session swapped into
@@ -165,6 +166,34 @@ fn moved_outcomes(
         .into_iter()
         .map(|(id, outcome)| (id.to_owned(), outcome))
         .collect()
+}
+
+impl OpenSession {
+    /// For a session opened at process start. The terminal may have started
+    /// this process with nobody watching, so the prompts still queued wait in
+    /// the input box, after the draft, for someone to press Enter.
+    pub fn hold_queued_prompts(&mut self) {
+        let meta = &mut self.session.meta;
+        if meta.queued_messages.is_empty() {
+            return;
+        }
+        let queued = mem::take(&mut meta.queued_messages);
+        let held: Vec<String> = meta
+            .input_draft
+            .take()
+            .into_iter()
+            .chain(queued)
+            // An image sent alone has no text, and the queue stores only text.
+            .filter(|text| !text.is_empty())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        // The gap at the end keeps what was typed while maki starts apart.
+        let text = held.join(HELD_PROMPT_GAP) + HELD_PROMPT_GAP;
+        meta.input_draft_writers = meta.input_draft_writers.or_else(|| turn_writers(&text));
+        meta.input_draft = Some(text);
+    }
 }
 
 impl App {

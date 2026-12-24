@@ -5132,6 +5132,49 @@ fn restore_resumed_session_flushes_queued_messages_and_round_trips() {
     assert_eq!(app.state.session.meta.queued_messages, ["q1", "q2"]);
 }
 
+/// A process start sends nothing by itself, Enter does. A queued image without
+/// text is stored empty and leaves no gap behind.
+#[test_case(None,          &["q1", "q2"], "q1\n\nq2"           ; "several_prompts")]
+#[test_case(Some("draft"), &["q1"],       "draft\n\nq1"        ; "after_the_draft")]
+#[test_case(None,          &["", "q1"],   "q1"                 ; "an_image_without_text")]
+fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], expected: &str) {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.push_message(Message::user(RESUMED_PROMPT.into()));
+    session.meta.input_draft = draft.map(Into::into);
+    session.meta.queued_messages = queued.iter().map(ToString::to_string).collect();
+    let mut tab = tmp_tab(session);
+
+    tab.hold_queued_prompts();
+    let mut app = spawned_app(tab, test_permissions(false));
+    app.restore_resumed_session();
+
+    assert!(app.queue.is_empty());
+    assert_eq!(app.input_box.buffer.value(), format!("{expected}\n\n"));
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let [Action::SendMessage(input)] = actions.as_slice() else {
+        panic!("Enter sends the held prompts");
+    };
+    assert_eq!(input.message, expected);
+}
+
+/// A plugin may have queued the prompt, so Enter must not run it as the user's
+/// shell line, and it must not clear what is known about the draft.
+#[test_case(None,                         SHELL_LINE => Some(StoredWriters::Agent)   ; "a_shell_line")]
+#[test_case(None,                         PLAIN_LINE => None                         ; "a_message")]
+#[test_case(Some(StoredWriters::Unknown), PLAIN_LINE => Some(StoredWriters::Unknown) ; "a_draft_a_plugin_wrote")]
+fn held_prompts_keep_their_writers(
+    draft: Option<StoredWriters>,
+    queued: &str,
+) -> Option<StoredWriters> {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.meta.input_draft = draft.map(|_| TYPED_DRAFT.into());
+    session.meta.input_draft_writers = draft;
+    session.meta.queued_messages = vec![queued.into()];
+    let mut tab = tmp_tab(session);
+    tab.hold_queued_prompts();
+    tab.session.meta.input_draft_writers
+}
+
 const LOST_ID: &str = "toolu_lost";
 const STORED_RECEIPT_ID: &str = "toolu_stored";
 const RECEIPTS_KEPT: &str = "a checkpoint must never erase receipts it cannot read";
