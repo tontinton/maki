@@ -6,24 +6,15 @@ use maki_providers::{TokenUsage, add_cost};
 use maki_storage::sessions::StoredTokenUsage;
 
 use super::{
-    AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
-    RESTORE_RUN_ID,
+    AUTH_EXPIRED_MSG, App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, RESTORE_RUN_ID,
 };
 use crate::app::session::tool_ids;
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent};
-use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT};
+use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text};
 use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
 };
-use crate::markdown::TRUNCATION_PREFIX;
-
-fn cap_error_text(message: &str) -> String {
-    match message.char_indices().nth(ERROR_BUBBLE_MAX_CHARS) {
-        Some((end, _)) => format!("{}{TRUNCATION_PREFIX}", &message[..end]),
-        None => message.to_owned(),
-    }
-}
 
 /// The task an event belongs to: a transcript names it itself, every other
 /// event through its subagent stamp.
@@ -307,16 +298,20 @@ impl App {
 
     /// The session is gone. If Esc already ended the task, its `Error`
     /// stays. A close mid-prompt leaves tools without a result, and nothing
-    /// after this would settle them. The close knows no verdict, so the final
-    /// result of an adopted subagent's call can still refine it, and its
-    /// badge.
+    /// after this would settle them. The close knows no verdict, so unless the
+    /// plugin reported an error, the final result of an adopted subagent's call
+    /// can still refine it, and its badge.
     fn close_plugin_task(&mut self, chat_idx: usize, subagent_id: Option<&str>) {
         let chat = &mut self.chats[chat_idx];
         chat.cancel_in_progress();
         if !chat.is_finished() {
             chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT);
+            let badge = match chat.finish_outcome() {
+                Some(TaskOutcome::Error) => BackgroundOutcome::Error,
+                _ => BackgroundOutcome::Done,
+            };
             if let Some(id) = subagent_id {
-                self.set_badge_outcome(id, BackgroundOutcome::Done);
+                self.set_badge_outcome(id, badge);
             }
         }
     }
@@ -522,14 +517,8 @@ impl App {
         if plugin.is_none() {
             self.chat_index.insert(id.clone(), idx);
             self.chats[MAIN_CHAT].update_tool_summary(id, &subagent.name);
-            // The row sits in the main chat, so its parent runs the session
-            // model, and only another model is worth naming.
-            if let Some(label) = subagent
-                .model
-                .as_deref()
-                .and_then(|model| self.state.model.subagent_label(model))
-            {
-                self.chats[MAIN_CHAT].update_tool_model(id, label);
+            if let Some(model) = &subagent.model {
+                self.chats[MAIN_CHAT].update_tool_model(id, model);
             }
         }
         let mut chat = self.new_chat(Some(id), subagent.name.clone());

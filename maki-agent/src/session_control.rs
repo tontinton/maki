@@ -98,6 +98,8 @@ struct ControlState {
     /// [`SessionControl::end_reason`], which also sees a cancel from above.
     ended: Option<EndReason>,
     result: Option<Result<String, String>>,
+    /// See [`SessionControl::failure`].
+    reason: Option<String>,
     turn: Turn,
 }
 
@@ -125,6 +127,7 @@ impl SessionControl {
                 activity: Activity::Idle,
                 ended: None,
                 result: None,
+                reason: None,
                 turn: Turn::under(&cancel),
             }),
             pushed: Notify::new(),
@@ -171,8 +174,19 @@ impl SessionControl {
     /// What the session's work came to, as the plugin that ran it says. Only
     /// that plugin knows, since its tool can still fail after every prompt
     /// answered, say on a bad structured result.
-    pub fn report(&self, result: Result<String, String>) {
-        self.lock().result = Some(result);
+    pub fn report(&self, result: Result<String, String>, reason: Option<String>) {
+        let mut state = self.lock();
+        state.result = Some(result);
+        state.reason = reason;
+    }
+
+    /// Why the work failed, for someone who already sees the transcript. The
+    /// error in [`Self::result`] may go on with the partial answer, which they
+    /// would read twice.
+    pub fn failure(&self) -> Option<String> {
+        let state = self.lock();
+        let error = state.result.as_ref()?.as_ref().err()?;
+        Some(state.reason.as_ref().unwrap_or(error).clone())
     }
 
     pub fn result(&self) -> Option<Result<String, String>> {

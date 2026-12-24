@@ -2159,10 +2159,12 @@ Close cancels a running prompt before waiting to flush its history. That
 prompt returns `"session closed"` and any partial text.
 
 {result} tells headless clients how the subagent ended and what it found.
+On an error the subagent's tab ends on `reason`, so leave out what its
+transcript already shows. Without one it ends on `llm_output`.
 
 **Parameters:**
 
-- `{result?}` (`table?`) `{ llm_output, is_error }`, the shape a tool handler returns.
+- `{result?}` (`table?`) `{ llm_output, is_error, reason? }`, the shape a tool handler returns, plus the reason.
 
 ---
 

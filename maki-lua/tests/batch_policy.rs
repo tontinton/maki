@@ -69,10 +69,10 @@ const SUBAGENT_TOOL: &str = "subagent";
 const SUBAGENT_TASK_ID: &str = "t1";
 const SUBAGENT_ANSWER: &str = "s1\ns2\ns3";
 const PLAIN_OUTPUT: &str = "a1\na2";
-/// Mirrors batch's `BOARD_ROW_COLS`.
-const BOARD_ROW_COLS: usize = 72;
-/// Mirrors batch's `RULE_CHAR`, repeated into the `CHILD_RULE` row.
-const RULE_CHAR: &str = "─";
+/// Mirrors batch's `RULE_CHAR`, repeated into the row between two children.
+const RULE_CHAR: char = '─';
+/// More than a folded failure shows on any terminal.
+const HUGE_ERROR_COLS: usize = 10_000;
 const ELLIPSIS: &str = "…";
 const CHILD_USAGE: &str = "12.3k↑ 456↓ $0.123";
 /// Wildly generous vs the expected kill (one poll plus one
@@ -780,11 +780,24 @@ fn snapshot_lines(snapshot: &BufferSnapshot) -> Vec<Vec<(String, SpanStyle)>> {
         .collect()
 }
 
+/// A rule fills the terminal the test happens to run in, so it reads as one
+/// [`RULE_CHAR`] here.
 fn line_texts(lines: &[Vec<(String, SpanStyle)>]) -> Vec<String> {
     lines
         .iter()
-        .map(|l| l.iter().map(|(t, _)| t.as_str()).collect())
+        .map(|l| {
+            let text: String = l.iter().map(|(t, _)| t.as_str()).collect();
+            if text.starts_with(RULE_CHAR) {
+                child_rule()
+            } else {
+                text
+            }
+        })
         .collect()
+}
+
+fn line_cols(line: &[(String, SpanStyle)]) -> usize {
+    line.iter().map(|(text, _)| text.chars().count()).sum()
 }
 
 fn lines_text(lines: &[Vec<(String, SpanStyle)>]) -> String {
@@ -949,12 +962,12 @@ fn a_stopped_child_reads_cancelled_and_keeps_it_on_restore(notes: &str) {
 
 /// A moved batch stays a board once settled, and after a reload: each result
 /// already reached the model as a notice, so the full report would only
-/// repeat them. A failure keeps its newest row, cut to one screen line, and a
-/// stop or a success shows just its header.
+/// repeat them. A failure keeps its newest row, which may wrap but
+/// never bury the board, and a stop or a success shows just its header.
 #[test]
 fn a_moved_batch_stays_a_board_once_settled() {
     let (_reg, host) = load_batch_host();
-    let long = "x".repeat(2 * BOARD_ROW_COLS);
+    let long = "x".repeat(HUGE_ERROR_COLS);
     let lines = restore_snapshot_lines(
         &host,
         batch_input(json!([
@@ -969,17 +982,18 @@ fn a_moved_batch_stays_a_board_once_settled() {
             { "tool": STOPPED_TOOL, "status": STATUS_ERROR, "output": STOPPED_ERR, "stopped": true },
         ] })),
     );
-    let cut = format!(
-        "{}{ELLIPSIS}",
-        "x".repeat(BOARD_ROW_COLS - ELLIPSIS.chars().count())
-    );
+    let texts = line_texts(&lines);
+    let reason = &texts[3];
+    let screen_line = line_cols(&lines[1]);
+    assert!(reason.ends_with(ELLIPSIS), "{reason}");
+    assert!((screen_line + 1..HUGE_ERROR_COLS).contains(&line_cols(&lines[3])));
     assert_eq!(
-        line_texts(&lines),
+        texts,
         [
             child_header(FINISHED_ICON, OK_TOOL),
             child_rule(),
             child_header(FINISHED_ICON, BOOM_TOOL),
-            body_line(&cut),
+            reason.clone(),
             child_rule(),
             child_header(FINISHED_ICON, STOPPED_TOOL),
         ]
@@ -1301,9 +1315,9 @@ fn body_line(text: &str) -> String {
     format!("{BODY_INDENT}{text}")
 }
 
-/// The dim row batch's `CHILD_RULE` draws between two children.
+/// The dim row between two children, as [`line_texts`] shows it.
 fn child_rule() -> String {
-    RULE_CHAR.repeat(BODY_INDENT.len() + BOARD_ROW_COLS)
+    RULE_CHAR.to_string()
 }
 
 /// A rule parts every pair of children, short ones included, on a

@@ -1328,8 +1328,6 @@ const LIVE_NAME: &str = "check the fixture";
 const LIVE_ANSWER: &str = "nothing to report";
 const FAULT_MSG: &str = "the model refused to answer";
 const FAULT_TOOL: &str = "the scripted model";
-/// Mirrors the card's `LINE_COLS`, the right edge a call's result slot is flush with.
-const CARD_COLS: usize = 72;
 /// What the slot of a finished `peek` row shows for its one-line output.
 const PEEK_ANNOTATION: &str = "1 line";
 /// Mirrors the card's `STATS_MARK`, which leads its stats row.
@@ -1432,12 +1430,11 @@ fn card_lines(buf: &SharedBuf) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// A finished `peek` row: its drawn header first, its annotation flush with
-/// the card's right edge.
+/// A finished `peek` row: its drawn header first, its annotation last. How far
+/// apart they are depends on the terminal the test runs in.
 fn is_finished_peek_row(row: &str) -> bool {
     row.starts_with(&format!("{FINISHED_MARK}{PEEK_ROW_PREFIX}{DRAWN_HEAD}"))
         && row.ends_with(PEEK_ANNOTATION)
-        && row.chars().count() == CARD_COLS
 }
 
 fn peek_call() -> ContentBlock {

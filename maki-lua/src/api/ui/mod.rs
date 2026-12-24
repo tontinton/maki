@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crossterm::terminal;
 use maki_agent::UiWaker;
 use maki_agent::tools::compact_duration;
 use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor};
@@ -48,6 +49,7 @@ use win::{WinHandle, WinSender, parse_config_patch};
 
 /// `fg`, `bg` and six modifiers.
 const UI_STYLE_FIELDS: usize = 8;
+const FALLBACK_CELLS: (u16, u16) = (80, 24);
 const INPUT_EDIT: &str = "input_edit";
 const INPUT_DECORATE: &str = "input_decorate";
 const INPUT_SUBMIT: &str = "input_submit";
@@ -438,6 +440,17 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
     Ok(compact_duration(secs))
 }
 
+/// Without a terminal `terminal::size` spawns `tput`, and a live card asks on
+/// every repaint. Windows never spawns it, and has no `window_size`.
+pub(crate) fn terminal_cells() -> (u16, u16) {
+    let size = if cfg!(windows) {
+        terminal::size()
+    } else {
+        terminal::window_size().map(|size| (size.columns, size.rows))
+    };
+    size.unwrap_or(FALLBACK_CELLS)
+}
+
 /// Returns the current terminal size. Handy for sizing floating windows
 /// or wrapping text to fit the screen.
 ///
@@ -447,7 +460,7 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
 /// local half_width = math.floor(size.cols / 2)
 #[lua_fn]
 fn terminal_size(lua: &Lua) -> LuaResult<Table> {
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (cols, rows) = terminal_cells();
     let tbl = lua.create_table()?;
     tbl.set("cols", cols)?;
     tbl.set("rows", rows)?;
@@ -1357,7 +1370,7 @@ fn open_win(
     };
     config.apply_patch(parse_config_patch(&opts));
 
-    let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (term_cols, term_rows) = terminal_cells();
     let border_chrome = match config.border {
         Border::None => 0,
         _ => 2,
