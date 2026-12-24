@@ -3829,6 +3829,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "shell-words",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

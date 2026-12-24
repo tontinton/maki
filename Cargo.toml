@@ -39,6 +39,7 @@ tempfile = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+shell-words = { workspace = true }
 unicode-width = { workspace = true }
 jiff = { workspace = true }
 

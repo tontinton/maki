@@ -44,9 +44,16 @@ const SUCCESS: &str = "success";
 /// dropped, and the rest runs through the login shell, as sshd runs it. The
 /// command's stdio goes through two `cat`s, the link, whose pids `relay`
 /// names. The command's stderr goes to a log of the link, so no stalled
-/// link holds a pipe the test reads to its end.
+/// link holds a pipe the test reads to its end. While `refuse` exists only
+/// the first login works, and each later try is noted there.
 const FAKE_SSH: &str = r#"#!/bin/sh
 set -eu
+echo "@BANNER@" >&2
+if [ -e "@REFUSE@" ] && [ -n "$(ls -A "@LINKS@")" ]; then
+    echo try >>"@REFUSE@"
+    echo "@REFUSAL@" >&2
+    exit 255
+fi
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --) shift; break ;;
@@ -67,6 +74,12 @@ mv "$link/relay.tmp" "$link/relay"
 exec cat <"$link/down" 2>/dev/null 3<&-
 "#;
 const LINKS_PLACEHOLDER: &str = "@LINKS@";
+const BANNER_PLACEHOLDER: &str = "@BANNER@";
+const BANNER: &str = "Welcome to box";
+const REFUSE_PLACEHOLDER: &str = "@REFUSE@";
+const REFUSE_FILE: &str = "refuse";
+const REFUSAL_PLACEHOLDER: &str = "@REFUSAL@";
+const REFUSAL: &str = "me@box: Permission denied (publickey,password).";
 const SSH: &str = "ssh";
 const MAKI: &str = "maki";
 const BIN_DIR: &str = "bin";
@@ -112,6 +125,10 @@ const NOT_ONE_RESULT: &str = "the run did not end on exactly one result";
 const NOT_SUCCESS: &str = "the run did not succeed through the redial";
 const SERIES_BROKEN: &str = "the provider did not see one request series";
 const PROMPT_REPEATED: &str = "the prompt reached the model other than once";
+const NOT_ONE_BANNER: &str = "ssh spoke on the terminal other than while it first dialed";
+const NOT_ENDED: &str = "a refused redial did not end the client with an error";
+const NOT_TOLD_WHY: &str = "the client did not say why ssh was refused";
+const KNOCKED_AGAIN: &str = "the client tried a refused login again";
 const NOT_WRITTEN: &str = "the tool call never ran on the host";
 
 enum Cut {
@@ -186,7 +203,12 @@ impl Remote {
                 .expect(SETUP_FAILED);
         }
         let ssh = bin.join(SSH);
-        let script = FAKE_SSH.replace(LINKS_PLACEHOLDER, &links.display().to_string());
+        let refuse = dir.path().join(REFUSE_FILE);
+        let script = FAKE_SSH
+            .replace(LINKS_PLACEHOLDER, &links.display().to_string())
+            .replace(REFUSE_PLACEHOLDER, &refuse.display().to_string())
+            .replace(BANNER_PLACEHOLDER, BANNER)
+            .replace(REFUSAL_PLACEHOLDER, REFUSAL);
         fs::write(&ssh, script).expect(SETUP_FAILED);
         fs::set_permissions(&ssh, Permissions::from_mode(EXECUTABLE_MODE)).expect(SETUP_FAILED);
         symlink(BINARY, bin.join(MAKI)).expect(SETUP_FAILED);
@@ -238,6 +260,16 @@ impl Remote {
             .filter_map(|entry| fs::read_to_string(entry.path().join(RELAY_FILE)).ok())
             .map(|relay| Link::parse(&relay))
             .collect()
+    }
+
+    /// Only the first login works.
+    fn refuse_redials(&self) {
+        fs::write(self.dir.path().join(REFUSE_FILE), "").expect(SETUP_FAILED);
+    }
+
+    fn refused_redials(&self) -> usize {
+        let tries = fs::read_to_string(self.dir.path().join(REFUSE_FILE)).expect(SETUP_FAILED);
+        tries.lines().count()
     }
 
     fn daemons(&self) -> Vec<Pid> {
@@ -414,7 +446,38 @@ fn print_run_outlives_a_dropped_link(cut: Cut) {
 
     assert_eq!(run.exit_code(), Some(0), "{FAILED_EXIT}: {}", run.stderr());
     assert_one_success(run.received());
+    let banners = run.stderr().matches(BANNER).count();
+    assert_eq!(banners, 1, "{NOT_ONE_BANNER}: {}", run.stderr());
     remote.assert_kept(&sandbox, &provider, &dropped, &cut);
+}
+
+/// The user would have to log in, which a redial never asks for. The client
+/// ends at once, with why and how to go on, and never knocks again.
+#[test]
+fn a_refused_redial_ends_the_print_run() {
+    let sandbox = Sandbox::new();
+    let (turns, keeper) = gated_script(&sandbox);
+    let provider = ScriptedProvider::start(turns);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command
+        .args(PRINT_ARGS)
+        .args([REMOTE_FLAG, HOST])
+        .arg(PROMPT);
+    remote.refuse_redials();
+    let client = Peer::spawn(command);
+
+    remote.drop_mid_run(&keeper, &Cut::Clean);
+    let run = client.finish();
+
+    assert_eq!(run.exit_code(), Some(1), "{NOT_ENDED}: {}", run.stderr());
+    assert!(run.received().any(sdk::is_result), "{NOT_ENDED}");
+    assert!(
+        run.stderr().contains(REFUSAL),
+        "{NOT_TOLD_WHY}: {}",
+        run.stderr()
+    );
+    assert_eq!(remote.refused_redials(), 1, "{KNOCKED_AGAIN}");
 }
 
 #[test]

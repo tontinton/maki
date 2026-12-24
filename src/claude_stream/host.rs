@@ -285,7 +285,8 @@ impl HeadlessSession {
         let id = &self.id;
         Some(match &cli.remote {
             Some(target) => format!(
-                "{STREAM_ENDED} (session {id}), {RUN_MAY_GO_ON}: {RESUME_WITH} `-r {id} --remote {target}`"
+                "{STREAM_ENDED} (session {id}), {RUN_MAY_GO_ON}: {RESUME_WITH} `-r {id} --remote {}`",
+                target.quoted()
             ),
             None => format!("{STREAM_ENDED} (session {id})"),
         })

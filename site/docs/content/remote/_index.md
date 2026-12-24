@@ -77,7 +77,11 @@ The run goes on in the daemon. The client dials again over ssh, takes its stream
 
 A link can also go silent while it stays open, like when ssh stalls. ssh keepalives only check the network, so the client also asks the host for its info every 10 seconds. If no answer comes and nothing moves on the link in either direction for 10 seconds, the client treats it as dropped and dials again. A slow link that still carries a large upload or answer is kept.
 
-The client keeps dialing for as long as the host keeps its place in the stream, 5 minutes. Each ssh dial gives up after 30 seconds without a connection, and no dial runs past those 5 minutes, even one that waits on a password. When the stream ends before the session does, like after 5 minutes out of reach, the client ends with an `error_during_execution` result and exit code 1. The result names the session and how to pick it up, like `-r <id> --remote devbox:/srv/app`. The run still finishes on the host and the session is saved there.
+Only the first dial can ask you for something. A later one has no terminal and runs with `BatchMode=yes`, so ssh refuses a login where it would have asked for a password. An `SSH_ASKPASS` program or `sshpass` only answers the first dial too, so a script that logs in with a password ends when the link drops. Give it a key instead. When ssh refuses such a login, the client ends at once and says why. A network that is down is dialed again.
+
+Your `StrictHostKeyChecking` setting also counts for a later dial. With `ask`, the ssh default, a host key that is new or has changed is refused. `accept-new` takes a new key and `no` takes both.
+
+The client keeps dialing for as long as the host keeps its place in the stream, 5 minutes. Each of these dials gives up after 30 seconds. When the stream ends before the session does, like after a refused login or 5 minutes out of reach, the client ends with an `error_during_execution` result and exit code 1. The result names the session and how to pick it up, like `-r <id> --remote devbox:/srv/app`. The run still finishes on the host and the session is saved there.
 
 `Ctrl+C` and SIGTERM cancel the run on the host, as they stop a local run. The session stays on the host. ssh ignores `Ctrl+C`, so the link stays up to carry the cancel. If the host does not take it within 10 seconds, the client says on stderr that the run may still be going on the host, names the session, and exits.
 
@@ -133,9 +137,9 @@ maki attach --json           # the daemon's summaries as one JSON array
 ## On the host
 
 - `maki` must be on the `PATH` of a non-interactive ssh shell. Check with `ssh devbox maki --version`.
-- ssh keeps the terminal, so a password or second-factor prompt reaches you. Each redial after a drop runs ssh again and may prompt again, so prefer key-based authentication, or a `ControlMaster` connection that later dials reuse.
+- ssh keeps the terminal for the first dial, so a password or second-factor prompt reaches you. A redial after a drop runs ssh again and cannot prompt, so it needs a key that logs in by itself, like one in your ssh agent, or a `ControlMaster` connection that already runs.
 - On a systemd host, run `loginctl enable-linger` once. Without it, logging out of the last ssh session removes `XDG_RUNTIME_DIR`, with the daemon's socket in it. The daemon then lets its runs finish and exits, and the next client starts a new one. `maki attach --stdio` warns on stderr when linger is off.
-- What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters.
+- What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters. During a redial it goes to the log.
 - The daemon and its clients run on unix systems, like Linux and macOS.
 
 ssh is the only way to reach a daemon from another machine. The daemon opens no network port. It refuses a connection from another user, and a client refuses a socket another user owns or can reach.

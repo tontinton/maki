@@ -191,15 +191,15 @@ progress over waiting can opt into a timed deny.
   keymaps and commands.
 - Client: theme, notifications, editor, clipboard, image paste, terminal and keyboard
   protocol.
-- A remote client reads its settings with a restricted eval of the client machine's
-  global `init.lua`, run by the binary. Not a client toml. maki-ui gets a plain
-  `UiConfig` and stays free of Lua.
+- A remote client reads its settings from the client machine's global `init.lua`, which
+  the binary runs without plugins. Not a client toml. maki-ui gets a plain `UiConfig`
+  and stays free of Lua.
 
 **Why (the split).** Server-side settings decide what the agent may do and must be
 the same for every client. Client-side settings depend on the terminal and person in
 front of it.
 
-**Why (the eval).** What the code does today:
+**Why (the global init.lua).** What the code does today:
 - `ui.*` keys reach maki-ui only as `maki_config::UiConfig`, built from
   `RawConfig.ui` (`maki-config/src/lib.rs:735,1355`). `RawConfig` comes from
   `maki.setup({...})` in init.lua (`maki-lua/src/api/util/setup.rs:42`). maki-ui never
@@ -212,23 +212,23 @@ front of it.
 So the open question only concerns `ui.*`, and init.lua is already the one place users
 set it. A client toml would be a second surface for the same keys: users would set
 `ui.theme` twice, or see it ignored on attach. The planned client-side VM for
-`kind = "ui"` plugins ("Later") also wants Lua on the client, so the eval is its seed,
+`kind = "ui"` plugins ("Later") also wants Lua on the client, so this run is its seed,
 not a dead end.
 
 **Consequences.**
-- maki-lua exposes one entry point that returns `UiFileConfig` from the global init.lua.
-  The attach command calls it and builds `UiConfig` the way local `maki` does.
-- Restricted VM: `maki.setup` is live. Every other `maki.*` field and every non-stdlib
-  `require` is an inert stub that accepts any index or call. No plugins, no
-  `maki.pack` installs, no fs or process access beyond reading env vars, and a short
-  execution budget.
-- Only the `ui` subtable is read. Other keys belong to the server and are ignored.
+- Every client already runs the global init.lua to find the daemon's socket (decision
+  27). The `ui` table comes from that same run, so there is no second, restricted VM. It
+  is the user's own file and runs with the full Lua API, as it does locally.
+- No plugin is loaded and no `maki.pack` package is installed.
+- Besides `ui`, a client reads the `serve`, `storage` and `telemetry` settings. The rest
+  belong to the server.
 - Project init.lua is not read on the client: the project lives on the server.
-- Failures warn and fall back to defaults per run. Client config never blocks an attach.
-- `--no-plugins` skips the eval, as it skips init.lua locally.
-- Known limit: a `ui` value computed from a plugin (`require("x").theme`) resolves to a
-  stub and the `ui` table is rejected with a warning. The docs say `ui` values must be
-  literals or plain Lua.
+- A `ui` value out of range warns, and all of `ui` falls back to the defaults. An
+  init.lua that fails to run stops the client, since the socket and the log settings it
+  names would be unknown.
+- `--no-plugins` is refused with `--remote`: it only shapes a local stack (decision 28).
+- Known limit: a `ui` value computed from a plugin (`require("x").theme`) fails the run
+  of the file. `ui` values must be literals or plain Lua.
 
 ## 9. Remote login
 
@@ -1220,9 +1220,9 @@ carry bytes.
   once with an error naming the folder and `maki trust add`. Before they end they take
   their queued prompts back out with `QueueRemove`, and delete the session they made or
   close the one they resumed, so nothing is left to run once the folder is trusted.
-- **ssh.** ssh keeps the terminal, so a password, second factor or key touch reaches the
-  user. Its dial gets a handshake deadline of its own, 10 minutes, long enough for that
-  and for the host's daemon to start cold. A socket keeps the short one. ssh runs with
+- **ssh.** The first ssh keeps the terminal, so a password, second factor or key touch
+  reaches the user. Its dial gets a handshake deadline of its own, 10 minutes, long
+  enough for that and for the host's daemon to start cold. A socket keeps the short one. ssh runs with
   `-a -x -o ClearAllForwardings=yes`, so no agent, X11 or port forwarding reaches the
   daemon or the workers it spawns, and `-o ConnectTimeout=30`, so an unreachable host
   fails a redial in seconds. Its keepalives only see the network, so a stalled ssh or a
@@ -1234,6 +1234,20 @@ carry bytes.
   carries the host's, reaches the client terminal without escapes or control characters
   other than newline and tab, so a hostile host cannot drive it. A worker's stderr tail
   inside an error is cleaned the same way.
+- **A redial over ssh** never asks, since a screen may be drawn by then. It runs with
+  `BatchMode=yes`, in a session of its own and with no askpass, so neither it nor the ssh
+  of a `ProxyJump` can prompt or read a key, and what it says goes to the log. The
+  user's `StrictHostKeyChecking` stays: ssh refuses a new host key by itself where it
+  would have asked, and whoever set `no` or `accept-new` chose that. It uses a
+  `ControlMaster` that runs already but never becomes one, since other sessions on it
+  would die with the link. It gets 30 seconds, and its whole process group is killed
+  when the link is given up or the client exits during the login.
+- **A refused login** ends the redial at once, for good, with ssh's own words, so
+  nobody is banned for knocking. It counts only when ssh exits with 255, one of its own
+  lines says so before it was logged in or as its last word, and the host sent nothing.
+  Whatever cannot be told apart from a lost link is dialed again. So a run whose login
+  needs a password, from a person, `SSH_ASKPASS` or `sshpass`, does not outlive a drop:
+  the client ends with exit code 1 and the run goes on on the host.
 - **Editors.** `maki acp --attach` takes the folders the editor sends as they are, so it
   only reaches this machine's daemon. A project on another machine runs its agent there,
   as Zed's remote projects do. A login before any session names the folder the process

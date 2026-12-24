@@ -57,17 +57,19 @@ struct ScopedFlag {
 }
 
 #[derive(Debug, Error)]
-#[error("--{flag} has no effect with {path}. It applies to: {supported}")]
+#[error("--{flag} does not work with {path}. It applies to: {supported}")]
 pub struct UnsupportedFlag {
     flag: &'static str,
     path: RunPath,
     supported: String,
 }
 
-#[derive(Debug, Error)]
-#[error("--{flag} does not reach a remote host, whose own config runs the session")]
-pub struct LocalOnlyFlag {
-    flag: &'static str,
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum RemoteFlagError {
+    #[error("--{0} does not reach a remote host, whose own config runs the session")]
+    LocalOnly(&'static str),
+    #[error("the TUI does not take --{0} on a remote host")]
+    NotInTui(&'static str),
 }
 
 #[derive(Clone, ValueEnum, Default)]
@@ -434,8 +436,9 @@ impl Cli {
 
     /// `--remote` and `maki acp --attach` run sessions on the host's own
     /// config, so a flag that only shapes this process's stack is refused
-    /// rather than dropped.
-    pub fn check_remote_flags(&self) -> Result<(), LocalOnlyFlag> {
+    /// rather than dropped. The TUI there takes `-c`, `-r`, `-m` and
+    /// `--yolo`, and no other flag that says how a session starts or ends.
+    pub fn check_remote_flags(&self) -> Result<(), RemoteFlagError> {
         let attached = matches!(self.command, Some(Command::Acp { attach: true, .. }));
         if self.remote.is_none() && !attached {
             return Ok(());
@@ -452,9 +455,20 @@ impl Cli {
             ("trust", self.trust),
             ("no-plugins", self.no_plugins),
         ];
-        match local.into_iter().find(|(_, set)| *set) {
-            Some((flag, _)) => Err(LocalOnlyFlag { flag }),
-            None => Ok(()),
+        if let Some((flag, _)) = local.into_iter().find(|(_, set)| *set) {
+            return Err(RemoteFlagError::LocalOnly(flag));
+        }
+        let not_in_tui = [
+            ("session-id", self.session_id.is_some()),
+            ("fork-session", self.fork_session),
+            ("exit-on-done", self.exit_on_done),
+            ("background-timeout", self.background_timeout.is_some()),
+        ];
+        match not_in_tui.into_iter().find(|(_, set)| *set) {
+            Some((flag, _)) if self.run_path() == RunPath::Tui => {
+                Err(RemoteFlagError::NotInTui(flag))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -944,21 +958,29 @@ mod tests {
         assert_eq!(checked.err().map(|e| e.flag), rejected);
     }
 
-    #[test_case(&["-p", "--remote", "box", "--max-turns", "3"], Some("max-turns") ; "remote_max_turns")]
-    #[test_case(&["-p", "--remote", "box", "--append-system-prompt", APPEND], Some("append-system-prompt") ; "remote_append")]
+    #[test_case(&["-p", "--remote", "box", "--max-turns", "3"], Some(RemoteFlagError::LocalOnly("max-turns")) ; "remote_max_turns")]
+    #[test_case(&["-p", "--remote", "box", "--append-system-prompt", APPEND], Some(RemoteFlagError::LocalOnly("append-system-prompt")) ; "remote_append")]
     #[test_case(&["-p", "--remote", "box", "--yolo", "-m", "a/b", "-c"], None ; "remote_session_flags")]
-    #[test_case(&["--trust", "acp", "--attach"], Some("trust") ; "attached_trust")]
+    #[test_case(&["--trust", "acp", "--attach"], Some(RemoteFlagError::LocalOnly("trust")) ; "attached_trust")]
     #[test_case(&["acp", "--attach"], None ; "attached")]
-    #[test_case(&["-p", "--remote", "box", "--no-plugins"], Some("no-plugins") ; "remote_no_plugins")]
-    #[test_case(&["--no-plugins", "acp", "--attach"], Some("no-plugins") ; "attached_no_plugins")]
+    #[test_case(&["-p", "--remote", "box", "--no-plugins"], Some(RemoteFlagError::LocalOnly("no-plugins")) ; "remote_no_plugins")]
+    #[test_case(&["--no-plugins", "acp", "--attach"], Some(RemoteFlagError::LocalOnly("no-plugins")) ; "attached_no_plugins")]
     #[test_case(&["-p", "--max-turns", "3"], None ; "local_max_turns")]
+    #[test_case(&["--remote", "box", "-m", "a/b", "--yolo", "-c"], None ; "tui_flags")]
+    #[test_case(&["--remote", "box:/srv/app", "-r", SESSION_ID], None ; "tui_resume")]
+    #[test_case(&["--remote", "box", "--trust"], Some(RemoteFlagError::LocalOnly("trust")) ; "tui_trust")]
+    #[test_case(&["--remote", "box", "--session-id", SESSION_ID], Some(RemoteFlagError::NotInTui("session-id")) ; "tui_session_id")]
+    #[test_case(&["--remote", "box", "-c", "--fork-session"], Some(RemoteFlagError::NotInTui("fork-session")) ; "tui_fork")]
+    #[test_case(&["--remote", "box", "--exit-on-done"], Some(RemoteFlagError::NotInTui("exit-on-done")) ; "tui_exit_on_done")]
+    #[test_case(&["--remote", "box", "--background-timeout", "9"], Some(RemoteFlagError::NotInTui("background-timeout")) ; "tui_background_timeout")]
+    #[test_case(&["-p", "--remote", "box", "-c", "--fork-session", "--background-timeout", "9"], None ; "print_fork")]
     fn a_flag_only_this_process_reads_is_refused_for_a_remote_host(
         args: &[&str],
-        rejected: Option<&'static str>,
+        rejected: Option<RemoteFlagError>,
     ) {
         let checked = parse(args).check_remote_flags();
 
-        assert_eq!(checked.err().map(|e| e.flag), rejected);
+        assert_eq!(checked.err(), rejected);
     }
 
     #[test_case(&["acp", "--attach", "-m", "a/b"] ; "a_model")]

@@ -9,6 +9,9 @@ mod subcmd;
 mod tui;
 mod usage;
 
+#[cfg(unix)]
+pub use attach::stop_login;
+
 use std::env;
 use std::path::PathBuf;
 

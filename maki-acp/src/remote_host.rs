@@ -71,9 +71,9 @@ pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
     /// [`io::ErrorKind::PermissionDenied`] says that no later dial gets in
-    /// either, so a host dialed for good is given up on. A login that fails
-    /// after the dial, as over ssh, only reads as a lost link, so the dialer
-    /// has to keep it in mind and say so on the next dial.
+    /// either, so the host is given up on. A login that fails after the dial,
+    /// as over ssh, only reads as a lost link, so the dialer has to keep it
+    /// in mind and say so on the next dial.
     async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)>;
 
     /// How long the dial, `initialize` and `maki/info` may take together.
@@ -394,17 +394,16 @@ fn replay_complete(events: &[Sequenced]) -> Option<usize> {
 /// Why a dial gave no connection.
 enum Unreached {
     Lost(ApiError),
-    /// The [`Dialer`] may not reach the host.
-    Denied(ApiError),
-    /// The peer is no maki host, an older one, or one whose messages this
-    /// build cannot read, so dialing again changes nothing.
+    /// The [`Dialer`] may not reach the host, or the peer is no maki host, an
+    /// older one, or one whose messages this build cannot read, so dialing
+    /// again changes nothing.
     Refused(ApiError),
 }
 
 impl From<Unreached> for ApiError {
     fn from(unreached: Unreached) -> Self {
         match unreached {
-            Unreached::Lost(e) | Unreached::Denied(e) | Unreached::Refused(e) => e,
+            Unreached::Lost(e) | Unreached::Refused(e) => e,
         }
     }
 }
@@ -509,7 +508,7 @@ impl Shared {
             .map_err(|e| {
                 let error = transport(&format!("{PEER}: {e}"));
                 match e.kind() {
-                    io::ErrorKind::PermissionDenied => Unreached::Denied(error),
+                    io::ErrorKind::PermissionDenied => Unreached::Refused(error),
                     _ => Unreached::Lost(error),
                 }
             })?;
@@ -854,8 +853,7 @@ async fn dial_until(
         match shared.handshake(dialer, give_up).await {
             Ok(conn) => return Ok(conn),
             Err(Unreached::Refused(e)) => return Err(e),
-            Err(Unreached::Denied(e)) if give_up.is_none() => return Err(e),
-            Err(Unreached::Lost(e) | Unreached::Denied(e)) => {
+            Err(Unreached::Lost(e)) => {
                 if give_up.is_some_and(|give_up| Instant::now() >= give_up) {
                     return Err(e);
                 }
@@ -898,7 +896,8 @@ impl RemoteHost {
     /// `HostSettings::feed_capacity` on the host.
     ///
     /// A lost host is dialed for as long as it keeps the subscriptions, and
-    /// then every call fails.
+    /// then every call fails. One that refuses this client is given up on at
+    /// once.
     pub async fn connect(dialer: Arc<dyn Dialer>, feed_capacity: usize) -> Result<Self, ApiError> {
         Self::dial(dialer, feed_capacity, Patience::RebindGrace).await
     }
@@ -1459,10 +1458,8 @@ mod tests {
 
     /// A host keeps a dropped subscription for its rebind grace, so the
     /// redial lasts that long, and no longer.
-    #[test_case(io::ErrorKind::ConnectionRefused ; "out_of_reach")]
-    #[test_case(io::ErrorKind::PermissionDenied ; "not_let_in")]
     #[tokio::test(start_paused = true)]
-    async fn a_lost_host_is_dialed_until_its_rebind_grace_runs_out(why: io::ErrorKind) {
+    async fn a_lost_host_is_dialed_until_its_rebind_grace_runs_out() {
         let cwd = TempDir::new().unwrap();
         let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
         let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
@@ -1470,7 +1467,7 @@ mod tests {
             .await
             .expect(NOT_CONNECTED);
 
-        pipes.unplug(why);
+        pipes.unplug(io::ErrorKind::ConnectionRefused);
 
         let grace = HostSettings::default().rebind_grace;
         let early = timeout(grace - RECONNECT_MAX, remote.gone()).await;

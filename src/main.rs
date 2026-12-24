@@ -57,6 +57,12 @@ async fn main() {
 /// destructor, so they are drained first.
 fn exit(code: i32) -> ! {
     maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
+    exit_at_once(code)
+}
+
+fn exit_at_once(code: i32) -> ! {
+    #[cfg(unix)]
+    cmd::stop_login();
     std::process::exit(code)
 }
 

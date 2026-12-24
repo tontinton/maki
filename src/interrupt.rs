@@ -6,7 +6,6 @@
 //! wedges. A signal the parent started maki with ignored stays ignored, as
 //! with `maki -p ... &` in a script.
 
-use std::process;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::select_all;
@@ -102,7 +101,7 @@ async fn watch(
     trigger.cancel();
     if let Some(second) = next_signal(&mut signals).await {
         eprintln!("{FORCED_EXIT}");
-        process::exit(exit_code(second));
+        crate::exit_at_once(exit_code(second));
     }
 }
 

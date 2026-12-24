@@ -15,7 +15,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use maki_acp::daemon::{self, DaemonParams, SocketError, Status};
 use maki_agent::tools::ToolRegistry;
-use maki_config::{ServeConfig, StorageConfig, TelemetryConfig};
+use maki_config::{ServeConfig, StorageConfig, TelemetryConfig, UiConfig};
 use maki_lua::{InitFiles, Interaction, PluginHost};
 use maki_protocol::{ListFilter, SessionApi};
 use maki_server::HostSettings;
@@ -58,6 +58,7 @@ const SERVING_ELSEWHERE_EXIT_CODE: i32 = 75;
 /// never served, so its start fails at once rather than wait for nothing.
 const LOCK_HELD_EXIT_CODE: i32 = 69;
 const NO_PID: &str = "-";
+const UI_IGNORED: &str = "the global init.lua's ui settings are ignored";
 const TRUSTED: &str = "trusted";
 const RESTRICTED: &str = "restricted";
 const RETIRING: &str = ", restarting";
@@ -70,6 +71,12 @@ pub(super) struct ServeSettings {
     pub(super) serve: ServeConfig,
     pub(super) storage: StorageConfig,
     pub(super) telemetry: TelemetryConfig,
+    /// How a TUI on a remote host draws (decision 8).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the TUI on a remote host comes with R3")
+    )]
+    pub(super) ui: UiConfig,
 }
 
 /// `given_socket` is the one a start picked for the daemon it spawns.
@@ -142,11 +149,17 @@ pub(super) async fn serve_config(no_jit: bool) -> Result<ServeSettings> {
         .context("load the global init.lua")?
         .unwrap_or_default();
     drop(host);
+    let mut ui = UiConfig::from_file(raw.ui);
+    if let Err(error) = ui.validate() {
+        warnings.push(format!("{UI_IGNORED}: {error}"));
+        ui = UiConfig::default();
+    }
     report_warnings(warnings);
     Ok(ServeSettings {
         serve: ServeConfig::from_file(raw.serve).context("invalid config")?,
         storage: StorageConfig::from_file(raw.storage),
         telemetry: raw.telemetry,
+        ui,
     })
 }
 
@@ -357,8 +370,8 @@ mod tests {
     use std::iter;
 
     use clap::Parser;
-    use maki_config::PROJECT_DIR;
     use maki_config::project::{self, TrustMode, TrustQuestion};
+    use maki_config::{DEFAULT_FLASH_DURATION_MS, DEFAULT_MOUSE_SCROLL_LINES, PROJECT_DIR};
     use maki_providers::test_support::isolated_home;
     use maki_storage::trusted_folders::CanonicalFolder;
     use tempfile::TempDir;
@@ -369,6 +382,11 @@ mod tests {
     const PROJECT_VAR: &str = "MAKI_TEST_PROJECT_ENV";
     const PROJECT_ENV: &str = "MAKI_TEST_PROJECT_ENV=from the project\n";
     const ENV_FILE: &str = ".env";
+    const INIT_FILE: &str = "init.lua";
+    const GLOBAL_UI: &str = "maki.setup({ ui = { scrollbar = false } })";
+    const PROJECT_UI: &str = "maki.setup({ ui = { scrollbar = true, flash_duration_ms = 9 } })";
+    const UI_OUT_OF_RANGE: &str = "maki.setup({ ui = { mouse_scroll_lines = 0 } })";
+    const UI_DROPPED: &str = "the global init.lua's ui settings did not reach the client";
     const GIT_DIR: &str = ".git";
     const EXECUTABLE: &str = "/opt/maki/bin/maki";
     const SOCKET: &str = "/run/user/1000/maki/serve.sock";
@@ -380,22 +398,56 @@ mod tests {
     const OLDER_START: &str = "an older start";
     const STALE_LOG: &str = "a new start's log holds an older start's text";
 
-    /// From a trusted project, whose `.env` a full config load would set,
-    /// the daemon and its workers still get the env `maki serve` started
-    /// with.
-    #[tokio::test]
-    async fn a_project_env_never_reaches_the_daemon_or_its_workers() {
-        let _home = isolated_home();
+    /// The process works in a trusted project whose config holds `file`.
+    fn enter_project_with(file: &str, content: &str) -> TempDir {
         let project = TempDir::new().unwrap();
         fs::create_dir(project.path().join(GIT_DIR)).unwrap();
         fs::create_dir(project.path().join(PROJECT_DIR)).unwrap();
-        fs::write(project.path().join(PROJECT_DIR).join(ENV_FILE), PROJECT_ENV).unwrap();
+        fs::write(project.path().join(PROJECT_DIR).join(file), content).unwrap();
         let storage = StateDir::resolve().unwrap();
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
         project::grant(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
         let decision = project::resolve(&storage, project.path(), TrustMode::Consult);
         assert!(decision.project_config.is_trusted(), "{NOT_TRUSTED}");
         env::set_current_dir(project.path()).unwrap();
+        project
+    }
+
+    /// The host's project is not here, and a folder of the same path may be.
+    #[tokio::test]
+    async fn a_client_draws_by_the_global_config_alone() {
+        let _home = isolated_home();
+        let global = paths::config_dir().unwrap();
+        fs::create_dir_all(&global).unwrap();
+        fs::write(global.join(INIT_FILE), GLOBAL_UI).unwrap();
+        let _project = enter_project_with(INIT_FILE, PROJECT_UI);
+
+        let ui = serve_config(true).await.unwrap().ui;
+
+        assert!(!ui.scrollbar, "{UI_DROPPED}");
+        assert_eq!(ui.flash_duration_ms, DEFAULT_FLASH_DURATION_MS);
+    }
+
+    /// The session runs on the host, so a bad `ui` value here never stops it.
+    #[tokio::test]
+    async fn a_ui_value_out_of_range_leaves_the_defaults() {
+        let _home = isolated_home();
+        let global = paths::config_dir().unwrap();
+        fs::create_dir_all(&global).unwrap();
+        fs::write(global.join(INIT_FILE), UI_OUT_OF_RANGE).unwrap();
+
+        let ui = serve_config(true).await.unwrap().ui;
+
+        assert_eq!(ui.mouse_scroll_lines, DEFAULT_MOUSE_SCROLL_LINES);
+    }
+
+    /// From a trusted project, whose `.env` a full config load would set,
+    /// the daemon and its workers still get the env `maki serve` started
+    /// with.
+    #[tokio::test]
+    async fn a_project_env_never_reaches_the_daemon_or_its_workers() {
+        let _home = isolated_home();
+        let _project = enter_project_with(ENV_FILE, PROJECT_ENV);
         let launch_env: Vec<(OsString, OsString)> = env::vars_os().collect();
 
         serve_config(true).await.unwrap();

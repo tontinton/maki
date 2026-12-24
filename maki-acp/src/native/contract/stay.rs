@@ -139,12 +139,19 @@ async fn a_client_that_stays_gives_up_on_an_incompatible_host() {
     assert!(message.contains(V1_OFFERED), "{message}");
 }
 
+#[test_case(true ; "a_client_that_stays")]
+#[test_case(false ; "a_client_that_does_not")]
 #[tokio::test(start_paused = true)]
-async fn a_client_that_stays_gives_up_on_a_host_that_does_not_let_it_in() {
+async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool) {
     let cwd = TempDir::new().unwrap();
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
-    let remote = stay(pipes.clone()).await;
+    let remote = match stays {
+        true => stay(pipes.clone()).await,
+        false => RemoteHost::connect(pipes.clone(), FEED_CAPACITY)
+            .await
+            .expect(CONNECT_FAILED),
+    };
     let mut link = remote.link();
 
     pipes.unplug(io::ErrorKind::PermissionDenied);

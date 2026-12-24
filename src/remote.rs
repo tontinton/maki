@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use shell_words::quote;
 use thiserror::Error;
 
 const SOCKET_PREFIX: &str = "unix:";
@@ -53,6 +54,23 @@ impl Target {
             } => folder.clone(),
             Self::Ssh { folder: None, .. } | Self::Socket(_) => here.to_path_buf(),
         }
+    }
+
+    /// The command that opens `session` in the TUI again, which it prints as
+    /// it exits.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the TUI on a remote host comes with R3")
+    )]
+    pub fn resume_command(&self, session: &str) -> String {
+        format!("maki --remote {} -r {session}", self.quoted())
+    }
+}
+
+impl Target {
+    /// As one word of a shell, for a command to copy.
+    pub fn quoted(&self) -> String {
+        quote(&self.to_string()).into_owned()
     }
 }
 
@@ -105,6 +123,7 @@ mod tests {
     use super::*;
 
     const HERE: &str = "/home/me/here";
+    const SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
 
     fn ssh(host: &str, folder: Option<&str>) -> Target {
         Target::Ssh {
@@ -137,5 +156,13 @@ mod tests {
     #[test_case(Target::Socket("/run/maki/serve.sock".into()), HERE ; "this_folder_on_this_machine")]
     fn the_session_works_in(target: Target, expected: &str) {
         assert_eq!(target.folder(Path::new(HERE)), Path::new(expected));
+    }
+
+    #[test_case("box", "maki --remote box -r 01965087-4c71-7f00-8000-000000000000" ; "a_host")]
+    #[test_case("me@box:/srv/app", "maki --remote me@box:/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_host_and_folder")]
+    #[test_case("box:/srv/my app;x", "maki --remote 'box:/srv/my app;x' -r 01965087-4c71-7f00-8000-000000000000" ; "a_folder_the_shell_would_split")]
+    fn a_session_is_opened_again_with(target: &str, expected: &str) {
+        let target: Target = target.parse().unwrap();
+        assert_eq!(target.resume_command(SESSION), expected);
     }
 }

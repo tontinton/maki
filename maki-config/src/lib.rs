@@ -1577,7 +1577,7 @@ impl UiConfig {
         Duration::from_millis(self.flash_duration_ms)
     }
 
-    fn from_file(f: UiFileConfig) -> Self {
+    pub fn from_file(f: UiFileConfig) -> Self {
         Self {
             splash_animation: f.splash_animation.unwrap_or(true),
             scrollbar: f.scrollbar.unwrap_or(true),
