@@ -68,7 +68,9 @@ impl GatedFile {
             GatedFile::Env => {
                 "sets environment variables, including secrets, for Maki and every process it starts"
             }
-            GatedFile::Permissions => "decides which tools run without asking",
+            GatedFile::Permissions => {
+                "decides tool permissions and, in trusted folders, sandbox mounts and environment"
+            }
             GatedFile::InitLua => "runs Lua inside Maki's own process at startup",
             GatedFile::Mcp => "starts MCP servers as child processes",
         }

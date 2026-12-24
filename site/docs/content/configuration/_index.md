@@ -19,6 +19,11 @@ When both exist, project settings override global ones. Neither file is required
 A project `init.lua` runs only once you trust that folder, see
 [Folder Trust](/docs/folder-trust/).
 
+The sandbox dialog stores its settings in `[sandbox]` in the project's
+`.maki/permissions.toml`. These values override `agent.sandbox_*` from `init.lua`.
+Maki applies them only in trusted folders. Untrusted projects can use this file
+only to narrow tool permissions.
+
 ## Example
 
 ```lua

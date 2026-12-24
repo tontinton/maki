@@ -19,6 +19,7 @@ use thiserror::Error;
 use tracing::warn;
 
 pub const PROJECT_DIR: &str = ".maki";
+const SANDBOX_TABLE: &str = "sandbox";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
 const OLD_MCP_PREFIX: &str = "mcp:";
@@ -497,6 +498,18 @@ pub fn env_var_refs(value: &str) -> impl Iterator<Item = &str> {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid config {path}: {source}")]
+    ParseFile {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
     #[error("invalid config: {section}.{field} = {value} is below minimum ({min})")]
     BelowMinimum {
         section: &'static str,
@@ -1086,7 +1099,7 @@ impl<'de> Deserialize<'de> for PermissionsFileConfig {
         let mut mcp_defaults = HashMap::new();
 
         for (k, v) in table.iter() {
-            if k.is_empty() || k == "default" {
+            if k.is_empty() || k == "default" || k == SANDBOX_TABLE {
                 continue;
             }
             if k.starts_with(OLD_MCP_PREFIX) {
@@ -3166,124 +3179,141 @@ fn remove_scope_entry(
     Ok(removed)
 }
 
-/// Persist `agent.sandbox_enabled` to the project's `.maki/config.toml`.
-///
-/// Creates the file and `[agent]` section if they don't exist.
-/// Preserves all other settings in the file.
-pub fn save_sandbox_enabled(cwd: &Path, enabled: bool) -> Result<(), String> {
-    let maki_dir = cwd.join(PROJECT_DIR);
-    let path = maki_dir.join("config.toml");
-    let content = if path.exists() {
-        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
-    } else {
-        String::new()
-    };
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
-
-    let agent = doc
-        .entry("agent")
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-    let agent_table = agent
-        .as_table_mut()
-        .ok_or_else(|| "agent section is not a table".to_string())?;
-    agent_table.insert("sandbox_enabled", toml_edit::value(enabled));
-
-    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
-    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
-    Ok(())
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct SandboxFileConfig {
+    enabled: Option<bool>,
+    backend: Option<SandboxBackend>,
+    allowed_env: Option<Vec<String>>,
+    allowed_paths: Option<Vec<String>>,
+    extra_dirs: Option<Vec<String>>,
+    profiles: Option<Vec<String>>,
 }
 
-/// Persist `agent.sandbox_backend` to the project's `.maki/config.toml`.
-pub fn save_sandbox_backend(cwd: &Path, backend: SandboxBackend) -> Result<(), String> {
-    let maki_dir = cwd.join(PROJECT_DIR);
-    let path = maki_dir.join("config.toml");
-    let content = if path.exists() {
-        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
-    } else {
-        String::new()
+/// Apply the sandbox table from a trusted project's `.maki/permissions.toml`.
+pub fn load_sandbox_config(
+    config: &mut AgentConfig,
+    project_config: &ProjectConfig,
+) -> Result<(), ConfigError> {
+    let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
+        return Ok(());
     };
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
-
-    let agent = doc
-        .entry("agent")
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-    let agent_table = agent
-        .as_table_mut()
-        .ok_or_else(|| "agent section is not a table".to_string())?;
-    agent_table.insert("sandbox_backend", toml_edit::value(backend.label()));
-
-    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
-    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
-    Ok(())
-}
-
-/// Persist the enabled sandbox profiles under `agent.sandbox_profiles`.
-pub fn save_sandbox_profiles(cwd: &Path, names: &[String]) -> Result<(), String> {
-    let maki_dir = cwd.join(PROJECT_DIR);
-    let path = maki_dir.join("config.toml");
-    let content = if path.exists() {
-        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
-    } else {
-        String::new()
-    };
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
-
-    let agent = doc
-        .entry("agent")
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-    let agent_table = agent
-        .as_table_mut()
-        .ok_or_else(|| "agent section is not a table".to_string())?;
-    let mut profiles = toml_edit::Array::new();
-    for name in names {
-        profiles.push(name.as_str());
+    if !path.is_file() {
+        return Ok(());
     }
-    agent_table.insert("sandbox_profiles", toml_edit::value(profiles));
-
-    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
-    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
+    let source = fs::read_to_string(&path).map_err(|source| ConfigError::ReadFile {
+        path: path.clone(),
+        source,
+    })?;
+    let table: toml::Table = toml::from_str(&source).map_err(|source| ConfigError::ParseFile {
+        path: path.clone(),
+        source,
+    })?;
+    let Some(value) = table.get(SANDBOX_TABLE) else {
+        return Ok(());
+    };
+    let file: SandboxFileConfig =
+        value
+            .clone()
+            .try_into()
+            .map_err(|source| ConfigError::ParseFile {
+                path: path.clone(),
+                source,
+            })?;
+    if let Some(value) = file.enabled {
+        config.sandbox_enabled = value;
+    }
+    if let Some(value) = file.backend {
+        config.sandbox_backend = value;
+    }
+    if let Some(value) = file.allowed_env {
+        config.sandbox_allowed_env = value;
+    }
+    if let Some(value) = file.allowed_paths {
+        config.sandbox_allowed_paths = value;
+    }
+    if let Some(value) = file.extra_dirs {
+        config.sandbox_extra_dirs = value;
+    }
+    if let Some(value) = file.profiles {
+        config.sandbox_profiles = value;
+    }
     Ok(())
 }
 
-/// Persist the extra host directories bind-mounted into the sandbox workspace
-/// under `agent.sandbox_extra_dirs`.
-pub fn save_sandbox_extra_dirs(cwd: &Path, dirs: &[String]) -> Result<(), String> {
-    let maki_dir = cwd.join(PROJECT_DIR);
-    let path = maki_dir.join("config.toml");
+fn update_sandbox_config(
+    project_config: &ProjectConfig,
+    update: impl FnOnce(&mut toml_edit::Table),
+) -> Result<(), String> {
+    let maki_dir = project_config.config_root().join(PROJECT_DIR);
+    let path = maki_dir.join(PERMISSIONS_FILE);
     let content = if path.exists() {
-        std::fs::read_to_string(&path).map_err(|e| format!("cannot read .maki/config.toml: {e}"))?
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
     } else {
         String::new()
     };
     let mut doc: toml_edit::DocumentMut = content
         .parse()
-        .map_err(|e| format!("failed to parse .maki/config.toml: {e}"))?;
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
 
-    let agent = doc
-        .entry("agent")
+    let sandbox = doc
+        .entry(SANDBOX_TABLE)
         .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
-    let agent_table = agent
+    let sandbox_table = sandbox
         .as_table_mut()
-        .ok_or_else(|| "agent section is not a table".to_string())?;
-    let mut dirs_array = toml_edit::Array::new();
-    for d in dirs {
-        dirs_array.push(d.as_str());
-    }
-    agent_table.insert("sandbox_extra_dirs", toml_edit::value(dirs_array));
+        .ok_or_else(|| "sandbox section is not a table".to_string())?;
+    update(sandbox_table);
 
-    std::fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
+    fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
     maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write .maki/config.toml: {e}"))?;
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    project::record_written_file(project_config, PERMISSIONS_FILE);
     Ok(())
+}
+
+/// Persist `sandbox.enabled` to the project's `.maki/permissions.toml`.
+pub fn save_sandbox_enabled(project_config: &ProjectConfig, enabled: bool) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        sandbox.insert("enabled", toml_edit::value(enabled));
+    })
+}
+
+/// Persist `sandbox.backend` to the project's `.maki/permissions.toml`.
+pub fn save_sandbox_backend(
+    project_config: &ProjectConfig,
+    backend: SandboxBackend,
+) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        sandbox.insert("backend", toml_edit::value(backend.label()));
+    })
+}
+
+/// Persist the enabled sandbox profiles under `sandbox.profiles`.
+pub fn save_sandbox_profiles(
+    project_config: &ProjectConfig,
+    names: &[String],
+) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        let mut profiles = toml_edit::Array::new();
+        for name in names {
+            profiles.push(name.as_str());
+        }
+        sandbox.insert("profiles", toml_edit::value(profiles));
+    })
+}
+
+/// Persist the extra host directories under `sandbox.extra_dirs`.
+pub fn save_sandbox_extra_dirs(
+    project_config: &ProjectConfig,
+    dirs: &[String],
+) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        let mut dirs_array = toml_edit::Array::new();
+        for dir in dirs {
+            dirs_array.push(dir.as_str());
+        }
+        sandbox.insert("extra_dirs", toml_edit::value(dirs_array));
+    })
 }
 
 #[cfg(test)]
@@ -3523,17 +3553,16 @@ mod tests {
     #[test]
     fn save_sandbox_backend_writes_and_replaces() {
         let dir = TempDir::new().unwrap();
-        save_sandbox_backend(dir.path(), SandboxBackend::Bwrap).unwrap();
-        let raw: RawConfig =
-            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
-                .unwrap();
-        assert_eq!(raw.agent.sandbox_backend, Some(SandboxBackend::Bwrap));
+        let project = session_trusted(dir.path());
+        save_sandbox_backend(&project, SandboxBackend::Bwrap).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_backend, SandboxBackend::Bwrap);
 
-        save_sandbox_backend(dir.path(), SandboxBackend::Native).unwrap();
-        let raw: RawConfig =
-            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
-                .unwrap();
-        assert_eq!(raw.agent.sandbox_backend, Some(SandboxBackend::Native));
+        save_sandbox_backend(&project, SandboxBackend::Native).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_backend, SandboxBackend::Native);
     }
 
     #[test]
@@ -3549,20 +3578,57 @@ mod tests {
         const SECOND: &str = "/home/user/data";
 
         let dir = TempDir::new().unwrap();
-        save_sandbox_extra_dirs(dir.path(), &[FIRST.into(), SECOND.into()]).unwrap();
-        let raw: RawConfig =
-            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
-                .unwrap();
-        assert_eq!(
-            raw.agent.sandbox_extra_dirs,
-            Some(vec![FIRST.into(), SECOND.into()])
-        );
+        let project = session_trusted(dir.path());
+        save_sandbox_extra_dirs(&project, &[FIRST.into(), SECOND.into()]).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_extra_dirs, [FIRST, SECOND]);
 
-        save_sandbox_extra_dirs(dir.path(), &[SECOND.into()]).unwrap();
-        let raw: RawConfig =
-            toml::from_str(&fs::read_to_string(dir.path().join(".maki/config.toml")).unwrap())
-                .unwrap();
-        assert_eq!(raw.agent.sandbox_extra_dirs, Some(vec![SECOND.into()]));
+        save_sandbox_extra_dirs(&project, &[SECOND.into()]).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_extra_dirs, [SECOND]);
+    }
+
+    #[test]
+    fn sandbox_profiles_roundtrip_through_trusted_permissions() {
+        let dir = TempDir::new().unwrap();
+        let project = session_trusted(dir.path());
+        let names = vec!["rust".to_owned(), "c/c++".to_owned()];
+        fs::create_dir_all(dir.path().join(PROJECT_DIR)).unwrap();
+        fs::write(
+            dir.path().join(PROJECT_DIR).join(PERMISSIONS_FILE),
+            "[bash]\nallow = [\"pwd *\"]\n\n[sandbox]\nenabled = true\n",
+        )
+        .unwrap();
+
+        save_sandbox_profiles(&project, &names).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+
+        assert_eq!(config.sandbox_profiles, names);
+        assert!(config.sandbox_enabled);
+        let permissions =
+            read_permissions_strict(&project.project_file(GatedFile::Permissions)).unwrap();
+        assert!(permissions.tools.contains_key("bash"));
+        assert!(!permissions.tools.contains_key(SANDBOX_TABLE));
+    }
+
+    #[test]
+    fn sandbox_config_is_ignored_for_an_untrusted_project() {
+        let dir = TempDir::new().unwrap();
+        let project = untrusted_project(dir.path());
+        fs::create_dir_all(dir.path().join(PROJECT_DIR)).unwrap();
+        fs::write(
+            dir.path().join(PROJECT_DIR).join(PERMISSIONS_FILE),
+            "[sandbox]\nprofiles = [\"rust\"]\n",
+        )
+        .unwrap();
+        let mut config = AgentConfig::default();
+
+        load_sandbox_config(&mut config, &project).unwrap();
+
+        assert!(config.sandbox_profiles.is_empty());
     }
 
     #[test]

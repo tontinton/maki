@@ -13,6 +13,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
     Config, ProjectConfig, install_model_settings, load_env_files, load_permissions,
+    load_sandbox_config,
 };
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
@@ -99,6 +100,9 @@ fn load_config(
         .unwrap_or_default()
         .into_config(&names(plugin_host)?)
         .context("invalid config")?;
+    if !cli.no_plugins {
+        load_sandbox_config(&mut config.agent, project_config).context("load sandbox config")?;
+    }
     config.permissions = load_permissions(project_config);
 
     if cli.yolo || config.always_yolo {
@@ -821,6 +825,36 @@ mod tests {
             .load_builtins(&config.plugins)
             .expect("builtins load on the live host under --no-plugins");
 
+        plugin_host.begin_shutdown();
+    }
+
+    #[test]
+    fn loads_sandbox_profiles_from_trusted_project_config() {
+        let dir = tempdir().expect("tempdir");
+        let maki_dir = dir.path().join(".maki");
+        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
+        fs::write(
+            maki_dir.join("permissions.toml"),
+            "[sandbox]\nprofiles = [\"rust\", \"c/c++\"]\n",
+        )
+        .expect("write sandbox permissions");
+        let cli = Cli::parse_from(["maki"]);
+        let mut plugin_host =
+            PluginHost::new(Arc::new(ToolRegistry::new())).expect("live host boots");
+        let project_config =
+            project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config;
+
+        let config = load_config(
+            &plugin_host,
+            &cli,
+            InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
+            &project_config,
+            &no_names,
+            &mut Vec::new(),
+        )
+        .expect("load sandbox profiles");
+
+        assert_eq!(config.agent.sandbox_profiles, ["rust", "c/c++"]);
         plugin_host.begin_shutdown();
     }
 

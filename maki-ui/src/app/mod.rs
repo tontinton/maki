@@ -2691,9 +2691,9 @@ impl App {
         }
         match self.sandbox_modal.add_extra_dir(path) {
             Ok(name) => {
-                let cwd = env::current_dir().unwrap_or_default();
+                let project_config = self.permissions.project_config().clone();
                 let dirs = self.sandbox_modal.host_extra_dirs();
-                if let Err(e) = maki_config::save_sandbox_extra_dirs(&cwd, &dirs) {
+                if let Err(e) = maki_config::save_sandbox_extra_dirs(&project_config, &dirs) {
                     self.status_bar
                         .flash(format!("failed to save sandbox extra dirs: {e}"));
                 }
@@ -2723,21 +2723,21 @@ impl App {
     #[cfg(all(feature = "sandbox", target_os = "linux"))]
     pub(crate) fn apply_sandbox_changes(&mut self) {
         let changes = self.sandbox_modal.take_changes();
-        let cwd = env::current_dir().unwrap_or_else(|_| "..".into());
+        let project_config = self.permissions.project_config().clone();
         if let Some(enabled) = changes.enabled
-            && let Err(e) = maki_config::save_sandbox_enabled(&cwd, enabled)
+            && let Err(e) = maki_config::save_sandbox_enabled(&project_config, enabled)
         {
             self.status_bar
                 .flash(format!("failed to save sandbox setting: {e}"));
         }
         if let Some(backend) = changes.backend
-            && let Err(e) = maki_config::save_sandbox_backend(&cwd, backend)
+            && let Err(e) = maki_config::save_sandbox_backend(&project_config, backend)
         {
             self.status_bar
                 .flash(format!("failed to save sandbox backend: {e}"));
         }
         if let Some(profiles) = &changes.profiles
-            && let Err(e) = maki_config::save_sandbox_profiles(&cwd, profiles)
+            && let Err(e) = maki_config::save_sandbox_profiles(&project_config, profiles)
         {
             self.status_bar
                 .flash(format!("failed to save sandbox profiles: {e}"));

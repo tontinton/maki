@@ -13,7 +13,7 @@ anything. Maki loads none of it until you trust the folder.
 | Gated file | What it can do |
 |------------|----------------|
 | `.maki/.env` | sets environment variables, including secrets, for Maki and every process it starts |
-| `.maki/permissions.toml` | decides which tools run without asking |
+| `.maki/permissions.toml` | decides tool permissions and, in trusted folders, sandbox mounts and environment |
 | `.maki/init.lua` | runs Lua inside Maki's own process at startup |
 | `.maki/mcp.toml` | starts MCP servers as child processes |
 
