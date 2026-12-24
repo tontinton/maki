@@ -38,6 +38,8 @@ pub(crate) const LONG_CONTEXT_WINDOW: u32 = 1_000_000;
 
 pub(crate) const DISPLACED_ERROR_PREFIX: &str = "Tool call failed: ";
 const THINKING_TYPE: &str = "thinking";
+pub(super) const UNFINISHED_TOOL_INPUT: &str =
+    "the response ended before the arguments were complete";
 
 pub(crate) fn strip_long_context(model_id: &str) -> &str {
     model_id
@@ -438,7 +440,9 @@ pub(crate) fn build_request_body_with_system(
 
 pub(super) struct EventParser {
     content_blocks: Vec<ContentBlock>,
-    current_tool_json: String,
+    /// `None` between calls, so a stop event that comes twice cannot wipe an
+    /// input that is already complete.
+    current_tool_json: Option<String>,
     current_block_idx: usize,
     usage: TokenUsage,
     stop_reason: Option<StopReason>,
@@ -452,7 +456,7 @@ impl EventParser {
     pub fn new(display: ThinkingDisplay) -> Self {
         Self {
             content_blocks: Vec::new(),
-            current_tool_json: String::new(),
+            current_tool_json: None,
             current_block_idx: 0,
             usage: TokenUsage::default(),
             stop_reason: None,
@@ -500,13 +504,17 @@ impl EventParser {
                                 .push(ContentBlock::RedactedThinking { data });
                         }
                         SseContentBlock::ToolUse { id, name } => {
-                            self.current_tool_json.clear();
+                            self.current_tool_json = Some(String::new());
                             event_tx.send(ProviderEvent::ToolUseStart {
                                 id: id.clone(),
                                 name: name.clone(),
                             })?;
-                            self.content_blocks
-                                .push(ContentBlock::tool_use(id, name, Value::Null));
+                            // Invalid until its stop event, which a cut stream never sends.
+                            self.content_blocks.push(ContentBlock::invalid_tool_use(
+                                id,
+                                name,
+                                UNFINISHED_TOOL_INPUT.to_owned(),
+                            ));
                         }
                     }
                 }
@@ -542,7 +550,9 @@ impl EventParser {
                             }
                         }
                         Delta::InputJson { partial_json } => {
-                            self.current_tool_json.push_str(&partial_json);
+                            if let Some(json) = &mut self.current_tool_json {
+                                json.push_str(&partial_json);
+                            }
                         }
                     }
                 }
@@ -565,14 +575,15 @@ impl EventParser {
                     input_error,
                     ..
                 }) => {
-                    match parse_tool_input(name, &self.current_tool_json) {
-                        Ok(v) => *input = v,
-                        Err(error) => {
-                            *input = Value::Object(Default::default());
-                            *input_error = Some(error);
+                    if let Some(json) = self.current_tool_json.take() {
+                        match parse_tool_input(name, &json) {
+                            Ok(v) => {
+                                *input = v;
+                                *input_error = None;
+                            }
+                            Err(error) => *input_error = Some(error),
                         }
                     }
-                    self.current_tool_json.clear();
                 }
                 _ => {}
             },

@@ -764,6 +764,12 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
+    const TOOL_BLOCK_END: &str = "\
+event: content_block_stop\n\
+data: {\"type\":\"content_block_stop\"}\n\
+\n\
+event: message_delta\n\
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n";
     const END_TURN: Canned = Canned::sse(
         "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
     );
@@ -1903,19 +1909,13 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
         }
     }
 
-    #[test_case("{broken", "line 1" ; "malformed_json")]
-    #[test_case("null", NOT_AN_OBJECT ; "json_null")]
-    #[tokio::test]
-    async fn parse_sse_bad_tool_input_keeps_the_error_for_dispatch(
-        partial_json: &str,
-        error: &str,
-    ) {
+    fn tool_call_sse(partial_json: &str, ending: &str) -> String {
         let delta = json!({
             "type": "content_block_delta",
             "index": 0,
             "delta": {"type": "input_json_delta", "partial_json": partial_json},
         });
-        let sse_data = [
+        [
             "\
 event: message_start\n\
 data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\
@@ -1926,15 +1926,22 @@ data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":
 event: content_block_delta\n\
 data: ",
             &delta.to_string(),
-            "\n\
-\n\
-event: content_block_stop\n\
-data: {\"type\":\"content_block_stop\"}\n\
-\n\
-event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
+            "\n\n",
+            ending,
         ]
-        .concat();
+        .concat()
+    }
+
+    #[test_case("{broken", TOOL_BLOCK_END, "line 1" ; "malformed_json")]
+    #[test_case("null", TOOL_BLOCK_END, NOT_AN_OBJECT ; "json_null")]
+    #[test_case("{\"path\":", "", shared::UNFINISHED_TOOL_INPUT ; "cut_off_midway")]
+    #[tokio::test]
+    async fn parse_sse_bad_tool_input_keeps_the_error_for_dispatch(
+        partial_json: &str,
+        ending: &str,
+        error: &str,
+    ) {
+        let sse_data = tool_call_sse(partial_json, ending);
 
         let (tx, _rx) = unbounded_channel();
         let resp = parse_sse(
@@ -1954,6 +1961,21 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\n",
             "input error: {:?}",
             tools[0].3
         );
+    }
+
+    #[tokio::test]
+    async fn parse_sse_second_stop_keeps_the_tool_input() {
+        let sse_data = tool_call_sse(r#"{"path":"x"}"#, &TOOL_BLOCK_END.repeat(2));
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(
+            sse_body(sse_data.as_bytes()),
+            &tx,
+            ThinkingDisplay::Summarized,
+        )
+        .await
+        .unwrap();
+        let inputs: Vec<_> = resp.message.tool_uses().map(|(_, _, i)| i).collect();
+        assert_eq!(inputs, [&json!({"path": "x"})]);
     }
 
     #[tokio::test]
