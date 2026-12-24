@@ -49,6 +49,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     api_key_env: ENV_VAR,
     family: ModelFamily::Generic,
     supports_thinking: false,
+    omission_is_off: true,
     supports_deferred_tools: false,
     sends_thinking,
     thinking_fields_fallback: |_| None,

@@ -99,7 +99,7 @@ local schema = {
       description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
     },
     thinking = {
-      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
+      description = "Thinking: off|adaptive|default|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
     },
     output_schema = {
       type = "object",

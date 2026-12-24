@@ -50,6 +50,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     api_key_env: OLLAMA.api_key_env,
     family: ModelFamily::Generic,
     supports_thinking: false,
+    omission_is_off: false,
     supports_deferred_tools: false,
     sends_thinking: |model, choice| OLLAMA.sends_thinking(model, choice),
     thinking_fields_fallback: |_| OLLAMA.fields_fallback(),

@@ -94,6 +94,13 @@ pub(crate) fn apply_responses_reasoning(
             reasoning["summary"] = json!("auto");
         }
         body["reasoning"] = reasoning;
+        return;
+    }
+    // A level that names no effort still runs the model's own, and this wire
+    // returns the thinking only when the summary is asked for, so leaving the
+    // object out would bill for reasoning nobody can read.
+    if matches!(thinking, ThinkingConfig::ProviderDefault) {
+        body["reasoning"] = json!({ "summary": "auto" });
     }
 }
 
@@ -576,6 +583,7 @@ fn parse_usage(event: &Value) -> Option<TokenUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maki_storage::sessions::Effort;
     use serde_json::json;
     use std::iter;
     use test_case::test_case;
@@ -621,6 +629,22 @@ mod tests {
             converted[0]["parameters"],
             json!({"type": "object", "properties": {}, "additionalProperties": true})
         );
+    }
+
+    #[test_case(ThinkingConfig::ProviderDefault, json!({"summary": "auto"}) ; "provider_default_asks_for_the_summary_only")]
+    #[test_case(ThinkingConfig::Effort(Effort::Medium), json!({"effort": "medium", "summary": "auto"}) ; "named_level_keeps_the_effort")]
+    fn reasoning_alongside_the_summary_follows_the_thinking_config(
+        thinking: ThinkingConfig,
+        expected_reasoning: Value,
+    ) {
+        let mut body = json!({});
+        apply_responses_reasoning(
+            &mut body,
+            thinking,
+            &Model::from_spec(GPT_SPEC).unwrap(),
+            &dialect::CODEX,
+        );
+        assert_eq!(body, json!({"reasoning": expected_reasoning}));
     }
 
     #[test_case(SystemChannel::DeveloperMessage, SYSTEM_PROMPT, None, "developer", SYSTEM_PROMPT, 2 ; "developer_message_leads_the_input")]

@@ -15,7 +15,9 @@ use maki_config::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
-use maki_storage::sessions::{MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, TitleSource};
+use maki_storage::sessions::{
+    MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, THINKING_DEFAULT, TitleSource,
+};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -1125,7 +1127,7 @@ impl StopReason {
 }
 
 pub const THINKING_USAGE: &str =
-    "Usage: /thinking [off|adaptive|minimal|low|medium|high|xhigh|max|<budget>]";
+    "Usage: /thinking [off|adaptive|default|minimal|low|medium|high|xhigh|max|<budget>]";
 
 /// Effort levels are percentages, so they need a ceiling even when the model
 /// never told us its output window. 32k matches common frontier thinking
@@ -1268,7 +1270,9 @@ impl EffortDialect<'_> {
                 .adaptive_effort()
                 .map_or(choice, ThinkingConfig::Effort),
             ThinkingConfig::Effort(level) => ThinkingConfig::Effort(level.snap(self.supported)),
-            ThinkingConfig::Off | ThinkingConfig::Budget(_) => choice,
+            ThinkingConfig::Off | ThinkingConfig::ProviderDefault | ThinkingConfig::Budget(_) => {
+                choice
+            }
         }
     }
 
@@ -1339,6 +1343,9 @@ fn declared_thinking(
     let level = match thinking {
         ThinkingConfig::Off => return fields.off.as_ref().map(|_| thinking),
         ThinkingConfig::Adaptive => return fields.adaptive.as_ref().map(|_| thinking),
+        // A mode with no field of its own is spelled by leaving the request
+        // alone, which is not something a declared fragment can carry.
+        ThinkingConfig::ProviderDefault => return None,
         ThinkingConfig::Effort(level) => level,
         ThinkingConfig::Budget(n) => {
             if fields.levels.is_empty() {
@@ -1372,6 +1379,7 @@ fn declared_fragment<'a>(
     let fragment = match resolved {
         ThinkingConfig::Off => fields.off.as_ref(),
         ThinkingConfig::Adaptive | ThinkingConfig::Budget(_) => fields.adaptive.as_ref(),
+        ThinkingConfig::ProviderDefault => return None,
         ThinkingConfig::Effort(level) => fields.levels.get(&level),
     }?;
     Some((fragment, matches!(resolved, ThinkingConfig::Budget(_))))
@@ -1543,6 +1551,12 @@ pub enum ThinkingConfig {
     #[default]
     Off,
     Adaptive,
+    /// No level of Maki's own. The request names no effort and the provider
+    /// applies its own default, except on the APIs where leaving the field out
+    /// would mean no thinking at all. Those get [`Self::Adaptive`]. The
+    /// Responses wire still asks for the summary, since it returns the thinking
+    /// only when asked, so the provider's own level stays readable.
+    ProviderDefault,
     Effort(Effort),
     Budget(u32),
 }
@@ -1556,8 +1570,21 @@ enum Budgeted {
 }
 
 impl ThinkingConfig {
+    /// Whether the user asked for thinking. This is not what the request
+    /// carries: on an API where leaving the reasoning field out would mean no
+    /// thinking, [`Self::ProviderDefault`] goes out as [`Self::Adaptive`], so
+    /// resolve with [`Self::omission_is_off`] first whenever the question is
+    /// about the wire rather than about the user.
     pub fn is_enabled(self) -> bool {
-        !matches!(self, Self::Off)
+        !matches!(self, Self::Off | Self::ProviderDefault)
+    }
+
+    /// Whether thinking is off outright. [`Self::ProviderDefault`] is not off,
+    /// it states no level and lets the provider decide, so a caller asking
+    /// whether the user asked for no thinking uses this rather than
+    /// [`Self::is_enabled`].
+    pub fn is_off(self) -> bool {
+        matches!(self, Self::Off)
     }
 
     /// Thinking tokens this config asks for on `model` before any request-level
@@ -1601,6 +1628,7 @@ impl ThinkingConfig {
     pub fn effort_str(self, dialect: &EffortDialect, model: &Model) -> Option<&'static str> {
         let level = match self {
             Self::Off => return dialect.off,
+            Self::ProviderDefault => return None,
             Self::Adaptive => dialect.adaptive?,
             Self::Effort(e) => e,
             Self::Budget(n) => Effort::from_budget(
@@ -1619,6 +1647,7 @@ impl ThinkingConfig {
     fn budget(self, max: Option<u32>) -> Budgeted {
         match self {
             Self::Off => Budgeted::Off,
+            Self::ProviderDefault => Budgeted::Off,
             Self::Adaptive => Budgeted::Adaptive,
             Self::Effort(e) => {
                 Budgeted::Tokens(e.budget(max.unwrap_or(FALLBACK_MAX_THINKING_BUDGET)))
@@ -1634,25 +1663,38 @@ impl ThinkingConfig {
     /// adaptive knob plus `output_config.effort`; legacy models get a plain
     /// token budget.
     pub fn apply_to_body(self, body: &mut Value, model: &Model, display: ThinkingDisplay) {
+        let config = self.omission_is_off(model);
         if requires_adaptive(&model.id) {
-            if matches!(self, Self::Off) {
+            if matches!(config, Self::Off) {
                 return;
             }
             // These models default `display` to "omitted", so thinking arrives
             // empty and tool calls pop up out of nowhere in the UI. Asking for
             // the summary back costs nothing: thinking tokens bill the same.
             body["thinking"] = json!({"type": "adaptive", "display": display});
-            if let Some(effort) = self.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
+            if let Some(effort) = config.effort_str(&dialect::ANTHROPIC_ADAPTIVE, model) {
                 body["output_config"]["effort"] = json!(effort);
             }
             return;
         }
-        match self.request_budget(model, model.max_thinking_budget()) {
+        match config.request_budget(model, model.max_thinking_budget()) {
             Budgeted::Off => {}
             Budgeted::Adaptive => body["thinking"] = json!({"type": "adaptive"}),
             Budgeted::Tokens(n) => {
                 body["thinking"] = json!({"type": "enabled", "budget_tokens": n});
             }
+        }
+    }
+
+    /// The mode the request carries for this one on `model`. A wire that reads
+    /// a missing reasoning field as no thinking, which is what [`Self::Off`]
+    /// already says, gets [`Self::Adaptive`] instead. Everywhere else
+    /// [`Self::ProviderDefault`] sends nothing and lets the provider decide.
+    pub fn omission_is_off(self, model: &Model) -> Self {
+        if matches!(self, Self::ProviderDefault) && model.omission_is_off() {
+            Self::Adaptive
+        } else {
+            self
         }
     }
 
@@ -1665,6 +1707,11 @@ impl ThinkingConfig {
     /// What the model says about itself wins, and `fallback` covers the modes
     /// it left unsaid.
     pub fn apply_thinking(self, body: &mut Value, model: &Model, fallback: ThinkingFallback) {
+        // A mode with no level of its own leaves the request alone, whatever
+        // the fallback would have written in its place.
+        if matches!(self, Self::ProviderDefault) {
+            return;
+        }
         if let Some(fields) = &model.thinking_fields
             && self.apply_fields(body, model, fields, fallback)
         {
@@ -1725,18 +1772,19 @@ impl ThinkingConfig {
     /// `max` is Google's own documented ceiling on thinking, which is a
     /// capability and so part of resolving the level, not a trim.
     pub fn apply_google_thinking(self, body: &mut Value, model: &Model, max: u32) {
+        let config = self.omission_is_off(model);
         if uses_google_thinking_level(&model.id) {
-            if matches!(self, Self::Off) {
+            if matches!(config, Self::Off) {
                 return;
             }
-            let mut config = json!({"includeThoughts": true});
-            if let Some(level) = self.effort_str(&dialect::GEMINI, model) {
-                config["thinkingLevel"] = json!(level);
+            let mut thoughts = json!({"includeThoughts": true});
+            if let Some(level) = config.effort_str(&dialect::GEMINI, model) {
+                thoughts["thinkingLevel"] = json!(level);
             }
-            body["generationConfig"]["thinkingConfig"] = config;
+            body["generationConfig"]["thinkingConfig"] = thoughts;
             return;
         }
-        match self.request_budget(model, Some(max)) {
+        match config.request_budget(model, Some(max)) {
             Budgeted::Off => {}
             Budgeted::Adaptive => {
                 body["generationConfig"]["thinkingConfig"] = json!({"includeThoughts": true});
@@ -1771,6 +1819,15 @@ impl ThinkingConfig {
     /// unit an effort level and an explicit count share; the winner keeps its
     /// original form either way.
     pub fn clamp_to(self, parent: Self) -> Self {
+        // A side with no level of its own sets no ceiling, so the choice on the
+        // other side stands. A parent that is off is the one case where it does
+        // not: a child may go below what the parent decided, never back up.
+        if matches!(self, Self::ProviderDefault) {
+            return if parent.is_off() { parent } else { self };
+        }
+        if matches!(parent, Self::ProviderDefault) {
+            return self;
+        }
         match (parent.budget(None), self.budget(None)) {
             (Budgeted::Off, _) | (_, Budgeted::Off) => Self::Off,
             (Budgeted::Adaptive, _) => self,
@@ -1792,6 +1849,11 @@ impl ThinkingConfig {
         if !model.supports_thinking() {
             return Self::Off;
         }
+        // A mode with no level of its own asks for nothing, so a model that has
+        // to think is left to think its own way.
+        if matches!(self, Self::ProviderDefault) {
+            return self;
+        }
         if model.requires_thinking() && !self.is_enabled() {
             return Self::Effort(Effort::Minimal);
         }
@@ -1802,7 +1864,13 @@ impl ThinkingConfig {
     /// delegation ceiling, so a level the model does not take shows as the
     /// one it goes out as. Declared fields keep `Adaptive` separate because
     /// their level fragments can differ from the provider fallback.
+    /// [`Self::ProviderDefault`] is the exception: it states no level, and what
+    /// a provider makes of a request with no field in it is not something Maki
+    /// can know, so it shows as itself.
     pub fn shown(self, model: &Model) -> Self {
+        if matches!(self, Self::ProviderDefault) {
+            return self;
+        }
         let config = if self.is_enabled() {
             self
         } else {
@@ -1823,7 +1891,7 @@ impl ThinkingConfig {
     pub fn level(self) -> Option<Effort> {
         match self {
             Self::Effort(level) => Some(level),
-            Self::Off | Self::Adaptive | Self::Budget(_) => None,
+            Self::Off | Self::Adaptive | Self::ProviderDefault | Self::Budget(_) => None,
         }
     }
 
@@ -1831,6 +1899,7 @@ impl ThinkingConfig {
         match self {
             Self::Off => None,
             Self::Adaptive => Some(Cow::Borrowed(THINKING_ADAPTIVE)),
+            Self::ProviderDefault => Some(Cow::Borrowed(THINKING_DEFAULT)),
             Self::Effort(e) => Some(Cow::Borrowed(e.as_str())),
             Self::Budget(n) => Some(Cow::Owned(format!("{n} tokens"))),
         }
@@ -1848,6 +1917,7 @@ impl From<StoredThinking> for ThinkingConfig {
         match s {
             StoredThinking::Off => Self::Off,
             StoredThinking::Adaptive => Self::Adaptive,
+            StoredThinking::ProviderDefault => Self::ProviderDefault,
             StoredThinking::Effort { level } => Self::Effort(level),
             StoredThinking::Budget { tokens } => Self::Budget(tokens),
         }
@@ -1868,6 +1938,7 @@ impl From<ThinkingConfig> for StoredThinking {
         match c {
             ThinkingConfig::Off => Self::Off,
             ThinkingConfig::Adaptive => Self::Adaptive,
+            ThinkingConfig::ProviderDefault => Self::ProviderDefault,
             ThinkingConfig::Effort(e) => Self::Effort { level: e },
             ThinkingConfig::Budget(n) => Self::Budget { tokens: n },
         }
@@ -2803,6 +2874,8 @@ mod tests {
     #[test_case(ThinkingConfig::Effort(Low), "claude-opus-4-7", json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "low"}}) ; "effort_low_passthrough")]
     #[test_case(ThinkingConfig::Budget(10000), "claude-sonnet-5", json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "max"}}) ; "budget_adaptive_sonnet_5")]
     #[test_case(ThinkingConfig::Effort(Max), "claude-opus-5.5", json!({"thinking": {"type": "adaptive", "display": "summarized"}, "output_config": {"effort": "max"}}) ; "effort_max_passthrough")]
+    #[test_case(ThinkingConfig::ProviderDefault, "claude-opus-4-5", json!({"thinking": {"type": "adaptive"}}) ; "default_asks_for_adaptive")]
+    #[test_case(ThinkingConfig::ProviderDefault, "claude-opus-4-7", json!({"thinking": {"type": "adaptive", "display": "summarized"}}) ; "default_on_an_adaptive_model")]
     fn thinking_apply_to_body(config: ThinkingConfig, model_id: &str, expected: Value) {
         let mut body = json!({});
         config.apply_to_body(
@@ -2895,6 +2968,8 @@ mod tests {
     #[test_case(&dialect::OLLAMA, ThinkingConfig::Adaptive,        Some("medium") ; "ollama_adaptive")]
     #[test_case(&dialect::OLLAMA, ThinkingConfig::Effort(Minimal), Some("low")    ; "ollama_minimal_snaps_up")]
     #[test_case(&dialect::OLLAMA, ThinkingConfig::Effort(Max),     Some("high")   ; "ollama_max_snaps_down")]
+    #[test_case(&dialect::OLLAMA, ThinkingConfig::ProviderDefault,         None            ; "default_sends_no_field")]
+    #[test_case(&dialect::PREFER_HIGH, ThinkingConfig::ProviderDefault,    None            ; "default_sends_no_field_on_chat")]
     fn thinking_apply_reasoning_effort(
         dialect: &EffortDialect,
         config: ThinkingConfig,
@@ -2915,6 +2990,8 @@ mod tests {
     #[test_case(ThinkingConfig::Effort(High), DIALECT, json!({"reasoning_effort": "xhigh"}) ; "declared_mode_uses_its_fragment")]
     #[test_case(ThinkingConfig::Off, DIALECT, json!({"reasoning_effort": "none"}) ; "unspelled_mode_falls_back_to_the_dialect")]
     #[test_case(ThinkingConfig::Off, ThinkingFallback::None, json!({}) ; "unspelled_mode_stays_quiet_without_one")]
+    #[test_case(ThinkingConfig::ProviderDefault, DIALECT, json!({}) ; "default_outranks_the_dialect")]
+    #[test_case(ThinkingConfig::ProviderDefault, ThinkingFallback::BudgetField, json!({}) ; "default_outranks_the_budget_field")]
     fn thinking_fields_come_first(
         thinking: ThinkingConfig,
         fallback: ThinkingFallback,
@@ -2937,6 +3014,53 @@ mod tests {
         let mut body = json!({});
         ThinkingConfig::Off.apply_thinking(&mut body, &model, DIALECT);
         assert_eq!(body, expected);
+    }
+
+    /// `default` states no level, so the model's rules leave it alone and the
+    /// badge keeps its word instead of guessing what the provider will make of
+    /// a request with no field in it.
+    #[test]
+    fn default_states_no_level_and_keeps_its_word() {
+        let model = thinking_model("claude-opus-4-5");
+        assert!(!ThinkingConfig::ProviderDefault.is_enabled());
+        assert_eq!(
+            ThinkingConfig::ProviderDefault.clamped(&model),
+            ThinkingConfig::ProviderDefault
+        );
+        assert_eq!(
+            ThinkingConfig::ProviderDefault.shown(&model),
+            ThinkingConfig::ProviderDefault
+        );
+        assert_eq!(
+            ThinkingConfig::ProviderDefault.status_label().as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn default_on_a_model_that_cannot_think_is_off() {
+        let mut model = thinking_model("no-think");
+        model.thinking_override = Some(Support::No);
+        assert_eq!(
+            ThinkingConfig::ProviderDefault.clamped(&model),
+            ThinkingConfig::Off
+        );
+    }
+
+    /// The rewrite follows what the endpoint does with a request that has no
+    /// reasoning field in it, not the slug: an endpoint that applies its own
+    /// level leaves the mode alone.
+    #[test_case("anthropic", ThinkingConfig::Adaptive ; "a_wire_that_reads_it_as_off")]
+    #[test_case("openai", ThinkingConfig::ProviderDefault ; "a_wire_that_applies_its_own_level")]
+    fn default_is_rewritten_only_where_omission_is_off(provider: &str, expected: ThinkingConfig) {
+        let model = Model {
+            provider: Arc::from(provider),
+            ..thinking_model("claude-opus-4-5")
+        };
+        assert_eq!(
+            ThinkingConfig::ProviderDefault.omission_is_off(&model),
+            expected
+        );
     }
 
     fn discovered_ollama(model_id: &str, supported: &[Effort], send_off: bool) -> Model {
@@ -3025,6 +3149,9 @@ mod tests {
     #[test_case(ThinkingConfig::Budget(LARGE_BUDGET), ThinkingConfig::Budget(SMALL_BUDGET), ThinkingConfig::Budget(SMALL_BUDGET) ; "budget_lower_child_kept")]
     #[test_case(ThinkingConfig::Effort(Minimal), ThinkingConfig::Budget(LARGE_BUDGET), ThinkingConfig::Effort(Minimal) ; "mixed_parent_effort_caps_child_budget")]
     #[test_case(ThinkingConfig::Effort(Max), ThinkingConfig::Budget(SMALL_BUDGET), ThinkingConfig::Budget(SMALL_BUDGET) ; "mixed_lower_child_budget_keeps_its_tokens")]
+    #[test_case(ThinkingConfig::ProviderDefault, ThinkingConfig::Budget(SMALL_BUDGET), ThinkingConfig::Budget(SMALL_BUDGET) ; "a_parent_with_no_opinion_lets_the_child_stand")]
+    #[test_case(ThinkingConfig::Effort(High), ThinkingConfig::ProviderDefault, ThinkingConfig::ProviderDefault ; "a_child_with_no_opinion_keeps_it")]
+    #[test_case(ThinkingConfig::Off, ThinkingConfig::ProviderDefault, ThinkingConfig::Off ; "a_child_with_no_opinion_yields_to_a_parent_that_is_off")]
     #[test_case(ThinkingConfig::Budget(SMALL_BUDGET), ThinkingConfig::Effort(High), ThinkingConfig::Budget(SMALL_BUDGET) ; "mixed_parent_budget_caps_child_effort")]
     #[test_case(ThinkingConfig::Budget(LARGE_BUDGET), ThinkingConfig::Effort(Minimal), ThinkingConfig::Effort(Minimal) ; "mixed_lower_child_effort_keeps_its_level")]
     fn thinking_clamp_to_parent(
@@ -3054,6 +3181,11 @@ mod tests {
     #[test_case(ThinkingConfig::Effort(High), "gemini-4-argon", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "high"}}}) ; "high_level_model")]
     #[test_case(ThinkingConfig::Effort(XHigh), "gemini-3.6-flash", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "high"}}}) ; "xhigh_snaps_down_to_high_on_gemini_3")]
     #[test_case(ThinkingConfig::Budget(32768), "gemini-pro-latest", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "high"}}}) ; "budget_maps_to_level_on_latest_alias")]
+    // Leaving the field out here means no thinking at all, so `default` asks
+    // for thoughts and lets Gemini pick the depth, which is all `adaptive`
+    // sends too.
+    #[test_case(ThinkingConfig::ProviderDefault, "gemini-4-argon", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true}}}) ; "default_asks_for_thoughts_without_a_level")]
+    #[test_case(ThinkingConfig::ProviderDefault, "gemini-2.5-pro", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true}}}) ; "default_on_a_budget_model")]
     fn thinking_apply_google_thinking(
         config: ThinkingConfig,
         model_id: &str,
@@ -3063,6 +3195,7 @@ mod tests {
         let mut body = json!({});
         let model = crate::model::Model {
             max_output_tokens,
+            provider: Arc::from(google_spec().slug),
             ..thinking_model(model_id)
         };
         config.apply_google_thinking(&mut body, &model, GOOGLE_CAP);

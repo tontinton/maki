@@ -10,7 +10,8 @@ use std::sync::Arc;
 use jiff::Timestamp;
 use maki_config::ModelPolicy;
 use maki_storage::sessions::{
-    Effort, MIN_THINKING_BUDGET, StoredTokenUsage, THINKING_ADAPTIVE, THINKING_OFF,
+    Effort, MIN_THINKING_BUDGET, StoredTokenUsage, THINKING_ADAPTIVE, THINKING_DEFAULT,
+    THINKING_OFF,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -931,6 +932,14 @@ impl Model {
         }
     }
 
+    /// What a request that leaves the reasoning field out means on this
+    /// model's endpoint: no thinking at all, or the provider's own level. A
+    /// slug that borrows a native row answers through it, since the wire it
+    /// sends is that row's.
+    pub(crate) fn omission_is_off(&self) -> bool {
+        ProviderRegistry::for_slug(&self.provider).is_some_and(|spec| spec.omission_is_off)
+    }
+
     /// Vision support, most specific first: per-model override, discovery,
     /// [`ModelSources`], the family default. Checked here under the model's own
     /// slug too, since a custom slug can be discovered after its `Model` is built.
@@ -1021,6 +1030,12 @@ impl Model {
             .chain(
                 (ThinkingConfig::Adaptive.shown(self) == ThinkingConfig::Adaptive)
                     .then_some(THINKING_ADAPTIVE),
+            )
+            .chain(
+                // A wire that reads a missing reasoning field as no thinking
+                // sends `default` as `adaptive`, so listing the two would offer
+                // the same request twice.
+                (!self.omission_is_off()).then_some(THINKING_DEFAULT),
             )
             .map(|name| ThinkingOption {
                 name,
@@ -2564,6 +2579,22 @@ mod tests {
         "off", "adaptive", "minimal", "low", "medium", "high", "xhigh", "max",
     ];
 
+    /// `default` follows `adaptive`, and falls back to after `off` where a
+    /// provider sends one fixed level and so offers no `adaptive` row.
+    fn with_default<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut names: Vec<&'a str> = names.into_iter().collect();
+        if names.is_empty() {
+            return names;
+        }
+        let after = names
+            .iter()
+            .position(|name| *name == THINKING_ADAPTIVE)
+            .or_else(|| names.iter().position(|name| *name == THINKING_OFF))
+            .map_or(0, |at| at + 1);
+        names.insert(after, THINKING_DEFAULT);
+        names
+    }
+
     fn ladder_model(support: ThinkingSupport, max_output_tokens: Option<u32>) -> Model {
         Model {
             id: "test-model".into(),
@@ -2636,11 +2667,17 @@ mod tests {
 
     /// `adaptive` promises that the API picks the depth, so a provider that
     /// sends one fixed level for it must not offer the row. A slug nothing
-    /// describes keeps it, since nobody said otherwise.
-    #[test_case("anthropic", true ; "api_with_an_adaptive_mode_offers_it")]
-    #[test_case("xai", false ; "fixed_level_drops_it")]
-    #[test_case("no-such-provider", true ; "undescribed_provider_offers_it")]
-    fn thinking_options_offer_adaptive_only_where_the_api_decides(provider: &str, offered: bool) {
+    /// describes keeps it, since nobody said otherwise. The last argument is
+    /// what the wire makes of a request with no reasoning field in it, which is
+    /// what decides the `default` row.
+    #[test_case("anthropic", true, true ; "api_with_an_adaptive_mode_offers_it")]
+    #[test_case("xai", false, false ; "fixed_level_drops_it")]
+    #[test_case("no-such-provider", true, false ; "undescribed_provider_offers_it")]
+    fn thinking_options_offer_adaptive_only_where_the_api_decides(
+        provider: &str,
+        offered: bool,
+        omission_is_off: bool,
+    ) {
         let model = Model {
             provider: Arc::from(provider),
             ..ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT))
@@ -2652,7 +2689,33 @@ mod tests {
             .into_iter()
             .filter(|name| offered || *name != THINKING_ADAPTIVE)
             .collect();
+        let expected = if omission_is_off {
+            expected
+        } else {
+            with_default(expected)
+        };
         assert_eq!(names, expected);
+    }
+
+    /// A wire that reads a missing reasoning field as no thinking sends
+    /// `default` as `adaptive`, so listing the two would offer the same request
+    /// twice. It is not only the `anthropic` slug: Copilot serves Claude over
+    /// the same wire, and Google thinks only when the request says so.
+    #[test_case("anthropic", false ; "anthropic_messages")]
+    #[test_case("copilot", false ; "copilot_messages_endpoint")]
+    #[test_case("google", false ; "google")]
+    #[test_case("ollama", true ; "ollama_sends_no_field")]
+    #[test_case("openai", true ; "openai_sends_no_field")]
+    fn thinking_options_hide_default_where_omission_is_off(provider: &str, listed: bool) {
+        let model = Model {
+            provider: Arc::from(provider),
+            ..ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT))
+        };
+        let listed_row = model
+            .thinking_options()
+            .iter()
+            .any(|option| option.name == THINKING_DEFAULT);
+        assert_eq!(listed_row, listed);
     }
 
     /// Each provider's own word on what it sends for `adaptive`, the levels
@@ -2687,7 +2750,7 @@ mod tests {
 
         let options = model.thinking_options();
         let names: Vec<&str> = options.iter().map(|option| option.name).collect();
-        assert_eq!(names, expected);
+        assert_eq!(names, with_default(expected.iter().copied()));
         assert!(options.iter().all(|option| option.tokens.is_none()));
     }
 
@@ -2712,6 +2775,7 @@ mod tests {
             rows,
             [
                 ("off", "off"),
+                (THINKING_DEFAULT, THINKING_DEFAULT),
                 ("minimal", "low"),
                 ("low", "low"),
                 ("medium", "medium"),
@@ -2763,7 +2827,7 @@ mod tests {
 
         let options = model.thinking_options();
         let names: Vec<&str> = options.iter().map(|option| option.name).collect();
-        assert_eq!(names, expected);
+        assert_eq!(names, with_default(expected.iter().copied()));
         assert!(options.iter().all(|option| option.tokens.is_none()));
     }
 
@@ -2776,7 +2840,10 @@ mod tests {
 
         let options = model.thinking_options();
         let names: Vec<&str> = options.iter().map(|option| option.name).collect();
-        assert_eq!(names, [THINKING_OFF, THINKING_ADAPTIVE, level]);
+        assert_eq!(
+            names,
+            with_default([THINKING_OFF, THINKING_ADAPTIVE, level])
+        );
         assert_eq!(
             ThinkingConfig::Adaptive.shown(&model),
             ThinkingConfig::Adaptive

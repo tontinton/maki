@@ -36,6 +36,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     api_key_env: auth::API_KEY_ENV,
     family: ModelFamily::Generic,
     supports_thinking: true,
+    omission_is_off: false,
     supports_deferred_tools: false,
     sends_thinking: |_, choice| dialect::GROK.sends(choice),
     thinking_fields_fallback: |_| None,

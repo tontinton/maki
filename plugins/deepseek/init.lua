@@ -83,6 +83,10 @@ maki.provider.register({
   openai = { thinking = { dialect = "deepseek" } },
 
   build_body = function(_, body, model, opts)
+    -- `default` states no level, so the field is left out and DeepSeek picks.
+    if opts.thinking == "default" then
+      return body
+    end
     local enabled = opts.thinking ~= nil
     body.thinking = { type = enabled and "enabled" or "disabled" }
     if enabled then

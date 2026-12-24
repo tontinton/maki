@@ -26,6 +26,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     api_key_env: LLAMACPP.api_key_env,
     family: ModelFamily::Generic,
     supports_thinking: true,
+    omission_is_off: false,
     supports_deferred_tools: false,
     sends_thinking: |model, choice| LLAMACPP.sends_thinking(model, choice),
     thinking_fields_fallback: |_| LLAMACPP.fields_fallback(),

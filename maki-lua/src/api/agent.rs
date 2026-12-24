@@ -1205,10 +1205,11 @@ async fn dispatch_child(
 ///   `mcp` (boolean?) - give the session MCP tools. Their definitions are
 ///     injected each turn (deferred behind `tool_search`), so do not put MCP
 ///     definitions in `tools`. Default: `false`.
-///   `thinking` (string|integer?) - thinking mode: `"off"`, `"adaptive"`, an
-///     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
-///     `"max"`), or a budget integer (token count). Inherits the parent
-///     setting if omitted, and is capped at it otherwise.
+///   `thinking` (string|integer?) - thinking mode: `"off"`, `"adaptive"`,
+///     `"default"` for the provider's own, an effort level (`"minimal"`,
+///     `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`), or a budget integer
+///     (token count). Inherits the parent setting if omitted, and is capped at
+///     it otherwise.
 ///   `fast` (boolean?) - use fast mode. Inherits parent setting if omitted.
 /// @return (Session?, string?) Session handle, or `(nil, err)` on failure.
 /// @example

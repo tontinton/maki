@@ -1861,10 +1861,11 @@ session, so opening one fails with "session not live". The
   - `mcp` (`boolean?`) give the session MCP tools. Their definitions are
     injected each turn (deferred behind `tool_search`), so do not put MCP
     definitions in `tools`. Default: `false`.
-  - `thinking` (`string|integer?`) thinking mode: `"off"`, `"adaptive"`, an
-    effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
-    `"max"`), or a budget integer (token count). Inherits the parent
-    setting if omitted, and is capped at it otherwise.
+  - `thinking` (`string|integer?`) thinking mode: `"off"`, `"adaptive"`,
+    `"default"` for the provider's own, an effort level (`"minimal"`,
+    `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`), or a budget integer
+    (token count). Inherits the parent setting if omitted, and is capped at
+    it otherwise.
   - `fast` (`boolean?`) use fast mode. Inherits parent setting if omitted.
 
 **Returns:** ([`Session?`](#maki-agent-Session), `string?`) Session handle, or `(nil, err)` on failure.
@@ -4662,9 +4663,10 @@ can go straight back in.
 `{name, tokens?, sends}` per row. Request paths that use named `thinking_fields`
 expose those levels without token counts. Toggle-only fields expose
 `adaptive` and, when allowed, `off`. Otherwise the generic budget ladder applies.
-`tokens` is absent on `off` and `adaptive` too. `sends` is the row the
+`tokens` is absent on `off`, `adaptive` and `default` too. `sends` is the row the
 request goes out as: the row's own name, or the level a model that does
-not take this one snaps it to. The list is empty exactly when
+not take this one snaps it to. `default` is left out on the Anthropic API,
+where it goes out as `adaptive`. The list is empty exactly when
 `supports_thinking` is false.
 
 `thinking` keeps the session's intent and delegation ceiling.
@@ -5347,7 +5349,8 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   nothing.
 - `build_body` (`function`) `function(ctx, body, model, opts)` returning
   the body to send. `opts.thinking` is the rendered effort level,
-  nil when thinking is off. `openai` codecs only.
+  `"default"` when the session left the choice to the provider,
+  and nil when thinking is off. `openai` codecs only.
 - `map_error` (`function`) `function(ctx, status, message)` returning
   `{ status = ..., message = ... }`, or nil to keep the error.
   Retryability follows the returned status.

@@ -182,9 +182,10 @@ async fn tier(lua: Lua, name: String, provider: Option<String>) -> LuaResult<Pai
 /// `{name, tokens?, sends}` per row. Request paths that use named `thinking_fields`
 /// expose those levels without token counts. Toggle-only fields expose
 /// `adaptive` and, when allowed, `off`. Otherwise the generic budget ladder applies.
-/// `tokens` is absent on `off` and `adaptive` too. `sends` is the row the
+/// `tokens` is absent on `off`, `adaptive` and `default` too. `sends` is the row the
 /// request goes out as: the row's own name, or the level a model that does
-/// not take this one snaps it to. The list is empty exactly when
+/// not take this one snaps it to. `default` is left out on the Anthropic API,
+/// where it goes out as `adaptive`. The list is empty exactly when
 /// `supports_thinking` is false.
 ///
 /// `thinking` keeps the session's intent and delegation ceiling.

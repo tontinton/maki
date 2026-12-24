@@ -30,11 +30,13 @@ use crate::lock::{Lock, LockError};
 use crate::{StateDir, StorageError, atomic_write, now_epoch, plans};
 
 const SESSION_VERSION: u32 = 1;
-/// 3: messages write `kind` as a bare tag with `facts` beside it, records a
-/// v2 reader would skip. Bump it only when an older build would lose data
-/// reading the new shape. Additive changes (new fields, new block types) need
-/// no bump.
-const LOG_FORMAT_VERSION: u32 = 3;
+/// 4: a session header can hold `StoredThinking::ProviderDefault`, which a v3
+/// reader has no variant for, and it refuses the whole session rather than one
+/// message. 3: messages write `kind` as a bare tag with `facts` beside it,
+/// records a v2 reader would skip. Bump it only when an older build would lose
+/// data reading the new shape. Additive changes (new fields, new block types)
+/// need no bump.
+const LOG_FORMAT_VERSION: u32 = 4;
 /// v2 only nests `kind` differently, and messages still read that.
 const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
 /// The refusal is all a user who rolled back across a format bump gets, so
@@ -70,11 +72,14 @@ pub const DATA_DIR: &str = "data";
 const LOCKS_DIR: &str = "locks";
 /// A `msg` line starts with this. Matching the prefix beats parsing the log.
 const MSG_PREFIX: &[u8] = br#"{"t":"msg""#;
-/// The two thinking modes that are neither an effort level nor a token count.
+/// The three thinking modes that are neither an effort level nor a token count.
 /// `Display`, `parse_setting` and the provider's thinking picker all spell
 /// them from here, so every surface offers exactly the strings the parser accepts.
 pub const THINKING_OFF: &str = "off";
 pub const THINKING_ADAPTIVE: &str = "adaptive";
+/// No level of Maki's own: the request leaves the field out and the provider
+/// applies its own default.
+pub const THINKING_DEFAULT: &str = "default";
 
 /// Hands out the token that tags one append-only run of a message list.
 /// Process wide, so two runs never pick the same number.
@@ -726,8 +731,15 @@ impl FromStr for Effort {
 pub enum StoredThinking {
     Off,
     Adaptive,
-    Effort { level: Effort },
-    Budget { tokens: u32 },
+    /// No opinion about the level: send the request without a reasoning field
+    /// and let the provider decide.
+    ProviderDefault,
+    Effort {
+        level: Effort,
+    },
+    Budget {
+        tokens: u32,
+    },
 }
 
 impl StoredThinking {
@@ -737,6 +749,7 @@ impl StoredThinking {
         match input.trim() {
             THINKING_OFF => Ok(Self::Off),
             THINKING_ADAPTIVE => Ok(Self::Adaptive),
+            THINKING_DEFAULT => Ok(Self::ProviderDefault),
             other => {
                 if let Ok(level) = other.parse::<Effort>() {
                     return Ok(Self::Effort { level });
@@ -757,6 +770,7 @@ impl fmt::Display for StoredThinking {
         match self {
             Self::Off => f.write_str(THINKING_OFF),
             Self::Adaptive => f.write_str(THINKING_ADAPTIVE),
+            Self::ProviderDefault => f.write_str(THINKING_DEFAULT),
             Self::Effort { level } => f.write_str(level.as_str()),
             Self::Budget { tokens } => write!(f, "{tokens}"),
         }
@@ -5031,6 +5045,7 @@ mod tests {
 
     #[test_case(StoredThinking::Off ; "off")]
     #[test_case(StoredThinking::Adaptive ; "adaptive")]
+    #[test_case(StoredThinking::ProviderDefault ; "default")]
     #[test_case(StoredThinking::Effort { level: Effort::XHigh } ; "effort")]
     #[test_case(StoredThinking::Budget { tokens: 4096 } ; "budget")]
     fn stored_thinking_serde_round_trip(variant: StoredThinking) {
@@ -5041,6 +5056,7 @@ mod tests {
 
     #[test_case("off", Ok(StoredThinking::Off) ; "off")]
     #[test_case("adaptive", Ok(StoredThinking::Adaptive) ; "adaptive")]
+    #[test_case("default", Ok(StoredThinking::ProviderDefault) ; "default")]
     #[test_case(" adaptive ", Ok(StoredThinking::Adaptive) ; "trims_whitespace")]
     #[test_case("4096", Ok(StoredThinking::Budget { tokens: 4096 }) ; "valid_budget")]
     #[test_case("1", Ok(StoredThinking::Budget { tokens: 1 }) ; "minimum_budget")]

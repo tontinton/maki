@@ -231,7 +231,9 @@ impl OpenAiCompatProvider {
                         model = %model.id,
                         %error,
                         "gateway refused the thinking fields, retrying without them. \
-                         Declare thinking_fields for this model to choose what is sent"
+                         Declare thinking_fields for this model to choose what is sent, \
+                         or pin `thinking = \"default\"` for it under `provider.models` to \
+                         leave the field out from the first request"
                     )
                 }
                 result => return result,

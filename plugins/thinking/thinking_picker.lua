@@ -33,11 +33,15 @@ local THOUSAND = 1000
 local DIGIT = "^%d$"
 -- Rows without a budget fill the wide column with this. A mode we have never
 -- heard of gets nothing rather than invented prose.
-local MODE_NOTES = { off = "no reasoning", adaptive = "model decides" }
+local MODE_NOTES = {
+  off = "no reasoning",
+  adaptive = "model decides",
+  default = "provider decides",
+}
 local SENDS_PREFIX = "sends "
 -- The step keys walk the effort levels only. Switching a mode on or off stays a
 -- choice made in the picker.
-local MODES = { off = true, adaptive = true }
+local MODES = { off = true, adaptive = true, default = true }
 
 local STYLE_NAME = "item"
 local STYLE_NAME_PICKED = "bold"

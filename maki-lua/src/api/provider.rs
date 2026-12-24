@@ -854,7 +854,8 @@ pub fn fetch_provider_usage<'a>(
 ///            nothing.
 ///   `build_body` (function) `function(ctx, body, model, opts)` returning
 ///            the body to send. `opts.thinking` is the rendered effort level,
-///            nil when thinking is off. `openai` codecs only.
+///            `"default"` when the session left the choice to the provider,
+///            and nil when thinking is off. `openai` codecs only.
 ///   `map_error` (function) `function(ctx, status, message)` returning
 ///            `{ status = ..., message = ... }`, or nil to keep the error.
 ///            Retryability follows the returned status.

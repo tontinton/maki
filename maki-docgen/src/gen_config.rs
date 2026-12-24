@@ -25,7 +25,7 @@ const PROVIDER_MODEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str("none"),
         min: None,
         env: None,
-        description: "Level the session opens with: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left",
+        description: "Level the session opens with: true/\"adaptive\", false/\"off\", \"default\" for the provider's own, \"minimal\" to \"max\", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left",
     },
     ConfigField {
         name: "context_window",
