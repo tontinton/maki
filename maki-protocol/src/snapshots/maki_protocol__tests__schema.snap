@@ -259,6 +259,10 @@ expression: catalog()
       "type": "btw"
     },
     {
+      "id": "k-1",
+      "type": "shell"
+    },
+    {
       "type": "all"
     }
   ],
@@ -414,10 +418,34 @@ expression: catalog()
     },
     {
       "command": "hello",
+      "hide_from_model": true,
       "type": "shell"
     },
     {
+      "command": "hello",
+      "type": "shell"
+    },
+    {
+      "force": true,
       "type": "reload"
+    },
+    {
+      "type": "reload"
+    },
+    {
+      "type": "read_quota"
+    },
+    {
+      "type": "read_permission_rules"
+    },
+    {
+      "rule": {
+        "effect": "allow",
+        "layer": "project",
+        "scope": "hello",
+        "tool": "bash"
+      },
+      "type": "remove_permission_rule"
     },
     {
       "enabled": false,
@@ -920,6 +948,16 @@ expression: catalog()
     {
       "name": "notify",
       "status": {
+        "prompts": 2,
+        "tools": 3,
+        "type": "connected"
+      },
+      "transport": "hello"
+    },
+    {
+      "name": "notify",
+      "status": {
+        "prompts": 2,
         "tools": 3,
         "type": "connected"
       }
@@ -963,6 +1001,7 @@ expression: catalog()
       "type": "connecting"
     },
     {
+      "prompts": 2,
       "tools": 3,
       "type": "connected"
     },
@@ -972,6 +1011,9 @@ expression: catalog()
     },
     {
       "type": "disabled"
+    },
+    {
+      "type": "needs_auth"
     }
   ],
   "MessageId": [
@@ -989,6 +1031,15 @@ expression: catalog()
   "ModelInfo": [
     {
       "spec": "anthropic/claude-sonnet-4-5"
+    }
+  ],
+  "ModelSpend": [
+    {
+      "input_tokens": 100,
+      "model": "anthropic/claude-sonnet-4-5",
+      "output_tokens": 20,
+      "spend_microdollars": 2330000,
+      "total_tokens": 170
     }
   ],
   "NameValue": [
@@ -1155,6 +1206,44 @@ expression: catalog()
       "tool_call": "toolu_01"
     }
   ],
+  "PermissionRule": [
+    {
+      "effect": "allow",
+      "layer": "project",
+      "scope": "hello",
+      "tool": "bash"
+    },
+    {
+      "effect": "allow",
+      "layer": "project",
+      "tool": "bash"
+    }
+  ],
+  "PermissionRules": [
+    {
+      "error": "hello",
+      "project_read_only": true,
+      "rules": [
+        {
+          "effect": "allow",
+          "layer": "project",
+          "scope": "hello",
+          "tool": "bash"
+        }
+      ]
+    },
+    {
+      "project_read_only": true,
+      "rules": [
+        {
+          "effect": "allow",
+          "layer": "project",
+          "scope": "hello",
+          "tool": "bash"
+        }
+      ]
+    }
+  ],
   "PlanEntry": [
     {
       "content": "hello",
@@ -1201,6 +1290,32 @@ expression: catalog()
     },
     {
       "text": "hello"
+    }
+  ],
+  "ProviderQuota": [
+    {
+      "provider": "openai",
+      "state": {
+        "limits": [
+          {
+            "detail": "hello",
+            "label": "hello",
+            "percentage": 42,
+            "reset_at": 1700000000000
+          }
+        ],
+        "models_today": [
+          {
+            "input_tokens": 100,
+            "model": "anthropic/claude-sonnet-4-5",
+            "output_tokens": 20,
+            "spend_microdollars": 2330000,
+            "total_tokens": 170
+          }
+        ],
+        "plan": "hello",
+        "type": "ready"
+      }
     }
   ],
   "Question": [
@@ -1296,6 +1411,54 @@ expression: catalog()
       "type": "compact"
     }
   ],
+  "QuotaLimit": [
+    {
+      "detail": "hello",
+      "label": "hello",
+      "percentage": 42,
+      "reset_at": 1700000000000
+    },
+    {
+      "label": "hello"
+    }
+  ],
+  "QuotaState": [
+    {
+      "type": "loading"
+    },
+    {
+      "limits": [
+        {
+          "detail": "hello",
+          "label": "hello",
+          "percentage": 42,
+          "reset_at": 1700000000000
+        }
+      ],
+      "models_today": [
+        {
+          "input_tokens": 100,
+          "model": "anthropic/claude-sonnet-4-5",
+          "output_tokens": 20,
+          "spend_microdollars": 2330000,
+          "total_tokens": 170
+        }
+      ],
+      "plan": "hello",
+      "type": "ready"
+    },
+    {
+      "limits": [],
+      "type": "ready"
+    },
+    {
+      "type": "unsupported"
+    },
+    {
+      "message": "hello",
+      "type": "failed"
+    }
+  ],
   "RejectCode": [
     "already_resolved",
     "cursor_not_cuttable",
@@ -1317,6 +1480,15 @@ expression: catalog()
       "epoch": "e-1",
       "seq": 7
     }
+  ],
+  "RuleEffect": [
+    "allow",
+    "deny"
+  ],
+  "RuleLayer": [
+    "session",
+    "project",
+    "global"
   ],
   "RunCause": [
     {
@@ -1710,6 +1882,7 @@ expression: catalog()
       "type": "plan"
     },
     {
+      "content": "hello",
       "path": "/work/src/main.rs",
       "shown": true,
       "type": "plan_file"
@@ -1804,10 +1977,26 @@ expression: catalog()
       "type": "draft"
     },
     {
+      "error": "hello",
       "servers": [
         {
           "name": "notify",
           "status": {
+            "prompts": 2,
+            "tools": 3,
+            "type": "connected"
+          },
+          "transport": "hello"
+        }
+      ],
+      "type": "mcp"
+    },
+    {
+      "servers": [
+        {
+          "name": "notify",
+          "status": {
+            "prompts": 2,
             "tools": 3,
             "type": "connected"
           }
@@ -1821,6 +2010,57 @@ expression: catalog()
       "update": {
         "type": "done"
       }
+    },
+    {
+      "id": "k-1",
+      "type": "shell",
+      "update": {
+        "message": "hello",
+        "status": "error",
+        "type": "ended"
+      }
+    },
+    {
+      "providers": [
+        {
+          "provider": "openai",
+          "state": {
+            "limits": [
+              {
+                "detail": "hello",
+                "label": "hello",
+                "percentage": 42,
+                "reset_at": 1700000000000
+              }
+            ],
+            "models_today": [
+              {
+                "input_tokens": 100,
+                "model": "anthropic/claude-sonnet-4-5",
+                "output_tokens": 20,
+                "spend_microdollars": 2330000,
+                "total_tokens": 170
+              }
+            ],
+            "plan": "hello",
+            "type": "ready"
+          }
+        }
+      ],
+      "type": "quota"
+    },
+    {
+      "error": "hello",
+      "project_read_only": true,
+      "rules": [
+        {
+          "effect": "allow",
+          "layer": "project",
+          "scope": "hello",
+          "tool": "bash"
+        }
+      ],
+      "type": "permission_rules"
     },
     {
       "clients": [
@@ -2023,6 +2263,39 @@ expression: catalog()
         "input": 100,
         "output": 20
       }
+    }
+  ],
+  "ShellEnd": [
+    {
+      "message": "hello",
+      "status": "error"
+    },
+    {
+      "status": "error"
+    }
+  ],
+  "ShellId": [
+    "k-1"
+  ],
+  "ShellUpdate": [
+    {
+      "after": "m-1",
+      "command": "hello",
+      "hide_from_model": true,
+      "type": "started"
+    },
+    {
+      "command": "hello",
+      "type": "started"
+    },
+    {
+      "delta": "hello",
+      "type": "output"
+    },
+    {
+      "message": "hello",
+      "status": "error",
+      "type": "ended"
     }
   ],
   "SpanColor": [

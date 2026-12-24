@@ -225,12 +225,16 @@ struct BtwParams {
 struct ShellParams {
     session_id: String,
     command: String,
+    #[serde(default)]
+    hide_from_model: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionParams {
+struct ReloadParams {
     session_id: String,
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -293,12 +297,16 @@ pub(super) fn call(method: &str, params: Value) -> Result<Call, RpcError> {
             let params: ShellParams = parse(params)?;
             let command = Command::Shell {
                 command: params.command,
+                hide_from_model: params.hide_from_model,
             };
             (params.session_id, command, done)
         }
         RELOAD => {
-            let params: SessionParams = parse(params)?;
-            (params.session_id, Command::Reload, done)
+            let params: ReloadParams = parse(params)?;
+            let command = Command::Reload {
+                force: params.force,
+            };
+            (params.session_id, command, done)
         }
         other => return Err(RpcError::internal(format!("{NOT_A_COMMAND}: {other}"))),
     };
@@ -576,8 +584,10 @@ mod tests {
     #[test_case(SUBAGENT_SEND, json!({"sessionId": CHILD, "prompt": [{"type": "text", "text": TEXT}]}), Command::SubagentSend { child: HostSessionId(CHILD.into()), input: PromptInput { text: TEXT.into(), images: Vec::new() } } ; "subagent_send")]
     #[test_case(TOOL_BACKGROUND, json!({"toolCallId": CALL}), Command::Background { call: ToolCallId(CALL.into()) } ; "tool_background")]
     #[test_case(BTW, json!({"btwId": ITEM, "question": TEXT}), Command::Btw { id: BtwId(ITEM.into()), question: TEXT.into() } ; "btw")]
-    #[test_case(SHELL, json!({"command": COMMAND}), Command::Shell { command: COMMAND.into() } ; "shell")]
-    #[test_case(RELOAD, json!({}), Command::Reload ; "reload")]
+    #[test_case(SHELL, json!({"command": COMMAND}), Command::Shell { command: COMMAND.into(), hide_from_model: false } ; "shell")]
+    #[test_case(SHELL, json!({"command": COMMAND, "hideFromModel": true}), Command::Shell { command: COMMAND.into(), hide_from_model: true } ; "shell_the_model_never_reads")]
+    #[test_case(RELOAD, json!({}), Command::Reload { force: false } ; "reload")]
+    #[test_case(RELOAD, json!({"force": true}), Command::Reload { force: true } ; "forced_reload")]
     #[test_case(ATTEND, json!({"attendance": "auto_allow"}), Command::Attend { attendance: Attendance::AutoAllow, asks: AskKinds { permission: true, auth: true, ..AskKinds::default() } } ; "attend")]
     #[test_case(AUTH_CODE, json!({"elicitationId": ASK, "code": CODE}), Command::Answer { ask: AskId(ASK.into()), answer: AskAnswer::Auth { code: Some(CODE.into()) } } ; "auth_code_for_a_session_ask")]
     #[tokio::test]
@@ -617,7 +627,7 @@ mod tests {
             .into_iter()
             .map(|(_, command)| command)
             .collect();
-        assert_eq!(commands, [steered, Command::Reload]);
+        assert_eq!(commands, [steered, Command::Reload { force: false }]);
         agent.finish().await;
     }
 

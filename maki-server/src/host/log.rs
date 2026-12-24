@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::iter;
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use std::vec;
 use futures::Stream;
 use maki_protocol::{
     AttachedClient, CallBody, ContextFill, EndReason, LogEpoch, Origin, PlanFile, ResumePoint, Seq,
-    Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subscriber, Subscription,
-    SubscriptionId, ThreadView, ToolBodyPatch, UiRequest,
+    Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, ShellRun, ShellUpdate,
+    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiRequest,
 };
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tokio::time::Instant;
@@ -594,7 +595,8 @@ impl Drop for GoneGuard {
 /// calls, spend and what is still streaming, then the asks. The background
 /// list follows the root's calls, as it does live, so it names only calls the
 /// client heard of. Forgotten tasks come ahead of the calls, so no client
-/// lists one for a moment.
+/// lists one for a moment. Shell commands follow the root's history, whose reset
+/// would cut them.
 fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     let mut prefix = Prefix {
         seq,
@@ -619,12 +621,18 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     if let Some(cwd) = &view.cwd {
         prefix.push(None, SessionEvent::Cwd { cwd: cwd.clone() });
     }
-    if let Some(PlanFile { path, shown }) = &view.plan_file {
+    if let Some(PlanFile {
+        path,
+        shown,
+        content,
+    }) = &view.plan_file
+    {
         prefix.push(
             None,
             SessionEvent::PlanFile {
                 path: Some(path.clone()),
                 shown: *shown,
+                content: content.clone(),
             },
         );
     }
@@ -661,7 +669,19 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
             },
         );
     }
-    prefix.replace(&view.mcp, |servers| SessionEvent::Mcp { servers });
+    if !view.mcp.is_empty() || view.mcp_error.is_some() {
+        prefix.push(
+            None,
+            SessionEvent::Mcp {
+                servers: view.mcp.clone(),
+                error: view.mcp_error.clone(),
+            },
+        );
+    }
+    prefix.replace(&view.quota, |providers| SessionEvent::Quota { providers });
+    if let Some(rules) = &view.permission_rules {
+        prefix.push(None, SessionEvent::PermissionRules(rules.clone()));
+    }
     prefix.replace(&view.plan, |entries| SessionEvent::Plan { entries });
     prefix.replace(&view.queue, |items| SessionEvent::Queue { items });
     prefix.replace(&view.clients, |clients| SessionEvent::Clients { clients });
@@ -670,6 +690,9 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
         .as_ref()
         .map_or("", |config| config.model.as_str());
     prefix.thread(None, &view.root, view.context.as_ref(), model);
+    for shell in &view.shells {
+        prefix.shell(shell);
+    }
     prefix.replace(&view.background, |tasks| SessionEvent::Background { tasks });
     for subagent in view.subagents.values() {
         prefix.push(
@@ -739,6 +762,22 @@ impl Prefix {
     fn replace<T: Clone>(&mut self, list: &[T], event: impl FnOnce(Vec<T>) -> SessionEvent) {
         if !list.is_empty() {
             self.push(None, event(list.to_vec()));
+        }
+    }
+
+    fn shell(&mut self, shell: &ShellRun) {
+        let started = ShellUpdate::Started {
+            command: shell.command.clone(),
+            hide_from_model: shell.hide_from_model,
+            after: shell.after.clone(),
+        };
+        let printed = (!shell.output.is_empty()).then(|| ShellUpdate::Output {
+            delta: shell.output.clone(),
+        });
+        let ended = shell.ended.clone().map(ShellUpdate::Ended);
+        for update in iter::once(started).chain(printed).chain(ended) {
+            let id = shell.id.clone();
+            self.push(None, SessionEvent::Shell { id, update });
         }
     }
 
@@ -853,9 +892,12 @@ mod tests {
     use futures::StreamExt;
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
-        AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters, SessionId, SpanStyle,
-        StyledLine, StyledSpan, ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus, UiSupport,
+        AskKinds, Attendance, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer,
+        McpStatus, MessageId, PermissionRules, ProviderQuota, QuotaState, SessionId, ShellEnd,
+        ShellId, SpanStyle, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolOutput, ToolPart,
+        ToolStatus, UiSupport,
     };
+    use maki_providers::Message;
     use proptest::collection::vec;
     use proptest::prelude::any;
     use proptest::sample::Index;
@@ -1227,13 +1269,95 @@ mod tests {
     /// No recorded trajectory has any of these.
     #[test_case(SessionEvent::Cwd { cwd: TITLE.into() } ; "folder")]
     #[test_case(SessionEvent::Draft { text: TITLE.into(), writers: Some(DraftWriters::Agent) } ; "draft")]
-    #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true } ; "plan_file")]
+    #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true, content: Some(TITLE.into()) } ; "plan_file")]
+    #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
+    #[test_case(SessionEvent::Mcp { servers: Vec::new(), error: Some(TITLE.into()) } ; "mcp_error_alone")]
+    #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), state: QuotaState::Loading }] } ; "quota")]
+    #[test_case(SessionEvent::PermissionRules(PermissionRules { rules: Vec::new(), project_read_only: false, error: None }) ; "no_permission_rules")]
     #[test_case(task_forgotten(None) ; "forgotten_task")]
     #[test_case(task_forgotten(Some(PART)) ; "forgotten_part")]
     fn the_prefix_keeps_what_a_client_set(set: SessionEvent) {
         let view = fold([at_root(set)]);
         assert_ne!(view, SessionView::default());
         assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    fn mcp_server() -> McpServer {
+        McpServer {
+            name: TITLE.into(),
+            status: McpStatus::NeedsAuth,
+            transport: Some(TOOL.into()),
+        }
+    }
+
+    fn shell(update: ShellUpdate) -> Sequenced {
+        at_root(SessionEvent::Shell {
+            id: ShellId(CALL.into()),
+            update,
+        })
+    }
+
+    fn said(id: &str) -> Sequenced {
+        at_root(SessionEvent::MessageCommitted(CommittedMessage {
+            id: MessageId(id.into()),
+            message: Message::user(TITLE.into()),
+        }))
+    }
+
+    fn cut_through(id: &str) -> Sequenced {
+        at_root(SessionEvent::HistoryReset {
+            keep_through: Some(MessageId(id.into())),
+            messages: Vec::new(),
+        })
+    }
+
+    /// Wherever a client joins, it has the commands of one that was there all
+    /// along, also after the resets that let go of some. A cut leaves one that
+    /// still runs.
+    #[test_case(None, PART, 1 ; "ahead_of_a_message_that_stays")]
+    #[test_case(Some(PART), PART, 1 ; "behind_the_last_that_stays")]
+    #[test_case(Some(OTHER_PART), PART, 0 ; "behind_one_that_went")]
+    fn a_late_client_has_the_shell_commands_of_the_live_one(
+        after: Option<&str>,
+        cut: &str,
+        left_once_ended: usize,
+    ) {
+        let started = ShellUpdate::Started {
+            command: TOOL.into(),
+            hide_from_model: true,
+            after: after.map(|id| MessageId(id.into())),
+        };
+        let printed = || ShellUpdate::Output {
+            delta: TITLE.into(),
+        };
+        let ended = ShellUpdate::Ended(ShellEnd {
+            status: ToolStatus::Error,
+            message: Some(TITLE.into()),
+        });
+        let ran = [started, printed(), printed(), ended].map(shell);
+        for told_ahead in 1..=ran.len() {
+            let mut events = vec![said(PART), said(OTHER_PART)];
+            events.extend_from_slice(&ran[..told_ahead]);
+            events.push(cut_through(cut));
+            events.extend_from_slice(&ran[told_ahead..]);
+            let live = fold(events.clone());
+            let left = if told_ahead < ran.len() {
+                1
+            } else {
+                left_once_ended
+            };
+            assert_eq!(live.shells.len(), left);
+
+            for joined in 0..=events.len() {
+                let (before, after) = events.split_at(joined);
+                let caught_up = prefix(&fold(before.to_vec()), Seq(0));
+                let attached = fold(caught_up.into_iter().chain(after.to_vec()));
+                assert_eq!(
+                    attached, live,
+                    "cut after {told_ahead}, joined after {joined}"
+                );
+            }
+        }
     }
 
     fn child_said() -> Sequenced {

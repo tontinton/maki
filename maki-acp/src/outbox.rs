@@ -96,7 +96,8 @@ impl Offline {
             Command::SetDraft { .. } => Self::KeepNewest,
             Command::Rewind { .. }
             | Command::Shell { .. }
-            | Command::Reload
+            | Command::Reload { .. }
+            | Command::RemovePermissionRule { .. }
             | Command::EndInput
             | Command::Ui { .. }
             | Command::Cancel {
@@ -113,7 +114,8 @@ impl Offline {
                     | CancelTarget::Subagent { .. }
                     | CancelTarget::Tool { .. }
                     | CancelTarget::Item { .. }
-                    | CancelTarget::Btw { .. },
+                    | CancelTarget::Btw { .. }
+                    | CancelTarget::Shell { .. },
             }
             | Command::Answer { .. }
             | Command::Config { .. }
@@ -128,6 +130,8 @@ impl Offline {
             | Command::SubagentSend { .. }
             | Command::Btw { .. }
             | Command::McpToggle { .. }
+            | Command::ReadQuota
+            | Command::ReadPermissionRules
             | Command::Attend { .. } => Self::Keep,
         }
     }

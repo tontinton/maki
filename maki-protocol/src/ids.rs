@@ -65,6 +65,12 @@ id!(
     BtwId(String)
 );
 id!(
+    /// The `CommandKey` of the `Command::Shell` that started it, so its sender
+    /// knows it before the ack. The message that tells the model of the result
+    /// has it as its `MessageId`.
+    ShellId(String)
+);
+id!(
     /// Picked by the client for each command and unique in its session. A
     /// resend under the same key gets the first ack back and changes nothing.
     CommandKey(String)

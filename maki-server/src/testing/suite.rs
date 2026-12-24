@@ -23,11 +23,12 @@ use maki_protocol::{
     BtwUpdate, CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
     Cursor, CursorSide, DoneReason, DraftWriters, DropReason, EndReason, EventStream,
     ExcludedTools, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin,
-    PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode,
-    ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, SubagentEnd,
-    SubagentStatus, SubscribeRequest, Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall,
-    ToolCallId, ToolStatus, UiEvent, UiRequest, UiSupport, WinId, feature,
+    PermissionAnswer, PermissionAsk, PermissionRule, Policy, PromptInput, QuestionMode,
+    QueueItemId, RejectCode, ResumePoint, RuleEffect, RuleLayer, RunCause, RunId, RunOutcome, Seq,
+    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals,
+    SessionView, ShellId, StartConfig, SteerKind, SubagentEnd, SubagentStatus, SubscribeRequest,
+    Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, UiEvent,
+    UiRequest, UiSupport, WinId, feature,
 };
 use maki_providers::Role;
 use maki_storage::id::MakiId;
@@ -1391,6 +1392,20 @@ async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
     assert_eq!(refused, Err(unsupported(FUTURE_COMMAND)));
     let shell = Command::Shell {
         command: SHELL_COMMAND.into(),
+        hide_from_model: false,
+    };
+    let cancel_shell = Command::Cancel {
+        target: CancelTarget::Shell {
+            id: ShellId(UNKNOWN_CALL.into()),
+        },
+    };
+    let remove_rule = Command::RemovePermissionRule {
+        rule: Box::new(PermissionRule {
+            layer: RuleLayer::Global,
+            tool: SHELL_COMMAND.into(),
+            scope: None,
+            effect: RuleEffect::Deny,
+        }),
     };
     let set_title = Command::SetTitle {
         title: PROMPT.into(),
@@ -1413,6 +1428,11 @@ async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
         (feature::SET_PLAN_FILE, set_plan_file),
         (feature::TASK_FORGET, forget),
         (feature::HOLD_WAKES, Command::HoldWakes { on: true }),
+        (feature::CANCEL_SHELL, cancel_shell),
+        (feature::RELOAD, Command::Reload { force: true }),
+        (feature::READ_QUOTA, Command::ReadQuota),
+        (feature::READ_PERMISSION_RULES, Command::ReadPermissionRules),
+        (feature::REMOVE_PERMISSION_RULE, remove_rule),
     ];
     let features = &info.host.features;
     for (feature, command) in commands {
@@ -1636,7 +1656,11 @@ async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
         told_as(
             &mut other,
             &sender.id,
-            SessionEvent::PlanFile { path, shown },
+            SessionEvent::PlanFile {
+                path,
+                shown,
+                content: None,
+            },
         )
         .await;
     };

@@ -1743,7 +1743,12 @@ impl Driver {
             Command::SubagentSend { child, input } => self.send_to_subagent(&child, input, by),
             Command::Btw { id, question } => self.ask_btw(id, question, by),
             Command::Shell { .. } => Err(unsupported(feature::SHELL)),
-            Command::Reload => Err(unsupported(feature::RELOAD)),
+            Command::Reload { .. } => Err(unsupported(feature::RELOAD)),
+            Command::ReadQuota => Err(unsupported(feature::READ_QUOTA)),
+            Command::ReadPermissionRules => Err(unsupported(feature::READ_PERMISSION_RULES)),
+            Command::RemovePermissionRule { .. } => {
+                Err(unsupported(feature::REMOVE_PERMISSION_RULE))
+            }
             Command::McpToggle { server, enabled } => {
                 let mcp = self
                     .mcp
@@ -1992,6 +1997,7 @@ impl Driver {
                 self.log
                     .publish(None, Some(by.clone()), SessionEvent::Btw { id, update });
             }
+            CancelTarget::Shell { .. } => return Err(unsupported(feature::CANCEL_SHELL)),
             CancelTarget::Unknown(raw) => return Err(unknown(Some(feature::CANCEL), &raw)),
         }
         Ok(CommandAck::Accepted)
@@ -2086,7 +2092,12 @@ impl Driver {
             return Err(rejected(RejectCode::InvalidValue, PLAN_MODE_LEADS));
         }
         let shown = shown && path.is_some();
-        self.set(SessionEvent::PlanFile { path, shown }, by)
+        let told = SessionEvent::PlanFile {
+            path,
+            shown,
+            content: None,
+        };
+        self.set(told, by)
     }
 
     /// A task of an earlier process is only in the recorder. One nobody knows, or

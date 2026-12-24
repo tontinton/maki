@@ -430,7 +430,8 @@ mod tests {
             assert_eq!(host.send(&subscription.id, key(), prompt()).await, queued);
             assert_eq!(host.send(&subscription.id, key(), prompt()).await, queued);
             assert_eq!(
-                host.send(&subscription.id, key(), Command::Reload).await,
+                host.send(&subscription.id, key(), Command::Reload { force: false })
+                    .await,
                 Err(ApiError::Rejected {
                     code: RejectCode::KeyReused,
                     message: KEY_REUSED.into(),

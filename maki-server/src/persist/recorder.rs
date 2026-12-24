@@ -1107,6 +1107,7 @@ fn told_of(meta: &SessionMeta) -> Vec<SessionEvent> {
     let plan = meta.plan_path.clone().map(|path| SessionEvent::PlanFile {
         path: Some(path.into()),
         shown: meta.plan_written,
+        content: None,
     });
     draft.into_iter().chain(plan).collect()
 }
@@ -2700,6 +2701,7 @@ mod tests {
         rig.publish(SessionEvent::PlanFile {
             path: None,
             shown: false,
+            content: None,
         });
         rig.recorder.checkpoint(&rig.view, false);
 
@@ -2762,6 +2764,7 @@ mod tests {
         rig.publish(SessionEvent::PlanFile {
             path: Some(PLAN.into()),
             shown: true,
+            content: None,
         });
         rig.prompt(PROMPT);
 
@@ -2777,6 +2780,7 @@ mod tests {
         rig.publish(SessionEvent::PlanFile {
             path: None,
             shown: false,
+            content: None,
         });
         rig.recorder.checkpoint(&rig.view, false);
         let meta = rig.stored().await.meta;

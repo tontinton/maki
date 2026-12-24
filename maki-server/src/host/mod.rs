@@ -2156,6 +2156,7 @@ maki.api.register_tool({
         let expected = PlanFile {
             path: plan,
             shown: true,
+            content: None,
         };
         assert_eq!(view.plan_file, Some(expected));
         host.close(session).await.unwrap();

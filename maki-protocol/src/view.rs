@@ -10,11 +10,11 @@ use crate::ask::Ask;
 use crate::command::{DraftWriters, Mode};
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
-    McpServer, ModelInfo, Origin, PlanEntry, QueueItem, RunCause, RunOutcome, Sequenced,
-    SessionConfig, SessionEvent, SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo,
-    ToolStatus, splice_lines,
+    McpServer, ModelInfo, Origin, PermissionRules, PlanEntry, ProviderQuota, QueueItem, RunCause,
+    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd,
+    SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
 };
-use crate::ids::{AskId, MessageId, RunId, SessionId, SubscriptionId, ToolCallId};
+use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
 use crate::ui::{Hint, Keymap, Segment, StyledLine};
 
@@ -63,6 +63,15 @@ pub struct SessionView {
     /// `None` when the user alone wrote `draft`, or it is empty.
     pub draft_writers: Option<DraftWriters>,
     pub mcp: Vec<McpServer>,
+    pub mcp_error: Option<String>,
+    /// The command lines clients ran, oldest first. A `HistoryReset` lets go of
+    /// the ended ones whose place it cut, see [`Self::prune_shells`].
+    pub shells: Vec<ShellRun>,
+    /// The last answer, empty until a client asked. A client that shows it asks
+    /// again.
+    pub quota: Vec<ProviderQuota>,
+    /// `None` until a client asked.
+    pub permission_rules: Option<PermissionRules>,
     pub clients: Vec<AttachedClient>,
     pub models: Vec<ModelInfo>,
     pub tools: Vec<ToolInfo>,
@@ -191,6 +200,19 @@ pub struct PlanFile {
     pub path: PathBuf,
     /// The user was shown the finished plan.
     pub shown: bool,
+    pub content: Option<String>,
+}
+
+/// A `SessionEvent::Shell` folded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellRun {
+    pub id: ShellId,
+    pub command: String,
+    pub hide_from_model: bool,
+    /// The message it ran after.
+    pub after: Option<MessageId>,
+    pub output: String,
+    pub ended: Option<ShellEnd>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -389,10 +411,15 @@ impl SessionView {
             }
             SessionEvent::Background { tasks } => self.background.clone_from(tasks),
             SessionEvent::Plan { entries } => self.plan.clone_from(entries),
-            SessionEvent::PlanFile { path, shown } => {
+            SessionEvent::PlanFile {
+                path,
+                shown,
+                content,
+            } => {
                 self.plan_file = path.clone().map(|path| PlanFile {
                     path,
                     shown: *shown,
+                    content: content.clone(),
                 });
                 self.follow_plan_mode();
             }
@@ -413,7 +440,17 @@ impl SessionView {
                 self.draft_writers = writers.clone().filter(|_| !text.is_empty());
             }
             SessionEvent::TaskForgotten { call, part } => self.forget_task(call, part.as_deref()),
-            SessionEvent::Mcp { servers } => self.mcp.clone_from(servers),
+            SessionEvent::Mcp { servers, error } => {
+                self.mcp.clone_from(servers);
+                self.mcp_error.clone_from(error);
+            }
+            SessionEvent::Shell { id, update } => self.apply_shell(id, update),
+            SessionEvent::HistoryReset {
+                keep_through,
+                messages,
+            } => self.prune_shells(keep_through.as_ref(), messages),
+            SessionEvent::Quota { providers } => self.quota.clone_from(providers),
+            SessionEvent::PermissionRules(rules) => self.permission_rules = Some(rules.clone()),
             SessionEvent::Clients { clients } => self.clients.clone_from(clients),
             SessionEvent::Models { models } => self.models.clone_from(models),
             SessionEvent::Tools { tools } => self.tools.clone_from(tools),
@@ -432,8 +469,56 @@ impl SessionView {
             self.plan_file = Some(PlanFile {
                 path: path.clone(),
                 shown: false,
+                content: None,
             });
         }
+    }
+
+    fn apply_shell(&mut self, id: &ShellId, update: &ShellUpdate) {
+        if let ShellUpdate::Started {
+            command,
+            hide_from_model,
+            after,
+        } = update
+        {
+            self.shells.push(ShellRun {
+                id: id.clone(),
+                command: command.clone(),
+                hide_from_model: *hide_from_model,
+                after: after.clone(),
+                output: String::new(),
+                ended: None,
+            });
+            return;
+        }
+        let Some(shell) = self.shells.iter_mut().rev().find(|shell| shell.id == *id) else {
+            return;
+        };
+        match update {
+            ShellUpdate::Output { delta } => shell.output.push_str(delta),
+            ShellUpdate::Ended(end) => shell.ended = Some(end.clone()),
+            ShellUpdate::Started { .. } | ShellUpdate::Unknown(_) => {}
+        }
+    }
+
+    /// Lets go of the ended commands a reset leaves without a place, as
+    /// [`ThreadView::prune_calls`] does with calls. One that ran ahead of the
+    /// first message has its place while that message stays. Runs before the
+    /// root's transcript is cut.
+    fn prune_shells(&mut self, keep_through: Option<&MessageId>, messages: &[CommittedMessage]) {
+        let kept = self.root.kept_through(keep_through);
+        let left: HashSet<&MessageId> = self.root.transcript[..kept]
+            .iter()
+            .chain(messages)
+            .map(|told| &told.id)
+            .collect();
+        self.shells.retain(|shell| {
+            shell.ended.is_none()
+                || match &shell.after {
+                    Some(after) => left.contains(after),
+                    None => kept > 0,
+                }
+        });
     }
 
     /// Subagents of its pieces are tasks of their own and stay.
@@ -542,12 +627,7 @@ impl ThreadView {
                 keep_through,
                 messages,
             } => {
-                // A `keep_through` never seen means the view drifted. Keeping
-                // none leaves what the reset sends rather than a stale mix.
-                let kept = keep_through
-                    .as_ref()
-                    .and_then(|id| self.transcript.iter().position(|kept| kept.id == *id))
-                    .map_or(0, |last| last + 1);
+                let kept = self.kept_through(keep_through.as_ref());
                 self.prune_calls(kept, messages, runs_subagent);
                 self.transcript.truncate(kept);
                 self.transcript.extend_from_slice(messages);
@@ -555,6 +635,14 @@ impl ThreadView {
             }
             _ => {}
         }
+    }
+
+    /// How many messages a reset through `last` keeps. One never seen means the
+    /// view drifted, and keeping none leaves what the reset sends rather than a
+    /// stale mix.
+    fn kept_through(&self, last: Option<&MessageId>) -> usize {
+        last.and_then(|id| self.transcript.iter().position(|kept| kept.id == *id))
+            .map_or(0, |last| last + 1)
     }
 
     /// Lets go of the calls a reset leaves without a row, bodies included, or
@@ -649,9 +737,10 @@ mod tests {
     use crate::testing::fixtures::{Fixture, load};
     use crate::{
         AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, DropReason, EndReason,
-        EventStream, HostInfo, QueueItemId, QueuedWork, ResumePoint, Seq, SessionApi, SessionInfo,
-        SpanStyle, SteerKind, StyledSpan, SubagentStatus, SubscribeRequest, Subscriber,
-        Subscription, TokenUsage, ToolPart, UiSupport,
+        EventStream, HostInfo, PermissionRule, QueueItemId, QueuedWork, QuotaState, ResumePoint,
+        RuleEffect, RuleLayer, Seq, SessionApi, SessionInfo, SpanStyle, SteerKind, StyledSpan,
+        SubagentStatus, SubscribeRequest, Subscriber, Subscription, TokenUsage, ToolPart,
+        UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -685,6 +774,7 @@ mod tests {
     const CALLING: &str = "m-2";
     const ANSWERED: &str = "m-3";
     const SUMMARY: &str = "m-4";
+    const SHELL: &str = "k-1";
 
     fn fold(events: &[Sequenced]) -> SessionView {
         let mut view = SessionView::default();
@@ -1136,6 +1226,55 @@ mod tests {
         SessionEvent::PlanFile {
             path: path.map(PathBuf::from),
             shown,
+            content: path.map(str::to_owned),
+        }
+    }
+
+    fn shell(update: ShellUpdate) -> SessionEvent {
+        SessionEvent::Shell {
+            id: ShellId(SHELL.into()),
+            update,
+        }
+    }
+
+    fn shell_ran(after: Option<&str>, ended: bool) -> Vec<SessionEvent> {
+        let end = ShellEnd {
+            status: ToolStatus::Done,
+            message: None,
+        };
+        let started = ShellUpdate::Started {
+            command: COMMAND_LINE.into(),
+            hide_from_model: false,
+            after: after.map(|id| MessageId(id.into())),
+        };
+        let printed =
+            [OUTPUT_LINE, LAST_LINE].map(|text| ShellUpdate::Output { delta: text.into() });
+        once(started)
+            .chain(printed)
+            .chain(ended.then_some(ShellUpdate::Ended(end)))
+            .map(shell)
+            .collect()
+    }
+
+    fn rules() -> SessionEvent {
+        SessionEvent::PermissionRules(PermissionRules {
+            rules: vec![PermissionRule {
+                layer: RuleLayer::Global,
+                tool: TOOL.into(),
+                scope: None,
+                effect: RuleEffect::Deny,
+            }],
+            project_read_only: false,
+            error: None,
+        })
+    }
+
+    fn quota() -> SessionEvent {
+        SessionEvent::Quota {
+            providers: vec![ProviderQuota {
+                provider: PLUGIN.into(),
+                state: QuotaState::Loading,
+            }],
         }
     }
 
@@ -1186,6 +1325,7 @@ mod tests {
         view.is_forgotten(&ToolCallId(CALL.into()), asked)
     }
 
+    /// `true` for a file that was shown, whose text was told with it.
     #[test_case(vec![planning(PLAN)], Some((PLAN, false)) ; "named_by_the_mode")]
     #[test_case(vec![planning(PLAN), configured(Mode::Build)], Some((PLAN, false)) ; "outlives_plan_mode")]
     #[test_case(vec![plan_file(Some(PLAN), true), planning(PLAN)], Some((PLAN, true)) ; "planning_on_in_the_same_file")]
@@ -1201,8 +1341,64 @@ mod tests {
         let expected = expected.map(|(path, shown)| PlanFile {
             path: path.into(),
             shown,
+            content: shown.then(|| path.to_owned()),
         });
         assert_eq!(fold(&events).plan_file, expected);
+    }
+
+    /// No run holds it, so what ends a run's calls leaves it.
+    #[test_case(run_ended() ; "run_ended")]
+    #[test_case(retry() ; "retry")]
+    fn a_shell_command_outlives_the_run_beside_it(ending: SessionEvent) {
+        let events: Vec<_> = shell_ran(None, false)
+            .into_iter()
+            .chain([
+                ending,
+                shell(ShellUpdate::Output {
+                    delta: NEW_LINE.into(),
+                }),
+            ])
+            .map(|event| at(None, event))
+            .collect();
+        let view = fold(&events);
+        let [run] = view.shells.as_slice() else {
+            panic!("one command ran: {:?}", view.shells);
+        };
+        assert_eq!(run.output, [OUTPUT_LINE, LAST_LINE, NEW_LINE].concat());
+        assert_eq!(run.ended, None);
+    }
+
+    /// An ended command goes with the place it ran at, one that runs stays.
+    #[test_case(None, true, rewound(Some(MESSAGE)) => 1 ; "ahead_of_a_message_that_stays")]
+    #[test_case(None, true, rewound(None) => 0 ; "ahead_of_a_message_that_went")]
+    #[test_case(Some(MESSAGE), true, rewound(Some(MESSAGE)) => 1 ; "behind_the_last_that_stays")]
+    #[test_case(Some(ANSWERED), true, rewound(Some(MESSAGE)) => 0 ; "behind_one_that_went")]
+    #[test_case(Some(ANSWERED), true, rewritten(call_round().into()) => 1 ; "behind_one_a_compaction_keeps")]
+    #[test_case(Some(ANSWERED), true, rewritten(vec![prompted()]) => 0 ; "behind_one_a_compaction_drops")]
+    #[test_case(Some(ANSWERED), false, rewound(None) => 1 ; "still_running")]
+    fn a_reset_drops_the_ended_shell_commands_it_cut(
+        after: Option<&str>,
+        ended: bool,
+        reset: SessionEvent,
+    ) -> usize {
+        let events: Vec<_> = call_round()
+            .map(SessionEvent::MessageCommitted)
+            .into_iter()
+            .chain(shell_ran(after, ended))
+            .chain([reset])
+            .map(|event| at(None, event))
+            .collect();
+        fold(&events).shells.len()
+    }
+
+    /// They are the user's, not the history's.
+    #[test]
+    fn a_rewind_leaves_the_quota_and_the_rules() {
+        let mut view = fold(&[quota(), rules()].map(|event| at(None, event)));
+        let before = view.clone();
+        assert!(before.permission_rules.is_some() && !before.quota.is_empty());
+        view.apply(&at(None, rewound(None)));
+        assert_eq!(view, before);
     }
 
     #[test_case(STEERED_TEXT, Some(DraftWriters::Agent) => Some(DraftWriters::Agent) ; "a_plugins")]
@@ -1222,6 +1418,9 @@ mod tests {
     #[test_case(SessionEvent::Cwd { cwd: CWD.into() } ; "cwd")]
     #[test_case(forgotten(Some(PART)) ; "task_forgotten")]
     #[test_case(plan_file(Some(PLAN), true) ; "plan_file")]
+    #[test_case(shell_ran(None, true).remove(0) ; "shell")]
+    #[test_case(quota() ; "quota")]
+    #[test_case(rules() ; "permission_rules")]
     fn an_added_event_changes_nothing_for_an_older_client(event: SessionEvent) {
         let raw = serde_json::to_value(event).unwrap();
         let mut view = fold(&[at(None, listing(&[PART]))]);

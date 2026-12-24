@@ -520,7 +520,7 @@ impl Posted {
             Self::Title => title(nth),
             Self::Window => capped(nth),
             Self::Draft => draft(nth),
-            Self::Reload => Command::Reload,
+            Self::Reload => Command::Reload { force: false },
         }
     }
 }
@@ -695,8 +695,8 @@ async fn an_ack_lost_to_a_restart(command: Command, expected: Acked) {
 /// The table of what waits and what does not. The answer comes at once, and
 /// the host never hears of it.
 #[test_case(rewind() ; "rewind")]
-#[test_case(Command::Shell { command: PROMPT.into() } ; "shell")]
-#[test_case(Command::Reload ; "reload")]
+#[test_case(Command::Shell { command: PROMPT.into(), hide_from_model: false } ; "shell")]
+#[test_case(Command::Reload { force: true } ; "reload")]
 #[test_case(Command::EndInput ; "end_input")]
 #[test_case(cancel(CancelTarget::All) ; "cancel_all")]
 #[test_case(keystroke() ; "keystroke")]

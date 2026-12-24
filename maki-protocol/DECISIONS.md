@@ -1880,3 +1880,79 @@ and none has asked for it.
 - **Clicks** on the card name a line of the body, as in decision 34, so none of its lines ever
   has a `layout`. A `batch` that shows only a part of a child's body drops the `layout` of
   those lines, since the counts in it would reach into the next child.
+
+## 38. What the pickers and `!` need of the host
+
+**Decision.** A client that shares no process with the host needs these for `/mcp`,
+`/usage`, `/permissions`, `/reload`, `!` and the plan form:
+- `Command::Shell { command, hide_from_model }`, told as
+  `SessionEvent::Shell { id: ShellId, update: ShellUpdate }` with `Started { command,
+  hide_from_model, after }`, `Output { delta }` and `Ended { status, message }`.
+  `CancelTarget::Shell { id }` stops it.
+- `Command::ReadQuota`, told as `SessionEvent::Quota { providers }`.
+- `Command::ReadPermissionRules` and `Command::RemovePermissionRule { rule }`, told as
+  `SessionEvent::PermissionRules { rules, project_read_only, error }`.
+- `Command::Reload { force }`.
+- `content` on `SessionEvent::PlanFile`, `error` on `SessionEvent::Mcp`, `transport` on
+  `McpServer`, `prompts` on `McpStatus::Connected`, and `McpStatus::NeedsAuth`.
+
+This extends decisions 11, 16, 22, 25 and 35. All of it is additive (decision 2).
+
+**Why.** The TUI reads each of these from its own process or its own disk, which for a remote
+session is the wrong machine.
+
+**Consequences.**
+- **What is served.** No host does the new commands yet. It refuses them as `Unsupported` under
+  their keys, which are the wire `type`s and `cancel_shell`. `shell` and `reload` were never
+  served, so `hide_from_model` and `force` need no keys of their own.
+- **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
+  session that reads maki's events, also one that attaches later. Both say more than the session
+  does: what the account spent everywhere, and which commands and paths the user allowed. But
+  only the user reaches the host (decisions 27 and 28), and each client may send the same command
+  or run `!`, so hiding an answer from one would protect nothing. A plain ACP client gets neither,
+  nor the output of `!`, since an editor may log or share what a thread shows.
+- **Who may remove a rule or run `!`.** Any client, as with every command. A rule goes only if all
+  its fields match one the host has, never by its place in the list, so a client with an old list
+  removes nothing else. One that is gone is `invalid_value`, and so is one in the file of an
+  untrusted project. A layer or an effect the host cannot name is `Unsupported`.
+- **`!` is no tool call.** The end of a run and a `Retry` fail the open calls of the session, and
+  a reset drops calls that no message names. A command of the user has none of these ties.
+- **The id of a command** is its key, as a queue item's is. Once the model is told of the result,
+  that message has the `ShellId` as its `MessageId`. So a client shows the command or the message,
+  not both, and a resend after a host restart finds it and runs nothing again.
+- **Hidden from the model only.** `hide_from_model` is `!!`. Every client still sees the command,
+  which the name `private` would have denied.
+- **What the fold keeps of it.** The command, its whole output and its end, in the order they
+  started. `after` names the last message committed as it started, so a client that joins later
+  draws it where it ran. A `HistoryReset` drops the ended ones whose place it cut, and one that
+  ran ahead of the first message goes once that message does. A command that still runs stays
+  until the next reset. The host ends all of them before `SessionEnded`.
+- **The end repeats no output.** `message` says what the output does not, like an exit code, a
+  time limit or a command that never started. `status` is an open enum inside the one last
+  update, so a client that cannot name it still knows that the command ended.
+- **Quota** is the last answer and replaces the one before. `Loading` says which providers were
+  asked. It is not the session's state and gets old, so a client asks each time it shows it. A read
+  while another one runs joins it.
+- **Rules** are `None` in the view until somebody asked, which an empty list is not. The host reads
+  no permissions file for a session nobody asks about. Once somebody did, it says the list again
+  when it changes.
+- **A rewind** changes neither the quota nor the rules.
+- **Reload** ends the work of every session in the folder, and a client sees only its own. So
+  without `force` the host refuses with `still_running` while any of them has a run or background
+  work, the sender's included, and `message` says how many. The client asks its user and sends it
+  again with `force`.
+- **Plan text** belongs to the path beside it. A `PlanFile` says all three fields each time, and
+  another path in `Config` drops the text. Without `content` a client says where the file is.
+- **MCP counts** are in `Connected`, as no other state has any. `NeedsAuth` carries no URL, since
+  the login runs on the host. A config file that cannot be read has no server to show the error at,
+  and a `Notice` at open would reach nobody, as no client is attached yet. So `Mcp` has `error`,
+  which names the file and not what is in it.
+- **Sizes.** The host cuts the output of `!` as it cuts a tool's (50 KiB by default), a single
+  long line included. It leaves `content` out above 256 KiB. Rules are as many as their files have,
+  since a client that got only some could not remove the others.
+- **An older client** reads the new events as `Unknown`, folds nothing from them and hands them on
+  as they came. A server that is `needs_auth` it lists with a status it cannot name. It reads past
+  the new fields.
+- **On ACP v2** a maki client gets the events as `_sh.maki/shell`, `_sh.maki/quota`,
+  `_sh.maki/permission_rules` and `_sh.maki/mcp`. `_sh.maki/shell` takes `hideFromModel` and
+  `_sh.maki/reload` takes `force`. The other commands have no extension method.

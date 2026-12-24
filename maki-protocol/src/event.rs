@@ -11,7 +11,8 @@ use strum::VariantNames;
 use crate::ask::{Ask, AskResolver};
 use crate::command::{DraftWriters, Image, Mode, PromptInput};
 use crate::ids::{
-    AskId, BtwId, MessageId, QueueItemId, RunId, Seq, SessionId, SubscriptionId, ToolCallId,
+    AskId, BtwId, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId, SubscriptionId,
+    ToolCallId,
 };
 use crate::open_enum::open_enum;
 use crate::session::{SessionTotals, Subscriber};
@@ -208,6 +209,11 @@ pub enum SessionEvent {
         /// The user was shown the finished plan. Means nothing without `path`.
         #[serde(default, skip_serializing_if = "Not::not")]
         shown: bool,
+        /// The text of the file as the last run in plan mode left it, since no
+        /// client reads the host's disk. `None` when the host has none to show:
+        /// it did not read the file, could not, or finds it too large.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
     },
     Config {
         config: SessionConfig,
@@ -243,13 +249,32 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         writers: Option<DraftWriters>,
     },
+    /// The MCP servers of the session, replacing the last list.
     Mcp {
         servers: Vec<McpServer>,
+        /// Which config files could not be read, for people. Their servers are
+        /// not in the list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Btw {
         id: BtwId,
         update: BtwUpdate,
     },
+    /// A command line a client ran (`Command::Shell`). It is no tool call: the
+    /// end of a run and a `Retry` leave it running.
+    Shell {
+        id: ShellId,
+        update: ShellUpdate,
+    },
+    /// What `Command::ReadQuota` found, replacing the last answer. It is the
+    /// user's account, not the session's, and only as new as the last read.
+    Quota {
+        providers: Vec<ProviderQuota>,
+    },
+    /// What `Command::ReadPermissionRules` found, replacing the last answer. The
+    /// host says it again when the rules change, once a client asked.
+    PermissionRules(PermissionRules),
     /// The subscriptions attached now, replacing the last list. It names the
     /// `by` of later events, and asks are routed by it (decision 5).
     Clients {
@@ -808,6 +833,9 @@ pub struct CommandInfo {
 pub struct McpServer {
     pub name: String,
     pub status: McpStatus,
+    /// How maki reaches it, to show: `stdio` or `http`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
@@ -817,11 +845,15 @@ pub enum McpStatus {
     Connecting,
     Connected {
         tools: u32,
+        #[serde(default)]
+        prompts: u32,
     },
     Failed {
         error: String,
     },
     Disabled,
+    /// It waits for a login on the host, like `maki mcp auth <name>`.
+    NeedsAuth,
     #[serde(skip)]
     Unknown(Value),
 }
@@ -841,6 +873,141 @@ pub enum BtwUpdate {
     Failed {
         message: String,
     },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ShellUpdate {
+    Started {
+        command: String,
+        #[serde(default, skip_serializing_if = "Not::not")]
+        hide_from_model: bool,
+        /// The last message the session had committed, so a client that joins
+        /// later draws the command where it ran. `None` before the first one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<MessageId>,
+    },
+    /// What it printed since the last one. The host keeps no more of it than of
+    /// a tool's output.
+    Output { delta: String },
+    /// Its last update.
+    Ended(ShellEnd),
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellEnd {
+    /// `Done`, `Error` or `Cancelled`.
+    pub status: ToolStatus,
+    /// What the output does not say, like an exit code or a time limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderQuota {
+    /// As in `provider/model`.
+    pub provider: String,
+    pub state: QuotaState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum QuotaState {
+    /// The host asked and has no answer yet.
+    Loading,
+    Ready {
+        /// What the provider calls the user's subscription.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
+        limits: Vec<QuotaLimit>,
+        /// What each model cost in the current UTC day, over all of the
+        /// account's use, from a provider that says so.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models_today: Vec<ModelSpend>,
+    },
+    /// The provider has no way to ask.
+    Unsupported,
+    Failed {
+        message: String,
+    },
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+/// One window of a quota, like five hours or a week.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaLimit {
+    /// The provider's name for it.
+    pub label: String,
+    /// How much is used, 0 to 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+    /// Epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<u64>,
+    /// Whatever else the provider says, like `$2.33 spent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpend {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// As the provider counts, which may be more than the two together.
+    pub total_tokens: u64,
+    /// Millionths of a dollar.
+    pub spend_microdollars: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRules {
+    pub rules: Vec<PermissionRule>,
+    /// The folder is not trusted, so the host does not write its file.
+    pub project_read_only: bool,
+    /// Why the files could not be read. Then `rules` has the session's alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRule {
+    pub layer: RuleLayer,
+    /// Spelled as in config, like `bash` or `github.*`.
+    pub tool: String,
+    /// `None` covers every use of the tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub effect: RuleEffect,
+}
+
+/// Where a rule is kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RuleLayer {
+    Session,
+    /// The project's permissions file.
+    Project,
+    /// The user's.
+    Global,
+    #[serde(skip)]
+    Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RuleEffect {
+    Allow,
+    Deny,
     #[serde(skip)]
     Unknown(Value),
 }
@@ -949,6 +1116,10 @@ open_enum!(
     TaskEnd,
     McpStatus,
     BtwUpdate,
+    ShellUpdate,
+    QuotaState,
+    RuleLayer,
+    RuleEffect,
     PlanStatus,
     PlanPriority,
     SubagentStatus,

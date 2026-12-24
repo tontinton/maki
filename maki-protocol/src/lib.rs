@@ -28,14 +28,16 @@ pub use command::{
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
     CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, GrepFile, GrepLine,
-    InstructionFile, McpServer, McpStatus, ModelInfo, Origin, PlanEntry, PlanPriority, PlanStatus,
-    QueueItem, QueuedWork, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, SteerKind,
-    StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
-    ToolContent, ToolInfo, ToolOutput, ToolPart, ToolStatus, splice_lines,
+    InstructionFile, McpServer, McpStatus, ModelInfo, ModelSpend, Origin, PermissionRule,
+    PermissionRules, PlanEntry, PlanPriority, PlanStatus, ProviderQuota, QueueItem, QueuedWork,
+    QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig,
+    SessionEvent, ShellEnd, ShellUpdate, SteerKind, StopReason, SubagentEnd, SubagentOptions,
+    SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolContent, ToolInfo, ToolOutput, ToolPart,
+    ToolStatus, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, BufId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId,
-    SubscriptionId, ToolCallId, WinId,
+    ShellId, SubscriptionId, ToolCallId, WinId,
 };
 pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
@@ -51,7 +53,7 @@ pub use ui::{
 };
 pub use view::{
     CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, PlanFile, RunEnd, RunRecord,
-    SessionView, StreamingMessage, Subagent, ThreadView,
+    SessionView, ShellRun, StreamingMessage, Subagent, ThreadView,
 };
 
 #[cfg(test)]
@@ -85,6 +87,7 @@ mod tests {
     const SECOND_ITEM: &str = "q-2";
     const ASK: &str = "a-1";
     const BTW: &str = "b-1";
+    const SHELL: &str = "k-1";
     const RUN: &str = "r-1";
     const EPOCH: &str = "e-1";
     const FEATURE: &str = "steer";
@@ -194,6 +197,10 @@ mod tests {
         BtwId(BTW.into())
     }
 
+    fn shell_id() -> ShellId {
+        ShellId(SHELL.into())
+    }
+
     fn run() -> RunId {
         RunId(RUN.into())
     }
@@ -240,6 +247,98 @@ mod tests {
         Command::SetPlanFile {
             path: Some(PATH.into()),
             shown: true,
+        }
+    }
+
+    fn plan_file() -> SessionEvent {
+        SessionEvent::PlanFile {
+            path: Some(PATH.into()),
+            shown: true,
+            content: Some(TEXT.into()),
+        }
+    }
+
+    fn shell_command() -> Command {
+        Command::Shell {
+            command: TEXT.into(),
+            hide_from_model: true,
+        }
+    }
+
+    fn reload() -> Command {
+        Command::Reload { force: true }
+    }
+
+    fn shell_started() -> ShellUpdate {
+        ShellUpdate::Started {
+            command: TEXT.into(),
+            hide_from_model: true,
+            after: Some(message()),
+        }
+    }
+
+    fn shell_end() -> ShellEnd {
+        ShellEnd {
+            status: ToolStatus::Error,
+            message: Some(TEXT.into()),
+        }
+    }
+
+    fn quota_limit() -> QuotaLimit {
+        QuotaLimit {
+            label: TEXT.into(),
+            percentage: Some(42),
+            reset_at: Some(1_700_000_000_000),
+            detail: Some(TEXT.into()),
+        }
+    }
+
+    fn model_spend() -> ModelSpend {
+        ModelSpend {
+            model: MODEL.into(),
+            input_tokens: 100,
+            output_tokens: 20,
+            total_tokens: 170,
+            spend_microdollars: 2_330_000,
+        }
+    }
+
+    fn quota_ready() -> QuotaState {
+        QuotaState::Ready {
+            plan: Some(TEXT.into()),
+            limits: vec![quota_limit()],
+            models_today: vec![model_spend()],
+        }
+    }
+
+    fn provider_quota() -> ProviderQuota {
+        ProviderQuota {
+            provider: LOGIN_PROVIDER.into(),
+            state: quota_ready(),
+        }
+    }
+
+    fn permission_rule() -> PermissionRule {
+        PermissionRule {
+            layer: RuleLayer::Project,
+            tool: TOOL.into(),
+            scope: Some(TEXT.into()),
+            effect: RuleEffect::Allow,
+        }
+    }
+
+    fn permission_rules() -> PermissionRules {
+        PermissionRules {
+            rules: vec![permission_rule()],
+            project_read_only: true,
+            error: Some(TEXT.into()),
+        }
+    }
+
+    fn mcp_servers() -> SessionEvent {
+        SessionEvent::Mcp {
+            servers: vec![mcp_server()],
+            error: Some(TEXT.into()),
         }
     }
 
@@ -605,7 +704,11 @@ mod tests {
     fn mcp_server() -> McpServer {
         McpServer {
             name: PLUGIN.into(),
-            status: McpStatus::Connected { tools: 3 },
+            status: McpStatus::Connected {
+                tools: 3,
+                prompts: 2,
+            },
+            transport: Some(TEXT.into()),
         }
     }
 
@@ -951,8 +1054,13 @@ mod tests {
                 Command::HoldWakes { on: true },
                 Command::SubagentSend { child: SessionId(CHILD.into()), input: input() },
                 Command::Btw { id: btw_id(), question: TEXT.into() },
-                Command::Shell { command: TEXT.into() },
-                Command::Reload,
+                shell_command(),
+                Command::Shell { command: TEXT.into(), hide_from_model: false },
+                reload(),
+                Command::Reload { force: false },
+                Command::ReadQuota,
+                Command::ReadPermissionRules,
+                Command::RemovePermissionRule { rule: Box::new(permission_rule()) },
                 Command::McpToggle { server: PLUGIN.into(), enabled: false },
                 Command::Ui { event: UiEvent::Closed { win: WinId(3) } },
                 Command::Attend { attendance: Attendance::Unattended, asks: ask_kinds() },
@@ -971,6 +1079,7 @@ mod tests {
                 CancelTarget::Tool { call: call() },
                 CancelTarget::Item { item: item() },
                 CancelTarget::Btw { id: btw_id() },
+                CancelTarget::Shell { id: shell_id() },
                 CancelTarget::All,
             ],
             ConfigChange as "config_change" => [
@@ -1030,8 +1139,8 @@ mod tests {
                 },
                 SessionEvent::Notice { text: TEXT.into() },
                 SessionEvent::Plan { entries: vec![plan_entry()] },
-                SessionEvent::PlanFile { path: Some(PATH.into()), shown: true },
-                SessionEvent::PlanFile { path: None, shown: false },
+                plan_file(),
+                SessionEvent::PlanFile { path: None, shown: false, content: None },
                 SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
                     commands: vec![
@@ -1051,8 +1160,12 @@ mod tests {
                 SessionEvent::Cwd { cwd: CWD.into() },
                 draft(Some(DraftWriters::Unvouched)),
                 draft(None),
-                SessionEvent::Mcp { servers: vec![mcp_server()] },
+                mcp_servers(),
+                SessionEvent::Mcp { servers: vec![McpServer { transport: None, ..mcp_server() }], error: None },
                 SessionEvent::Btw { id: btw_id(), update: BtwUpdate::Done },
+                SessionEvent::Shell { id: shell_id(), update: ShellUpdate::Ended(shell_end()) },
+                SessionEvent::Quota { providers: vec![provider_quota()] },
+                SessionEvent::PermissionRules(permission_rules()),
                 SessionEvent::Clients { clients: vec![attached_client()] },
                 SessionEvent::Models { models: vec![ModelInfo { spec: MODEL.into() }] },
                 SessionEvent::Tools { tools: vec![ToolInfo { name: TOOL.into() }] },
@@ -1153,9 +1266,10 @@ mod tests {
             PlanPriority as "plan_priority" => [PlanPriority::High, PlanPriority::Medium, PlanPriority::Low],
             McpStatus as "mcp_status" => [
                 McpStatus::Connecting,
-                McpStatus::Connected { tools: 3 },
+                McpStatus::Connected { tools: 3, prompts: 2 },
                 McpStatus::Failed { error: TEXT.into() },
                 McpStatus::Disabled,
+                McpStatus::NeedsAuth,
             ],
             BtwUpdate as "btw_update" => [
                 BtwUpdate::Asked { question: TEXT.into() },
@@ -1163,6 +1277,21 @@ mod tests {
                 BtwUpdate::Done,
                 BtwUpdate::Failed { message: TEXT.into() },
             ],
+            ShellUpdate as "shell_update" => [
+                shell_started(),
+                ShellUpdate::Started { command: TEXT.into(), hide_from_model: false, after: None },
+                ShellUpdate::Output { delta: TEXT.into() },
+                ShellUpdate::Ended(shell_end()),
+            ],
+            QuotaState as "quota_state" => [
+                QuotaState::Loading,
+                quota_ready(),
+                QuotaState::Ready { plan: None, limits: Vec::new(), models_today: Vec::new() },
+                QuotaState::Unsupported,
+                QuotaState::Failed { message: TEXT.into() },
+            ],
+            RuleLayer as "rule_layer" => [RuleLayer::Session, RuleLayer::Project, RuleLayer::Global],
+            RuleEffect as "rule_effect" => [RuleEffect::Allow, RuleEffect::Deny],
             SubagentStatus as "subagent_status" => [
                 SubagentStatus::Done,
                 SubagentStatus::Error,
@@ -1242,7 +1371,16 @@ mod tests {
                 command_info(),
                 CommandInfo { hint: None, plugin: None, max_args: None, ..command_info() },
             ],
-            McpServer => [mcp_server()],
+            McpServer => [mcp_server(), McpServer { transport: None, ..mcp_server() }],
+            ShellEnd => [shell_end(), ShellEnd { message: None, ..shell_end() }],
+            ProviderQuota => [provider_quota()],
+            QuotaLimit => [
+                quota_limit(),
+                QuotaLimit { percentage: None, reset_at: None, detail: None, ..quota_limit() },
+            ],
+            ModelSpend => [model_spend()],
+            PermissionRules => [permission_rules(), PermissionRules { error: None, ..permission_rules() }],
+            PermissionRule => [permission_rule(), PermissionRule { scope: None, ..permission_rule() }],
             SubagentOptions => [subagent_options()],
             SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ended_at: None, ..subagent_end() }],
             Failure => [failure()],
@@ -1295,6 +1433,7 @@ mod tests {
             BufId => [BufId(1)],
             WinId => [WinId(3)],
             BtwId => [btw_id()],
+            ShellId => [shell_id()],
             CommandKey => [CommandKey(ITEM.into())],
             Seq => [Seq(7)],
             LogEpoch => [LogEpoch(EPOCH.into())],
@@ -1333,6 +1472,11 @@ mod tests {
     #[test_case(|| reads_without(&draft(Some(DraftWriters::Agent)), &["writers"]) ; "draft")]
     #[test_case(|| reads_without(&set_draft(Some(DraftWriters::Agent)), &["writers"]) ; "set_draft")]
     #[test_case(|| reads_without(&set_plan_file(), &["path", "shown"]) ; "set_plan_file")]
+    #[test_case(|| reads_without(&plan_file(), &["content"]) ; "plan_file")]
+    #[test_case(|| reads_without(&mcp_server(), &["transport"]) ; "mcp_server")]
+    #[test_case(|| reads_without(&mcp_servers(), &["error"]) ; "mcp")]
+    #[test_case(|| reads_without(&shell_command(), &["hide_from_model"]) ; "shell")]
+    #[test_case(|| reads_without(&reload(), &["force"]) ; "reload")]
     fn an_older_host_leaves_added_fields_out(check: fn()) {
         check();
     }
@@ -1354,8 +1498,23 @@ mod tests {
     #[test_case(|| reads_past_a_newer_field(&committed_image(), IMAGE_BLOCK) ; "image_block")]
     #[test_case(|| reads_past_a_newer_field(&draft(None), "") ; "draft")]
     #[test_case(|| reads_past_a_newer_field(&set_draft(None), "") ; "set_draft")]
+    #[test_case(|| reads_past_a_newer_field(&plan_file(), "") ; "plan_file")]
+    #[test_case(|| reads_past_a_newer_field(&mcp_servers(), "/servers/0/status") ; "mcp_status")]
+    #[test_case(|| reads_past_a_newer_field(&Command::ReadQuota, "") ; "a_command_of_no_fields")]
     fn an_older_client_ignores_added_fields(check: fn()) {
         check();
+    }
+
+    /// It says nothing of prompts, which reads as none.
+    #[test]
+    fn an_older_host_counts_only_the_tools_of_an_mcp_server() {
+        let raw = json!({ TAG: "connected", "tools": 3 });
+        let read: McpStatus = serde_json::from_value(raw).unwrap();
+        let expected = McpStatus::Connected {
+            tools: 3,
+            prompts: 0,
+        };
+        assert_eq!(read, expected);
     }
 
     fn encoded<T: Examples>() -> Vec<Value> {

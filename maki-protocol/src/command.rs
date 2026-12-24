@@ -7,7 +7,8 @@ use serde_json::Value;
 use strum::VariantNames;
 
 use crate::ask::{AskAnswer, AskKinds};
-use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ToolCallId};
+use crate::event::PermissionRule;
+use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ShellId, ToolCallId};
 use crate::open_enum::open_enum;
 use crate::session::{ApiError, Attendance, feature};
 use crate::ui::UiEvent;
@@ -163,10 +164,40 @@ pub enum Command {
         id: BtwId,
         question: String,
     },
+    /// Runs a command line in the session's folder on the host and asks
+    /// nobody. It is told as `SessionEvent::Shell` under this command's key. No
+    /// run holds it, and it goes on once its sender left.
+    /// [`CancelTarget::Shell`] and the end of the session stop it.
     Shell {
         command: String,
+        /// The model never hears of it. Else its result goes to the model with
+        /// the session's next prompt. Every client is told of it either way.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        hide_from_model: bool,
     },
-    Reload,
+    /// Starts the process that runs the session's folder anew, so config,
+    /// plugins and credentials are read again. Every session of the folder
+    /// resumes in the new one, and their streams end without `SessionEnded`.
+    Reload {
+        /// Also when that cuts a run or background work. Without it the host
+        /// refuses with `RejectCode::StillRunning` while any session of the
+        /// folder has some, the sender's included.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        force: bool,
+    },
+    /// Asks the providers the session used what is left of the user's quota.
+    /// Every client is told, as `SessionEvent::Quota`.
+    ReadQuota,
+    /// Reads the rules `/permissions` lists. Every client is told, as
+    /// `SessionEvent::PermissionRules`, and told again when they change.
+    ReadPermissionRules,
+    /// Removes the rule that equals `rule` in every field, as the last
+    /// `PermissionRules` listed it. A saved one leaves its file, for every
+    /// session. One that is gone, or in a project file the host may not write,
+    /// is `RejectCode::InvalidValue`.
+    RemovePermissionRule {
+        rule: Box<PermissionRule>,
+    },
     McpToggle {
         server: String,
         enabled: bool,
@@ -334,6 +365,10 @@ pub enum CancelTarget {
     },
     Btw {
         id: BtwId,
+    },
+    /// One that is unknown or already ended is `RejectCode::NotRunning`.
+    Shell {
+        id: ShellId,
     },
     /// The run in flight, and every queued item as `DropReason::Cancelled`.
     All,

@@ -77,8 +77,12 @@ impl Said {
     }
 
     /// The tab took `plan` over from the host's plan mode, so it need not go back.
+    /// The text comes from the host alone, and must not make it look like news.
     pub(super) fn adopted_plan(&mut self, plan: Option<PlanFile>) {
-        self.plan = plan;
+        self.plan = plan.map(|plan| PlanFile {
+            content: None,
+            ..plan
+        });
     }
 }
 
@@ -316,13 +320,17 @@ mod tests {
             Some(PlanFile {
                 path: PLAN.into(),
                 shown,
+                content: None,
             })
         };
         let planned = |shown| Kept {
             plan: plan(shown),
             ..kept("")
         };
-        said.adopted_plan(plan(false));
+        said.adopted_plan(plan(false).map(|plan| PlanFile {
+            content: Some(PLAN.into()),
+            ..plan
+        }));
         let asked = planned(false).asked;
         assert_eq!(
             said.news(planned(false), DRAFT_GAP),

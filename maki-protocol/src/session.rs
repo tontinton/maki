@@ -374,6 +374,9 @@ pub mod feature {
     pub const BTW: &str = "btw";
     pub const SHELL: &str = "shell";
     pub const RELOAD: &str = "reload";
+    pub const READ_QUOTA: &str = "read_quota";
+    pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
+    pub const REMOVE_PERMISSION_RULE: &str = "remove_permission_rule";
     pub const MCP_TOGGLE: &str = "mcp_toggle";
     /// `Command::Ui`: the host serves plugin UI.
     pub const UI: &str = "ui";
@@ -384,6 +387,7 @@ pub mod feature {
     pub const CANCEL_SUBAGENT: &str = "cancel_subagent";
     pub const CANCEL_TOOL: &str = "cancel_tool";
     pub const CANCEL_BTW: &str = "cancel_btw";
+    pub const CANCEL_SHELL: &str = "cancel_shell";
     pub const CONFIG: &str = "config";
     pub const CONFIG_MODEL: &str = "config_model";
     pub const CONFIG_MODE: &str = "config_mode";
@@ -563,17 +567,18 @@ pub enum RejectCode {
     /// A value the host cannot read, like a malformed session id or a
     /// `thinking` it cannot parse, or one it will not take, like an MCP
     /// server of a transport it cannot speak or a name another server has, a
-    /// folder that does not exist, a blank title or a plan file outside the
-    /// folder for plans. `message` names the value.
+    /// folder that does not exist, a blank title, a plan file outside the
+    /// folder for plans or a permission rule that is gone. `message` names the
+    /// value.
     InvalidValue,
     /// A prompt led by a slash command that cannot run as typed, like an MCP
     /// prompt missing a required argument. `message` is its usage line.
     CommandUsage,
-    /// A cancel named a tool call or subagent that is not running: unknown,
-    /// or already finished.
+    /// A cancel named a tool call, subagent or shell command that is not
+    /// running: unknown, or already finished.
     NotRunning,
     /// `Command::TaskForget` named a task, or a part of one, that is not
-    /// finished.
+    /// finished, or a `Command::Reload` without `force` would cut work.
     StillRunning,
     /// The provider refused a login, or it ran out of time.
     LoginFailed,

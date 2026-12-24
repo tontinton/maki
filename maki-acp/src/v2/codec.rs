@@ -1633,8 +1633,10 @@ mod tests {
     use maki_protocol::{
         AskResolver, BackgroundTask, BtwId, BtwUpdate, BufId, DraftWriters, DropReason, EndReason,
         Failure, Hint, Image, InstructionFile, KeyHint, Keymap, McpServer, McpStatus, Mode,
-        QueueItem, QueueItemId, QueuedWork, RunCause, RunId, Segment, SpanStyle, SteerKind,
-        StopReason, StyledSpan, SubagentOptions, TaskEnd, ToolContent, ToolInfo, UiRequest,
+        PermissionRule, PermissionRules, ProviderQuota, QueueItem, QueueItemId, QueuedWork,
+        QuotaState, RuleEffect, RuleLayer, RunCause, RunId, Segment, ShellEnd, ShellId,
+        ShellUpdate, SpanStyle, SteerKind, StopReason, StyledSpan, SubagentOptions, TaskEnd,
+        ToolContent, ToolInfo, UiRequest,
     };
     use maki_providers::{ImageMediaType, ImageSource};
     use serde_json::json;
@@ -1708,6 +1710,10 @@ mod tests {
     const CWD_UPDATE: &str = "_sh.maki/cwd";
     const TASK_FORGOTTEN_UPDATE: &str = "_sh.maki/task_forgotten";
     const PLAN_FILE_UPDATE: &str = "_sh.maki/plan_file";
+    const MCP_UPDATE: &str = "_sh.maki/mcp";
+    const SHELL_UPDATE: &str = "_sh.maki/shell";
+    const QUOTA_UPDATE: &str = "_sh.maki/quota";
+    const PERMISSION_RULES_UPDATE: &str = "_sh.maki/permission_rules";
     const STATE_UPDATE: &str = "state_update";
     const REQUIRES_ACTION: &str = "requires_action";
     const RUNNING: &str = "running";
@@ -2074,7 +2080,63 @@ mod tests {
         SessionEvent::PlanFile {
             path: Some(CWD.into()),
             shown: true,
+            content: Some(TEXT.into()),
         }
+    }
+
+    fn mcp_servers() -> SessionEvent {
+        SessionEvent::Mcp {
+            servers: vec![McpServer {
+                name: TOOL.into(),
+                status: McpStatus::Connected {
+                    tools: 3,
+                    prompts: 2,
+                },
+                transport: Some(TEXT.into()),
+            }],
+            error: Some(TEXT.into()),
+        }
+    }
+
+    fn shell(update: ShellUpdate) -> SessionEvent {
+        SessionEvent::Shell {
+            id: ShellId(ITEM.into()),
+            update,
+        }
+    }
+
+    fn shell_started() -> SessionEvent {
+        shell(ShellUpdate::Started {
+            command: TEXT.into(),
+            hide_from_model: true,
+            after: Some(message()),
+        })
+    }
+
+    fn quota() -> SessionEvent {
+        SessionEvent::Quota {
+            providers: vec![ProviderQuota {
+                provider: TEXT.into(),
+                state: QuotaState::Ready {
+                    plan: Some(TEXT.into()),
+                    limits: Vec::new(),
+                    models_today: Vec::new(),
+                },
+            }],
+        }
+    }
+
+    fn permission_rules() -> SessionEvent {
+        SessionEvent::PermissionRules(PermissionRules {
+            rules: vec![PermissionRule {
+                layer: RuleLayer::Global,
+                tool: TOOL.into(),
+                scope: Some(TEXT.into()),
+                effect: RuleEffect::Deny,
+            }],
+            project_read_only: true,
+            error: None,
+        })
     }
 
     fn compaction_started() -> SessionEvent {
@@ -2339,12 +2401,15 @@ mod tests {
             moved_folder(),
             task_forgotten(),
             plan_file(),
-            SessionEvent::Mcp {
-                servers: vec![McpServer {
-                    name: TOOL.into(),
-                    status: McpStatus::Connected { tools: 3 },
-                }],
-            },
+            mcp_servers(),
+            shell_started(),
+            shell(ShellUpdate::Output { delta: TEXT.into() }),
+            shell(ShellUpdate::Ended(ShellEnd {
+                status: ToolStatus::Error,
+                message: Some(TEXT.into()),
+            })),
+            quota(),
+            permission_rules(),
             SessionEvent::Btw {
                 id: BtwId(BTW.into()),
                 update: BtwUpdate::Chunk {
@@ -2790,6 +2855,10 @@ mod tests {
     #[test_case(moved_folder(), CWD_UPDATE ; "cwd")]
     #[test_case(task_forgotten(), TASK_FORGOTTEN_UPDATE ; "task_forgotten")]
     #[test_case(plan_file(), PLAN_FILE_UPDATE ; "plan_file")]
+    #[test_case(mcp_servers(), MCP_UPDATE ; "mcp")]
+    #[test_case(shell_started(), SHELL_UPDATE ; "shell")]
+    #[test_case(quota(), QUOTA_UPDATE ; "quota")]
+    #[test_case(permission_rules(), PERMISSION_RULES_UPDATE ; "permission_rules")]
     fn session_state_v2_cannot_say_reaches_a_maki_peer_alone(event: SessionEvent, told: &str) {
         assert_eq!(kinds(&Wired::new(Peer::Maki).event(event.clone())), [told]);
         assert!(Wired::new(Peer::Plain).event(event).is_empty());
