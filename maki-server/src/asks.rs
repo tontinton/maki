@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_agent::permissions::{PermissionAnswer as AgentAnswer, TaggedAnswer};
 use maki_agent::tools::{LocalTool, ToolAudience, local_tool};
@@ -23,7 +24,7 @@ use serde_json::Value;
 use tokio::fs;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use tracing::warn;
 
 use crate::services::question;
@@ -32,6 +33,12 @@ use crate::services::question;
 const FILE_CONTEXT_TOOLS: &[&str] = &["write", "edit"];
 /// The driver reads the file inline, so a giant one would stall the stream.
 const MAX_FILE_CONTEXT_BYTES: u64 = 256 * 1024;
+/// How long the disk gets to answer about a path somebody named. A mount that is
+/// gone never does.
+pub(crate) const DISK_LIMIT: Duration = Duration::from_secs(2);
+/// What the user is told instead of the change.
+pub(crate) const UNREAD_FILE: &str =
+    "maki could not read the whole file, so what is in it now is not shown";
 const INPUT_PATH_FIELDS: &[&str] = &["path", "file_path"];
 const HOME: &str = "~";
 const HOME_PREFIX: &str = "~/";
@@ -544,20 +551,35 @@ fn agent_answer(answer: &AskAnswer) -> Option<AgentAnswer> {
 
 /// The file a `write` or `edit` permission would change, as it is now, so a
 /// frontend never reads the disk. The old text is read at permission time,
-/// before the tool takes its write lock. `None` when that cannot be said:
-/// an oversized file, or anything but a regular file, which a FIFO would
-/// block the read on. A frontend shows that as no file context, never as a
+/// before the tool takes its write lock. `None` for a call that names no file.
+///
+/// [`UNREAD_FILE`] when that cannot be said: an oversized file, a disk that does
+/// not answer in time, or anything but a regular file, which a FIFO would block
+/// the read on. A frontend shows no change then, and must not pass that off as a
 /// new file.
 pub(crate) async fn file_context(
     tool: &str,
     raw_input: &Value,
     cwd: &Path,
     home: Option<&Path>,
-) -> Option<FileContext> {
-    if !FILE_CONTEXT_TOOLS.contains(&tool) {
-        return None;
+) -> Result<Option<FileContext>, &'static str> {
+    let named = input_path(raw_input).filter(|_| FILE_CONTEXT_TOOLS.contains(&tool));
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    let read = async { read_context(resolve_path(named, cwd, home)?).await };
+    match in_time(read).await.flatten() {
+        Some(context) => Ok(Some(context)),
+        None => Err(UNREAD_FILE),
     }
-    let path = resolve_path(input_path(raw_input)?, cwd, home)?;
+}
+
+/// What a disk answers, unless it takes longer than [`DISK_LIMIT`].
+pub(crate) async fn in_time<T>(answer: impl Future<Output = T>) -> Option<T> {
+    timeout(DISK_LIMIT, answer).await.ok()
+}
+
+async fn read_context(path: PathBuf) -> Option<FileContext> {
     let old_text = match fs::metadata(&path).await {
         Ok(meta) if meta.len() > MAX_FILE_CONTEXT_BYTES || !meta.is_file() => return None,
         Ok(_) => Some(fs::read_to_string(&path).await.ok()?),
@@ -591,8 +613,9 @@ fn resolve_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs as std_fs;
+    use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
     use futures::future::join;
@@ -603,7 +626,9 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::runtime::Builder;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::task::spawn_blocking;
     use tokio::time;
 
     use super::*;
@@ -998,7 +1023,11 @@ mod tests {
         assert!(router.needs_input());
     }
 
-    async fn context_of(tool: &str, raw: &str, cwd: &Path) -> Option<FileContext> {
+    async fn context_of(
+        tool: &str,
+        raw: &str,
+        cwd: &Path,
+    ) -> Result<Option<FileContext>, &'static str> {
         file_context(
             tool,
             &json!({ "path": raw, "content": NEW_TEXT }),
@@ -1023,10 +1052,10 @@ mod tests {
 
         assert_eq!(
             context,
-            Some(FileContext {
+            Ok(Some(FileContext {
                 path,
                 old_text: on_disk.map(str::to_owned),
-            })
+            }))
         );
     }
 
@@ -1039,7 +1068,7 @@ mod tests {
 
         assert_eq!(
             context_of(FILE_CONTEXT_TOOLS[0], FILE, dir.path()).await,
-            None
+            Err(UNREAD_FILE)
         );
     }
 
@@ -1051,14 +1080,14 @@ mod tests {
 
         assert_eq!(
             context_of(FILE_CONTEXT_TOOLS[0], FILE, dir.path()).await,
-            None
+            Err(UNREAD_FILE)
         );
     }
 
     #[tokio::test]
     async fn a_tool_that_changes_no_file_gives_no_context() {
         let dir = TempDir::new().unwrap();
-        assert_eq!(context_of("bash", FILE, dir.path()).await, None);
+        assert_eq!(context_of("bash", FILE, dir.path()).await, Ok(None));
     }
 
     #[test_case("~", Some("/home/me") ; "home")]
@@ -1069,5 +1098,40 @@ mod tests {
     fn paths_resolve_against_cwd_and_home(raw: &str, expected: Option<&str>) {
         let resolved = resolve_path(raw, Path::new("/work"), Some(Path::new("/home/me")));
         assert_eq!(resolved, expected.map(PathBuf::from));
+    }
+
+    /// Runs `test` on a runtime with one thread for the disk, by a paused clock.
+    pub(crate) fn with_one_disk_thread(test: impl Future<Output = ()>) {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build();
+        runtime.unwrap().block_on(test);
+    }
+
+    /// The one thread hangs until the sender drops, as on a mount that is gone.
+    /// The clock stands still meanwhile, unless the test moves it.
+    pub(crate) async fn hang_the_disk() -> std_mpsc::Sender<()> {
+        let (release, held) = std_mpsc::channel();
+        let (began, begun) = oneshot::channel();
+        spawn_blocking(move || {
+            let _ = began.send(());
+            let _ = held.recv();
+        });
+        begun.await.unwrap();
+        release
+    }
+
+    /// Its driver waits for the file, and hears and stores nothing meanwhile.
+    #[test]
+    fn a_disk_that_never_answers_gives_no_file_context() {
+        with_one_disk_thread(async {
+            let dir = TempDir::new().unwrap();
+            let _hung = hang_the_disk().await;
+            let asked = context_of(FILE_CONTEXT_TOOLS[0], FILE, dir.path());
+            let (context, ()) = join(asked, time::advance(DISK_LIMIT)).await;
+            assert_eq!(context, Err(UNREAD_FILE));
+        });
     }
 }

@@ -21,10 +21,10 @@
 //! Other state files have no session to coalesce under, so they ride the
 //! wake itself as one-off jobs and land in the order they were queued.
 //!
-//! The [`Recorder`] is what writes a session its host owns. A TUI tab still
-//! writes its own (WP15 moves it onto the recorder): [`SessionKeeper`] folds the
-//! tab's proposal with what the host itself knows ([`HostFacts`]) and hands the
-//! writer only a real change.
+//! The [`Recorder`] is what writes a session its host owns. It can store all a
+//! tab does, but a TUI tab still writes its own (WP15 moves it onto the
+//! recorder): [`SessionKeeper`] folds the tab's proposal with what the host
+//! itself knows ([`HostFacts`]) and hands the writer only a real change.
 //!
 //! Once a session's loop stopped, its host finishes it: one last checkpoint
 //! with whatever the loop added while it stopped, then a flush, so what a
@@ -60,7 +60,7 @@ use crate::clock::until;
 
 #[cfg(test)]
 pub(crate) use recorder::GAP;
-pub use recorder::{Keep, Recorder, Recording, Unpriced};
+pub use recorder::{Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
@@ -578,8 +578,8 @@ pub(crate) fn remove_calls(
 /// its owner, which nobody can tell any more.
 ///
 /// Ask before the cut: a task whose call it takes is named until then, or in
-/// `gone` if the session has not heard of the call. `plugin` is no help, since a
-/// host stores it for every subagent.
+/// `gone` if the session has not heard of the call. `plugin` is no help, since
+/// older hosts stored it for every subagent.
 pub fn unnamed_tasks(session: &StoredSession, gone: &HashSet<String>) -> Vec<String> {
     let transcripts = session.subagent_messages().values();
     let messages = session.messages().iter();

@@ -971,13 +971,67 @@ pub fn is_answered<M: TitleSource>(history: &[M], id: &str) -> bool {
 /// in single-line UI like the picker, so every title entry point calls this.
 /// Titles reach terminals as they are (`maki session list`), and an imported
 /// one may hold anything, so control characters split words too. An ESC or
-/// BEL left in could write the clipboard (OSC 52) or fake a link.
+/// BEL left in could write the clipboard (OSC 52) or fake a link. Marks nobody
+/// sees go as well, as [`visible`] says.
 pub fn normalize_title(title: &str) -> String {
     title
         .split(|c: char| c.is_whitespace() || c.is_control())
+        .map(visible)
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `word` without the marks that would reorder the row it is drawn in, or that
+/// show nothing where they stand. A joiner stays between two characters and a
+/// selector behind one, since emoji and some scripts are spelled with them.
+fn visible(word: &str) -> String {
+    let mut chars = word.chars().filter(|c| !is_hidden_mark(*c)).peekable();
+    let mut kept = String::with_capacity(word.len());
+    while let Some(c) = chars.next() {
+        let is_kept = match c {
+            c if is_joiner(c) => {
+                let next = chars.peek();
+                !kept.is_empty()
+                    && next.is_some_and(|next| !is_joiner(*next) && !is_selector(*next))
+            }
+            c if is_selector(c) => !kept.is_empty(),
+            _ => true,
+        };
+        if is_kept {
+            kept.push(c);
+        }
+    }
+    kept
+}
+
+/// What sets the direction of the text around it, and what has no width and no
+/// say in how its neighbors look.
+fn is_hidden_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+    )
+}
+
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}')
+}
+
+/// Picks how the character before it is drawn. The tags are what the flags of
+/// England, Scotland and Wales are spelled with.
+fn is_selector(c: char) -> bool {
+    matches!(
+        c,
+        '\u{34f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0001}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}'
+    )
 }
 
 pub fn generate_title<M: TitleSource>(messages: &[M]) -> String {
@@ -997,11 +1051,10 @@ pub fn derived_title<M: TitleSource>(
 }
 
 fn title_from(text: Option<&str>) -> String {
-    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+    let text = text.map(normalize_title).unwrap_or_default();
+    if text.is_empty() {
         return DEFAULT_TITLE.into();
-    };
-    let text = normalize_title(text);
-
+    }
     if text.len() <= MAX_TITLE_LEN {
         return text;
     }
@@ -3162,8 +3215,8 @@ mod tests {
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
         MAX_TITLE_LEN, MS_PER_SECOND, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy,
         StoredSubagent, TAIL_BUF, file_signature, generate_title, is_jsonl, jsonl_path,
-        load_cwd_index, lock_path, locks_dir, next_epoch, temp_path, update_cwd_index,
-        write_full_session,
+        load_cwd_index, lock_path, locks_dir, next_epoch, normalize_title, temp_path,
+        update_cwd_index, write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
@@ -5066,6 +5119,7 @@ mod tests {
     )]
     #[test_case("one\n\ntwo\t three", "one two three" ; "whitespace_collapses")]
     #[test_case("a\u{1b}]52;c;eA==\u{7}b\u{9b}c", "a ]52;c;eA== b c" ; "control_characters_never_reach_a_terminal")]
+    #[test_case("\u{202e}\u{200b}\u{fe0f}", DEFAULT_TITLE ; "marks_nobody_sees_defaults")]
     fn title_extraction(input: &str, expected: &str) {
         let messages: Vec<Value> = if input.is_empty() {
             vec![]
@@ -5073,6 +5127,19 @@ mod tests {
             vec![user_message(input)]
         };
         assert_eq!(generate_title(&messages), expected);
+    }
+
+    #[test_case("a\u{202e}cod.exe\u{202c}", "acod.exe" ; "an_override_turns_nothing_around")]
+    #[test_case("a\u{2067}b\u{2069} \u{200f}c\u{61c}", "ab c" ; "isolates_and_direction_marks")]
+    #[test_case("\u{feff}a\u{200b}b\u{ad}c", "abc" ; "zero_width_characters")]
+    #[test_case("\u{200d}a\u{200d} \u{200c}b \u{200d}\u{200d}", "a b" ; "joiners_that_join_nothing")]
+    #[test_case("a \u{fe0f}\u{fe0f}", "a" ; "a_selector_behind_nothing")]
+    #[test_case("\u{202e} \u{200b}\u{200d}\u{e0067}", "" ; "nothing_but_marks")]
+    #[test_case("👩\u{200d}💻 ❤\u{fe0f}\u{200d}🔥", "👩\u{200d}💻 ❤\u{fe0f}\u{200d}🔥" ; "joined_emoji_stay")]
+    #[test_case("🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}" ; "a_flag_of_tags_stays")]
+    #[test_case("می\u{200c}خواهم", "می\u{200c}خواهم" ; "a_persian_word_stays")]
+    fn a_title_keeps_only_the_marks_that_draw_something(raw: &str, expected: &str) {
+        assert_eq!(normalize_title(raw), expected);
     }
 
     /// Forks, rewinds and restores carry no typed text, so they name the

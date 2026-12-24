@@ -6,6 +6,9 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::mem;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::time::Duration;
@@ -130,6 +133,13 @@ const PROMPT_UNNAMED: &str = "a prompt's message has its queue item's id";
 const IDS_CHANGED: &str = "a reopen announces the ids the session had";
 const RESEND_ACTED: &str = "a prompt resent after a reopen acts no more";
 const MCP_DROPPED: &str = "an MCP server the host would not run is refused at open";
+const TITLE: &str = "fix the login";
+const RAW_TITLE: &str = "  fix\n the\x1b login ";
+const BLANK_TITLE: &str = " \n\x07";
+const NOT_STORED: &str = "what a client set is there at the next open";
+const NO_PLANS: &str = "a plan file is in a folder";
+const THE_MODE_LEADS: &str = "in plan mode the plan file is the one of the mode";
+const FORGOTTEN_ONCE: &str = "a task nobody has any more is forgotten without a word";
 const NOT_ADVERTISED: &str = "the host advertises what it runs";
 const NOT_LIVE: &str = "the output arrived while the call ran";
 const TRANSCRIPT_DIVERGED: &str = "the folded transcript differs from the stored history";
@@ -172,6 +182,10 @@ pub enum Case {
     DetachIsFinal,
     UnknownCommandIsUnsupported,
     DraftKeepsItsWriters,
+    TitleIsTheSessions,
+    FolderIsTheSessions,
+    PlanFileIsNoGrant,
+    ForgottenTaskStaysGone,
     SeveralSubscribersShareOneLog,
     AnswerRaceFirstWins,
     AutoAllowAnswersOnlyItsOwnRuns,
@@ -250,6 +264,10 @@ macro_rules! every_case {
         #[test_case::test_case(Case::DetachIsFinal ; "detach_is_final")]
         #[test_case::test_case(Case::UnknownCommandIsUnsupported ; "unknown_command_is_unsupported")]
         #[test_case::test_case(Case::DraftKeepsItsWriters ; "draft_keeps_its_writers")]
+        #[test_case::test_case(Case::TitleIsTheSessions ; "title_is_the_sessions")]
+        #[test_case::test_case(Case::FolderIsTheSessions ; "folder_is_the_sessions")]
+        #[test_case::test_case(Case::PlanFileIsNoGrant ; "plan_file_is_no_grant")]
+        #[test_case::test_case(Case::ForgottenTaskStaysGone ; "forgotten_task_stays_gone")]
         #[test_case::test_case(Case::SeveralSubscribersShareOneLog ; "several_subscribers_share_one_log")]
         #[test_case::test_case(Case::AnswerRaceFirstWins ; "answer_race_first_wins")]
         #[test_case::test_case(Case::AutoAllowAnswersOnlyItsOwnRuns ; "auto_allow_answers_only_its_own_runs")]
@@ -332,6 +350,7 @@ impl Case {
             Self::DetachIsFinal
             | Self::UnknownCommandIsUnsupported
             | Self::DraftKeepsItsWriters
+            | Self::PlanFileIsNoGrant
             | Self::SlowSubscriberResumes
             | Self::ProposedIdIsKept
             | Self::StartConfigApplies
@@ -341,9 +360,11 @@ impl Case {
             | Self::McpServersAreCheckedAtOpen
             | Self::McpToggleNeedsServers => Vec::new(),
             Self::BtwRunsBesideTheSession => vec![Turn::Stall(THINKING), Turn::Text(REPLY)],
-            Self::IdsSurviveAReopen | Self::ForkCutsWhereAsked | Self::ConfigChangesApply => {
-                vec![Turn::Text(REPLY)]
-            }
+            Self::IdsSurviveAReopen
+            | Self::ForkCutsWhereAsked
+            | Self::ConfigChangesApply
+            | Self::TitleIsTheSessions
+            | Self::FolderIsTheSessions => vec![Turn::Text(REPLY)],
             Self::CancelToolStopsOneCall => held_then_reply(false).into(),
             Self::CancelToolStopsItsSubagent => outlive_then_reply(Outliving::Task).into(),
             Self::MovedCallFinishes => moved_then_reply(DetachedEnd::Finished).into(),
@@ -356,6 +377,7 @@ impl Case {
                 .collect(),
             Self::MovedCallEndsAsItMoves => moved_then_reply(DetachedEnd::LostAsItMoves).into(),
             Self::CancelSubagentStopsIt
+            | Self::ForgottenTaskStaysGone
             | Self::CancelAllCutsTheSubagent
             | Self::SubagentSendReachesIt => held_then_reply(true).into(),
             Self::CancelSubagentStopsAPluginSession => {
@@ -450,6 +472,10 @@ impl Case {
             Self::DetachIsFinal => detach_is_final(api, cwd).await,
             Self::UnknownCommandIsUnsupported => unknown_command_is_unsupported(api, cwd).await,
             Self::DraftKeepsItsWriters => draft_keeps_its_writers(api, cwd).await,
+            Self::TitleIsTheSessions => title_is_the_sessions(api, cwd).await,
+            Self::FolderIsTheSessions => folder_is_the_sessions(api, cwd).await,
+            Self::PlanFileIsNoGrant => plan_file_is_no_grant(api, cwd).await,
+            Self::ForgottenTaskStaysGone => forgotten_task_stays_gone(api, cwd).await,
             Self::SeveralSubscribersShareOneLog => {
                 several_subscribers_share_one_log(api, cwd).await;
             }
@@ -1438,6 +1464,243 @@ async fn draft_keeps_its_writers(api: &dyn SessionApi, cwd: &Path) {
     assert_eq!(late.view.draft_writers, watch.view.draft_writers);
 
     api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// Whether what the session is told next is `event`, as set by `by`.
+async fn told_as(watch: &mut Watch, by: &SubscriptionId, event: SessionEvent) {
+    let kind = mem::discriminant(&event);
+    let told = watch
+        .find(|told| (mem::discriminant(&told.event) == kind).then(|| told.clone()))
+        .await;
+    assert_eq!((told.event, told.by.as_ref()), (event, Some(by)));
+}
+
+/// Whoever sets it, every client hears it on one line, a listing has it, and it
+/// is there at the next open. The first prompt names no session that has one.
+async fn title_is_the_sessions(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    let advertised = info.host.features.contains_key(feature::SET_TITLE);
+    assert!(advertised, "{NOT_ADVERTISED}");
+    let mut sender = Watch::attach(api, &info.id, interactive()).await;
+    let mut other = Watch::attach(api, &info.id, interactive()).await;
+
+    let titled = |title: &str| Command::SetTitle {
+        title: title.into(),
+    };
+    let blank = api.send(&sender.id, key(FIRST), titled(BLANK_TITLE)).await;
+    assert!(
+        rejected_with(&blank, &RejectCode::InvalidValue),
+        "{blank:?}"
+    );
+    let set = api.send(&sender.id, key(SECOND), titled(RAW_TITLE)).await;
+    assert_eq!(set, Ok(CommandAck::Accepted));
+    let title = SessionEvent::Title {
+        title: TITLE.into(),
+    };
+    told_as(&mut other, &sender.id, title).await;
+    assert_eq!(listed(api, &info.id).await.title.as_deref(), Some(TITLE));
+
+    api.send(&sender.id, key(THIRD), prompt())
+        .await
+        .expect(SEND_FAILED);
+    sender.run_ended().await;
+    api.close(info.id.clone()).await.expect(CLOSE_FAILED);
+    let info = api.open(resume(&info.id)).await.expect(OPEN_FAILED);
+    let back = Watch::attach(api, &info.id, interactive()).await;
+    assert_eq!(back.view.title.as_deref(), Some(TITLE), "{NOT_STORED}");
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// On a host whose sessions move. Every client hears of the folder as the host
+/// resolved it, a listing goes by it, and the next open runs there.
+async fn folder_is_the_sessions(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    if !info.host.features.contains_key(feature::SET_CWD) {
+        return api.close(info.id).await.map(drop).expect(CLOSE_FAILED);
+    }
+    let mut sender = Watch::attach(api, &info.id, interactive()).await;
+    let mut other = Watch::attach(api, &info.id, interactive()).await;
+    let elsewhere = cwd.join(ELSEWHERE);
+    fs::create_dir_all(&elsewhere).expect(WRITE_FAILED);
+    let file = cwd.join(TARGET);
+    fs::write(&file, DRAFT).expect(WRITE_FAILED);
+
+    let to = |cwd: PathBuf| Command::SetCwd { cwd };
+    let no_folders = [
+        (FIRST, PathBuf::from(ELSEWHERE)),
+        (SECOND, cwd.join(PROMPT)),
+        (THIRD, file),
+    ];
+    for (nth, no_folder) in no_folders {
+        let refused = api.send(&sender.id, key(nth), to(no_folder)).await;
+        let is_refused = rejected_with(&refused, &RejectCode::InvalidValue);
+        assert!(is_refused, "{refused:?}");
+    }
+    let roundabout = elsewhere.join("..").join(ELSEWHERE);
+    let set = api.send(&sender.id, key(FOURTH), to(roundabout)).await;
+    assert_eq!(set, Ok(CommandAck::Accepted));
+    let elsewhere = fs::canonicalize(elsewhere).expect(WRITE_FAILED);
+    let moved = SessionEvent::Cwd {
+        cwd: elsewhere.clone(),
+    };
+    told_as(&mut other, &sender.id, moved).await;
+    assert_eq!(listed(api, &info.id).await.cwd, elsewhere);
+
+    api.send(&sender.id, key(FIFTH), prompt())
+        .await
+        .expect(SEND_FAILED);
+    sender.run_ended().await;
+    api.close(info.id.clone()).await.expect(CLOSE_FAILED);
+    let info = api.open(resume(&info.id)).await.expect(OPEN_FAILED);
+    assert_eq!(info.cwd, elsewhere, "{NOT_STORED}");
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// The agent writes the plan file unasked, so none of the three ways a client
+/// can name one takes a path outside the folder the host keeps plans in.
+async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    let advertised = info.host.features.contains_key(feature::SET_PLAN_FILE);
+    assert!(advertised, "{NOT_ADVERTISED}");
+    let mut sender = Watch::attach(api, &info.id, interactive()).await;
+    let mut other = Watch::attach(api, &info.id, interactive()).await;
+    let mut sent = 0;
+    let mut next = || {
+        sent += 1;
+        key(&sent.to_string())
+    };
+    let planning = |path: Option<&Path>| Mode::Plan {
+        path: path.map(Path::to_path_buf),
+    };
+    let switch = |mode: Mode| Command::Config {
+        change: ConfigChange::Mode { mode },
+    };
+    let set = |path: Option<&Path>, shown: bool| Command::SetPlanFile {
+        path: path.map(Path::to_path_buf),
+        shown,
+    };
+
+    api.send(&sender.id, next(), switch(planning(None)))
+        .await
+        .expect(SEND_FAILED);
+    let ours = sender
+        .find(|event| match &event.event {
+            SessionEvent::Config { config } => match &config.mode {
+                Mode::Plan { path } => path.clone(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .await;
+    let plans = ours.parent().expect(NO_PLANS);
+    let another = plans.join(TARGET);
+    let escape = plans.join("..").join(TARGET);
+    let outside = [
+        cwd.join(TARGET),
+        escape,
+        plans.to_path_buf(),
+        #[cfg(unix)]
+        {
+            let link = plans.join(ELSEWHERE);
+            symlink(cwd.join(TARGET), &link).expect(WRITE_FAILED);
+            link
+        },
+    ];
+    for path in &outside {
+        let commands = [set(Some(path), false), switch(planning(Some(path)))];
+        for command in commands {
+            let refused = api.send(&sender.id, next(), command).await;
+            let is_refused = rejected_with(&refused, &RejectCode::InvalidValue);
+            assert!(is_refused, "{path:?}: {refused:?}");
+        }
+        let config = StartConfig {
+            mode: Some(planning(Some(path))),
+            ..StartConfig::default()
+        };
+        let refused = api.open(new_session(cwd, None, config)).await;
+        let is_refused = rejected_with(&refused, &RejectCode::InvalidValue);
+        assert!(is_refused, "{path:?}: {refused:?}");
+    }
+
+    for path in [None, Some(&*another)] {
+        let refused = api.send(&sender.id, next(), set(path, false)).await;
+        let is_refused = rejected_with(&refused, &RejectCode::InvalidValue);
+        assert!(is_refused, "{THE_MODE_LEADS}: {refused:?}");
+    }
+    let mut told = async |command: Command, path: Option<&Path>, shown: bool| {
+        let ack = api.send(&sender.id, next(), command).await;
+        assert_eq!(ack, Ok(CommandAck::Accepted));
+        let path = path.map(Path::to_path_buf);
+        told_as(
+            &mut other,
+            &sender.id,
+            SessionEvent::PlanFile { path, shown },
+        )
+        .await;
+    };
+    told(set(Some(&ours), true), Some(&ours), true).await;
+    let build = Command::Config {
+        change: ConfigChange::Mode { mode: Mode::Build },
+    };
+    api.send(&sender.id, key(FIRST), build)
+        .await
+        .expect(SEND_FAILED);
+    told(set(None, true), None, false).await;
+    let roundabout = plans.join("..").join(plans.file_name().expect(NO_PLANS));
+    let roundabout = roundabout.join(TARGET);
+    told(set(Some(&roundabout), false), Some(&another), false).await;
+
+    api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// One that runs is refused. A finished one goes for every client, once, also
+/// after a reopen, when only the file knows of it.
+async fn forgotten_task_stays_gone(api: &dyn SessionApi, cwd: &Path) {
+    let info = opened(api, cwd).await;
+    let advertised = info.host.features.contains_key(feature::TASK_FORGET);
+    assert!(advertised, "{NOT_ADVERTISED}");
+    let mut watch = Watch::attach(api, &info.id, interactive()).await;
+    let forget = |call: &str| Command::TaskForget {
+        call: ToolCallId(call.into()),
+        part: None,
+    };
+    let forgotten = SessionEvent::TaskForgotten {
+        call: ToolCallId(HELD_CALL.into()),
+        part: None,
+    };
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let child = announced_child(&mut watch).await;
+    let refused = api.send(&watch.id, key(SECOND), forget(HELD_CALL)).await;
+    assert!(
+        rejected_with(&refused, &RejectCode::StillRunning),
+        "{refused:?}"
+    );
+    api.send(&watch.id, key(THIRD), stop_subagent(&child))
+        .await
+        .expect(SEND_FAILED);
+    watch.run_ended().await;
+    api.close(info.id.clone()).await.expect(CLOSE_FAILED);
+
+    let info = api.open(resume(&info.id)).await.expect(OPEN_FAILED);
+    let watch = Watch::attach(api, &info.id, interactive()).await;
+    let mut other = Watch::attach(api, &info.id, interactive()).await;
+    for (nth, call) in [
+        (FIRST, UNKNOWN_CALL),
+        (SECOND, HELD_CALL),
+        (THIRD, HELD_CALL),
+    ] {
+        let ack = api.send(&watch.id, key(nth), forget(call)).await;
+        assert_eq!(ack, Ok(CommandAck::Accepted));
+    }
+    told_as(&mut other, &watch.id, forgotten.clone()).await;
+    api.close(info.id).await.expect(CLOSE_FAILED);
+    let told = other.rest().await.iter();
+    let told = told.filter(|told| told.event == forgotten).count();
+    assert_eq!(told, 1, "{FORGOTTEN_ONCE}");
 }
 
 fn unsupported(feature: &str) -> ApiError {

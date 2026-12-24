@@ -968,7 +968,8 @@ name the session now running or focused. What each event adds:
   `"needs_input"`, and a prompt that reads the same does not. A session
   stays `"working"` while a background task it waits on still runs.
 - `"SessionTitleChanged"`: `data.title` and `data.focused` (boolean),
-  when the title changes (rename or auto-generation).
+  when the title changes (rename or auto-generation). Only the TUI fires
+  it. Elsewhere `maki.session.read` has the title a client set.
 - `"SessionCwdChanged"`: `data.cwd`, the session's new working
   directory, when `/cd` changes it.
 - `"TaskStatusChanged"`: `data.id`, `data.name`, and `data.status`
@@ -5698,7 +5699,7 @@ The returned table:
   context_window,    -- nil for a stored session
   cost,              -- nil for a stored session
   queue = { count }, -- nil under headless drivers and for a stored session
-  title,             -- nil under headless drivers
+  title,
 }
 ```
 

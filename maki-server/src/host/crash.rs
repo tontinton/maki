@@ -13,6 +13,9 @@
 //! - Its spend by model is one the session really had, no older than that, and
 //!   adds up to its bill.
 //! - Every output, subagent transcript and title is what the host told.
+//! - The title and the folder a client set are ones the session had at one time,
+//!   no older than the last flush, and in a tab so are its draft and its plan
+//!   file.
 //! - None of that is missing that was flushed, unless a compaction or a rewind
 //!   since then left nothing that reaches it: no call of the transcript, no work
 //!   still going on, and for a rewind no task beside the chat. A nested task is
@@ -27,7 +30,10 @@
 //! - A tab's prompt is in the transcript or in the queue, once.
 //!
 //! What a session closed in peace leaves is all its host told and what it spent
-//! untold, and nothing of what a rewind cut or left unreached.
+//! untold, and nothing of what a rewind cut or left unreached, or of a deleted
+//! task. One that is only opened and closed keeps its file, byte by byte. A
+//! reload hands the session over in memory, and what its disk never got of it is
+//! in the file once somebody opened and closed it.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -47,7 +53,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use maki_agent::headless::{Connector, SessionSetup};
-use maki_agent::session::{StoredSession, tool_use_ids};
+use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
     Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
@@ -60,10 +66,10 @@ use maki_agent::{
 use maki_config::ModelPolicy;
 use maki_protocol::{
     ApiError, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
-    CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, ExcludedTools,
-    Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionView, StartConfig, Subagent, SubscribeRequest, Subscriber,
-    Subscription, ToolCallId, ToolStatus, UiSupport,
+    CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters,
+    ExcludedTools, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent, SubscribeRequest,
+    Subscriber, Subscription, ToolCallId, ToolStatus, UiSupport,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
 use maki_providers::{
@@ -72,7 +78,8 @@ use maki_providers::{
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR, StoredTokenUsage};
+use maki_storage::plans::new_plan_path;
+use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR, StoredTokenUsage, StoredWriters};
 use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::option;
@@ -88,14 +95,14 @@ use tokio::task::yield_now;
 use tokio::time::{Instant, sleep};
 
 use self::Step::{
-    Answer, BlockDisk, Cancel, Compact, Crash, EndWork, Plan, Prompt, Remove, Restart, Rewind,
-    Save, Steer, Switch, Turns, UnblockDisk, Wait,
+    Answer, BlockDisk, Cancel, Cd, Compact, Crash, Draft, EndWork, Forget, Look, Plan, PlanFile,
+    Prompt, Reload, Remove, Restart, Rewind, Save, Steer, Switch, Title, Turns, UnblockDisk, Wait,
 };
 use super::{
-    HostParams, LocalHost, Posted, Request, SessionFactory, SetupRequest, mint, request,
+    HostParams, Launch, LocalHost, Posted, Request, SessionFactory, SetupRequest, mint, request,
     session_ref,
 };
-use crate::persist::{GAP, Keep};
+use crate::persist::{GAP, Keep, Recorder, Taken};
 use crate::testing::{ScriptedProvider, ScriptedStack};
 
 /// How many random sessions a run tries, and from which seed. A run that raises
@@ -131,6 +138,7 @@ const SESSION: &str = "s";
 const RECEIPT: &str = "moved to the background";
 const STOPPED: &str = "stopped";
 const REFUSED: &str = "the model refused";
+const TITLE: &str = "title-";
 const HELPER_MODEL: &str = "helper-model";
 const COST: f64 = 0.5;
 /// USD per million tokens: a token costs 1/1024, so no sum of bills is rounded.
@@ -172,6 +180,15 @@ enum Step {
     Switch(u8),
     /// Plan mode on or off.
     Plan(bool),
+    /// A keystroke, or the draft cleared.
+    Draft(bool),
+    Title,
+    /// Only a tab moves to another folder.
+    Cd(u8),
+    /// Plans in a new file, was shown the plan, or implemented it.
+    PlanFile(u8),
+    /// Deletes a task, one of an earlier process too.
+    Forget(u8),
     Answer(Reply),
     EndWork(u8),
     /// So many tasks get a turn.
@@ -184,6 +201,11 @@ enum Step {
     UnblockDisk,
     /// The session closes and opens again.
     Restart,
+    /// The session closes, and somebody opens it, only looks, and closes it.
+    Look,
+    /// A reload takes the session back, whatever the disk did, and opens it from
+    /// memory. Somebody only looks at it then, and closes it.
+    Reload,
     /// The process dies, with the last append cut there if it was not on disk.
     Crash(Option<u16>),
 }
@@ -676,6 +698,69 @@ impl Held {
     }
 }
 
+/// What a client set.
+#[derive(Clone, Debug, PartialEq)]
+struct Settings {
+    /// `None` for one the first prompt gave.
+    title: Option<String>,
+    cwd: String,
+    draft: Option<String>,
+    writers: Option<StoredWriters>,
+    plan: Option<String>,
+    shown: bool,
+}
+
+impl Settings {
+    fn new(cwd: &Path) -> Self {
+        Self {
+            title: None,
+            cwd: cwd.to_string_lossy().into_owned(),
+            draft: None,
+            writers: None,
+            plan: None,
+            shown: false,
+        }
+    }
+
+    fn of(stored: &StoredSession) -> Self {
+        let meta = &stored.meta;
+        Self {
+            title: Some(stored.title.clone()).filter(|title| is_set_title(title)),
+            cwd: stored.cwd.clone(),
+            draft: meta.input_draft.clone(),
+            writers: meta.input_draft_writers,
+            plan: meta.plan_path.clone(),
+            shown: meta.plan_written,
+        }
+    }
+
+    /// These as `view` changed them, as far as a session of `keep` stores that.
+    fn told(self, keep: Keep, view: &SessionView) -> Self {
+        let title = view.title.clone().filter(|title| is_set_title(title));
+        let cwd = view.cwd.as_ref();
+        let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+        let settings = Self {
+            title: title.or(self.title),
+            cwd: cwd.unwrap_or(self.cwd),
+            ..self
+        };
+        if keep == Keep::Headless {
+            return settings;
+        }
+        let plan = view.plan_file.as_ref();
+        Self {
+            draft: Some(view.draft.clone()).filter(|draft| !draft.is_empty()),
+            writers: view.draft_writers.as_ref().map(|writers| match writers {
+                DraftWriters::Agent => StoredWriters::Agent,
+                _ => StoredWriters::Unknown,
+            }),
+            plan: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
+            shown: plan.is_some_and(|plan| plan.shown),
+            ..settings
+        }
+    }
+}
+
 /// Everything the session was, as its host told it, oldest first.
 #[derive(Default)]
 struct Past {
@@ -684,14 +769,19 @@ struct Past {
     /// repaired. The file is left as it was until something happens.
     opened: usize,
     spent: Vec<Spent>,
+    settings: Vec<Settings>,
     /// What each call answered, as first told. A moved one keeps its receipt.
     outputs: HashMap<String, String>,
     /// Whose outputs were told since the open, oldest first. Not of a call a
     /// rewind had cut by then.
     answered: Vec<String>,
     /// The calls and the subagents told before the last rewind to nothing, which
-    /// took the file and its archive.
+    /// took the file and its archive, and those of a deleted task.
     forgotten: HashSet<String>,
+    /// The tasks somebody deleted.
+    deleted: HashSet<String>,
+    /// The calls that went to the background.
+    moved: HashSet<String>,
     marks: Vec<Mark>,
     /// When each rewind was asked for that did not cut yet.
     rewinds: VecDeque<Instant>,
@@ -715,6 +805,7 @@ struct Mark {
     due: Instant,
     transcript: usize,
     spent: usize,
+    settings: usize,
     answered: usize,
 }
 
@@ -725,6 +816,7 @@ struct Floor {
     /// Each transcript that was the newest one the disk had to have.
     flushed: Vec<usize>,
     spent: usize,
+    settings: usize,
     session: Option<Arc<StoredSession>>,
     /// How many outputs were told by then.
     answered: usize,
@@ -752,8 +844,6 @@ struct World {
     was_blocked: bool,
     /// The file as a crash tore it, until something is written over it.
     torn: Option<Vec<u8>>,
-    /// The folder the session was opened in first, which its file keeps.
-    cwd: PathBuf,
     /// The directories of the hosts that died, whose writers may still run.
     graves: Vec<TempDir>,
 }
@@ -824,8 +914,20 @@ impl Past {
             due: Instant::now() + wait,
             transcript: self.newest_stored(),
             spent: self.spent.len() - 1,
+            settings: self.settings.len() - 1,
             answered: self.answered.len(),
         });
+    }
+
+    /// Nothing of the task may be in the file any more, while an older archive
+    /// may have it. The call that opened it stays, with its output.
+    fn delete(&mut self, id: &str) {
+        let task = self.tasks.remove(id).unwrap_or_default();
+        self.swept.extend(task.calls.iter().cloned());
+        self.deleted.insert(id.to_owned());
+        for gone in [&mut self.unreached, &mut self.forgotten] {
+            gone.extend(task.calls.iter().cloned());
+        }
     }
 }
 
@@ -880,9 +982,10 @@ fn host_on(state: &TempDir, script: &Script, keep: Keep) -> LocalHost {
     };
     registry.register(Arc::new(Work), source).unwrap();
     let stack = ScriptedStack::with_registry(script.clone(), Arc::new(registry));
-    let mut host = LocalHost::new(HostParams::new(Arc::new(Stack(stack)), storage(state)));
-    host.keep = keep;
-    host
+    LocalHost::new(HostParams {
+        keep,
+        ..HostParams::new(Arc::new(Stack(stack)), storage(state))
+    })
 }
 
 fn storage(state: &TempDir) -> StateDir {
@@ -933,7 +1036,7 @@ impl World {
         };
         let session = host.open(open).await.unwrap().id;
         let subscription = subscribe(&host, &session).await;
-        let cwd = state.path().to_path_buf();
+        let settings = Settings::new(state.path());
         let mut world = Self {
             keep,
             script,
@@ -948,11 +1051,11 @@ impl World {
             blocked: false,
             was_blocked: false,
             torn: None,
-            cwd,
             graves: Vec::new(),
         };
         world.past.transcripts.push(Vec::new());
         world.past.spent.push(Spent::new());
+        world.past.settings.push(settings);
         world.look();
         world
     }
@@ -981,6 +1084,9 @@ impl World {
                 self.note_reset(keep_through.as_ref().map(|id| id.0.as_str()), &told.event);
             }
             SessionEvent::ToolCall { call } => {
+                if call.moved_at.is_some() {
+                    self.past.moved.insert(call.id.0.clone());
+                }
                 if let Some(output) = &call.output {
                     let id = &call.id.0;
                     let by = told.origin.as_ref();
@@ -1014,9 +1120,15 @@ impl World {
                 let config = self.view.config.as_ref();
                 self.past.starting = config.map(|config| config.model.clone());
             }
+            SessionEvent::TaskForgotten { call, .. } => self.past.delete(&call.0),
             _ => {}
         }
         self.view.apply(told);
+        let settings = self.past.settings.last().unwrap();
+        let told_now = settings.clone().told(self.keep, &self.view);
+        if *settings != told_now {
+            self.past.settings.push(told_now);
+        }
         let changes = matches!(
             told.event,
             SessionEvent::HistoryReset { .. } | SessionEvent::MessageCommitted(_)
@@ -1120,13 +1232,15 @@ impl World {
     }
 
     async fn send(&mut self, command: Command, model: Option<Model>) -> Option<CommandAck> {
-        let requests = self.host.live(&self.session)?.requests;
+        let hosted = self.host.live(&self.session)?;
         let by = self.subscription.id.clone();
-        let sent = request(&requests, &self.session, |reply| Request::Command {
+        let path = hosted.plans.look_up(&command).await;
+        let sent = request(&hosted.requests, &self.session, |reply| Request::Command {
             by,
             key: CommandKey(mint()),
             command,
             model,
+            path,
             local: None,
             posted: Posted::Aside,
             reply,
@@ -1197,6 +1311,45 @@ impl World {
                 };
                 self.configure(ConfigChange::Mode { mode }, None).await;
             }
+            Draft(is_typed) => {
+                let nth = next_name();
+                let text = is_typed.then(|| format!("d{nth}")).unwrap_or_default();
+                let writers = [
+                    None,
+                    Some(DraftWriters::Agent),
+                    Some(DraftWriters::Unvouched),
+                ];
+                let writers = writers[usize::try_from(nth).unwrap() % writers.len()].clone();
+                self.send(Command::SetDraft { text, writers }, None).await;
+            }
+            Title => {
+                let title = format!("{TITLE}{}", next_name());
+                self.send(Command::SetTitle { title }, None).await;
+            }
+            Cd(nth) => {
+                let cwd = self.state.path().join(format!("folder-{nth}"));
+                fs::create_dir_all(&cwd).unwrap();
+                self.send(Command::SetCwd { cwd }, None).await;
+            }
+            PlanFile(nth) => {
+                let known = self.view.plan_file.as_ref().map(|plan| plan.path.clone());
+                let path = match nth % 3 {
+                    0 => Some(new_plan_path(&storage(&self.state)).unwrap()),
+                    1 => known,
+                    _ => None,
+                };
+                let shown = nth % 2 == 0;
+                self.send(Command::SetPlanFile { path, shown }, None).await;
+            }
+            Forget(nth) => {
+                let mut tasks: Vec<&String> = self.past.tasks.keys().collect();
+                tasks.sort_unstable();
+                if let Some(at) = pick(*nth, tasks.len()) {
+                    let call = ToolCallId(tasks[at].clone());
+                    self.send(Command::TaskForget { call, part: None }, None)
+                        .await;
+                }
+            }
             Answer(reply) => self.script.say(reply.clone()),
             EndWork(nth) => {
                 end_work(*nth);
@@ -1211,6 +1364,8 @@ impl World {
             BlockDisk => self.block(true),
             UnblockDisk => self.block(false),
             Restart => self.restart().await?,
+            Look => self.peek().await?,
+            Reload => self.reload().await?,
             Crash(cut) => self.crash(*cut).await?,
         }
         self.look();
@@ -1248,6 +1403,7 @@ impl World {
         let floor = Floor {
             transcript: self.past.newest_stored(),
             spent: self.past.spent.len() - 1,
+            settings: self.past.settings.len() - 1,
             answered: self.past.answered.len(),
             is_due: true,
             prompts: self.prompts.clone(),
@@ -1267,7 +1423,30 @@ impl World {
             log,
             ..floor
         };
-        self.check_own()
+        self.check_own()?;
+        self.check_plugins()
+    }
+
+    /// A task names its plugin once it left the turn, whether it still runs or
+    /// not. A restore goes by that.
+    fn check_plugins(&self) -> Checked {
+        let stored = self.floor.session.iter();
+        for kept in stored.flat_map(|session| session.subagents()) {
+            let mut told = self.view.subagents.values();
+            let id = &kept.tool_use_id;
+            if !told.any(|told| told.origin.parent_tool_call.0 == *id) {
+                continue;
+            }
+            let has_moved = self
+                .past
+                .moved
+                .contains(kept.parent_call.as_ref().unwrap_or(id));
+            let is_beside = kept.parent_call.is_none() && id.starts_with(SESSION);
+            ensure(kept.plugin.is_some() == (has_moved || is_beside), || {
+                format!("{kept:?} is off the turn: {has_moved} {is_beside}")
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether a session that says this has a file.
@@ -1322,6 +1501,11 @@ impl World {
         ensure(billed == spent, || {
             format!("billed {billed} for a spend of {spent}")
         })?;
+        let settings = &past.settings[floor.settings..];
+        let stored = Settings::of(&loaded);
+        ensure(settings.contains(&stored), || {
+            format!("settings the session never had, or older ones: {stored:?} of {settings:?}")
+        })?;
         let held = Held::of(&loaded, &dir)?;
         self.check_state(&loaded, torn)?;
         self.check_flushed(&loaded, &held)?;
@@ -1335,7 +1519,7 @@ impl World {
 
     /// What `--continue` goes by, which reads less of the file than a load.
     fn check_listed(&self, loaded: &StoredSession, dir: &StateDir) -> Checked {
-        let listed = StoredSession::list(&self.cwd.to_string_lossy(), dir);
+        let listed = StoredSession::list(&loaded.cwd, dir);
         let listed = listed.map_err(|e| e.to_string())?;
         let [listed] = &listed[..] else {
             return Err(format!("listed {} sessions for one", listed.len()));
@@ -1393,7 +1577,8 @@ impl World {
         flushed.outputs.extend(answered.iter().cloned());
         if let Some(session) = &floor.session {
             flushed.add(session);
-            ensure(loaded.title == session.title, || {
+            let is_kept = loaded.title == session.title || is_set_title(&loaded.title);
+            ensure(is_kept, || {
                 format!("the title {:?} became {:?}", session.title, loaded.title)
             })?;
         }
@@ -1405,12 +1590,18 @@ impl World {
         for reached in reached.state() {
             reached.extend(past.unreached.iter().cloned());
         }
+        for reached in [&mut reached.transcripts, &mut reached.subagents] {
+            reached.extend(past.deleted.iter().cloned());
+        }
         reached
             .check(&flushed)
             .map_err(|why| format!("{why}, and something still reaches it"))?;
 
         for flushed in flushed.state() {
             flushed.retain(|id| !past.forgotten.contains(id));
+        }
+        for flushed in [&mut flushed.transcripts, &mut flushed.subagents] {
+            flushed.retain(|id| !past.deleted.contains(id));
         }
         if !is_since(floor.transcript) {
             flushed.messages.clear();
@@ -1553,9 +1744,7 @@ impl World {
                 )?;
             }
         }
-        let kept = loaded.subagents().iter().map(|kept| &kept.tool_use_id);
-        let kept = kept.chain(loaded.subagent_messages().keys());
-        let mut kept = kept.chain(loaded.tool_outputs().keys());
+        let mut kept = held_tasks(&loaded).chain(loaded.tool_outputs().keys());
         let gone = |id: &&String| self.past.cut.contains(*id) || self.past.swept.contains(*id);
         // An answer can be owed with nothing left of its call.
         let mut owed = loaded.meta.pending_background.iter();
@@ -1563,6 +1752,11 @@ impl World {
             .find(gone)
             .or_else(|| owed.find(|id| self.past.cut.contains(*id)));
         ensure(back.is_none(), || format!("{back:?} was cut and came back"))?;
+        let mut tasks = held_tasks(&loaded);
+        let back = tasks.find(|id| self.past.deleted.contains(*id));
+        ensure(back.is_none(), || {
+            format!("{back:?} was deleted and came back")
+        })?;
         if let Some(model) = &self.past.model
             && self.keep == Keep::Headless
         {
@@ -1588,9 +1782,14 @@ impl World {
             self.hear(&told);
         }
         WORKING.take();
+        self.until_gone().await;
+        unheard
+    }
+
+    async fn until_gone(&self) {
         for _ in 0..MAX_ROUNDS {
             if SessionMailbox::open(self.id()).is_err() {
-                return unheard;
+                return;
             }
             sleep(A_WHILE).await;
         }
@@ -1598,6 +1797,101 @@ impl World {
     }
 
     async fn restart(&mut self) -> Checked {
+        self.end().await?;
+        self.reopen().await;
+        Ok(())
+    }
+
+    async fn peek(&mut self) -> Checked {
+        self.end().await?;
+        let before = fs::read(self.log()).ok();
+        if before.is_some() {
+            self.open().await;
+            sleep(A_WHILE).await;
+            self.look();
+            self.close().await;
+            let after = fs::read(self.log()).ok();
+            ensure(before == after, || "a look changed the file".into())?;
+        }
+        self.reopen().await;
+        Ok(())
+    }
+
+    async fn reload(&mut self) -> Checked {
+        self.look();
+        let recorder = Recorder::last_opened().unwrap();
+        let writer = self.host.writer();
+        self.close().await;
+        let Taken {
+            session,
+            claim,
+            is_on_disk,
+        } = recorder.take().unwrap();
+        // What is not in here is lost, and the files checked below lack it too.
+        let past = &self.past;
+        let untouched = &past.transcripts[past.newest_stored()];
+        let told = [past.transcripts.last().unwrap(), untouched];
+        let settings = past.settings.last().unwrap();
+        ensure(
+            told.contains(&&session.messages().to_vec()) && Settings::of(&session) == *settings,
+            || {
+                format!(
+                    "told {:?} and {settings:?}, taken back as {session:?}",
+                    told[0]
+                )
+            },
+        )?;
+        let _ = Arc::into_inner(writer).unwrap().shutdown(A_WHILE).await;
+        let is_born = self.is_born(session.messages());
+        ensure(is_on_disk || self.blocked || !is_born, || {
+            "a write that landed is not known".into()
+        })?;
+        self.block(false);
+        let before = fs::read(self.log()).ok();
+
+        let host = host_on(&self.state, &Script::default(), self.keep);
+        let planned = session.meta.plan_path.clone().map(PathBuf::from);
+        let policy = policy();
+        let start = host.admit(&policy, StartConfig::default(), &[], planned);
+        let start = start.await.unwrap();
+        let launch = Launch {
+            cwd: PathBuf::from(&session.cwd),
+            start,
+            resumed: Resumed::stored(
+                session_ref(&self.session).unwrap(),
+                StoredSession::clone(&session),
+            ),
+            claim,
+            is_on_disk,
+            policy,
+            mcp_servers: Vec::new(),
+        };
+        host.spawn(launch).await.unwrap();
+        sleep(A_WHILE).await;
+        host.close(self.session.clone()).await.unwrap();
+        self.until_gone().await;
+
+        // What only the open changed is in no file, and is no reason to write.
+        if is_on_disk {
+            let after = fs::read(self.log()).ok();
+            ensure(before == after, || "a look changed the file".into())?;
+        } else if is_born {
+            let dir = storage(&self.state);
+            let stored = StoredSession::read_only(self.id(), &dir).map_err(|e| e.to_string())?;
+            ensure(
+                stored.messages() == session.messages()
+                    && stored.usage_by_spec() == session.usage_by_spec()
+                    && stored.meta.queued_messages == session.meta.queued_messages
+                    && Settings::of(&stored) == Settings::of(&session),
+                || format!("taken back as {session:?}, stored as {stored:?}"),
+            )?;
+        }
+        self.reopen().await;
+        Ok(())
+    }
+
+    /// The session closes in peace.
+    async fn end(&mut self) -> Checked {
         self.block(false);
         let unheard = self.close().await;
         if let Ok(stored) = StoredSession::read_only(self.id(), &storage(&self.state)) {
@@ -1613,20 +1907,30 @@ impl World {
         }
         self.floor.transcript = self.past.newest_stored();
         self.floor.spent = self.past.spent.len() - 1;
-        self.check_settled()?;
-        self.reopen().await;
-        Ok(())
+        self.floor.settings = self.past.settings.len() - 1;
+        self.check_settled()
     }
 
-    /// A new process opens what the last one left.
+    /// A new process opens what the last one left. A tab sends what waited again.
     async fn reopen(&mut self) {
+        let queued = self.open().await;
+        if self.keep == Keep::Tab {
+            for text in queued {
+                self.prompt(false, text).await;
+            }
+        }
+    }
+
+    /// Returns what waits in the file.
+    async fn open(&mut self) -> Vec<String> {
         let loaded = StoredSession::read_only(self.id(), &storage(&self.state)).ok();
         self.script = Script::default();
         self.host = host_on(&self.state, &self.script, self.keep);
         let (cwd, policy) = (self.state.path().to_path_buf(), policy());
-        if loaded.is_none() {
-            self.cwd.clone_from(&cwd);
-        }
+        let settings = match &loaded {
+            Some(loaded) => Settings::of(loaded),
+            None => Settings::new(&cwd),
+        };
         let (config, mcp_servers) = (StartConfig::default(), Vec::new());
         let open = match &loaded {
             Some(_) => OpenSession::Resume {
@@ -1648,6 +1952,7 @@ impl World {
         self.subscription = subscribe(&self.host, &self.session).await;
         self.view = SessionView::default();
         let past = mem::take(&mut self.past);
+        self.past.settings.push(settings);
         let queued = match &loaded {
             Some(loaded) => {
                 self.past.transcripts.push(loaded.messages().to_vec());
@@ -1696,12 +2001,7 @@ impl World {
         self.past.tasks = tasks;
         self.past.marks.clear();
         self.was_blocked = false;
-        // A tab sends what waited again.
-        if self.keep == Keep::Tab {
-            for text in queued {
-                self.prompt(false, text).await;
-            }
-        }
+        queued
     }
 
     /// Raises the floor to what the disk must have by now.
@@ -1718,6 +2018,7 @@ impl World {
                 floor.session = None;
             }
             floor.spent = floor.spent.max(mark.spent);
+            floor.settings = floor.settings.max(mark.settings);
             floor.answered = floor.answered.max(mark.answered);
             floor.is_due = true;
         }
@@ -1752,6 +2053,16 @@ impl World {
         self.reopen().await;
         Ok(())
     }
+}
+
+/// Every task a restore could list or open.
+fn held_tasks(session: &StoredSession) -> impl Iterator<Item = &String> {
+    let listed = session.subagents().iter().map(|kept| &kept.tool_use_id);
+    listed.chain(session.subagent_messages().keys())
+}
+
+fn is_set_title(title: &str) -> bool {
+    title.starts_with(TITLE)
 }
 
 fn has_subagent(session: &StoredSession, id: &str) -> bool {
@@ -1923,6 +2234,11 @@ fn any_step() -> impl Strategy<Value = Step> {
         3 => PICKS.prop_map(Rewind),
         2 => PICKS.prop_map(Switch),
         1 => any::<bool>().prop_map(Plan),
+        3 => weighted(0.8).prop_map(Draft),
+        1 => Just(Title),
+        1 => PICKS.prop_map(Cd),
+        2 => PICKS.prop_map(PlanFile),
+        3 => PICKS.prop_map(Forget),
         16 => any_reply().prop_map(Answer),
         6 => PICKS.prop_map(EndWork),
         12 => TASK_TURNS.prop_map(Turns),
@@ -1931,6 +2247,8 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => Just(BlockDisk),
         1 => Just(UnblockDisk),
         2 => Just(Restart),
+        1 => Just(Look),
+        2 => Just(Reload),
         4 => option::of(any::<u16>()).prop_map(Crash),
     ]
 }
@@ -1986,6 +2304,12 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Tab, &[Prompt, Switch(1), Answer(Reply::Piece), Restart, Prompt, Answer(Reply::Text)] ; "a_turn_cut_on_the_model_before")]
 #[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Held, Kind::Moved])), Prompt, Save, Prompt, Wait(1), Crash(None), Prompt, Rewind(1), Rewind(0)] ; "a_lost_answer_whose_call_never_got_its_receipt")]
 #[test_case(Keep::Headless, &[Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Turns(5), Cancel, Turns(9), Compact, Rewind(3), Answer(Reply::Text), Restart] ; "a_task_that_ends_as_a_rewind_holds_a_compaction_back")]
+#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Calls(vec![Kind::Batch, Kind::MovedTask, Kind::Session])), Turns(30), Save, Restart] ; "tasks_at_work_since_their_calls_moved")]
+#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Draft(true), Title, PlanFile(0), Crash(None), Look] ; "a_look_at_a_session_with_a_lost_task")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), EndWork(0), Turns(30), Answer(Reply::Text), Restart, Forget(0), Save, Crash(None)] ; "a_task_of_an_earlier_process_deleted")]
+#[test_case(Keep::Tab, &[Prompt, Turns(30), BlockDisk, Reload] ; "a_reload_of_a_session_its_file_has")]
+#[test_case(Keep::Tab, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), Reload] ; "a_reload_of_a_session_with_no_file")]
+#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, Reload] ; "a_reload_of_a_session_ahead_of_its_file")]
 fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
     if let Err(why) = play(keep, steps) {
         panic!("{why}\n{}", traced());

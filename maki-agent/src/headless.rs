@@ -1319,8 +1319,7 @@ pub fn spawn_attached(
             .unwrap_or_else(|| model.clone()),
         provider: Arc::from(provider::unconfigured(CONNECTING.into())),
     }));
-    // Its frontend bills the runs, so only what plugins spend lands here.
-    let spend = SessionSpend::recorded(None, usage.clone());
+    let spend = SessionSpend::recorded(None, usage);
     let seed = AgentSeed::new(
         session_id.clone(),
         Arc::clone(&slot),
@@ -1337,6 +1336,7 @@ pub fn spawn_attached(
     let (opts, mode) = chat;
     seed.set_chat_settings(opts, &mode);
     let seed = mailbox.publish_seed(seed);
+    let runs = Arc::clone(&spend.runs);
     // Built out here, so a task dropped before it ever ran says it too.
     let last_word = LastWord {
         events: events.clone(),
@@ -1399,7 +1399,7 @@ pub fn spawn_attached(
                 history,
                 gauge,
                 workflow: false,
-                usage,
+                runs,
             })),
             context: Context::Live(Box::new(context)),
             mailbox,
@@ -1627,13 +1627,15 @@ enum Keeper {
     Mirrored(Box<MirroredTranscript>),
 }
 
-/// A transcript whose frontend bills its turns and tells readers of them.
+/// A transcript whose frontend tells readers of its turns.
 struct MirroredTranscript {
     history: History,
     gauge: ContextGauge,
     /// The last turn's, which a compaction's frame keeps.
     workflow: bool,
-    usage: Option<Arc<UsageLog>>,
+    /// What every turn's ledger passes its spend up to, so the host knows of a
+    /// turn that was cut before it could say so.
+    runs: Arc<RunLedger>,
 }
 
 /// One run against a [`Keeper`]'s transcript.
@@ -1711,7 +1713,7 @@ impl MirroredTranscript {
         KeptTurn::Mirrored {
             history: &mut self.history,
             gauge: &mut self.gauge,
-            ledger: Arc::new(RunLedger::default().with_usage(self.usage.clone())),
+            ledger: RunLedger::child(&self.runs),
             workflow: self.workflow,
         }
     }

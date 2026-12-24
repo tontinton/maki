@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use maki_agent::agent::live_header;
 use maki_agent::session::{SessionHeader, StoredSession};
 use maki_agent::{AgentEvent, Envelope};
 use maki_providers::{TokenUsage, add_cost};
@@ -204,8 +205,7 @@ impl HeadlessSnapshot {
     /// the session ends. `mode` is a callback because sdk mode and ACP can
     /// flip between build and plan mid-run.
     ///
-    /// No headless host has a rename path, so `title` stays nil rather than
-    /// echoing the id back as a fake one.
+    /// The title is the one the live session publishes, which a client can set.
     pub fn install(
         &self,
         handle: &EventHandle,
@@ -220,7 +220,7 @@ impl HeadlessSnapshot {
             serde_json::to_value(SessionSnapshot {
                 id: meta.id.to_string(),
                 cwd: meta.cwd.clone(),
-                title: None,
+                title: live_header(session).map(|header| header.title.clone()),
                 model: meta.model.clone(),
                 mode,
                 thinking: None,

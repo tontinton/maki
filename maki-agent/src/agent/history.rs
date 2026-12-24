@@ -94,11 +94,17 @@ struct LiveEntry {
     /// Only a driver whose settings live nowhere else publishes one: the TUI
     /// answers for its tabs itself.
     header: Option<Weak<ArcSwap<SessionHeader>>>,
+    /// One a client set, which whoever publishes the header does not hear of.
+    title: Option<String>,
 }
 
 impl LiveEntry {
     fn header(&self) -> Option<Arc<SessionHeader>> {
-        Some(self.header.as_ref()?.upgrade()?.load_full())
+        let mut header = self.header.as_ref()?.upgrade()?.load_full();
+        if let Some(title) = &self.title {
+            Arc::make_mut(&mut header).title.clone_from(title);
+        }
+        Some(header)
     }
 }
 
@@ -118,6 +124,7 @@ fn publish(session: MakiId, mirror: &SharedMessages, header: Option<&SharedHeade
     let entry = LiveEntry {
         history: Arc::downgrade(mirror),
         header: header.map(Arc::downgrade),
+        title: None,
     };
     live.insert(session, entry);
 }
@@ -142,6 +149,13 @@ pub fn live_history(session: MakiId) -> Option<Arc<Vec<Message>>> {
 pub fn live_snapshot(session: MakiId) -> Option<Arc<HistorySnapshot>> {
     let mirror = live_entries().get(&session)?.history.upgrade()?;
     Some(mirror.load_full())
+}
+
+/// A client named the live session, which [`live_header`] says from here on.
+pub fn retitle_live(session: MakiId, title: String) {
+    if let Some(entry) = live_entries().get_mut(&session) {
+        entry.title = Some(title);
+    }
 }
 
 /// The settings of a live session a headless driver runs.

@@ -439,8 +439,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - A counter would start over with the host, and a logged `by` would then name the wrong
   client. Hence a string.
 - The host applies one session's commands one at a time, in the order their `send` calls
-  began, whatever each waits on first (a model switch warming the catalog). A remote
-  host keeps the order its connection delivered them in. Commands of different
+  began, whatever each waits on first (a model switch warming the catalog, a path on a
+  slow disk). A remote host keeps the order its connection delivered them in. Commands of different
   sessions do not wait for each other.
 - The host caches the ack per key and answers a resend with it, acting once. The same
   key with a different command is rejected with `RejectCode::KeyReused`.
@@ -1607,13 +1607,16 @@ write. A host that cannot start a run by itself would also leave a TUI's backgro
 waiting for the next prompt.
 
 **Consequences.**
-- **Not served yet.** Until the host does one of the commands it refuses it as `Unsupported`,
-  lists no key for it and publishes none of the new events. A prefix may still hold a
-  `PlanFile`, for a file that a `Config` named. The host refuses an open with `Wake` as
-  `background_wake`, since a host that can name `Wake` must not leave a client waiting for runs
-  that never start. An older host cannot name it: it reads `Unknown`, falls back to `Blocking`
-  and says nothing. So a client looks for the key in `SessionApi::info` before it opens with
-  `Wake`. `writers` works from the start, and every fold reads the new events.
+- **What is served.** Every host does `SetTitle`, `SetPlanFile` and `TaskForget`, and the host
+  of a TUI does `SetCwd` too. None does `HoldWakes` yet, which is `Unsupported` and has no key.
+  The host refuses an open with `Wake` as `background_wake`, since a host that can name `Wake`
+  must not leave a client waiting for runs that never start. An older host cannot name it: it
+  reads `Unknown`, falls back to `Blocking` and says nothing. So a client looks for the key in
+  `SessionApi::info` before it opens with `Wake`.
+- **What is stored.** A title, a folder and the end of a forgotten task reach the file of any
+  session. The draft and the plan file go only into a tab's (decision 36). Other sessions tell
+  them to their clients and forget them at the end. As a tab's session opens, `Draft` and
+  `PlanFile` say what its file has.
 - **Keys.** Each command has its wire `type` as its key. `Wake` has `background_wake`, after
   the field of `Policy` it goes in. `writers` changes what a draft may do, so it has
   `set_draft_writers` (decision 22). A client keeps a draft a plugin wrote to itself when the
@@ -1622,16 +1625,31 @@ waiting for the next prompt.
   a client sets is the session's, and the last one wins. `by` names who changed the title, the
   folder, the plan file, the draft or the task list. A hold is the exception and belongs to its
   sender.
+- **Drafts have acks of their own.** One comes with every keystroke, and they would push out the
+  acks of prompts. A draft that is resent sets nothing again, or it would replace what another
+  client typed since.
 - **A resend** after the ack was lost for good, as over a host restart, sets the same value
-  again. A second `TaskForget` finds nothing and is accepted without an event. So is one for a
-  call the session never had, since what the sender wants holds already.
+  again, also over what another client set since. A second `TaskForget` finds nothing and is
+  accepted without an event. So is one for a call the session never had, since what the sender
+  wants holds already.
 - **Title.** The host makes it one line without control characters, because a title reaches
-  terminals as it is. A blank one is `invalid_value`. The event says what the host kept.
-- **Folder.** It is absolute and exists on the host, or it is `invalid_value`. The event names
-  it as the host resolved it. `SessionView::cwd` is `None` until the first `Cwd`, and until
-  then `SessionInfo::cwd` holds. Plugins, project config and trust belong to the folder the
+  terminals as it is. Marks that turn the text around go too, and those nobody sees, unless
+  they join an emoji or two letters. The host keeps at most 256 bytes of it. A blank one is
+  `invalid_value`. The event says what the host kept. A title the host takes from the first
+  prompt is not told. `New session` stands for no title, so a client that sets it leaves the next
+  prompt to name the session. Plugins read the new title, but only the TUI fires
+  `SessionTitleChanged`.
+- **A path** is looked up before its command reaches the session's driver, since the disk of one
+  may never answer. After 2 s it is `invalid_value`. Later commands of the session wait for it,
+  while its saves, its close and all other sessions do not. A look that hangs keeps its thread,
+  so at most 16 are at it at a time. The driver goes by what was found and never by the client's
+  spelling.
+- **Folder.** It is absolute, exists on the host and is UTF-8, or it is `invalid_value`. The
+  event names it as the host resolved it. `SessionView::cwd` is `None` until the first `Cwd`,
+  and until then `SessionInfo::cwd` holds. Plugins, project config and trust belong to the folder the
   process started in (decisions 10 and 27), so a worker of `maki serve` never lists `set_cwd`.
-  A TUI's own host will, as `/cd` always kept them too.
+  A TUI's own host does, as `/cd` always kept them too. A listing goes by the new folder, and
+  the usage log names it for each round from then on.
 - **The folder is no grant.** The root of the session's permissions stays the folder it opened
   in, as with `/cd` in the TUI today: writes there go on unasked, and a write to the new folder
   asks. The host must not rebuild the `PermissionManager` of a live session with the new folder.
@@ -1655,16 +1673,18 @@ waiting for the next prompt.
   plan leaves plan mode first. In build mode `PlanFile` alone says it.
 - **Which plan paths.** In plan mode the agent may write the plan file without asking, also after
   a later open. So a path a client could pick freely would be a grant to write anywhere. The host
-  takes only one it named itself, or one inside the folder it keeps plans in, compared as the
-  write would land, with links and `..` followed. Any other is `invalid_value`. The file need not
-  exist, since the agent may not have written it yet. `Mode::Plan` in a `Config` or an open is the
-  same grant, and today the host takes any path there. The check comes with the command and has to
-  cover all three.
+  takes only one inside the folder it keeps plans in, or the one the session was stored with,
+  compared as the write would land, with links and `..` followed. Any other is `invalid_value`.
+  One check covers `SetPlanFile`, `Mode::Plan` in a `Config` and in an open. The TUI that attached
+  a session may name any plan for it, as it is the same process. The host goes on with its own
+  spelling of the path, so a link the client named cannot lead elsewhere later. The file need not
+  exist, since the agent may not have written it yet.
 - **Forgetting a task** names the call that opened it, as `TaskStop` and the TUI do. `part` names
   one piece of a moved call by its `ToolPart::id`, since `/tasks` lists and deletes each on its
   own. One that still runs, or that a plugin keeps open, is `still_running`: its agent would go on
   writing to a task that is gone. With `part` only that piece has to be finished, and the others
-  may run on. `not_running` says the opposite, hence a code of its own.
+  may run on. `not_running` says the opposite, hence a code of its own. A task of an earlier
+  process is in no fold, only in the file, and is told as forgotten all the same.
 - **What the fold keeps of it.** The subagent and its thread go. The call stays, since the
   transcript still draws its row. `SessionView::forgotten` holds the mark, for the call or for a
   part, and a forgotten call takes its parts along. A subagent of one piece of the call is a task
@@ -1701,8 +1721,8 @@ waiting for the next prompt.
 - **On ACP** `still_running` is invalid params, as `not_running` is.
 - **On ACP v2** a maki client gets the events as `_sh.maki/cwd`, `_sh.maki/plan_file` and
   `_sh.maki/task_forgotten`, and `writers` in `_sh.maki/draft`. A plain client gets none of them.
-  The commands have no extension method, since no host does them. `set_draft_writers` is one more
-  key in the agent's capability `_meta`, like any host feature.
+  The commands have no extension method yet. Their keys are in the agent's capability `_meta`,
+  like any host feature.
 
 ## 36. A host saves a session as it goes
 
@@ -1713,7 +1733,8 @@ something changed. The first one goes out as soon as the disk had its rest and t
 wait for neither.
 
 After each flush the writer lets the disk rest for 10 times as long as its writes took, at
-most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest.
+most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest, but a tab
+does not wait for it.
 
 The recorder adds no record, field or format version to the file. Files of older builds load,
 and those builds open ours.
@@ -1734,19 +1755,34 @@ a tab.
 - **`Keep::Headless`** is every session a host opens today. It gets its file with the first
   answer of a model. Its queue, draft, rules, yolo and plan stay as they were loaded, since a
   host that never loaded them would wipe them. Its mode, thinking and model are those the last
-  run that got going ran under.
-- **`Keep::Tab`** is written from the first message on, with its queue, rules and yolo, and
-  16 ms after the last write at the earliest, or 1 s when only the session's meta moved. A
-  prompt a run took counts as queued until the transcript has its `message_id`, so each write
-  holds it once. No session uses it yet, and the TUI's cannot: the draft, the plan, a title or
-  a folder the user sets and the final outputs of moved calls are not recorded.
+  run that got going ran under. A title a client sets is stored.
+- **`Keep::Tab`** is written from the first message on, with all a tab keeps: its queue, draft,
+  plan file, rules and yolo, the title and the folder. It goes out 16 ms after the last write at
+  the earliest, or 1 s when only the session's meta moved. A prompt a run took counts as queued
+  until the transcript has its `message_id`, so each write holds it once. No session uses it
+  yet, as the TUI still writes its own.
+- **A session somebody only looks at** keeps its file byte by byte. What the open changed, like
+  a repaired message, a price, or in a tab a model that is gone, stays in memory and goes out
+  with the first real change. That holds only if the file has the session, so whoever opens a
+  `Recorder` says whether it does. One forked in memory, or taken back while its last write
+  failed or was still on its way, is written as it opens.
+- **A stored subagent names its plugin** only once it left the turn: the call it runs under
+  moved, or a plugin runs it beside the chat. A restore goes by that. Older hosts stored the
+  plugin for every one.
 - **Cost by model** adds up to the session's bill in every write, since both come from the same
   events. A turn that is cut as the session closes has no event, so the close bills it to the
   session's model. What an older build billed and put in no row goes to the model the file
   names, at today's list price, once, as the session opens. Clients are told the same.
-- **One writer.** The recorder holds the session's claim. `Recorder::take` hands both back and
-  seals it, and a sealed one never writes, however late it is asked. A session whose frontend
-  still saves it has one that is sealed from the start.
+- **One writer.** The recorder holds the session's claim. The driver closes it as the session
+  ends and drops its clone, which frees the claim unless somebody else has one.
+  `Recorder::take` hands session and claim back once, says whether the file has the session, and
+  seals it. `Recorder::delete` seals it too. A closed or sealed one never writes, however late it
+  is asked. A session whose frontend still saves it has one that is sealed from the start.
+- **A driver that hangs** loses no turns, unless it hangs through a compaction or a rewind:
+  `take`, `close` and `save_now` read the transcript the agent publishes. They leave one that lost
+  turns alone, since only a driver knows what went with them, and then the turns after the cut are
+  missing too. A permission ask waits at most 2 s for the file it is about, and says so if it
+  could not read it. A relative path is one under the folder of the process, as for tools.
 - **A compaction, a rewind and a fork** store no more than something still reaches: a call
   of the transcript, one of a kept subagent, or work that still runs. A subagent is reached
   through the call it ran under, stored as `parent_call`. A rewind and a fork also keep the

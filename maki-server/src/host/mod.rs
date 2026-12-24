@@ -12,6 +12,7 @@ mod attached;
 mod crash;
 mod driver;
 mod log;
+mod paths;
 mod ui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use futures::future::join;
 use maki_agent::headless::{Connector, SessionSetup, batch_key};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
@@ -57,6 +59,7 @@ pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 pub use self::driver::WRITER_DRAIN;
 use self::driver::{Carried, Driver, Opening, PendingCost};
 use self::log::{Ended, EndedLogs};
+use self::paths::{Found, Plans, named_plan};
 use self::ui::CallHold;
 pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
@@ -79,6 +82,9 @@ const FEATURES: &[&str] = &[
     feature::COMPACT,
     feature::SET_DRAFT,
     feature::SET_DRAFT_WRITERS,
+    feature::SET_TITLE,
+    feature::SET_PLAN_FILE,
+    feature::TASK_FORGET,
     feature::CONFIG_MODEL,
     feature::CONFIG_MODE,
     feature::CONFIG_YOLO,
@@ -106,6 +112,7 @@ const STORED_ID_SEPARATOR: &str = "-";
 const SESSION_EXISTS: &str = "a session already has this id";
 const BAD_SESSION_ID: &str = "not a session id";
 const BAD_THINKING: &str = "not a thinking setting";
+const UNRESOLVED_PATH: &str = "the host sent a path without looking it up";
 const NO_PLAN_FILE: &str = "plan mode names no plan file";
 /// A host draws no screen, so a write that failed is reported on stderr.
 const WRITE_WARNING_PREFIX: &str = "maki: ";
@@ -224,6 +231,8 @@ pub struct HostParams {
     pub settings: HostSettings,
     /// What [`HostInfo::trusted`] says.
     pub trusted: Option<bool>,
+    /// Whose sessions these are, which says what they store.
+    pub keep: Keep,
 }
 
 impl HostParams {
@@ -237,13 +246,17 @@ impl HostParams {
             plugin_ui: None,
             settings: HostSettings::default(),
             trusted: None,
+            keep: Keep::Headless,
         }
     }
 
     /// For a host its frontend only attaches sessions to, see
     /// [`AttachingHost::attach`]: it opens none itself.
     pub fn attached(storage: StateDir) -> Self {
-        Self::new(Arc::new(AttachOnly), storage)
+        Self {
+            keep: Keep::Tab,
+            ..Self::new(Arc::new(AttachOnly), storage)
+        }
     }
 }
 
@@ -274,6 +287,7 @@ pub struct LocalSession {
     /// Checks a model switch as it is posted, so the switch keeps its place
     /// among the commands.
     model_policy: Arc<ModelPolicy>,
+    plans: Arc<Plans>,
 }
 
 /// The input an in-process frontend built for an item it queues, as the
@@ -323,6 +337,7 @@ impl LocalSession {
             },
             _ => (None, None),
         };
+        let path = self.plans.look_up_own(&command);
         let by = self.subscription().clone();
         let item = QueueItemId(key.0.clone());
         // A rewind and a cancel too, or a prompt posted behind one could join the
@@ -350,6 +365,7 @@ impl LocalSession {
             key,
             command,
             model,
+            path,
             local: local.map(Box::new),
             posted,
             reply,
@@ -454,8 +470,6 @@ pub struct LocalHost {
     /// session's rules. Weak, so the last session to end shuts it down (its
     /// driver's `save_last`), and the next one to open spawns another.
     writer: Mutex<Weak<StorageWriter>>,
-    /// Whose sessions these are, which says what they store.
-    keep: Keep,
     warn_tx: UnboundedSender<String>,
     logins: Option<HostLogins>,
 }
@@ -571,6 +585,7 @@ struct Hosted {
     /// Checks a `ConfigChange::Model` before the driver takes it, since
     /// warming the catalog can take a while.
     model_policy: Arc<ModelPolicy>,
+    plans: Arc<Plans>,
     /// Held by one `send` from resolving its command to the driver's ack,
     /// so the session applies commands in the order they were sent.
     sends: Arc<AsyncMutex<()>>,
@@ -595,6 +610,9 @@ enum Request {
         command: Command,
         /// What a `ConfigChange::Model` names, resolved by the host.
         model: Option<Model>,
+        /// The path `command` names, looked up by the host. The driver goes by
+        /// this one and never by the client's spelling.
+        path: Option<Found>,
         /// What an in-process frontend built for the item it queues.
         local: Option<Box<LocalWork>>,
         posted: Posted,
@@ -634,6 +652,8 @@ enum Request {
 #[derive(Clone)]
 struct Transcript {
     messages: Vec<Message>,
+    /// Where the session runs now.
+    cwd: PathBuf,
     /// What the last request measured, the context the clients see.
     context_size: u32,
     model: String,
@@ -642,6 +662,7 @@ struct Transcript {
 }
 
 struct LiveSummary {
+    cwd: PathBuf,
     title: Option<String>,
     state: LiveState,
     needs_input: bool,
@@ -654,9 +675,22 @@ struct Launch {
     cwd: PathBuf,
     resumed: Resumed,
     claim: SessionClaim,
+    /// Whether the file has the session of `resumed` as it is.
+    is_on_disk: bool,
     policy: Policy,
-    config: StartConfig,
+    start: Start,
     mcp_servers: Vec<McpServerConfig>,
+}
+
+/// What a client asked a session to start with, once nothing of it is refused.
+struct Start {
+    model_policy: Arc<ModelPolicy>,
+    model: Option<Model>,
+    thinking: Option<StoredThinking>,
+    mode: Mode,
+    fast: Option<bool>,
+    yolo: Option<bool>,
+    plans: Arc<Plans>,
 }
 
 /// What `stored`, as its [`Recorder`] settled it, spent before this open. The
@@ -713,15 +747,19 @@ impl LocalHost {
             .as_ref()
             .map(HostLogins::providers)
             .unwrap_or_default();
+        let mut info = host_info(params.plugin_ui.is_some(), providers);
+        info.trusted = params.trusted;
+        // The process of a tab goes where its user goes. Any other stays in the
+        // folder it loaded its config for.
+        if params.keep == Keep::Tab {
+            info.features
+                .insert(feature::SET_CWD.to_owned(), FEATURE_VERSION);
+        }
         Self {
-            info: HostInfo {
-                trusted: params.trusted,
-                ..host_info(params.plugin_ui.is_some(), providers)
-            },
+            info,
             params,
             registry,
             writer: Mutex::default(),
-            keep: Keep::Headless,
             warn_tx,
             logins,
         }
@@ -797,13 +835,12 @@ impl LocalHost {
     ) -> Result<(PathBuf, Resumed, SessionClaim), ApiError> {
         let (Resumed { id: reference, .. }, claim) = self.claim_new(id).await?;
         let live = match self.live(source) {
-            Some(hosted) => {
-                let transcript = request(&hosted.requests, source, |reply| Request::Transcript {
+            Some(hosted) => Some(
+                request(&hosted.requests, source, |reply| Request::Transcript {
                     reply,
                 })
-                .await?;
-                Some((transcript, hosted.cwd))
-            }
+                .await?,
+            ),
             None => None,
         };
         let storage = self.params.storage.clone();
@@ -844,29 +881,63 @@ impl LocalHost {
         Ok((Resumed::empty(reference), claim))
     }
 
-    async fn spawn(&self, launch: Launch) -> Result<SessionInfo, ApiError> {
-        let Launch {
-            cwd,
-            mut resumed,
-            claim,
-            policy,
-            config,
-            mcp_servers,
-        } = launch;
-        // Every refusal comes before the factory starts MCP servers, and
-        // before a plan file exists.
-        runnable_policy(&policy)?;
-        mcp::check(&mcp_servers)?;
+    /// Every refusal comes from here, before the factory starts MCP servers,
+    /// before a plan file exists and before a fork is written. `planned` is the
+    /// plan file the session was stored with.
+    async fn admit(
+        &self,
+        policy: &Policy,
+        config: StartConfig,
+        mcp_servers: &[McpServerConfig],
+        planned: Option<PathBuf>,
+    ) -> Result<Start, ApiError> {
+        runnable_policy(policy)?;
+        mcp::check(mcp_servers)?;
         let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
         let model_policy = self.params.factory.model_policy();
         let model = match &config.model {
             Some(spec) => Some(resolve_model(spec, &model_policy).await?),
             None => None,
         };
-        let mode = runnable_mode(config.mode)?;
+        let plans = Plans::new(self.params.storage.clone(), planned);
+        let mode = config.mode.unwrap_or(Mode::Build);
+        let path = match named_plan(&mode) {
+            Some(plan) => Some(plans.check(plan).await),
+            None => None,
+        };
+        Ok(Start {
+            model_policy,
+            model,
+            thinking,
+            mode: runnable_mode(mode, path)?,
+            fast: config.fast,
+            yolo: config.yolo,
+            plans,
+        })
+    }
+
+    async fn spawn(&self, launch: Launch) -> Result<SessionInfo, ApiError> {
+        let Launch {
+            cwd,
+            mut resumed,
+            claim,
+            is_on_disk,
+            policy,
+            start,
+            mcp_servers,
+        } = launch;
+        let Start {
+            model_policy,
+            model,
+            thinking,
+            mode,
+            fast,
+            yolo,
+            plans,
+        } = start;
+        let stored = resumed.session.clone();
         let session = SessionId(resumed.id.to_string());
         resumed.history = opened_history(mem::take(&mut resumed.history), resumed.id.id());
-        let stored = resumed.session.clone();
         let title = stored.as_ref().map(|stored| stored.title.clone());
         let history_cwd = stored
             .as_ref()
@@ -880,7 +951,7 @@ impl LocalHost {
             meta.thinking.filter(|_| meta.thinking_explicit)
         });
         let cell = Arc::new(ArcSwap::from_pointee(cwd.to_string_lossy().into_owned()));
-        let usage = usage_log(&self.params.storage, resumed.id.id(), cell);
+        let usage = usage_log(&self.params.storage, resumed.id.id(), Arc::clone(&cell));
         let history = resumed.history.clone();
         let mut setup = self
             .params
@@ -898,7 +969,7 @@ impl LocalHost {
         let configured = setup.defaults;
         setup.defaults.thinking =
             picked.or_else(|| setup.defaults.thinking_for(&setup.model.spec()));
-        if let Some(fast) = config.fast {
+        if let Some(fast) = fast {
             setup.defaults.fast = fast;
         }
         let mode = with_plan_file(mode, &self.params.storage)?;
@@ -941,9 +1012,10 @@ impl LocalHost {
         let writer = self.writer();
         let is_stored = stored.is_some();
         let (recorder, unpriced) = Recorder::open(Recording {
-            keep: self.keep,
+            keep: self.params.keep,
             claim,
             stored,
+            is_on_disk,
             cwd: cwd.clone(),
             model: model.clone(),
             transcript: Arc::clone(runtime.transcript()),
@@ -966,6 +1038,7 @@ impl LocalHost {
             commands,
             mcp,
             storage: self.params.storage.clone(),
+            usage_cwd: (self.params.keep == Keep::Tab).then_some(cell),
             history,
             title,
             context_window,
@@ -985,7 +1058,7 @@ impl LocalHost {
         if matches!(start_mode, AgentMode::Plan(_)) {
             runtime.switch_mode(start_mode);
         }
-        if let Some(on) = config.yolo {
+        if let Some(on) = yolo {
             runtime.permissions().set_session_yolo(Some(on));
         }
         let (requests, inbox) = unbounded_channel();
@@ -998,6 +1071,7 @@ impl LocalHost {
             history_cwd,
             requests,
             model_policy,
+            plans,
             sends: Arc::default(),
         };
         let info = self.session_info(session.clone(), &hosted);
@@ -1021,12 +1095,14 @@ impl SessionApi for LocalHost {
                 mcp_servers,
             } => {
                 let (resumed, claim) = self.claim_new(id).await?;
+                let start = self.admit(&policy, config, &mcp_servers, None).await?;
                 Launch {
                     cwd,
                     resumed,
                     claim,
+                    is_on_disk: false,
                     policy,
-                    config,
+                    start,
                     mcp_servers,
                 }
             }
@@ -1048,12 +1124,15 @@ impl SessionApi for LocalHost {
                     blocking(move || StoredSession::claim_and_load(stored, &storage))
                         .await?
                         .map_err(|e| storage_error(&id, &e))?;
+                let planned = session.meta.plan_path.clone().map(PathBuf::from);
+                let start = self.admit(&policy, config, &mcp_servers, planned).await?;
                 Launch {
                     cwd: cwd.unwrap_or_else(|| PathBuf::from(&session.cwd)),
                     resumed: Resumed::stored(reference, session),
                     claim,
+                    is_on_disk: true,
                     policy,
-                    config,
+                    start,
                     mcp_servers,
                 }
             }
@@ -1066,16 +1145,17 @@ impl SessionApi for LocalHost {
                 config,
                 mcp_servers,
             } => {
-                // Before the fork is written, so a refused one leaves none.
-                runnable_policy(&policy)?;
-                mcp::check(&mcp_servers)?;
+                // The plan it copies from its source goes where plans are kept, so
+                // it knows none elsewhere.
+                let start = self.admit(&policy, config, &mcp_servers, None).await?;
                 let (cwd, resumed, claim) = self.fork(&source, id, cwd, at).await?;
                 Launch {
                     cwd,
                     resumed,
                     claim,
+                    is_on_disk: true,
                     policy,
-                    config,
+                    start,
                     mcp_servers,
                 }
             }
@@ -1094,17 +1174,17 @@ impl SessionApi for LocalHost {
             .collect();
         let mut summaries = Vec::new();
         for (id, hosted) in &live {
-            if filter.cwd.as_ref().is_some_and(|cwd| *cwd != hosted.cwd) {
-                continue;
-            }
             let Ok(summary) =
                 request(&hosted.requests, id, |reply| Request::Summary { reply }).await
             else {
                 continue;
             };
+            if filter.cwd.as_ref().is_some_and(|cwd| *cwd != summary.cwd) {
+                continue;
+            }
             summaries.push(SessionSummary {
                 id: id.clone(),
-                cwd: hosted.cwd.clone(),
+                cwd: summary.cwd,
                 title: summary.title,
                 updated_at: Some(summary.updated_at),
                 state: Some(summary.state),
@@ -1139,10 +1219,10 @@ impl SessionApi for LocalHost {
     }
 
     /// A model switch is checked here, against the session's model policy,
-    /// so warming the catalog holds up no other session. The session's
-    /// later commands wait for it, since commands apply in the order they
-    /// were sent. Plugin UI input skips that line: a keystroke must never
-    /// wait for a model to resolve.
+    /// so warming the catalog holds up no other session, and so is a path, whose
+    /// disk may never answer. The session's later commands wait for it, since
+    /// commands apply in the order they were sent. Plugin UI input skips that
+    /// line: a keystroke must never wait for a model to resolve.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -1151,10 +1231,15 @@ impl SessionApi for LocalHost {
     ) -> Result<CommandAck, ApiError> {
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;
-        let _in_order = match &cmd {
-            Command::Ui { .. } => None,
-            _ => Some(hosted.sends.lock().await),
+        let in_order = async {
+            match &cmd {
+                Command::Ui { .. } => None,
+                _ => Some(hosted.sends.lock().await),
+            }
         };
+        // Looked up while it waits its turn, so the paths of many clients hold
+        // up a command behind them no longer than one does.
+        let (_in_order, path) = join(in_order, hosted.plans.look_up(&cmd)).await;
         let model = match &cmd {
             Command::Config {
                 change: ConfigChange::Model { model },
@@ -1166,6 +1251,7 @@ impl SessionApi for LocalHost {
             key,
             command: cmd,
             model,
+            path,
             local: None,
             posted: Posted::Aside,
             reply,
@@ -1300,7 +1386,7 @@ async fn blocking<T: Send + 'static>(
 /// ids a reopen gives it.
 fn fork_stored(
     source: &SessionId,
-    live: Option<(Transcript, PathBuf)>,
+    live: Option<Transcript>,
     cwd: Option<PathBuf>,
     at: Option<&Cursor>,
     claim: SessionClaim,
@@ -1308,7 +1394,8 @@ fn fork_stored(
 ) -> Result<(StoredSession, SessionClaim, PathBuf), ApiError> {
     let source_id = session_ref(source)?.id();
     let (mut base, mut messages, ran_in, measured) = match live {
-        Some((transcript, ran_in)) => {
+        Some(transcript) => {
+            let ran_in = transcript.cwd;
             let base = match transcript.kept {
                 Some(kept) => Arc::unwrap_or_clone(kept),
                 None => match StoredSession::read_only(source_id, storage) {
@@ -1529,12 +1616,22 @@ fn runnable_policy(policy: &Policy) -> Result<(), ApiError> {
     }
 }
 
-/// Refuses a mode this host cannot run, before anything is set up for it.
-fn runnable_mode(mode: Option<Mode>) -> Result<Mode, ApiError> {
-    match mode.unwrap_or(Mode::Build) {
+/// Refuses a mode this host cannot run or a client may not ask for, before
+/// anything is set up for it. `path` is what the host found of the plan file the
+/// client named.
+fn runnable_mode(mode: Mode, path: Option<Found>) -> Result<Mode, ApiError> {
+    match mode {
         Mode::Unknown(raw) => Err(unknown(Some(feature::CONFIG_MODE), &raw)),
+        Mode::Plan { path: Some(_) } => Ok(Mode::Plan {
+            path: Some(looked_up(path)?),
+        }),
         mode => Ok(mode),
     }
+}
+
+/// What the host found of a path a command names, which it looks up for each.
+fn looked_up(path: Option<Found>) -> Found {
+    path.unwrap_or_else(|| Err(internal(&UNRESOLVED_PATH)))
 }
 
 fn agent_mode(mode: &Mode) -> Result<AgentMode, ApiError> {
@@ -1616,9 +1713,16 @@ fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    #[cfg(target_os = "linux")]
+    use std::ffi::OsStr;
     use std::fs;
     use std::future::{pending, ready};
     use std::iter;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1630,15 +1734,17 @@ mod tests {
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, ExcludedTools, MessageId,
-        PermissionAnswer, PromptInput, Sequenced, SessionConfig, SessionEvent, TokenUsage,
-        ToolCall, ToolCallId, ToolStatus, UiEvent, UiSupport, WinId,
+        AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters,
+        ExcludedTools, FileContext, MessageId, PermissionAnswer, PlanFile, PromptInput, Sequenced,
+        SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId, ToolStatus,
+        UiEvent, UiSupport, WinId,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
         AgentError, ContentBlock, ModelInfo, ProviderEvent, RequestOptions, Role, StopReason,
         StreamResponse, TaskAnswer, TaskSettled, Timeouts,
     };
+    use maki_storage::plans::plans_dir;
     use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent, StoredTokenUsage};
     use maki_storage::usage::usage_scan;
     use serde_json::json;
@@ -1646,7 +1752,11 @@ mod tests {
     use test_case::test_case;
     use tokio::time;
 
+    use super::acks::ACK_CACHE_CAP;
+    use super::paths::{DISK_IS_SILENT, NOT_A_PLAN_FILE};
     use super::*;
+    use crate::asks::tests::{hang_the_disk, with_one_disk_thread};
+    use crate::asks::{DISK_LIMIT, UNREAD_FILE};
     use crate::testing::{
         Case, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, guarded_call, local_host,
     };
@@ -1654,6 +1764,9 @@ mod tests {
     const FIRST: &str = "k-1";
     const SECOND: &str = "k-2";
     const THIRD: &str = "k-3";
+    const PLAN: &str = "plan.md";
+    const KNOWN: &str = "the plan the session was stored with";
+    const DRAFT: &str = "half a thought";
     const CLIENT: &str = "host-tests";
     const REPLY: &str = "done";
     const GUARDED_CALL: &str = "toolu_guarded";
@@ -1743,6 +1856,40 @@ maki.api.register_tool({
     maki.async.await(1, function(done)
       parked = done
     end)
+  end,
+})
+"#;
+    const REFUSED_AND_KEPT: &str = "a refused fork must not be on disk";
+    /// Both are in the folder tests run in.
+    const MANIFEST: &str = "Cargo.toml";
+    const NO_FILE: &str = "src";
+    const WRITE_TOOL: &str = "write";
+    const WRITE_SRC: &str = r#"
+maki.api.register_tool({
+  name = "write",
+  description = "writes nothing",
+  schema = { type = "object", properties = { path = { type = "string" } } },
+  permission = "fs_write",
+  permission_scopes = "path",
+  mutable_path = "path",
+  audiences = { "main" },
+  handler = function()
+    return "wrote nothing"
+  end,
+})
+"#;
+    const TITLE_TOOL: &str = "title";
+    const TITLE_SRC: &str = r#"
+maki.api.register_tool({
+  name = "title",
+  description = "says how the session is called",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function(_, ctx)
+    local session = { session = ctx:session_id() }
+    local read = assert(maki.session.read(session))
+    local exported = assert(maki.session.export(session))
+    return read.title .. "\n" .. exported.title
   end,
 })
 "#;
@@ -1844,6 +1991,7 @@ maki.api.register_tool({
             requests,
             steering: Arc::clone(&steering),
             model_policy: Arc::default(),
+            plans: Plans::new(StateDir::from_path(PathBuf::new()), None),
         };
         let input = AgentInput::from_defaults(
             FIRST.into(),
@@ -1888,6 +2036,511 @@ maki.api.register_tool({
             );
             case.run(&host, cwd.path()).await;
         }
+    }
+
+    /// One that keeps its sessions as it does a tab's.
+    fn tabs_host(script: Vec<Turn>, settings: HostSettings, state: &TempDir) -> LocalHost {
+        let mut host = host(ScriptedProvider::new(script), state, settings);
+        host.params.keep = Keep::Tab;
+        LocalHost::new(host.params)
+    }
+
+    crate::every_case! {
+        #[tokio::test(start_paused = true)]
+        async fn the_api_suite_passes_on_a_tabs_host(case: Case) {
+            let state = TempDir::new().unwrap();
+            let cwd = TempDir::new().unwrap();
+            let host = tabs_host(case.script(), case.settings(), &state);
+            case.run(&host, cwd.path()).await;
+        }
+    }
+
+    /// Any subscriber may set them, and they are the session's from then on.
+    #[tokio::test]
+    async fn a_tabs_draft_and_plan_are_there_at_the_next_open() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let script = vec![Turn::Text(REPLY)];
+        let host = tabs_host(script, HostSettings::default(), &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        next_run_end(&mut subscription).await;
+        let plan = new_plan_path(&host.params.storage).unwrap();
+        let set_plan = Command::SetPlanFile {
+            path: Some(plan.clone()),
+            shown: true,
+        };
+        send(&host, &subscription, SECOND, set_plan).await;
+        let written = Command::SetDraft {
+            text: DRAFT.into(),
+            writers: Some(DraftWriters::Agent),
+        };
+        send(&host, &subscription, THIRD, written).await;
+        host.close(session.clone()).await.unwrap();
+
+        resume_id(&host, session.clone()).await;
+        let mut opened = attach(&host, &session, interactive()).await;
+        let mut view = SessionView::default();
+        while let Some(event) = opened.events.next().await {
+            view.apply(&event);
+            if matches!(event.event, SessionEvent::ReplayComplete) {
+                break;
+            }
+        }
+        assert_eq!(view.draft, DRAFT);
+        assert_eq!(view.draft_writers, Some(DraftWriters::Agent));
+        let expected = PlanFile {
+            path: plan,
+            shown: true,
+        };
+        assert_eq!(view.plan_file, Some(expected));
+        host.close(session).await.unwrap();
+    }
+
+    /// The ack was lost, and another client typed since. What it typed stays.
+    #[tokio::test]
+    async fn a_resent_draft_sets_nothing_again() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(Vec::new(), &state);
+        let (session, subscription) = subscribed(&host, &cwd).await;
+        let mut other = attach(&host, &session, interactive()).await;
+        send(&host, &subscription, FIRST, draft()).await;
+        let typed = Command::SetDraft {
+            text: DRAFT.into(),
+            writers: None,
+        };
+        send(&host, &other, SECOND, typed).await;
+        send(&host, &subscription, FIRST, draft()).await;
+        host.close(session).await.unwrap();
+
+        let told = other.events.by_ref();
+        let drafts = told.filter_map(|told| match told.event {
+            SessionEvent::Draft { text, .. } => ready(Some(text)),
+            _ => ready(None),
+        });
+        assert_eq!(drafts.collect::<Vec<_>>().await, [REPLY, DRAFT]);
+    }
+
+    /// A draft comes with every keystroke. Its ack would push out the ones that
+    /// keep a resent command from acting twice.
+    #[tokio::test]
+    async fn drafts_leave_the_acks_of_other_commands() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(Vec::new(), &state);
+        let (session, subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, cancel_all()).await;
+        for nth in 0..=ACK_CACHE_CAP {
+            send(&host, &subscription, &format!("{DRAFT}-{nth}"), draft()).await;
+        }
+        let reused = host
+            .send(&subscription.id, CommandKey(FIRST.into()), prompt())
+            .await;
+        assert!(
+            matches!(
+                reused,
+                Err(ApiError::Rejected {
+                    code: RejectCode::KeyReused,
+                    ..
+                })
+            ),
+            "{ACK_TAKEN}: {reused:?}"
+        );
+        host.close(session).await.unwrap();
+    }
+
+    fn known_plan(dir: &Path) -> PathBuf {
+        dir.join(DATA_DIR).join(PLAN)
+    }
+
+    #[cfg(unix)]
+    fn link(to: PathBuf, name: PathBuf) -> PathBuf {
+        symlink(to, &name).unwrap();
+        name
+    }
+
+    /// `None` for a path refused, else where it lands in the plans folder, or the
+    /// known plan. The folder is not there before the first plan.
+    #[test_case(|plans, _| plans.join(PLAN), Some(PLAN) ; "in_the_folder")]
+    #[test_case(|plans, _| plans.join(CHAT_DIR).join(PLAN), Some("chat/plan.md") ; "deeper")]
+    #[test_case(|plans, _| plans.join("..").join("plans").join(PLAN), Some(PLAN) ; "in_the_folder_on_a_detour")]
+    #[test_case(|plans, _| plans.join("..").join(PLAN), None ; "out_of_the_folder")]
+    #[test_case(|plans, _| plans.join(CHAT_DIR).join("../..").join(PLAN), None ; "out_of_a_folder_nobody_made")]
+    #[test_case(|plans, _| plans.with_file_name("plans-of-mine").join(PLAN), None ; "a_folder_that_starts_alike")]
+    #[test_case(|plans, _| plans.to_path_buf(), None ; "the_folder")]
+    #[test_case(|_, _| PathBuf::new(), None ; "nothing")]
+    #[test_case(|_, _| PLAN.into(), None ; "a_name")]
+    #[test_case(|_, dir| dir.join(PLAN), None ; "elsewhere")]
+    #[test_case(|_, dir| known_plan(dir), Some(KNOWN) ; "the_known_one")]
+    #[test_case(|_, dir| dir.join(DATA_DIR).join("..").join(DATA_DIR).join(PLAN), Some(KNOWN) ; "the_known_one_on_a_detour")]
+    #[test_case(|_, dir| known_plan(dir).with_file_name(FIRST), None ; "beside_the_known_one")]
+    #[cfg_attr(unix, test_case(|plans, dir| link(plans.to_path_buf(), dir.join(CHAT_DIR)).join(PLAN), Some(PLAN) ; "a_link_to_the_folder"))]
+    #[cfg_attr(unix, test_case(|plans, dir| { fs::create_dir(plans).unwrap(); link(dir.join(PLAN), plans.join(FIRST)) }, None ; "a_link_out_of_the_folder"))]
+    #[cfg_attr(unix, test_case(|plans, dir| { fs::create_dir(plans).unwrap(); link(dir.to_path_buf(), plans.join(FIRST)).join(PLAN) }, None ; "through_a_link_out_of_the_folder"))]
+    #[tokio::test]
+    async fn a_client_names_only_the_plans_of_its_host(
+        named: fn(&Path, &Path) -> PathBuf,
+        expected: Option<&str>,
+    ) {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let plans = plans_dir(&storage);
+        let known = known_plan(state.path());
+
+        let taken = Plans::new(storage, Some(known.clone()));
+        let taken = taken.check(&named(&plans, state.path())).await;
+
+        let expected = expected.map(|name| match name {
+            KNOWN => known,
+            name => plans.join(name),
+        });
+        let refused = || rejected(RejectCode::InvalidValue, NOT_A_PLAN_FILE);
+        assert_eq!(taken, expected.ok_or_else(refused));
+    }
+
+    fn rename(title: &str) -> Command {
+        Command::SetTitle {
+            title: title.into(),
+        }
+    }
+
+    fn move_to(cwd: &Path) -> Command {
+        Command::SetCwd {
+            cwd: cwd.to_path_buf(),
+        }
+    }
+
+    fn plan_in(path: &Path) -> Command {
+        Command::SetPlanFile {
+            path: Some(path.to_path_buf()),
+            shown: false,
+        }
+    }
+
+    fn planning_in(path: &Path) -> Command {
+        let path = Some(path.to_path_buf());
+        Command::Config {
+            change: ConfigChange::Mode {
+                mode: Mode::Plan { path },
+            },
+        }
+    }
+
+    /// A mount that is gone. The host serves on, what the client sent after it
+    /// waits its turn, for two such paths no longer than for one, and the paths
+    /// are refused.
+    #[test_case(move_to ; "a_folder")]
+    #[test_case(plan_in ; "a_plan_file")]
+    #[test_case(planning_in ; "a_plan_of_the_mode")]
+    fn a_path_whose_disk_never_answers_holds_up_no_session(naming: fn(&Path) -> Command) {
+        with_one_disk_thread(async move {
+            let state = TempDir::new().unwrap();
+            let cwd = TempDir::new().unwrap();
+            let host = tabs_host(Vec::new(), HostSettings::default(), &state);
+            let (session, subscription) = subscribed(&host, &cwd).await;
+            let hung = hang_the_disk().await;
+            let send = |key: &str, command| {
+                let key = CommandKey(key.into());
+                Box::pin(host.send(&subscription.id, key, command))
+            };
+
+            let mut named = [FIRST, THIRD].map(|key| send(key, naming(cwd.path())));
+            for named in &mut named {
+                assert!(futures::poll!(named).is_pending());
+            }
+            let mut later = send(SECOND, rename(REPLY));
+            assert!(futures::poll!(&mut later).is_pending());
+            let listed = host.list(live()).await.unwrap();
+            assert_eq!(listed[0].title, None, "{OVERTAKEN}");
+
+            time::advance(DISK_LIMIT * 2).await;
+            for named in &mut named {
+                assert!(futures::poll!(named).is_pending());
+            }
+            drop(hung);
+            let refused = rejected(RejectCode::InvalidValue, DISK_IS_SILENT);
+            for named in named {
+                assert_eq!(named.await, Err(refused.clone()));
+            }
+            assert_eq!(later.await, Ok(CommandAck::Accepted));
+            host.close(session).await.unwrap();
+        });
+    }
+
+    /// Its ack was lost, and somebody deleted the folder since.
+    #[tokio::test]
+    async fn a_resent_move_gets_its_first_ack() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = tabs_host(Vec::new(), HostSettings::default(), &state);
+        let (session, subscription) = subscribed(&host, &cwd).await;
+        let folder = cwd.path().join(CHAT_DIR);
+        fs::create_dir(&folder).unwrap();
+        send(&host, &subscription, FIRST, move_to(&folder)).await;
+        fs::remove_dir(&folder).unwrap();
+        send(&host, &subscription, FIRST, move_to(&folder)).await;
+        host.close(session).await.unwrap();
+    }
+
+    /// No event could name it to a client.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_folder_no_client_could_read_is_refused() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = tabs_host(Vec::new(), HostSettings::default(), &state);
+        let (session, subscription) = subscribed(&host, &cwd).await;
+        let unreadable = cwd.path().join(OsStr::from_bytes(b"\xff"));
+        fs::create_dir(&unreadable).unwrap();
+        let named = link(unreadable, cwd.path().join(CHAT_DIR));
+        let key = CommandKey(FIRST.into());
+        let refused = host.send(&subscription.id, key, move_to(&named)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ApiError::Rejected {
+                    code: RejectCode::InvalidValue,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        host.close(session).await.unwrap();
+    }
+
+    /// Nothing may take on a change that the file no longer gets.
+    #[test]
+    fn a_session_on_its_last_save_takes_no_change() {
+        with_one_disk_thread(async {
+            let state = TempDir::new().unwrap();
+            let cwd = TempDir::new().unwrap();
+            let host = tabs_host(vec![Turn::Text(REPLY)], HostSettings::default(), &state);
+            let (session, mut subscription) = subscribed(&host, &cwd).await;
+            send(&host, &subscription, FIRST, prompt()).await;
+            next_run_end(&mut subscription).await;
+            let hosted = host.live(&session).unwrap();
+            let post = |key: String, command, path| {
+                request(&hosted.requests, &session, |reply| Request::Command {
+                    by: subscription.id.clone(),
+                    key: CommandKey(key),
+                    command,
+                    model: None,
+                    path,
+                    local: None,
+                    posted: Posted::Aside,
+                    reply,
+                })
+            };
+
+            let hung = hang_the_disk().await;
+            let mut closing = Box::pin(host.close(session.clone()));
+            assert!(futures::poll!(&mut closing).is_pending());
+            let mut nth = 0;
+            while let Ok(CommandAck::Accepted) = post(nth.to_string(), draft(), None).await.unwrap()
+            {
+                nth += 1;
+            }
+            let elsewhere = state.path();
+            let found = Some(Ok(elsewhere.to_path_buf()));
+            let forget = Command::TaskForget {
+                call: ToolCallId(GUARDED_CALL.into()),
+                part: None,
+            };
+            for (key, command, path) in [
+                (SECOND, move_to(elsewhere), found),
+                (THIRD, forget, None),
+                (FOURTH, rename(DRAFT), None),
+            ] {
+                let refused = post(key.into(), command, path).await.unwrap();
+                assert_eq!(refused, Err(ended(&session)));
+            }
+            let summary = request(&hosted.requests, &session, |reply| Request::Summary {
+                reply,
+            });
+            assert_eq!(summary.await.unwrap().cwd, cwd.path());
+
+            drop(hung);
+            closing.await.unwrap();
+        });
+    }
+
+    #[test_case(StartConfig { mode: Some(Mode::Plan { path: Some(PLAN.into()) }), ..StartConfig::default() } ; "a_plan_elsewhere")]
+    #[test_case(StartConfig { mode: Some(Mode::Unknown(json!({ "type": FUTURE_MODE }))), ..StartConfig::default() } ; "a_mode_it_cannot_name")]
+    #[test_case(StartConfig { model: Some(EXCLUDED_MODEL.into()), ..StartConfig::default() } ; "a_model_it_may_not_run")]
+    #[test_case(StartConfig { thinking: Some(DRAFT.into()), ..StartConfig::default() } ; "a_level_nobody_knows")]
+    #[tokio::test]
+    async fn a_refused_fork_leaves_nothing(config: StartConfig) {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let mut source = store(&storage, state.path(), mid_call());
+        let plan = new_plan_path(&storage).unwrap();
+        fs::write(&plan, DRAFT).unwrap();
+        source.meta.plan_path = Some(plan.to_string_lossy().into_owned());
+        let claim = SessionClaim::acquire(source.id, &storage).unwrap();
+        source.save(&claim, &storage).unwrap();
+        drop(claim);
+        let host = scripted_host(Vec::new(), &state);
+        let refused = host.open(OpenSession::Fork {
+            source: SessionId(source.id.to_string()),
+            id: None,
+            cwd: None,
+            at: None,
+            policy: policy(),
+            config,
+            mcp_servers: Vec::new(),
+        });
+        assert!(refused.await.is_err());
+        let stored = StoredSession::list_all(&storage).unwrap();
+        let stored: Vec<MakiId> = stored.into_iter().map(|stored| stored.id).collect();
+        assert_eq!(stored, [source.id], "{REFUSED_AND_KEPT}");
+        let plans = fs::read_dir(plans_dir(&storage)).unwrap().count();
+        assert_eq!(plans, 1, "{REFUSED_AND_KEPT}");
+    }
+
+    /// Whoever sends a title, it goes on one row of a terminal, and the cut turns
+    /// no emoji into another one.
+    #[test_case("" ; "between_two_emoji")]
+    #[test_case("a title" ; "within_an_emoji")]
+    #[tokio::test]
+    async fn a_title_a_client_sets_is_cut_to_a_row(start: &str) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let host = scripted_host(Vec::new(), &state);
+        let (session, subscription) = subscribed(&host, &cwd).await;
+        let emoji = "👩\u{200d}💻";
+        let long = start.to_owned() + &emoji.repeat(1_000);
+        send(&host, &subscription, FIRST, rename(&long)).await;
+        let title = host.list(live()).await.unwrap().remove(0).title.unwrap();
+        assert!((200..=256).contains(&title.len()), "{}", title.len());
+        let kept = title.strip_prefix(start).unwrap();
+        assert_eq!(kept.replace(emoji, ""), "");
+        host.close(session).await.unwrap();
+    }
+
+    /// A plugin reads the title from two places before anything is saved.
+    #[tokio::test]
+    async fn a_plugin_reads_the_title_a_client_set() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let script = vec![
+            Turn::tool(GUARDED_CALL, TITLE_TOOL, json!({})),
+            Turn::Text(REPLY),
+        ];
+        let (_plugins, host) = plugin_host(TITLE_SRC, ScriptedProvider::new(script), &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, rename(KNOWN)).await;
+        send(&host, &subscription, SECOND, prompt()).await;
+        let told = events_until(&mut subscription, root_run_ended).await;
+        let mut outputs = told.iter().filter_map(|told| match &told.event {
+            SessionEvent::ToolCall { call } => call.output.as_ref(),
+            _ => None,
+        });
+        assert_eq!(outputs.next().unwrap().text, format!("{KNOWN}\n{KNOWN}"));
+        host.close(session).await.unwrap();
+    }
+
+    /// The tool goes by the folder of the process, wherever its session opened or
+    /// moved, so the user has to see that file. One nobody could read is no new
+    /// file.
+    #[test_case(Keep::Tab, MANIFEST, true ; "a_file")]
+    #[test_case(Keep::Tab, NO_FILE, false ; "a_folder_it_cannot_read")]
+    #[test_case(Keep::Headless, MANIFEST, true ; "a_file_with_no_frontend")]
+    #[tokio::test]
+    async fn an_ask_shows_the_file_its_tool_would_write(
+        keep: Keep,
+        named: &'static str,
+        is_read: bool,
+    ) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        for folder in [&cwd, &elsewhere] {
+            fs::write(folder.path().join(MANIFEST), DRAFT).unwrap();
+        }
+        let write = Turn::tool(GUARDED_CALL, WRITE_TOOL, json!({ "path": named }));
+        let provider = ScriptedProvider::new(vec![write, Turn::Text(REPLY)]);
+        let (_plugins, mut host) = plugin_host(WRITE_SRC, provider, &state);
+        host.params.keep = keep;
+        let host = LocalHost::new(host.params);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        if keep == Keep::Tab {
+            send(&host, &subscription, FIRST, move_to(elsewhere.path())).await;
+        }
+        send(&host, &subscription, SECOND, prompt()).await;
+
+        let is_ask = |told: &Sequenced| matches!(told.event, SessionEvent::Ask { .. });
+        let told = events_until(&mut subscription, is_ask).await;
+        let Some(SessionEvent::Ask {
+            ask: Ask::Permission(asked),
+            ..
+        }) = told.last().map(|told| &told.event)
+        else {
+            panic!("{NOT_ASKED}");
+        };
+        let path = env::current_dir().unwrap().join(named);
+        let shown = is_read.then(|| FileContext {
+            old_text: fs::read_to_string(&path).ok(),
+            path,
+        });
+        assert_eq!(asked.file_context, shown);
+        let why = (!is_read).then_some(UNREAD_FILE);
+        assert_eq!(asked.reason.as_deref(), why);
+        host.close(session).await.unwrap();
+    }
+
+    /// One that moved, or an older build put elsewhere. Only this session may go
+    /// on in it.
+    #[tokio::test]
+    async fn a_stored_plan_is_its_sessions_wherever_it_is() {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let mut stored = store(&storage, state.path(), mid_call());
+        let plan = known_plan(state.path());
+        stored.meta.plan_path = Some(plan.to_string_lossy().into_owned());
+        let claim = SessionClaim::acquire(stored.id, &storage).unwrap();
+        stored.save(&claim, &storage).unwrap();
+        drop(claim);
+        let host = scripted_host(Vec::new(), &state);
+        let planning = || Mode::Plan {
+            path: Some(plan.clone()),
+        };
+        let planned = || StartConfig {
+            mode: Some(planning()),
+            ..StartConfig::default()
+        };
+
+        let resumed = host
+            .open(OpenSession::Resume {
+                id: SessionId(stored.id.to_string()),
+                cwd: None,
+                policy: policy(),
+                config: planned(),
+                mcp_servers: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let subscription = attach(&host, &resumed.id, interactive()).await;
+        let set_plan = Command::SetPlanFile {
+            path: Some(plan.clone()),
+            shown: true,
+        };
+        send(&host, &subscription, FIRST, set_plan).await;
+        let change = ConfigChange::Mode { mode: planning() };
+        send(&host, &subscription, SECOND, Command::Config { change }).await;
+
+        let refused = host
+            .open(OpenSession::New {
+                id: None,
+                cwd: state.path().to_path_buf(),
+                policy: policy(),
+                config: planned(),
+                mcp_servers: Vec::new(),
+            })
+            .await;
+        let expected = rejected(RejectCode::InvalidValue, NOT_A_PLAN_FILE);
+        assert_eq!(refused, Err(expected));
+        host.close(resumed.id).await.unwrap();
     }
 
     fn policy() -> Policy {
@@ -3328,6 +3981,7 @@ maki.api.register_tool({
         let mut messages = mid_call();
         messages.push(named(ANSWERED, answer));
         let live = Transcript {
+            cwd: state.path().to_path_buf(),
             messages: messages.clone(),
             context_size: KEPT_CONTEXT,
             model: OTHER_MODEL.into(),
@@ -3335,10 +3989,8 @@ maki.api.register_tool({
         };
 
         let source = SessionId(stored.id.to_string());
-        let ran_in = state.path().to_path_buf();
         let claim = SessionClaim::fresh(&storage);
-        let (fork, ..) =
-            fork_stored(&source, Some((live, ran_in)), None, None, claim, &storage).unwrap();
+        let (fork, ..) = fork_stored(&source, Some(live), None, None, claim, &storage).unwrap();
 
         assert_eq!(fork.messages(), messages.as_slice());
         assert!(fork.tool_outputs().contains_key(GUARDED_CALL));
@@ -3397,14 +4049,12 @@ maki.api.register_tool({
         stored.set_subagents(subagents.to_vec());
         let source_claim = SessionClaim::acquire(stored.id, &storage).unwrap();
         stored.save(&source_claim, &storage).unwrap();
-        let live = is_live.then(|| {
-            let transcript = Transcript {
-                messages,
-                context_size: KEPT_CONTEXT,
-                model: OTHER_MODEL.into(),
-                kept: Some(Arc::new(stored.clone())),
-            };
-            (transcript, state.path().to_path_buf())
+        let live = is_live.then(|| Transcript {
+            cwd: state.path().to_path_buf(),
+            messages,
+            context_size: KEPT_CONTEXT,
+            model: OTHER_MODEL.into(),
+            kept: Some(Arc::new(stored.clone())),
         });
 
         let source = SessionId(stored.id.to_string());
@@ -3476,14 +4126,12 @@ maki.api.register_tool({
         stored.meta.pending_background = [GUARDED_CALL, UNTOLD_CALL, SUMMARIZED_CALL]
             .map(str::to_owned)
             .to_vec();
-        let live = is_live.then(|| {
-            let transcript = Transcript {
-                messages,
-                context_size: KEPT_CONTEXT,
-                model: OTHER_MODEL.into(),
-                kept: Some(Arc::new(stored.clone())),
-            };
-            (transcript, state.path().to_path_buf())
+        let live = is_live.then(|| Transcript {
+            cwd: state.path().to_path_buf(),
+            messages,
+            context_size: KEPT_CONTEXT,
+            model: OTHER_MODEL.into(),
+            kept: Some(Arc::new(stored.clone())),
         });
         let source_claim = SessionClaim::acquire(stored.id, &storage).unwrap();
         stored.save(&source_claim, &storage).unwrap();
@@ -3526,14 +4174,12 @@ maki.api.register_tool({
         let told_untold = messages.clone();
         messages.push(named(SECOND, answer));
         let stored = store(&storage, state.path(), messages.clone());
-        let live = is_live.then(|| {
-            let transcript = Transcript {
-                messages: if is_untold { told_untold } else { messages },
-                context_size: KEPT_CONTEXT,
-                model: OTHER_MODEL.into(),
-                kept: Some(Arc::new(stored.clone())),
-            };
-            (transcript, state.path().to_path_buf())
+        let live = is_live.then(|| Transcript {
+            cwd: state.path().to_path_buf(),
+            messages: if is_untold { told_untold } else { messages },
+            context_size: KEPT_CONTEXT,
+            model: OTHER_MODEL.into(),
+            kept: Some(Arc::new(stored.clone())),
         });
         let source = SessionId(stored.id.to_string());
 

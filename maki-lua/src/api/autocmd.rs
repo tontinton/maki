@@ -315,7 +315,8 @@ fn make_ev_table(
 ///   `"needs_input"`, and a prompt that reads the same does not. A session
 ///   stays `"working"` while a background task it waits on still runs.
 /// - `"SessionTitleChanged"`: `data.title` and `data.focused` (boolean),
-///   when the title changes (rename or auto-generation).
+///   when the title changes (rename or auto-generation). Only the TUI fires
+///   it. Elsewhere `maki.session.read` has the title a client set.
 /// - `"SessionCwdChanged"`: `data.cwd`, the session's new working
 ///   directory, when `/cd` changes it.
 /// - `"TaskStatusChanged"`: `data.id`, `data.name`, and `data.status`

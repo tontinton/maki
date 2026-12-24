@@ -9,7 +9,7 @@ use maki_protocol::{ApiError, Command, CommandAck, CommandKey, RejectCode};
 
 use super::rejected;
 
-const ACK_CACHE_CAP: usize = 1024;
+pub(super) const ACK_CACHE_CAP: usize = 1024;
 const KEY_REUSED: &str = "the key was sent before with another command";
 
 /// Holds a digest of each command, never the command, so a long prompt

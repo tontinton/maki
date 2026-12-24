@@ -16,6 +16,11 @@ fn load_words(text: &'static str) -> Vec<&'static str> {
     words
 }
 
+/// Where [`new_plan_path`] puts every plan. It may not exist yet.
+pub fn plans_dir(dir: &StateDir) -> PathBuf {
+    dir.path().join(PLANS_DIR)
+}
+
 pub fn new_plan_path(dir: &StateDir) -> Result<PathBuf, StorageError> {
     let plans_dir = dir.ensure_subdir(PLANS_DIR)?;
     for _ in 0..SLUG_RETRIES {

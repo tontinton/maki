@@ -54,8 +54,11 @@ pub struct PermissionAsk {
     pub tool: String,
     pub raw_input: Value,
     pub scopes: Vec<String>,
-    /// Why a plugin escalated the call to the user, if one did.
+    /// What the user should know before the answer: why a plugin escalated the
+    /// call, and that the host could not read the file it would change.
     pub reason: Option<String>,
+    /// `None` for a call that names no file, and for a file the host could not
+    /// read, which `reason` then says.
     pub file_context: Option<FileContext>,
     /// Where an always-answer lands, which decides the options offered.
     pub project_answers: ProjectAnswers,

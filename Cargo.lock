@@ -4194,6 +4194,7 @@ dependencies = [
  "test-case",
  "tokio",
  "tracing",
+ "unicode-segmentation",
 ]
 
 [[package]]

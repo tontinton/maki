@@ -3,7 +3,7 @@
 //! stack, so the frontend changes models and settings with commands, and
 //! never builds a provider or starts a process itself.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use super::driver::{Driver, Opening};
+use super::paths::{Plans, named_plan};
 use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, usage_log, with_plan_file,
@@ -89,8 +90,8 @@ pub struct AttachRequest {
     pub runs_from: InputId,
     pub stop: CancelToken,
     pub cwd: PathBuf,
-    /// The project the session's rounds are billed in. The frontend changes it
-    /// as its user moves on.
+    /// The project the session's rounds are billed in. The host changes it with
+    /// the session's folder, and so does the frontend as its user moves on.
     pub usage_cwd: Arc<ArcSwap<String>>,
     pub title: Option<String>,
     pub subscriber: Subscriber,
@@ -195,7 +196,8 @@ impl AttachingHost {
             .with_mirror(Arc::clone(&mirror))
             .reporting_to(EventSender::new(events.clone(), runs_from));
         let prefix = history.as_slice().to_vec();
-        let usage = usage_log(&host.params.storage, session_ref.id(), usage_cwd);
+        let (id, cell) = (session_ref.id(), Arc::clone(&usage_cwd));
+        let usage = usage_log(&host.params.storage, id, cell);
         let (runtime, events, feed) = SessionRuntime::attach(AttachedParams {
             session_id: session_ref,
             model,
@@ -222,6 +224,8 @@ impl AttachingHost {
             usage: Some(usage),
         });
         let steering = runtime.steering();
+        let start_plan = named_plan(&mode).map(Path::to_path_buf);
+        let plans = Plans::new(host.params.storage.clone(), start_plan);
         let opening = Opening {
             session: session.clone(),
             cwd: cwd.clone(),
@@ -233,6 +237,7 @@ impl AttachingHost {
             commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
             mcp: stack.mcp.clone(),
             storage: host.params.storage.clone(),
+            usage_cwd: Some(usage_cwd),
             history: prefix,
             title,
             context_window,
@@ -259,6 +264,7 @@ impl AttachingHost {
             history_cwd: None,
             requests: requests.clone(),
             model_policy: Arc::clone(&stack.model_policy),
+            plans: Arc::clone(&plans),
             sends: Arc::default(),
         };
         let info = host.session_info(session.clone(), &hosted);
@@ -274,6 +280,7 @@ impl AttachingHost {
                 requests,
                 steering,
                 model_policy: Arc::clone(&stack.model_policy),
+                plans,
             },
             events: subscription,
             feed,
@@ -419,5 +426,250 @@ async fn authenticate_mcp(mcp: McpHandle) {
             });
             info!(server = %server_name, "MCP server authenticated via OAuth");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+    use maki_agent::headless::no_prompt_slots;
+    use maki_agent::permissions::PermissionCheck;
+    use maki_agent::{AgentEvent, CancelTrigger, HistorySnapshot, PermissionsConfig};
+    use maki_config::ToolKey;
+    use maki_config::project::{self, TrustMode};
+    use maki_protocol::{
+        ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
+        ConfigChange, PromptInput, RejectCode, SessionApi, SessionEvent, SessionView,
+        SubscribeRequest, UiSupport, feature,
+    };
+    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::usage::usage_scan;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::testing::{ScriptedProvider, Turn};
+
+    const FIRST: &str = "k-1";
+    const SECOND: &str = "k-2";
+    const REPLY: &str = "done";
+    const CLIENT: &str = "attached-tests";
+    const PLAN: &str = "plan.md";
+    const WRITE: &str = "write";
+    const ELSEWHERE: &str = "elsewhere";
+    const NO_GRANT: &str = "a folder the session moved to must still ask for a write";
+    const ONCE: &str = "a round is billed once, where the session was by then";
+    const UNBILLED: &str = "the end must name what the runs spent";
+
+    struct Rig {
+        host: AttachingHost,
+        attached: Attached,
+        /// The frontend's stream, which it hands back to the host.
+        spoken: UnboundedReceiver<Envelope>,
+        permissions: Arc<PermissionManager>,
+        usage_cwd: Arc<ArcSwap<String>>,
+        teardown: CancelTrigger,
+        id: MakiId,
+        state: TempDir,
+    }
+
+    fn subscriber() -> Subscriber {
+        Subscriber {
+            attendance: Attendance::Interactive,
+            asks: AskKinds::default(),
+            ui: UiSupport::default(),
+            client: ClientInfo {
+                name: CLIENT.into(),
+                version: CLIENT.into(),
+                kind: ClientKind::Tui,
+            },
+        }
+    }
+
+    fn rig(script: Vec<Turn>) -> Rig {
+        let state = TempDir::new().unwrap();
+        let cwd = state.path().to_path_buf();
+        let permissions = Arc::new(PermissionManager::new(
+            PermissionsConfig::default(),
+            cwd.clone(),
+            project::resolve_noninteractive(&cwd, TrustMode::Session).project_config,
+            Arc::default(),
+        ));
+        let stack = AttachedStack {
+            config: AgentConfig::default(),
+            tool_output_lines: ToolOutputLines::default(),
+            permissions: Arc::clone(&permissions),
+            mcp: None,
+            timeouts: Timeouts::default(),
+            model_policy: Arc::default(),
+            host_prompt: HostPrompt::default(),
+        };
+        let storage = StateDir::from_path(cwd.clone());
+        let host = AttachingHost::new(HostParams::attached(storage), stack);
+        let id = MakiId::generate();
+        let usage_cwd = Arc::new(ArcSwap::from_pointee(cwd.to_string_lossy().into_owned()));
+        let (events, spoken) = unbounded_channel();
+        let (answer_tx, answers) = unbounded_channel();
+        let (teardown, stop) = CancelToken::new();
+        let model = ScriptedProvider::model();
+        let attached = host.attach(AttachRequest {
+            session: SessionRef::from(id),
+            config: SessionConfig {
+                model: model.spec(),
+                mode: Mode::Build,
+                thinking: None,
+                fast: false,
+                yolo: false,
+                workflow: false,
+                context_window: None,
+            },
+            model,
+            permissions: Arc::clone(&permissions),
+            connector: Some(Arc::new(ScriptedProvider::new(script))),
+            mailbox: SessionMailbox::register(id),
+            transcript: Vec::new(),
+            frame: None,
+            call_ids: CallIds::default(),
+            mirror: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            gauge: ContextGauge::restored(0),
+            events,
+            answer_tx,
+            answers,
+            prompt_slots: no_prompt_slots(),
+            runs_from: 1,
+            stop,
+            cwd,
+            usage_cwd: Arc::clone(&usage_cwd),
+            title: None,
+            subscriber: subscriber(),
+        });
+        Rig {
+            host,
+            attached,
+            spoken,
+            permissions,
+            usage_cwd,
+            teardown,
+            id,
+            state,
+        }
+    }
+
+    impl Rig {
+        async fn send(&self, key: &str, command: Command) -> Result<CommandAck, ApiError> {
+            let key = CommandKey(key.into());
+            self.attached.session.post(key, command, None).await
+        }
+    }
+
+    /// The session's rounds are billed in the folder from then on. Its
+    /// permissions stay with the one it opened in, or a client could give the
+    /// agent a folder by moving there. The end names what the runs spent.
+    #[tokio::test]
+    async fn a_tab_moves_its_session_but_not_its_grants() {
+        let rig = rig(vec![Turn::Text(REPLY)]);
+        let elsewhere = TempDir::new().unwrap();
+        let info = rig.host.api().info();
+        assert!(info.features.contains_key(feature::SET_CWD));
+        let cwd = elsewhere.path().join(".");
+        let moved = rig.send(ELSEWHERE, Command::SetCwd { cwd }).await;
+        assert_eq!(moved, Ok(CommandAck::Accepted));
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let billed_in = elsewhere.to_string_lossy();
+        assert_eq!(**rig.usage_cwd.load(), billed_in);
+        let target = elsewhere.join(PLAN);
+        let write = ToolKey::native(WRITE);
+        let asked = rig
+            .permissions
+            .check(&write, &target.to_string_lossy(), None);
+        assert!(
+            matches!(asked, PermissionCheck::NeedsPrompt { .. }),
+            "{NO_GRANT}: {asked:?}"
+        );
+
+        let input = PromptInput {
+            text: REPLY.into(),
+            images: Vec::new(),
+        };
+        rig.send(REPLY, Command::Prompt { input }).await.unwrap();
+        let Rig {
+            attached,
+            mut spoken,
+            teardown,
+            state,
+            id,
+            ..
+        } = rig;
+        let Attached {
+            mut events, feed, ..
+        } = attached;
+        tokio::spawn(async move {
+            let mut teardown = Some(teardown);
+            while let Some(envelope) = spoken.recv().await {
+                let is_last = matches!(envelope.event, AgentEvent::StreamClosed);
+                if matches!(envelope.event, AgentEvent::Done { .. }) {
+                    drop(teardown.take());
+                }
+                let _ = feed.sender(envelope.run_id).send_envelope(envelope);
+                if is_last {
+                    return;
+                }
+            }
+        });
+        let mut view = SessionView::default();
+        let mut spent = None;
+        while let Some(told) = events.events.next().await {
+            if let SessionEvent::RunEnded { spent: run, .. } = &told.event {
+                spent = Some(run.usage.clone());
+            }
+            view.apply(&told);
+        }
+        assert_eq!(view.cwd.as_deref(), Some(&*elsewhere));
+        assert_eq!(Some(view.root.totals.usage), spent, "{UNBILLED}");
+        let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
+        let rows = rows.remove(&id).unwrap();
+        let billed: Vec<&str> = rows.iter().map(|row| &*row.cwd).collect();
+        assert_eq!(billed, [billed_in], "{ONCE}");
+    }
+
+    /// The frontend is this process and may plan in any file. Another client
+    /// reaches the session too, and names only what the frontend did.
+    #[tokio::test]
+    async fn only_the_frontend_names_any_plan() {
+        let rig = rig(Vec::new());
+        let api = rig.host.api();
+        let other = SubscribeRequest {
+            session: rig.attached.session.info.id.clone(),
+            subscriber: subscriber(),
+            resume: None,
+            rebind: None,
+        };
+        let other = api.subscribe(other).await.unwrap();
+        let path = rig.state.path().join(PLAN);
+        let set = Command::SetPlanFile {
+            path: Some(path.clone()),
+            shown: true,
+        };
+        let mode = Mode::Plan { path: Some(path) };
+        let change = ConfigChange::Mode { mode };
+        let commands = [(FIRST, set), (SECOND, Command::Config { change })];
+        for (key, command) in &commands {
+            let key = CommandKey((*key).into());
+            let sent = api.send(&other.id, key, command.clone()).await;
+            let is_refused = matches!(
+                &sent,
+                Err(ApiError::Rejected {
+                    code: RejectCode::InvalidValue,
+                    ..
+                })
+            );
+            assert!(is_refused, "{command:?}: {sent:?}");
+        }
+        for (key, command) in commands {
+            let own = rig.send(&format!("own-{key}"), command.clone()).await;
+            assert_eq!(own, Ok(CommandAck::Accepted));
+            let key = CommandKey(key.into());
+            let sent = api.send(&other.id, key, command).await;
+            assert_eq!(sent, Ok(CommandAck::Accepted));
+        }
     }
 }

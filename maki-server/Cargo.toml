@@ -25,6 +25,7 @@ serde_json = { workspace = true }
 tempfile = { workspace = true, optional = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
 maki-protocol = { workspace = true, features = ["testing"] }

@@ -282,7 +282,7 @@ async fn unhosted_snapshot(lua: &Lua, id: MakiId) -> Result<JsonValue, String> {
 ///   context_window,    -- nil for a stored session
 ///   cost,              -- nil for a stored session
 ///   queue = { count }, -- nil under headless drivers and for a stored session
-///   title,             -- nil under headless drivers
+///   title,
 /// }
 /// ```
 ///

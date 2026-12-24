@@ -3,6 +3,7 @@
 //! writer of the session's view, queue and asks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::env;
 use std::future::{Future, pending};
 use std::iter;
 use std::mem;
@@ -13,8 +14,9 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use futures::FutureExt;
-use maki_agent::agent::live_snapshot;
+use maki_agent::agent::{live_snapshot, retitle_live};
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
@@ -28,32 +30,34 @@ use maki_protocol::{
     ConfigChange, Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin,
     PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode,
     ResumePoint, RunCause, RunId, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals,
-    SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo,
-    ToolStatus, feature,
+    SessionView, SteerKind, Subagent, Subscriber, Subscription, SubscriptionId, ToolCall,
+    ToolCallId, ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
-use maki_storage::sessions::{SAVE_FAILED, StoredThinking};
+use maki_storage::sessions::{SAVE_FAILED, StoredThinking, normalize_title};
 use maki_storage::{StateDir, paths};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{self, AbortHandle};
 use tokio::time;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::acks::{Acks, digest};
 use super::log::{EventLog, Gone};
+use super::paths::Found;
 use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
-    TrustGate, agent_mode, chat_options, cut_at, ended, internal, mint, not_subscribed,
-    parse_thinking, rejected, unknown, unsupported, with_plan_file,
+    TrustGate, agent_mode, chat_options, cut_at, ended, internal, looked_up, mint, not_subscribed,
+    parse_thinking, rejected, runnable_mode, session_ref, unknown, unsupported, with_plan_file,
 };
 use crate::asks::{
     AskKind, AskRouter, Audience, RaisedQuestion, Waiter, allowed_once, answers, file_context,
 };
 use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
-use crate::persist::{Recorder, StorageWriter};
+use crate::persist::{Leaving, Recorder, StorageWriter};
 use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
@@ -65,6 +69,12 @@ const ITEM_TAKEN: &str = "the run in flight already took the item";
 const BEFORE_NOT_QUEUED: &str = "the item to move before is not queued";
 const CALL_NOT_RUNNING: &str = "no call of the session runs under this id";
 const SUBAGENT_NOT_RUNNING: &str = "no subagent of the session runs under this id";
+const TASK_RUNNING: &str = "the task still runs";
+/// A title is drawn on one row, wherever it goes.
+const MAX_TITLE_BYTES: usize = 256;
+const BLANK_TITLE: &str = "a title needs something to show";
+const PLAN_MODE_LEADS: &str = "in plan mode the plan file is the one the mode names";
+const REASON_SEPARATOR: &str = "; ";
 const NO_CONFIG: &str = "the session announced no config";
 const NEVER_STARTED: &str = "the session ended before this work started";
 const UNRUNNABLE_WORK: &str = "this host cannot run the queued work";
@@ -100,6 +110,9 @@ pub(super) struct Opening {
     pub(super) mcp: Option<McpHandle>,
     /// Where plan files start.
     pub(super) storage: StateDir,
+    /// The project the session's rounds are billed in, which moves with its
+    /// folder. `None` for a session that stays in the folder it opened in.
+    pub(super) usage_cwd: Option<Arc<ArcSwap<String>>>,
     pub(super) history: Vec<Message>,
     pub(super) title: Option<String>,
     /// The window it runs with.
@@ -258,6 +271,8 @@ pub(super) struct Driver {
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
     storage: StateDir,
+    /// See [`Opening::usage_cwd`].
+    usage_cwd: Option<Arc<ArcSwap<String>>>,
     project_answers: ProjectAnswers,
     router: AskRouter,
     /// How the folder's trust ask ended, in this session or another.
@@ -269,6 +284,9 @@ pub(super) struct Driver {
     requests_ended: bool,
     registration: Registration,
     acks: Acks,
+    /// The acks of drafts, which come with every keystroke and would push out
+    /// those of prompts.
+    draft_acks: Acks,
     dispatched: Option<Dispatch>,
     /// Who asked for each rewind the agent has yet to take, oldest first,
     /// so its cut or its miss names the client that asked.
@@ -342,6 +360,13 @@ struct Queuing {
     held: bool,
 }
 
+/// What a command names, resolved by the host before the command got here.
+struct Resolved {
+    /// Of a `ConfigChange::Model`.
+    model: Option<Model>,
+    path: Option<Found>,
+}
+
 struct PermissionRequest {
     id: String,
     tool: String,
@@ -371,6 +396,7 @@ impl Driver {
             commands,
             mcp,
             storage,
+            usage_cwd,
             history,
             title,
             context_window,
@@ -423,6 +449,9 @@ impl Driver {
         }
         if let Some(title) = title {
             log.publish(None, None, SessionEvent::Title { title });
+        }
+        for event in recorder.told_at_open() {
+            log.publish(None, None, event);
         }
         let (settled, pricing) = match carried {
             Some(Carried {
@@ -478,6 +507,7 @@ impl Driver {
             mcp,
             btws: Btws::default(),
             storage,
+            usage_cwd,
             project_answers,
             trust_settled: trust.as_ref().map(|gate| gate.settled.clone()),
             recorder,
@@ -487,6 +517,7 @@ impl Driver {
             requests_ended: false,
             registration,
             acks: Acks::default(),
+            draft_acks: Acks::default(),
             dispatched: None,
             rewinds: VecDeque::new(),
             inboxes: HashMap::new(),
@@ -505,6 +536,7 @@ impl Driver {
         {
             driver.raise(ask, None, None, admitted);
         }
+        driver.recorder.opened(&driver.log.view);
         driver
     }
 
@@ -588,14 +620,16 @@ impl Driver {
         self.finalize();
     }
 
-    /// Stores what is left, seals the recorder and lets go of the claim, so the
-    /// session can open again as soon as it ended. The host's last live session
-    /// shuts the writer down too, with its last try at every write still owed.
-    /// A session that ends without its last write is named on stderr, since a
-    /// host draws no screen and its process may exit right after.
+    /// Stores what is left and lets go of the recorder, and so of the claim if
+    /// nobody else has a clone. Then the session can open again as soon as it
+    /// ended. The host's last live session shuts the writer down too, with its
+    /// last try at every write still owed. A session that ends without its last
+    /// write is named on stderr, since a host draws no screen and its process may
+    /// exit right after.
     fn save_last(&mut self) -> Finish {
-        self.recorder.finish(&self.log.view, self.root_running());
-        let id = self.recorder.take().map(|(_, claim)| claim.id());
+        let recorder = mem::take(&mut self.recorder);
+        recorder.finish(&self.log.view, self.root_running(), Leaving::default());
+        let id = recorder.session().map(|session| session.id);
         let writer = self.writer.take();
         Box::pin(async move {
             if let Some(writer) = writer {
@@ -994,7 +1028,17 @@ impl Driver {
             (Some(at), None) => {
                 tasks.remove(at);
             }
-            (None, Some(task)) => tasks.push(task),
+            (None, Some(task)) => {
+                // They answer to their plugin from now on, and are stored so.
+                let moved_along = view.subagents.values().filter(|subagent| {
+                    subagent.origin.parent_tool_call == *id
+                        || subagent.parent_call.as_ref() == Some(id)
+                });
+                for subagent in moved_along {
+                    self.recorder.keep_subagent(subagent, view);
+                }
+                tasks.push(task);
+            }
             (None, None) => {}
         }
         self.log
@@ -1416,6 +1460,7 @@ impl Driver {
                 key,
                 command,
                 model,
+                path,
                 local,
                 posted,
                 reply,
@@ -1433,7 +1478,8 @@ impl Driver {
                 let acked = if posted != Posted::Offered && self.log.client(&by).is_none() {
                     Err(not_subscribed(&by))
                 } else {
-                    self.command(by, key, command, model, Queuing { local, held })
+                    let found = Resolved { model, path };
+                    self.command(by, key, command, found, Queuing { local, held })
                 };
                 let _ = reply.send(acked);
                 if posted != Posted::Aside {
@@ -1456,6 +1502,7 @@ impl Driver {
             }
             Request::Summary { reply } => {
                 let _ = reply.send(LiveSummary {
+                    cwd: self.cwd.clone(),
                     title: self.log.view.title.clone(),
                     state: self.log.view.state(),
                     needs_input: self.router.needs_input(),
@@ -1601,28 +1648,33 @@ impl Driver {
         }
     }
 
-    /// `model` is what a `ConfigChange::Model` names, resolved by the host
-    /// before the command got here.
+    /// A resend gets its first ack, whatever the disk says of its path by now.
     fn command(
         &mut self,
         by: SubscriptionId,
         key: CommandKey,
         command: Command,
-        model: Option<Model>,
+        found: Resolved,
         queued: Queuing,
     ) -> Result<CommandAck, ApiError> {
         // Plugin UI input is no retried intent, so keystrokes never take the
         // slots a prompt's ack needs.
-        let sent = (!matches!(command, Command::Ui { .. })).then(|| digest(&command));
-        if let Some(sent) = sent
-            && let Some(resent) = self.acks.resend(&key, sent)
-        {
-            return resent;
+        if matches!(command, Command::Ui { .. }) {
+            return self.act(&by, &key, command, found, queued);
         }
-        let ack = self.act(&by, &key, command, model, queued)?;
-        if let Some(sent) = sent {
-            self.acks.keep(key, sent, ack.clone());
+        let sent = digest(&command);
+        let is_draft = matches!(command, Command::SetDraft { .. });
+        for acks in [&self.acks, &self.draft_acks] {
+            if let Some(resent) = acks.resend(&key, sent) {
+                return resent;
+            }
         }
+        let ack = self.act(&by, &key, command, found, queued)?;
+        let acks = match is_draft {
+            true => &mut self.draft_acks,
+            false => &mut self.acks,
+        };
+        acks.keep(key, sent, ack.clone());
         Ok(ack)
     }
 
@@ -1631,7 +1683,7 @@ impl Driver {
         by: &SubscriptionId,
         key: &CommandKey,
         command: Command,
-        model: Option<Model>,
+        Resolved { model, path }: Resolved,
         queued: Queuing,
     ) -> Result<CommandAck, ApiError> {
         match command {
@@ -1667,19 +1719,20 @@ impl Driver {
                 self.dispatch();
                 Ok(CommandAck::Accepted)
             }
-            Command::Config { change } => self.configure(change, model, by),
+            Command::Config { change } => self.configure(change, model, path, by),
             Command::SetDraft { text, writers } => {
-                let draft = SessionEvent::Draft { text, writers };
-                self.log.publish(None, Some(by.clone()), draft);
-                Ok(CommandAck::Accepted)
+                self.set(SessionEvent::Draft { text, writers }, by)
             }
-            Command::SetTitle { .. } => Err(unsupported(feature::SET_TITLE)),
-            Command::SetCwd { .. } => Err(unsupported(feature::SET_CWD)),
-            Command::SetPlanFile { .. } => Err(unsupported(feature::SET_PLAN_FILE)),
+            Command::SetTitle { title } => self.set_title(&title, by),
+            Command::SetCwd { .. } => self.set_cwd(path, by),
+            Command::SetPlanFile { path: named, shown } => {
+                let path = named.map(|_| looked_up(path)).transpose()?;
+                self.set_plan_file(path, shown, by)
+            }
             Command::Rewind { to } => self.rewind(&to, by),
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
-            Command::TaskForget { .. } => Err(unsupported(feature::TASK_FORGET)),
+            Command::TaskForget { call, part } => self.forget_task(call, part, by),
             Command::HoldWakes { .. } => Err(unsupported(feature::HOLD_WAKES)),
             Command::SubagentSend { child, input } => self.send_to_subagent(&child, input, by),
             Command::Btw { id, question } => self.ask_btw(id, question, by),
@@ -1969,6 +2022,92 @@ impl Driver {
                 .any(|cause| runs(cause, item))
     }
 
+    /// A session on its way to the disk for the last time takes nothing any more,
+    /// so no client is told of what is not stored.
+    fn takes_changes(&self) -> Result<(), ApiError> {
+        match self.lifecycle {
+            Lifecycle::Saving(_) | Lifecycle::Saved => Err(ended(&self.session)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Tells every client what `by` set.
+    fn set(&mut self, event: SessionEvent, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
+        self.takes_changes()?;
+        self.log.publish(None, Some(by.clone()), event);
+        Ok(CommandAck::Accepted)
+    }
+
+    fn set_title(&mut self, title: &str, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
+        self.takes_changes()?;
+        let title = cut_to_row(&normalize_title(title));
+        if title.is_empty() {
+            return Err(rejected(RejectCode::InvalidValue, BLANK_TITLE));
+        }
+        self.recorder.set_title(title.clone());
+        if let Ok(session) = session_ref(&self.session) {
+            retitle_live(session.id(), title.clone());
+        }
+        self.set(SessionEvent::Title { title }, by)
+    }
+
+    /// The process stays where it is, and so does the root of the session's
+    /// permissions, or a client could give the agent a folder by moving there.
+    fn set_cwd(&mut self, cwd: Option<Found>, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
+        let usage_cwd = self
+            .usage_cwd
+            .as_ref()
+            .ok_or_else(|| unsupported(feature::SET_CWD))?;
+        self.takes_changes()?;
+        let cwd = looked_up(cwd)?;
+        let stored = cwd.to_string_lossy().into_owned();
+        usage_cwd.store(Arc::new(stored.clone()));
+        self.recorder.set_cwd(stored);
+        self.cwd.clone_from(&cwd);
+        self.set(SessionEvent::Cwd { cwd }, by)
+    }
+
+    fn set_plan_file(
+        &mut self,
+        path: Option<PathBuf>,
+        shown: bool,
+        by: &SubscriptionId,
+    ) -> Result<CommandAck, ApiError> {
+        let config = self.log.view.config.as_ref();
+        if let Some(Mode::Plan { path: leads }) = config.map(|config| &config.mode)
+            && *leads != path
+        {
+            return Err(rejected(RejectCode::InvalidValue, PLAN_MODE_LEADS));
+        }
+        let shown = shown && path.is_some();
+        self.set(SessionEvent::PlanFile { path, shown }, by)
+    }
+
+    /// A task of an earlier process is only in the recorder. One nobody knows, or
+    /// that is forgotten already, is as gone as the sender wants it.
+    fn forget_task(
+        &mut self,
+        call: ToolCallId,
+        part: Option<String>,
+        by: &SubscriptionId,
+    ) -> Result<CommandAck, ApiError> {
+        self.takes_changes()?;
+        let view = &self.log.view;
+        if still_runs(view, &call, part.as_deref()) {
+            return Err(rejected(RejectCode::StillRunning, TASK_RUNNING));
+        }
+        let is_told = view.is_forgotten(&call, part.as_deref());
+        let mut is_known = has_task(view, &call, part.as_deref());
+        if part.is_none() {
+            is_known |= self.recorder.forget(&call.0);
+            self.projection.forget(&call.0);
+        }
+        if is_told || !is_known {
+            return Ok(CommandAck::Accepted);
+        }
+        self.set(SessionEvent::TaskForgotten { call, part }, by)
+    }
+
     /// Every change reaches the runtime before the host announces it, and
     /// background work reads the chat's thinking and fast from the seed, so
     /// a change made while idle holds for the next wake too.
@@ -1976,6 +2115,7 @@ impl Driver {
         &mut self,
         change: ConfigChange,
         model: Option<Model>,
+        path: Option<Found>,
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
@@ -2000,6 +2140,7 @@ impl Driver {
                 config.model = spec;
             }
             ConfigChange::Mode { mode } => {
+                let mode = runnable_mode(mode, path)?;
                 let mode = with_plan_file(mode, &self.storage)?;
                 runtime.switch_mode(agent_mode(&mode)?);
                 config.mode = mode;
@@ -2012,6 +2153,7 @@ impl Driver {
             ConfigChange::Thinking { thinking } => {
                 let picked = thinking.as_deref().map(parse_thinking).transpose()?;
                 is_picked = picked.is_some();
+                self.recorder.pick_thinking(is_picked);
                 defaults.thinking = picked.or_else(|| self.configured?.thinking_for(&config.model));
                 config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
             }
@@ -2032,7 +2174,6 @@ impl Driver {
         runtime.set_chat_opts(chat_options(&defaults));
         self.defaults = defaults;
         self.is_thinking_picked = is_picked;
-        self.recorder.pick_thinking(is_picked);
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Config { config });
         Ok(CommandAck::Accepted)
@@ -2184,6 +2325,7 @@ impl Driver {
             .unwrap_or_default();
         Transcript {
             messages,
+            cwd: self.cwd.clone(),
             context_size: self
                 .log
                 .view
@@ -2305,14 +2447,21 @@ impl Driver {
             .and_then(|thread| thread.calls.get(&call))
             .and_then(|state| state.call.raw_input.clone())
             .unwrap_or_default();
-        let file_context =
-            file_context(&request.tool, &raw_input, &self.cwd, self.home.as_deref()).await;
+        // Tools go by the folder of the process, whatever the session's is.
+        let cwd = env::current_dir().unwrap_or_else(|_| self.cwd.clone());
+        let home = self.home.as_deref();
+        let read = file_context(&request.tool, &raw_input, &cwd, home).await;
+        let (file_context, unread) = match read {
+            Ok(context) => (context, None),
+            Err(why) => (None, Some(why.to_owned())),
+        };
+        let reason: Vec<String> = unread.into_iter().chain(request.reason).collect();
         let ask = Ask::Permission(Box::new(PermissionAsk {
             tool_call: call.clone(),
             tool: request.tool,
             raw_input,
             scopes: request.scopes,
-            reason: request.reason,
+            reason: (!reason.is_empty()).then(|| reason.join(REASON_SEPARATOR)),
             file_context,
             project_answers: self.project_answers.clone(),
         }));
@@ -2413,6 +2562,49 @@ async fn finished(lifecycle: &mut Lifecycle) -> thread::Result<()> {
     }
 }
 
+/// `title` up to [`MAX_TITLE_BYTES`], cut between two characters as a reader
+/// sees them, since half of a joined emoji is another one.
+fn cut_to_row(title: &str) -> String {
+    let ends = title.grapheme_indices(true).map(|(at, _)| at);
+    let ends = ends.chain([title.len()]);
+    let end = ends.take_while(|end| *end <= MAX_TITLE_BYTES).last();
+    normalize_title(&title[..end.unwrap_or_default()])
+}
+
+/// Whether the task of `call`, or one `part` of it, is at work, or a plugin keeps
+/// it open.
+fn still_runs(view: &SessionView, call: &ToolCallId, part: Option<&str>) -> bool {
+    let is_open = |status: &ToolStatus| matches!(status, ToolStatus::Pending | ToolStatus::Running);
+    let at_work = view.root.calls.get(call).map(|state| &state.call);
+    let at_work = at_work.filter(|call| call.backgrounded || is_open(&call.status));
+    match part {
+        Some(part) => at_work.is_some_and(|call| {
+            let mut parts = call.parts.iter();
+            parts.any(|listed| listed.id == part && is_open(&listed.status))
+        }),
+        None => {
+            let mut opened = tasks_of(view, call);
+            at_work.is_some() || opened.any(|subagent| subagent.ended.is_none())
+        }
+    }
+}
+
+/// Whether the fold has the task, or the `part` of it.
+fn has_task(view: &SessionView, call: &ToolCallId, part: Option<&str>) -> bool {
+    let state = view.root.calls.get(call);
+    match part {
+        Some(part) => {
+            state.is_some_and(|state| state.call.parts.iter().any(|listed| listed.id == part))
+        }
+        None => state.is_some() || tasks_of(view, call).next().is_some(),
+    }
+}
+
+fn tasks_of<'a>(view: &'a SessionView, call: &'a ToolCallId) -> impl Iterator<Item = &'a Subagent> {
+    let subagents = view.subagents.values();
+    subagents.filter(move |subagent| subagent.origin.parent_tool_call == *call)
+}
+
 /// Whether `event` only streams a piece of what a later one says whole.
 fn is_piece(event: &AgentEvent) -> bool {
     matches!(
@@ -2475,6 +2667,7 @@ fn background_task(call: &ToolCall) -> Option<BackgroundTask> {
 #[cfg(test)]
 mod tests {
     use maki_agent::{AgentMode, RunOrigin};
+    use maki_protocol::{Seq, Sequenced, ToolPart};
     use test_case::test_case;
 
     use super::*;
@@ -2484,6 +2677,9 @@ mod tests {
     const SENDER: &str = "s-1";
     const OTHER_SENDER: &str = "s-2";
     const PLAN: &str = "plan.md";
+    const CALL: &str = "toolu_batch";
+    const PART: &str = "1";
+    const DONE_PART: &str = "2";
 
     fn started(origin: RunOrigin) -> AgentEvent {
         AgentEvent::RunStarted { origin }
@@ -2517,6 +2713,61 @@ mod tests {
             by: None,
         };
         assert_eq!(dispatch.opened_by(&event, None, root_running), opens);
+    }
+
+    /// A moved call with a part that is done and one that `ends` with it.
+    fn batch(ends: bool) -> SessionView {
+        let part = |id: &str, status: ToolStatus| ToolPart {
+            id: id.into(),
+            name: id.into(),
+            tool: id.into(),
+            status,
+        };
+        let status = match ends {
+            true => ToolStatus::Done,
+            false => ToolStatus::Running,
+        };
+        let call = ToolCall {
+            id: ToolCallId(CALL.into()),
+            tool: CALL.into(),
+            status: ToolStatus::Done,
+            summary: None,
+            raw_input: None,
+            annotation: None,
+            allowed_by: None,
+            written_path: None,
+            backgrounded: !ends,
+            parts: vec![part(DONE_PART, ToolStatus::Done), part(PART, status)],
+            output: None,
+            header: None,
+            duration_ms: None,
+            moved_at: Some(0),
+            ended_at: None,
+        };
+        let mut view = SessionView::default();
+        view.apply(&Sequenced {
+            seq: Seq(1),
+            origin: None,
+            by: None,
+            event: SessionEvent::ToolCall { call },
+        });
+        view
+    }
+
+    #[test_case(false, None, (true, true) ; "a_call_with_a_part_at_work")]
+    #[test_case(false, Some(PART), (true, true) ; "the_part_at_work")]
+    #[test_case(false, Some(DONE_PART), (false, true) ; "a_part_that_is_done_meanwhile")]
+    #[test_case(false, Some(ITEM), (false, false) ; "a_part_it_never_had")]
+    #[test_case(true, None, (false, true) ; "a_call_that_ended")]
+    #[test_case(true, Some(PART), (false, true) ; "the_last_part_of_one_that_ended")]
+    fn a_part_of_a_call_is_forgotten_by_itself(
+        ends: bool,
+        part: Option<&str>,
+        expected: (bool, bool),
+    ) {
+        let (view, call) = (batch(ends), ToolCallId(CALL.into()));
+        let asked = (still_runs(&view, &call, part), has_task(&view, &call, part));
+        assert_eq!(asked, expected);
     }
 
     fn join_key(by: &str, mode: AgentMode, source: InputSource) -> JoinKey {

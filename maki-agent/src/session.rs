@@ -369,11 +369,12 @@ mod tests {
 
     use super::*;
     use crate::agent::testing::sync_builder;
-    use crate::agent::{live_header, live_history};
+    use crate::agent::{live_header, live_history, retitle_live};
 
     const CWD: &str = "/project";
     const MODEL_SPEC: &str = "anthropic/claude-test";
     const PROMPT: &str = "fix the login bug";
+    const SET_TITLE: &str = "a title a client set";
     const WRAPPED_PROMPT: &str = "Memories: the login uses OAuth.\n\nfix the login bug";
     const OBSERVATION: &str = "build failed";
     const TITLE: &str = "a title the user set";
@@ -682,6 +683,11 @@ mod tests {
             finished.title,
             generate_title(&[Message::user(PROMPT.into())])
         );
+
+        retitle_live(id, SET_TITLE.into());
+        let turn = track.turn(MODEL_SPEC.into(), &input(AgentMode::Build));
+        drop(turn);
+        assert_eq!(live_header(id).unwrap().title, SET_TITLE);
 
         drop(track);
         assert!(live_header(id).is_none());
