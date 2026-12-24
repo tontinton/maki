@@ -706,6 +706,19 @@ impl SessionMailbox {
         }
     }
 
+    /// A rewind left nothing of the chat, not even the summary that knew of a call
+    /// it no longer names. So no answer is owed any more. What a plugin says on its
+    /// own answers no call, and stays.
+    pub fn forget_every_call(&self) {
+        self.change(|state| {
+            state.outstanding.clear();
+            state.delivering.clear();
+            state
+                .pending
+                .retain(|queued| queued.notice.answers.is_none());
+        });
+    }
+
     /// Queues the answers again that a rewind to `kept` takes with `cut`. They
     /// come ahead of what is queued, and wake nobody: the user rewound to say
     /// something. Call it before anyone hears of the cut, so whoever stores the
@@ -1483,6 +1496,30 @@ mod tests {
 
         assert_eq!(mailbox.unsettled(), ids);
         assert_eq!(mailbox.drain().len(), ids.len());
+    }
+
+    /// Running, queued, answered in part or taken by a run: the next chat hears of
+    /// none. What a plugin says on its own is no answer.
+    #[test]
+    fn forgetting_every_call_leaves_only_what_answers_none() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        for id in [TASK_ID, OTHER_TASK_ID, KEPT_TASK_ID] {
+            mailbox.track(id);
+        }
+        mailbox.settle(KEPT_TASK_ID, result(true));
+        mailbox.drain();
+        mailbox.report_part(TASK_ID, result(true).unwrap());
+        mailbox.settle(OTHER_TASK_ID, result(true));
+        SessionMailbox::notify(id, QUIET_NOTICE.into(), None, false).unwrap();
+
+        mailbox.forget_every_call();
+        mailbox.settle(TASK_ID, result(true));
+
+        assert!(mailbox.claim_wake().is_empty(), "{WAKE_LEFT}");
+        assert!(mailbox.owed(&[]).is_empty());
+        let left = mailbox.drain();
+        assert_eq!(left.iter().map(text).collect::<Vec<_>>(), [QUIET_NOTICE]);
     }
 
     #[test]

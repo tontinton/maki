@@ -28,7 +28,7 @@ use maki_agent::{
 };
 use maki_protocol::{
     CommittedMessage, DraftWriters, Mode, QueueItem, QueueItemId, QueuedWork, SessionConfig,
-    SessionEvent, SessionView, Subagent, ToolCallId, ToolStatus,
+    SessionEvent, SessionId, SessionView, Subagent, ToolCallId, ToolStatus,
 };
 use maki_providers::{Message, Model, Role, TokenUsage, add_cost, model_cost};
 use maki_storage::sessions::{
@@ -242,13 +242,18 @@ fn running(told: &SessionView, cut: &HashSet<String>) -> Vec<String> {
             continue;
         }
         running.extend(owners.cloned());
-        if let Some(thread) = told.children.get(child) {
-            running.extend(thread.calls.keys().map(|call| call.0.clone()));
-            let said = thread.transcript.iter();
-            running.extend(said.flat_map(|committed| tool_use_ids(&committed.message)));
-        }
+        running.extend(calls_of(told, child));
     }
     running
+}
+
+/// The calls the subagent `child` made, as far as its thread names them.
+fn calls_of(told: &SessionView, child: &SessionId) -> impl Iterator<Item = String> {
+    told.children.get(child).into_iter().flat_map(|thread| {
+        let said = thread.transcript.iter();
+        let calls = thread.calls.keys().map(|call| call.0.clone());
+        calls.chain(said.flat_map(|committed| tool_use_ids(&committed.message)))
+    })
 }
 
 /// What was spent on each model that has no price yet.
@@ -698,16 +703,19 @@ impl Record {
         let calls = |committed: &CommittedMessage| tool_use_ids(&committed.message);
         let kept_calls = kept.iter().flat_map(calls);
         self.cut.extend(gone.iter().flat_map(calls));
-        let nested: Vec<String> = told
-            .subagents
-            .values()
-            .filter(|subagent| {
-                let under = subagent.parent_call.as_ref();
-                under.is_some_and(|call| self.cut.contains(&call.0))
-            })
-            .map(|subagent| subagent.origin.parent_tool_call.0.clone())
-            .collect();
-        self.cut.extend(nested);
+        if through.is_none() {
+            // No summary is left that knew of a call it does not name. One an
+            // earlier process moved is only known by its receipt or its answer.
+            let answered = gone.iter().filter_map(|gone| gone.message.answered());
+            let owed = self.session.meta.pending_background.iter().cloned();
+            self.cut
+                .extend(told.root.calls.keys().map(|call| call.0.clone()));
+            self.cut
+                .extend(answered.map(|settled| settled.task.clone()));
+            self.cut.extend(owed);
+            self.outlived.clear();
+        }
+        self.cut_what_ran_under(told);
 
         let named = |message: &Message, id: &str| message.message_id.as_deref() == Some(id);
         let messages = Arc::clone(self.session.shared_messages());
@@ -725,6 +733,22 @@ impl Record {
         session.truncate_messages(kept.len());
         remove_calls(session, &self.cut, roots);
         self.unborn |= self.keep == Keep::Headless && !session_has_content(&self.session);
+    }
+
+    /// A subagent of a cut call goes too, and so does what its own calls opened.
+    fn cut_what_ran_under(&mut self, told: &SessionView) {
+        let mut before = 0;
+        while self.cut.len() > before {
+            before = self.cut.len();
+            for (child, subagent) in &told.subagents {
+                let id = &subagent.origin.parent_tool_call.0;
+                let under = subagent.parent_call.as_ref().map(|call| call.0.as_str());
+                if self.is_cut(id, under) {
+                    self.cut.insert(id.clone());
+                    self.cut.extend(calls_of(told, child));
+                }
+            }
+        }
     }
 
     fn is_cut(&self, id: &str, under: Option<&str>) -> bool {
@@ -1644,6 +1668,18 @@ mod tests {
         }))
     }
 
+    fn moved_call(id: &str) -> AgentEvent {
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            backgrounded: true,
+            ..ToolDoneEvent::new(
+                id.into(),
+                Arc::from(TOOL),
+                ToolOutput::Plain(OUTPUT.into()),
+                false,
+            )
+        }))
+    }
+
     fn done() -> AgentEvent {
         AgentEvent::Done {
             usage: TokenUsage::default(),
@@ -2015,15 +2051,7 @@ mod tests {
         let mut rig = rig(Keep::Tab);
         rig.prompt(PROMPT);
         rig.push(calling(TASK_CALL));
-        rig.say(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            backgrounded: true,
-            ..ToolDoneEvent::new(
-                TASK_CALL.into(),
-                Arc::from(TOOL),
-                ToolOutput::Plain(OUTPUT.into()),
-                false,
-            )
-        })));
+        rig.say(moved_call(TASK_CALL));
         let task = match work {
             AtWork::Subagent => Some(subagent(TASK_CALL, None, Some(HELPER))),
             AtWork::InBatch => {
@@ -2888,6 +2916,129 @@ mod tests {
             "{NOT_A_REWIND}: {windows:?}"
         );
         assert!(!windows.is_empty(), "{NOT_A_REWIND}");
+    }
+
+    /// When the host hears of a summary and of the rewinds to nothing after it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Emptied {
+        /// The summary is stored by then.
+        Later,
+        /// The work ended in between.
+        AfterTheWork,
+        /// All at once, since the rewinds were asked for as it compacted.
+        AtOnce,
+    }
+
+    /// The summary names none of the calls it took, and with it gone nobody knows
+    /// of them. Only the session a plugin runs beside the chat stays.
+    #[test_case(Emptied::Later, 1 ; "after_the_summary")]
+    #[test_case(Emptied::AfterTheWork, 1 ; "after_the_work")]
+    #[test_case(Emptied::AtOnce, 1 ; "beside_the_summary")]
+    #[test_case(Emptied::AtOnce, 2 ; "twice_beside_the_summary")]
+    #[tokio::test(start_paused = true)]
+    async fn a_rewind_to_nothing_cuts_what_only_a_summary_knew(emptied: Emptied, rewinds: usize) {
+        const DEEP_CALL: &str = "toolu_deep_inner";
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        for moved in [CALL, TASK_CALL] {
+            rig.push(calling(moved));
+            rig.push(result_of(moved));
+            rig.say(moved_call(moved));
+            rig.mailbox.track(moved);
+        }
+        let nested = subagent(NESTED_TASK, Some(TASK_CALL), Some(HELPER));
+        let deep = subagent(RUNNING_TASK, Some(INNER_CALL), Some(HELPER));
+        let beside = subagent(OTHER_TASK, None, Some(HELPER));
+        let work = [
+            (&deep, DEEP_CALL),
+            (&nested, INNER_CALL),
+            (&beside, RUNNING_CALL),
+        ];
+        for (task, inner) in work {
+            rig.tell(tool_done(inner), Some(task));
+        }
+        rig.settle().await;
+        let finish = |rig: &mut Rig| {
+            for (task, inner) in work {
+                work_as(rig, task, inner);
+            }
+            for moved in [CALL, TASK_CALL] {
+                rig.say(AgentEvent::MovedCallEnded {
+                    id: moved.into(),
+                    end: TaskEnd::Finished,
+                    done: None,
+                });
+            }
+        };
+
+        rig.cutting = emptied == Emptied::AtOnce;
+        rig.summarize(TITLE);
+        if emptied == Emptied::AfterTheWork {
+            finish(&mut rig);
+        }
+        rig.settle().await;
+        rig.cutting = true;
+        let gauge = &mut ContextGauge::restored(CONTEXT);
+        for _ in 0..rewinds {
+            assert!(rig.history.rewind(None, gauge));
+        }
+        rig.hear();
+        rig.cutting = false;
+        if emptied != Emptied::AfterTheWork {
+            finish(&mut rig);
+        }
+        rig.prompt(SECOND_PROMPT);
+        rig.answered();
+
+        let stored = rig.stored().await;
+        assert_eq!(texts(&stored), [SECOND_PROMPT]);
+        assert_eq!(subagent_ids(&stored), [OTHER_TASK], "{CUT_CAME_BACK}");
+        let transcripts: Vec<&String> = stored.subagent_messages().keys().collect();
+        assert_eq!(transcripts, [OTHER_TASK], "{CUT_CAME_BACK}");
+        assert_eq!(sorted_outputs(&stored), [RUNNING_CALL], "{CUT_CAME_BACK}");
+        assert!(stored.meta.pending_background.is_empty(), "{CUT_CAME_BACK}");
+        let spent = stored.usage_by_spec()[&format!("{PROVIDER}/{HELPER}")];
+        assert_eq!(spent.input, 3 * INPUT_TOKENS, "{ONE_BILL}");
+    }
+
+    /// Only what is owed, or the notice that it is lost, names a call the last
+    /// process moved and a summary took.
+    #[test_case(false ; "still_owed")]
+    #[test_case(true ; "told_it_is_lost")]
+    #[tokio::test(start_paused = true)]
+    async fn a_rewind_to_nothing_cuts_a_call_of_the_last_process(is_told: bool) {
+        let mut stored = stored_as_a_tab();
+        let tasks = [TASK_CALL, OTHER_TASK].map(|id| StoredSubagent {
+            tool_use_id: id.into(),
+            name: HELPER.into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: Some(Arc::from(HELPER)),
+            parent_call: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        });
+        stored.set_subagents(tasks.to_vec());
+        stored.meta.pending_background = vec![TASK_CALL.into()];
+        let mut rig = reopened(Keep::Headless, stored);
+        rig.start();
+        if is_told {
+            for notice in rig.mailbox.drain() {
+                rig.push(notice);
+            }
+        }
+        rig.answered();
+        rig.end();
+
+        rig.rewind(None);
+        rig.prompt(SECOND_PROMPT);
+        rig.answered();
+
+        let stored = rig.stored().await;
+        assert_eq!(subagent_ids(&stored), [OTHER_TASK], "{CUT_CAME_BACK}");
+        assert!(stored.meta.pending_background.is_empty(), "{CUT_CAME_BACK}");
     }
 
     /// The model waits again for an answer the rewind took. Another cut can be on

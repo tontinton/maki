@@ -1805,6 +1805,11 @@ a tab.
   cuts without its receipt goes back to the mailbox. It wakes nobody, and the next run reads it
   again. A fork that leaves turns out drops all of that too, but tells its model that such an
   answer is lost.
+- **A rewind to nothing** cuts every call of the chat and what runs under it, also those a
+  summary took and no message names. No result of them is owed or starts a run any more. One
+  that keeps the summary keeps them, since the model knows of them from there. The job of a
+  cut call runs on until it ends or a client stops it, and `Background` lists it until then.
+  What a plugin runs beside the chat stays, and so does a notice that answers no call.
 - **A result on its way** to the model stays owed in the file until the transcript has it, so
   a crash in between tells the model that it was lost.
 - **A write cut short** by a crash keeps its whole records and loses the meta behind them.

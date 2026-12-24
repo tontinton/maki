@@ -1698,7 +1698,11 @@ impl Keeper {
         let before = Arc::clone(&history.snapshot().messages);
         let (kept, cut) = before.split_at(keep);
         if matches!(self, Self::Tracked(_)) {
-            mailbox.forget_calls(cut);
+            if kept.is_empty() {
+                mailbox.forget_every_call();
+            } else {
+                mailbox.forget_calls(cut);
+            }
         }
         mailbox.put_back(kept, cut);
         match self {
@@ -3102,6 +3106,37 @@ mod tests {
             missed |= matches!(envelope.event, AgentEvent::RewindMissed);
         }
         assert!(missed, "{REWIND_NOT_MISSED}");
+    }
+
+    /// The model knows of a call from its summary for as long as that stays, and
+    /// an empty chat waits for nothing.
+    #[test_case(Some(REWIND_THROUGH), &[TASK_ID] ; "to_the_summary")]
+    #[test_case(None, &[] ; "to_nothing")]
+    #[tokio::test]
+    async fn a_rewind_forgets_a_summarized_call_only_with_its_summary(
+        through: Option<&str>,
+        owed: &[&str],
+    ) {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        let (events, _heard) = unbounded_channel();
+        let events = EventSender::new(events, RUN_ID);
+        let summary = Message {
+            message_id: Some(REWIND_THROUGH.into()),
+            ..Message::user(LAYER_SUMMARY.into())
+        };
+        let resumed = Resumed {
+            history: vec![summary, Message::user(PROMPT.into())],
+            ..Resumed::fresh()
+        };
+        let track = SessionTrack::open(resumed, SessionSpend::default(), events, CWD);
+        let mut keeper = Keeper::Tracked(Box::new(track));
+        mailbox.track(TASK_ID);
+
+        assert!(keeper.rewind(through, &mailbox));
+
+        assert_eq!(mailbox.unsettled(), owed);
+        settle_waking(&mailbox);
+        assert_eq!(mailbox.claim_wake().len(), owed.len());
     }
 
     /// Each prompt leaves its message in the transcript, so each compaction

@@ -26,7 +26,7 @@
 //!   clock stands still while the writer is at a file, so a write takes no time
 //!   and one that began before now is done.
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
-//!   a rewind cut.
+//!   a rewind cut, and one to nothing cuts them all, also those of a summary.
 //! - A tab's prompt is in the transcript or in the queue, once.
 //!
 //! What a session closed in peace leaves is all its host told and what it spent
@@ -785,8 +785,10 @@ struct Past {
     marks: Vec<Mark>,
     /// When each rewind was asked for that did not cut yet.
     rewinds: VecDeque<Instant>,
-    /// The calls a rewind cut.
+    /// The calls a rewind cut. One to nothing cuts every call of the chat.
     cut: HashSet<String>,
+    /// The calls the last process moved and left without an answer.
+    owed: Vec<String>,
     /// Every subagent by its call or its session.
     tasks: HashMap<String, Told>,
     /// What nothing reached at some compaction or rewind since the open, so the
@@ -1220,6 +1222,12 @@ impl World {
             for flushed in flushed.state() {
                 self.past.forgotten.extend(flushed.drain());
             }
+            // Nothing is left that knows of a call, whatever a summary took before.
+            let past = &mut self.past;
+            let named = past.transcripts.iter().flatten().flat_map(tool_use_ids);
+            let told = self.view.root.calls.keys().map(|call| call.0.clone());
+            past.cut
+                .extend(named.chain(told).chain(past.owed.iter().cloned()));
         }
         self.past.cut.extend(calls(gone));
         at_work.retain(|id| !self.past.cut.contains(id));
@@ -1958,6 +1966,7 @@ impl World {
                 self.past.transcripts.push(loaded.messages().to_vec());
                 self.past.spent.push(loaded.usage_by_spec().clone());
                 self.past.model = Some(loaded.model.clone());
+                self.past.owed.clone_from(&loaded.meta.pending_background);
                 for (id, transcript) in loaded.subagent_messages() {
                     let kept = transcript.to_vec();
                     HANDED.with_borrow_mut(|handed| handed.insert(id.clone(), kept));
@@ -2310,6 +2319,7 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Tab, &[Prompt, Turns(30), BlockDisk, Reload] ; "a_reload_of_a_session_its_file_has")]
 #[test_case(Keep::Tab, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), Reload] ; "a_reload_of_a_session_with_no_file")]
 #[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, Reload] ; "a_reload_of_a_session_ahead_of_its_file")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Task])), Turns(8), Cancel, Answer(Reply::Text), Turns(14), Compact, Prompt, Rewind(4)] ; "a_rewind_to_nothing_past_a_summary_on_its_way")]
 fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
     if let Err(why) = play(keep, steps) {
         panic!("{why}\n{}", traced());

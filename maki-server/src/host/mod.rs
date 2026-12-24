@@ -4376,6 +4376,66 @@ maki.api.register_tool({
         assert_eq!(cut.keep_through, None);
     }
 
+    /// A summary took the call, and a rewind the summary. The job runs on, as that
+    /// of any call a rewind cut, so clients still list it and can stop it. How it
+    /// ended is nothing to the next prompt.
+    #[tokio::test]
+    async fn a_rewind_to_nothing_leaves_a_summarized_job_to_the_clients_alone() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Turn::tool(PARKED_CALL, PARK_TOOL, json!({})),
+            Turn::Text(REPLY),
+            Turn::Text(REPLY),
+            Turn::Text(REPLY),
+        ]);
+        let (_plugins, host) = plugin_host(PARK_SRC, provider, &state);
+        let (_, mut subscription) = detached(&host, &cwd).await;
+        let mut view = SessionView::default();
+        let mut hear = |events: Vec<Sequenced>| {
+            events.iter().for_each(|event| view.apply(event));
+            view.clone()
+        };
+        send(&host, &subscription, FIRST, prompt()).await;
+        hear(events_until(&mut subscription, root_run_ended).await);
+        let compact = Command::Compact { instructions: None };
+        send(&host, &subscription, SECOND, compact).await;
+        let summarized = hear(events_until(&mut subscription, root_run_ended).await);
+
+        let to = Cursor {
+            message: summarized.root.transcript[0].id.clone(),
+            side: CursorSide::Before,
+        };
+        send(&host, &subscription, THIRD, Command::Rewind { to }).await;
+        let is_cut = |event: &Sequenced| matches!(event.event, SessionEvent::HistoryReset { .. });
+        let emptied = hear(events_until(&mut subscription, is_cut).await);
+        let parked = ToolCallId(PARKED_CALL.into());
+        assert!(emptied.root.transcript.is_empty());
+        assert!(emptied.root.calls[&parked].call.backgrounded);
+        assert_eq!(emptied.background.len(), 1);
+
+        let stop = Command::Cancel {
+            target: CancelTarget::Tool {
+                call: parked.clone(),
+            },
+        };
+        send(&host, &subscription, FOURTH, stop).await;
+        let is_over = |event: &Sequenced| matches!(&event.event, SessionEvent::Background { tasks } if tasks.is_empty());
+        let stopped = hear(events_until(&mut subscription, is_over).await);
+        assert_eq!(
+            stopped.root.calls[&parked].call.status,
+            ToolStatus::Cancelled
+        );
+
+        send(&host, &subscription, FIFTH, prompt()).await;
+        let answered = hear(events_until(&mut subscription, root_run_ended).await);
+        let said = answered.root.transcript.iter();
+        let said: Vec<&str> = said
+            .filter_map(|told| told.message.first_text_content())
+            .collect();
+        assert_eq!(said, [REPLY, REPLY]);
+    }
+
     /// A rewind to nothing takes a stored session off disk once every
     /// client was told of the cut, whoever wrote the file: this host after
     /// a turn, or storage for a session loaded and rewound before any.
