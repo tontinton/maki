@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
 use reqwest::{Client, Request, RequestBuilder};
@@ -16,6 +16,7 @@ use crate::model::{Model, ModelFamily};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::Timeouts;
 use crate::providers::aperture::GEMINI_PATH_PREFIX;
+use crate::providers::codec::{BodyHook, PathHook, RequestCtx, SseHook};
 use crate::providers::openai_compat::assistant_response;
 use crate::spec::{
     ApertureRoute, AuthDoc, Build, CatalogDoc, GeneratedDocs, LoginConfig, Native, ProviderSpec,
@@ -116,6 +117,12 @@ pub struct Google {
     /// Where a codec caller sends requests when its auth carries no origin.
     /// Kept out of the auth cell, because an origin there outranks the user's.
     fallback_base_url: Option<String>,
+    /// The plugin's wire: the final body, the endpoint path, and every SSE
+    /// `data:` payload pass through these when present. Core knows nothing
+    /// about what a hook does with them.
+    build_body: Option<Arc<dyn BodyHook>>,
+    build_path: Option<Arc<dyn PathHook>>,
+    sse_transform: Option<Arc<dyn SseHook>>,
 }
 
 impl Google {
@@ -132,6 +139,9 @@ impl Google {
             stream_timeout: timeouts.stream,
             resolved_base_url,
             fallback_base_url: None,
+            build_body: None,
+            build_path: None,
+            sse_transform: None,
         })
     }
 
@@ -146,11 +156,26 @@ impl Google {
             stream_timeout: timeouts.stream,
             resolved_base_url: None,
             fallback_base_url: None,
+            build_body: None,
+            build_path: None,
+            sse_transform: None,
         }
     }
 
     pub(crate) fn with_fallback_base_url(mut self, base_url: Option<String>) -> Self {
         self.fallback_base_url = base_url;
+        self
+    }
+
+    pub(crate) fn with_hooks(
+        mut self,
+        build_body: Option<Arc<dyn BodyHook>>,
+        build_path: Option<Arc<dyn PathHook>>,
+        sse_transform: Option<Arc<dyn SseHook>>,
+    ) -> Self {
+        self.build_body = build_body;
+        self.build_path = build_path;
+        self.sse_transform = sse_transform;
         self
     }
 
@@ -222,11 +247,24 @@ impl Google {
         system: &str,
         tools: &Value,
         event_tx: &UnboundedSender<ProviderEvent>,
-        thinking: ThinkingConfig,
+        opts: RequestOptions,
     ) -> Result<StreamResponse, AgentError> {
         let top_p = self.auth.lock().unwrap().top_p;
-        let body = self.build_body(model, messages, system, tools, thinking, top_p);
-        let url = self.stream_url(&model.id);
+        let mut body = self.build_body(model, messages, system, tools, opts.thinking, top_p);
+        // `discovered` stays unset: only the openai codecs read it, and the
+        // plugin slug this codec borrows is not known here.
+        let ctx = RequestCtx {
+            model,
+            opts,
+            discovered: None,
+        };
+        if let Some(hook) = &self.build_body {
+            body = hook.call(body, &ctx).await?;
+        }
+        let url = match &self.build_path {
+            Some(hook) => format!("{}{}", self.base_url(), hook.call(&ctx).await?),
+            None => self.stream_url(&model.id),
+        };
         let json_body = serde_json::to_vec(&body)?;
 
         let request = self.finish(
@@ -236,7 +274,25 @@ impl Google {
                 .body(json_body),
         )?;
 
-        ok_sse(&self.client, request, self.stream_timeout, |body| {
+        let sse_transform = self.sse_transform.clone();
+        ok_sse(&self.client, request, self.stream_timeout, move |body| {
+            let body: SseBody = match sse_transform {
+                Some(hook) => Box::pin(body.then(move |event| {
+                    let hook = Arc::clone(&hook);
+                    async move {
+                        match event {
+                            Ok(mut event) => {
+                                if let Some(data) = event.data.take() {
+                                    event.data = Some(hook.call(data).await?);
+                                }
+                                Ok(event)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    }
+                })),
+                None => body,
+            };
             parse_sse(body, event_tx)
         })
         .await
@@ -254,7 +310,7 @@ impl Provider for Google {
         opts: RequestOptions,
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(self.do_stream(model, messages, system, tools, event_tx, opts.thinking))
+        Box::pin(self.do_stream(model, messages, system, tools, event_tx, opts))
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {

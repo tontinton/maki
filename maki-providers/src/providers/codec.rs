@@ -416,6 +416,10 @@ pub struct CodecOptions {
     pub session_id: SessionCarrier,
     /// Read only by the responses codec, which registration enforces.
     pub replay_reasoning: bool,
+    /// Replace the endpoint path a streaming request goes to.
+    pub build_path: Option<Arc<dyn PathHook>>,
+    /// Rewrite every SSE `data:` payload before parsing.
+    pub sse_transform: Option<Arc<dyn SseHook>>,
     pub build_body: Option<Arc<dyn BodyHook>>,
 }
 
@@ -433,6 +437,8 @@ impl CodecOptions {
             openai: OpenAiWire::default(),
             session_id: SessionCarrier::default(),
             replay_reasoning: false,
+            build_path: None,
+            sse_transform: None,
             build_body: None,
         }
     }
@@ -456,6 +462,19 @@ pub trait BodyHook: Send + Sync {
         body: Value,
         ctx: &RequestCtx<'_>,
     ) -> BoxFuture<'a, Result<Value, AgentError>>;
+}
+
+/// Applied to a request's path: the codec appends it to the origin instead of
+/// its own endpoint path. The hook answers a path beginning with `/`.
+pub trait PathHook: Send + Sync {
+    fn call<'a>(&'a self, ctx: &RequestCtx<'_>) -> BoxFuture<'a, Result<String, AgentError>>;
+}
+
+/// Applied to one SSE `data:` payload before the codec parses it. A payload the
+/// codec cannot parse afterwards drops the event, like an unparseable line from
+/// the wire.
+pub trait SseHook: Send + Sync {
+    fn call(&self, data: String) -> BoxFuture<'static, Result<String, AgentError>>;
 }
 
 /// Where a declaration's wire options become the compat layer's, so
@@ -503,7 +522,12 @@ pub fn build(
         }),
         Protocol::Google => Box::new(
             super::google::Google::with_auth(auth, timeouts)
-                .with_fallback_base_url(fallback_base_url(&options)),
+                .with_fallback_base_url(fallback_base_url(&options))
+                .with_hooks(
+                    options.build_body,
+                    options.build_path,
+                    options.sse_transform,
+                ),
         ),
     }
 }

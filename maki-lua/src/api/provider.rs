@@ -56,6 +56,8 @@ const SIDE_CALL_HOOK_TIMEOUT: Duration = Duration::from_secs(300);
 const AUTH: &str = "auth";
 const LIST_MODELS: &str = "list_models";
 const BUILD_BODY: &str = "build_body";
+const BUILD_PATH: &str = "build_path";
+const TRANSFORM_SSE: &str = "transform_sse";
 const MAP_ERROR: &str = "map_error";
 const FETCH_USAGE: &str = "fetch_usage";
 const LOGIN: &str = "login";
@@ -71,6 +73,7 @@ const NO_ORIGIN: &str = "the provider has no origin to resolve a path against";
 
 const BODY_FIELD: &str = "body";
 const MODEL_FIELD: &str = "model";
+const DATA_FIELD: &str = "data";
 const STATUS_FIELD: &str = "status";
 const MESSAGE_FIELD: &str = "message";
 
@@ -88,6 +91,8 @@ pub enum HookSlot {
     Auth,
     ListModels,
     BuildBody,
+    BuildPath,
+    TransformSse,
     MapError,
     FetchUsage,
     Login,
@@ -131,10 +136,12 @@ impl SlotSpec {
 impl HookSlot {
     /// Every slot, so the Lua entry names live in exactly one table: the one
     /// [`Self::spec`] holds.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Auth,
         Self::ListModels,
         Self::BuildBody,
+        Self::BuildPath,
+        Self::TransformSse,
         Self::MapError,
         Self::FetchUsage,
         Self::Login,
@@ -149,6 +156,15 @@ impl HookSlot {
                 positional: &[BODY_FIELD, MODEL_FIELD],
                 refines: Some(BODY_FIELD),
                 ..SlotSpec::plain(BUILD_BODY)
+            },
+            Self::BuildPath => SlotSpec {
+                positional: &[MODEL_FIELD],
+                ..SlotSpec::plain(BUILD_PATH)
+            },
+            Self::TransformSse => SlotSpec {
+                positional: &[DATA_FIELD],
+                refines: Some(DATA_FIELD),
+                ..SlotSpec::plain(TRANSFORM_SSE)
             },
             Self::MapError => SlotSpec {
                 positional: &[STATUS_FIELD, MESSAGE_FIELD],
@@ -829,6 +845,13 @@ pub fn fetch_provider_usage<'a>(
 ///           worked out earlier. Only `codec = "openai-responses"` accepts
 ///           it, and only a provider that takes plaintext reasoning back
 ///           should set it. Defaults to `false`.
+///   `build_path` (function) `function(ctx, model)` returning the endpoint
+///            path a streaming request goes to, beginning with `/`, instead of
+///            the codec's own. Only `codec = "google"` accepts it.
+///   `transform_sse` (function) `function(ctx, data)` returning one SSE
+///            `data:` payload, before the codec parses it, so a provider that
+///            wraps the stream can unwrap it. Returning an unparseable payload
+///            drops the event. Only `codec = "google"` accepts it.
 ///   `models` (table) Static model rows, read once at registration. They
 ///            describe models and add to the runtime list. See
 ///            [model rows](/docs/providers/#model-rows).
@@ -854,7 +877,10 @@ pub fn fetch_provider_usage<'a>(
 ///            nothing.
 ///   `build_body` (function) `function(ctx, body, model, opts)` returning
 ///            the body to send. `opts.thinking` is the rendered effort level,
-///            nil when thinking is off. `openai` codecs only.
+///            nil when thinking is off. `openai` codecs get it after their own
+///            body build; `codec = "google"` gets it after its own, so a
+///            plugin can restate the whole wire. The anthropic codec refuses
+///            it.
 ///   `map_error` (function) `function(ctx, status, message)` returning
 ///            `{ status = ..., message = ... }`, or nil to keep the error.
 ///            Retryability follows the returned status.
@@ -930,6 +956,8 @@ fn register(
                 auth: hook(&keys, HookSlot::Auth, Some(HOOK_TIMEOUT)),
                 list_models: hook(&keys, HookSlot::ListModels, Some(SIDE_CALL_HOOK_TIMEOUT)),
                 build_body: hook(&keys, HookSlot::BuildBody, Some(REQUEST_HOOK_TIMEOUT)),
+                build_path: hook(&keys, HookSlot::BuildPath, Some(REQUEST_HOOK_TIMEOUT)),
+                transform_sse: hook(&keys, HookSlot::TransformSse, Some(REQUEST_HOOK_TIMEOUT)),
                 map_error: hook(&keys, HookSlot::MapError, Some(REQUEST_HOOK_TIMEOUT)),
                 fetch_usage: hook(&keys, HookSlot::FetchUsage, Some(SIDE_CALL_HOOK_TIMEOUT)),
                 login: hook(&keys, HookSlot::Login, None),
@@ -1671,6 +1699,8 @@ mod tests {
     #[test_case(r#"codec = "openai", openai = { headers = { Host = "evil.example" } }"#, TRANSPORT_HEADER ; "transport_header")]
     #[test_case(r#"codec = "openai", openai = { headers = { ["bad header"] = "x" } }"#, BAD_HEADER ; "bad_header_name")]
     #[test_case(r#"build_body = "not a function""#, BUILD_BODY ; "hook_that_is_not_a_function")]
+    #[test_case(r#"build_path = "not a function""#, BUILD_PATH ; "build_path_hook_that_is_not_a_function")]
+    #[test_case(r#"transform_sse = "not a function""#, TRANSFORM_SSE ; "transform_sse_hook_that_is_not_a_function")]
     #[test_case("resolve_auth = function() end", RETIRED_AUTH_ENTRY ; "an_auth_entry_under_its_retired_name")]
     fn an_invalid_declaration_is_refused_where_the_plugin_can_be_named(
         fields: &str,

@@ -31,7 +31,7 @@ use crate::{
 };
 
 use super::catalog;
-use super::codec::{self, BodyHook, CodecOptions, RequestCtx};
+use super::codec::{self, BodyHook, CodecOptions, PathHook, RequestCtx, SseHook};
 pub use super::codec::{EffortField, OpenAiWire, SessionCarrier, ThinkingWire};
 use super::{
     KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, UNAUTHORIZED_STATUS, grant_refused,
@@ -40,6 +40,8 @@ use super::{
 mod spec;
 
 const BUILD_BODY_OPTION: &str = "build_body hook";
+const BUILD_PATH_OPTION: &str = "build_path hook";
+const TRANSFORM_SSE_OPTION: &str = "transform_sse hook";
 const SYSTEM_PREFIX_OPTION: &str = "system_prefix";
 const OPENAI_OPTION: &str = "openai";
 const SESSION_ID_OPTION: &str = "session_id";
@@ -64,6 +66,8 @@ pub struct ProviderHooks {
     pub auth: Option<Arc<dyn Hook<AuthPurpose, PluginAuth>>>,
     pub list_models: Option<Arc<dyn Hook<(), Vec<ModelInfo>>>>,
     pub build_body: Option<Arc<dyn Hook<BodyInput, Value>>>,
+    pub build_path: Option<Arc<dyn Hook<PathInput, String>>>,
+    pub transform_sse: Option<Arc<dyn Hook<SseInput, String>>>,
     pub map_error: Option<Arc<dyn Hook<ApiError, Option<ApiError>>>>,
     pub fetch_usage: Option<Arc<dyn Hook<(), Option<ProviderUsage>>>>,
     pub login: Option<Arc<dyn Hook<(), ()>>>,
@@ -95,6 +99,18 @@ pub struct BodyInput {
     /// model, absent when discovery said nothing about it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_info: Option<Value>,
+}
+
+/// What the `build_path` hook sees: the model the request is for.
+#[derive(Serialize)]
+pub struct PathInput {
+    pub model: String,
+}
+
+/// What the `transform_sse` hook sees: one `data:` payload from the stream.
+#[derive(Serialize)]
+pub struct SseInput {
+    pub data: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -399,16 +415,31 @@ impl Target {
     }
 }
 
-/// Only the openai codecs thread a body hook through [`codec::build`].
+/// The codecs that thread a body hook through [`codec::build`]. The google
+/// codec applies it after its own body build, so a hook can restate the whole
+/// wire — a wrapped dialect owns its shape in the plugin that speaks it.
 ///
 /// An exhaustive match rather than a list of the ones that work, so a new
 /// codec breaks this line and someone has to answer for it. An option a codec
 /// cannot honour is a registration error, never a no-op.
 fn honours_build_body(target: Target) -> bool {
     match target {
-        Target::Codec(Protocol::Openai | Protocol::OpenaiResponses) => true,
-        Target::Codec(Protocol::Anthropic | Protocol::Google) | Target::Base(_) => false,
+        Target::Codec(Protocol::Openai | Protocol::OpenaiResponses | Protocol::Google) => true,
+        Target::Codec(Protocol::Anthropic) | Target::Base(_) => false,
     }
+}
+
+/// The endpoint path a streaming request goes to. Only the google codec reads
+/// it, the one codec with a wrapped dialect that needs a different endpoint
+/// shape entirely.
+fn honours_build_path(target: Target) -> bool {
+    matches!(target, Target::Codec(Protocol::Google))
+}
+
+/// Each SSE `data:` payload before parsing, so a plugin can unwrap the
+/// envelope its `build_body` wrapped the request in.
+fn honours_transform_sse(target: Target) -> bool {
+    matches!(target, Target::Codec(Protocol::Google))
 }
 
 /// The `openai` table is the chat codec's own vocabulary. The responses codec
@@ -742,6 +773,12 @@ fn target_of(decl: &ProviderDecl, hooks: &ProviderHooks) -> Result<Target, Regis
     };
     if hooks.build_body.is_some() && !honours_build_body(target) {
         return Err(unsupported(BUILD_BODY_OPTION));
+    }
+    if hooks.build_path.is_some() && !honours_build_path(target) {
+        return Err(unsupported(BUILD_PATH_OPTION));
+    }
+    if hooks.transform_sse.is_some() && !honours_transform_sse(target) {
+        return Err(unsupported(TRANSFORM_SSE_OPTION));
     }
     if decl.system_prefix.is_some() && !honours_system_prefix(target) {
         return Err(unsupported(SYSTEM_PREFIX_OPTION));
@@ -1216,6 +1253,25 @@ impl BodyHook for BodyAdapter {
     }
 }
 
+struct PathAdapter(Arc<dyn Hook<PathInput, String>>);
+
+impl PathHook for PathAdapter {
+    fn call<'a>(&'a self, ctx: &RequestCtx<'_>) -> BoxFuture<'a, Result<String, AgentError>> {
+        self.0.call(PathInput {
+            model: ctx.model.id.clone(),
+        })
+    }
+}
+
+struct SseAdapter(Arc<dyn Hook<SseInput, String>>);
+
+impl SseHook for SseAdapter {
+    fn call(&self, data: String) -> BoxFuture<'static, Result<String, AgentError>> {
+        let hook = Arc::clone(&self.0);
+        Box::pin(async move { hook.call(SseInput { data }).await })
+    }
+}
+
 struct PluginProvider {
     entry: Arc<PluginEntry>,
     /// Cloned out of the auth state at `create`, so rotation shares the index
@@ -1485,6 +1541,16 @@ fn codec_options(entry: &PluginEntry, protocol: Protocol) -> CodecOptions {
             .build_body
             .clone()
             .map(|hook| Arc::new(BodyAdapter(hook)) as Arc<dyn BodyHook>),
+        build_path: entry
+            .hooks
+            .build_path
+            .clone()
+            .map(|hook| Arc::new(PathAdapter(hook)) as Arc<dyn PathHook>),
+        sse_transform: entry
+            .hooks
+            .transform_sse
+            .clone()
+            .map(|hook| Arc::new(SseAdapter(hook)) as Arc<dyn SseHook>),
         ..CodecOptions::new(protocol, decl.slug.clone())
     }
 }
@@ -2244,6 +2310,8 @@ mod tests {
         const SLUG: &str = "sync-plugin";
         let mut reg = registration(SLUG);
         reg.hooks = ProviderHooks {
+            build_path: None,
+            transform_sse: None,
             auth: Some(Arc::new(PanicHook)),
             list_models: Some(Arc::new(PanicHook)),
             build_body: Some(Arc::new(PanicHook)),
@@ -3309,6 +3377,16 @@ mod tests {
         let mut reg = registration("replay-reasoning-plugin");
         reg.decl.codec = Some(Protocol::OpenaiResponses);
         reg.decl.replay_reasoning = true;
+        register_loaded(reg).unwrap();
+    }
+
+    #[test]
+    fn wire_hooks_register_on_the_google_codec() {
+        let mut reg = registration("wire-hooks-plugin");
+        reg.decl.codec = Some(Protocol::Google);
+        reg.hooks.build_body = Some(Arc::new(PanicHook));
+        reg.hooks.build_path = Some(Arc::new(PanicHook));
+        reg.hooks.transform_sse = Some(Arc::new(PanicHook));
         register_loaded(reg).unwrap();
     }
 
