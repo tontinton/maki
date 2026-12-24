@@ -1,0 +1,17 @@
+---
+source: maki-ui/src/components/trust_form.rs
+expression: "draw(&mut form, WIDTH, height).backend()"
+---
+"╭ Folder Trust ────────────────────────────────────────────────────────╮"
+"│  Maki can load shared project configuration from /srv/work/shop.     │"
+"│  This project ships .maki/init.lua, .maki/mcp.toml and               │"
+"│  .maki/hooks.toml, which can change the environment, start           │"
+"│  processes, and run Lua code.                                        │"
+"│                                                                      │"
+"│  Learn more: https://maki.sh/docs/folder-trust/                      │"
+"│                                                                      │"
+"│    Trust this folder: load its shared config now and on every later  │"
+"│    start                                                             │"
+"│  > Not now: stay restricted this run, ask again next start           │"
+"│    Never: remember the no and stop asking                            │"
+"╰──────────────────────── t/y Trust n Not now ↑/↓ Select Enter Confirm ╯"

@@ -1,0 +1,15 @@
+---
+source: maki-ui/src/components/question_form.rs
+expression: terminal.backend()
+---
+"╭ Question ────────────────────────────────────────────────╮"
+"│ Q1 ✓ │ Features ✓ │ Review                               │"
+"│                                                          │"
+"│ Review your answers:                                     │"
+"│                                                          │"
+"│ 1. Which framework?                                      │"
+"│    → axum                                                │"
+"│───────────────────────────────────────────────────────── │"
+"│ 2. Which features?                                       │"
+"│    → auth                                                │"
+"╰────── Enter submit Shift+Tab back Esc dismiss Alt+Q hide ╯"

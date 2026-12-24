@@ -4,6 +4,8 @@ pub(crate) mod code_view;
 pub mod command;
 pub(crate) mod file_picker;
 pub(crate) mod form;
+#[cfg(test)]
+pub(crate) mod form_window;
 pub(crate) mod help_modal;
 pub mod input;
 pub mod keybindings;
@@ -19,6 +21,10 @@ pub(crate) mod permission_prompt;
 pub(crate) mod permissions_picker;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
+// The remote tab is the first to open these two forms. Until then only their
+// tests build them.
+#[cfg(test)]
+pub(crate) mod question_form;
 pub mod queue_panel;
 pub(crate) mod rewind_picker;
 pub(crate) mod scrollbar;
@@ -29,6 +35,8 @@ pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
 pub(crate) mod tool_display;
+#[cfg(test)]
+pub(crate) mod trust_form;
 pub(crate) mod usage_modal;
 
 use std::sync::Arc;
@@ -47,6 +55,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::OpenSession;
 
@@ -75,7 +84,7 @@ pub(crate) fn painted_width(spans: &[Span]) -> usize {
         .sum()
 }
 
-/// Lays {text} out as a field line after {prefix}, the char at {cursor_byte}
+/// Lays {text} out as a field line after {prefix}, the grapheme at {cursor_byte}
 /// in {caret_style} and what follows it in {tail_style}. A caret on a control
 /// char or at the end is painted as a space, the only thing that shows.
 pub(crate) fn field_line(
@@ -86,14 +95,18 @@ pub(crate) fn field_line(
     tail_style: Style,
 ) -> (Line<'static>, Caret) {
     let (before, rest) = text.split_at(cursor_byte);
-    let mut chars = rest.chars();
-    let caret_char = chars.next().filter(|c| !c.is_control()).unwrap_or(' ');
+    let under = rest.graphemes(true).next().unwrap_or_default();
+    let shown = if under.is_empty() || under.contains(char::is_control) {
+        " "
+    } else {
+        under
+    };
     let mut spans = prefix;
     spans.push(Span::raw(before.to_owned()));
     let col = painted_width(&spans);
-    let span = Span::styled(caret_char.to_string(), caret_style);
+    let span = Span::styled(shown.to_owned(), caret_style);
     spans.push(span.clone());
-    spans.push(Span::styled(chars.as_str().to_owned(), tail_style));
+    spans.push(Span::styled(rest[under.len()..].to_owned(), tail_style));
     (Line::from(spans), Caret { col, span })
 }
 
@@ -726,6 +739,7 @@ mod tests {
     #[test_case("", 0 => ("❯  ".to_string(), 2, " ".to_string()) ; "empty_text")]
     #[test_case("a漢b", 4 => ("❯ a漢b".to_string(), 5, "b".to_string()) ; "after_a_wide_char")]
     #[test_case("a漢b", 1 => ("❯ a漢b".to_string(), 3, "漢".to_string()) ; "on_a_wide_char")]
+    #[test_case("e\u{301}b", 0 => ("❯ e\u{301}b".to_string(), 2, "e\u{301}".to_string()) ; "on_an_accent")]
     #[test_case("ab\ncd", 5 => ("❯ abcd ".to_string(), 6, " ".to_string()) ; "after_a_newline")]
     #[test_case("ab\n", 3 => ("❯ ab ".to_string(), 4, " ".to_string()) ; "after_a_trailing_newline")]
     #[test_case("ab\ncd", 2 => ("❯ ab cd".to_string(), 4, " ".to_string()) ; "on_a_newline")]

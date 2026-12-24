@@ -1,0 +1,16 @@
+---
+source: maki-ui/src/components/question_form.rs
+expression: terminal.backend()
+---
+"╭ Question ────────────────────────────────────────────────╮"
+"│ Q1 │ Features │ Review                                   │"
+"│                                                          │"
+"│ Which framework?                                         │"
+"│  (single answer)                                         │"
+"│                                                          │"
+"│  ○ axum - tokio based, and what the rest uses            │"
+"│───────────────────────────────────────────────────────── │"
+"│  ○ actix                                                 │"
+"│───────────────────────────────────────────────────────── │"
+"│  ❯ warp                                                  │"
+"╰── Enter submit Shift+Enter newline Esc cancel Alt+Q hide ╯"

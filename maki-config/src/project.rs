@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -168,16 +169,6 @@ impl TrustQuestion {
             present: gated_files(folder.path()),
             folder: folder.clone(),
             added: Vec::new(),
-        }
-    }
-
-    /// The files the question is really about: what the project added since it
-    /// was trusted, or everything it ships when there is no answer yet.
-    fn named(&self) -> &[GatedFile] {
-        if self.added.is_empty() {
-            &self.present
-        } else {
-            &self.added
         }
     }
 }
@@ -539,24 +530,42 @@ fn record_written_file_in(storage: &StateDir, project_config: &ProjectConfig, fi
 /// The body of the trust question: every entry point shows these words, so what
 /// the user agreed to never depends on which one they came through.
 pub fn trust_question_lines(question: &TrustQuestion) -> Vec<String> {
-    let mut lines = vec![format!(
-        "Maki can load shared project configuration from {}.",
-        question.folder.path().display()
-    )];
-    lines.push(
-        match name_list(question.named().iter().map(|file| file.file_name())) {
-            Some(files) if question.added.is_empty() => {
-                format!("This project ships {files}, {SHARED_FILE_POWERS}.")
-            }
-            Some(files) => {
-                format!("This project added {files} {ADDED_SINCE_TRUSTED}, {SHARED_FILE_POWERS}.")
-            }
-            None => NO_SHARED_FILES_YET.to_owned(),
-        },
-    );
-    lines.push(String::new());
-    lines.push(TRUST_DOCS.to_owned());
-    lines
+    named_trust_question_lines(
+        question.folder.path().display(),
+        &store_names(&question.present),
+        &store_names(&question.added),
+    )
+}
+
+/// [`trust_question_lines`] for a folder on another machine. It takes names,
+/// since a newer Maki there may gate a file this build has no [`GatedFile`]
+/// for, and the user has to see that one too.
+pub fn named_trust_question_lines<S: AsRef<str>>(
+    folder: impl Display,
+    present: &[S],
+    added: &[S],
+) -> Vec<String> {
+    let files = match name_list(named(present, added).iter().map(AsRef::as_ref)) {
+        Some(files) if added.is_empty() => {
+            format!("This project ships {files}, {SHARED_FILE_POWERS}.")
+        }
+        Some(files) => {
+            format!("This project added {files} {ADDED_SINCE_TRUSTED}, {SHARED_FILE_POWERS}.")
+        }
+        None => NO_SHARED_FILES_YET.to_owned(),
+    };
+    vec![
+        format!("Maki can load shared project configuration from {folder}."),
+        files,
+        String::new(),
+        TRUST_DOCS.to_owned(),
+    ]
+}
+
+/// The files the question is really about: what the project added since it was
+/// trusted, or everything it ships when there is no answer yet.
+fn named<'a, T>(present: &'a [T], added: &'a [T]) -> &'a [T] {
+    if added.is_empty() { present } else { added }
 }
 
 /// The terminal form of the question, for `maki trust add` outside the UI.
@@ -801,7 +810,7 @@ mod tests {
         fn asked_about(&self, file: GatedFile) -> bool {
             self.asked
                 .as_ref()
-                .is_some_and(|question| question.named().contains(&file))
+                .is_some_and(|question| named(&question.present, &question.added).contains(&file))
         }
     }
 
