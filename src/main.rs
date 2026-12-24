@@ -43,6 +43,9 @@ impl Drop for ExitOnPanic {
 }
 
 fn main() {
+    if let Ok(token) = env::var(RESUME_TOKEN_VAR) {
+        maki_ui::set_resume_token(token);
+    }
     // SAFETY: the first threads come with the runtime in `run`.
     unsafe { env::remove_var(RESUME_TOKEN_VAR) };
     run();

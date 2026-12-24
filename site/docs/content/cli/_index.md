@@ -69,6 +69,37 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 
 Pass the system prompt flags again when you resume a session. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
 
+### Resume after a terminal restart
+
+A terminal that supports OSC 7577, the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume), can reopen your session after the terminal itself restarts. From the first message on, Maki tells it to run `maki -r <id>` in the directory Maki is in. That is the session on screen, or another open one while the one on screen is still empty. Quitting takes it back, and so does `/new` when nothing else is open.
+
+`--allowed-tools` and `--disallowed-tools` are added after the id, so a tool you turned off stays off. All other flags and environment variables of the first start are left out. So a session with its own system prompt comes back with the default one. To get yours again, quit and run `maki -r <id>` with your flags. A session started with `--yolo` asks for permission again. `/yolo` is stored with the session and comes back.
+
+Whenever the TUI starts on a stored session, also with `-c` or `-r`, prompts that were still queued go into the input box, after your draft, and Enter sends them. With `--exit-on-done` they are still sent. Only their text is stored, so attach their images again.
+
+The terminal decides what it runs. Rex needs a [resume rule](https://www.superlogical.com/rex/docs/customize/resume-rules) in its config:
+
+```lua
+rex.set("resume.trust.maki", { command = { "maki", "-r", rex.match.id } })
+```
+
+This rule accepts nothing after the id, so a session with one of these flags leaves you in a shell. To bring it back too, list the flags:
+
+```lua
+rex.set("resume.trust.maki", {
+  command = { "maki", "-r", rex.match.id },
+  flags = {
+    ["--allowed-tools"] = { "keep", values = 1 },
+    ["--disallowed-tools"] = { "keep", values = 1 },
+    ["--yolo"] = "drop",
+  },
+})
+```
+
+With `flags`, Rex also refuses a Maki that was started with a flag the rule does not list, so add the ones you use as `"drop"`.
+
+There is nothing to set in Maki. It reports when the terminal sets `OSC7577_TOKEN`, and no process it starts gets to see that variable. tmux, GNU screen and Zellij do not support the protocol, so sessions inside them do not come back.
+
 ### Tool name lists
 
 `--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Maki lowercases PascalCase to snake_case and checks the result against the built-in tool names, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. Unknown names in `--allowed-tools` error out with the list of valid names. `--disallowed-tools` skips them. The edit plugin's sub-tools (`multiedit`, `edit_lines`, `insert_lines`) are valid names here even when disabled. Listing a disabled tool has no effect until you enable it in config.

@@ -33,6 +33,7 @@ arc-swap = { workspace = true }
 getrandom = { workspace = true }
 image = { workspace = true, features = ["jpeg", "gif", "webp"] }
 base64 = { workspace = true }
+sha2 = { workspace = true }
 nucleo = { workspace = true }
 nucleo-matcher = { workspace = true }
 libc = { workspace = true }

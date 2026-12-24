@@ -3,11 +3,11 @@ use std::env;
 use std::io::{self, Write, stdout};
 use std::panic;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{self, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -25,11 +25,13 @@ use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use maki_config::NotificationMethod;
+use maki_config::{AgentConfig, NotificationMethod};
 use maki_lua::{CursorShape, CursorStyle, GRAMMAR_THREAD_NAME};
+use maki_storage::id::MakiId;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui_image::picker::ProtocolType;
+use sha2::{Digest, Sha256};
 use tokio::process::Command as ProcessCommand;
 use tokio::time::timeout;
 
@@ -54,6 +56,15 @@ const PROGRAM_STATUS_ID_MAX_LEN: usize = 32;
 const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
 const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
+/// A terminal may drop anything longer, and would then bring back whatever was
+/// reported before.
+const PROGRAM_RESUME_MAX_BYTES: usize = 2048;
+const PROGRAM_RESUME_CLEAR: &str = "clear=1";
+/// Not the full path, because an update can move the binary.
+const RESUME_PROGRAM: &str = "maki";
+const RESUME_FLAG: &str = "-r";
+const ALLOWED_TOOLS_FLAG: &str = "--allowed-tools";
+const DISALLOWED_TOOLS_FLAG: &str = "--disallowed-tools";
 const HERDR_TERM_PROGRAM: &str = "herdr";
 const REX_TERM_PROGRAM: &str = "rex";
 const ITERM2_LC_TERMINAL: &str = "iTerm2";
@@ -68,6 +79,8 @@ const MOSH_CHILD_VAR: &str = "NCURSES_NO_UTF8_ACS";
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
 });
+
+static PROGRAM_RESUME_TOKEN: OnceLock<String> = OnceLock::new();
 
 pub(crate) struct TerminalGuard;
 
@@ -443,6 +456,99 @@ fn push_program_status_text(body: &mut String, key: &str, text: &str, max_bytes:
     body.push_str(key);
     body.push('=');
     STANDARD.encode_string(text, body);
+}
+
+/// The value of `OSC7577_TOKEN`, which `main` takes out of the environment.
+pub fn set_resume_token(token: String) {
+    let _ = PROGRAM_RESUME_TOKEN.set(token);
+}
+
+/// Never wrapped for tmux (OSC 7577). The secret in a tmux pane belongs to the
+/// terminal around it, which would then bring back maki where tmux used to be.
+pub(crate) struct ProgramResumeReporter {
+    token: &'static str,
+    limits: Vec<String>,
+    last: Option<(MakiId, String)>,
+}
+
+impl ProgramResumeReporter {
+    /// GNU screen gets no reports. What does not fit its buffer (256 bytes on
+    /// macOS) shows up as garbage on the user's screen.
+    pub(crate) fn new(config: &AgentConfig) -> Option<Self> {
+        let token = PROGRAM_RESUME_TOKEN.get()?;
+        (caps().mux != TerminalMux::Screen).then(|| Self {
+            token,
+            limits: resume_limits(&config.allowed_tools, &config.disabled_tools),
+            last: None,
+        })
+    }
+
+    /// `None` takes back the last report.
+    pub(crate) fn report(&mut self, session: Option<(MakiId, &str)>) {
+        if let Some(sequence) = self.update(session)
+            && let Err(error) = write_sequence(&sequence)
+        {
+            tracing::warn!(%error, "failed to report the resume command");
+        }
+    }
+
+    /// Another program may have taken our place while maki was suspended.
+    pub(crate) fn repeat(&mut self) {
+        let last = self.last.take();
+        self.report(last.as_ref().map(|(id, cwd)| (*id, cwd.as_str())));
+    }
+
+    fn update(&mut self, session: Option<(MakiId, &str)>) -> Option<String> {
+        if session == self.last.as_ref().map(|(id, cwd)| (*id, cwd.as_str())) {
+            return None;
+        }
+        self.last = session.map(|(id, cwd)| (id, cwd.to_owned()));
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let osc = |fields: &str| program_resume_osc(self.token, process::id(), time, fields);
+        session
+            .map(|(id, cwd)| osc(&program_resume_fields(id, &self.limits, cwd)))
+            .filter(|sequence| sequence.len() <= PROGRAM_RESUME_MAX_BYTES)
+            .or_else(|| Some(osc(PROGRAM_RESUME_CLEAR)))
+    }
+}
+
+/// Nobody types the command of a restart, so a limit missing from it would go
+/// unnoticed. `--yolo` must never be added. `--max-turns` and
+/// `--max-budget-usd` are not here because the TUI refuses them.
+fn resume_limits(allowed_tools: &[String], disallowed_tools: &[String]) -> Vec<String> {
+    [
+        (ALLOWED_TOOLS_FLAG, allowed_tools),
+        (DISALLOWED_TOOLS_FLAG, disallowed_tools),
+    ]
+    .into_iter()
+    .filter(|(_, tools)| !tools.is_empty())
+    .flat_map(|(flag, tools)| [flag.to_owned(), tools.join(",")])
+    .collect()
+}
+
+/// `maki -r` moves a session to the folder it runs in, so without `cwd` a
+/// restart could quietly move it. Trust rules in the terminal match on
+/// `maki -r <id>`, so anything else goes after the id.
+fn program_resume_fields(id: MakiId, limits: &[String], cwd: &str) -> String {
+    let id = id.to_string();
+    let argv: Vec<String> = [RESUME_PROGRAM, RESUME_FLAG, &id]
+        .into_iter()
+        .chain(limits.iter().map(String::as_str))
+        .map(|arg| STANDARD.encode(arg))
+        .collect();
+    format!("argv={}:cwd={}", argv.join(","), STANDARD.encode(cwd))
+}
+
+fn program_resume_osc(token: &str, pid: u32, time: u64, fields: &str) -> String {
+    let body = format!("pid={pid}:time={time}:{fields}");
+    let mac: String = Sha256::digest(format!("{body}:{token}"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("\u{1b}]7577;{body}:mac={mac}\u{7}")
 }
 
 fn write_mux_sequence(sequence: &str) {
@@ -1251,6 +1357,68 @@ mod tests {
         ));
         let tmux = TerminalMux::Tmux.wrap_for_mux(plain.clone());
         assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), plain);
+    }
+
+    /// Straight from the examples in the spec, like the hashes below.
+    const RESUME_TOKEN: &str = "dummy-token-replace-me";
+    const RESUME_PID: u32 = 74877;
+    const RESUME_TIME: u64 = 1_795_543_200;
+    const RESUME_ID: &str = "CiLaxDP7V4wekq41xKp93";
+    const RESUME_CWD: &str = "/home/user/src/project";
+    const NO_REPORT: &str = "";
+    const RESUME_FIELDS: &str =
+        "argv=bWFraQ==,LXI=,Q2lMYXhEUDdWNHdla3E0MXhLcDkz:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==";
+
+    #[test_case("argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt", "9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b" ; "command")]
+    #[test_case("argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==", "35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1" ; "command_with_cwd")]
+    #[test_case(PROGRAM_RESUME_CLEAR, "c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93" ; "clear")]
+    fn program_resume_osc_is_signed_like_the_spec(fields: &str, mac: &str) {
+        assert_eq!(
+            program_resume_osc(RESUME_TOKEN, RESUME_PID, RESUME_TIME, fields),
+            format!("\u{1b}]7577;pid=74877:time=1795543200:{fields}:mac={mac}\u{7}")
+        );
+    }
+
+    #[test_case(&[], &[], "" ; "nothing_to_keep")]
+    #[test_case(&[], &["bash", "write"], ",LS1kaXNhbGxvd2VkLXRvb2xz,YmFzaCx3cml0ZQ==" ; "disallowed_tools")]
+    #[test_case(&["read"], &["bash"], ",LS1hbGxvd2VkLXRvb2xz,cmVhZA==,LS1kaXNhbGxvd2VkLXRvb2xz,YmFzaA==" ; "both_lists")]
+    fn program_resume_keeps_the_limits(allowed: &[&str], disallowed: &[&str], limits: &str) {
+        let owned =
+            |tools: &[&str]| -> Vec<String> { tools.iter().map(ToString::to_string).collect() };
+        let fields = program_resume_fields(
+            RESUME_ID.parse().unwrap(),
+            &resume_limits(&owned(allowed), &owned(disallowed)),
+            RESUME_CWD,
+        );
+        assert_eq!(
+            fields,
+            RESUME_FIELDS.replace(":cwd=", &format!("{limits}:cwd="))
+        );
+    }
+
+    #[test]
+    fn program_resume_reports_only_what_changed() {
+        let id = RESUME_ID.parse().unwrap();
+        let session = Some((id, RESUME_CWD));
+        let too_long = "/a".repeat(PROGRAM_RESUME_MAX_BYTES);
+        let mut reporter = ProgramResumeReporter {
+            token: RESUME_TOKEN,
+            limits: Vec::new(),
+            last: None,
+        };
+        for (session, expected) in [
+            (None, NO_REPORT),
+            (session, RESUME_FIELDS),
+            (session, NO_REPORT),
+            (None, PROGRAM_RESUME_CLEAR),
+            (None, NO_REPORT),
+            (session, RESUME_FIELDS),
+            (Some((id, &too_long)), PROGRAM_RESUME_CLEAR),
+        ] {
+            let sequence = reporter.update(session).unwrap_or_default();
+            assert_eq!(sequence.is_empty(), expected == NO_REPORT, "{session:?}");
+            assert!(sequence.contains(expected), "{session:?}: {sequence:?}");
+        }
     }
 
     #[test]

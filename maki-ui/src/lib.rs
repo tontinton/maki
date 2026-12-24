@@ -116,6 +116,7 @@ pub fn terminal_width() -> Option<u16> {
 }
 
 pub use event_loop::EventLoopParams;
+pub use terminal::set_resume_token;
 
 /// How a UI generation ended. On `Reload`, each tab carries its in-memory
 /// session so the caller reopens everything without re-reading from disk, and
