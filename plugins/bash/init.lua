@@ -360,7 +360,9 @@ local function is_comment_misread(node, source)
 end
 
 -- Bash ends a heredoc at the first line that is only the delimiter. The tree
--- also takes a line that starts with it, and reads `E>f` as one delimiter.
+-- also takes a line that starts with it, and reads `E>f` as one delimiter. When
+-- the body starts with a backslash, the tree has it as shell words, where a
+-- quote or a `#` would hide a substitution.
 local function is_heredoc_misread(node, source)
   for child in node:iter_children() do
     if HEREDOC_CHAIN_TYPES[child:type()] then
@@ -376,6 +378,9 @@ local function is_heredoc_misread(node, source)
   end
   if open == "" then
     body = strip_escapes(body)
+    if contains_any(body, SUBSTITUTION_MARKERS) then
+      return true
+    end
   end
   local indent = dash == "-" and "\t*" or ""
   local _, stop = body:find("\n" .. indent .. delimiter .. "\n")
