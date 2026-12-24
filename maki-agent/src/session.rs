@@ -546,6 +546,38 @@ mod tests {
         fs::write(&log, kept).unwrap();
     }
 
+    /// The first write after a load starts the file over. What only a newer build
+    /// can read is archived before that. An unknown block is kept in the file, and
+    /// what old builds wrote and no build reads any more is no loss.
+    #[test_case(true, r#""t":"msg","d":{"role":"narrator","content":[]}"# ; "newer_role")]
+    #[test_case(true, r#""t":"sub_msg","sub":"a","d":{"role":"user","content":[],"kind":"aside"}"# ; "newer_kind_in_a_subagent")]
+    #[test_case(true, r#""t":"out","id":"a","d":{"Hologram":{"text":"x"}}"# ; "newer_output")]
+    #[test_case(true, r#""t":"out","id":"a","d":"Hologram""# ; "newer_output_without_fields")]
+    #[test_case(false, r#""t":"msg","d":{"role":"user","content":[{"type":"hologram"}]}"# ; "newer_block")]
+    #[test_case(false, r#""t":"out","id":"a","d":{"GlobResult":{"files":["a.rs"]}}"# ; "old_glob")]
+    #[test_case(false, r#""t":"out","id":"a","d":{"GrepResult":{"entries":[{"path":"a.rs","matches":[]}]}}"# ; "old_grep")]
+    #[test_case(false, r#""t":"out","id":"a","d":{"Diff":{"path":"a.rs","hunks":[],"summary":"s"}}"# ; "old_diff")]
+    #[test_case(false, r#""t":"out","id":"a","d":{"MemoryRead":{"path":"a.md","lines":[]}}"# ; "old_memory_read")]
+    #[test_case(false, r#""t":"out","id":"a","d":{"MemoryWrite":{"path":"a.md","lines":[]}}"# ; "old_memory_write")]
+    #[test_case(false, r#""t":"out","id":"a","d":{"QuestionAnswers":[{"question":"q","answer":"a"}]}"# ; "old_question")]
+    fn only_a_loss_to_a_newer_build_is_archived(is_archived: bool, fields: &str) {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.push_message(Message::user(PROMPT.into()));
+        let id = store_new(session, &dir).unwrap();
+        let log = dir.path().join(SESSIONS_DIR).join(format!("{id}.jsonl"));
+        let found = fs::read_to_string(&log).unwrap() + "{" + fields + "}\n";
+        fs::write(&log, found).unwrap();
+
+        let (mut session, claim) = StoredSession::claim_and_load(id, &dir).unwrap();
+        session.push_message(Message::user(OBSERVATION.into()));
+        claim.persist(&session).unwrap();
+
+        let windows = StoredSession::archive_windows(id, &dir);
+        assert_eq!(windows.len(), usize::from(is_archived));
+    }
+
     /// The record before a write cut short still says that the answer is owed and
     /// the prompt is queued, while the transcript has both already. The same words
     /// queued twice wait once more, and a receipt nobody answered stays owed.

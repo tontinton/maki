@@ -84,6 +84,16 @@ const LOCKS_DIR: &str = "locks";
 /// A `msg` line starts with this. Matching the prefix beats parsing the log.
 const MSG_PREFIX: &[u8] = br#"{"t":"msg""#;
 const META_PREFIX: &[u8] = br#"{"t":"meta""#;
+/// Tool outputs older builds wrote in a shape no build reads any more. The names
+/// still in use had other fields once.
+const RETIRED_OUTPUTS: [&str; 6] = [
+    "Diff",
+    "GlobResult",
+    "GrepResult",
+    "MemoryRead",
+    "MemoryWrite",
+    "QuestionAnswers",
+];
 /// The two thinking modes that are neither an effort level nor a token count.
 /// `Display`, `parse_setting` and the provider's thinking picker all spell
 /// them from here, so every surface offers exactly the strings the parser accepts.
@@ -196,6 +206,8 @@ struct Saved {
     drops: u64,
     /// [`Session::sizes`] of it as loaded, until this process writes the file.
     loaded: Option<[usize; 4]>,
+    /// It has records only a newer build can read, see [`load_jsonl`].
+    has_unread: bool,
 }
 
 /// Every write goes to [`jsonl_path`], so only an id an older maki wrote can
@@ -1142,8 +1154,9 @@ fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, us
 /// untouched until the rename, so [`SessionLog::rewrite`] keeps its
 /// crash-safety promise.
 ///
-/// One that `is_kept` is parked whatever it holds: another process wrote it, or
-/// this one has not yet, see [`SessionClaim::persist_before_cut`].
+/// So does one with records only a newer build can read, since no rewrite has
+/// them. One that `is_kept` is parked whatever it holds: another process wrote
+/// it, or this one has not yet, see [`SessionClaim::persist_before_cut`].
 fn archive_if_dropping<M, U, T>(
     dir: &Path,
     claim: &SessionClaim,
@@ -1153,12 +1166,12 @@ fn archive_if_dropping<M, U, T>(
     M: Serialize + DeserializeOwned,
 {
     let path = jsonl_path(dir, session.id);
-    let has_dropped = claim
+    let is_loss = claim
         .saved()
-        .is_some_and(|saved| saved.drops != session.drops);
+        .is_some_and(|saved| saved.has_unread || saved.drops != session.drops);
     let sealed_by = if is_kept {
         SealedBy::Unknown
-    } else if has_dropped || log_holds_dropped_messages(&path, &session.messages) {
+    } else if is_loss || log_holds_dropped_messages(&path, &session.messages) {
         session.sealed_by
     } else {
         return;
@@ -1245,7 +1258,8 @@ where
             Ok(0) | Err(_) => return false,
             Ok(_) => {}
         }
-        if !line.starts_with(MSG_PREFIX) {
+        // A torn last line is no message.
+        if !line.starts_with(MSG_PREFIX) || !line.ends_with(b"\n") {
             continue;
         }
         count += 1;
@@ -1478,6 +1492,7 @@ impl SessionLog {
                 *claim.lock_saved() = Some(Saved {
                     drops: session.drops,
                     loaded: None,
+                    has_unread: false,
                 });
                 Ok(file)
             })
@@ -1800,14 +1815,19 @@ fn append_record<R: Serialize>(buf: &mut Vec<u8>, record: &R) -> Result<(), Sess
     Ok(())
 }
 
-/// Tag-only probe used to classify a line that failed the strict `LogRecord`
-/// parse: distinguishes a header with a bad id from a genuinely unknown record.
+/// What a line is that failed the strict `LogRecord` parse. A torn one is none of
+/// these, since only whole JSON parses.
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum RawTag {
     Header {
         id: String,
     },
+    Out {
+        d: Value,
+    },
+    Frame,
+    Meta,
     #[serde(other)]
     Other,
 }
@@ -1848,7 +1868,13 @@ fn rekey_bare_usage(
     }
 }
 
-fn load_jsonl<M, U, T>(data: &[u8], display_path: &str) -> Result<Session<M, U, T>, SessionError>
+/// The session, and whether the log has records it lacks that a newer build could
+/// read. Unknown fields do not count: they are only added where an older build may
+/// lose them, and the logs of older builds have some that were retired since.
+fn load_jsonl<M, U, T>(
+    data: &[u8],
+    display_path: &str,
+) -> Result<(Session<M, U, T>, bool), SessionError>
 where
     M: DeserializeOwned + TitleSource,
     U: DeserializeOwned + Default,
@@ -1873,6 +1899,10 @@ where
     let mut frame = None;
     let mut got_header = false;
     let mut described = 0usize;
+    let mut has_unread = false;
+    // Of these only the last one counts.
+    let mut is_frame_unread = false;
+    let mut is_meta_unread = false;
 
     for line in data.split(|&b| b == b'\n') {
         line_count += 1;
@@ -1882,15 +1912,23 @@ where
         let record: LogRecord<M, U, T> = match serde_json::from_slice(line) {
             Ok(r) => r,
             Err(e) => {
-                if !got_header
-                    && let Ok(RawTag::Header { id: raw_id }) = serde_json::from_slice(line)
-                    && let Err(source) = raw_id.parse::<MakiId>()
-                {
-                    return Err(SessionError::CorruptHeaderId {
-                        path: display_path.to_string(),
-                        raw_id,
-                        source,
-                    });
+                match serde_json::from_slice(line) {
+                    Ok(RawTag::Header { id: raw_id }) => {
+                        if !got_header && let Err(source) = raw_id.parse::<MakiId>() {
+                            return Err(SessionError::CorruptHeaderId {
+                                path: display_path.to_string(),
+                                raw_id,
+                                source,
+                            });
+                        }
+                    }
+                    Ok(RawTag::Out { d }) => {
+                        has_unread |= RETIRED_OUTPUTS.iter().all(|name| d.get(name).is_none());
+                    }
+                    Ok(RawTag::Frame) => is_frame_unread = true,
+                    Ok(RawTag::Meta) => is_meta_unread = true,
+                    Ok(RawTag::Other) => has_unread = true,
+                    Err(_) => {}
                 }
                 warn!(
                     path = display_path,
@@ -1923,7 +1961,10 @@ where
             LogRecord::SubMsg { sub, d } => {
                 subagent_messages.entry(sub).or_default().push(d);
             }
-            LogRecord::Frame { d } => frame = Some(d),
+            LogRecord::Frame { d } => {
+                frame = Some(d);
+                is_frame_unread = false;
+            }
             LogRecord::Meta {
                 title: m_title,
                 token_usage: m_usage,
@@ -1941,6 +1982,7 @@ where
                 usage_by_model = m_usage_by_model;
                 meta = m_meta;
                 described = messages.len();
+                is_meta_unread = false;
             }
         }
     }
@@ -1975,7 +2017,7 @@ where
 
     rekey_bare_usage(&model, &mut usage_by_spec, usage_by_model);
 
-    Ok(Session {
+    let session = Session {
         version: SESSION_VERSION,
         id,
         title,
@@ -2000,7 +2042,8 @@ where
         rewrites: 0,
         sealed_by: SealedBy::Unknown,
         drops: 0,
-    })
+    };
+    Ok((session, has_unread || is_frame_unread || is_meta_unread))
 }
 
 // -- CWD index --
@@ -2462,7 +2505,8 @@ fn locate_session_file(dir: &Path, id: MakiId) -> Option<PathBuf> {
     find_legacy_files(dir, id).into_iter().next()
 }
 
-fn load_session_at<M, U, T>(path: &Path) -> Result<Session<M, U, T>, SessionError>
+/// See [`load_jsonl`].
+fn load_session_at<M, U, T>(path: &Path) -> Result<(Session<M, U, T>, bool), SessionError>
 where
     M: DeserializeOwned + TitleSource,
     U: DeserializeOwned + Default,
@@ -2470,9 +2514,10 @@ where
 {
     let data = fs::read(path).map_err(StorageError::from)?;
     let _intern = crate::intern::Scope::enter();
-    let mut session: Session<M, U, T> = load_jsonl(&data, &path.display().to_string())?;
+    let (mut session, has_unread): (Session<M, U, T>, bool) =
+        load_jsonl(&data, &path.display().to_string())?;
     session.title = normalize_title(&session.title);
-    Ok(session)
+    Ok((session, has_unread))
 }
 
 // -- Session impl --
@@ -3018,7 +3063,7 @@ where
         if !path.exists() {
             return Ok(None);
         }
-        load_session_at(&path).map(Some)
+        load_session_at(&path).map(|(session, _)| Some(session))
     }
 
     /// When the session began, from its header record alone. `None` when the
@@ -3073,11 +3118,12 @@ where
         let Some(path) = locate_session_file(dir, id) else {
             return Err(StorageError::NotFound(id.to_string()).into());
         };
-        let session = load_session_at::<M, U, T>(&path)?;
+        let (session, has_unread) = load_session_at::<M, U, T>(&path)?;
         if let Some(claim) = claim {
             *claim.lock_saved() = Some(Saved {
                 drops: session.drops,
                 loaded: Some(session.sizes()),
+                has_unread,
             });
         }
         if path != jsonl_path(dir, id) {
@@ -3143,7 +3189,7 @@ where
     pub fn read_only_from(id: MakiId, dir: &Path) -> Result<Self, SessionError> {
         let path =
             locate_session_file(dir, id).ok_or_else(|| StorageError::NotFound(id.to_string()))?;
-        load_session_at(&path)
+        load_session_at(&path).map(|(session, _)| session)
     }
 
     /// See [`derived_title`].
@@ -3318,6 +3364,13 @@ mod tests {
     const NOT_LAST_FOR_GOOD: &str = "a torn session must still sort by its time";
     const TYPED_PROMPT: &str = "fix the login bug";
     const REWRITTEN_PROMPT: &str = "memories: the login uses OAuth. fix the login bug";
+    const NEWER_RECORD: &str = "{\"t\":\"hologram\",\"d\":{}}\n";
+    const NEWER_META: &str = "{\"t\":\"meta\",\"title\":\"t\",\"token_usage\":null,\"updated_at\":1,\"mode\":\"review\"}\n";
+    const NEWER_FRAME: &str = "{\"t\":\"frame\",\"d\":{\"system\":[]}}\n";
+    const META: &str = "{\"t\":\"meta\",\"title\":\"t\",\"token_usage\":null,\"updated_at\":1}\n";
+    const FRAME: &str = "{\"t\":\"frame\",\"d\":{\"system\":\"s\",\"fingerprint\":\"f\"}}\n";
+    const KEPT_AS_FOUND: &str = "what this build cannot read is archived as it was found, once";
+    const NOTHING_TO_KEEP: &str = "a rewrite that loses nothing must not archive";
 
     impl TitleSource for Value {
         fn first_user_text(&self) -> Option<&str> {
@@ -6264,6 +6317,82 @@ mod tests {
             let archive = &archive_paths(dir, session.id)[0];
             assert_eq!(fs::read(archive).unwrap(), theirs, "{ONLY_THEIRS}");
         }
+    }
+
+    /// A session of two messages whose file ends in `tail`, just loaded.
+    fn loaded_with_tail(dir: &Path, tail: &[u8]) -> (TestSession, SessionClaim) {
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("hello"));
+        session.push_message(assistant_message("reply"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        tear(&jsonl_path(dir, session.id), tail);
+        TestSession::claim_and_load_from(session.id, dir).unwrap()
+    }
+
+    #[test_case(&[NEWER_RECORD] ; "a_record")]
+    #[test_case(&[NEWER_RECORD, META, FRAME] ; "a_record_before_known_ones")]
+    #[test_case(&[META, NEWER_META] ; "the_last_meta")]
+    #[test_case(&[FRAME, NEWER_FRAME] ; "the_last_frame")]
+    fn what_a_newer_build_wrote_is_archived_once(tail: &[&str]) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (mut session, claim) = loaded_with_tail(dir, tail.concat().as_bytes());
+        let found = fs::read(jsonl_path(dir, session.id)).unwrap();
+
+        for model in ["one", "two"] {
+            session.push_message(user_message(model));
+            claim.persist(&session).unwrap();
+            session.set_model(model.into());
+            claim.persist(&session).unwrap();
+        }
+        drop(claim);
+        let (mut session, claim) = TestSession::claim_and_load_from(session.id, dir).unwrap();
+        session.save_to(&claim, dir).unwrap();
+
+        let windows = TestSession::archive_windows_in(session.id, dir);
+        assert_eq!(windows.len(), 1, "{KEPT_AS_FOUND}");
+        assert_eq!(windows[0].sealed_by, SealedBy::Unknown);
+        let archive = &archive_paths(dir, session.id)[0];
+        assert_eq!(fs::read(archive).unwrap(), found, "{KEPT_AS_FOUND}");
+    }
+
+    #[test]
+    fn a_cut_of_a_newer_file_archives_once_and_says_so() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (mut session, claim) = loaded_with_tail(dir, NEWER_RECORD.as_bytes());
+
+        claim.persist_before_cut(&session).unwrap();
+        session.truncate_messages(1);
+        claim.persist(&session).unwrap();
+
+        let windows = TestSession::archive_windows_in(session.id, dir);
+        assert_eq!(windows.len(), 1, "{KEPT_AS_FOUND}");
+        assert_eq!(windows[0].sealed_by, SealedBy::Rewind);
+    }
+
+    /// A crash leaves the start of a record, or zeros where the disk never got
+    /// the bytes. An older build could write on behind that. A meta or frame with
+    /// a later one behind it is read by no build.
+    #[test_case(b"" ; "whole")]
+    #[test_case(br#"{"t":"msg","d":{"trun"# ; "torn_message")]
+    #[test_case(br#"{"t":"hologram","d":{"trun"# ; "torn_newer_record")]
+    #[test_case(b"{\"t\":\"out\",\0\0\0\0\n" ; "zeros")]
+    #[test_case(b"{\"t\":\"out\",{\"t\":\"out\",\"id\":\"a\",\"d\":1}\n" ; "torn_and_written_on")]
+    #[test_case(&[NEWER_META, META].concat().into_bytes() ; "a_meta_with_a_later_one")]
+    #[test_case(&[NEWER_FRAME, FRAME].concat().into_bytes() ; "a_frame_with_a_later_one")]
+    fn what_no_build_would_read_is_not_archived(tail: &[u8]) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (mut session, claim) = loaded_with_tail(dir, tail);
+
+        session.set_title(TYPED_PROMPT.into());
+        claim.persist(&session).unwrap();
+
+        assert!(
+            !archive_dir_for(dir, session.id).exists(),
+            "{NOTHING_TO_KEEP}"
+        );
     }
 
     /// Only the lock says that nobody else is writing the temp file.

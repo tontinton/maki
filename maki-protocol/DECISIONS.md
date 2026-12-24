@@ -1794,12 +1794,17 @@ a tab.
   before a compaction or a rewind, and no later snapshot takes the place of one the disk never
   got, so on a slow disk the archive has those turns too. Neither the agent nor the client waits
   for that write, so a crash in between can still take it. A file this process has only read
-  so far goes to the archive as it is, with the records only a newer build knows. A write that
-  is no cut still loses those, as it always did.
+  so far goes to the archive as it is.
 
   Three things never get to the archive: what a run says once a rewind was asked for, turns
   that a plugin's summary replaces before the host read them, and what a TUI tab, which writes
   its own file, did not see because both came within one frame.
+- **Records only a newer build can read** are in no rewrite. So the first write over a file that
+  has some, cut or not, puts it in the archive as it was found, once. A whole record this build
+  cannot read counts. A torn one does not, nor a tool output in a shape only old builds wrote,
+  nor a meta or frame record with a later one behind it. A field this build does not know is
+  lost without an archive. Fields are only added where an older build may lose them, and files
+  of older builds have some that were retired since, so each of those would get an archive.
 - **A rewind** cuts the outputs and subagents of the calls it drops, and what those calls
   still say later is not stored. The model is owed no answer to them any more. An answer it
   cuts without its receipt goes back to the mailbox. It wakes nobody, and the next run reads it
