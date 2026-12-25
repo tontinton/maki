@@ -18,7 +18,8 @@ use tracing::warn;
 use super::client_builder;
 use crate::AgentError;
 use crate::browser::{
-    LOGIN_START_PATH, browser_env_uses_tty, login_redirect_response, login_start_url, open_url,
+    LOGIN_PAGE_HINT, LOGIN_START_PATH, browser_env_uses_tty, is_wsl, login_redirect_response,
+    login_start_url, open_url,
 };
 
 /// The budget for the whole head, so a peer trickling a byte at a time cannot
@@ -396,8 +397,9 @@ pub(crate) fn open_login_page(redirect_uri: &str, state: &str, authorize_url: &s
     if browser_env_uses_tty() {
         return;
     }
-    if let Err(e) = open_url(&login_start_url(redirect_uri, state, authorize_url)) {
-        warn!(error = %e, "failed to open browser");
+    match open_url(&login_start_url(redirect_uri, state, authorize_url)) {
+        Ok(()) => println!("{LOGIN_PAGE_HINT}"),
+        Err(e) => warn!(error = %e, "failed to open browser"),
     }
 }
 
@@ -411,8 +413,7 @@ fn prefer_device() -> bool {
     env::var_os("SSH_CONNECTION").is_some()
         || env::var_os("SSH_CLIENT").is_some()
         || env::var_os("SSH_TTY").is_some()
-        || env::var_os("WSL_DISTRO_NAME").is_some()
-        || env::var_os("WSL_INTEROP").is_some()
+        || is_wsl()
         || env::var_os("container").is_some()
         || env::var_os("KUBERNETES_SERVICE_HOST").is_some()
         || env::var_os("CODESPACES").is_some()

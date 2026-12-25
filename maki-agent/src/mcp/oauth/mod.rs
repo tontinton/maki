@@ -8,7 +8,7 @@ use std::future::pending;
 use std::path::Path;
 use std::time::Duration;
 
-use maki_providers::browser::login_start_url;
+use maki_providers::browser::{LOGIN_PAGE_HINT, login_start_url};
 use maki_storage::auth::{McpAuthData, load_mcp_auth_async, save_mcp_auth};
 use maki_storage::{StateDir, blocking};
 use reqwest::Client;
@@ -342,6 +342,7 @@ async fn wait_for_code(
         match interaction {
             Interaction::Cli => {
                 eprintln!("\nOpen this URL in your browser:\n\n  {auth_url}\n");
+                eprintln!("{LOGIN_PAGE_HINT}");
                 eprintln!("Waiting for callback on {redirect_uri}...");
                 if callback_scheme == CallbackScheme::Https {
                     eprintln!(
