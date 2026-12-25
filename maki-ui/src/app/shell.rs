@@ -92,8 +92,20 @@ impl ShellState {
         &self.active_ids
     }
 
-    pub fn release_id(&mut self, id: &str) {
-        self.active_ids.remove(id);
+    /// False for a command whose session is gone, see [`Self::forget`].
+    pub fn release_id(&mut self, id: &str) -> bool {
+        self.active_ids.remove(id)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.active_ids.is_empty() && self.pending_results.is_empty()
+    }
+
+    /// The output belongs to the session it was typed in, so the next one in
+    /// this tab must not send it, not even from a command still running.
+    pub fn forget(&mut self) {
+        self.active_ids.clear();
+        self.pending_results.clear();
     }
 
     pub fn add_trigger(&mut self, trigger: CancelTrigger) {
@@ -162,10 +174,11 @@ impl App {
                     written_path: None,
                     backgrounded: false,
                 });
-                if let Some(msg) = result_msg {
+                if self.shell.release_id(&id)
+                    && let Some(msg) = result_msg
+                {
                     self.shell.push_result(msg);
                 }
-                self.shell.release_id(&id);
             }
         }
     }
