@@ -39,6 +39,8 @@ pub(crate) const LONG_CONTEXT_WINDOW: u32 = 1_000_000;
 pub(crate) const DISPLACED_ERROR_PREFIX: &str = "Tool call failed: ";
 const THINKING_TYPE: &str = "thinking";
 const IMAGE_TYPE: &str = "image";
+pub(super) const UNFINISHED_TOOL_INPUT: &str =
+    "the response ended before the arguments were complete";
 
 pub(crate) fn strip_long_context(model_id: &str) -> &str {
     model_id
@@ -330,7 +332,8 @@ fn is_replayable(block: &ContentBlock) -> bool {
     match block {
         ContentBlock::Text { text } => !text.trim().is_empty(),
         ContentBlock::Thinking { signature, .. } => signature.is_some(),
-        ContentBlock::Unknown(_) => false,
+        // Another provider's encrypted reasoning is unreadable here.
+        ContentBlock::EncryptedReasoning { .. } | ContentBlock::Unknown(_) => false,
         _ => true,
     }
 }
@@ -451,7 +454,9 @@ pub(crate) fn build_request_body_with_system(
 
 pub(super) struct EventParser {
     content_blocks: Vec<ContentBlock>,
-    current_tool_json: String,
+    /// `None` between calls, so a stop event that comes twice cannot wipe an
+    /// input that is already complete.
+    current_tool_json: Option<String>,
     current_block_idx: usize,
     usage: TokenUsage,
     stop_reason: Option<StopReason>,
@@ -465,7 +470,7 @@ impl EventParser {
     pub fn new(display: ThinkingDisplay) -> Self {
         Self {
             content_blocks: Vec::new(),
-            current_tool_json: String::new(),
+            current_tool_json: None,
             current_block_idx: 0,
             usage: TokenUsage::default(),
             stop_reason: None,
@@ -518,13 +523,17 @@ impl EventParser {
                                 .push(ContentBlock::RedactedThinking { data });
                         }
                         SseContentBlock::ToolUse { id, name } => {
-                            self.current_tool_json.clear();
+                            self.current_tool_json = Some(String::new());
                             event_tx.send(ProviderEvent::ToolUseStart {
                                 id: id.clone(),
                                 name: name.clone(),
                             })?;
-                            self.content_blocks
-                                .push(ContentBlock::tool_use(id, name, Value::Null));
+                            // Invalid until its stop event, which a cut stream never sends.
+                            self.content_blocks.push(ContentBlock::invalid_tool_use(
+                                id,
+                                name,
+                                UNFINISHED_TOOL_INPUT.to_owned(),
+                            ));
                         }
                     }
                 }
@@ -560,7 +569,9 @@ impl EventParser {
                             }
                         }
                         Delta::InputJson { partial_json } => {
-                            self.current_tool_json.push_str(&partial_json);
+                            if let Some(json) = &mut self.current_tool_json {
+                                json.push_str(&partial_json);
+                            }
                         }
                     }
                 }
@@ -583,14 +594,15 @@ impl EventParser {
                     input_error,
                     ..
                 }) => {
-                    match parse_tool_input(name, &self.current_tool_json) {
-                        Ok(v) => *input = v,
-                        Err(error) => {
-                            *input = Value::Object(Default::default());
-                            *input_error = Some(error);
+                    if let Some(json) = self.current_tool_json.take() {
+                        match parse_tool_input(name, &json) {
+                            Ok(v) => {
+                                *input = v;
+                                *input_error = None;
+                            }
+                            Err(error) => *input_error = Some(error),
                         }
                     }
-                    self.current_tool_json.clear();
                 }
                 _ => {}
             },
@@ -675,7 +687,7 @@ mod tests {
         LINK_ON_THE_WIRE, LOADED_TOOL, SYSTEM, TOOL_USE_ID, deferred, image_result, tool_load_turn,
         tools,
     };
-    use crate::{Message, ThinkingConfig};
+    use crate::{ContentBlock, Message, ThinkingConfig};
 
     const OBSERVATION_BODY: &str = "Background task find auth finished:\n\nok";
     const OBSERVATION_LINE: &str = "Background agent finished: find auth";
@@ -792,6 +804,33 @@ mod tests {
             encode(&image_result(None), &json!([])),
             "{LINK_ON_THE_WIRE}"
         );
+    }
+
+    /// Another provider's encrypted reasoning is unreadable here, so it is
+    /// never sent to Claude, id included.
+    #[test]
+    fn encrypted_reasoning_never_reaches_the_wire() {
+        let message = Message {
+            role: crate::Role::Assistant,
+            content: vec![
+                ContentBlock::EncryptedReasoning {
+                    reasoning_id: Some("rs_1".into()),
+                    model: None,
+                    data: "rt1.0.opaque".into(),
+                },
+                ContentBlock::Text {
+                    text: "answer".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let body = encode(&[message], &json!([]));
+        let text = body.to_string();
+        assert!(!text.contains("rt1.0.opaque"), "{text}");
+        assert!(!text.contains("rs_1"), "{text}");
+        assert!(text.contains("answer"), "{text}");
+        assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
     }
 
     /// Cache breakpoints move every turn and the cache ignores them. Everything

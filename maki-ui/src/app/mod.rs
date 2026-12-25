@@ -2075,12 +2075,14 @@ impl App {
     }
 
     /// A press no notation names is still spent on the window, see
-    /// [`FloatManager::handle_focused_key`].
+    /// [`FloatManager::handle_focused_key`]. A hidden window keeps the focus,
+    /// so a global binding's `ev.fallback()` must not reach it.
     fn send_to_focused_window(&self, pressed: &Pressed) -> bool {
-        match pressed {
-            Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
-            Pressed::Paste(text) => self.float_mgr.handle_paste(text),
-        }
+        self.float_mgr.focused_on_screen()
+            && match pressed {
+                Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
+                Pressed::Paste(text) => self.float_mgr.handle_paste(text),
+            }
     }
 
     /// Step 3. Only keys reach a window's `keys` claims: a paste goes to a
@@ -2782,6 +2784,7 @@ impl App {
             | self.btw_modal.poll()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
+            | self.command_palette.refresh(&self.input_box.buffer)
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.usage_modal.poll(&self.usage_slot)

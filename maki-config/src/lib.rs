@@ -104,6 +104,8 @@ pub const MAX_SERVER_NAME_LEN: usize = 64;
 
 pub const DEFAULT_MAX_CONTINUATION_TURNS: u32 = 3;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
+/// Off until the kept tail has proven itself. 20k tokens is the size pi keeps.
+pub const DEFAULT_COMPACTION_KEEP_RECENT: u32 = 0;
 /// What one turn asks to generate. A number of maki's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
 /// prompt estimate, and an estimate that reads low buys a rejection from every
@@ -1021,6 +1023,7 @@ pub struct AgentFileConfig {
     pub max_continuation_turns: Option<u32>,
     pub max_turn_output: Option<u32>,
     pub compaction_buffer: Option<CompactionBuffer>,
+    pub compaction_keep_recent: Option<u32>,
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
@@ -1702,6 +1705,9 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Context reserved for compaction: token count or percent of the context window (e.g. \"20%\")")]
     pub compaction_buffer: CompactionBuffer,
 
+    #[config(default = DEFAULT_COMPACTION_KEEP_RECENT, desc = "Tokens of recent conversation kept verbatim after a compaction summary, newest first, so the model keeps the last messages. 0 disables")]
+    pub compaction_keep_recent: u32,
+
     #[config(
         ty = "String",
         default = "None",
@@ -1778,6 +1784,9 @@ impl AgentConfig {
                 .unwrap_or(DEFAULT_MAX_CONTINUATION_TURNS),
             max_turn_output: file.max_turn_output.unwrap_or(DEFAULT_MAX_TURN_OUTPUT),
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
+            compaction_keep_recent: file
+                .compaction_keep_recent
+                .unwrap_or(DEFAULT_COMPACTION_KEEP_RECENT),
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
@@ -3476,6 +3485,29 @@ mod tests {
         let config = raw.into_config(&[]).unwrap();
         assert_eq!(config.agent.max_output_lines, 5000);
         assert_eq!(config.agent.max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn compaction_keep_recent_is_off_unless_set() {
+        let raw = RawConfig {
+            agent: AgentFileConfig {
+                compaction_keep_recent: Some(20_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            raw.into_config(&[]).unwrap().agent.compaction_keep_recent,
+            20_000
+        );
+        assert_eq!(
+            RawConfig::default()
+                .into_config(&[])
+                .unwrap()
+                .agent
+                .compaction_keep_recent,
+            DEFAULT_COMPACTION_KEEP_RECENT
+        );
     }
 
     #[test]

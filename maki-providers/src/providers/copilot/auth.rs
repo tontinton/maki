@@ -62,7 +62,7 @@ pub(crate) fn load_token() -> Result<ProviderCredentials, AgentError> {
         return Ok(creds);
     }
 
-    Err(AgentError::Config {
+    Err(AgentError::NotConfigured {
         message: "not authenticated, run `maki auth login copilot` or set GH_COPILOT_TOKEN".into(),
     })
 }

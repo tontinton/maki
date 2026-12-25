@@ -26,11 +26,11 @@ use maki_protocol::{
     PermissionAnswer, PermissionAsk, PermissionRule, Policy, PromptInput, QuestionMode,
     QueueItemId, RejectCode, ResumePoint, RuleEffect, RuleLayer, RunCause, RunId, RunOutcome, Seq,
     Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals,
-    SessionView, ShellId, StartConfig, SteerKind, SubagentEnd, SubagentStatus, SubscribeRequest,
-    Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, UiEvent,
-    UiRequest, UiSupport, WinId, feature,
+    SessionView, ShellId, StartConfig, SteerKind, StopReason, SubagentEnd, SubagentStatus,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall, ToolCallId,
+    ToolStatus, UiEvent, UiRequest, UiSupport, WinId, feature,
 };
-use maki_providers::Role;
+use maki_providers::{Message, Role};
 use maki_storage::id::MakiId;
 use serde_json::json;
 use tokio::task::unconstrained;
@@ -72,6 +72,7 @@ const MESSAGE_CALL: &str = "toolu_message";
 const COLOR: &str = "red";
 /// What streams before the provider fails and the agent retries.
 const PARTIAL: &str = "half an answer";
+const REFUSAL: &str = "refusal";
 const UNKNOWN_CALL: &str = "toolu_never_made";
 const UNKNOWN_CHILD: &str = "a child nobody announced";
 const UNKNOWN_MESSAGE: &str = "a message nobody committed";
@@ -227,6 +228,7 @@ pub enum Case {
     RemoveNeverCutsTheRun,
     LiveOutputStreamsWhileQuiet,
     RetryAndCancelKeepTheTranscript,
+    DeclinedReplyIsTakenBack,
     ConfigChangesApply,
     BtwRunsBesideTheSession,
     McpToggleNeedsServers,
@@ -316,6 +318,7 @@ macro_rules! every_case {
         #[test_case::test_case(Case::RemoveNeverCutsTheRun ; "remove_never_cuts_the_run")]
         #[test_case::test_case(Case::LiveOutputStreamsWhileQuiet ; "live_output_streams_while_quiet")]
         #[test_case::test_case(Case::RetryAndCancelKeepTheTranscript ; "retry_and_cancel_keep_the_transcript")]
+        #[test_case::test_case(Case::DeclinedReplyIsTakenBack ; "declined_reply_is_taken_back")]
         #[test_case::test_case(Case::ConfigChangesApply ; "config_changes_apply")]
         #[test_case::test_case(Case::BtwRunsBesideTheSession ; "btw_runs_beside_the_session")]
         #[test_case::test_case(Case::McpToggleNeedsServers ; "mcp_toggle_needs_servers")]
@@ -467,6 +470,7 @@ impl Case {
                 Turn::Text(REPLY),
                 Turn::Stall(THINKING),
             ],
+            Self::DeclinedReplyIsTakenBack => vec![Turn::Decline(PARTIAL)],
             Self::ResumeRunsWhereTheClientIs => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::SlashCommandsExpandOnTheHost => vec![Turn::Text(REPLY), Turn::Text(SUMMARY)],
             Self::EveryItemEndsOnce | Self::QueueMoveNamesItsPlace => vec![Turn::Stall(THINKING)],
@@ -573,6 +577,9 @@ impl Case {
             Self::LiveOutputStreamsWhileQuiet => live_output_streams_while_quiet(api, cwd).await,
             Self::RetryAndCancelKeepTheTranscript => {
                 retry_and_cancel_keep_the_transcript(api, cwd).await;
+            }
+            Self::DeclinedReplyIsTakenBack => {
+                declined_reply_is_taken_back(api, cwd).await;
             }
             Self::ConfigChangesApply => config_changes_apply(api, cwd).await,
             Self::BtwRunsBesideTheSession => btw_runs_beside_the_session(api, cwd).await,
@@ -3683,6 +3690,40 @@ async fn retry_and_cancel_keep_the_transcript(api: &dyn SessionApi, cwd: &Path) 
         "{TRANSCRIPT_DIVERGED}"
     );
     api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// A model that declines ends the run at once. Whoever watched it begin sees
+/// that replaced, and hears why.
+async fn declined_reply_is_taken_back(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let streamed = watch
+        .find(|event| match &event.event {
+            SessionEvent::MessageChunk { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .await;
+    let declined = Some(StopReason::Unknown(json!(REFUSAL)));
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::Usage { stop_reason, .. } if *stop_reason == declined => Some(()),
+            _ => None,
+        })
+        .await;
+    watch
+        .find(|event| matches!(event.event, SessionEvent::Notice { .. }).then_some(()))
+        .await;
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+
+    assert!(watch.view.root.streaming.is_empty());
+    let last = watch.view.root.transcript.last().unwrap();
+    assert_eq!(last.id, streamed);
+    assert_eq!(last.message.content, Message::empty_marker().content);
+    api.close(session).await.expect(CLOSE_FAILED);
 }
 
 /// Runs the prompt whose call moves, to the end of its run.

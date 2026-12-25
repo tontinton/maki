@@ -2079,6 +2079,83 @@ mod tests {
         assert_eq!(window.sealed_by, SealedBy::Compaction);
     }
 
+    /// The turns a summary left as they were keep what hangs off them, and a
+    /// receipt among them is owed until its one answer. The archive has all else.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_tail_keeps_what_hangs_off_it() {
+        let mut rig = rig(Keep::Headless);
+        rig.prompt(PROMPT);
+        rig.push(calling(TASK_CALL));
+        rig.push(result_of(TASK_CALL));
+        rig.say(tool_done(TASK_CALL));
+        work_as(&mut rig, &subagent(TASK_CALL, None, None), INNER_CALL);
+        let summarized = rig.history.len();
+        rig.prompt(SECOND_PROMPT);
+        rig.push(calling(OTHER_TASK));
+        let receipt = Message {
+            receipts: vec![OTHER_TASK.into()],
+            ..result_of(OTHER_TASK)
+        };
+        rig.push(named(OTHER_TASK, receipt));
+        rig.say(tool_done(OTHER_TASK));
+        rig.mailbox.track(OTHER_TASK);
+        work_as(&mut rig, &subagent(OTHER_TASK, None, None), CALL);
+        rig.answered();
+
+        let tail = &rig.history.as_slice()[summarized..];
+        let head = [Message::user(TITLE.into()), reply()];
+        let compacted = head.into_iter().chain(tail.iter().cloned()).collect();
+        rig.history.replace(compacted);
+        rig.hear();
+
+        let stored = rig.stored().await;
+        assert_eq!(texts(&stored), [TITLE, SECOND_PROMPT]);
+        assert_eq!(sorted_outputs(&stored), [CALL, OTHER_TASK]);
+        assert_eq!(subagent_ids(&stored), [OTHER_TASK]);
+        assert!(stored.subagent_messages().contains_key(OTHER_TASK));
+        assert_eq!(stored.meta.pending_background, [OTHER_TASK], "{OWED}");
+        let [archived] = &rig.archived()[..] else {
+            panic!("{NOT_ARCHIVED}");
+        };
+        assert_eq!(subagent_ids(archived), [TASK_CALL, OTHER_TASK]);
+        assert!(archived.subagent_messages().contains_key(TASK_CALL));
+        let outputs = sorted_outputs(archived);
+        assert_eq!(outputs, [CALL, INNER_CALL, OTHER_TASK, TASK_CALL]);
+
+        let notice = BackgroundNotice {
+            markdown: false,
+            text: OBSERVATION.into(),
+            display: None,
+            wake: true,
+            end: TaskEnd::Finished,
+        };
+        rig.mailbox.settle(OTHER_TASK, Some(notice));
+        for notice in rig.mailbox.drain() {
+            rig.push(notice);
+        }
+        assert!(rig.stored().await.meta.pending_background.is_empty());
+        rig.cutting = true;
+        let gauge = &mut ContextGauge::restored(CONTEXT);
+        assert!(rig.history.rewind(Some(OTHER_TASK), gauge));
+        rig.hear();
+        let stored = rig.stored().await;
+        assert_eq!(stored.meta.pending_background, [OTHER_TASK], "{OWED}");
+        assert_eq!(sorted_outputs(&stored), [CALL, OTHER_TASK]);
+        assert_eq!(subagent_ids(&stored), [OTHER_TASK]);
+
+        // The process dies here, and the next one tells the model once.
+        drop(rig.recorder);
+        let Rig { _tmp, dir, id, .. } = rig;
+        let rig = reopen(Keep::Headless, _tmp, dir, id);
+        let lost = rig.mailbox.drain();
+        let lost: Vec<_> = lost.iter().filter_map(Message::settles).collect();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(
+            (lost[0].task.as_str(), lost[0].end),
+            (OTHER_TASK, TaskEnd::Lost)
+        );
+    }
+
     /// What works while a summary takes its call out of the chat.
     #[derive(Clone, Copy, PartialEq)]
     enum AtWork {

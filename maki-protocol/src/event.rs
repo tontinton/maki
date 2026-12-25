@@ -423,6 +423,8 @@ impl From<ProviderStopReason> for StopReason {
             ProviderStopReason::EndTurn => Self::EndTurn,
             ProviderStopReason::ToolUse => Self::ToolUse,
             ProviderStopReason::MaxTokens => Self::MaxTokens,
+            // No variant yet, so it goes by its name like any new tag.
+            ProviderStopReason::Refusal => Self::Unknown(reason.to_string().into()),
         }
     }
 }

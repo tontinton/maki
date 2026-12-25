@@ -45,6 +45,8 @@ pub enum Turn {
     Stall(&'static str),
     /// Refuses the request, so the run fails at once.
     Refuse(&'static str),
+    /// Streams the text, then the model declines to go on.
+    Decline(&'static str),
     /// Streams the text, then fails as an overloaded provider does, so the
     /// agent drops what streamed and retries with the next turn.
     Flake(&'static str),
@@ -169,6 +171,13 @@ impl Provider for ScriptedProvider {
                         StopReason::EndTurn,
                     ))
                 }
+                Some(Turn::Decline(text)) => {
+                    let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
+                    Ok(response(
+                        ContentBlock::Text { text: text.into() },
+                        StopReason::Refusal,
+                    ))
+                }
                 Some(Turn::Tool { id, name, input }) => Ok(response(
                     ContentBlock::tool_use(id, name, input),
                     StopReason::ToolUse,
@@ -187,6 +196,7 @@ impl Provider for ScriptedProvider {
                         message: OVERLOADED_MESSAGE.into(),
                         retry_after: None,
                         retry_refused: false,
+                        uncapped: false,
                     })
                 }
                 Some(Turn::Panic(message)) => panic!("{message}"),

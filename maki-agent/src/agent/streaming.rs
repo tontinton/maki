@@ -460,12 +460,26 @@ pub(crate) async fn stream_with_retry(
                     // by asking for more output than the prompt left room for.
                     // Asking for less costs nothing, so it happens here instead
                     // of falling through to the caller, whose only remedy is to
-                    // summarize the session away.
+                    // summarize the session away. A refusal that blames neither
+                    // the prompt nor the cap gets the same cheap answer first,
+                    // as long as the prompt leaves room for the smallest cap.
+                    let overflow = match e.overflow() {
+                        Some(Overflow::Unclear)
+                            if gauge.is_some()
+                                && prompt.saturating_add(floor) < model.context_window =>
+                        {
+                            Some(Overflow::Budget {
+                                prompt: None,
+                                limit: None,
+                            })
+                        }
+                        other => other,
+                    };
                     let Some(
                         overflow @ Overflow::Budget {
                             prompt: measured, ..
                         },
-                    ) = e.overflow()
+                    ) = overflow
                     else {
                         return Err(e.into());
                     };
@@ -768,6 +782,8 @@ mod tests {
     /// derived from that estimate is too big by construction.
     struct StrictServer {
         window: u32,
+        /// What it answers instead of the arithmetic.
+        refusal: Option<&'static str>,
         requests: Mutex<Vec<u32>>,
         called: Mutex<Vec<Instant>>,
     }
@@ -776,6 +792,7 @@ mod tests {
         fn new(window: u32) -> Self {
             Self {
                 window,
+                refusal: None,
                 requests: Mutex::default(),
                 called: Mutex::default(),
             }
@@ -800,13 +817,14 @@ mod tests {
                 self.requests.lock().unwrap().push(asked);
                 self.called.lock().unwrap().push(Instant::now());
                 if prompt + asked > self.window {
+                    let quoted = format!(
+                        "This model's maximum context length is {} tokens. However, you requested {} tokens ({prompt} in the messages, {asked} in the completion).",
+                        self.window,
+                        prompt + asked
+                    );
                     return Err(AgentError::api(
                         400,
-                        format!(
-                            "This model's maximum context length is {} tokens. However, you requested {} tokens ({prompt} in the messages, {asked} in the completion).",
-                            self.window,
-                            prompt + asked
-                        ),
+                        self.refusal.map_or(quoted, str::to_owned),
                     ));
                 }
                 Ok(StreamResponse {
@@ -837,6 +855,8 @@ mod tests {
     /// Roomy enough for the transcript, too tight for the transcript plus a
     /// whole turn budget.
     const CROWDED_WINDOW: u32 = 80_000;
+    const VAGUE_REFUSAL: &str = "the request is too long for this model's context window";
+    const PROMPT_REFUSAL: &str = "the prompt is too long for this model's context window";
 
     fn transcript() -> Vec<Message> {
         vec![Message::user("x".repeat(TRANSCRIPT_BYTES))]
@@ -999,6 +1019,41 @@ mod tests {
         );
     }
 
+    /// A refusal that blames neither half may be about a cap that tipped the
+    /// prompt over, and asking for less is cheaper than compacting. One that
+    /// blames the prompt goes straight to the caller.
+    #[test_case(VAGUE_REFUSAL, &[(FIRST_ATTEMPT, BUDGET_RETRY_MESSAGE, NO_WAIT)] ; "nothing_blamed_asks_for_less")]
+    #[test_case(PROMPT_REFUSAL, &[] ; "prompt_blamed_is_not_retried")]
+    #[tokio::test]
+    async fn a_refusal_without_numbers_is_retried_unless_it_blames_the_prompt(
+        refusal: &'static str,
+        retries: &[(u32, &str, u64)],
+    ) {
+        let server = StrictServer {
+            refusal: Some(refusal),
+            ..StrictServer::new(CROWDED_WINDOW)
+        };
+        let mut gauge = ContextGauge::default();
+
+        let (result, events) = send(
+            &server,
+            &strict_model(CROWDED_WINDOW),
+            Some(&mut gauge),
+            RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+
+        assert_eq!(result.is_ok(), !retries.is_empty());
+        assert_eq!(retries_of(&events), retries);
+        let asks = server.requests.lock().unwrap().clone();
+        assert_eq!(asks.len(), retries.len() + 1);
+        assert!(
+            asks.windows(2).all(|pair| pair[1] < pair[0]),
+            "every retry asks for less than the ask that was refused, got {asks:?}"
+        );
+    }
+
     /// A fork's prompt cache was written under the thinking budget this sets,
     /// so a smaller one would send it cold. The caller falls back instead.
     #[tokio::test]
@@ -1121,6 +1176,7 @@ mod tests {
                         message: REJECTED_BODY.into(),
                         retry_after: None,
                         retry_refused: self.retry_refused,
+                        uncapped: false,
                     });
                 }
                 Ok(StreamResponse {

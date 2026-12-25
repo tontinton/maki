@@ -203,7 +203,7 @@ pub struct ProviderDecl {
     pub session_id: Option<SessionCarrier>,
     /// Send past assistant reasoning back as `reasoning` input items. Only
     /// `codec = "openai-responses"` reads it, and only some providers take
-    /// plaintext reasoning back.
+    /// reasoning back.
     #[serde(default)]
     pub replay_reasoning: bool,
     /// This and the next three describe a model no row or listing covers.
@@ -952,7 +952,7 @@ impl AuthState {
             DeclaredKeys::Resolved { pool, .. } => Ok(Some(pool.clone())),
             DeclaredKeys::Missing { env_var, message } => {
                 debug!(slug, env_var, "declared api key did not resolve");
-                Err(AgentError::Config {
+                Err(AgentError::NotConfigured {
                     message: message.clone(),
                 })
             }
@@ -1228,8 +1228,8 @@ impl PluginProvider {
     /// The single place `map_error` is applied, so it cannot cover streaming
     /// and miss the rest. The hook may restate the status and the message and
     /// nothing else: `retry_after` and `retry_refused` are what the server
-    /// actually said, and retryability is derived from the status by
-    /// `retry_kind`.
+    /// actually said, `uncapped` is what the codec sent, and retryability is
+    /// derived from the status by `retry_kind`.
     fn mapped<'a, T: Send + 'a>(
         &'a self,
         result: Result<T, AgentError>,
@@ -1243,6 +1243,7 @@ impl PluginProvider {
                 message,
                 retry_after,
                 retry_refused,
+                uncapped,
             }) = result
             else {
                 return result;
@@ -1261,6 +1262,7 @@ impl PluginProvider {
                 message,
                 retry_after,
                 retry_refused,
+                uncapped,
             })
         })
     }
@@ -3477,6 +3479,7 @@ mod tests {
             message: UPSTREAM_SAID_NO.to_string(),
             retry_after,
             retry_refused: false,
+            uncapped: false,
         }
     }
 
@@ -3519,6 +3522,7 @@ mod tests {
                 message: UPSTREAM_SAID_NO.to_string(),
                 retry_after: Some(RETRY_AFTER),
                 retry_refused,
+                uncapped: false,
             }))
             .await
             .unwrap_err();

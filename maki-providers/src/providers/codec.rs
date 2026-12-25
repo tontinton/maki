@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use maki_config::providers::{Protocol, ProvidersConfig, configured_base_url};
 use maki_storage::id::SessionRef;
 
-use super::custom::{self, THINKING_FIELD};
+use super::custom;
 use super::openai::responses;
 use super::openai_compat::{DEFAULT_MAX_TOKENS_FIELD, OpenAiCompatConfig, OpenAiCompatProvider};
 use super::{KeyRotation, ResolvedAuth, Timeouts};
@@ -539,13 +539,16 @@ impl CompatProvider {
         event_tx: &UnboundedSender<ProviderEvent>,
         auth: &ResolvedAuth,
     ) -> Result<StreamResponse, AgentError> {
-        let thinking_keys: &[&str] = if custom::carries_undeclared_thinking(model, &body) {
-            &[THINKING_FIELD]
-        } else {
-            &[]
-        };
+        let thinking_key = custom::undeclared_thinking_key(model, &body);
         self.compat
-            .stream_with_thinking_retry(model, headers, body, thinking_keys, event_tx, auth)
+            .stream_with_thinking_retry(
+                model,
+                headers,
+                body,
+                thinking_key.as_slice(),
+                event_tx,
+                auth,
+            )
             .await
     }
 }
@@ -606,6 +609,7 @@ impl Provider for CompatProvider {
                     event_tx,
                     &auth,
                     self.compat.stream_timeout(),
+                    self.replay_reasoning,
                 )
                 .await;
             }

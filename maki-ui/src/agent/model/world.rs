@@ -328,7 +328,7 @@ pub(super) struct World {
 }
 
 impl World {
-    pub(super) async fn new(feed: Feed) -> Self {
+    pub(super) async fn new(feed: Feed, tail: u32) -> Self {
         forget_work();
         let source = ToolSource {
             plugin: Arc::from(PLUGIN),
@@ -352,7 +352,10 @@ impl World {
             Arc::default(),
         ));
         let stack = AttachedStack {
-            config: AgentConfig::default(),
+            config: AgentConfig {
+                compaction_keep_recent: tail,
+                ..AgentConfig::default()
+            },
             tool_output_lines: ToolOutputLines::default(),
             permissions: Arc::clone(&permissions),
             mcp: None,
@@ -688,6 +691,7 @@ impl World {
                     message: REFUSED.into(),
                     retry_after: None,
                     retry_refused: false,
+                    uncapped: false,
                 });
             }
             EndWork(nth) => {

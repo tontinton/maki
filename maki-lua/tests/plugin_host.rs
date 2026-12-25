@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use maki_lua::test_support::wait_next;
@@ -20,8 +22,8 @@ use maki_agent::template::Vars;
 use maki_agent::tools::test_support::{stub_ctx, stub_seed};
 use maki_agent::tools::{
     CallOrigin, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool,
-    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolReach,
-    ToolRegistry, ToolSource, timeout_annotation,
+    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive,
+    ToolOutputMode, ToolReach, ToolRegistry, ToolSource, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, Envelope, EventSender, ModelSlot,
@@ -6042,6 +6044,38 @@ fn write_tool_append_reports_appended_bytes_and_file_size() {
     );
 }
 
+/// `read` never shows the trailing newline, so an overwrite whose `content`
+/// omits one must not drop it from a file that ended with it. An append is
+/// the file's tail verbatim, so it adds nothing. Full mode is code making the
+/// call, and code means the bytes it passes.
+#[test_case::test_case("alpha\n", "beta", "beta\n", false, ToolOutputMode::Compact ; "overwrite_keeps_a_trailing_newline")]
+#[test_case::test_case("alpha", "beta", "beta", false, ToolOutputMode::Compact ; "overwrite_adds_no_newline_without_one")]
+#[test_case::test_case("alpha\n", "beta", "alpha\nbeta", true, ToolOutputMode::Compact ; "append_stays_verbatim")]
+#[test_case::test_case("", "beta", "beta", false, ToolOutputMode::Compact ; "a_new_file_stays_verbatim")]
+#[test_case::test_case("alpha\n", "beta", "beta", false, ToolOutputMode::Full ; "a_call_from_code_stays_verbatim")]
+fn write_tool_preserves_a_trailing_newline(
+    existing: &str,
+    content: &str,
+    expected: &str,
+    append: bool,
+    output_mode: ToolOutputMode,
+) {
+    let (reg, _host) = builtins_host();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("notes.txt");
+    if !existing.is_empty() {
+        std::fs::write(&path, existing).unwrap();
+    }
+
+    let input = json!({"path": path, "content": content, "append": append});
+    let inv = reg.get("write").unwrap().tool.parse(&input).unwrap();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.output_mode = output_mode;
+    runtime().block_on(inv.execute(&ctx)).output.unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+}
+
 /// The paths are not `.md`: compiling the markdown syntax costs seconds of
 /// CPU in a debug build, which a loaded CI runner stretches past the 30s
 /// restore barrier, and the assertions only read plain text.
@@ -9763,4 +9797,19 @@ fn bash_note_names_only_tools_the_model_can_call(
         config.allowed_tools = owned(allowed);
     });
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
+}
+
+/// Timers wait for the UI, and a headless host never gets one.
+#[test]
+fn a_timer_fires_on_a_headless_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let fired = dir.path().join("fired");
+    let host = PluginHost::start(fresh_registry(), Interaction::None, true).unwrap();
+    host.load_source(
+        "headless_timer",
+        &format!(r#"maki.defer_fn(function() maki.fs.write({fired:?}, "") end, 0)"#),
+    )
+    .unwrap();
+
+    poll_until("the timer never fired", || fired.exists().then_some(()));
 }

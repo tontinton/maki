@@ -1751,11 +1751,8 @@ async fn dispatch_racing_live(
         tokio::select! {
             biased;
             done = &mut run => {
-                // Not `try_recv`, see `maki_agent::channel`. A send still on
-                // its way counts, so nothing queued behind it is lost.
-                while !rx.is_empty()
-                    && let Some(ev) = rx.recv().await
-                {
+                rx.close();
+                while let Some(ev) = rx.recv().await {
                     cbs.deliver(ev).await;
                 }
                 return done;

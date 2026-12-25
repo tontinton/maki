@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +14,17 @@ const MCP_CONFIG_FILE: &str = "mcp.toml";
 pub(super) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const SECRET_NEEDS_CLIENT_ID: &str = "oauth.client_secret needs client_id";
 const HTTPS_CALLBACK_NEEDS_PORT: &str = "oauth.callback_scheme \"https\" needs callback_port to match the redirect URI registered with the provider";
+const AUTH_PARAM_RESERVED: &str = "is set by the login itself";
+const RESERVED_AUTH_PARAMS: &[&str] = &[
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "resource",
+];
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
@@ -223,6 +234,8 @@ pub struct OauthClientConfig {
     /// listener, so the user pastes the redirect URL from the browser instead.
     #[serde(default)]
     pub callback_scheme: CallbackScheme,
+    #[serde(default)]
+    pub auth_params: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,6 +291,19 @@ fn expand_map(
         .collect()
 }
 
+/// Lets the secret come from the environment instead of sitting in `mcp.toml`.
+fn expand_oauth(server: &str, mut oauth: OauthClientConfig) -> Result<OauthClientConfig, McpError> {
+    for (field, value) in [
+        ("oauth.client_id", &mut oauth.client_id),
+        ("oauth.client_secret", &mut oauth.client_secret),
+    ] {
+        if let Some(v) = value.as_deref() {
+            *value = Some(expand_env(v).map_err(|var| unset_var(server, field, &var))?);
+        }
+    }
+    Ok(oauth)
+}
+
 /// `${VAR}` goes first, so a variable can hold `~` or an absolute path. A relative
 /// path starts from the folder of the `mcp.toml` that sets it, so a global config
 /// works from any cwd.
@@ -331,7 +357,8 @@ pub fn parse_server(
                     "server '{name}' url must start with http:// or https://"
                 )));
             }
-            if let Some(oauth) = &cfg.oauth {
+            let oauth = cfg.oauth.map(|o| expand_oauth(&name, o)).transpose()?;
+            if let Some(oauth) = &oauth {
                 if oauth
                     .callback_path
                     .as_ref()
@@ -351,11 +378,20 @@ pub fn parse_server(
                         "server '{name}' {HTTPS_CALLBACK_NEEDS_PORT}"
                     )));
                 }
+                if let Some(key) = oauth
+                    .auth_params
+                    .keys()
+                    .find(|k| RESERVED_AUTH_PARAMS.contains(&k.as_str()))
+                {
+                    return Err(McpError::Config(format!(
+                        "server '{name}' oauth.auth_params.{key} {AUTH_PARAM_RESERVED}"
+                    )));
+                }
             }
             Transport::Http {
                 url: cfg.url,
                 headers: expand_map(&name, "header", cfg.headers)?,
-                oauth: cfg.oauth,
+                oauth,
                 ca_file: cfg
                     .ca_file
                     .map(|path| resolve_ca_file(&name, &path, config_path))
@@ -729,6 +765,62 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
     }
 
     #[test]
+    fn oauth_client_credentials_expand_env() {
+        unsafe { std::env::set_var("MAKI_TEST_MCP_OAUTH_SECRET_84421", "s3cret") };
+        let config: McpConfig = toml::from_str(
+            r#"
+[mcp.acme]
+url = "https://mcp.acme.example.com/mcp"
+oauth = { client_id = "acme-client", client_secret = "${MAKI_TEST_MCP_OAUTH_SECRET_84421}" }
+"#,
+        )
+        .unwrap();
+        match parse("acme", config.mcp["acme"].clone()).unwrap().transport {
+            Transport::Http { oauth, .. } => {
+                assert_eq!(oauth.unwrap().client_secret.as_deref(), Some("s3cret"));
+            }
+            _ => panic!("expected Http"),
+        }
+    }
+
+    #[test]
+    fn oauth_client_secret_unset_var_names_the_field() {
+        let config: McpConfig = toml::from_str(
+            r#"
+[mcp.acme]
+url = "https://mcp.acme.example.com/mcp"
+oauth = { client_id = "acme-client", client_secret = "${MAKI_TEST_MCP_UNSET_84421}" }
+"#,
+        )
+        .unwrap();
+        let msg = parse("acme", config.mcp["acme"].clone())
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("oauth.client_secret"), "got: {msg}");
+        assert!(msg.contains("MAKI_TEST_MCP_UNSET_84421"), "got: {msg}");
+    }
+
+    #[test]
+    fn oauth_auth_params_parse() {
+        let config: McpConfig = toml::from_str(
+            r#"
+[mcp.acme]
+url = "https://mcp.acme.example.com/mcp"
+oauth = { client_id = "acme-client", auth_params = { access_type = "offline", prompt = "consent" } }
+"#,
+        )
+        .unwrap();
+        match parse("acme", config.mcp["acme"].clone()).unwrap().transport {
+            Transport::Http { oauth, .. } => {
+                let params = oauth.unwrap().auth_params;
+                assert_eq!(params["access_type"], "offline");
+                assert_eq!(params["prompt"], "consent");
+            }
+            _ => panic!("expected Http"),
+        }
+    }
+
+    #[test]
     fn oauth_client_secret_and_port_optional() {
         let config: McpConfig = toml::from_str(
             "[mcp.acme]\nurl = \"https://mcp.acme.example.com/mcp\"\noauth = { client_id = \"acme-client\" }\n",
@@ -775,6 +867,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
 
     #[test_case("client_id = \"acme-client\", callback_scheme = \"https\"", HTTPS_CALLBACK_NEEDS_PORT ; "https_without_port")]
     #[test_case("client_secret = \"s3cret\"",                                  SECRET_NEEDS_CLIENT_ID    ; "secret_without_client_id")]
+    #[test_case("auth_params = { state = \"fixed\" }",                         AUTH_PARAM_RESERVED       ; "auth_params_reserved")]
     fn oauth_invalid_rejected(fields: &str, expected: &str) {
         let config: McpConfig = toml::from_str(&format!(
             "[mcp.acme]\nurl = \"https://mcp.acme.example.com/mcp\"\noauth = {{ {fields} }}\n"

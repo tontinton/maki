@@ -327,7 +327,8 @@ fn required_role(block: &ContentBlock) -> Option<Role> {
     match block {
         ContentBlock::ToolUse { .. }
         | ContentBlock::Thinking { .. }
-        | ContentBlock::RedactedThinking { .. } => Some(Role::Assistant),
+        | ContentBlock::RedactedThinking { .. }
+        | ContentBlock::EncryptedReasoning { .. } => Some(Role::Assistant),
         ContentBlock::ToolResult { .. } => Some(Role::User),
         _ => None,
     }

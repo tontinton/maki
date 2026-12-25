@@ -336,7 +336,7 @@ session: [SESSION_ID]
     },
     {
       "name": "write",
-      "description": "Write content to a file, replacing existing content.\n\n- Creates parent directories if needed.\n- Always read the file first before writing.\n- NEVER create files unless absolutely necessary - prefer editing existing files.\n- NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.",
+      "description": "Write content to a file, replacing existing content.\n\n- Creates parent directories if needed.\n- Overwriting a file that ends with a newline keeps one when `content` omits it.\n- Always read the file first before writing.\n- NEVER create files unless absolutely necessary - prefer editing existing files.\n- NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.",
       "input_schema": {
         "type": "object",
         "properties": {

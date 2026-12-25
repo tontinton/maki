@@ -3864,7 +3864,7 @@ maki.api.register_tool({
             content: vec![ContentBlock::ToolUse {
                 id: GUARDED_CALL.into(),
                 name: GUARDED_CALL.into(),
-                input: Value::Null,
+                input: json!({ REPLY: REPLY }),
                 thought_signature: None,
                 input_error: None,
             }],

@@ -3458,10 +3458,11 @@ mod tests {
         assert_eq!(last_usage_totals(&projected, None), whole);
     }
 
-    #[test]
-    fn usage_carries_the_turns_stop_reason() {
+    #[test_case(ProviderStopReason::ToolUse, StopReason::ToolUse ; "a_known_one")]
+    #[test_case(ProviderStopReason::Refusal, StopReason::Unknown(json!("refusal")) ; "a_refusal_by_its_name")]
+    fn usage_carries_the_turns_stop_reason(reason: ProviderStopReason, told: StopReason) {
         let stopped = TurnCompleteEvent {
-            stop_reason: Some(ProviderStopReason::ToolUse),
+            stop_reason: Some(reason),
             ..turn_event(calling(CALL, TOOL))
         };
         let stopped = AgentEvent::TurnComplete(Box::new(stopped));
@@ -3472,7 +3473,7 @@ mod tests {
                 SessionEvent::Usage { stop_reason, .. } => Some(stop_reason.clone()),
                 _ => None,
             });
-        assert_eq!(reported, Some(Some(StopReason::ToolUse)));
+        assert_eq!(reported, Some(Some(told)));
     }
 
     /// The close comes after everything the subagent said, and a run it

@@ -1,6 +1,8 @@
 //! Tests the batch plugin's policy end-to-end: real plugin source, real
 //! `maki.async.gather`, with tool dispatch replaced by a scriptable Lua stub.
 
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use maki_lua::test_support::wait_next;
@@ -23,7 +25,9 @@ use maki_agent::{
 };
 use maki_config::ToolOutputLines;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
-use maki_lua::{Documents, KILL_GRACE, MoveOutcome, PluginHost, PluginPermissions, UiAction};
+use maki_lua::{
+    Documents, Interaction, KILL_GRACE, MoveOutcome, PluginHost, PluginPermissions, UiAction,
+};
 use maki_providers::{TaskAnswer, TaskSettled};
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -1810,10 +1814,14 @@ maki.api.register_tool({
 "#;
 
 /// A redraw hands over the bodies of every child, so the lines one of them
-/// prints must share it.
-#[test]
-fn a_batch_is_drawn_once_for_all_a_child_prints_in_a_frame() {
-    let (reg, host) = load_with_batch(PRINTER_SRC);
+/// prints must share it. It waits for a timer, which a host without a UI fires
+/// too.
+#[test_case(Interaction::Tty ; "in_a_ui")]
+#[test_case(Interaction::None ; "headless")]
+fn a_batch_is_drawn_once_for_all_a_child_prints_in_a_frame(interaction: Interaction) {
+    let (reg, mut host) = load_with_batch_on(interaction, PRINTER_SRC);
+    // Timers wait for the UI to take this.
+    let _ui = (interaction == Interaction::Tty).then(|| host.take_ui_action_rx());
     let call = json!({ "tool": PRINTER_TOOL, "parameters": {} });
     let (state, _) = exec_batch_live(&host, &reg, json!([call]));
     assert_eq!(state["children"][0]["output"], "1", "{state}");
@@ -2014,8 +2022,15 @@ fn hl_child_src(tool: &str) -> String {
 }
 
 fn load_with_batch(child_src: &str) -> (Arc<ToolRegistry>, PluginHost) {
+    load_with_batch_on(Interaction::Tty, child_src)
+}
+
+fn load_with_batch_on(
+    interaction: Interaction,
+    child_src: &str,
+) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::start(Arc::clone(&reg), interaction, true).unwrap();
     load_source_as_bundled(
         &host,
         BATCH_PLUGIN,

@@ -478,13 +478,28 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// Reasoning a provider hands back only encrypted, with the id of the item
+    /// it came from. Only the codec of the provider that wrote it replays it;
+    /// every other provider gets nothing.
+    EncryptedReasoning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_id: Option<String>,
+        /// The spec of the model that wrote `data`. Only it can read the blob
+        /// back, so replaying it anywhere else wastes the item or gets it
+        /// rejected. `None` on data from before this field, never replayed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        data: String,
+    },
     ToolUse {
         id: String,
         name: String,
+        #[serde(deserialize_with = "tool_input")]
         input: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thought_signature: Option<String>,
-        /// Set when the provider could not decode the call's JSON arguments.
+        /// Set when the provider could not decode the call's JSON arguments, or
+        /// the stream ended before they were complete.
         /// Dispatch reads it before the call reaches history, and providers
         /// reject it as an unknown wire field, so it never leaves memory.
         #[serde(skip)]
@@ -518,6 +533,14 @@ pub enum ContentBlock {
     /// Must stay the last variant (see [`KNOWN_BLOCK_TYPES`]).
     #[serde(skip)]
     Unknown(Value),
+}
+
+/// Older builds saved `input: null` for a call the stream had cut off and for
+/// a Gemini call without args. Anthropic answers every request that replays
+/// one with a 400, so without this such a session could never be resumed.
+fn tool_input<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    let input = Value::deserialize(deserializer)?;
+    Ok(if input.is_null() { json!({}) } else { input })
 }
 
 fn block_type(raw: &Value) -> Option<&str> {
@@ -559,7 +582,10 @@ impl Serialize for ContentBlock {
 
 impl ContentBlock {
     pub fn is_thinking(&self) -> bool {
-        matches!(self, Self::Thinking { .. } | Self::RedactedThinking { .. })
+        matches!(
+            self,
+            Self::Thinking { .. } | Self::RedactedThinking { .. } | Self::EncryptedReasoning { .. }
+        )
     }
 
     /// Why a strict reader (transcript import) must refuse this block, or
@@ -629,8 +655,8 @@ impl ContentBlock {
         }
     }
 
-    /// A call whose JSON arguments the provider could not decode. `error` is
-    /// what the dispatcher reports in the tool result.
+    /// A call whose JSON arguments the provider could not decode, or never got
+    /// in full. `error` is what the dispatcher reports in the tool result.
     pub fn invalid_tool_use(id: impl Into<String>, name: impl Into<String>, error: String) -> Self {
         Self::ToolUse {
             id: id.into(),
@@ -1146,6 +1172,8 @@ pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
+    /// The provider declined to answer, usually with no content at all.
+    Refusal,
 }
 
 impl StopReason {
@@ -1154,6 +1182,7 @@ impl StopReason {
             "end_turn" => Self::EndTurn,
             "tool_use" => Self::ToolUse,
             "max_tokens" => Self::MaxTokens,
+            "refusal" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1163,6 +1192,7 @@ impl StopReason {
             "stop" => Self::EndTurn,
             "tool_calls" => Self::ToolUse,
             "length" => Self::MaxTokens,
+            "content_filter" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -1171,10 +1201,7 @@ impl StopReason {
         match s {
             "STOP" => Self::EndTurn,
             "MAX_TOKENS" => Self::MaxTokens,
-            "SAFETY" | "RECITATION" => {
-                warn!("Gemini stop reason: {s}, treating as end_turn");
-                Self::EndTurn
-            }
+            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
@@ -2124,6 +2151,7 @@ mod tests {
     #[test_case("end_turn", StopReason::EndTurn   ; "end_turn")]
     #[test_case("tool_use", StopReason::ToolUse   ; "tool_use")]
     #[test_case("max_tokens", StopReason::MaxTokens ; "max_tokens")]
+    #[test_case("refusal", StopReason::Refusal   ; "refusal")]
     #[test_case("unknown", StopReason::EndTurn    ; "unknown_defaults_to_end_turn")]
     fn stop_reason_from_anthropic(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_anthropic(input), expected);
@@ -2132,6 +2160,7 @@ mod tests {
     #[test_case("stop", StopReason::EndTurn       ; "stop_maps_to_end_turn")]
     #[test_case("tool_calls", StopReason::ToolUse ; "tool_calls_maps_to_tool_use")]
     #[test_case("length", StopReason::MaxTokens   ; "length_maps_to_max_tokens")]
+    #[test_case("content_filter", StopReason::Refusal ; "content_filter_maps_to_refusal")]
     #[test_case("unknown", StopReason::EndTurn    ; "unknown_defaults_to_end_turn")]
     fn stop_reason_from_openai(input: &str, expected: StopReason) {
         assert_eq!(StopReason::from_openai(input), expected);
@@ -2431,6 +2460,13 @@ mod tests {
             (Some(error), Some(detail)) => assert!(error.contains(detail), "{error}"),
             (error, detail) => panic!("strict error {error:?}, expected {detail:?}"),
         }
+    }
+
+    #[test]
+    fn stored_tool_call_with_a_null_input_reads_as_an_empty_object() {
+        let stored = json!({ "type": "tool_use", "id": "t1", "name": "read", "input": null });
+        let loaded: ContentBlock = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded, ContentBlock::tool_use("t1", "read", json!({})));
     }
 
     /// A name strum derives but serde does not parse would turn every block

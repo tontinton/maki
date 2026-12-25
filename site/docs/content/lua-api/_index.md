@@ -246,6 +246,9 @@ call that scheduled it has ended or was cancelled, which is what a
 self-dismissing toast needs. For repeating work, use a
 `maki.async.sleep` loop inside `maki.async.spawn`.
 
+A callback that comes due while maki is still starting waits for the UI
+to come up, so it can ask the UI things. Without a UI it does not wait.
+
 You get back a handle. Its `:stop()` cancels a callback that has not
 fired yet, which is how you debounce: schedule, then stop and
 reschedule on every new event. An error raised by the callback is
@@ -5329,8 +5332,8 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
 - `replay_reasoning` (`boolean`) Sends past assistant reasoning back as
   `reasoning` input items, so a follow-up keeps what the model
   worked out earlier. Only `codec = "openai-responses"` accepts
-  it, and only a provider that takes plaintext reasoning back
-  should set it. Defaults to `false`.
+  it. Set it when the provider takes reasoning back, plaintext or
+  encrypted. Defaults to `false`.
 - `models` (`table`) Static model rows, read once at registration. They
   describe models and add to the runtime list. See
   [model rows](/docs/providers/#model-rows).

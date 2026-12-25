@@ -201,7 +201,9 @@ Plugins can add their own entries to the popup, such as issues after `#` or peop
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary.
+Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. The summary is followed by the most recent messages verbatim. `agent.compaction_keep_recent` is the token budget for that tail, counted from the newest message back. It defaults to 0, which disables the tail.
+
+Keeping the tail gives up the cheap fork summary. A fork has to extend the last request Maki sent, and with a tail the summarized part is shorter than that request. The summary then runs as a new request with no cached discount. See [fork mode](/docs/hooks/#fork-mode) for the full conditions.
 
 - `/compact` compacts now. `/compact keep the repro steps` steers that one summary.
 - `agent.compaction_instructions` steers every summary.

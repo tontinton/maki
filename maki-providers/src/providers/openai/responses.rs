@@ -22,6 +22,7 @@ use crate::{
 
 const RESPONSES_PATH: &str = "/responses";
 const FAILED_RESPONSE_STATUS: u16 = 500;
+const CONTENT_FILTER_REASON: &str = "content_filter";
 
 pub(crate) enum SystemChannel {
     Instructions,
@@ -41,7 +42,7 @@ pub(crate) fn build_body(
     replay_reasoning: bool,
     system_channel: SystemChannel,
 ) -> Value {
-    let mut input = convert_input(messages, replay_reasoning);
+    let mut input = convert_input(messages, replay_reasoning, &model.spec());
     if matches!(system_channel, SystemChannel::DeveloperMessage)
         && !system.is_empty()
         && let Value::Array(items) = &mut input
@@ -97,7 +98,11 @@ pub(crate) fn apply_responses_reasoning(
     }
 }
 
-pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Value {
+pub(crate) fn convert_input(
+    messages: &[Message],
+    replay_reasoning: bool,
+    model_spec: &str,
+) -> Value {
     let mut input = Vec::new();
 
     for msg in messages {
@@ -133,6 +138,7 @@ pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Val
                         ContentBlock::ToolUse { .. }
                         | ContentBlock::Thinking { .. }
                         | ContentBlock::RedactedThinking { .. }
+                        | ContentBlock::EncryptedReasoning { .. }
                         | ContentBlock::Unknown(_) => {}
                     }
                 }
@@ -140,6 +146,7 @@ pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Val
             Role::Assistant => {
                 let mut reasoning = String::new();
                 let mut reasoning_id = None;
+                let mut encrypted_reasoning = Vec::new();
                 let mut text_parts = Vec::new();
                 let mut tool_calls = Vec::new();
 
@@ -152,6 +159,25 @@ pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Val
                         } => {
                             reasoning.push_str(thinking);
                             reasoning_id = reasoning_id.or_else(|| id.clone());
+                        }
+                        ContentBlock::EncryptedReasoning {
+                            data,
+                            reasoning_id: id,
+                            model: writer,
+                        } => {
+                            // Only the model that wrote the blob can read it
+                            // back, so anything else is dropped, id included.
+                            if replay_reasoning && writer.as_deref() == Some(model_spec) {
+                                let mut item = json!({
+                                    "type": "reasoning",
+                                    "summary": [],
+                                    "encrypted_content": data,
+                                });
+                                if let Some(id) = id {
+                                    item["id"] = json!(id);
+                                }
+                                encrypted_reasoning.push(item);
+                            }
                         }
                         ContentBlock::Text { text } => text_parts.push(text.as_str()),
                         ContentBlock::ToolUse {
@@ -166,7 +192,11 @@ pub(crate) fn convert_input(messages: &[Message], replay_reasoning: bool) -> Val
                     }
                 }
 
-                if replay_reasoning && !reasoning.is_empty() {
+                // A provider that returns its reasoning encrypted only takes
+                // those items back, never the plaintext next to them.
+                if !encrypted_reasoning.is_empty() {
+                    input.extend(encrypted_reasoning);
+                } else if replay_reasoning && !reasoning.is_empty() {
                     let mut item = json!({
                         "type": "reasoning",
                         "summary": [],
@@ -246,7 +276,9 @@ fn strip_summary(body: &mut Value) {
 }
 
 /// `headers` are the provider's own for this request: over maki's, under
-/// the credentials.
+/// the credentials. Without `replay_reasoning` encrypted reasoning is dropped,
+/// as nothing would ever read it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn do_stream(
     client: &Client,
     model: &crate::model::Model,
@@ -255,6 +287,7 @@ pub(crate) async fn do_stream(
     event_tx: &UnboundedSender<ProviderEvent>,
     auth: &ResolvedAuth,
     stream_timeout: Duration,
+    replay_reasoning: bool,
 ) -> Result<StreamResponse, AgentError> {
     let base = auth.base_url.as_deref().ok_or_else(|| AgentError::Config {
         message: "Responses API requires a base_url in auth".into(),
@@ -272,6 +305,7 @@ pub(crate) async fn do_stream(
         auth,
         base,
         stream_timeout,
+        replay_reasoning,
     )
     .await;
     match result {
@@ -287,6 +321,7 @@ pub(crate) async fn do_stream(
                 auth,
                 base,
                 stream_timeout,
+                replay_reasoning,
             )
             .await
         }
@@ -304,6 +339,7 @@ async fn post_responses(
     auth: &ResolvedAuth,
     base: &str,
     stream_timeout: Duration,
+    replay_reasoning: bool,
 ) -> Result<StreamResponse, AgentError> {
     let json_body = serde_json::to_vec(body)?;
 
@@ -321,10 +357,12 @@ async fn post_responses(
         "sending Responses API request"
     );
 
+    let writer = replay_reasoning.then(|| model.spec());
     ok_sse(client, request, stream_timeout, |body| {
-        parse_sse(body, event_tx)
+        parse_sse(body, event_tx, writer.as_deref())
     })
     .await
+    .map_err(AgentError::without_output_cap)
 }
 
 struct ToolAccumulator {
@@ -354,14 +392,17 @@ fn text_or_json(value: &Value) -> Cow<'_, str> {
     }
 }
 
+/// `writer` is the spec stamped on encrypted reasoning, `None` to drop it.
 pub(crate) async fn parse_sse(
     mut events: SseBody,
     event_tx: &UnboundedSender<ProviderEvent>,
+    writer: Option<&str>,
 ) -> Result<StreamResponse, AgentError> {
     let mut streamed = StreamedText::default();
     let mut tool_accumulators: Vec<ToolAccumulator> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
+    let mut content_blocks: Vec<ContentBlock> = Vec::new();
 
     while let Some(event) = events.try_next().await? {
         let Some(data) = event.data.as_deref().map(str::trim) else {
@@ -451,6 +492,20 @@ pub(crate) async fn parse_sse(
 
             "response.output_item.done" => {
                 let item = &parsed["item"];
+                if item["type"].as_str() == Some("reasoning")
+                    && let Some(writer) = writer
+                    && let Some(encrypted) = item["encrypted_content"].as_str()
+                    && !encrypted.is_empty()
+                {
+                    content_blocks.push(ContentBlock::EncryptedReasoning {
+                        reasoning_id: item["id"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                        model: Some(writer.to_owned()),
+                        data: encrypted.to_owned(),
+                    });
+                }
                 if item["type"].as_str() == Some("function_call") {
                     let call_id = item["call_id"].as_str().unwrap_or_default().to_string();
                     let name = item["name"].as_str().unwrap_or_default().to_string();
@@ -512,7 +567,7 @@ pub(crate) async fn parse_sse(
                             StopReason::ToolUse
                         }
                     }
-                    "incomplete" => StopReason::MaxTokens,
+                    "incomplete" => incomplete_reason(&parsed),
                     _ => StopReason::EndTurn,
                 });
             }
@@ -521,7 +576,7 @@ pub(crate) async fn parse_sse(
                 if let Some(parsed_usage) = parse_usage(&parsed) {
                     usage = parsed_usage;
                 }
-                stop_reason = Some(StopReason::MaxTokens);
+                stop_reason = Some(incomplete_reason(&parsed));
             }
 
             "response.failed" => {
@@ -541,7 +596,7 @@ pub(crate) async fn parse_sse(
         }
     }
 
-    let mut content_blocks = streamed.into_blocks();
+    content_blocks.extend(streamed.into_blocks());
 
     for acc in tool_accumulators {
         let block = match parse_tool_input(&acc.name, &acc.arguments) {
@@ -552,6 +607,13 @@ pub(crate) async fn parse_sse(
     }
 
     Ok(assistant_response(content_blocks, usage, stop_reason))
+}
+
+fn incomplete_reason(event: &Value) -> StopReason {
+    match event["response"]["incomplete_details"]["reason"].as_str() {
+        Some(CONTENT_FILTER_REASON) => StopReason::Refusal,
+        _ => StopReason::MaxTokens,
+    }
 }
 
 /// The usage a `response.completed` or `response.incomplete` event carries.
@@ -581,10 +643,11 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
+    use crate::Overflow;
     use crate::providers::wire_fixture::{
         LINK_ON_THE_WIRE, SYSTEM, TOOL_USE_ID, image_result, tool_load_turn, tools,
     };
-    use crate::test_support::{sse_body, sse_event};
+    use crate::test_support::{Canned, serve, sse_body, sse_event};
 
     const OVERLOAD_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
     const BAD_REQUEST_MESSAGE: &str = "Invalid value for 'model'";
@@ -592,6 +655,10 @@ mod tests {
     const TOOL_NAME: &str = "word_count";
     const TOOL_DESCRIPTION: &str = "Count words.";
     const TOOL_MUST_SURVIVE: &str = "a tool without a schema still belongs in the request";
+    const REFUSED_FOR_SIZE: &[Canned] = &[Canned::json(
+        400,
+        r#"{"error":{"message":"the request is too long for this model's context"}}"#,
+    )];
 
     #[test]
     fn strip_summary_keeps_effort() {
@@ -677,9 +744,32 @@ mod tests {
         });
     }
 
+    /// `build_body` sends no output cap, so a refusal that blames neither half
+    /// must not send the agent off to ask for less.
+    #[tokio::test]
+    async fn a_refusal_for_size_blames_the_prompt() {
+        let (base_url, _requests) = serve(REFUSED_FOR_SIZE);
+        let (tx, _rx) = unbounded_channel();
+
+        let error = do_stream(
+            &Client::new(),
+            &Model::from_spec(GPT_SPEC).unwrap(),
+            &HeaderMap::new(),
+            &json!({}),
+            &tx,
+            &ResolvedAuth::for_test(Some(base_url), Vec::new()),
+            Duration::from_secs(1),
+            false,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.overflow(), Some(Overflow::Prompt));
+    }
+
     async fn run_sse(sse: &str) -> (Result<StreamResponse, AgentError>, Vec<ProviderEvent>) {
         let (tx, mut rx) = unbounded_channel();
-        let result = parse_sse(sse_body(sse.as_bytes()), &tx).await;
+        let result = parse_sse(sse_body(sse.as_bytes()), &tx, Some(MODEL)).await;
         (result, iter::from_fn(|| rx.try_recv().ok()).collect())
     }
 
@@ -858,6 +948,20 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         );
     }
 
+    #[tokio::test]
+    async fn parse_sse_content_filter_is_a_refusal() {
+        let sse = sse_event(
+            "response.incomplete",
+            &json!({"response": {
+                "status": "incomplete",
+                "incomplete_details": {"reason": CONTENT_FILTER_REASON},
+            }}),
+        );
+
+        let (resp, _) = run_sse(&sse).await;
+        assert_eq!(resp.unwrap().stop_reason, Some(StopReason::Refusal));
+    }
+
     #[test]
     fn convert_input_structure() {
         let messages = vec![
@@ -879,7 +983,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             },
         ];
 
-        let input = convert_input(&messages, false);
+        let input = convert_input(&messages, false, MODEL);
         let items = input.as_array().unwrap();
 
         assert_eq!(items[0]["type"], "message");
@@ -901,6 +1005,156 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert_eq!(items[3]["output"], "file.txt");
     }
 
+    const ENCRYPTED: &str = "rt1.0.opaque";
+    const LATER_ENCRYPTED: &str = "rt1.1.opaque";
+    const MODEL: &str = "subq/mistral-large-4";
+
+    fn encrypted_reasoning(writer: Option<&str>) -> ContentBlock {
+        ContentBlock::EncryptedReasoning {
+            data: ENCRYPTED.to_string(),
+            reasoning_id: Some("rs_1".to_string()),
+            model: writer.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn convert_input_replays_encrypted_reasoning_verbatim() {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![
+                encrypted_reasoning(Some(MODEL)),
+                ContentBlock::EncryptedReasoning {
+                    data: LATER_ENCRYPTED.to_string(),
+                    reasoning_id: Some("rs_2".to_string()),
+                    model: Some(MODEL.to_string()),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_1".to_string(),
+                    name: "word_count".to_string(),
+                    input: json!({"text": "a b c"}),
+                    thought_signature: None,
+                    input_error: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let messages = [Message::user("count".to_string()), assistant];
+
+        let input = convert_input(&messages, true, MODEL);
+        let items = input.as_array().unwrap();
+
+        assert_eq!(items[1]["type"], "reasoning");
+        assert_eq!(items[1]["summary"], json!([]));
+        assert_eq!(items[1]["encrypted_content"], ENCRYPTED);
+        assert_eq!(items[1]["id"], "rs_1");
+        assert!(items[1].get("content").is_none());
+        assert_eq!(items[2]["encrypted_content"], LATER_ENCRYPTED);
+        assert_eq!(items[2]["id"], "rs_2");
+        assert_eq!(items[3]["type"], "function_call");
+
+        let dropped = convert_input(&messages, false, MODEL);
+        assert_eq!(dropped[1]["type"], "function_call");
+    }
+
+    /// The blob only decrypts for the model that wrote it, so a session that
+    /// switched models or providers must not send it back, id included.
+    #[test_case(Some("xai/grok-4") ; "another provider")]
+    #[test_case(Some("subq/mistral-small-latest") ; "another model of the same provider")]
+    #[test_case(None ; "written before the writer was kept")]
+    fn convert_input_skips_foreign_encrypted_reasoning(writer: Option<&str>) {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![
+                encrypted_reasoning(writer),
+                ContentBlock::Text {
+                    text: "answer".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let messages = [Message::user("count".to_string()), assistant];
+
+        let input = convert_input(&messages, true, MODEL);
+
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["content"][0]["text"], "answer");
+    }
+
+    #[test_case(Some(MODEL), &[(ENCRYPTED, "rs_1"), (LATER_ENCRYPTED, "rs_2")] ; "every item, stamped with its writer")]
+    #[test_case(None, &[] ; "none when nothing would replay them")]
+    #[tokio::test]
+    async fn parse_sse_keeps_encrypted_reasoning(writer: Option<&str>, expected: &[(&str, &str)]) {
+        let sse = "\
+event: response.output_item.added\n\
+data: {\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"status\":\"in_progress\"}}\n\
+\n\
+event: response.output_item.done\n\
+data: {\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"rt1.0.opaque\",\"status\":\"completed\"}}\n\
+\n\
+event: response.output_item.done\n\
+data: {\"output_index\":1,\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"rt1.1.opaque\",\"status\":\"completed\"}}\n\
+\n\
+event: response.output_text.delta\n\
+data: {\"delta\":\"pong\"}\n\
+\n\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\
+\n";
+
+        let (tx, _rx) = unbounded_channel();
+        let resp = parse_sse(sse_body(sse.as_bytes()), &tx, writer)
+            .await
+            .unwrap();
+
+        let mut blocks: Vec<ContentBlock> = expected
+            .iter()
+            .map(|(data, id)| ContentBlock::EncryptedReasoning {
+                data: data.to_string(),
+                reasoning_id: Some(id.to_string()),
+                model: writer.map(str::to_owned),
+            })
+            .collect();
+        blocks.push(ContentBlock::Text {
+            text: "pong".to_string(),
+        });
+        assert_eq!(resp.message.content, blocks);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_ignores_empty_encrypted_reasoning() {
+        let sse = "\
+event: response.output_item.added\n\
+data: {\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"status\":\"in_progress\"}}\n\
+\n\
+event: response.reasoning_text.delta\n\
+data: {\"delta\":\"plain\"}\n\
+\n\
+event: response.output_item.done\n\
+data: {\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"\",\"status\":\"completed\"}}\n\
+\n\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\
+\n";
+
+        let (resp, _) = run_sse(sse).await;
+        let resp = resp.unwrap();
+
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::Thinking { thinking, reasoning_id, .. } if thinking == "plain" && reasoning_id.as_deref() == Some("rs_1")),
+            "{:?}",
+            resp.message.content
+        );
+        assert!(
+            !resp
+                .message
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::EncryptedReasoning { .. })),
+            "an empty encrypted_content is a placeholder, not encrypted reasoning: {:?}",
+            resp.message.content
+        );
+    }
+
     #[test]
     fn convert_input_replays_past_reasoning() {
         let assistant = |reasoning_id: Option<String>| Message {
@@ -920,7 +1174,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         };
         let messages = [Message::user("hello".to_string()), assistant(None)];
 
-        let input = convert_input(&messages, true);
+        let input = convert_input(&messages, true, MODEL);
         let items = input.as_array().unwrap();
 
         assert_eq!(items[1]["type"], "reasoning");
@@ -932,7 +1186,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert_eq!(items[2]["role"], "assistant");
         assert_eq!(items[2]["content"][0]["text"], "answer");
 
-        let dropped = convert_input(&messages, false);
+        let dropped = convert_input(&messages, false, MODEL);
         assert_eq!(dropped[1]["type"], "message");
         assert_eq!(dropped[1]["role"], "assistant");
 
@@ -940,15 +1194,15 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             Message::user("hello".to_string()),
             assistant(Some("rs_1".to_string())),
         ];
-        let input = convert_input(&with_id, true);
+        let input = convert_input(&with_id, true, MODEL);
         assert_eq!(input[1]["id"], "rs_1");
     }
 
     #[test]
     fn the_call_of_an_image_never_reaches_the_wire() {
         assert_eq!(
-            convert_input(&image_result(Some(TOOL_USE_ID)), true),
-            convert_input(&image_result(None), true),
+            convert_input(&image_result(Some(TOOL_USE_ID)), true, MODEL),
+            convert_input(&image_result(None), true, MODEL),
             "{LINK_ON_THE_WIRE}"
         );
     }
@@ -961,7 +1215,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
             ..Default::default()
         }];
 
-        let input = convert_input(&messages, false);
+        let input = convert_input(&messages, false, MODEL);
         assert_eq!(input[0]["type"], "function_call_output");
         assert_eq!(input[0]["output"], crate::types::EMPTY_RESPONSE_MARKER);
     }

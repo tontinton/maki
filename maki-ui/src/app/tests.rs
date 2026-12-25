@@ -1136,6 +1136,26 @@ fn type_slash(app: &mut App) {
 }
 
 #[test]
+fn late_lua_command_owes_one_frame_for_an_unmatched_query() {
+    let mut app = app_without_splash();
+    let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
+    app.command_palette = CommandPalette::new(Arc::from([]), McpSnapshotReader::empty(), reader);
+    app.input_box.buffer.set_value(RUNNING_PLUGIN_COMMAND);
+    assert!(!palette_open(&mut app));
+
+    assert_owes_one_frame(&mut app, || {
+        writer.publish(vec![LuaCommandInfo {
+            name: RUNNING_PLUGIN_COMMAND.into(),
+            description: String::new().into(),
+            plugin: RUNNING_PLUGIN.into(),
+            reach: only(Permission::Run),
+            max_args: 0,
+        }]);
+    });
+    assert!(palette_open(&mut app));
+}
+
+#[test]
 fn typing_filters_palette() {
     let mut app = test_app();
     type_slash(&mut app);
@@ -8338,6 +8358,22 @@ fn fallback_is_dropped_once_the_keyboard_moved() {
 
     assert!(!took_a_key(&mut events));
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+/// `win:hide()` keeps the focus, like the question form hidden to read the
+/// chat. A binding that falls back there must still type into the input.
+#[test]
+fn a_fallback_skips_a_hidden_focused_window() {
+    let (mut app, probe) = app_binding(KeyCode::Char('a'));
+    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+    let _ = app.float_mgr.drain_commands();
+
+    let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
+    app.keybind_fallback(pressed.id());
+
+    assert!(!took_a_key(&mut events));
+    assert_eq!(app.input_box.buffer.value(), "a");
 }
 
 #[test]

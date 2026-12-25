@@ -810,6 +810,7 @@ maki.api.register_tool({
                         message: LOGIN_LAPSED.into(),
                         retry_after: None,
                         retry_refused: false,
+                        uncapped: false,
                     });
                 }
                 let text = self.texts.lock().unwrap().pop_front().expect(NO_REPLY_LEFT);

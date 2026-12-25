@@ -652,7 +652,9 @@ impl From<Option<StopReason>> for DoneReason {
     fn from(reason: Option<StopReason>) -> Self {
         match reason {
             Some(StopReason::MaxTokens) => Self::MaxTokens,
-            Some(StopReason::EndTurn | StopReason::ToolUse) | None => Self::EndTurn,
+            Some(StopReason::EndTurn | StopReason::ToolUse | StopReason::Refusal) | None => {
+                Self::EndTurn
+            }
         }
     }
 }

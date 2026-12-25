@@ -1,5 +1,7 @@
 //! The session host behind `maki_protocol::SessionApi`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod asks;
 pub mod clock;
 mod host;

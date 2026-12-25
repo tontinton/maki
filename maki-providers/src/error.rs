@@ -19,9 +19,27 @@ use crate::{
     retry::RetryKind,
 };
 
-/// Request fields that cap the *output*. A 400 naming one of them is about the
-/// cap we sent, never about the prompt being too big.
-const OUTPUT_CAP_FIELDS: [&str; 3] = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+/// Request fields that cap the *output*, in lowercase. A 400 naming one of them
+/// is about the cap we sent, never about the prompt being too big.
+const OUTPUT_CAP_FIELDS: [&str; 4] = [
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "maxoutputtokens",
+];
+/// What a quoted `N > M` has to be about before it says the prompt is too big.
+const PROMPT_WORDS: [&str; 2] = ["prompt", "input"];
+/// Wordings that blame the prompt alone. Whole phrases, because a server that
+/// counts both halves names the input too.
+const PROMPT_BLAMED: [&str; 7] = [
+    "prompt is too long",
+    "prompt contains",
+    "input is too long",
+    "input context is too long",
+    "input exceeds",
+    "input token count",
+    "messages resulted in",
+];
 /// Markers of the OpenAI/vLLM shape, which quotes the two halves separately:
 /// `you requested 10000 tokens (6000 in the messages, 4000 in the completion)`.
 const MESSAGES_HALF: &str = " in the messages";
@@ -55,6 +73,10 @@ pub enum Overflow {
     /// The transcript alone does not fit. Dropping context is the only way
     /// through.
     Prompt,
+    /// The request is too large and the message does not say whether the
+    /// transcript or the output cap is at fault, so asking for less output is
+    /// worth a round trip before summarizing the session away.
+    Unclear,
     /// The transcript plus the output budget does not fit, though the
     /// transcript by itself may well. Asking for less output costs nothing, so
     /// this must never be answered by summarizing the transcript away.
@@ -95,23 +117,39 @@ fn number_after(text: &str, marker: &str) -> Option<u32> {
 /// ``input length and `max_tokens` exceed context limit: 199773 + 8192 > 200000``.
 /// All three numbers have to parse, or any prose with a `+` and a `>` would
 /// match.
-fn sum_over_limit(text: &str) -> Option<Overflow> {
+///
+/// A message with a `>` but no `+` quotes the prompt against the limit and no
+/// output half, as in `prompt is too long: 250000 tokens > 200000 maximum`.
+/// Image sizes and output caps are refused in the same shape, so it only counts
+/// when the text before the `>` is about the prompt.
+fn arithmetic_overflow(text: &str) -> Option<Overflow> {
     let (head, limit) = text.split_once(" > ")?;
-    let (prompt, output) = head.rsplit_once(" + ")?;
-    leading_number(output)?;
-    Some(Overflow::Budget {
-        prompt: Some(trailing_number(prompt)?),
-        limit: Some(leading_number(limit)?),
-    })
+    let limit = leading_number(limit)?;
+    if let Some((prompt, output)) = head.rsplit_once(" + ") {
+        leading_number(output)?;
+        return Some(Overflow::Budget {
+            prompt: Some(trailing_number(prompt)?),
+            limit: Some(limit),
+        });
+    }
+    let names = |words: &[&str]| words.iter().any(|word| head.contains(word));
+    if !names(&PROMPT_WORDS) || names(&OUTPUT_CAP_FIELDS) {
+        return None;
+    }
+    let prompt = trailing_number(head.trim_end_matches(|c: char| !c.is_ascii_digit()))?;
+    (prompt > limit).then_some(Overflow::Prompt)
 }
 
-fn budget_overflow(m: &str) -> Option<Overflow> {
-    sum_over_limit(m).or_else(|| {
-        // A zero-token completion half means the prompt alone is the problem,
-        // and no budget is small enough to fix that.
-        (number_before(m, COMPLETION_HALF)? > 0).then(|| Overflow::Budget {
-            prompt: number_before(m, MESSAGES_HALF),
-            limit: number_after(m, OPENAI_LIMIT),
+fn quoted_overflow(m: &str) -> Option<Overflow> {
+    arithmetic_overflow(m).or_else(|| {
+        Some(match number_before(m, COMPLETION_HALF)? {
+            // A zero-token completion half means the prompt alone is the
+            // problem, and no budget is small enough to fix that.
+            0 => Overflow::Prompt,
+            _ => Overflow::Budget {
+                prompt: number_before(m, MESSAGES_HALF),
+                limit: number_after(m, OPENAI_LIMIT),
+            },
         })
     })
 }
@@ -126,9 +164,18 @@ pub enum AgentError {
         retry_after: Option<Duration>,
         /// The server said `x-should-retry: false`.
         retry_refused: bool,
+        /// The request carried no output cap, so there is none to ask less of
+        /// and a refusal for size is always about the prompt.
+        uncapped: bool,
     },
     #[error("{message}")]
     Config { message: String },
+    /// The provider has no credentials: the ordinary state of one the user
+    /// never signed into, not a failure. It projects to
+    /// [`ErrorProjection::Config`], so everything that acts on a config error
+    /// acts on this the same way; only the level it is logged at differs.
+    #[error("{message}")]
+    NotConfigured { message: String },
     #[error("tool error in {tool}: {message}")]
     Tool { tool: String, message: String },
     #[error(transparent)]
@@ -200,7 +247,7 @@ impl AgentError {
                 thinking_unbound: self.is_thinking_unbound(),
                 retry_refused: *retry_refused,
             },
-            Self::Config { .. } => ErrorProjection::Config,
+            Self::Config { .. } | Self::NotConfigured { .. } => ErrorProjection::Config,
             Self::Tool { .. } => ErrorProjection::Tool,
             Self::Io(e) => ErrorProjection::Io(e.kind()),
             Self::Http(e) => ErrorProjection::Http {
@@ -223,7 +270,16 @@ impl AgentError {
             message: message.into(),
             retry_after: None,
             retry_refused: false,
+            uncapped: false,
         }
+    }
+
+    /// For a codec that sends no output cap.
+    pub(crate) fn without_output_cap(mut self) -> Self {
+        if let Self::Api { uncapped, .. } = &mut self {
+            *uncapped = true;
+        }
+        self
     }
 
     /// The server said the same request would fail the same way, so waiting
@@ -255,6 +311,7 @@ impl AgentError {
             Self::Timeout { .. } => Some(RetryKind::Timeout),
             Self::Api { .. }
             | Self::Config { .. }
+            | Self::NotConfigured { .. }
             | Self::Tool { .. }
             | Self::Channel
             | Self::Json(_)
@@ -298,7 +355,10 @@ impl AgentError {
     /// - Synthetic:  400 pass-through from upstream models (OpenAI-compatible)  <https://synthetic.new>
     pub fn overflow(&self) -> Option<Overflow> {
         let Self::Api {
-            status, message, ..
+            status,
+            message,
+            uncapped,
+            ..
         } = self
         else {
             return None;
@@ -311,8 +371,8 @@ impl AgentError {
         // `prompt + max_tokens <= window` name `max_tokens` while reporting a
         // budget overflow, and reading that as "our cap was malformed" turns a
         // one-field fix into an unrecoverable error.
-        if let Some(budget) = budget_overflow(&m) {
-            return Some(budget);
+        if let Some(quoted) = quoted_overflow(&m) {
+            return Some(if *uncapped { Overflow::Prompt } else { quoted });
         }
         if *status == 413 {
             return Some(Overflow::Prompt);
@@ -334,7 +394,12 @@ impl AgentError {
             || m.contains("too long")
             || m.contains("too many")
             || m.contains("maximum");
-        (is_scope && is_overflow).then_some(Overflow::Prompt)
+        let blames_prompt = *uncapped || PROMPT_BLAMED.iter().any(|blame| m.contains(blame));
+        (is_scope && is_overflow).then_some(if blames_prompt {
+            Overflow::Prompt
+        } else {
+            Overflow::Unclear
+        })
     }
 
     /// A thinking block was sent back under a prefix other than the one it
@@ -390,6 +455,8 @@ impl AgentError {
     /// `argument supplied: thinking`, `["body","thinking"]`), so we look for
     /// the name as a whole word. `-` and `_` count as part of a word, or the
     /// `kimi-k2-thinking` model id that servers echo back would match too.
+    /// A gateway that translates to the Responses API names `reasoning_effort`
+    /// as `reasoning.effort`.
     pub fn rejects_param(&self, param: &str) -> bool {
         let Self::Api {
             status, message, ..
@@ -398,9 +465,12 @@ impl AgentError {
             return false;
         };
         BODY_REFUSED_STATUSES.contains(status)
-            && message
+            && (message
                 .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
                 .any(|word| word == param)
+                || param
+                    .split_once('_')
+                    .is_some_and(|(parent, child)| message.contains(&format!("{parent}.{child}"))))
     }
 
     pub fn is_unsupported_reasoning_summary(&self) -> bool {
@@ -433,7 +503,7 @@ impl AgentError {
             return error.message;
         }
         match self {
-            Self::Config { message } => message.clone(),
+            Self::Config { message } | Self::NotConfigured { message } => message.clone(),
             Self::Api {
                 status: 429,
                 retry_refused: false,
@@ -501,6 +571,7 @@ impl AgentError {
             retry_after: header(RETRY_AFTER_HEADER).and_then(parse_retry_after),
             retry_refused: header(SHOULD_RETRY_HEADER)
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case(SHOULD_RETRY_NO)),
+            uncapped: false,
         }
     }
 
@@ -722,6 +793,15 @@ mod tests {
             api_msg(status, body).rejects_param(THINKING_PARAM),
             expected
         );
+    }
+
+    const EFFORT_PARAM: &str = "reasoning_effort";
+
+    #[test_case(r#"{"error":{"message":"unsupported parameter: reasoning_effort"}}"#, true ; "chat_spelling")]
+    #[test_case(r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning.effort"}}"#, true ; "responses_spelling")]
+    #[test_case(UNKNOWN_PARAMETER_BODY, false ; "other_reasoning_field")]
+    fn rejects_param_knows_both_effort_spellings(body: &str, expected: bool) {
+        assert_eq!(api_msg(400, body).rejects_param(EFFORT_PARAM), expected);
     }
 
     fn opencode_body(error_type: &str, message: &str) -> String {
@@ -1010,6 +1090,7 @@ mod tests {
     #[test_case(400, "Invalid 'max_tokens': integer above maximum value. Expected a value <= 32768", false ; "openai_max_tokens_cap")]
     #[test_case(400, "max_completion_tokens is too large: 100000", false                                  ; "openai_max_completion_tokens_cap")]
     #[test_case(400, "max_output_tokens exceeds the model maximum", false                                 ; "max_output_tokens_cap")]
+    #[test_case(400, "maxOutputTokens exceeds the model maximum", false                                   ; "google_max_output_tokens_cap")]
     fn is_context_overflow(status: u16, message: &str, expected: bool) {
         assert_eq!(api_msg(status, message).is_context_overflow(), expected);
     }
@@ -1074,13 +1155,37 @@ mod tests {
     // No budget is small enough to fit a prompt that already overflows alone.
     #[test_case(VLLM_PROMPT_ONLY, Overflow::Prompt ; "an_empty_completion_half_is_a_prompt_overflow")]
     #[test_case("prompt is too long: 250000 tokens > 200000 maximum", Overflow::Prompt ; "anthropic_prompt_alone")]
+    #[test_case("Input is too long for requested model.", Overflow::Prompt ; "input_blamed")]
+    #[test_case("Your input exceeds the context window of this model.", Overflow::Prompt ; "input_blamed_against_the_window")]
+    #[test_case("This model's maximum context length is 128000 tokens. However, your messages resulted in 131000 tokens.", Overflow::Prompt ; "messages_blamed")]
+    // Neither of these says which half overflowed, so the caller can still try
+    // a smaller cap before summarizing the session away.
+    #[test_case("the request is too long for this model's context", Overflow::Unclear ; "nothing_blamed")]
+    #[test_case("maximum context length is 200000 tokens. However, you requested about 210000 tokens (190000 of text input, 20000 in the output).", Overflow::Unclear ; "both_halves_named")]
     fn overflow_kind_is_read_off_the_message(message: &str, expected: Overflow) {
         assert_eq!(api_msg(400, message).overflow(), Some(expected));
     }
 
+    /// Compacting fixes none of these, so they must not read as an overflow.
+    #[test_case("max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens" ; "anthropic_cap")]
+    #[test_case("maxOutputTokens: 100000 > 65536" ; "google_cap")]
+    #[test_case("'max_tokens' is too large: 65536. Your request has 203462 input tokens (65536 > 262144 - 203462)" ; "vllm_cap_next_to_the_input")]
+    #[test_case("image exceeds 5 MB maximum: 5316852 bytes > 5242880 bytes" ; "image")]
+    fn a_limit_that_is_not_the_window_is_not_an_overflow(message: &str) {
+        assert_eq!(api_msg(400, message).overflow(), None);
+    }
+
+    /// Asking for less would send the same body again.
+    #[test_case(ANTHROPIC_BUDGET ; "quoted_halves")]
+    #[test_case("the request is too long for this model's context" ; "nothing_blamed")]
+    fn an_overflow_without_an_output_cap_is_the_prompt(message: &str) {
+        let error = api_msg(400, message).without_output_cap();
+        assert_eq!(error.overflow(), Some(Overflow::Prompt));
+    }
+
     /// One sample per `AgentError` variant. A new variant means a new sample
     /// in [`corpus`] and a bump here, or the corpus quietly stops covering it.
-    const VARIANT_COUNT: usize = 11;
+    const VARIANT_COUNT: usize = 12;
     /// One status per branch the answers below split on: refused for size
     /// (400, 413), stale token (401), dead key but live account (403), rate
     /// limit (429), server trouble (500). The rest behave like one of these.
@@ -1092,13 +1197,14 @@ mod tests {
     const OVERFLOW_ALIAS: &str = "context length exceeded";
     const TOOL_NAME: &str = "bash";
     const CONFIG_MESSAGE: &str = "no model configured";
+    const NOT_CONFIGURED_MESSAGE: &str = "OPENAI_API_KEY not set";
     const TIMEOUT_SECS: u64 = 30;
     const INVALID_URI: &str = "http://[";
     const INVALID_JSON: &str = "{";
 
     /// Every variant, and for `Api` every wording and status the answers are
-    /// known to turn on, crossed with both `Retry-After` shapes and both
-    /// `x-should-retry` answers.
+    /// known to turn on, crossed with both `Retry-After` shapes, both
+    /// `x-should-retry` answers, and a request with and without an output cap.
     async fn corpus() -> Vec<AgentError> {
         let quota = opencode_body("GoUsageLimitError", QUOTA_MESSAGE);
         let model = opencode_body("ModelError", MODEL_MESSAGE);
@@ -1117,12 +1223,15 @@ mod tests {
             for message in messages {
                 for retry_after in [None, CORPUS_RETRY_AFTER] {
                     for retry_refused in [false, true] {
-                        corpus.push(AgentError::Api {
-                            status,
-                            message: message.into(),
-                            retry_after,
-                            retry_refused,
-                        });
+                        for uncapped in [false, true] {
+                            corpus.push(AgentError::Api {
+                                status,
+                                message: message.into(),
+                                retry_after,
+                                retry_refused,
+                                uncapped,
+                            });
+                        }
                     }
                 }
             }
@@ -1142,6 +1251,9 @@ mod tests {
         corpus.extend([
             AgentError::Config {
                 message: CONFIG_MESSAGE.into(),
+            },
+            AgentError::NotConfigured {
+                message: NOT_CONFIGURED_MESSAGE.into(),
             },
             AgentError::Tool {
                 tool: TOOL_NAME.into(),

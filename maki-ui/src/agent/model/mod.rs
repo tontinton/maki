@@ -89,6 +89,9 @@ const MAX_SHRINKS: u32 = 4_000;
 /// What a step picks from, and how many tasks one lets run.
 const PICKS: Range<u8> = 0..4;
 const TURNS: Range<u8> = 1..12;
+/// The tokens a compaction keeps as they are. A message has one or a few.
+const TAILS: Range<u32> = 1..24;
+const TAIL: u32 = 12;
 /// So few events a stream that lags holds, and a log that forgets keeps.
 const FEW_LIVE: usize = 2;
 const FEW_RETAINED: usize = 3;
@@ -221,7 +224,7 @@ fn outline(update: &HostUpdate) -> String {
 }
 
 /// Plays `steps` and checks the world after each, and once all is settled.
-fn play(feed: Feed, steps: &[Step]) -> Checked {
+fn play(feed: Feed, tail: u32, steps: &[Step]) -> Checked {
     TRACE.take();
     // Retries wait a random while.
     fastrand::seed(SEED);
@@ -233,7 +236,7 @@ fn play(feed: Feed, steps: &[Step]) -> Checked {
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let mut world = World::new(feed).await;
+        let mut world = World::new(feed, tail).await;
         for (at, step) in steps.iter().enumerate() {
             trace(format!("{step:?}"));
             world.take(*step).await;
@@ -292,6 +295,11 @@ fn any_feed() -> impl Strategy<Value = Feed> {
     ]
 }
 
+/// None at all is the default.
+fn any_tail() -> impl Strategy<Value = u32> {
+    prop_oneof![Just(0), TAILS]
+}
+
 fn number_from<T: FromStr>(var: &str) -> Option<T> {
     env::var(var).ok()?.parse().ok()
 }
@@ -312,17 +320,19 @@ fn a_tab_stays_in_step_in_any_order() {
     // The steps may not replay elsewhere, so it is the trace of the failure
     // itself.
     let failed = RefCell::default();
-    let outcome = runner.run(&(any_feed(), steps), |(feed, steps)| {
-        play(feed, &steps).map_err(|why| {
+    let outcome = runner.run(&(any_feed(), any_tail(), steps), |(feed, tail, steps)| {
+        play(feed, tail, &steps).map_err(|why| {
             failed.replace(traced());
             TestCaseError::fail(why)
         })
     });
     match outcome {
         Ok(()) => {}
-        Err(TestError::Fail(why, (feed, steps))) => {
+        Err(TestError::Fail(why, (feed, tail, steps))) => {
             let trace = failed.into_inner();
-            panic!("{why}\nseed {seed}, replays as\nFeed::{feed:?}, &{steps:?}\n{trace}")
+            panic!(
+                "{why}\nseed {seed}, replays with a tail of {tail} as\nFeed::{feed:?}, &{steps:?}\n{trace}"
+            )
         }
         Err(TestError::Abort(why)) => panic!("{why}"),
     }
@@ -369,7 +379,9 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Forgets, &[PhonePrompt, TypeCompact, Run(9), TypeInPlanMode, Type, Run(7), PhoneCancelRun, HearAll, Type, Wait, Cancel] ; "esc_spares_a_prompt_given_up_for_lost")]
 #[test_case(Feed::Forgets, &[Type, Wait, RunAll, PhonePrompt, PhoneRemove(0), Cancel, HearAll, Say, Run(8), PhoneRewind(0), Run(7), Rewind(0)] ; "a_cut_behind_a_settled_rewind_shows")]
 fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
-    if let Err(why) = play(feed, steps) {
-        panic!("{why}\n{}", traced());
+    for tail in [0, TAIL] {
+        if let Err(why) = play(feed, tail, steps) {
+            panic!("with a tail of {tail}: {why}\n{}", traced());
+        }
     }
 }

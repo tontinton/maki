@@ -35,6 +35,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter::once;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -234,6 +235,24 @@ enum Upserted {
 struct SentMessage {
     id: MessageId,
     upserted: Upserted,
+    /// Of the updates it went as, to tell whether a reset changed it.
+    digest: u64,
+}
+
+impl SentMessage {
+    fn new(id: &MessageId, updates: &[SessionUpdate]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        for update in updates {
+            serde_json::to_string(update)
+                .unwrap_or_default()
+                .hash(&mut hasher);
+        }
+        Self {
+            id: id.clone(),
+            upserted: upserted(updates),
+            digest: hasher.finish(),
+        }
+    }
 }
 
 /// A call whose images were sent. A moved call has a result of its own once it
@@ -472,10 +491,7 @@ impl Encoder {
                 self.transcripts
                     .entry(session.clone())
                     .or_default()
-                    .push(SentMessage {
-                        id: committed.id.clone(),
-                        upserted: upserted(standard),
-                    });
+                    .push(SentMessage::new(&committed.id, standard));
                 self.image_calls(session, thread, &committed.message)
             }
             SessionEvent::ToolCall { call } if carried_images(call).next().is_some() => {
@@ -705,8 +721,8 @@ impl Encoder {
         for (cursor, update) in messages.iter().filter_map(cursor_update) {
             if !self.cursors.contains(&cursor) {
                 self.cursors.push(cursor);
+                updates.push(update);
             }
-            updates.push(update);
         }
         updates
     }
@@ -781,7 +797,8 @@ impl Encoder {
     }
 
     /// v2 upserts messages by id and cannot drop one, so a message the reset
-    /// cut is sent again empty, and what it sends is upserted.
+    /// cut is sent again empty, and what it sends is upserted. What the client
+    /// has already, like the turns a compaction kept, is not told again.
     fn replay(
         &mut self,
         session: &SessionId,
@@ -789,24 +806,29 @@ impl Encoder {
         keep_through: Option<&MessageId>,
         messages: &[CommittedMessage],
     ) -> Vec<SessionUpdate> {
+        let mut transcript = self.transcripts.remove(session).unwrap_or_default();
+        let known: HashMap<&MessageId, u64> = transcript
+            .iter()
+            .map(|sent| (&sent.id, sent.digest))
+            .collect();
         let (sent, upserts): (Vec<SentMessage>, Vec<Vec<SessionUpdate>>) = messages
             .iter()
             .map(|committed| {
                 let mut updates = message_upserts(committed);
-                let sent = SentMessage {
-                    id: committed.id.clone(),
-                    upserted: upserted(&updates),
-                };
+                let sent = SentMessage::new(&committed.id, &updates);
+                if known.get(&committed.id) == Some(&sent.digest) {
+                    return (sent, Vec::new());
+                }
                 updates.extend(self.image_calls(session, thread, &committed.message));
                 (sent, updates)
             })
             .unzip();
-        let transcript = self.transcripts.entry(session.clone()).or_default();
         let kept = keep_through
             .and_then(|id| transcript.iter().position(|sent| sent.id == *id))
             .map_or(0, |last| last + 1);
         let cut = transcript.split_off(kept);
         transcript.extend(sent);
+        self.transcripts.insert(session.clone(), transcript);
         let resent: HashSet<&MessageId> = messages.iter().map(|committed| &committed.id).collect();
         cut.iter()
             .filter(|gone| !resent.contains(&gone.id))
@@ -1653,6 +1675,8 @@ mod tests {
     const CALL: &str = "toolu_01";
     const MESSAGE: &str = "m-1";
     const REPLY_MESSAGE: &str = "m-2";
+    const SUMMARY_MESSAGE: &str = "m-3";
+    const CUT_MESSAGE: &str = "m-4";
     const ITEM: &str = "q-1";
     const ASK: &str = "a-1";
     const BTW: &str = "b-1";
@@ -2606,6 +2630,45 @@ mod tests {
             })
             .collect();
         assert_eq!(told, [json!([AGENT_MESSAGE, REPLY_MESSAGE, []])]);
+    }
+
+    /// A compaction sends all it leaves, and a plain client still has the turns
+    /// it kept, with the image of their call.
+    #[test]
+    fn a_reset_tells_a_plain_peer_no_kept_turn_twice() {
+        let mut wired = Wired::able(Peer::Plain, forking());
+        wired.event(SessionEvent::MessageCommitted(user(CUT_MESSAGE, TEXT)));
+        let kept = call_with_image();
+        for committed in kept.clone() {
+            wired.event(SessionEvent::MessageCommitted(committed));
+        }
+
+        let reset = SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: once(user(SUMMARY_MESSAGE, NEXT_TEXT)).chain(kept).collect(),
+        };
+        let told = wired.event(reset.clone());
+
+        let upserts: Vec<(Option<&str>, Option<&str>)> = told
+            .iter()
+            .map(|update| {
+                (
+                    update.pointer(KIND_POINTER),
+                    update.pointer(MESSAGE_POINTER),
+                )
+            })
+            .map(|(kind, message)| {
+                (
+                    kind.and_then(Value::as_str),
+                    message.and_then(Value::as_str),
+                )
+            })
+            .filter(|(kind, _)| *kind != Some(CURSOR_UPDATE))
+            .collect();
+        let cut_and_new = [CUT_MESSAGE, SUMMARY_MESSAGE];
+        let cut_and_new = cut_and_new.map(|id| (Some(USER_MESSAGE), Some(id)));
+        assert_eq!(upserts, cut_and_new);
+        assert!(wired.event(reset).is_empty());
     }
 
     #[test]

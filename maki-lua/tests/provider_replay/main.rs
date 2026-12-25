@@ -7,6 +7,8 @@
 //! a process of its own. The golden walker gets the same guarantee by
 //! replaying each file in a child process, see [`golden`].
 
+#![allow(clippy::disallowed_methods)]
+
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

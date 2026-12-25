@@ -581,6 +581,10 @@ anchored next to a message, so the codec maps `cursorId` and `anchor` one to one
   - A reply is named when it starts streaming (`AgentEvent::ReplyStarted`), so its
     chunks, its `Usage` and its commit share the id. Each attempt gets a new one, since
     a `Retry` drops what the last one streamed.
+  - A reply the provider refused to finish is void. An empty stand-in commits under its
+    id, so it replaces what streamed in every fold, and a `Notice` says why. The `Usage` of
+    that turn has the stop reason `refusal`, which `StopReason` has no variant for yet, so
+    clients read it as `Unknown`. The run ends as `EndTurn`.
   - A message stored before ids were kept is named at open as `<session>-<index>`, the
     same at every open, and keeps that name once the history is saved again.
     `<session>` is the canonical id, never the client's spelling, since a UUID names the
@@ -608,9 +612,9 @@ anchored next to a message, so the codec maps `cursorId` and `anchor` one to one
     after the cut.
   - The context the cut leaves follows as a `Usage` that spent nothing, as at open.
     After a cut to nothing it names no message: its `message` is empty.
-  - A rewind the agent skips, because the history changed under it (a compaction
-    landed), gets no `HistoryReset`. The client that asked gets a `Notice` under its
-    `by` instead.
+  - A rewind the agent skips, because a compaction took the message it names, gets no
+    `HistoryReset`. The client that asked gets a `Notice` under its `by` instead. One to a
+    message the compaction kept goes ahead.
   - A rewind that empties the session takes it off storage only after that reset went
     to every subscriber, whoever wrote the file, unless a turn stored it again since
     the cut.
@@ -1455,6 +1459,9 @@ ran, also after a resync, and a long session would keep every call it ever made.
   remaining transcript has no `tool_use` for. A call stays while something may still be said
   of it: it is open, it runs in the background, a subagent runs under it, or its `tool_use`
   has no result yet. The next reset asks again, so none stays for good.
+- **Turns a compaction kept** (`agent.compaction_keep_recent`) come again in its reset, under
+  the ids they had. So the fold keeps their calls, and v2 tells a plain client nothing of a
+  message it has as it is, its cursor and its images included.
 - **What stays.** Pruning a `task` call leaves the thread of its subagent in the fold, since
   the TUI keeps those chats. So a long session still gathers child threads.
 - **Prefix.** The rule reads the view and the event alone, so a client folded from the prefix
@@ -1841,7 +1848,11 @@ a tab.
   tasks whose call nobody knows, like the session a plugin runs beside the chat. A compaction
   keeps of those only the ones an older build stored without that call, since it may still be
   in the chat. The archive of the old log has the rest. Naming or repairing the messages of
-  an older file as it opens is no compaction.
+  an older file as it opens is no compaction. The turns a compaction kept as they were are
+  part of the transcript, so what hangs off their calls stays and a receipt in them is owed as
+  before. Two compactions in a row can ask the same question at the same time over the same
+  turns. Its message id tells them apart, so the archive has the first summary too. A message
+  that a plugin's compaction hands back from the old transcript gets a new id for that reason.
 - **What a cut drops is on disk first.** The recorder hands over the session as it was right
   before a compaction or a rewind, and no later snapshot takes the place of one the disk never
   got, so on a slow disk the archive has those turns too. Neither the agent nor the client waits

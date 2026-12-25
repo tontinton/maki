@@ -25,6 +25,8 @@
 //!   that ended before now, counts as flushed, on a disk that works. The paused
 //!   clock stands still while the writer is at a file, so a write takes no time
 //!   and one that began before now is done.
+//! - A compaction may keep the newest messages as they were. What hangs off the
+//!   calls in them is reached like that of any other.
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
 //!   a rewind cut, and one to nothing cuts them all, also those of a summary.
 //! - A tab's prompt is in the transcript or in the queue, once.
@@ -128,6 +130,9 @@ const MAX_LINE: usize = 300;
 const RAM_DISK: &str = "/dev/shm";
 const PICKS: Range<u8> = 0..6;
 const TASK_TURNS: Range<u8> = 1..40;
+/// The tokens a compaction keeps as they are. A message has one or a few.
+const TAILS: Range<u32> = 1..24;
+const SOME_TAILS: [u32; 3] = [0, 3, 12];
 /// Within a frame or two, and around the second a host leaves between writes.
 const SHORT_WAIT_MS: Range<u16> = 0..40;
 const LONG_WAIT_MS: Range<u16> = 0..1_500;
@@ -853,6 +858,7 @@ struct World {
     holding: Option<Holding>,
     /// What the host told and must not have.
     wrong: Option<String>,
+    tail: u32,
     script: Script,
     host: LocalHost,
     state: TempDir,
@@ -973,24 +979,28 @@ fn policy(wakes: bool) -> Policy {
 
 /// Goes on with the model a session was stored on, as a frontend does. Another
 /// one would have the host look up the price of the first online.
-struct Stack(ScriptedStack);
+struct Stack {
+    scripted: ScriptedStack,
+    tail: u32,
+}
 
 #[async_trait]
 impl SessionFactory for Stack {
     async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError> {
         let stored = request.resumed.session.as_ref();
         let id = stored.and_then(|stored| Some(stored.model.split_once('/')?.1.to_owned()));
-        let mut setup = self.0.setup(request).await?;
+        let mut setup = self.scripted.setup(request).await?;
         setup.model = model(id.unwrap_or(setup.model.id));
+        setup.config.compaction_keep_recent = self.tail;
         Ok(setup)
     }
 
     fn model_policy(&self) -> Arc<ModelPolicy> {
-        self.0.model_policy()
+        self.scripted.model_policy()
     }
 
     fn connector(&self) -> Option<Arc<dyn Connector>> {
-        self.0.connector()
+        self.scripted.connector()
     }
 }
 
@@ -1007,16 +1017,19 @@ fn model(id: String) -> Model {
     }
 }
 
-fn host_on(state: &TempDir, script: &Script, keep: Keep) -> LocalHost {
+fn host_on(state: &TempDir, script: &Script, keep: Keep, tail: u32) -> LocalHost {
     let registry = ToolRegistry::new();
     let source = ToolSource {
         plugin: Arc::from(WORK),
     };
     registry.register(Arc::new(Work), source).unwrap();
-    let stack = ScriptedStack::with_registry(script.clone(), Arc::new(registry));
+    let stack = Stack {
+        scripted: ScriptedStack::with_registry(script.clone(), Arc::new(registry)),
+        tail,
+    };
     LocalHost::new(HostParams {
         keep,
-        ..HostParams::new(Arc::new(Stack(stack)), storage(state))
+        ..HostParams::new(Arc::new(stack), storage(state))
     })
 }
 
@@ -1055,10 +1068,10 @@ fn ensure(holds: bool, why: impl FnOnce() -> String) -> Checked {
 }
 
 impl World {
-    async fn new(keep: Keep, wakes: bool) -> Self {
+    async fn new(keep: Keep, wakes: bool, tail: u32) -> Self {
         let state = state_dir();
         let script = Script::default();
-        let host = host_on(&state, &script, keep);
+        let host = host_on(&state, &script, keep, tail);
         let open = OpenSession::New {
             id: None,
             cwd: state.path().to_path_buf(),
@@ -1074,6 +1087,7 @@ impl World {
             wakes,
             holding: None,
             wrong: None,
+            tail,
             script,
             host,
             state,
@@ -1976,7 +1990,7 @@ impl World {
         self.block(false);
         let before = fs::read(self.log()).ok();
 
-        let host = host_on(&self.state, &Script::default(), self.keep);
+        let host = host_on(&self.state, &Script::default(), self.keep, self.tail);
         let planned = session.meta.plan_path.clone().map(PathBuf::from);
         let policy = policy(self.wakes);
         let start = host.admit(StartConfig::default(), &[], planned);
@@ -2052,7 +2066,7 @@ impl World {
     async fn open(&mut self) -> Vec<String> {
         let loaded = StoredSession::read_only(self.id(), &storage(&self.state)).ok();
         self.script = Script::default();
-        self.host = host_on(&self.state, &self.script, self.keep);
+        self.host = host_on(&self.state, &self.script, self.keep, self.tail);
         let (cwd, policy) = (self.state.path().to_path_buf(), policy(self.wakes));
         let settings = match &loaded {
             Some(loaded) => Settings::of(loaded),
@@ -2310,7 +2324,7 @@ fn lines(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> {
 }
 
 /// Plays `steps`, then lets the session come to rest, close and open again.
-fn play(keep: Keep, wakes: bool, steps: &[Step]) -> Checked {
+fn play(keep: Keep, wakes: bool, tail: u32, steps: &[Step]) -> Checked {
     TRACE.take();
     WORKING.take();
     HANDED.take();
@@ -2323,7 +2337,7 @@ fn play(keep: Keep, wakes: bool, steps: &[Step]) -> Checked {
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let mut world = World::new(keep, wakes).await;
+        let mut world = World::new(keep, wakes, tail).await;
         for (at, step) in steps.iter().enumerate() {
             trace(format!("{step:?}"));
             let taken = world.take(step).await;
@@ -2393,6 +2407,11 @@ fn any_keep() -> impl Strategy<Value = Keep> {
     weighted(0.4).prop_map(|is_tab| if is_tab { Keep::Tab } else { Keep::Headless })
 }
 
+/// None at all is the default.
+fn any_tail() -> impl Strategy<Value = u32> {
+    prop_oneof![Just(0), TAILS]
+}
+
 fn number_from<T: FromStr>(var: &str) -> Option<T> {
     env::var(var).ok()?.parse().ok()
 }
@@ -2413,9 +2432,9 @@ fn a_crash_loses_nothing_that_was_flushed() {
     // The writer runs free, so a failure may not replay. This is its own trace.
     let failed = RefCell::default();
     let outcome = runner.run(
-        &(any_keep(), any::<bool>(), steps),
-        |(keep, wakes, steps)| {
-            play(keep, wakes, &steps).map_err(|why| {
+        &(any_keep(), any::<bool>(), any_tail(), steps),
+        |(keep, wakes, tail, steps)| {
+            play(keep, wakes, tail, &steps).map_err(|why| {
                 failed.replace(traced());
                 TestCaseError::fail(why)
             })
@@ -2423,9 +2442,11 @@ fn a_crash_loses_nothing_that_was_flushed() {
     );
     match outcome {
         Ok(()) => {}
-        Err(TestError::Fail(why, (keep, wakes, steps))) => {
+        Err(TestError::Fail(why, (keep, wakes, tail, steps))) => {
             let trace = failed.into_inner();
-            panic!("{why}\nseed {seed}, replays as\nKeep::{keep:?}, {wakes}, &{steps:?}\n{trace}")
+            panic!(
+                "{why}\nseed {seed}, replays with wakes {wakes} and a tail of {tail} as\nKeep::{keep:?}, &{steps:?}\n{trace}"
+            )
         }
         Err(TestError::Abort(why)) => panic!("{why}"),
     }
@@ -2451,10 +2472,14 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, Reload] ; "a_reload_of_a_session_ahead_of_its_file")]
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Task])), Turns(8), Cancel, Answer(Reply::Text), Turns(14), Compact, Prompt, Rewind(4)] ; "a_rewind_to_nothing_past_a_summary_on_its_way")]
 #[test_case(Keep::Tab, &[Prompt, Wait(4), Restart, Prompt, Prompt, Turns(3), Rewind(1), Hold(false), Draft(true), AskCompact, Save, Look] ; "a_prompt_behind_a_compaction_as_it_closes")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
+#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
 fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
-    for wakes in [false, true] {
-        if let Err(why) = play(keep, wakes, steps) {
-            panic!("wakes {wakes}: {why}\n{}", traced());
+    for tail in SOME_TAILS {
+        for wakes in [false, true] {
+            if let Err(why) = play(keep, wakes, tail, steps) {
+                panic!("wakes {wakes}, a tail of {tail}: {why}\n{}", traced());
+            }
         }
     }
 }
@@ -2466,8 +2491,10 @@ fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
 #[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Hold(true), Wait(1), EndWork(0), Turns(30), Restart] ; "a_held_result_at_the_close")]
 fn a_waking_session_tells_each_result_once(steps: &[Step]) {
     for keep in [Keep::Headless, Keep::Tab] {
-        if let Err(why) = play(keep, true, steps) {
-            panic!("{keep:?}: {why}\n{}", traced());
+        for tail in SOME_TAILS {
+            if let Err(why) = play(keep, true, tail, steps) {
+                panic!("{keep:?}, a tail of {tail}: {why}\n{}", traced());
+            }
         }
     }
 }
@@ -2487,7 +2514,7 @@ fn a_rewind_cuts_a_result_at_any_moment() {
             Rewind(0),
             Turns(TASK_TURNS.end),
         ];
-        if let Err(why) = play(Keep::Headless, true, &steps) {
+        if let Err(why) = play(Keep::Headless, true, SOME_TAILS[0], &steps) {
             panic!("{turns} turns: {why}\n{}", traced());
         }
     }

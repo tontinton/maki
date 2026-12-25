@@ -1218,14 +1218,11 @@ fn drops_messages<M: PartialEq + Serialize>(prev: &[M], next: &[M]) -> bool {
     next.len() < prev.len() || !has_same_head(prev, next)
 }
 
-/// Whether both start with the same message, but for its id, which a session
-/// stored without ids gets as it opens. A compaction always writes a new head,
-/// and a cut never does.
+/// Whether both start with the same message. A compaction always writes a new
+/// head, and a cut never does.
 pub fn has_same_head<M: PartialEq + Serialize>(prev: &[M], next: &[M]) -> bool {
     let heads = prev.first().zip(next.first());
-    heads.is_none_or(|(prev, next)| {
-        prev == next || without_message_id(prev) == without_message_id(next)
-    })
+    heads.is_none_or(|(prev, next)| prev == next || is_same_message(prev, next))
 }
 
 /// The message half of a [`LogRecord::Msg`] line, so reading one needs no
@@ -1273,8 +1270,7 @@ where
 /// copy the whole log into the archive on each run. That is why the old head is read
 /// and written again the way this build writes it: a head an older build
 /// wrote in another shape is still the same head. A head this build cannot
-/// read gives no verdict and leaves it to the count. Its message id is no part
-/// of it: a head stored before ids were kept is named when the session opens.
+/// read gives no verdict and leaves it to the count.
 fn head_changed<M>(line: &[u8], next_head: &M) -> bool
 where
     M: Serialize + DeserializeOwned,
@@ -1282,15 +1278,22 @@ where
     let Ok(MsgLine { d: head }) = serde_json::from_slice::<MsgLine<M>>(line) else {
         return false;
     };
-    without_message_id(&head) != without_message_id(next_head)
+    !is_same_message(&head, next_head)
 }
 
-fn without_message_id<M: Serialize>(message: &M) -> Option<Value> {
-    let mut value = serde_json::to_value(message).ok()?;
-    if let Some(fields) = value.as_object_mut() {
-        fields.remove(MESSAGE_ID_FIELD);
-    }
-    Some(value)
+/// Two ids tell two messages apart that say the same, as the questions of two
+/// compactions can. A missing one says nothing: a message stored before ids
+/// were kept is named when its session opens.
+fn is_same_message<M: Serialize>(prev: &M, next: &M) -> bool {
+    let [(prev_id, prev), (next_id, next)] = [prev, next].map(split_message_id);
+    prev == next && (prev_id.is_none() || next_id.is_none() || prev_id == next_id)
+}
+
+fn split_message_id<M: Serialize>(message: &M) -> (Option<Value>, Option<Value>) {
+    let mut value = serde_json::to_value(message).ok();
+    let fields = value.as_mut().and_then(Value::as_object_mut);
+    let id = fields.and_then(|fields| fields.remove(MESSAGE_ID_FIELD));
+    (id, value)
 }
 
 /// The archive is a second name for the log's current inode. The rewrite
@@ -4689,6 +4692,47 @@ mod tests {
 
         assert_eq!(archive_paths(dir, session.id).len(), 1);
         assert_work_beside_is_there(&TestSession::load_from(session.id, dir).unwrap());
+    }
+
+    /// Two compactions that keep the same tail ask the same question, stamped
+    /// with the time the tail starts at, and write as many messages. Only the
+    /// id of the question tells that the first summary is gone. An older build
+    /// stored none, and then the name it got at open does.
+    #[test_case(true ; "under_the_id_it_was_stored_with")]
+    #[test_case(false ; "named_as_it_opened")]
+    fn a_summary_of_a_summary_archives_the_first(has_ids: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let summarized = |nth: usize, has_ids: bool| {
+            let mut question = user_message("question");
+            if has_ids {
+                question[MESSAGE_ID_FIELD] = format!("question-{nth}").into();
+            }
+            let summary = assistant_message(&format!("summary-{nth}"));
+            vec![question, summary, user_message("the kept tail")]
+        };
+        let first = summarized(0, has_ids);
+        let mut stored: TestSession = Session::new("model", "/p");
+        stored.replace_messages(first.clone());
+        stored.save_to(&claim_for(dir, &stored), dir).unwrap();
+
+        let (session, claim) = TestSession::claim_and_load_from(stored.id, dir).unwrap();
+        let mut session = Arc::new(session);
+        Session::adopt_opened(&mut session, &HistorySnapshot::new(summarized(0, true)));
+        let meta = session.meta.clone();
+        Session::checkpoint(
+            &mut session,
+            Some(&HistorySnapshot::new(summarized(1, true))),
+            meta,
+            Value::Null,
+            said_ids,
+            Vec::new,
+        );
+        claim.persist(&session).unwrap();
+
+        assert_eq!(archive_paths(dir, session.id).len(), 1);
+        let archived = TestSession::archive_in(session.id, 1, dir).unwrap();
+        assert_eq!(archived.unwrap().messages(), first);
     }
 
     #[test]

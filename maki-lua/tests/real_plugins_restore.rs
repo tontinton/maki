@@ -2,6 +2,8 @@
 //! A broken restore silently falls back to raw LLM output, so we assert
 //! things only the real views produce (gutters, command headers, truncation).
 
+#![allow(clippy::disallowed_methods)]
+
 use std::env::current_dir;
 use std::iter;
 use std::path::Path;

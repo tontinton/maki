@@ -914,8 +914,8 @@ pub fn fetch_provider_usage<'a>(
 ///   `replay_reasoning` (boolean) Sends past assistant reasoning back as
 ///           `reasoning` input items, so a follow-up keeps what the model
 ///           worked out earlier. Only `codec = "openai-responses"` accepts
-///           it, and only a provider that takes plaintext reasoning back
-///           should set it. Defaults to `false`.
+///           it. Set it when the provider takes reasoning back, plaintext or
+///           encrypted. Defaults to `false`.
 ///   `models` (table) Static model rows, read once at registration. They
 ///            describe models and add to the runtime list. See
 ///            [model rows](/docs/providers/#model-rows).

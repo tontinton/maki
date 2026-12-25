@@ -518,6 +518,10 @@ impl TabHost {
         // host reads on.
         drop(lock);
         if let Some(mut stream) = stream {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runs on a tokio worker, which has a parker of its own"
+            )]
             while let Ok(envelope) = stream.try_recv() {
                 self.stream.pass_on(envelope, &self.agent_tx);
             }

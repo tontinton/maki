@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod browser;
 mod child_env;
 pub(crate) mod error;

@@ -538,6 +538,7 @@ impl Provider for OpenAi {
                             event_tx,
                             &codex_auth,
                             stream_timeout,
+                            false,
                         )
                         .await
                     })

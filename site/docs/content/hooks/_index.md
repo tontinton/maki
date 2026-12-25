@@ -570,7 +570,9 @@ maki forks only when all of these hold:
 - The session sent a request since the last compaction or resume, and the
   prompt, tools, model and history have not changed since.
 - `input` starts with every message of that request, as `req:messages()`
-  gives them. An unset `input` does.
+  gives them. An unset `input` does. A compaction that kept a recent tail
+  (`agent.compaction_keep_recent`) summarizes less than the last request
+  sent, so this condition fails and a regular summary runs instead.
 - The provider declares how long its cache lasts, and that request is
   younger. Anthropic (Bedrock included) and OpenAI declare 5 minutes. Other
   providers never fork.

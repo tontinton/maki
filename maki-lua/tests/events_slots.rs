@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use maki_lua::test_support::wait_next;
 use std::cell::Cell;
 use std::future::Future;

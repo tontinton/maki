@@ -1558,6 +1558,10 @@ impl Driver {
         resume: Option<ResumePoint>,
         rebind: Option<SubscriptionId>,
     ) -> Subscription {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "runs on a tokio worker, which has a parker of its own"
+        )]
         while let Ok(gone) = self.gone.try_recv() {
             self.log.gone(&gone);
         }
