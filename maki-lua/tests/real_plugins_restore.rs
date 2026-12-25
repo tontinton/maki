@@ -25,6 +25,10 @@ const FILE_TOOL_NOTE: &str = "[Use dedicated tools for files, not bash: the read
 const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
 /// The bash restore cases all run `echo`, and their output `hi` does not contain it.
 const COMMAND_WORD: &str = "echo";
+/// Wider than the terminal, but short: highlighting one long word is slow enough
+/// in a debug build to miss the restore deadline on CI.
+const LONG_COMMAND_COLS: usize = 500;
+const ANNOTATION: &str = "2m timeout";
 const BATCH_SRC: &str = include_str!("../../plugins/batch/init.lua");
 const TODO_SRC: &str = include_str!("../../plugins/todo_write/init.lua");
 const READ_SRC: &str = include_str!("../../plugins/read/init.lua");
@@ -343,6 +347,53 @@ fn batch_restore_renders_real_children_and_click_expands_grep() {
         text.contains("hello-from-bash"),
         "bash child untouched: {text}"
     );
+}
+
+/// A moved batch cuts its children's bodies, and with them the command bash
+/// shows there, so the child's header has to name it until a click opens it.
+#[test_case(None, false, "● bash> echo hi" ; "folded_undescribed")]
+#[test_case(Some("print hi"), false, "● bash> echo hi" ; "folded_described")]
+#[test_case(Some("print hi"), true, "● bash> print hi" ; "opened_described")]
+fn a_bash_child_of_a_moved_batch_always_shows_its_command(
+    description: Option<&str>,
+    open: bool,
+    header: &str,
+) {
+    let host = load_host();
+    let input = json!({ "tool_calls": [
+        { "tool": "bash", "parameters": { "command": "echo hi", "description": description } }
+    ]});
+    let state = json!({ "moved": true, "children": [
+        { "tool": "bash", "status": "success", "output": "hi", "open": open }
+    ]});
+    let r = restore(&host, "batch", input, "whatever", Some(state), Vec::new());
+    assert_eq!(r.body.lines().next(), Some(header), "{}", r.body);
+    assert_eq!(r.body.matches(COMMAND_WORD).count(), 1, "{}", r.body);
+}
+
+/// The rule between two children is as wide as a row may get.
+#[test]
+fn a_long_command_is_cut_to_leave_room_for_the_annotation() {
+    let host = load_host();
+    let call =
+        json!({ "tool": "bash", "parameters": { "command": "x".repeat(LONG_COMMAND_COLS) } });
+    let child = json!({
+        "tool": "bash", "status": "success", "output": "hi", "annotation": ANNOTATION
+    });
+    let r = restore(
+        &host,
+        "batch",
+        json!({ "tool_calls": [call, call] }),
+        "whatever",
+        Some(json!({ "moved": true, "children": [child, child] })),
+        Vec::new(),
+    );
+    let lines: Vec<&str> = r.body.lines().collect();
+    let [row, rule, _] = lines.as_slice() else {
+        panic!("one line per child and a rule: {}", r.body);
+    };
+    assert!(row.ends_with(&format!("x… ({ANNOTATION})")), "{row}");
+    assert_eq!(row.chars().count(), rule.chars().count());
 }
 
 /// Header fn that yields (e.g. highlight) must work, not fall back.

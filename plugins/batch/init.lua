@@ -39,6 +39,7 @@ local WAITING_FMT = "batch is waiting on %s"
 local NOTHING_RUNNING = "batch has no running tool left to move"
 local MOVED_HEADER = "Still running in the background, each reports back as it finishes:"
 local BACKGROUND_PARAM = "background"
+local COMPACT = { compact = true }
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]\n\n"
 local MOVED_ITEM_FMT = "- %s"
 local MOVED_ITEM_HEADER_FMT = ": %s"
@@ -178,11 +179,19 @@ end
 
 --- Child presentation ------------------------------------------------------
 
+local function line_text(line)
+  local parts = {}
+  for _, s in ipairs(line) do
+    parts[#parts + 1] = s[1] or ""
+  end
+  return table.concat(parts)
+end
+
 -- Let the child tool draw its own header. A tool with none, or a broken
 -- one, comes back nil; either way the plain tool name is enough.
-local function header_spans(tool, params)
+local function header_spans(tool, params, opts)
   local t = maki.api.get_tool(tool)
-  local spans = t and t.header and t.header(params)
+  local spans = t and t.header and t.header(params, opts)
   return spans or { { tool, "tool" } }
 end
 
@@ -245,6 +254,10 @@ local function prepare_children(tool_calls)
       c.status, c.output = STATUS.ERROR, NESTED_ERROR
     end
     c.header = header_spans(c.tool, c.params)
+    c.compact_header = header_spans(c.tool, c.params, COMPACT)
+    -- A bash call without a description has an empty header.
+    local title = line_text(c.header)
+    c.label = title ~= "" and title or line_text(c.compact_header)
     children[i] = c
   end
   return children
@@ -295,11 +308,7 @@ end
 -- Cuts inside the span that crosses {cols} and drops the ones after it, so
 -- every span left keeps its style, the way card.rs clips its rows.
 local function clipped(line, cols)
-  local width = 0
-  for _, s in ipairs(line) do
-    width = width + maki.ui.display_width(s[1] or "")
-  end
-  if width <= cols then
+  if maki.ui.display_width(line_text(line)) <= cols then
     return line
   end
   local out, room = {}, cols - maki.ui.display_width(ELLIPSIS)
@@ -325,28 +334,27 @@ local function any_running(children)
   return false
 end
 
-local function header_text(c)
-  local parts = {}
-  for _, s in ipairs(c.header or {}) do
-    parts[#parts + 1] = s[1] or ""
-  end
-  return table.concat(parts)
-end
-
-local function child_header_line(c)
+-- A bash body shows the command and its header does not, so a child whose
+-- body is cut takes the compact header, which names the command. Then the
+-- header is clipped, so the row and its annotation fit in {cut_cols}.
+local function child_header_line(c, cut_cols)
+  local header = cut_cols and c.compact_header or c.header
   local ind = c.stopped and CANCELLED_INDICATOR or INDICATOR[c.status]
-  local prefix = header_text(c) == "" and TOOL_PREFIX_BARE_FMT or TOOL_PREFIX_FMT
+  local prefix = line_text(header) == "" and TOOL_PREFIX_BARE_FMT or TOOL_PREFIX_FMT
   local spans = { { ind[1], ind[2] }, { prefix:format(c.tool), "tool_prefix" } }
-  for _, s in ipairs(c.header or {}) do
-    spans[#spans + 1] = s
-  end
+  local notes = {}
   if c.annotation then
-    spans[#spans + 1] = { " (" .. c.annotation .. ")", "tool_annotation" }
+    notes[#notes + 1] = { " (" .. c.annotation .. ")", "tool_annotation" }
   end
   if c.usage then
-    spans[#spans + 1] = { "  " .. c.usage, "dim" }
+    notes[#notes + 1] = { "  " .. c.usage, "dim" }
   end
-  return spans
+  if cut_cols then
+    local taken = maki.ui.display_width(line_text(spans) .. line_text(notes))
+    header = clipped(header, math.max(cut_cols - taken, MIN_ROW_COLS))
+  end
+  table.move(header, 1, #header, #spans + 1, spans)
+  return table.move(notes, 1, #notes, #spans + 1, spans)
 end
 
 -- nil doubles as the dirty flag: watch() sets it on buf swap and on
@@ -417,7 +425,7 @@ local function render_children(children, moved)
     local folds = board or is_subagent(c)
     local rows, now, full = child_rows(c, folds, cols)
     local first = #lines + 1
-    lines[first] = child_header_line(c)
+    lines[first] = child_header_line(c, not full and cols or nil)
     for _, l in ipairs(rows) do
       lines[#lines + 1] = l
     end
@@ -805,11 +813,9 @@ function Batch:publish_parts()
   local parts = {}
   for i, c in ipairs(self.children) do
     if not c.task_id then
-      -- A bash call without a description has an empty title.
-      local header = header_text(c)
       parts[#parts + 1] = {
         id = tostring(i),
-        name = header ~= "" and header or c.tool,
+        name = c.label ~= "" and c.label or c.tool,
         tool = c.tool,
         status = c.stopped and CANCELLED_PART or PART_STATUS[c.status],
         body = c.buf,
@@ -845,7 +851,7 @@ function Batch:report_finished()
     if TERMINAL[c.status] and not c.reported then
       c.reported = self.ctx:report_part({
         tool = c.tool,
-        name = header_text(c),
+        name = c.label,
         task = c.task_id,
         output = c.output,
         is_error = c.status == STATUS.ERROR,
@@ -877,9 +883,8 @@ function Batch:hand_over()
   end
   local items = {}
   for i, c in ipairs(running) do
-    local header = header_text(c)
     items[i] = string.format(MOVED_ITEM_FMT, tool_label(c))
-      .. (header ~= "" and string.format(MOVED_ITEM_HEADER_FMT, header) or "")
+      .. (c.label ~= "" and string.format(MOVED_ITEM_HEADER_FMT, c.label) or "")
   end
   local sections = render_sections(finished)
   for _, c in ipairs(finished) do
