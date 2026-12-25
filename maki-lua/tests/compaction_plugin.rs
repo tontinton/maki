@@ -682,9 +682,7 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
         plugin.path().join(MANIFEST),
     )
     .unwrap();
-    let (reg, mut host) = builtins();
-    // Timers wait for the UI to take this.
-    let _ui = host.take_ui_action_rx();
+    let (reg, host) = builtins();
     load_file(&host, &plugin.path().join(INIT));
 
     let quiet = MakiId::generate();

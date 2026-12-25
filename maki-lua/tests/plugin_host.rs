@@ -10168,7 +10168,6 @@ fn bash_note_names_only_tools_the_model_can_call(
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
 }
 
-/// Timers wait for the UI, and a headless host never gets one.
 #[test]
 fn a_timer_fires_on_a_headless_host() {
     let dir = tempfile::tempdir().unwrap();
