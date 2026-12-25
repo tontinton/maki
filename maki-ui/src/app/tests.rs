@@ -348,12 +348,7 @@ fn load_session(app: &mut App, id: MakiId, model: &Model) {
 }
 
 fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
-    Msg::Mouse(MouseEvent {
-        kind,
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    })
+    Msg::Mouse(MouseEvent::new(kind, column, row, KeyModifiers::NONE))
 }
 
 pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
@@ -836,12 +831,10 @@ fn toggle_mode_state_machine() {
 #[test]
 fn altgr_chars_not_swallowed_by_ctrl_handler() {
     let mut app = test_app();
-    let altgr_backslash = KeyEvent {
-        code: KeyCode::Char('\\'),
-        modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT,
-        kind: crossterm::event::KeyEventKind::Press,
-        state: crossterm::event::KeyEventState::NONE,
-    };
+    let altgr_backslash = KeyEvent::new(
+        KeyCode::Char('\\'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
     app.update(Msg::Key(key(KeyCode::Char('h'))));
     app.update(Msg::Key(key(KeyCode::Char('i'))));
     app.update(Msg::Key(altgr_backslash));
@@ -886,6 +879,62 @@ fn paste_file_path_triggers_image_load() {
     app.update(Msg::Paste("file:///tmp/nonexistent.png".into()));
     assert!(!app.paste_rx.is_empty());
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+const PASTE_PW: &str = "cDW9kQ";
+const PASTE_TEXT_MIME: &str = "text/plain";
+const PASTE_IMAGE_MIME: &str = "image/png";
+
+/// With another window holding the keyboard, a paste must not land in the
+/// hidden chat draft: no image read, and stray answer packets are dropped.
+#[test]
+fn an_image_paste_serves_not_the_hidden_chat() {
+    let mut app = test_app();
+    app.state.model = test_model();
+    open_search(&mut app);
+    for packet in [
+        paste_events::PastePacket::ListingStart {
+            password: PASTE_PW.into(),
+        },
+        paste_events::PastePacket::ListingMimes(vec![PASTE_IMAGE_MIME.into()]),
+        paste_events::PastePacket::ListingEnd,
+    ] {
+        app.update(Msg::PasteEvent(packet));
+    }
+    // A terminal that answered the (never sent) image read anyway changes
+    // nothing: the machine went back to idle at the listing.
+    app.update(Msg::PasteEvent(paste_events::PastePacket::AnswerStart));
+    app.update(Msg::PasteEvent(paste_events::PastePacket::AnswerChunk {
+        mime: PASTE_IMAGE_MIME.into(),
+        chunk: b"png".to_vec(),
+    }));
+    app.update(Msg::PasteEvent(paste_events::PastePacket::AnswerEnd));
+    assert!(!app.input_box.has_images());
+    assert!(app.paste_rx.is_empty());
+}
+
+/// A terminal refusing the read says why and, from the chat, falls back to
+/// the native clipboard read like the regular paste key does.
+#[test]
+fn a_refused_paste_flashes_and_falls_back_to_the_clipboard() {
+    let mut app = test_app();
+    for packet in [
+        paste_events::PastePacket::ListingStart {
+            password: PASTE_PW.into(),
+        },
+        paste_events::PastePacket::ListingMimes(vec![PASTE_TEXT_MIME.into()]),
+        paste_events::PastePacket::ListingEnd,
+    ] {
+        app.update(Msg::PasteEvent(packet));
+    }
+    app.update(Msg::PasteEvent(paste_events::PastePacket::ReadError {
+        code: "EPERM".into(),
+    }));
+    assert_eq!(
+        app.status_bar.flash_text().unwrap(),
+        format!("{}: EPERM", paste_events::PASTE_REFUSED)
+    );
+    assert_eq!(app.paste_rx.len(), 1);
 }
 
 #[test]
@@ -12607,12 +12656,7 @@ fn enter_on_a_keyless_provider_row_opens_its_login() {
 #[test]
 fn ctrl_l_opens_model_picker() {
     let mut app = test_app();
-    let key = KeyEvent {
-        code: KeyCode::Char('l'),
-        modifiers: KeyModifiers::CONTROL,
-        kind: crossterm::event::KeyEventKind::Press,
-        state: crossterm::event::KeyEventState::NONE,
-    };
+    let key = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
     app.update(Msg::Key(key));
     assert!(app.model_picker.is_open());
 }

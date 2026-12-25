@@ -34,12 +34,7 @@ impl Bind {
 
     #[cfg(test)]
     pub const fn to_key_event(self) -> KeyEvent {
-        KeyEvent {
-            code: self.code,
-            modifiers: self.modifiers,
-            kind: crossterm::event::KeyEventKind::Press,
-            state: crossterm::event::KeyEventState::NONE,
-        }
+        KeyEvent::new(self.code, self.modifiers)
     }
 }
 

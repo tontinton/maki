@@ -10,6 +10,7 @@ mod commands;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
+pub mod paste_events;
 mod plan_form;
 mod queue;
 mod session;
@@ -527,6 +528,7 @@ pub(crate) fn turn_response(message: &Message) -> Option<String> {
 pub enum Msg {
     Key(KeyEvent),
     Paste(String),
+    PasteEvent(paste_events::PastePacket),
     Mouse(MouseEvent),
     Scroll { column: u16, row: u16, delta: i32 },
     Agent(Box<Envelope>),
@@ -598,6 +600,7 @@ pub struct App {
     pub(super) scroll_targets: Vec<ScrollTarget>,
     pub(super) scrollbar_drag: Option<ScrollDrag>,
     pub(super) clipboard: ClipboardState,
+    pub(super) paste_events: paste_events::PasteEvents,
     pub(super) last_esc: Option<Instant>,
     /// The last key was a `Ctrl+C` that copied, see [`Self::handle_ctrl`].
     quit_copied: bool,
@@ -765,6 +768,7 @@ impl App {
             scroll_targets: Vec::new(),
             scrollbar_drag: None,
             clipboard: ClipboardState::new(),
+            paste_events: paste_events::PasteEvents::default(),
             last_esc: None,
             quit_copied: false,
             last_quit: None,
@@ -1354,12 +1358,14 @@ impl App {
             Msg::Key(key) => self.handle_key(key, sight, turn),
             Msg::Paste(text) => {
                 if text.is_empty() {
-                    if self.input_focused() && self.paste_rx.is_empty() {
-                        self.start_clipboard_paste();
-                    }
+                    self.start_clipboard_paste_if_chat_focused();
                 } else {
                     self.route_text_paste(&text, turn);
                 }
+                vec![]
+            }
+            Msg::PasteEvent(packet) => {
+                self.on_paste_packet(packet, turn);
                 vec![]
             }
             Msg::Mouse(event) => {
