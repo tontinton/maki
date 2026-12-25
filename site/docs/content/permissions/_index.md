@@ -239,6 +239,8 @@ Some constructs are too complex to analyze statically, so they always trigger a 
 - Process substitution: `<(...)`, `>(...)`
 - Subshells: `(...)`
 - Arithmetic expansion: `$((...))`
+- A pipe, `&&` or `||` on the first line of a heredoc: `cat <<EOF | sh`
+- Quotes the parser may read differently than Bash: `"${x:-'...'}"`, `$'it\'s'`
 
 Brace groups `{ ... }` and control flow (`if`, `for`, …) are segmented when possible; they do not by themselves force a prompt the way substitutions do.
 

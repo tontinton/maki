@@ -239,6 +239,17 @@ pub struct ParsedCommand {
     pub bang: bool,
 }
 
+impl ParsedCommand {
+    /// The line that runs this command again, whatever row was picked to run
+    /// it: a full name always beats the palette's fuzzy matches.
+    pub fn line(&self) -> String {
+        let bang = if self.bang { "!" } else { "" };
+        format!("{}{bang} {}", self.name, self.args)
+            .trim_end()
+            .to_owned()
+    }
+}
+
 pub enum CommandAction {
     Consumed,
     Execute(ParsedCommand),
@@ -628,7 +639,7 @@ impl CommandPalette {
         let name = item.name.clone();
         let args = sent_text(input)
             .strip_prefix('/')
-            .and_then(|s| s.split_once(char::is_whitespace))
+            .and_then(|s| s.trim_start().split_once(char::is_whitespace))
             .map(|(_, a)| a.trim())
             .unwrap_or("");
         Some(ParsedCommand {

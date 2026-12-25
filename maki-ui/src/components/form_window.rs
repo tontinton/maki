@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Paragraph};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::components::form::render_form;
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::components::{Caret, hint_footer, painted_caret, painted_width};
 use crate::theme;
 
@@ -135,7 +135,13 @@ impl FormWindow {
         frame.render_widget(Paragraph::new(foot), foot_area);
         if total > viewport {
             let clamped = |rows| u32::try_from(rows).unwrap_or(u32::MAX);
-            render_vertical_scrollbar(frame, body_area, clamped(total), clamped(self.scroll));
+            render_vertical_scrollbar(
+                frame,
+                body_area,
+                ScrollOwner::Form,
+                clamped(total),
+                clamped(self.scroll),
+            );
         }
 
         let (row, caret) = rows.caret?;

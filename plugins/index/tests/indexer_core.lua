@@ -1,5 +1,6 @@
 local th = require("maki.test_helpers")
 local helpers = require("tests.helpers")
+local indexer = require("indexer")
 local case = th.case
 local idx_with_meta = helpers.idx_with_meta
 
@@ -11,7 +12,7 @@ local function meta_count(meta)
   return n
 end
 
-case("core_empty_and_trivial_source_returns_empty_meta", function()
+case("core_source_without_entries_returns_a_note", function()
   local cases = {
     { "", "empty" },
     { "   \n  \n\n", "whitespace-only" },
@@ -19,7 +20,7 @@ case("core_empty_and_trivial_source_returns_empty_meta", function()
   }
   for _, c in ipairs(cases) do
     local text, meta = idx_with_meta(c[1], "rust")
-    assert(text == "", "expected empty text for " .. c[2] .. ", got: '" .. text .. "'")
+    th.eq(text, indexer.NO_ENTRIES_NOTE .. "\n", c[2])
     assert(meta_count(meta) == 0, "expected empty meta for " .. c[2])
   end
 end)

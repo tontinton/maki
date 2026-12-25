@@ -16,6 +16,50 @@ local THROWING_PATH = "/src/throws.rs"
 local MISSING_PARSER = "no_such_grammar"
 local FIRST_FALLBACK = "first fallback"
 local SECOND_FALLBACK = "second fallback"
+local SHELL_SOURCE = 'export EDITOR="vi" # default'
+local SHELL_DOTFILES = {
+  ".bash_aliases",
+  ".bash_login",
+  ".bash_logout",
+  ".bash_profile",
+  ".bashrc",
+  ".profile",
+  ".zlogin",
+  ".zlogout",
+  ".zprofile",
+  ".zshenv",
+  ".zshrc",
+}
+-- /etc/skel/.profile as Debian ships it.
+local DEBIAN_PROFILE = [==[
+# ~/.profile: executed by the command interpreter for login shells.
+# This file is not read by bash(1), if ~/.bash_profile or ~/.bash_login
+# exists.
+# see /usr/share/doc/bash/examples/startup-files for examples.
+# the files are located in the bash-doc package.
+
+# the default umask is set in /etc/profile; for setting the umask
+# for ssh logins, install and configure the libpam-umask package.
+#umask 022
+
+# if running bash
+if [ -n "$BASH_VERSION" ]; then
+    # include .bashrc if it exists
+    if [ -f "$HOME/.bashrc" ]; then
+	. "$HOME/.bashrc"
+    fi
+fi
+
+# set PATH so it includes user's private bin if it exists
+if [ -d "$HOME/bin" ] ; then
+    PATH="$HOME/bin:$PATH"
+fi
+
+# set PATH so it includes user's private bin if it exists
+if [ -d "$HOME/.local/bin" ] ; then
+    PATH="$HOME/.local/bin:$PATH"
+fi
+]==]
 
 local languages = maki.api.declare_slot(SLOT, indexer.default_languages, { capability = { "fs_read" } })
 
@@ -163,9 +207,23 @@ case("default_routes", function()
   end
 end)
 
+case("shell_dotfiles_route_to_bash", function()
+  for _, name in ipairs(SHELL_DOTFILES) do
+    local specs, err = indexer.resolve(languages, "/a.b/" .. name)
+    assert(specs, name .. ": " .. tostring(err))
+    eq(#specs, 1, name)
+    eq(specs[1].parser, "bash", name)
+  end
+end)
+
+case("profile_without_entries_returns_a_note", function()
+  eq((index_path("/a.b/.profile", DEBIAN_PROFILE)), indexer.NO_ENTRIES_NOTE .. "\n")
+end)
+
 case("unsupported_type_names_it", function()
   for _, c in ipairs({
     { "a.xyz", ".xyz" },
+    { "app.profile", ".profile" },
     { "README", indexer.NO_EXTENSION },
     { "/a.b/README", indexer.NO_EXTENSION },
   }) do
@@ -180,6 +238,22 @@ case("highlight_ext_by_extension_then_filename", function()
   eq(indexer.highlight_ext("/a.b/lib.rs"), "rs")
   eq(indexer.highlight_ext("/a.b/Makefile"), "Makefile")
   eq(indexer.highlight_ext("/a.b/README"), "README")
+end)
+
+-- The spans the highlighter cuts the source into. Plain text is one span.
+local function highlight_spans(ext)
+  local texts = {}
+  for _, span in ipairs(maki.ui.highlight(SHELL_SOURCE, ext)[1]) do
+    texts[#texts + 1] = span[1]
+  end
+  return table.concat(texts, "|")
+end
+
+case("shell_dotfiles_highlight_like_sh", function()
+  local expected = highlight_spans("sh")
+  for _, name in ipairs(SHELL_DOTFILES) do
+    eq(highlight_spans(indexer.highlight_ext("/a.b/" .. name)), expected, name)
+  end
 end)
 
 case("candidate_falls_back", function()

@@ -1,10 +1,11 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
 use crate::components::keybindings::{
-    ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
+    ALT_SEP, KEYBINDS, KeyLabel, KeybindContext, ResolvedLabel, all_contexts, key,
 };
 use crate::components::modal::{BORDER, Modal};
-use crate::components::scrollbar::render_vertical_scrollbar;
+use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
+use crate::terminal::ctrl_h_is_backspace;
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -24,6 +25,7 @@ const PLUGIN_KEYS_TITLE: &str = "  Plugin Keys";
 const ACTIONS_TITLE: &str = "  Actions";
 const BUILTIN_OWNER: &str = "built-in";
 const NO_DESC: &str = "-";
+const HELP_COMMAND: &str = "/help";
 const BOTH_MODES: &str = "n i";
 const MODES_WIDTH: usize = BOTH_MODES.len();
 
@@ -35,6 +37,15 @@ const INPUT_PREFIXES: &[(&str, &str)] = &[
 pub struct HelpModal {
     open: bool,
     scroll: ModalScroll,
+}
+
+fn live_label(label: KeyLabel) -> ResolvedLabel {
+    match label.resolve() {
+        ResolvedLabel::Single(text) if text == key::HELP.label && ctrl_h_is_backspace() => {
+            ResolvedLabel::Single(HELP_COMMAND)
+        }
+        label => label,
+    }
 }
 
 fn key_spans(label: ResolvedLabel, pad: usize, prefix: &str) -> Vec<Span<'static>> {
@@ -214,6 +225,10 @@ impl HelpModal {
         self.scroll.scroll(delta);
     }
 
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.scroll.scroll_to(offset);
+    }
+
     pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
         let close = key_event.code == KeyCode::Esc
             || key::HELP.matches(key_event)
@@ -261,7 +276,7 @@ impl HelpModal {
                 .iter()
                 .filter(|kb| kb.context == ctx && kb.platform.is_visible())
             {
-                let mut spans = key_spans(kb.label.resolve(), key_col_width, PREFIX_TOP);
+                let mut spans = key_spans(live_label(kb.label), key_col_width, PREFIX_TOP);
                 spans.push(Span::styled(kb.description, theme.keybind_desc));
                 lines.push(Line::from(spans));
             }
@@ -330,7 +345,13 @@ impl HelpModal {
         frame.render_widget(paragraph, inner);
 
         if total > viewport_h {
-            render_vertical_scrollbar(frame, inner, u32::from(total), u32::from(scroll));
+            render_vertical_scrollbar(
+                frame,
+                inner,
+                ScrollOwner::Help,
+                u32::from(total),
+                u32::from(scroll),
+            );
         }
 
         popup

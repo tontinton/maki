@@ -8,7 +8,7 @@ use crate::agent::{Resync, Told, shared_queue};
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
 use crate::components::btw_modal::BtwEvent;
-use crate::components::command::{PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
+use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
@@ -17,6 +17,8 @@ use crate::components::permission_prompt::{Asker, ProjectAnswers};
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
+use crate::components::scrollbar::ScrollOwner;
+use crate::components::scrollbar::test_support as scrollbar_test;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
@@ -91,6 +93,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::iter;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -3238,6 +3241,77 @@ fn mouse_up_clears_edge_scroll() {
     app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 10, 1));
     let state = app.selection_state.as_ref().unwrap();
     assert!(state.is_pending_copy());
+}
+
+const SCROLLBAR_AREA: Rect = Rect::new(79, 0, 1, 20);
+const SCROLLBAR_MAX_SCROLL: u32 = 100;
+
+fn app_on_scrollbar(thumb: RangeInclusive<u16>) -> App {
+    let mut app = app_with_transcript(Rect::new(0, 0, 80, 20));
+    app.active_chat().enable_auto_scroll();
+    app.scroll_targets = vec![scrollbar_test::target(
+        ScrollOwner::Messages,
+        SCROLLBAR_AREA,
+        SCROLLBAR_MAX_SCROLL,
+        thumb,
+    )];
+    app
+}
+
+fn press_scrollbar(app: &mut App, row: u16) {
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        SCROLLBAR_AREA.x,
+        row,
+    ));
+}
+
+#[test]
+fn a_click_beside_the_thumb_selects_text() {
+    let mut app = app_on_scrollbar(18..=19);
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(
+        app.selection_state.is_some(),
+        "the track is invisible, so it takes no click"
+    );
+}
+
+#[test]
+fn a_modal_hides_the_thumb_from_the_mouse() {
+    let mut app = app_on_scrollbar(18..=19);
+    app.usage_modal.toggle();
+    press_scrollbar(&mut app, SCROLLBAR_AREA.y);
+    assert!(app.scrollbar_drag.is_none());
+    assert!(app.active_chat().auto_scroll());
+}
+
+#[test]
+fn pressing_the_thumb_does_not_jump() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    assert!(app.scrollbar_drag.is_some());
+    assert!(app.active_chat().auto_scroll());
+    assert!(app.selection_state.is_none());
+}
+
+#[test]
+fn dragging_the_thumb_scrolls_and_release_ends_the_drag() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, 0));
+    assert!(!app.active_chat().auto_scroll());
+
+    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 0, 0));
+    assert!(app.scrollbar_drag.is_none());
+}
+
+#[test]
+fn scrollbar_drag_does_not_start_a_selection() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 10, 0));
+    assert!(app.selection_state.is_none());
 }
 
 #[test]
@@ -9283,6 +9357,65 @@ fn a_submitted_slash_command_runs_like_enter() {
     app.submit_input(req, TEST_AREA).unwrap();
     assert!(app.help_modal.is_open());
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+const TYPED_COMMAND: &str = "/btw why";
+const WRITTEN_BY_PLUGIN: &str = "/usage";
+const AN_EARLIER_PROMPT: &str = "an earlier prompt";
+
+/// A command the user typed comes back on ↑, since its arguments can hold the
+/// whole prompt, and ↑ keeps walking the history past it.
+#[test]
+fn a_command_runs_into_history() {
+    let mut app = test_app();
+    let mut history = InputHistory::default();
+    history.push(AN_EARLIER_PROMPT.to_owned());
+    app.input_box.set_history(history);
+    type_keys(&mut app, TYPED_COMMAND);
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), TYPED_COMMAND);
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), AN_EARLIER_PROMPT);
+}
+
+/// The palette matches loosely, so what was typed can run another row the next
+/// time. History gets the command that ran.
+#[test_case("/", "/workflow", "/workflow" ; "bare_slash")]
+#[test_case("/ workflow", "/workflow", "/workflow" ; "space_after_the_slash")]
+#[test_case("/pack! demo", "/packdel", "/packdel! demo" ; "bang_and_args")]
+fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
+    typed: &str,
+    picked: &str,
+    recalled: &str,
+) {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, typed);
+    for _ in BUILTIN_COMMANDS {
+        let target = app.command_palette.enter_target(&app.input_box.buffer);
+        if target.as_deref() == Some(picked) {
+            break;
+        }
+        app.update(Msg::Key(key(KeyCode::Down)));
+    }
+    press_enter(&mut app).unwrap();
+
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+/// A command a plugin wrote stays out of the history, as on a submit.
+#[test]
+fn a_command_a_plugin_wrote_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    write_as(&mut app, WRITTEN_BY_PLUGIN, named(only(Permission::Input)));
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
 }
 
 /// A plugin's submit needs what doing the same thing directly needs. Holding

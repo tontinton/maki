@@ -6205,6 +6205,94 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
     assert_eq!(scopes.scopes, expected, "command: {command}");
 }
 
+/// A command the tree hides must still force a prompt, or an allow rule like
+/// `cat *` runs it. Bash runs `touch m` in every one of these, while the tree
+/// has it as plain text, or inside a string, comment or heredoc that bash ends
+/// earlier.
+#[test_case::test_case("cat <<E\n $(touch m)\nE" ; "heredoc_indented_dollar_paren")]
+#[test_case::test_case("cat <<E\n\t$(touch m)\nE" ; "heredoc_tab_dollar_paren")]
+#[test_case::test_case("cat <<E\n `touch m`\nE" ; "heredoc_indented_backtick")]
+#[test_case::test_case("cat <<-E\n $(touch m)\nE" ; "heredoc_dash_indented")]
+#[test_case::test_case("echo ${x:-`touch m`}" ; "expansion_default_backtick")]
+#[test_case::test_case("echo ${x-`touch m`}" ; "expansion_unset_backtick")]
+#[test_case::test_case("echo ${x:=`touch m`}" ; "expansion_assign_backtick")]
+#[test_case::test_case("echo ${x:-<(touch m)}" ; "expansion_process_substitution")]
+#[test_case::test_case("echo ${x:-${y:-`touch m`}}" ; "nested_expansion_backtick")]
+#[test_case::test_case("echo \"${x:-`touch m`}\"" ; "quoted_expansion_backtick")]
+#[test_case::test_case("[[ x =~ `touch m` ]]" ; "test_regex_backtick")]
+#[test_case::test_case("[[ x =~ (`touch m`) ]]" ; "test_regex_group_backtick")]
+#[test_case::test_case("[[ x = @(`touch m`) ]]" ; "test_pattern_extglob_backtick")]
+#[test_case::test_case("cat <<E\n`touch m` $HOME\nE" ; "heredoc_backtick_before_variable")]
+#[test_case::test_case("cat <<E\n $(touch m) $HOME\nE" ; "heredoc_dollar_paren_before_variable")]
+#[test_case::test_case("cat <<E\n\\\\`touch m`\nE" ; "heredoc_backtick_after_escaped_backslash")]
+#[test_case::test_case("cat <<E\n${x:-'$(touch m)'}\nE" ; "heredoc_expansion_single_quoted")]
+#[test_case::test_case("cat <<E>'f'\nE\ntouch m\nE>'f'" ; "heredoc_delimiter_glued_to_redirect")]
+#[test_case::test_case("cat <<'E'x\nE\ncat <<'F'\nEx\ntouch m\nF" ; "heredoc_delimiter_glued_to_word")]
+#[test_case::test_case("cat <<'E'\nE; cat '\nE\ntouch m\n#'" ; "heredoc_line_starts_with_delimiter")]
+#[test_case::test_case("cat <<E\n\\\\x '$(touch m)' $HOME\nE" ; "heredoc_leading_backslash_single_quoted")]
+#[test_case::test_case("cat <<E\n\\\\x #$(touch m) $HOME\nE" ; "heredoc_leading_backslash_hash")]
+#[test_case::test_case("cat <<A | cat <<'B'\n $(touch m)\nB\nA\nB" ; "heredoc_bodies_swapped")]
+#[test_case::test_case("cat <<E | sh\ntouch m\nE" ; "heredoc_piped_to_shell")]
+#[test_case::test_case("cat <<E && touch m\nE" ; "heredoc_chained_command")]
+#[test_case::test_case("echo \"$\\\n(touch m)\"" ; "string_dollar_paren_split_by_line_break")]
+#[test_case::test_case("echo \"$\\\n{x:-\"'\"}\"; touch m #'" ; "string_expansion_split_by_line_break")]
+#[test_case::test_case("echo \"\\\\`touch m`\"" ; "string_backtick_after_escaped_backslash")]
+#[test_case::test_case("echo \\\\`touch m`" ; "word_backtick_after_escaped_backslash")]
+#[test_case::test_case("echo hi \\\r\ntouch m" ; "escaped_crlf")]
+#[test_case::test_case("echo \"${x:-'`touch m`'}\"" ; "quoted_expansion_single_quoted_backtick")]
+#[test_case::test_case("echo \"${x:-'$(touch m)'}\"" ; "quoted_expansion_single_quoted_dollar_paren")]
+#[test_case::test_case("echo ${x#{}; touch m; echo }" ; "expansion_unbalanced_brace")]
+#[test_case::test_case("echo ${x#a\"}\"}; touch m #\"" ; "expansion_pattern_with_quote")]
+#[test_case::test_case("echo $'\\\\' $(touch m) #'" ; "ansi_c_string_escaped_backslash_substitution")]
+#[test_case::test_case("echo $'\\\\'; touch m #'" ; "ansi_c_string_escaped_backslash_command")]
+#[test_case::test_case("echo \\ #$(touch m)" ; "hash_after_escaped_space")]
+#[test_case::test_case("echo a\\\n#$(touch m)" ; "hash_after_joined_line")]
+#[test_case::test_case("[[ x =~ a'\\'[[ ]]; touch m #' ]]" ; "test_regex_with_quote")]
+#[test_case::test_case("[[ x == ab' ]] && echo ' ]]; echo $(touch m) #'" ; "test_pattern_with_quote")]
+#[test_case::test_case("echo == a; touch m #}" ; "regex_outside_test")]
+fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
+    let (reg, _host) = builtins_host();
+
+    let input = serde_json::json!({ "command": command });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let scopes = runtime()
+        .block_on(inv.permission_scopes())
+        .expect("permission_scopes returned None");
+
+    assert!(scopes.force_prompt, "command: {command:?}");
+}
+
+/// Bash never expands single-quoted strings, `$'...'`, comments, a heredoc with
+/// a quoted delimiter or anything after a backslash, so `$(` or a backtick there
+/// is just text and an allowed command stays allowed.
+#[test_case::test_case("cat <<'E'\n $(touch m) `x`\nE" ; "single_quoted_delimiter")]
+#[test_case::test_case("cat <<\"E\"\n $(touch m)\nE" ; "double_quoted_delimiter")]
+#[test_case::test_case("cat <<\\E\n `touch m`\nE" ; "escaped_delimiter")]
+#[test_case::test_case("echo ${x:-default}" ; "plain_expansion")]
+#[test_case::test_case("echo '$(touch m) `x`'" ; "single_quoted_string")]
+#[test_case::test_case("echo $'`touch m` <(x)'" ; "ansi_c_string")]
+#[test_case::test_case("echo hi # $(touch m)" ; "comment")]
+#[test_case::test_case("[[ x =~ ^a.*b$ ]]" ; "plain_test_regex")]
+#[test_case::test_case("git commit -m \"fix \\`foo\\` and \\$(bar)\"" ; "escaped_in_string")]
+#[test_case::test_case("cat <<E\nhi \\`touch m\\` \\$(touch m) $HOME\nE" ; "escaped_in_heredoc")]
+#[test_case::test_case("echo \\`touch m\\`" ; "escaped_in_word")]
+#[test_case::test_case("cat <<'E' > out\n `x`\nE\necho hi" ; "quoted_heredoc_into_file")]
+#[test_case::test_case("cat <<-E\n\thi\n\tE" ; "heredoc_dash_tab_indented_end")]
+#[test_case::test_case("echo ${x%.*}" ; "expansion_pattern")]
+fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
+    let (reg, _host) = builtins_host();
+
+    let input = serde_json::json!({ "command": command });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let scopes = runtime()
+        .block_on(inv.permission_scopes())
+        .expect("permission_scopes returned None");
+
+    assert!(!scopes.force_prompt, "command: {command:?}");
+}
+
 fn exec_tool_with_perms(
     perms: maki_lua::PluginPermissions,
     src: &str,
