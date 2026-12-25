@@ -155,6 +155,7 @@ const USER_REJECTED_REASON: &str = "rejected by the user";
 const PROMPT_UNANSWERED_REASON: &str = "permission prompt cancelled, unanswered";
 const UNATTENDED_REASON: &str =
     "no one can answer a permission prompt in this session, so this call needs an allow rule";
+const RULE_NOT_SAVED: &str = "your answer holds for this session only";
 const PLUGIN_DENIED_REASON: &str = "denied by a plugin answering the prompt";
 
 fn deny_rule_reason(origin: &str, rule: &PermissionRule) -> String {
@@ -988,8 +989,11 @@ impl PermissionManager {
         // so its re-check already sees them.
         let saved = self.apply_decision(&t2, &s2, &answer);
         drop(guard);
-        if let Some(saved) = saved {
-            saved.write().await;
+        if let Some(saved) = saved
+            && let Err(e) = saved.write().await
+        {
+            let text = format!("{RULE_NOT_SAVED}: {e}");
+            let _ = event_tx.send(AgentEvent::Notice { text });
         }
         let source = answer.decision_source();
         if answer.is_allow() {
@@ -1014,24 +1018,24 @@ struct PendingRules {
 }
 
 impl PendingRules {
-    async fn write(self) {
+    /// Ends at the first scope the file does not take, as it takes no other either.
+    async fn write(self) -> Result<(), String> {
         blocking(move || {
-            for scope in &self.scopes {
-                if let Err(e) =
-                    append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
-                {
-                    warn!(
-                        error = %e,
-                        tool = %self.tool,
-                        scope = %scope,
-                        effect = ?self.effect,
-                        target = ?self.target,
-                        "failed to persist permission rule"
-                    );
-                }
-            }
+            self.scopes.iter().try_for_each(|scope| {
+                append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
+                    .inspect_err(|e| {
+                        warn!(
+                            error = %e,
+                            tool = %self.tool,
+                            scope = %scope,
+                            effect = ?self.effect,
+                            target = ?self.target,
+                            "failed to persist permission rule"
+                        );
+                    })
+            })
         })
-        .await;
+        .await
     }
 }
 
@@ -1863,7 +1867,7 @@ mod tests {
         if let Some(saved) =
             mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer)
         {
-            saved.write().await;
+            saved.write().await.unwrap();
         }
 
         assert_eq!(mgr.session_rules_snapshot().len(), 1);
@@ -2239,6 +2243,44 @@ mod tests {
         for (_, _, rule) in BACK_TO_BACK_ASKS {
             assert!(saved.contains(rule), "{rule} is missing from {saved}");
         }
+    }
+
+    /// The answer still counts here, and the user hears that it will not last.
+    #[tokio::test]
+    async fn an_answer_a_broken_file_cannot_take_holds_for_the_session() {
+        const NOT_UTF8: &[u8] = b"[bash]\ndeny = [\"rm *\"] # \xff\n";
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join(PROJECT_PERMISSIONS);
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, NOT_UTF8).unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let (event_tx, mut events) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answer = TaggedAnswer::new(TAGGED_REQUEST_ID, PermissionAnswer::AllowAlwaysProject);
+        answer_tx.send(answer.encode()).unwrap();
+
+        let command = BACK_TO_BACK_ASKS[0].1;
+        let event_tx = EventSender::new(event_tx, 0);
+        let answers = AsyncMutex::new(answer_rx);
+        ask_bash(&mgr, command, TAGGED_REQUEST_ID, &event_tx, &answers)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&file).unwrap(), NOT_UTF8);
+        let check = mgr.check(&ToolKey::native(BASH_TOOL), command, None);
+        assert_eq!(outcome(check), ALLOWED);
+        drop(event_tx);
+        let mut told = Vec::new();
+        while let Some(Envelope { event, .. }) = events.recv().await {
+            if let AgentEvent::Notice { text } = event {
+                told.push(text);
+            }
+        }
+        let [notice] = told.as_slice() else {
+            panic!("one line says so: {told:?}");
+        };
+        assert!(notice.starts_with(RULE_NOT_SAVED), "{notice}");
+        assert!(notice.contains(PROJECT_PERMISSIONS), "{notice}");
     }
 
     #[test]

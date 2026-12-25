@@ -2429,21 +2429,28 @@ fn push_mcp_tool_rule(
     }
 }
 
+/// The table under `key`, made if missing. A new one in an inline table is inline
+/// too, since any other kind would be lost when the file is written.
 fn child_table<'a>(
-    table: &'a mut toml_edit::Table,
+    parent: &'a mut toml_edit::Item,
     key: &str,
-) -> Result<&'a mut toml_edit::Table, String> {
-    table
-        .entry(key)
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
-        .as_table_mut()
+) -> Result<&'a mut toml_edit::Item, String> {
+    let empty = if parent.is_inline_table() {
+        toml_edit::value(toml_edit::InlineTable::new())
+    } else {
+        toml_edit::table()
+    };
+    let child = parent
+        .as_table_like_mut()
+        .map(|table| table.entry(key).or_insert(empty));
+    child
+        .filter(|child| child.is_table_like())
         .ok_or_else(|| format!("[{key}] is not a table"))
 }
 
-fn push_unique(table: &mut toml_edit::Table, key: &str, value: &str) -> Result<(), String> {
-    let arr = table
-        .entry(key)
-        .or_insert_with(|| toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new())))
+fn push_unique(table: &mut toml_edit::Item, key: &str, value: &str) -> Result<(), String> {
+    let arr = table[key]
+        .or_insert(toml_edit::value(toml_edit::Array::new()))
         .as_array_mut()
         .ok_or_else(|| format!("{key} is not an array"))?;
     if !arr.iter().any(|v| v.as_str() == Some(value)) {
@@ -2784,14 +2791,34 @@ fn push_file_views(
 }
 
 fn read_permissions_strict(path: &Path) -> Result<PermissionsFileConfig, String> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(PermissionsFileConfig::default());
-        }
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
+    let content = read_permissions_file(path)?.unwrap_or_default();
     toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+}
+
+/// `None` when there is no such file. A link to nowhere is an error, since the
+/// disk with its file may only be away.
+fn read_permissions_file(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// `None` when there is no such file. Any other that cannot be read is an error,
+/// or a write would replace the rules in it.
+fn read_permissions_doc(path: &Path) -> Result<Option<toml_edit::DocumentMut>, String> {
+    let parse = |content: String| {
+        content.parse().map_err(|e: toml_edit::TomlError| {
+            format!("failed to parse {}: {}", path.display(), e.message())
+        })
+    };
+    read_permissions_file(path)?.map(parse).transpose()
+}
+
+fn write_permissions_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<(), String> {
+    maki_storage::atomic_write(path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 pub fn global_config_dir() -> Option<PathBuf> {
@@ -2818,67 +2845,35 @@ fn append_permission_rule_with_global(
     let _write = PERMISSION_WRITE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    match target {
-        PermissionTarget::Global => append_global_permission(tool, scope, effect, global),
-        PermissionTarget::Project(project_config) => {
-            append_project_permission(tool, scope, effect, project_config)
-        }
-    }
-}
-
-fn append_global_permission(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-    global: Option<PathBuf>,
-) -> Result<(), String> {
-    let path = global
-        .ok_or_else(|| "cannot determine config directory".to_string())?
-        .join(PERMISSIONS_FILE);
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("failed to parse permissions: {e}"))?;
-
-    insert_permission_entry(&mut doc, tool, scope, effect)?;
+    let path = target_file(target, global)?;
+    let existing = read_permissions_doc(&path)?;
+    let is_new = existing.is_none();
+    let mut doc = existing.unwrap_or_default();
+    insert_permission_entry(&mut doc, tool, scope, effect)
+        .map_err(|e| format!("cannot change {}: {e}", path.display()))?;
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {e}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write permissions: {e}"))?;
-    Ok(())
-}
-
-fn append_project_permission(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-    project_config: &ProjectConfig,
-) -> Result<(), String> {
-    // Declining to trust a repository must not leave Maki editing files in it,
-    // and an allow rule saved here would be stripped again on the next start.
-    let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
-        return Err(UNTRUSTED_PROJECT_WRITE.to_string());
-    };
-    let existing = fs::read_to_string(&path).ok();
-    let mut doc: toml_edit::DocumentMut = existing
-        .as_deref()
-        .unwrap_or_default()
-        .parse()
-        .map_err(|e| format!("failed to parse .maki/{PERMISSIONS_FILE}: {e}"))?;
-
-    insert_permission_entry(&mut doc, tool, scope, effect)?;
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create .maki dir: {e}"))?;
-    }
-    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write .maki/{PERMISSIONS_FILE}: {e}"))?;
-    if existing.is_none() {
+    write_permissions_doc(&path, &doc)?;
+    if is_new && let PermissionTarget::Project(project_config) = target {
         project::record_written_file(project_config, PERMISSIONS_FILE);
     }
     Ok(())
+}
+
+/// Declining to trust a repository must not leave Maki editing files in it, and
+/// an allow rule saved there would be stripped again on the next start.
+fn target_file(target: &PermissionTarget, global: Option<PathBuf>) -> Result<PathBuf, String> {
+    match target {
+        PermissionTarget::Global => global
+            .map(|dir| dir.join(PERMISSIONS_FILE))
+            .ok_or_else(|| "cannot determine config directory".to_string()),
+        PermissionTarget::Project(project_config) => project_config
+            .gated_path(GatedFile::Permissions)
+            .ok_or_else(|| UNTRUSTED_PROJECT_WRITE.to_string()),
+    }
 }
 
 fn insert_permission_entry(
@@ -2892,23 +2887,23 @@ fn insert_permission_entry(
     match tool_key {
         // MCP scopes are always wildcarded, so `scope` is ignored for MCP keys.
         ToolKey::McpTool { server, tool } => {
-            let server_table = child_table(child_table(doc.as_table_mut(), "mcp")?, server)?;
+            let server_table = child_table(child_table(doc.as_item_mut(), "mcp")?, server)?;
             push_unique(server_table, key, tool)?;
         }
         ToolKey::McpServer { server } => {
-            let server_table = child_table(child_table(doc.as_table_mut(), "mcp")?, server)?;
-            server_table.insert("default", toml_edit::value(key));
+            let server_table = child_table(child_table(doc.as_item_mut(), "mcp")?, server)?;
+            server_table["default"] = toml_edit::value(key);
         }
         ToolKey::Wildcard => {
             // Wildcard rules are config-only; runtime never writes them.
             return Err("cannot write wildcard permission rule to config".to_string());
         }
         ToolKey::Native(name) => {
-            let tool_table = child_table(doc.as_table_mut(), name)?;
+            let tool_table = child_table(doc.as_item_mut(), name)?;
             match scope {
                 Some(s) => push_unique(tool_table, key, s)?,
                 None => {
-                    tool_table.insert(key, toml_edit::value(true));
+                    tool_table[key] = toml_edit::value(true);
                 }
             }
         }
@@ -2944,39 +2939,14 @@ fn remove_permission_rule_with_global(
     let _write = PERMISSION_WRITE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let path = match target {
-        PermissionTarget::Global => global
-            .ok_or_else(|| "cannot determine config directory".to_string())?
-            .join(PERMISSIONS_FILE),
-        PermissionTarget::Project(project_config) => {
-            let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
-                return Err(UNTRUSTED_PROJECT_WRITE.to_string());
-            };
-            path
-        }
+    let path = target_file(target, global)?;
+    let Some(mut doc) = read_permissions_doc(&path)? else {
+        return Ok(false);
     };
-    remove_permission_rule_from_file(&path, tool, scope, effect)
-}
-
-fn remove_permission_rule_from_file(
-    path: &Path,
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
-) -> Result<bool, String> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     if !remove_permission_entry(&mut doc, tool, scope, effect)? {
         return Ok(false);
     }
-    maki_storage::atomic_write(path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_permissions_doc(&path, &doc)?;
     Ok(true)
 }
 
@@ -3028,7 +2998,7 @@ fn remove_tool_entry(
     let Some(tool_table) = doc
         .as_table_mut()
         .get_mut(name)
-        .and_then(toml_edit::Item::as_table_mut)
+        .and_then(toml_edit::Item::as_table_like_mut)
     else {
         return Ok(false);
     };
@@ -3041,16 +3011,16 @@ fn remove_tool_entry(
 fn mcp_server_table<'a>(
     doc: &'a mut toml_edit::DocumentMut,
     server: &str,
-) -> Option<&'a mut toml_edit::Table> {
+) -> Option<&'a mut dyn toml_edit::TableLike> {
     doc.as_table_mut()
         .get_mut("mcp")?
-        .as_table_mut()?
+        .as_table_like_mut()?
         .get_mut(server)?
-        .as_table_mut()
+        .as_table_like_mut()
 }
 
 fn remove_scope_entry(
-    table: &mut toml_edit::Table,
+    table: &mut dyn toml_edit::TableLike,
     key: &str,
     value: &str,
 ) -> Result<bool, String> {
@@ -3081,6 +3051,8 @@ mod tests {
     use maki_storage::sessions::Effort;
     use maki_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::sync::MutexGuard;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -4683,6 +4655,112 @@ mod tests {
 
         assert!(!removed);
         assert!(!global.join(PERMISSIONS_FILE).exists());
+    }
+
+    /// Whoever wrote it wants its rules back once it reads again.
+    #[test_case(b"[bash]\ndeny = [\"rm *\"] # \xff\n" ; "not_utf8")]
+    #[test_case(b"[bash\ndeny = [\"rm *\"]\n" ; "not_toml")]
+    #[test_case(b"[bash]\nallow = true\n" ; "no_list_to_join")]
+    fn an_answer_leaves_a_file_it_cannot_change_alone(broken: &[u8]) {
+        let dir = TempDir::new().unwrap();
+        let project = session_trusted(dir.path());
+        let path = project.gated_path(GatedFile::Permissions).unwrap();
+        let global = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&global).unwrap();
+        fs::write(&path, broken).unwrap();
+
+        for target in [PermissionTarget::Global, PermissionTarget::Project(project)] {
+            let saved = append_permission_rule_with_global(
+                &ToolKey::native("bash"),
+                Some("git *"),
+                Effect::Allow,
+                &target,
+                Some(global.clone()),
+            );
+
+            assert_eq!(fs::read(&path).unwrap(), broken);
+            let error = saved.unwrap_err();
+            assert!(error.contains(path.to_str().unwrap()), "{error}");
+            assert_eq!(error.lines().count(), 1, "{error}");
+        }
+    }
+
+    /// Its disk is away for now, and so are its denies.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nowhere_is_no_empty_file() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        let link = global.join(PERMISSIONS_FILE);
+        fs::create_dir_all(&global).unwrap();
+        symlink(dir.path().join("missing"), &link).unwrap();
+
+        let saved = append_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            Some("git *"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global),
+        );
+
+        assert!(saved.is_err());
+        assert!(link.is_symlink());
+    }
+
+    #[test_case("bash = { allow = [\"git *\", \"ls *\"], deny = true }\n" ; "a_tool")]
+    #[test_case("\"*\" = { deny = [\"rm *\"] }\n" ; "every_tool")]
+    #[test_case("[mcp]\ngithub = { default = \"deny\", allow = [\"search\"] }\n" ; "a_server")]
+    #[test_case("mcp = { github = { allow = [\"*\", \"search\"] } }\n" ; "all_servers")]
+    fn every_listed_rule_can_be_removed_from_an_inline_table(content: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), content);
+        let project = session_trusted(dir.path());
+        let listed = || config_rule_views_inner(Some(&global), &project).unwrap();
+
+        let mut left = listed();
+        assert!(!left.is_empty());
+        while let Some(ConfigRuleView { rule, .. }) = left.pop() {
+            let removed = remove_permission_rule_with_global(
+                &rule.tool,
+                rule.scope.as_deref(),
+                rule.effect,
+                &PermissionTarget::Global,
+                Some(global.clone()),
+            );
+            assert_eq!(removed, Ok(true), "{rule:?}");
+            assert_eq!(listed().len(), left.len());
+        }
+    }
+
+    #[test_case("a = 1\nbash = { deny = [\"rm *\"] }", "bash" ; "a_tool")]
+    #[test_case("mcp = { github = { deny = [\"push\"] } }", "github.search" ; "a_server")]
+    #[test_case("mcp = { github = { deny = [\"push\"] } }", "gitlab.search" ; "a_new_server")]
+    fn an_answer_joins_an_inline_table(content: &str, tool: &str) {
+        const COMMENT: &str = "# why";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), &format!("{content} {COMMENT}\n"));
+        let project = session_trusted(dir.path());
+        let listed = || config_rule_views_inner(Some(&global), &project).unwrap();
+        let before = listed();
+
+        append_permission_rule_with_global(
+            &ToolKey::parse(tool).unwrap(),
+            Some("git *"),
+            Effect::Allow,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        let after = listed();
+        assert_eq!(after.len(), before.len() + 1);
+        for ConfigRuleView { rule, .. } in &before {
+            assert!(after.iter().any(|view| view.rule == *rule), "{rule:?}");
+        }
+        let saved = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert!(saved.contains(COMMENT), "{saved}");
     }
 
     #[test]
