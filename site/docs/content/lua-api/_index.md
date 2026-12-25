@@ -3920,8 +3920,8 @@ maki.image.decode({data})
 Decode raw image bytes into an Image handle you can resize and re-encode.
 The whole image is decoded up front, so corrupt input fails here rather
 than later. Images larger than 50 megapixels are rejected to prevent
-memory bombs. Formats other than png, jpeg, gif, and webp (like bmp) are
-converted to png, so the image can go into a message.
+memory bombs. Formats other than png, jpeg, gif, and webp (like avif and
+bmp) are converted to png, so the image can go into a message.
 
 **Parameters:**
 
