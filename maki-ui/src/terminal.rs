@@ -61,6 +61,9 @@ const ITERM2_LC_TERMINAL: &str = "iTerm2";
 /// is the first iTerm2 that takes it from the image. Older ones draw nothing.
 const ITERM2_KITTY_MIN_VERSION: (u32, u32, u32) = (3, 7, 10);
 const MUX_TERM_PREFIXES: [&str; 2] = ["tmux", "screen"];
+/// mosh gives its shell no variable with its own name. But mosh-server always
+/// sets this one, and ssh does not forward it, so it tells mosh from plain ssh.
+const MOSH_CHILD_VAR: &str = "NCURSES_NO_UTF8_ACS";
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
@@ -531,9 +534,11 @@ fn clipboard_may_be_remote(get: impl Fn(&str) -> Option<String>) -> bool {
 
 /// ssh forwards `LC_TERMINAL` and `TERM` but not `TMUX` or `STY`, so for an ssh
 /// started inside tmux or screen only `TERM` tells that iTerm2 is not the
-/// terminal Maki writes to.
+/// terminal Maki writes to. mosh logs in over ssh, so it gets `LC_TERMINAL` too,
+/// but then it draws the screen itself and drops OSC 9 and images.
 fn lc_terminal_is_iterm2(get: impl Fn(&str) -> Option<String>) -> bool {
     get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
+        && get(MOSH_CHILD_VAR).is_none()
         && get("TERM").is_none_or(|term| {
             !MUX_TERM_PREFIXES
                 .iter()
@@ -1116,6 +1121,7 @@ mod tests {
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color")], true ; "direct_ssh")]
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "tmux-256color")], false ; "ssh_from_tmux")]
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "screen.xterm-256color")], false ; "ssh_from_screen")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color"), (MOSH_CHILD_VAR, "1")], false ; "mosh")]
     #[test_case(&[("LC_TERMINAL", "OtherTerm"), ("TERM", "xterm-256color")], false ; "other_terminal")]
     fn lc_terminal_names_iterm2_only_outside_a_mux(env: &[(&str, &str)], expected: bool) {
         assert_eq!(lc_terminal_is_iterm2(env_lookup(env)), expected);
