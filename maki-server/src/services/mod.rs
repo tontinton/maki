@@ -7,4 +7,5 @@ pub mod login;
 pub mod mcp;
 pub mod models;
 pub mod question;
+pub(crate) mod rules;
 pub mod trust;

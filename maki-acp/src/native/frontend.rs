@@ -83,8 +83,9 @@ type Lanes = Arc<Mutex<HashMap<Lane, VecDeque<Queued>>>>;
 
 /// A subscription's commands reach the host one at a time, in the order
 /// the client sent them, so the client may send the next before the last
-/// is acked. A move holds up none, see [`send_apart`]. Keystrokes keep their
-/// own order and never wait behind a command.
+/// is acked. One whose ack waits for a plugin or for the permissions files holds
+/// up none, see [`send_apart`]. Keystrokes keep their own order and never wait
+/// behind a command.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Lane {
     subscription: SubscriptionId,
@@ -378,9 +379,14 @@ async fn run_lane(
     mut next: Queued,
 ) {
     loop {
-        let is_move = matches!(next.0.command, Command::Background { .. });
+        let acks_late = matches!(
+            next.0.command,
+            Command::Background { .. }
+                | Command::ReadPermissionRules
+                | Command::RemovePermissionRule { .. }
+        );
         let applied = apply(Arc::clone(&host), writes.clone(), next);
-        match is_move {
+        match acks_late {
             true => send_apart(applied).await,
             false => applied.await,
         }

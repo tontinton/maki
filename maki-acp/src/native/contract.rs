@@ -24,9 +24,9 @@ use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
     ApiError, AskAnswer, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind, Command,
     CommandAck, CommandKey, HostInfo, ListFilter, LogEpoch, LoginFlow, LoginPage, LoginRequest,
-    LoginSite, OpenSession, PermissionAnswer, PromptInput, RejectCode, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    Subscription, SubscriptionId, ToolCallId, UiSupport,
+    LoginSite, OpenSession, PermissionAnswer, PermissionRule, PromptInput, RejectCode, RuleEffect,
+    RuleLayer, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionView,
+    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCallId, UiSupport,
 };
 use maki_providers::LOG_FORMAT_VERSION;
 use maki_server::testing::{
@@ -645,9 +645,31 @@ async fn a_client_that_never_reads_is_dropped_by_the_host() {
     assert!(drafts < FLOOD, "{UNBOUNDED}");
 }
 
-/// A plugin takes its time over a move, and an Esc right behind it has to land.
+fn move_away() -> Command {
+    Command::Background {
+        call: ToolCallId(GUARDED_CALL.into()),
+    }
+}
+
+fn remove_rule() -> Command {
+    let rule = PermissionRule {
+        layer: RuleLayer::Global,
+        tool: GUARDED_CALL.into(),
+        scope: None,
+        effect: RuleEffect::Deny,
+    };
+    Command::RemovePermissionRule {
+        rule: Box::new(rule),
+    }
+}
+
+/// A plugin takes its time over a move, as a disk may over the permission rules,
+/// and an Esc right behind it has to land.
+#[test_case(move_away() ; "of_a_move")]
+#[test_case(Command::ReadPermissionRules ; "of_reading_the_rules")]
+#[test_case(remove_rule() ; "of_removing_a_rule")]
 #[tokio::test(start_paused = true)]
-async fn a_move_without_an_ack_holds_up_no_command() {
+async fn an_ack_that_is_late_holds_up_no_command(late: Command) {
     let cwd = TempDir::new().unwrap();
     let session = SessionId(SESSION.into());
     let info = SessionInfo {
@@ -661,11 +683,8 @@ async fn a_move_without_an_ack_holds_up_no_command() {
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
     let subscription = remote.subscribe(subscribe_request(&session)).await;
     let sub = subscription.expect(SUBSCRIBE_FAILED).id;
-    let background = Command::Background {
-        call: ToolCallId(GUARDED_CALL.into()),
-    };
-    let mut moving = Box::pin(remote.send(&sub, key(FIRST), background));
-    assert!(poll!(&mut moving).is_pending());
+    let mut waiting = Box::pin(remote.send(&sub, key(FIRST), late));
+    assert!(poll!(&mut waiting).is_pending());
     let target = CancelTarget::All;
     let cancel = remote.send(&sub, key(SECOND), Command::Cancel { target });
     assert_eq!(guarded(cancel).await, Ok(CommandAck::Accepted));

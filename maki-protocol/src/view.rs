@@ -168,9 +168,10 @@ impl CallBody {
 pub struct RunRecord {
     pub run: RunId,
     pub cause: RunCause,
-    /// The `by` of its `RunStarted`: the sender of the item it runs, whose
-    /// attendance its asks follow, and those of the work it left in the
-    /// background (decision 5). `None` follows the session default.
+    /// The `by` of its `RunStarted`: the sender of the item it runs. Its asks
+    /// follow the attendance of that client and of each that steered it, and so
+    /// do those of the work it left in the background (decision 5). `None`
+    /// follows the session default.
     pub by: Option<SubscriptionId>,
     pub ended: Option<RunEnd>,
 }

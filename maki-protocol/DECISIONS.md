@@ -126,8 +126,16 @@ answering policies.
   sender. A wake has no sender, so once its model messages a subagent, the asks of that
   subagent follow the session default. With only scripts attached they then wait, as the
   wake's own asks do.
-- The host finds the client by the agent's id of the run, which every event of the work
-  carries, and reads the sender off that run in the fold. A question goes the same way.
+- **A steer gives work to the run that reads it.** From its `Steered` on, the asks of that run,
+  of its background work and of its subagents follow every client the run has work from. So
+  they are allowed at once only while each of those is `AutoAllow`, and once an `Interactive`
+  client steered into the run of a script, they go to whoever may answer. That holds for the
+  subagents the run already had too, since no ask says which prompt it comes from. A steer that
+  is still queued changes nothing, nor does it for an ask that is open. A woken run that reads
+  one still follows the session default.
+- The host finds the clients by the agent's id of the run, which every event of the work
+  carries. The sender comes off that run in the fold, and who steered it is noted beside the fold
+  as the steer lands. A question goes the same way.
 - A run's end withdraws the asks of its own calls only. A question from a call that moved
   to the background waits until it is answered or that call ends.
 - Once a client that gave the work is gone, the asks wait for any `Interactive`
@@ -455,6 +463,9 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   would. So its ack can come after those of later commands. The host asks the plugin in the
   order the commands came. A resend that comes before the ack gets the same one, and moves
   nothing again.
+- **`ReadPermissionRules` and the removal of a saved rule** are acked late too, once the files were
+  read or written, since a disk may never answer. No other command waits for them, so a prompt
+  sent right behind a removal can still run under the rule. Only the ack says that it is gone.
 - `Command::Ui` is the exception to both rules above. A keystroke is no retried
   intent, so it keeps no ack and never evicts a prompt's. And it does not wait behind a
   command still resolving, so typing in a float never stalls on a model switch.
@@ -1994,7 +2005,8 @@ This extends decisions 11, 16, 22, 25 and 35. All of it is additive (decision 2)
 session is the wrong machine.
 
 **Consequences.**
-- **What is served.** No host does the new commands yet. It refuses them as `Unsupported` under
+- **What is served.** Every host does `ReadPermissionRules` and `RemovePermissionRule`, that of a
+  TUI too. No host does the other new commands yet. It refuses them as `Unsupported` under
   their keys, which are the wire `type`s and `cancel_shell`. `shell` and `reload` were never
   served, so `hide_from_model` and `force` need no keys of their own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
@@ -2026,8 +2038,30 @@ session is the wrong machine.
   asked. It is not the session's state and gets old, so a client asks each time it shows it. A read
   while another one runs joins it.
 - **Rules** are `None` in the view until somebody asked, which an empty list is not. The host reads
-  no permissions file for a session nobody asks about. Once somebody did, it says the list again
-  when it changes.
+  no permissions file for a session nobody asks about, unless a rule is removed. Once somebody
+  did, it says the list again when it changes: by an answer or a removal in any session of the
+  process. It does not watch the files, so a client asks again to hear what an editor or another
+  process wrote. The session goes by each list it reads, or a rule that somebody took out of the
+  file could hold on without a client that sees it.
+- **A saved rule that is removed** is gone from every session of the process at once. The host reads
+  the file it was in again for each session that goes by that file, so whatever else changed there
+  counts from then on too. No session reads the file of another project, whose disk may be gone. A
+  file that cannot be read counts as it did before, or a typo would take its denies away. A link to
+  nowhere is such a file, a missing one is empty.
+- **Copies.** An "always" answer also leaves its rule in the session it was given in. That copy goes
+  with the saved rule: for a rule of the user in every session, for one of the project in the
+  sessions that trust the same project. The host cannot tell a copy from an equal rule the session
+  has on its own, so that one goes too. A stored session that is not open keeps its copy.
+- **An untrusted project's file** is read once, as the session opens, for the denies it may set. The
+  list shows those, the client is told `project_read_only`, and the host never looks at the file
+  again. The TUI's own `/permissions` still reads it each time. The same holds for a file that came
+  into a trusted project after the user answered for it, until a new start asks about it.
+- **Several processes** may change one file. Each takes `permissions.lock` in the state directory
+  before it reads the file and keeps it until the new one is in place. It waits two seconds for
+  the lock and then changes nothing and says so, as the holder may hang on a dead disk. An editor
+  and an older maki do not know the lock.
+- **An "always" answer that cannot be saved**, as its file is broken or busy, holds for the session.
+  A `Notice` says why, and the file stays as it is.
 - **A rewind** changes neither the quota nor the rules.
 - **Reload** ends the work of every session in the folder, and a client sees only its own. So
   without `force` the host refuses with `still_running` while any of them has a run or background

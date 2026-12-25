@@ -3,15 +3,18 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwap;
 use maki_config::{
-    DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule, PermissionTarget,
-    PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
+    ConfigRuleView, DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule,
+    PermissionTarget, PermissionsConfig, ProjectConfig, RuleOrigin, ToolKey,
+    append_permission_rule,
 };
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::tools::PermissionScopes;
@@ -375,7 +378,12 @@ impl PluginRuleStore {
 
 pub struct PermissionManager {
     session_rules: Mutex<Vec<PermissionRule>>,
-    config_rules: Vec<PermissionRule>,
+    /// Told when the session's own rules changed, or an answer of its user
+    /// reached a permissions file.
+    changed: watch::Sender<()>,
+    /// What the permissions files say, one for all forks, so a rule that left its
+    /// file is gone from each.
+    config: Arc<ArcSwap<PermissionsConfig>>,
     builtin_rules: Vec<PermissionRule>,
     yolo: AtomicBool,
     /// Whether the user set yolo for this session themselves, which is what
@@ -384,8 +392,6 @@ pub struct PermissionManager {
     /// What `--yolo` / `always_yolo` seeded `yolo` with, so a session with no
     /// stored intent falls back to the flag instead of to off.
     seed_yolo: bool,
-    default: DefaultEffect,
-    tool_defaults: HashMap<ToolKey, DefaultEffect>,
     cwd: PathBuf,
     project_config: ProjectConfig,
     plugin_rules: Arc<PluginRuleStore>,
@@ -402,7 +408,7 @@ impl PermissionManager {
         project_config: ProjectConfig,
         plugin_rules: Arc<PluginRuleStore>,
     ) -> Self {
-        let config_rules = config.rules;
+        let config_rules = &config.rules;
         let builtin_rules = builtin_rules(&cwd);
 
         // Warn if wildcard deny is present — it blocks ALL tools including builtins.
@@ -431,12 +437,11 @@ impl PermissionManager {
         Self {
             builtin_rules,
             session_rules: Mutex::new(Vec::new()),
-            config_rules,
+            changed: watch::Sender::default(),
             yolo: AtomicBool::new(config.yolo),
             yolo_explicit: AtomicBool::new(false),
             seed_yolo: config.yolo,
-            default: config.default,
-            tool_defaults: config.tool_defaults,
+            config: Arc::new(ArcSwap::from_pointee(config)),
             cwd,
             project_config,
             plugin_rules,
@@ -452,13 +457,12 @@ impl PermissionManager {
     pub fn fork(&self) -> Self {
         Self {
             session_rules: Mutex::new(Vec::new()),
-            config_rules: self.config_rules.clone(),
+            changed: watch::Sender::default(),
+            config: Arc::clone(&self.config),
             builtin_rules: self.builtin_rules.clone(),
             yolo: AtomicBool::new(self.is_yolo()),
             yolo_explicit: AtomicBool::new(self.yolo_explicit.load(Ordering::Relaxed)),
             seed_yolo: self.seed_yolo,
-            default: self.default,
-            tool_defaults: self.tool_defaults.clone(),
             cwd: self.cwd.clone(),
             project_config: self.project_config.clone(),
             plugin_rules: Arc::clone(&self.plugin_rules),
@@ -514,7 +518,10 @@ impl PermissionManager {
         plan_path: Option<&Path>,
         session_id: Option<&SessionRef>,
     ) -> PermissionCheck {
-        let session = self.session_rules();
+        // A copy, since a path below may be on a disk that never answers, and the
+        // host takes this lock too.
+        let session = self.session_rules_snapshot();
+        let config = self.config.load();
         let plugin = self.plugin_rules.snapshot();
         let plugin_outputs = self.plugin_output_rules(tool, session_id);
 
@@ -534,7 +541,7 @@ impl PermissionManager {
             for (origin, r) in session
                 .iter()
                 .map(|r| (ORIGIN_SESSION, r))
-                .chain(self.config_rules.iter().map(|r| (ORIGIN_CONFIG, r)))
+                .chain(config.rules.iter().map(|r| (ORIGIN_CONFIG, r)))
                 .chain(
                     self.builtin_rules
                         .iter()
@@ -602,7 +609,7 @@ impl PermissionManager {
             }
         }
 
-        let tool_default = self
+        let tool_default = config
             .tool_defaults
             .get(tool)
             .or_else(|| {
@@ -611,12 +618,12 @@ impl PermissionManager {
                     ToolKey::McpTool { server, .. } => server,
                     _ => return None,
                 };
-                self.tool_defaults.get(&ToolKey::McpServer {
+                config.tool_defaults.get(&ToolKey::McpServer {
                     server: server.clone(),
                 })
             })
             .copied();
-        let eff = tool_default.unwrap_or(self.default);
+        let eff = tool_default.unwrap_or(config.default);
         match eff {
             DefaultEffect::Deny => {
                 info!(tool = %tool, "denied by default");
@@ -655,6 +662,7 @@ impl PermissionManager {
             .any(|r| r.tool == rule.tool && r.scope == rule.scope && r.effect == rule.effect);
         if !exists {
             rules.push(rule);
+            self.changed.send_replace(());
         }
     }
 
@@ -715,14 +723,60 @@ impl PermissionManager {
                 && r.effect == rule.effect
                 && (rule.tool.is_mcp() || r.scope == rule.scope)
         };
+        self.drop_session_rules(answers)
+    }
+
+    /// Removes the session rule that is {rule} in every field.
+    pub fn remove_exact_session_rule(&self, rule: &PermissionRule) -> bool {
+        self.drop_session_rules(|r| r == rule)
+    }
+
+    fn drop_session_rules(&self, leaves: impl Fn(&PermissionRule) -> bool) -> bool {
         let mut rules = self.session_rules();
         let before = rules.len();
-        rules.retain(|r| !answers(r));
-        rules.len() != before
+        rules.retain(|r| !leaves(r));
+        let dropped = rules.len() != before;
+        if dropped {
+            self.changed.send_replace(());
+        }
+        dropped
     }
 
     pub fn load_session_rules(&self, rules: Vec<PermissionRule>) {
         *self.session_rules() = rules;
+        self.changed.send_replace(());
+    }
+
+    /// Hears of each change to the session's own rules, and of each rule an
+    /// answer of its user saved.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// The saved rules that are enforced.
+    pub fn saved_rules(&self) -> Vec<ConfigRuleView> {
+        self.config.load().rule_views()
+    }
+
+    /// Enforces {file} as it is now, for every fork. One that cannot be read says
+    /// why and counts as it did, or a typo would take its denies away. Blocks on
+    /// the disk.
+    pub fn reload_saved_rules(&self, file: RuleOrigin) -> Result<(), String> {
+        let mut read = Ok(());
+        // It reads again if another reload came in between, so no older read
+        // lands last.
+        self.config
+            .rcu(|config| match config.reread(file, &self.project_config) {
+                Ok(config) => {
+                    read = Ok(());
+                    Arc::new(config)
+                }
+                Err(e) => {
+                    read = Err(e);
+                    Arc::clone(config)
+                }
+            });
+        read
     }
 
     pub fn project_config(&self) -> &ProjectConfig {
@@ -999,11 +1053,12 @@ impl PermissionManager {
         // so its re-check already sees them.
         let saved = self.apply_decision(&t2, &s2, &answer);
         drop(guard);
-        if let Some(saved) = saved
-            && let Err(e) = saved.write().await
-        {
-            let text = format!("{RULE_NOT_SAVED}: {e}");
-            let _ = event_tx.send(AgentEvent::Notice { text });
+        if let Some(saved) = saved {
+            if let Err(e) = saved.write().await {
+                let text = format!("{RULE_NOT_SAVED}: {e}");
+                let _ = event_tx.send(AgentEvent::Notice { text });
+            }
+            self.changed.send_replace(());
         }
         let source = answer.decision_source();
         if answer.is_allow() {

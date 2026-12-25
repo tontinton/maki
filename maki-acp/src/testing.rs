@@ -182,7 +182,8 @@ mod stuck_moves {
         SubscribeRequest, Subscription, SubscriptionId,
     };
 
-    /// The fake, whose plugins never answer a move.
+    /// The fake, whose plugins never answer a move and whose disk never says
+    /// anything of the permission rules.
     pub struct StuckMoves(pub Arc<FakeHost>);
 
     #[async_trait]
@@ -193,7 +194,13 @@ mod stuck_moves {
             key: CommandKey,
             cmd: Command,
         ) -> Result<CommandAck, ApiError> {
-            if matches!(cmd, Command::Background { .. }) {
+            let waits = matches!(
+                cmd,
+                Command::Background { .. }
+                    | Command::ReadPermissionRules
+                    | Command::RemovePermissionRule { .. }
+            );
+            if waits {
                 pending::<()>().await;
             }
             self.0.send(sub, key, cmd).await

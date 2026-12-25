@@ -15,6 +15,9 @@ mod lists;
 mod log;
 mod moves;
 mod paths;
+mod rules;
+#[cfg(test)]
+mod steers;
 mod ui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -74,6 +77,7 @@ use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
 use crate::services::login::{HostLogins, Logins};
 use crate::services::models::ModelCatalog;
+use crate::services::rules::SavedRules;
 use crate::services::trust::FolderAnswer;
 use crate::services::{mcp, trust};
 
@@ -101,6 +105,8 @@ const FEATURES: &[&str] = &[
     feature::BTW,
     feature::CANCEL_BTW,
     feature::MCP_TOGGLE,
+    feature::READ_PERMISSION_RULES,
+    feature::REMOVE_PERMISSION_RULE,
     feature::SEVERAL_SUBSCRIBERS,
     feature::ATTEND,
     feature::CANCEL_TOOL,
@@ -548,6 +554,7 @@ struct Registry {
     /// The logs of sessions that ended, until no subscription of theirs
     /// may rebind.
     ended: Mutex<EndedLogs>,
+    rules: Arc<SavedRules>,
 }
 
 impl Registry {
@@ -584,6 +591,11 @@ struct Registration {
 }
 
 impl Registration {
+    fn saved_rules(&self) -> Arc<SavedRules> {
+        let registry = self.registry.upgrade();
+        registry.map_or_else(Arc::default, |registry| Arc::clone(&registry.rules))
+    }
+
     fn subscribed(&self, session: &SessionId, subscription: &SubscriptionId) {
         if let Some(registry) = self.registry.upgrade() {
             registry
@@ -1337,7 +1349,7 @@ impl SessionApi for LocalHost {
             posted: Posted::Aside,
             reply,
         })?;
-        // The ack of a move waits for a plugin, and a cancel sent after it must not.
+        // An ack can wait for a plugin or a disk, and a cancel sent after it must not.
         drop(in_order);
         acked.await.map_err(|_| ended(&session))?
     }

@@ -432,8 +432,8 @@ pub(crate) fn command_key() -> CommandKey {
 }
 
 /// Runs `send` up to its first wait, where its command has its place among the
-/// others, and lets it end apart. For a move to the background, whose ack waits
-/// for a plugin: a cancel sent after it must not.
+/// others, and lets it end apart. For a command whose ack waits for a plugin or a
+/// disk, like a move to the background: a cancel sent after it must not.
 pub(crate) async fn send_apart(send: impl Future<Output = ()> + Send + 'static) {
     // Or a busy task could have it wait before it took its place.
     let mut send = Box::pin(unconstrained(send));

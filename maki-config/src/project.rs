@@ -131,6 +131,22 @@ impl ProjectConfig {
         self.trusted.then(|| self.project_file(file))
     }
 
+    /// Whether the user's yes covers `file` as the folder has it by now. One that
+    /// came after the answer, as with a `git pull`, waits for the next start,
+    /// which asks about it. Without a store the yes covers whatever is there.
+    pub fn still_covers(&self, file: GatedFile) -> bool {
+        let Some(storage) = self.trust_store.as_ref().filter(|_| self.trusted) else {
+            return self.trusted;
+        };
+        let decided = CanonicalFolder::resolve(&self.config_root).and_then(|folder| {
+            TrustedFolders::new(storage).decide(&folder, &[file.file_name()], &project_root)
+        });
+        matches!(
+            decided,
+            Ok(TrustDecision::Trusted | TrustDecision::Grandfathered)
+        )
+    }
+
     /// Ungated, and private for that reason: `.maki/permissions.toml` is read
     /// at any trust level so a repository can narrow the agent inside it, and
     /// [`crate::load_permissions`] is the only place that exception belongs.

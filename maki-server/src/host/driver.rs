@@ -49,6 +49,7 @@ use super::lists::Lists;
 use super::log::{EventLog, Gone};
 use super::moves::Moves;
 use super::paths::Found;
+use super::rules::{Rules, Work};
 use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
@@ -284,6 +285,7 @@ pub(super) struct Driver {
     lists: Lists,
     btws: Btws,
     moves: Moves,
+    rules: Rules,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
     storage: StateDir,
@@ -320,6 +322,9 @@ pub(super) struct Driver {
     /// The prompts the open run has yet to draw. It draws its own before it takes any
     /// other, and by then it may have taken one the host has yet to hear of.
     unshown: usize,
+    /// Whose prompts each root run read on its way, `None` for one that came
+    /// from no client.
+    steered_by: HashMap<RunId, HashSet<Option<SubscriptionId>>>,
     /// See [`Opening::wakes`].
     wakes: bool,
     /// What an in-process frontend built for the items it queued, kept
@@ -502,6 +507,7 @@ impl Driver {
             }
             None => (SessionTotals::default(), None),
         };
+        let permissions = Arc::clone(runtime.permissions());
         let mut driver = Self {
             session,
             cwd,
@@ -531,6 +537,7 @@ impl Driver {
             lists,
             btws: Btws::default(),
             moves: Moves::default(),
+            rules: Rules::new(permissions, registration.saved_rules()),
             storage,
             usage_cwd,
             project_answers,
@@ -549,6 +556,7 @@ impl Driver {
             messaged_by: HashMap::new(),
             root_runs: HashMap::new(),
             unshown: 0,
+            steered_by: HashMap::new(),
             wakes,
             local: HashMap::new(),
             joining: Joining::Closed,
@@ -621,6 +629,7 @@ impl Driver {
                 () = self.lists.changed(), if matches!(self.lifecycle, Lifecycle::Running(_)) => {
                     self.lists.tell(&mut self.log);
                 }
+                heard = self.rules.heard() => self.rules.hear(heard, &mut self.log, &mut self.acks),
                 cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(&cost),
                 request = self.requests.recv(), if !self.requests_ended => match request {
                     Some(request) => self.on_request(request),
@@ -910,6 +919,9 @@ impl Driver {
         match queued {
             Some(queued) => self.recorder.hand_over([queued]),
             None => self.recorder.hand_over_unheard(item.clone(), text),
+        }
+        if let Some(run) = self.open_root_run().map(|record| record.run.clone()) {
+            self.steered_by.entry(run).or_default().insert(by.clone());
         }
         let steered = SessionEvent::Steered {
             kind: SteerKind::Interrupted,
@@ -1558,7 +1570,11 @@ impl Driver {
                     Some(acked) => {
                         let _ = reply.send(acked);
                     }
-                    None => self.moves.wait(&sent_as, reply),
+                    None => {
+                        if let Some(reply) = self.rules.wait(&sent_as, reply) {
+                            self.moves.wait(&sent_as, reply);
+                        }
+                    }
                 }
                 if posted != Posted::Aside {
                     self.offer_steering();
@@ -1744,7 +1760,7 @@ impl Driver {
     }
 
     /// A resend gets its first ack, whatever the disk says of its path by now.
-    /// `None` leaves the ack to [`Moves`], see [`Moves::wait`].
+    /// `None` leaves the ack to [`Moves`] or [`Rules`], see [`Moves::wait`].
     fn command(
         &mut self,
         by: SubscriptionId,
@@ -1766,8 +1782,13 @@ impl Driver {
                 return resent.map(Some);
             }
         }
-        if let Some(waits) = self.moves.resend(&key, sent) {
+        let waiting = self.moves.resend(&key, sent);
+        if let Some(waits) = waiting.or_else(|| self.rules.resend(&key, sent)) {
             return waits.map(|()| None);
+        }
+        if let Some(work) = Work::of(&command)? {
+            self.rules.start(work, (key, sent), by);
+            return Ok(None);
         }
         if let Command::Background { call } = &command
             && let Some(lua) = &self.lua
@@ -1852,8 +1873,8 @@ impl Driver {
             Command::Reload { .. } => Err(unsupported(feature::RELOAD)),
             Command::ReadQuota => Err(unsupported(feature::READ_QUOTA)),
             Command::ReadPermissionRules => Err(unsupported(feature::READ_PERMISSION_RULES)),
-            Command::RemovePermissionRule { .. } => {
-                Err(unsupported(feature::REMOVE_PERMISSION_RULE))
+            Command::RemovePermissionRule { rule } => {
+                self.rules.remove_own(&rule, by, &mut self.log)
             }
             Command::McpToggle { server, enabled } => {
                 let mcp = self
@@ -2486,11 +2507,10 @@ impl Driver {
         }
     }
 
-    /// Every client that gave a subagent work (decision 5): the sender of the
-    /// root run it started in, which it may outlive, whoever messaged it, and
-    /// the senders of the runs whose model did. Never the sender of the run
-    /// open now. Empty, which follows the session default, when any of those
-    /// runs has no sender.
+    /// Every client that gave a subagent work (decision 5): those of the root run
+    /// it started in, which it may outlive, whoever messaged it, and those of the
+    /// runs whose model did. Never those of the run open now. Empty, which
+    /// follows the session default, when some of it came from no client.
     fn gave_subagent_work(
         &self,
         run_id: u64,
@@ -2506,17 +2526,31 @@ impl Driver {
         let messaged_by = self.messaged_by.get(&origin.child).into_iter().flatten();
         iter::once(run_id)
             .chain(info.control.sender_runs())
-            .map(|run_id| self.run_sender(run_id))
+            .flat_map(|run_id| self.run_givers(run_id))
             .chain(messaged_by.map(|by| Some(by.clone())))
             .collect::<Option<_>>()
             .unwrap_or_default()
     }
 
-    /// The sender of the root run the agent names `run_id`, open or not.
-    fn run_sender(&self, run_id: u64) -> Option<SubscriptionId> {
-        let run = self.root_runs.get(&run_id)?;
+    /// Every client that gave the root run the agent names `run_id` work, as it
+    /// is now. Empty when some of it came from no client.
+    fn gave_run_work(&self, run_id: u64) -> Vec<SubscriptionId> {
+        let givers = self.run_givers(run_id).into_iter();
+        givers.collect::<Option<_>>().unwrap_or_default()
+    }
+
+    /// Who sent the root run, open or not, and whose prompts it read since. A run
+    /// nobody knows came from no client.
+    fn run_givers(&self, run_id: u64) -> Vec<Option<SubscriptionId>> {
+        let Some(run) = self.root_runs.get(&run_id) else {
+            return vec![None];
+        };
         let mut newest_first = self.log.view.root.runs.iter().rev();
-        newest_first.find(|record| record.run == *run)?.by.clone()
+        let sender = newest_first
+            .find(|record| record.run == *run)
+            .and_then(|record| record.by.clone());
+        let steered_by = self.steered_by.get(run).into_iter().flatten().cloned();
+        iter::once(sender).chain(steered_by).collect()
     }
 
     /// The waiter the router did not settle, with who may answer it.
@@ -2578,7 +2612,7 @@ impl Driver {
                 .as_ref()
                 .map(|origin| self.gave_subagent_work(request.run_id, info, origin))
                 .unwrap_or_default(),
-            None => self.run_sender(request.run_id).into_iter().collect(),
+            None => self.gave_run_work(request.run_id),
         };
         let Some(admitted) = self
             .router
@@ -2628,7 +2662,7 @@ impl Driver {
         if reply.is_closed() {
             return;
         }
-        let given_by = self.run_sender(run_id).into_iter().collect();
+        let given_by = self.gave_run_work(run_id);
         let waiter = Waiter::Question { reply, scope };
         if let Some(admitted) = self.admit(AskKind::Question, given_by, waiter) {
             let ask = Ask::Question {

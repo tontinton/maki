@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
+use std::iter;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -10,8 +11,9 @@ use arc_swap::ArcSwap;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use jiff::SignedDuration;
 use maki_config_macro::{ConfigSection, Merge};
-use maki_storage::paths;
+use maki_storage::lock::{Lock, LockError};
 use maki_storage::sessions::{SessionMeta, StoredThinking, ThinkingParseError};
+use maki_storage::{StateDir, paths};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -29,6 +31,7 @@ const UNATTENDED_WAIT: &str = "wait";
 const MAX_DENY_AFTER_HOURS: u64 = 7 * 24;
 const SECS_PER_HOUR: u64 = 60 * 60;
 const MAX_DENY_AFTER: Duration = Duration::from_secs(MAX_DENY_AFTER_HOURS * SECS_PER_HOUR);
+const PERMISSION_FILES_BUSY: &str = "another change to the permissions files has not ended yet";
 pub const UNTRUSTED_PROJECT_WRITE: &str =
     "folder is not trusted, so nothing was saved to .maki/permissions.toml";
 
@@ -36,6 +39,12 @@ pub const UNTRUSTED_PROJECT_WRITE: &str =
 /// from any session or tab of this process land one after another instead of
 /// the last write dropping the others.
 static PERMISSION_WRITE: Mutex<()> = Mutex::new(());
+/// Keeps other maki processes out for as long, whichever file they change. It is
+/// in the state directory, since a project gets no file but the one asked for.
+const PERMISSION_LOCK: &str = "permissions.lock";
+/// How often a held lock is tried, a quarter of a second each. Its holder only
+/// rewrites one small file, which takes longer on a slow disk alone.
+const PERMISSION_LOCK_TRIES: usize = 8;
 
 /// The model settings a loaded `Config` leaves for resolution to read. A
 /// config load installs both halves and a reload replaces them together, so a
@@ -1184,7 +1193,7 @@ pub struct StorageFileConfig {
     pub input_history_size: Option<usize>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 struct PermissionsFileConfig {
     default: Option<DefaultEffect>,
     tools: HashMap<String, ToolPermissions>,
@@ -1271,14 +1280,14 @@ impl<'de> Deserialize<'de> for PermissionsFileConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ToolPermissions {
     allow: Option<ScopeSet>,
     deny: Option<ScopeSet>,
     default: Option<DefaultEffect>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum ScopeSet {
     All(bool),
@@ -1480,6 +1489,51 @@ pub struct PermissionsConfig {
     pub tool_defaults: HashMap<ToolKey, DefaultEffect>,
     pub rules: Vec<PermissionRule>,
     pub yolo: bool,
+    /// What the rest was built from. Empty unless it came from the files.
+    pub layers: PermissionLayers,
+}
+
+impl PermissionsConfig {
+    /// These permissions with what `file` says by now, or why it cannot be read.
+    /// The file of a project that nobody vouched for is not read a second time:
+    /// the denies hold that the session opened with.
+    pub fn reread(&self, file: RuleOrigin, project_config: &ProjectConfig) -> Result<Self, String> {
+        self.reread_inner(file, paths::config_dir().ok().as_deref(), project_config)
+    }
+
+    fn reread_inner(
+        &self,
+        file: RuleOrigin,
+        global_dir: Option<&Path>,
+        project_config: &ProjectConfig,
+    ) -> Result<Self, String> {
+        let mut layers = self.layers.clone();
+        let (layer, path) = match file {
+            RuleOrigin::Global => (
+                &mut layers.global,
+                global_dir.map(|dir| dir.join(PERMISSIONS_FILE)),
+            ),
+            RuleOrigin::Project => (
+                &mut layers.project,
+                project_config
+                    .gated_path(GatedFile::Permissions)
+                    .filter(|_| project_config.still_covers(GatedFile::Permissions)),
+            ),
+        };
+        if let Some(path) = path {
+            *layer = read_permissions_strict(&path)?;
+        }
+        Ok(Self {
+            yolo: self.yolo,
+            ..build_permissions(layers)
+        })
+    }
+
+    /// Every saved rule these permissions have, as [`config_rule_views`] lists
+    /// them.
+    pub fn rule_views(&self) -> Vec<ConfigRuleView> {
+        self.layers.views()
+    }
 }
 
 #[derive(Clone)]
@@ -2738,10 +2792,8 @@ fn push_mcp_rules(rules: &mut Vec<PermissionRule>, mcp_rules: &[PermissionRule])
     }
 }
 
-fn build_permissions(
-    global: PermissionsFileConfig,
-    project: PermissionsFileConfig,
-) -> PermissionsConfig {
+fn build_permissions(layers: PermissionLayers) -> PermissionsConfig {
+    let PermissionLayers { global, project } = &layers;
     let global_default = global.default.unwrap_or(DefaultEffect::Prompt);
     let default = match project.default {
         Some(DefaultEffect::Allow) => global_default,
@@ -2800,6 +2852,7 @@ fn build_permissions(
         tool_defaults,
         rules,
         yolo: false,
+        layers,
     }
 }
 
@@ -2839,50 +2892,58 @@ pub fn load_permissions(project_config: &ProjectConfig) -> PermissionsConfig {
 
 /// Both permissions files as they will be enforced. The only reader of them,
 /// so anything that lists rules cannot drift from what the manager applies.
-#[derive(Default)]
-struct PermissionLayers {
+#[derive(Debug, Clone, Default)]
+pub struct PermissionLayers {
     global: PermissionsFileConfig,
     project: PermissionsFileConfig,
-    errors: Vec<String>,
 }
 
+impl PermissionLayers {
+    fn views(&self) -> Vec<ConfigRuleView> {
+        let mut views = Vec::new();
+        push_file_views(&mut views, RuleOrigin::Global, &self.global);
+        push_file_views(&mut views, RuleOrigin::Project, &self.project);
+        views
+    }
+}
+
+/// Reads one file into its layer. A file that cannot be read leaves the layer as
+/// it was and says why.
+fn read_layer(layer: &mut PermissionsFileConfig, path: &Path) -> Option<String> {
+    read_permissions_strict(path)
+        .map(|read| *layer = read)
+        .err()
+}
+
+/// The layers, and why a file could not be read.
 fn read_permission_layers(
     global_dir: Option<&Path>,
     project_config: &ProjectConfig,
-) -> PermissionLayers {
+) -> (PermissionLayers, Vec<String>) {
     let mut layers = PermissionLayers::default();
-
-    if let Some(dir) = global_dir {
-        match read_permissions_strict(&dir.join(PERMISSIONS_FILE)) {
-            Ok(global) => layers.global = global,
-            Err(e) => layers.errors.push(e),
-        }
-    }
+    let global = global_dir.map(|dir| dir.join(PERMISSIONS_FILE));
+    let global = global.and_then(|path| read_layer(&mut layers.global, &path));
 
     // The one deliberate exception to the gate: read at any trust level so a
     // repository can narrow the agent inside it, then stripped down to its deny
     // scopes when nobody vouched for the folder.
-    match read_permissions_strict(&project_config.project_file(GatedFile::Permissions)) {
-        Ok(mut project) => {
-            if !project_config.is_trusted() {
-                project.restrict_to_deny_scopes();
-            }
-            layers.project = project;
-        }
-        Err(e) => layers.errors.push(e),
+    let project = project_config.project_file(GatedFile::Permissions);
+    let project = read_layer(&mut layers.project, &project);
+    if !project_config.is_trusted() {
+        layers.project.restrict_to_deny_scopes();
     }
-    layers
+    (layers, global.into_iter().chain(project).collect())
 }
 
 fn load_permissions_inner(
     global_dir: Option<&Path>,
     project_config: &ProjectConfig,
 ) -> PermissionsConfig {
-    let layers = read_permission_layers(global_dir, project_config);
-    for error in layers.errors {
+    let (layers, errors) = read_permission_layers(global_dir, project_config);
+    for error in errors {
         warn!(error = %error, "failed to load permissions");
     }
-    build_permissions(layers.global, layers.project)
+    build_permissions(layers)
 }
 
 /// Every saved rule, tagged with the file it came from, for a viewer that
@@ -2896,15 +2957,11 @@ fn config_rule_views_inner(
     global_dir: Option<&Path>,
     project_config: &ProjectConfig,
 ) -> Result<Vec<ConfigRuleView>, String> {
-    let layers = read_permission_layers(global_dir, project_config);
-    if let Some(error) = layers.errors.first() {
-        return Err(error.clone());
+    let (layers, errors) = read_permission_layers(global_dir, project_config);
+    match errors.into_iter().next() {
+        Some(error) => Err(error),
+        None => Ok(layers.views()),
     }
-
-    let mut views = Vec::new();
-    push_file_views(&mut views, RuleOrigin::Global, &layers.global);
-    push_file_views(&mut views, RuleOrigin::Project, &layers.project);
-    Ok(views)
 }
 
 fn push_file_views(
@@ -2980,8 +3037,29 @@ pub fn append_permission_rule(
     effect: Effect,
     target: &PermissionTarget,
 ) -> Result<(), String> {
+    let _alone = lock_permission_files()?;
     let dir = paths::config_dir().ok();
     append_permission_rule_with_global(tool, scope, effect, target, dir)
+}
+
+/// Taken ahead of the read, so nothing another process writes meanwhile is
+/// replaced by an older copy. `None` where no lock can be made, as on some
+/// network disks, since the file can still be written there.
+fn lock_permission_files() -> Result<Option<Lock>, String> {
+    let Ok(state) = StateDir::resolve() else {
+        return Ok(None);
+    };
+    let path = state.path().join(PERMISSION_LOCK);
+    let mut tries = iter::repeat_with(|| Lock::acquire_retrying(&path)).take(PERMISSION_LOCK_TRIES);
+    let settled = tries.find(|tried| !matches!(tried, Err(LockError::Held { .. })));
+    match settled {
+        Some(Ok(lock)) => Ok(Some(lock)),
+        Some(Err(e)) => {
+            warn!(error = %e, "changing a permissions file without a lock");
+            Ok(None)
+        }
+        None => Err(format!("{PERMISSION_FILES_BUSY}: {}", path.display())),
+    }
 }
 
 fn append_permission_rule_with_global(
@@ -3075,6 +3153,7 @@ pub fn remove_permission_rule(
     effect: Effect,
     target: &PermissionTarget,
 ) -> Result<bool, String> {
+    let _alone = lock_permission_files()?;
     remove_permission_rule_with_global(tool, scope, effect, target, paths::config_dir().ok())
 }
 
@@ -3153,7 +3232,11 @@ fn remove_tool_entry(
     };
     match scope {
         Some(scope) => remove_scope_entry(tool_table, key, scope),
-        None => Ok(tool_table.remove(key).is_some()),
+        // `key` may hold a list by now, whose rules nobody asked to remove.
+        None => {
+            let is_blanket = tool_table.get(key).and_then(toml_edit::Item::as_bool) == Some(true);
+            Ok(is_blanket && tool_table.remove(key).is_some())
+        }
     }
 }
 
@@ -3195,14 +3278,14 @@ fn remove_scope_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::TrustMode;
-    use maki_storage::StateDir;
+    use crate::project::{TrustMode, TrustQuestion};
     use maki_storage::sessions::Effort;
     use maki_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::sync::MutexGuard;
+    use std::thread;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -4876,9 +4959,16 @@ mod tests {
     fn a_link_to_nowhere_is_no_empty_file() {
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
-        let link = global.join(PERMISSIONS_FILE);
+        let (link, file) = (global.join(PERMISSIONS_FILE), dir.path().join("dotfile"));
         fs::create_dir_all(&global).unwrap();
-        symlink(dir.path().join("missing"), &link).unwrap();
+        fs::write(&file, "[bash]\ndeny = [\"old\"]\n").unwrap();
+        symlink(&file, &link).unwrap();
+        let project = session_trusted(dir.path());
+        let first = load_permissions_inner(Some(&global), &project);
+        fs::remove_file(&file).unwrap();
+
+        let read = first.reread_inner(RuleOrigin::Global, Some(&global), &project);
+        assert!(read.is_err());
 
         let saved = append_permission_rule_with_global(
             &ToolKey::native("bash"),
@@ -4946,6 +5036,124 @@ mod tests {
         }
         let saved = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
         assert!(saved.contains(COMMENT), "{saved}");
+    }
+
+    /// The list was written after somebody saw a rule for every use of the tool.
+    #[test]
+    fn removing_a_blanket_rule_leaves_a_list_alone() {
+        const LISTED: &str = "[bash]\ndeny = [\"rm *\", \"dd *\"]\n";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), LISTED);
+
+        let removed = remove_permission_rule_with_global(
+            &ToolKey::native("bash"),
+            None,
+            Effect::Deny,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        );
+
+        assert_eq!(removed, Ok(false));
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert_eq!(content, LISTED);
+    }
+
+    /// Another process holds the lock while it adds a rule.
+    #[test]
+    fn a_removal_keeps_what_another_process_writes_meanwhile() {
+        const GONE: &str = "git *";
+        const ADDED: &str = "cargo *";
+        let dir = TempDir::new().unwrap();
+        write_project_permissions(dir.path(), &format!("[bash]\nallow = [\"{GONE}\"]\n"));
+        let project = session_trusted(dir.path());
+        let lock = StateDir::resolve().unwrap().path().join(PERMISSION_LOCK);
+        let held = Lock::acquire_retrying(&lock).unwrap();
+
+        let target = PermissionTarget::Project(project.clone());
+        let removing = thread::spawn(move || {
+            remove_permission_rule(&ToolKey::native("bash"), Some(GONE), Effect::Allow, &target)
+        });
+        write_project_permissions(
+            dir.path(),
+            &format!("[bash]\nallow = [\"{GONE}\", \"{ADDED}\"]\n"),
+        );
+        drop(held);
+
+        assert_eq!(removing.join().unwrap(), Ok(true));
+        let path = project.gated_path(GatedFile::Permissions).unwrap();
+        let content = fs::read_to_string(path).unwrap();
+        assert!(content.contains(ADDED), "{content}");
+        assert!(!content.contains(GONE), "{content}");
+    }
+
+    fn scopes(config: &PermissionsConfig) -> Vec<&str> {
+        let scopes = config.rules.iter().filter_map(|rule| rule.scope.as_deref());
+        scopes.collect()
+    }
+
+    #[test_case("[bash]\ndeny = [\"new\"]\n", &["new"], false ; "a_changed_file_counts")]
+    #[test_case("[bash\n", &["old"], true ; "a_broken_file_counts_as_it_was")]
+    fn a_second_read_never_loses_a_rule_to_a_broken_file(
+        changed: &str,
+        expected: &[&str],
+        fails: bool,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "[bash]\ndeny = [\"old\"]\n");
+        let project = session_trusted(dir.path());
+        let mut first = load_permissions_inner(Some(&global), &project);
+        first.yolo = true;
+
+        write_global_permissions(dir.path(), changed);
+        let read = first.reread_inner(RuleOrigin::Global, Some(&global), &project);
+
+        assert_eq!(read.is_err(), fails);
+        let second = read.unwrap_or(first);
+        assert_eq!(scopes(&second), expected);
+        assert!(second.yolo);
+    }
+
+    #[test_case("[bash]\ndeny = [\"new\"]\nallow = [\"all\"]\n" ; "a_changed_file")]
+    #[test_case("[bash\n" ; "a_broken_file")]
+    fn a_second_read_leaves_the_file_of_an_untrusted_project_alone(changed: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_project_permissions(dir.path(), "[bash]\ndeny = [\"old\"]\n");
+        let project = untrusted_project(dir.path());
+        let first = load_permissions_inner(Some(&global), &project);
+
+        write_project_permissions(dir.path(), changed);
+        let read = first.reread_inner(RuleOrigin::Project, Some(&global), &project);
+
+        let second = read.unwrap();
+        assert_eq!(scopes(&second), ["old"]);
+        assert_eq!(second.rule_views().len(), 1);
+    }
+
+    /// It came with a `git pull` since the user trusted the folder.
+    #[test]
+    fn a_second_read_takes_no_file_the_trust_answer_never_named() {
+        const ALLOWED: &str = "curl *";
+        let (dir, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let folder = CanonicalFolder::resolve(dir.path()).unwrap();
+        project::grant(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
+        let project = project::resolve(&storage, dir.path(), TrustMode::Consult).project_config;
+        assert!(project.is_trusted());
+        let first = load_permissions_inner(None, &project);
+
+        write_project_permissions(dir.path(), &format!("[bash]\nallow = [\"{ALLOWED}\"]\n"));
+        let reread = |config: &PermissionsConfig| {
+            let read = config.reread_inner(RuleOrigin::Project, None, &project);
+            read.unwrap()
+        };
+        let second = reread(&first);
+        assert!(second.rules.is_empty(), "{:?}", second.rules);
+
+        project::grant(&storage, &TrustQuestion::for_folder(&folder)).unwrap();
+        assert_eq!(scopes(&reread(&second)), [ALLOWED]);
     }
 
     #[test]
@@ -5087,10 +5295,7 @@ mod tests {
         let project = session_trusted(dir.path());
 
         let views = config_rule_views_inner(Some(&global), &project).unwrap();
-        let enforced = build_permissions(
-            read_permissions_strict(&global.join(PERMISSIONS_FILE)).unwrap(),
-            read_permissions_strict(&project.project_file(GatedFile::Permissions)).unwrap(),
-        );
+        let enforced = load_permissions_inner(Some(&global), &project);
 
         assert!(views.iter().any(|v| v.origin == RuleOrigin::Global));
         assert!(!views.iter().any(|v| v.origin == RuleOrigin::Project));
