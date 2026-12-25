@@ -718,11 +718,17 @@ maki.api.register_tool({
     end
 
     local root = parser:parse()[1]:root()
-    if root:has_error() or contains_any(command, MISREAD_LINE_BREAKS) or is_complex(root, command) then
+    if root:has_error() then
       return { scopes = { command }, force_prompt = true }
     end
 
     local segments = collect_commands(root, command)
+    -- The tree may miss a command here, so only the user can allow the line, and
+    -- we ask about all of it. But yolo skips that question, so the commands we did
+    -- find go along for the deny rules.
+    if contains_any(command, MISREAD_LINE_BREAKS) or is_complex(root, command) then
+      return { scopes = { command }, force_prompt = true, deny_scopes = segments }
+    end
     if #segments == 0 then
       segments = { command }
     end

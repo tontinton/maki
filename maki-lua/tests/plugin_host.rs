@@ -6448,6 +6448,29 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
     assert_eq!(scopes.scopes, expected, "command: {command}");
 }
 
+/// A deny rule like `rm *` has to find its command in a line that is prompted
+/// for as a whole.
+#[test]
+fn bash_permission_scopes_whole_line_keeps_deny_scopes() {
+    let (reg, _host) = builtins_host();
+
+    let command = "cd x && rm -rf y && echo \"${A:-'z'}\"";
+    let input = serde_json::json!({ "command": command });
+    let entry = reg.get("bash").expect("bash registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let scopes = runtime()
+        .block_on(inv.permission_scopes())
+        .expect("permission_scopes returned None");
+
+    assert!(scopes.force_prompt);
+    assert_eq!(scopes.scopes, [command]);
+    assert!(
+        scopes.deny_scopes.iter().any(|s| s == "rm -rf y"),
+        "deny scopes: {:?}",
+        scopes.deny_scopes
+    );
+}
+
 /// A command the tree hides must still force a prompt, or an allow rule like
 /// `cat *` runs it. Bash runs `touch m` in every one of these, while the tree
 /// has it as plain text, or inside a string, comment or heredoc that bash ends

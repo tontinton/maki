@@ -2506,6 +2506,7 @@ mod tests {
                 let _ = reply.send(Some(PermissionScopes {
                     scopes: vec!["cargo".into(), "test".into()],
                     force_prompt: false,
+                    deny_scopes: Vec::new(),
                 }));
             }
         });
