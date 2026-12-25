@@ -5058,6 +5058,37 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
         .session_mut()
         .push_message(Message::user("hello".into()));
     assert!(!chatted.is_blank());
+
+    let mut shelled = test_app();
+    shelled.checkpoint();
+    assert!(shelled.is_blank());
+    let id = shelled.shell.reserve_id();
+    assert!(!shelled.is_blank());
+    shelled.handle_shell_event(shell_done(&id));
+    assert!(!shelled.is_blank());
+}
+
+fn shell_done(id: &str) -> shell::ShellEvent {
+    shell::ShellEvent::Done {
+        id: id.to_owned(),
+        command: "true".into(),
+        output: String::new(),
+        is_error: false,
+        visible: true,
+    }
+}
+
+#[test]
+fn shell_output_does_not_follow_into_a_new_session() {
+    let mut app = test_app();
+    let finished = app.shell.reserve_id();
+    let running = app.shell.reserve_id();
+    app.handle_shell_event(shell_done(&finished));
+
+    app.reset_session();
+    app.handle_shell_event(shell_done(&running));
+
+    assert!(app.shell.drain_results().is_empty());
 }
 
 #[test]

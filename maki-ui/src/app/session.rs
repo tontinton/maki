@@ -178,6 +178,7 @@ impl App {
             && meta.input_draft.is_none()
             && meta.queued_messages.is_empty()
             && meta.mode == Some(StoredMode::Build)
+            && self.shell.is_idle()
     }
 
     /// The event loop runs this once per frame per session. It syncs whatever
@@ -323,6 +324,7 @@ impl App {
     pub(super) fn reset_ui_chrome(&mut self) {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
+        self.shell.forget();
     }
 
     /// [`Self::reset_ui_chrome`] that keeps every task tab {keep} accepts, as
