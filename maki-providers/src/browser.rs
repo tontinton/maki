@@ -3,6 +3,8 @@
 use url::Url;
 
 pub const LOGIN_START_PATH: &str = "/maki/login";
+pub const LOGIN_PAGE_HINT: &str =
+    "If your browser opens a page that does not load, open the URL above instead.";
 const STATE_PARAM: &str = "state";
 
 // webbrowser runs these in the foreground on maki's terminal. Its list is
@@ -21,15 +23,32 @@ pub fn open_url(url: &str) -> Result<(), String> {
 
 /// The loopback page to open instead of `authorize_url`. It redirects there, so a forward that only carries
 /// localhost links (`rex open`, `ssh -L`) also carries the callback port.
+///
+/// Not on WSL, where Windows may not reach a port that was just bound.
 pub fn login_start_url(redirect_uri: &str, state: &str, authorize_url: &str) -> String {
-    let Ok(mut url) = Url::parse(redirect_uri) else {
+    if is_wsl() {
         return authorize_url.to_owned();
-    };
+    }
+    start_page_url(redirect_uri, state).unwrap_or_else(|| authorize_url.to_owned())
+}
+
+pub(crate) fn is_wsl() -> bool {
+    ["WSL_DISTRO_NAME", "WSL_INTEROP"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
+/// None for https, where the page would open on a warning about maki's
+/// self-signed certificate.
+fn start_page_url(redirect_uri: &str, state: &str) -> Option<String> {
+    let mut url = Url::parse(redirect_uri)
+        .ok()
+        .filter(|url| url.scheme() == "http")?;
     url.set_path(LOGIN_START_PATH);
     url.query_pairs_mut()
         .clear()
         .append_pair(STATE_PARAM, state);
-    url.into()
+    Some(url.into())
 }
 
 pub fn login_redirect_response(authorize_url: &str) -> String {
@@ -72,20 +91,17 @@ fn program_on_path(program: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{login_start_url, tty_browser_with};
+    use super::{start_page_url, tty_browser_with};
     use test_case::test_case;
 
-    const AUTHORIZE_URL: &str = "https://auth.example.com/authorize?state=s%2F1";
     const STATE: &str = "s/1";
 
-    #[test_case("http://127.0.0.1:19876/mcp/oauth/callback", "http://127.0.0.1:19876/maki/login?state=s%2F1" ; "ipv4")]
-    #[test_case("https://localhost:1455/cb?x=1",             "https://localhost:1455/maki/login?state=s%2F1" ; "replaces_query")]
-    #[test_case("not a url",                                 AUTHORIZE_URL                                     ; "unparsable_falls_back")]
-    fn login_start_url_keeps_the_redirect_origin(redirect_uri: &str, expected: &str) {
-        assert_eq!(
-            login_start_url(redirect_uri, STATE, AUTHORIZE_URL),
-            expected
-        );
+    #[test_case("http://127.0.0.1:19876/mcp/oauth/callback", Some("http://127.0.0.1:19876/maki/login?state=s%2F1") ; "ipv4")]
+    #[test_case("http://localhost:1455/cb?x=1",              Some("http://localhost:1455/maki/login?state=s%2F1")  ; "replaces_query")]
+    #[test_case("https://localhost:1455/cb",                 None                                                  ; "https")]
+    #[test_case("not a url",                                 None                                                  ; "unparsable")]
+    fn start_page_keeps_the_redirect_origin(redirect_uri: &str, expected: Option<&str>) {
+        assert_eq!(start_page_url(redirect_uri, STATE).as_deref(), expected);
     }
 
     #[test_case("lynx", true ; "plain")]
