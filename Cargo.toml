@@ -163,6 +163,7 @@ jiff = { version = "1", default-features = false, features = ["std", "tz-system"
 keyring = "4"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+heifer = { version = "1.10", default-features = false, features = ["avif"] }
 pin-project-lite = "0.2"
 rustix = { version = "1", features = ["event", "fs", "process", "stdio"] }
 semver = "1"
