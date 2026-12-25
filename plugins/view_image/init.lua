@@ -1,10 +1,10 @@
 local shorten_path = require("maki.shorten_path")
 
 local DESCRIPTION =
-  [[View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
+  [[View an image file (png, jpeg, gif, webp, avif) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
 
 - Paths: absolute, relative, or ~/.
-- Oversized images are downscaled automatically (animated gif/webp keep only the first frame).]]
+- Oversized images are downscaled automatically (animated gif/webp/avif keep only the first frame).]]
 
 -- Anthropic rejects images over 5MB base64; 3MB raw is ~4MB encoded,
 -- which leaves headroom.
@@ -21,6 +21,8 @@ local MEDIA_TYPES = {
   jpeg = "image/jpeg",
   gif = "image/gif",
   webp = "image/webp",
+  -- No provider takes avif, so maki.image.decode turns it into a png.
+  avif = "image/png",
 }
 
 local function format_size(bytes)
@@ -57,7 +59,7 @@ local function load_image(path)
     return fail(path .. " is not an image (" .. (probe_err or "unrecognized format") .. ")")
   end
   if not MEDIA_TYPES[info.format] then
-    return fail("unsupported image format " .. info.format .. ": only png, jpeg, gif, and webp can be viewed")
+    return fail("unsupported image format " .. info.format .. ": only png, jpeg, gif, webp, and avif can be viewed")
   end
 
   -- Decode fully even on the pass-through path: a corrupt file shipped
@@ -67,7 +69,9 @@ local function load_image(path)
     return fail("cannot decode " .. path .. ": " .. (decode_err or "unknown error"))
   end
 
-  if size <= MAX_RAW_BYTES and math.max(info.width, info.height) <= MAX_EDGE then
+  -- An avif ships as a png that can be far bigger than `size`, so it is
+  -- measured below.
+  if info.format ~= "avif" and size <= MAX_RAW_BYTES and math.max(info.width, info.height) <= MAX_EDGE then
     return {
       llm_output = caption(path, size, info.width, info.height),
       image = img,
@@ -102,8 +106,8 @@ local function load_image(path)
   end
 
   local note = resized and string.format(", downscaled from %dx%d", info.width, info.height) or ", re-encoded"
-  -- Animated gif/webp lose their animation when re-encoded.
-  if info.format == "gif" or info.format == "webp" then
+  -- Animated gif/webp/avif lose their animation when re-encoded.
+  if info.format == "gif" or info.format == "webp" or info.format == "avif" then
     note = note .. ", first frame only"
   end
 
