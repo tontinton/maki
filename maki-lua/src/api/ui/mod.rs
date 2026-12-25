@@ -2459,6 +2459,7 @@ mod tests {
             italic,
             strike,
             underline,
+            dim: false,
         };
         assert_eq!(emphasis_style_name(e), expected);
     }
@@ -2476,6 +2477,7 @@ mod tests {
                     underline,
                 },
                 emphasis: maki_markdown::Emphasis::default(),
+                link: None,
             };
             let val = span_style_to_lua(&lua, &span).unwrap();
             let tbl = match val {
