@@ -1064,10 +1064,10 @@ impl PluginHost {
     /// teardown runs `SessionEnd`, so a handler is turned away at the send
     /// instead of parking on a reply that never comes.
     ///
-    /// Taking it also releases the `maki.defer_fn` callbacks that came due
-    /// during startup.
+    /// From here on a load waits for running `maki.defer_fn` callbacks, since
+    /// now there is an event loop to answer what they ask.
     pub fn take_ui_action_rx(&mut self) -> Option<UnboundedReceiver<UiAction>> {
-        self.inner.ui_claimed.send_replace(true);
+        self.inner.ui_claimed.store(true, Ordering::Relaxed);
         self.inner.ui_action_rx.take()
     }
 
@@ -3071,10 +3071,25 @@ mod tests {
         answer_help(&mut ui);
     }
 
-    /// Both ask the UI while plugins still load and nobody can answer. The
+    const RUN_AWAITING_TIMERS: &str = r#"
+    maki.async.run(function()
+        for _ = 1, 20 do
+            maki.async.await(1, function(done) maki.defer_fn(done, 1) end)
+        end
+        maki.async.spawn(ask)
+    end)
+    "#;
+
+    /// All ask the UI while plugins still load and nobody can answer. The
     /// later loads must get past them, and the answer comes once the UI is up.
+    ///
+    /// The next load does wait for a run, and the run for its timers, so those
+    /// have to fire without the UI. There are many of them so that some are set
+    /// while that load already waits.
     #[test_case("maki.defer_fn(ask, 0)" ; "timer")]
+    #[test_case("maki.defer_fn(function() maki.async.run(ask) end, 0)" ; "run_under_a_timer")]
     #[test_case("maki.async.spawn(ask)" ; "spawned_task")]
+    #[test_case(RUN_AWAITING_TIMERS ; "run_awaiting_timers")]
     fn a_ui_roundtrip_from_startup_waits_for_the_ui_and_blocks_no_load(call: &str) {
         let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
         let asking = format!(
