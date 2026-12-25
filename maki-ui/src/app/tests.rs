@@ -3340,6 +3340,16 @@ fn scrollbar_drag_does_not_start_a_selection() {
 }
 
 #[test]
+fn a_press_after_a_lost_scrollbar_release_selects_text() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5));
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 20, 10));
+    assert_eq!(drag_end(&app), (RowPos::At(10), 20));
+}
+
+#[test]
 fn double_esc_cancels_flushes_and_fails_tools() {
     let mut app = test_app();
     app.status = Status::Streaming;
