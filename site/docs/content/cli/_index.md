@@ -42,7 +42,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | Flag | Description |
 |------|-------------|
 | `-p`, `--print` | Non-interactive run. See [Headless Mode](/docs/headless/) |
-| `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
+| `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, webp, or avif |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used (skipped when its provider is gone, has no key, or the model policy excludes it) → `provider.default_model` in config → auto-detect from available providers |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
 | `-c`, `--continue` | Resume the most recent session in this directory |
