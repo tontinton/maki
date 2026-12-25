@@ -137,6 +137,29 @@ A replacement table has to carry `text`. Without it the output is left alone and
 the reason is logged. Set `is_error` to turn a success into a failure, or a
 failure into a success.
 
+### Showing text to the user only
+
+An output layer can set `display` to a markdown string. Maki draws it below the
+tool row and saves it with the session. The model does not get it, so it costs
+no tokens:
+
+```lua
+maki.api.set_slot("tool.bash.output", function(prev, out, ctx)
+  if out.is_error then
+    out.display = "Ran in `" .. (ctx.input.workdir or ".") .. "`"
+  end
+  return prev(out, ctx)
+end)
+```
+
+A collapsed row shows the first 20 lines, and a click shows the rest. Every
+layer shares the one `display` string, so append to it if it is already set.
+ACP clients get it as an extra content block of the call. It is not shown for a
+call inside `batch` or `code_execution`, or for a call that moved to the
+background.
+
+### Which outputs a layer gets
+
 An output slot fires only when the text is the whole output. That leaves out
 tools the UI renders from fields, like `read` or `edit`, and tools whose result
 carries state saved with the session, like `batch` or `question`. Edited text

@@ -53,6 +53,8 @@ pub(crate) const SPINNER_STYLE_NAME: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
 
 const CODE_OUTPUT_DIVIDER: &str = "────────────";
+/// Lines of a hook's display text that a collapsed row shows.
+const DISPLAY_LINES: usize = 20;
 const ANNOTATION_SEP: &str = " · ";
 /// Instruction blocks have no tool of their own, so they render under this name.
 const INSTRUCTIONS_TOOL: &str = "load";
@@ -136,6 +138,9 @@ pub struct ToolLines {
     /// Index of the first live-buffer snapshot line, recorded in the same
     /// pass that lays out `lines`, so click rows can never drift from them.
     pub snapshot_base: Option<usize>,
+    /// First line of the text an output hook shows to the user. It comes last
+    /// and expands on its own, not through the plugin that drew the lines above.
+    pub display_base: Option<usize>,
     pub truncation: SectionFlags,
     pub elapsed: Option<ElapsedSpan>,
 }
@@ -478,6 +483,7 @@ struct ToolLineBuilder {
     spinner_lines: Vec<(usize, usize)>,
     reveals: Vec<RevealSpan>,
     snapshot_base: Option<usize>,
+    display_base: Option<usize>,
     content_range: (usize, usize),
     width: u16,
     truncation: SectionFlags,
@@ -499,6 +505,7 @@ impl ToolLineBuilder {
             spinner_lines: Vec::new(),
             reveals: Vec::new(),
             snapshot_base: None,
+            display_base: None,
             content_range: (0, 0),
             width,
             truncation: SectionFlags::default(),
@@ -597,6 +604,22 @@ impl ToolLineBuilder {
         self.lines.extend(md_lines);
     }
 
+    fn push_display(&mut self, output: Option<&ToolOutput>) {
+        let Some(display) = output.and_then(ToolOutput::display) else {
+            return;
+        };
+        self.lines.push(Line::default());
+        let base = self.lines.len();
+        self.display_base = Some(base);
+        self.push_markdown_body(display);
+        // Cut after the render: a cut in the source could split a code fence.
+        let hidden = (self.lines.len() - base).saturating_sub(DISPLAY_LINES);
+        if !self.limits.is_output_expanded() && should_truncate(hidden) {
+            self.lines.truncate(base + DISPLAY_LINES);
+            self.push_truncation_count(hidden);
+        }
+    }
+
     fn push_truncation_count(&mut self, skipped: usize) {
         if should_truncate(skipped) {
             self.truncation.output = true;
@@ -677,6 +700,7 @@ impl ToolLineBuilder {
             gutter,
             gutter_spins: matches!(self.indicator, Indicator::InProgress),
             snapshot_base: self.snapshot_base,
+            display_base: self.display_base,
             truncation: self.truncation,
             elapsed: self.elapsed,
         }
@@ -845,6 +869,7 @@ pub fn build_tool_lines(
             .is_some_and(ToolOutput::is_markdown);
         b.push_resolved_output(&resolved, markdown);
     }
+    b.push_display(msg.tool_output.as_deref());
     b.finish(
         rctx.started_at,
         msg.tool_input.clone(),
@@ -894,6 +919,9 @@ pub fn search_text_for(msg: &DisplayMessage) -> String {
         .or(msg.live_output.as_deref())
     {
         push_section(&mut out, text);
+    }
+    if let Some(display) = output.and_then(ToolOutput::display) {
+        push_section(&mut out, display);
     }
     out
 }

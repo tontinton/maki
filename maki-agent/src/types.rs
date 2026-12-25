@@ -169,6 +169,10 @@ pub struct TextOutput {
     /// them. Each rides to the model as a [`ContentBlock::Image`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageSource>,
+    /// Markdown that an output hook shows to the user below the row. The model
+    /// never reads it, so [`ToolOutput::as_text`] leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
 }
 
 impl From<String> for TextOutput {
@@ -179,6 +183,7 @@ impl From<String> for TextOutput {
             state: None,
             loaded_tools: Vec::new(),
             images: Vec::new(),
+            display: None,
         }
     }
 }
@@ -205,6 +210,8 @@ impl<'de> Deserialize<'de> for TextOutput {
                 loaded_tools: Vec<String>,
                 #[serde(default)]
                 images: Vec<ImageSource>,
+                #[serde(default)]
+                display: Option<String>,
             },
         }
         match Raw::deserialize(deserializer)? {
@@ -215,12 +222,14 @@ impl<'de> Deserialize<'de> for TextOutput {
                 state,
                 loaded_tools,
                 images,
+                display,
             } => Ok(Self {
                 text,
                 instructions,
                 state,
                 loaded_tools,
                 images,
+                display,
             }),
         }
     }
@@ -383,7 +392,15 @@ impl ToolOutput {
         }
     }
 
-    /// The text a [`HookStage::Output`] hook may read and rewrite, or `None`
+    /// What an output hook shows to the user alone.
+    pub fn display(&self) -> Option<&str> {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => t.display.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The output a [`HookStage::Output`] hook may read and rewrite, or `None`
     /// when the output has none to lend. Only a plain-text shape with no
     /// `state` qualifies: the other variants render from their own fields, and
     /// a `state` sidecar is saved with the session and re-rendered on restore,
@@ -393,11 +410,9 @@ impl ToolOutput {
     /// drift into letting a hook read text it cannot write back.
     ///
     /// [`HookStage::Output`]: crate::tools::HookStage::Output
-    pub fn filterable_text_mut(&mut self) -> Option<&mut String> {
+    pub fn filterable_mut(&mut self) -> Option<&mut TextOutput> {
         match self {
-            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) if t.state.is_none() => {
-                Some(&mut t.text)
-            }
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) if t.state.is_none() => Some(t),
             _ => None,
         }
     }
@@ -1755,7 +1770,22 @@ mod tests {
         mut output: ToolOutput,
         expected: Option<&str>,
     ) {
-        assert_eq!(output.filterable_text_mut().map(|t| t.as_str()), expected);
+        assert_eq!(output.filterable_mut().map(|t| t.text.as_str()), expected);
+    }
+
+    #[test_case(Some("shown") ; "with_display")]
+    #[test_case(None          ; "without_display")]
+    fn display_is_saved_but_kept_from_the_model(display: Option<&str>) {
+        let output = ToolOutput::Plain(TextOutput {
+            display: display.map(str::to_owned),
+            ..FILTERABLE_TEXT.into()
+        });
+        assert_eq!(output.as_text(), FILTERABLE_TEXT);
+
+        let saved = serde_json::to_value(&output).unwrap();
+        assert_eq!(saved["Plain"].get("display").is_some(), display.is_some());
+        let loaded: ToolOutput = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.display(), display);
     }
 
     #[test_case(None ; "no_stop_reason")]
@@ -2185,6 +2215,7 @@ mod tests {
             state: None,
             loaded_tools: Vec::new(),
             images: Vec::new(),
+            display: None,
         });
         let json = serde_json::to_string(&output).unwrap();
         let parsed: ToolOutput = serde_json::from_str(&json).unwrap();
@@ -2246,6 +2277,7 @@ mod tests {
             state: None,
             loaded_tools: Vec::new(),
             images: Vec::new(),
+            display: None,
         });
         let text = output.as_text();
         assert!(text.contains("fn main()"), "{INCLUDES_MSG}");

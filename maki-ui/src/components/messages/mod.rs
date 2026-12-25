@@ -886,10 +886,10 @@ impl MessagesPanel {
             return false;
         }
 
-        if self.has_snapshot(tool_id) {
-            let buf_row = seg
-                .source_line_at(pos.row, width)
-                .map_or(0, |l| seg.buf_row(l));
+        let source_line = seg.source_line_at(pos.row, width);
+        let on_display = source_line.is_some_and(|line| seg.in_display(line));
+        if self.has_snapshot(tool_id) && !on_display {
+            let buf_row = source_line.map_or(0, |line| seg.buf_row(line));
             if self.tool_in_progress(tool_id) {
                 self.lua_event_handle
                     .request_click(tool_id.to_owned(), buf_row);

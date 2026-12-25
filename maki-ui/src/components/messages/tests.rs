@@ -10,8 +10,8 @@ use crate::theme::Theme;
 use crate::wrap;
 use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
-    GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
-    reveal_style,
+    GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, TextOutput, ToolInput,
+    ToolOutput, reveal_style,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -3647,4 +3647,76 @@ fn reveal_types_while_running_and_stops_once_done() {
 
     panel.tool_done(done(REVEAL_TOOL));
     assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+const COMMAND_OUTPUT: &str = "command-output";
+const DISPLAY_FENCE: &str = "````";
+
+fn display_line(i: usize) -> String {
+    format!("+let v{i} = {i};")
+}
+
+/// A finished bash row, drawn by its plugin, to which a hook added a diff of
+/// {added} lines.
+fn panel_with_display(added: usize) -> MessagesPanel {
+    let diff: Vec<String> = (0..added).map(display_line).collect();
+    let output = ToolOutput::Plain(TextOutput {
+        display: Some(format!(
+            "{DISPLAY_FENCE}diff\n{}\n{DISPLAY_FENCE}",
+            diff.join("\n")
+        )),
+        ..COMMAND_OUTPUT.into()
+    });
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        output: Arc::new(output),
+        ..done("t1")
+    });
+    panel.tool_snapshot(
+        "t1",
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line(COMMAND_OUTPUT)])),
+        None,
+    );
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT * 4);
+    panel
+}
+
+#[test]
+fn hook_display_follows_the_tool_output() {
+    let panel = panel_with_display(2);
+    let text = seg_text(&panel, "t1");
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    assert!(at(COMMAND_OUTPUT) < at(&display_line(0)));
+    assert!(!text.contains(DISPLAY_FENCE), "{text}");
+    assert!(!text.contains(EXPAND_HINT), "{text}");
+}
+
+/// The rows above belong to the plugin that drew them, so only a click on the
+/// display itself may unfold it.
+#[test]
+fn a_click_on_a_long_hook_display_unfolds_it_and_leaves_the_plugin_alone() {
+    const ADDED: usize = 60;
+    let last = display_line(ADDED - 1);
+    let mut panel = panel_with_display(ADDED);
+    assert!(!seg_text(&panel, "t1").contains(&last));
+
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT * 4);
+    let display_row = panel.cache.segments()[0]
+        .lines()
+        .iter()
+        .position(|line| line.to_string().contains(&display_line(0)))
+        .unwrap() as u16;
+    assert_eq!(
+        panel.handle_click(display_row, 0, area),
+        ClickOutcome::Handled
+    );
+    assert!(seg_text(&panel, "t1").contains(&last));
+    assert!(panel.lua_clicks.is_empty());
+
+    panel.handle_click(area.y, 0, area);
+    assert_eq!(panel.lua_clicks.get("t1").map(Vec::len), Some(1));
 }
