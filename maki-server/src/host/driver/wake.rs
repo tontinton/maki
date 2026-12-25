@@ -22,7 +22,6 @@ impl Driver {
         let is_waited_for = asks.any(|pending| !matches!(pending.ask, Ask::Auth { .. }));
         let is_free = self.is_idle()
             && self.log.view.queue.is_empty()
-            && self.rewinds.is_empty()
             && !is_waited_for
             && !self.log.wakes_are_held()
             && !self.steering.closed();
@@ -58,7 +57,10 @@ impl Driver {
         let input =
             AgentInput::from_defaults(String::new(), mode, Vec::new(), self.defaults, source);
         let key = batch_key(&input).map(|key| (user, key));
-        let woken = self.hand_from_mailbox(key.clone(), |mailbox| {
+        // A result of a `!` waits for a prompt, so no prompt may join the run
+        // before the host heard of it and gave it that.
+        let joins = key.clone().filter(|_| !self.shells.has_untold());
+        let woken = self.hand_from_mailbox(joins, |mailbox| {
             mailbox.claim_wake().then(|| SessionInput::Woken(input))
         });
         if let Some(input) = woken {

@@ -466,6 +466,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - **`ReadPermissionRules` and the removal of a saved rule** are acked late too, once the files were
   read or written, since a disk may never answer. No other command waits for them, so a prompt
   sent right behind a removal can still run under the rule. Only the ack says that it is gone.
+- **The ack of a cancel** says that the stop is on its way, for a run, a call and a command line
+  alike. Their end follows once the work is really over.
 - `Command::Ui` is the exception to both rules above. A keystroke is no retried
   intent, so it keeps no ack and never evicts a prompt's. And it does not wait behind a
   command still resolving, so typing in a float never stalls on a model switch.
@@ -2005,10 +2007,11 @@ This extends decisions 11, 16, 22, 25 and 35. All of it is additive (decision 2)
 session is the wrong machine.
 
 **Consequences.**
-- **What is served.** Every host does `ReadPermissionRules` and `RemovePermissionRule`, that of a
-  TUI too. No host does the other new commands yet. It refuses them as `Unsupported` under
-  their keys, which are the wire `type`s and `cancel_shell`. `shell` and `reload` were never
-  served, so `hide_from_model` and `force` need no keys of their own.
+- **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
+  cancel and `ReadQuota`, that of a TUI too. The `!` and the `/usage` of the TUI itself do not use
+  them yet. No host does `Reload` yet, and refuses it as `Unsupported` under its key. The keys
+  are the wire `type`s and `cancel_shell`. `shell` and `reload` were never served before their
+  fields came, so `hide_from_model` and `force` need no keys of their own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
   session that reads maki's events, also one that attaches later. Both say more than the session
   does: what the account spent everywhere, and which commands and paths the user allowed. But
@@ -2019,6 +2022,35 @@ session is the wrong machine.
   its fields match one the host has, never by its place in the list, so a client with an old list
   removes nothing else. One that is gone is `invalid_value`, and so is one in the file of an
   untrusted project. A layer or an effect the host cannot name is `Unsupported`.
+- **What keeps others from running `!`.** It takes a subscription, and with it the user's own
+  socket, ssh login or pipe (decisions 27 and 28). A plain ACP client is served no `_sh.maki/shell`.
+  The host reads no `!` out of the text of a prompt, a draft or a command, so neither the model nor a
+  plugin can have it run a line that way. No permission rule and no `Attendance` is asked, since the
+  user typed the line: a script that attends as `AutoAllow` may send one too, and a session nobody
+  attends has nobody who could. It is refused as `invalid_value` while the folder's trust is asked,
+  and for good once the answer restarts the process, as `Btw` is. In a folder the user does not
+  trust it runs, as maki reads nothing of the project for it. Keys of providers are not in its
+  environment.
+- **Where `!` runs.** In the folder of the session as the command arrives, so in the new one after a
+  `SetCwd`, and never in the one of the process.
+- **How `!` ends.** `CancelTarget::Shell` and the end of the session kill its process group. The
+  ack of the cancel comes first and `Ended` once the processes are gone, or after five seconds, and
+  names who cancelled. Neither a detach nor `CancelTarget::Run` or `All` stops it, so a client whose
+  Esc should has to name it. It ends by itself after 300 s. What a command left running in the
+  background with its output closed lives on, as after a `bash` call.
+- **`!` is work.** While one runs `SessionView::state` is never `Idle`, so a drain of the daemon
+  waits for it. A `Reload` without `force` has to count it as it counts a run. After `EndInput` the
+  session ends only once it did, and takes no new one. It holds no wake and no prompt back.
+- **When the model hears of `!`.** With the next prompt of the root that a run reads, also one that
+  joins a run on its way, ahead of the oldest message of it. A woken run leaves it, and so does a
+  compaction. One that still runs goes with a later prompt. A prompt that never reached the model
+  leaves it to the next. It is told once. Only if a rewind cuts its message and leaves the command
+  is it told again, since the model no longer knows what the clients still show. A rewind to before
+  the command drops what the model has not heard. So does the end of the process. A prompt sent
+  right behind a rewind waits for the cut, since only that tells which results it brings.
+- **The message of a result** has the command line, `! ls`, as its `display_text`. So a plain ACP
+  client, and whoever else shows only what the user typed, gets it without the output, also after a
+  restart.
 - **`!` is no tool call.** The end of a run and a `Retry` fail the open calls of the session, and
   a reset drops calls that no message names. A command of the user has none of these ties.
 - **The id of a command** is its key, as a queue item's is. Once the model is told of the result,
@@ -2036,7 +2068,9 @@ session is the wrong machine.
   update, so a client that cannot name it still knows that the command ended.
 - **Quota** is the last answer and replaces the one before. `Loading` says which providers were
   asked. It is not the session's state and gets old, so a client asks each time it shows it. A read
-  while another one runs joins it.
+  while another one runs joins it. The host asks the provider of the current model and those of the
+  session's bill at once, and says the list again as each answers. The ack comes before any did. One
+  that says nothing for 30 s is `failed`, or every later read would join a dead one.
 - **Rules** are `None` in the view until somebody asked, which an empty list is not. The host reads
   no permissions file for a session nobody asks about, unless a rule is removed. Once somebody
   did, it says the list again when it changes: by an answer or a removal in any session of the
@@ -2074,8 +2108,12 @@ session is the wrong machine.
   and a `Notice` at open would reach nobody, as no client is attached yet. So `Mcp` has `error`,
   which names the file and not what is in it.
 - **Sizes.** The host cuts the output of `!` as it cuts a tool's (50 KiB by default), a single
-  long line included. It leaves `content` out above 256 KiB. Rules are as many as their files have,
-  since a client that got only some could not remove the others.
+  long line included. The limit is on the sum of the deltas, and `message` says that some is
+  missing. There are ten deltas in a second at most, and one command never takes more than a
+  sixteenth of the log, whatever the config allows a tool. A session runs eight at once at most
+  and refuses more as `invalid_value`, so they never push the session out of its log. The
+  host leaves `content` out above 256 KiB. Rules are as many as their files have, since a client
+  that got only some could not remove the others.
 - **Who tells `Models` and `Mcp`.** A host says each as a session opens and when it changed, and
   nothing when it is as it was. `Mcp` comes from every host. `Models` comes from the one that looks
   for models anyway, `maki acp`, which the workers of `maki serve` are too. `-p`, the SDK and the

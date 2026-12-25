@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) use maki_agent::user_shell::ShellEvent;
+use maki_agent::user_shell::told_as;
 use maki_agent::{CancelTrigger, ToolDoneEvent, ToolInput, ToolOutput, ToolStartEvent};
 use maki_providers::Message;
 
@@ -110,14 +111,8 @@ impl App {
                 is_error,
                 visible,
             } => {
-                let result_msg = if visible {
-                    let label = if is_error { "Error" } else { "Output" };
-                    Some(Message::user(format!(
-                        "I ran: $ {command}\n\n{label}:\n{output}"
-                    )))
-                } else {
-                    None
-                };
+                let result_msg =
+                    visible.then(|| Message::user(told_as(&command, &output, is_error)));
                 self.main_chat().shell_tool_done(ToolDoneEvent {
                     call: None,
                     id: id.clone(),

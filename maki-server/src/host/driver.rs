@@ -30,8 +30,8 @@ use maki_protocol::{
     ConfigChange, Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin,
     PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode,
     ResumePoint, RunCause, RunId, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals,
-    SessionView, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId,
-    ToolInfo, ToolStatus, feature,
+    SessionView, ShellId, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall,
+    ToolCallId, ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
@@ -50,6 +50,7 @@ use super::log::{EventLog, Gone};
 use super::moves::Moves;
 use super::paths::Found;
 use super::rules::{Rules, Work};
+use super::shell::Shells;
 use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
@@ -66,6 +67,7 @@ use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
+use crate::services::quota::{Asked, Quotas};
 use crate::services::trust::FolderAnswer;
 #[cfg(any(test, feature = "testing"))]
 use crate::testing::sessions::Gate;
@@ -94,6 +96,8 @@ const BTW_RUNNING: &str = "a side question of the session already runs under thi
 const NEVER_CONNECTED: &str = "the session ended before it connected to its model";
 const BTW_HELD_FOR_TRUST: &str =
     "the session calls no model until its folder's trust is settled in this process";
+const SHELL_HELD_FOR_TRUST: &str =
+    "the session runs no command until its folder's trust is settled in this process";
 /// How long a session that ends waits for its last write. A network disk or a
 /// busy one can take many seconds and still work. A process that ends hosts has
 /// to give them at least this.
@@ -118,6 +122,8 @@ pub(super) struct Opening {
     /// servers a client turns on and off.
     pub(super) mcp: Option<McpHandle>,
     pub(super) lists: Lists,
+    pub(super) shells: Shells,
+    pub(super) quotas: Quotas,
     /// Where plan files start.
     pub(super) storage: StateDir,
     /// The project the session's rounds are billed in, which moves with its
@@ -286,6 +292,8 @@ pub(super) struct Driver {
     btws: Btws,
     moves: Moves,
     rules: Rules,
+    shells: Shells,
+    quotas: Quotas,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
     storage: StateDir,
@@ -421,6 +429,8 @@ impl Driver {
             commands,
             mcp,
             mut lists,
+            shells,
+            quotas,
             storage,
             usage_cwd,
             history,
@@ -538,6 +548,8 @@ impl Driver {
             btws: Btws::default(),
             moves: Moves::default(),
             rules: Rules::new(permissions, registration.saved_rules()),
+            shells,
+            quotas,
             storage,
             usage_cwd,
             project_answers,
@@ -617,6 +629,18 @@ impl Driver {
                 },
                 Some(raised) = self.raised.recv() => self.on_question(raised),
                 Some((id, update)) = self.btws.updated.recv() => self.on_btw(id, update),
+                said = self.shells.heard() => {
+                    let is_end = said.is_end();
+                    self.shells.hear(said, &mut self.log);
+                    if !is_end {
+                        continue;
+                    }
+                    self.offer_steering();
+                    self.end_if_drained();
+                }
+                (providers, by) = self.quotas.heard() => {
+                    self.log.publish(None, by, SessionEvent::Quota { providers });
+                }
                 () = self.moves.answered() => {}
                 Ok(()) = self.kept_model.changed() => self.on_model_kept(),
                 Some(gone) = self.gone.recv() => self.log.gone(&gone),
@@ -655,9 +679,12 @@ impl Driver {
                 }
             }
             self.moves.settle(&self.log.view, &mut self.acks);
+            self.shells.settle(&self.log.view);
             let is_cutting = !self.rewinds.is_empty();
             self.recorder.checkpoint(&self.log.view, is_cutting);
-            if self.events_ended && matches!(self.lifecycle, Lifecycle::Finished) {
+            // Every command ends before the session does.
+            let is_over = self.events_ended && self.shells.is_idle();
+            if is_over && matches!(self.lifecycle, Lifecycle::Finished) {
                 self.lifecycle = Lifecycle::Saving(self.save_last());
             }
         }
@@ -773,6 +800,11 @@ impl Driver {
         if let Some(info) = &subagent {
             self.note_inbox(info);
         }
+        let ends_rewind = subagent.is_none()
+            && matches!(
+                event,
+                AgentEvent::HistoryCut { .. } | AgentEvent::RewindMissed
+            );
         let (by, cut) = match (&event, &subagent) {
             (
                 AgentEvent::HistoryCut {
@@ -805,6 +837,9 @@ impl Driver {
         }
         if let Some((emptied, context_size)) = cut {
             self.rewound(emptied, context_size);
+        }
+        if ends_rewind {
+            self.dispatch();
         }
         if let Some(permission) = permission {
             self.ask_permission(permission, subagent.as_ref()).await;
@@ -932,10 +967,26 @@ impl Driver {
     }
 
     /// Offers the run in flight the prompts at the front of the queue it
-    /// takes, to take at its next turn boundary, in place of the last offer.
-    fn offer_steering(&self) {
-        let (offer, joins) = self.steering_offer(&self.log.view.queue);
-        self.steering.offer(offer, joins);
+    /// takes, to take at its next turn boundary, in place of the last offer. The
+    /// first of them brings what the model has yet to hear of the user's
+    /// commands. The run takes nothing while that is worked out, or it could read
+    /// a result twice.
+    fn offer_steering(&mut self) {
+        let has_results = self.shells.has_untold();
+        if has_results {
+            self.steering.withdraw();
+        }
+        let (mut offer, joins) = self.steering_offer(&self.log.view.queue);
+        if let Some(first) = offer.first_mut() {
+            self.give_results(first);
+        }
+        self.steering.offer(offer, joins.filter(|_| !has_results));
+    }
+
+    fn give_results(&mut self, prompt: &mut (QueueItemId, AgentInput)) {
+        let given_to = self.shells.given_to();
+        let held = given_to.filter(|item| self.holds(item)).cloned().collect();
+        self.shells.go_with(prompt, &held);
     }
 
     /// What the run takes of `queue` it has not taken already, and the key
@@ -1206,6 +1257,7 @@ impl Driver {
     /// leaves disk only now, so no client finds it gone first.
     fn rewound(&mut self, emptied: bool, context_size: u32) {
         let view = &self.log.view;
+        self.shells.rewound(view);
         let usage = SessionEvent::Usage {
             // A cut to nothing leaves no message to name, and a minted id
             // would name one nobody holds.
@@ -1309,9 +1361,12 @@ impl Driver {
                 .is_some_and(|settled| *settled.borrow() == FolderAnswer::Moved)
     }
 
-    /// Whether the agent may be handed work: it answered all it was handed.
+    /// Whether the agent may be handed work: it answered all it was handed, and
+    /// every rewind, since only the cut tells which results of the user's commands
+    /// a prompt behind it has to bring.
     fn is_idle(&self) -> bool {
         self.runtime().is_some_and(SessionRuntime::idle)
+            && self.rewinds.is_empty()
             && !self.held_for_trust()
             && self.dispatched.is_none()
             && !self.root_running()
@@ -1343,7 +1398,9 @@ impl Driver {
                         None => Vec::new(),
                     };
                     items.drain(..joined.len());
-                    let prompts: Vec<_> = iter::once((id, first)).chain(joined).collect();
+                    let mut first = (id, first);
+                    self.give_results(&mut first);
+                    let prompts: Vec<_> = iter::once(first).chain(joined).collect();
                     let cause = RunCause::Prompt {
                         items: prompts.iter().map(|(item, _)| item.clone()).collect(),
                     };
@@ -1478,6 +1535,7 @@ impl Driver {
             && self.dispatched.is_none()
             && self.log.view.queue.is_empty()
             && !self.root_running()
+            && self.shells.is_idle()
         {
             self.end_reason.get_or_insert(EndReason::Completed);
             self.begin_finishing();
@@ -1485,8 +1543,10 @@ impl Driver {
     }
 
     /// Hands the runtime to `finish`, which ends its input and waits for its
-    /// background work per its `BackgroundMode`, unless a stop comes first.
+    /// background work per its `BackgroundMode`, unless a stop comes first. The
+    /// user's commands end with it.
     fn begin_finishing(&mut self) {
+        self.shells.cancel_all();
         self.lifecycle = match mem::replace(&mut self.lifecycle, Lifecycle::Finished) {
             Lifecycle::Running(runtime) => {
                 let (stop, stopped) = oneshot::channel();
@@ -1869,9 +1929,12 @@ impl Driver {
             }
             Command::SubagentSend { child, input } => self.send_to_subagent(&child, input, by),
             Command::Btw { id, question } => self.ask_btw(id, question, by),
-            Command::Shell { .. } => Err(unsupported(feature::SHELL)),
+            Command::Shell {
+                command,
+                hide_from_model,
+            } => self.run_shell(key, command, hide_from_model, by),
             Command::Reload { .. } => Err(unsupported(feature::RELOAD)),
-            Command::ReadQuota => Err(unsupported(feature::READ_QUOTA)),
+            Command::ReadQuota => self.read_quota(by),
             Command::ReadPermissionRules => Err(unsupported(feature::READ_PERMISSION_RULES)),
             Command::RemovePermissionRule { rule } => {
                 self.rules.remove_own(&rule, by, &mut self.log)
@@ -2059,7 +2122,8 @@ impl Driver {
         moved
     }
 
-    /// `All` stops the work in flight and drops every queued item.
+    /// `All` stops the work in flight and drops every queued item. No run holds a
+    /// side question or a command of the user, so those go on.
     fn cancel(
         &mut self,
         target: CancelTarget,
@@ -2123,7 +2187,7 @@ impl Driver {
                 self.log
                     .publish(None, Some(by.clone()), SessionEvent::Btw { id, update });
             }
-            CancelTarget::Shell { .. } => return Err(unsupported(feature::CANCEL_SHELL)),
+            CancelTarget::Shell { id } => return self.shells.cancel(&id, by),
             CancelTarget::Unknown(raw) => return Err(unknown(Some(feature::CANCEL), &raw)),
         }
         Ok(CommandAck::Accepted)
@@ -2425,6 +2489,57 @@ impl Driver {
                 update: BtwUpdate::Asked { question },
             },
         );
+        Ok(CommandAck::Accepted)
+    }
+
+    /// Runs `command` as the user who runs the host, and asks nobody. It is input
+    /// like a prompt, and only a client's `Command::Shell` gets here: no text of a
+    /// prompt, a plugin or the model is read as one. A key the session knows is a
+    /// resend, so it runs once.
+    fn run_shell(
+        &mut self,
+        key: &CommandKey,
+        command: String,
+        hide_from_model: bool,
+        by: &SubscriptionId,
+    ) -> Result<CommandAck, ApiError> {
+        let id = ShellId(key.0.clone());
+        if self.shells.knows(&self.log.view, &id) {
+            return Ok(CommandAck::Accepted);
+        }
+        if self.input_ended || self.runtime().is_none() {
+            return Err(ended(&self.session));
+        }
+        if self.held_for_trust() {
+            return Err(rejected(RejectCode::InvalidValue, SHELL_HELD_FOR_TRUST));
+        }
+        let cwd = self.cwd.clone();
+        self.shells
+            .start(id, command, hide_from_model, cwd, by, &mut self.log)
+    }
+
+    /// The ack comes before any provider answered. A read that runs answers this
+    /// one too.
+    fn read_quota(&mut self, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
+        let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
+        if self.quotas.is_reading() {
+            return Ok(CommandAck::Accepted);
+        }
+        let slot = runtime.connection().borrow().clone();
+        let stored = self.recorder.session();
+        let billed = stored
+            .iter()
+            .flat_map(|stored| stored.usage_by_spec().keys());
+        let config = self.log.view.config.as_ref();
+        let asked = Asked {
+            model: config.map(|config| config.model.as_str()),
+            slot,
+            billed: billed.map(String::as_str).collect(),
+            live: self.registration.live(),
+        };
+        let providers = self.quotas.read(asked, by);
+        self.log
+            .publish(None, Some(by.clone()), SessionEvent::Quota { providers });
         Ok(CommandAck::Accepted)
     }
 

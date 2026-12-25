@@ -16,6 +16,7 @@ mod log;
 mod moves;
 mod paths;
 mod rules;
+mod shell;
 #[cfg(test)]
 mod steers;
 mod ui;
@@ -66,6 +67,7 @@ pub use self::driver::{WRITER_DRAIN, stored_title};
 use self::lists::Lists;
 use self::log::{Ended, EndedLogs};
 use self::paths::{Found, Plans, named_plan};
+use self::shell::Shells;
 use self::ui::CallHold;
 pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
@@ -77,6 +79,7 @@ use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
 use crate::services::login::{HostLogins, Logins};
 use crate::services::models::ModelCatalog;
+use crate::services::quota::Quotas;
 use crate::services::rules::SavedRules;
 use crate::services::trust::FolderAnswer;
 use crate::services::{mcp, trust};
@@ -104,6 +107,9 @@ const FEATURES: &[&str] = &[
     feature::CONFIG_CONTEXT_WINDOW,
     feature::BTW,
     feature::CANCEL_BTW,
+    feature::SHELL,
+    feature::CANCEL_SHELL,
+    feature::READ_QUOTA,
     feature::MCP_TOGGLE,
     feature::READ_PERMISSION_RULES,
     feature::REMOVE_PERMISSION_RULE,
@@ -568,6 +574,12 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn live(&self) -> Vec<MakiId> {
+        let sessions = self.sessions();
+        let ids = sessions.keys().filter_map(|session| session.0.parse().ok());
+        ids.collect()
+    }
+
     fn ended(&self) -> MutexGuard<'_, EndedLogs> {
         self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -594,6 +606,12 @@ impl Registration {
     fn saved_rules(&self) -> Arc<SavedRules> {
         let registry = self.registry.upgrade();
         registry.map_or_else(Arc::default, |registry| Arc::clone(&registry.rules))
+    }
+
+    /// The sessions of the process.
+    fn live(&self) -> Vec<MakiId> {
+        let registry = self.registry.upgrade();
+        registry.map_or_else(Vec::new, |registry| registry.live())
     }
 
     fn subscribed(&self, session: &SessionId, subscription: &SubscriptionId) {
@@ -1089,6 +1107,9 @@ impl LocalHost {
         let (defaults, mcp) = (setup.defaults, setup.mcp_handle.clone());
         let models = self.params.models.clone();
         let lists = Lists::new(models, mcp.clone(), setup.mcp_error.take());
+        let settings = self.params.settings.clone();
+        let shells = Shells::new(setup.config.clone(), settings.retained_bytes);
+        let quotas = Quotas::new(setup.timeouts);
         let window = setup.model.context_window;
         let context_window = context_cap.map_or(window, |cap| cap.min(window));
         let wakes = matches!(policy.background, BackgroundMode::Wake);
@@ -1130,6 +1151,8 @@ impl LocalHost {
             commands,
             mcp,
             lists,
+            shells,
+            quotas,
             storage: self.params.storage.clone(),
             usage_cwd: (self.params.keep == Keep::Tab).then_some(cell),
             history,
@@ -1139,7 +1162,7 @@ impl LocalHost {
             carried,
             project_answers,
             trust,
-            settings: self.params.settings.clone(),
+            settings,
             lua: self.params.lua.clone(),
             plugin_ui: self.params.plugin_ui.clone(),
             wakes,

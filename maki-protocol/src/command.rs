@@ -372,7 +372,8 @@ pub enum CancelTarget {
     Shell {
         id: ShellId,
     },
-    /// The run in flight, and every queued item as `DropReason::Cancelled`.
+    /// The run in flight, and every queued item as `DropReason::Cancelled`. No
+    /// run holds a side question or a command line, so those go on.
     All,
     #[serde(skip)]
     Unknown(Value),

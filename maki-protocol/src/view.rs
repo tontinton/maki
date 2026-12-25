@@ -357,13 +357,17 @@ impl SessionView {
     }
 
     /// An ask outside any run, like the folder's trust, leaves the session
-    /// idle: no run waits on it. `SessionSummary::needs_input` still flags it.
+    /// idle: no run waits on it. `SessionSummary::needs_input` still flags it. A
+    /// command line of the user is at work without a run.
     pub fn state(&self) -> LiveState {
-        let running = self.root.runs.last().is_some_and(|run| run.ended.is_none());
-        match (running, self.asks.is_empty()) {
-            (true, false) => LiveState::RequiresAction,
-            (true, true) => LiveState::Running,
-            (false, _) => LiveState::Idle,
+        let has_run = self.root.runs.last().is_some_and(|run| run.ended.is_none());
+        let runs_shell = self.shells.iter().any(|shell| shell.ended.is_none());
+        if has_run && !self.asks.is_empty() {
+            LiveState::RequiresAction
+        } else if has_run || runs_shell {
+            LiveState::Running
+        } else {
+            LiveState::Idle
         }
     }
 
@@ -1626,6 +1630,14 @@ mod tests {
             .map(|event| at(None, event))
             .collect();
         assert_eq!(fold(&log).state(), state);
+    }
+
+    #[test_case(false, LiveState::Running ; "running")]
+    #[test_case(true, LiveState::Idle ; "ended")]
+    fn a_shell_command_is_work(ended: bool, state: LiveState) {
+        let events = shell_ran(None, ended).into_iter();
+        let events: Vec<_> = events.map(|event| at(None, event)).collect();
+        assert_eq!(fold(&events).state(), state);
     }
 
     #[test_case(Fixture::BackgroundWake, woke_from_background ; "background_wake")]

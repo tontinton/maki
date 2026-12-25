@@ -443,6 +443,7 @@ pub struct SessionSummary {
 #[strum(serialize_all = "snake_case")]
 pub enum LiveState {
     Idle,
+    /// A run is open, or a command line of the user.
     Running,
     /// A run waits on an ask.
     RequiresAction,

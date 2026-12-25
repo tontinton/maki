@@ -736,14 +736,10 @@ async fn provider_usage_reply(host: Arc<AttachingHost>, slug: String) -> UiReply
 
 /// One provider's quota for the `/usage` modal.
 async fn provider_quota_for_slug(host: &AttachingHost, slug: &str) -> UsageFetchState {
-    let provider = match host.provider(slug).await {
-        Ok(provider) => provider,
-        Err(message) => return UsageFetchState::Error(message),
-    };
-    match provider.fetch_usage().await {
+    match host.usage(slug).await {
         Ok(Some(usage)) => UsageFetchState::Ready(usage),
         Ok(None) => UsageFetchState::Unsupported,
-        Err(e) => UsageFetchState::Error(e.user_message()),
+        Err(message) => UsageFetchState::Error(message),
     }
 }
 

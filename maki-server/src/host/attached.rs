@@ -16,19 +16,19 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::session::StoredSession;
 use maki_agent::user_shell::{self, ShellEvent};
 use maki_agent::{
-    AgentConfig, AgentMode, AgentSeed, CallIds, CancelToken, Envelope, EventSender,
-    EventStreamGuard, History, HostPrompt, InputId, McpCommand, McpHandle, McpServerStatus,
-    McpSnapshotReader, SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
+    AgentConfig, AgentMode, CallIds, CancelToken, Envelope, EventSender, EventStreamGuard, History,
+    HostPrompt, InputId, McpCommand, McpHandle, McpServerStatus, McpSnapshotReader,
+    SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
 };
 use maki_config::ModelPolicy;
 use maki_protocol::{Mode, ProjectAnswers, SessionConfig, SessionId, Subscriber, Subscription};
 use maki_providers::model::Model;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
-use maki_providers::provider::{Provider, provider_for_slug};
-use maki_providers::{ContextGauge, Timeouts};
+use maki_providers::provider::Provider;
+use maki_providers::{ContextGauge, ProviderUsage, Timeouts};
+use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, StoredThinking};
-use maki_storage::{StateDir, blocking};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -36,6 +36,7 @@ use tracing::{info, warn};
 use super::driver::{Driver, Opening};
 use super::lists::Lists;
 use super::paths::{Plans, named_plan};
+use super::shell::Shells;
 use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, usage_log, with_plan_file,
@@ -43,6 +44,7 @@ use super::{
 use crate::persist::{Asked, Keep, Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
+use crate::services::quota::{self, Quotas};
 
 const TWO_RECORDERS: &str = "a session has two open recorders";
 
@@ -268,6 +270,8 @@ impl AttachingHost {
             mcp: stack.mcp.clone(),
             // The frontend read the config files, and shows what is wrong there.
             lists: Lists::new(host.params.models.clone(), stack.mcp.clone(), None),
+            shells: Shells::new(stack.config.clone(), host.params.settings.retained_bytes),
+            quotas: Quotas::new(stack.timeouts),
             storage: host.params.storage.clone(),
             usage_cwd: Some(usage_cwd),
             history: prefix,
@@ -417,25 +421,14 @@ impl AttachingHost {
         );
     }
 
-    /// The provider a live session runs `slug` on, so a quota read after a
-    /// failover reaches the instance that is signed in, else a fresh one.
+    /// The provider a live session runs `slug` on, else a fresh one.
     pub async fn provider(&self, slug: &str) -> Result<Arc<dyn Provider>, String> {
-        let live: Vec<SessionId> = self.host.registry.sessions().keys().cloned().collect();
-        let running = live
-            .iter()
-            .filter_map(|session| session.0.parse::<MakiId>().ok())
-            .filter_map(AgentSeed::live)
-            .map(|seed| seed.model_slot.load_full())
-            .find(|slot| *slot.model.provider == *slug);
-        if let Some(slot) = running {
-            return Ok(Arc::clone(&slot.provider));
-        }
-        let lookup = slug.to_owned();
-        let timeouts = self.stack.timeouts;
-        blocking(move || provider_for_slug(&lookup, timeouts))
-            .await
-            .map(Arc::from)
-            .map_err(|e| e.user_message())
+        quota::provider(&self.host.registry.live(), slug, self.stack.timeouts).await
+    }
+
+    /// The quota at the provider of `slug`, `None` when it has no way to ask.
+    pub async fn usage(&self, slug: &str) -> Result<Option<ProviderUsage>, String> {
+        quota::usage(&self.host.registry.live(), slug, self.stack.timeouts).await
     }
 }
 
