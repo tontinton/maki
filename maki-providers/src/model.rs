@@ -1111,29 +1111,32 @@ impl Model {
         format!("{}/{}", self.provider, self.id)
     }
 
-    /// A `provider.models` entry for this spec replaces the resolved window,
-    /// then a `providers.toml` model row, then the entry for the provider, which
-    /// only lowers, then the provider's ceiling or the global one. A session cap
-    /// is applied later and only lowers further. A local endpoint ignores its
-    /// model row, because the server's number is the window, but a
-    /// `provider.models` entry is a statement you wrote and still applies.
+    /// The most specific limit wins: a `provider.models` entry for this spec, a
+    /// `providers.toml` model row, the entry for the provider, the provider's
+    /// ceiling, then the global one. The first two replace the window, the rest
+    /// only lower it. A session cap is applied later and only lowers further. A
+    /// local endpoint ignores its model row, because the server's number is the
+    /// window, but a `provider.models` entry is a statement you wrote and still
+    /// applies.
     ///
     /// The entry for the provider is a guess about every model it names, so it
     /// only ever lowers. A window written for one large model must not hand a
     /// smaller one a limit it cannot serve, which would let compaction start too
     /// late and fail the request. Name the model instead to raise it.
     pub fn apply_configured_context(&mut self) {
-        let current = self.context_window;
         let spec = self.spec();
         let stated = maki_config::model_entry(&spec)
             .and_then(|entry| entry.context_window)
             .or_else(|| stated_model_window(&self.provider, &self.id))
             .or_else(|| {
+                // A model comes through here more than once. The second time, the
+                // window already equals the entry, so filtering the entry alone
+                // would drop it and let a lower ceiling win.
                 maki_config::provider_entry(&self.provider)
                     .and_then(|entry| entry.context_window)
-                    .filter(|window| *window < current)
-            })
-            .or_else(|| context_ceiling_for(&self.provider).filter(|ceiling| *ceiling < current));
+                    .or_else(|| context_ceiling_for(&self.provider))
+                    .filter(|window| *window < self.context_window)
+            });
         if let Some(window) = stated {
             self.context_window = window;
             self.sources.context_window = FactSource::Config;
@@ -2331,7 +2334,9 @@ mod tests {
             Some(before / 2),
             BTreeMap::from([("anthropic".to_string(), model_window(Some(before - 1)))]),
         );
-        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        let mut model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        // `from_spec` applied it once, and creating the provider applies it again.
+        model.apply_configured_context();
         assert_eq!(
             model.context_window,
             before - 1,
