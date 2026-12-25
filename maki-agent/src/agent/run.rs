@@ -5339,7 +5339,8 @@ mod tests {
         const USED: u32 = 12_345;
         let mut history = History::new(Vec::new());
         let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        agent.gauge.record(USED);
+        // No prompt bytes, so the record sizes the gauge without teaching a ratio.
+        agent.gauge.record(USED, 0, 0);
         assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
 
