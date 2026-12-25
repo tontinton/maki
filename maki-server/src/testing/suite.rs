@@ -67,6 +67,7 @@ const DELEGATE_CALL: &str = "toolu_delegate";
 const HELD_CALL: &str = "toolu_held";
 const LIVE_CALL: &str = "toolu_live";
 const MOVED_CALL: &str = "toolu_moved";
+const OTHER_MOVED_CALL: &str = "toolu_moved_too";
 const MESSAGE_CALL: &str = "toolu_message";
 const COLOR: &str = "red";
 /// What streams before the provider fails and the agent retries.
@@ -160,6 +161,10 @@ const LOOSENED: &str = "no later message makes a subagent's asks allowed unseen 
 const NOT_SWITCHED: &str = "a client that switches settles the asks of its own work alone";
 const QUESTION_LOST: &str = "a background question outlives the runs that end meanwhile";
 const ANSWER_LOST: &str = "the answer reaches the subagent that asked";
+const NOT_WOKEN: &str = "a result wakes the idle session once, in a run nobody sent";
+const NOT_TOLD_ONCE: &str = "the model reads each result once";
+const ASK_IGNORED: &str = "no run starts by itself while the user is asked something";
+const HOLD_IGNORED: &str = "no run starts by itself while a client holds wakes";
 const ENDED_TOO_LATE: &str = "a session's end ends its background work first";
 const CONTEXT_CAP: u32 = 50_000;
 /// Any window: the scripted plugin only closes it.
@@ -247,6 +252,13 @@ pub enum Case {
     RebindCoversItsBackgroundAsk,
     BackgroundQuestionFollowsItsClient,
     BackgroundQuestionOutlivesAnotherRun,
+    ResultWakesAnIdleSession,
+    PromptSentFirstTakesTheResultAlong,
+    HoldPutsWakesOff,
+    AskPutsWakesOff,
+    PromptsTypedInAWokenRunJoinIt,
+    RequestedCompactionRunsBeforeTheWake,
+    CancelStopsAWokenRun,
 }
 
 /// Runs a test once per [`Case`], which the caller has in scope, so a case
@@ -329,6 +341,13 @@ macro_rules! every_case {
         #[test_case::test_case(Case::RebindCoversItsBackgroundAsk ; "rebind_covers_its_background_ask")]
         #[test_case::test_case(Case::BackgroundQuestionFollowsItsClient ; "background_question_follows_its_client")]
         #[test_case::test_case(Case::BackgroundQuestionOutlivesAnotherRun ; "background_question_outlives_another_run")]
+        #[test_case::test_case(Case::ResultWakesAnIdleSession ; "result_wakes_an_idle_session")]
+        #[test_case::test_case(Case::PromptSentFirstTakesTheResultAlong ; "prompt_sent_first_takes_the_result_along")]
+        #[test_case::test_case(Case::HoldPutsWakesOff ; "hold_puts_wakes_off")]
+        #[test_case::test_case(Case::AskPutsWakesOff ; "ask_puts_wakes_off")]
+        #[test_case::test_case(Case::PromptsTypedInAWokenRunJoinIt ; "prompts_typed_in_a_woken_run_join_it")]
+        #[test_case::test_case(Case::RequestedCompactionRunsBeforeTheWake ; "requested_compaction_runs_before_the_wake")]
+        #[test_case::test_case(Case::CancelStopsAWokenRun ; "cancel_stops_a_woken_run")]
         $(#[$attr])*
         async fn $name($case: Case) $body
     };
@@ -372,10 +391,7 @@ impl Case {
             Self::MovedCallIsCancelled | Self::MovedCallEndsWithItsSession => {
                 moved_then_reply(DetachedEnd::Stopped).into()
             }
-            Self::MovedCallIsLost => moved_then_reply(DetachedEnd::Lost)
-                .into_iter()
-                .chain([Turn::Text(REPLY)])
-                .collect(),
+            Self::MovedCallIsLost => moved_then(DetachedEnd::Lost, [Turn::Text(REPLY)]),
             Self::MovedCallEndsAsItMoves => moved_then_reply(DetachedEnd::LostAsItMoves).into(),
             Self::CancelSubagentStopsIt
             | Self::ForgottenTaskStaysGone
@@ -408,6 +424,35 @@ impl Case {
             }
             Self::AutoRunNeverAllowsAPluginSession | Self::AutoAllowLeavesAPluginSession => {
                 outlive_then_stall(Outliving::PluginSession)
+            }
+            Self::ResultWakesAnIdleSession | Self::HoldPutsWakesOff => {
+                moved_then(DetachedEnd::Finished, [Turn::Text(REPLY)])
+            }
+            Self::AskPutsWakesOff => vec![
+                Turn::tool(
+                    MOVED_CALL,
+                    OUTLIVE_TOOL,
+                    json!({ UNDER_FIELD: Outliving::Task }),
+                ),
+                Turn::tool(MESSAGE_CALL, MESSAGE_TOOL, json!({})),
+                Turn::tool(OTHER_MOVED_CALL, DETACHED_TOOL, json!({})),
+                Turn::Text(REPLY),
+                Turn::Text(REPLY),
+            ],
+            Self::PromptSentFirstTakesTheResultAlong => {
+                let replies = [Turn::Text(REPLY), Turn::Text(REPLY)];
+                moved_then(DetachedEnd::Finished, replies)
+            }
+            Self::PromptsTypedInAWokenRunJoinIt => {
+                moved_then(DetachedEnd::Finished, held_then_reply(false))
+            }
+            Self::RequestedCompactionRunsBeforeTheWake => {
+                let replies = [Turn::Text(SUMMARY), Turn::Text(REPLY)];
+                moved_then(DetachedEnd::FinishedAndCompacts, replies)
+            }
+            Self::CancelStopsAWokenRun => {
+                let replies = [Turn::Stall(THINKING), Turn::Text(REPLY)];
+                moved_then(DetachedEnd::Finished, replies)
             }
             Self::QueuedPromptSteersTheRun
             | Self::SteerJoinsTheRun
@@ -444,7 +489,7 @@ impl Case {
     /// How the host the case runs on treats its subscribers.
     pub fn settings(self) -> HostSettings {
         match self {
-            Self::UnattendedAskDeniedAfter => HostSettings {
+            Self::UnattendedAskDeniedAfter | Self::AskPutsWakesOff => HostSettings {
                 unattended_asks: UnattendedAsks::DenyAfter(DENY_AFTER),
                 ..HostSettings::default()
             },
@@ -595,6 +640,19 @@ impl Case {
             Self::BackgroundQuestionOutlivesAnotherRun => {
                 background_question_outlives_another_run(api, cwd).await;
             }
+            Self::ResultWakesAnIdleSession => result_wakes_an_idle_session(api, cwd).await,
+            Self::PromptSentFirstTakesTheResultAlong => {
+                prompt_sent_first_takes_the_result_along(api, cwd).await;
+            }
+            Self::HoldPutsWakesOff => hold_puts_wakes_off(api, cwd).await,
+            Self::AskPutsWakesOff => ask_puts_wakes_off(api, cwd).await,
+            Self::PromptsTypedInAWokenRunJoinIt => {
+                prompts_typed_in_a_woken_run_join_it(api, cwd).await;
+            }
+            Self::RequestedCompactionRunsBeforeTheWake => {
+                requested_compaction_runs_before_the_wake(api, cwd).await;
+            }
+            Self::CancelStopsAWokenRun => cancel_stops_a_woken_run(api, cwd).await,
         }
     }
 }
@@ -626,6 +684,10 @@ fn moved_then_reply(end: DetachedEnd) -> [Turn; 2] {
         Turn::tool(MOVED_CALL, DETACHED_TOOL, json!({ END_FIELD: end })),
         Turn::Text(REPLY),
     ]
+}
+
+fn moved_then(end: DetachedEnd, more: impl IntoIterator<Item = Turn>) -> Vec<Turn> {
+    moved_then_reply(end).into_iter().chain(more).collect()
 }
 
 fn outlive_then_reply(under: Outliving) -> [Turn; 2] {
@@ -3758,4 +3820,252 @@ async fn moved_call_ends_with_its_session(api: &dyn SessionApi, cwd: &Path) {
         ),
         "{ENDED_TOO_LATE}"
     );
+}
+
+async fn open_waking(api: &dyn SessionApi, cwd: &Path) -> SessionId {
+    let waking = OpenSession::New {
+        id: None,
+        cwd: cwd.to_path_buf(),
+        policy: Policy {
+            background: BackgroundMode::Wake,
+            ..policy()
+        },
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    };
+    let info = api.open(waking).await.expect(OPEN_FAILED);
+    for feature in [feature::BACKGROUND_WAKE, feature::HOLD_WAKES] {
+        assert!(info.host.features.contains_key(feature), "{NOT_ADVERTISED}");
+    }
+    info.id
+}
+
+/// [`moved_run`] in a session that wakes, whose client sent `before` first.
+async fn waking_run(
+    api: &dyn SessionApi,
+    cwd: &Path,
+    before: Option<Command>,
+) -> (SessionId, Watch) {
+    let session = open_waking(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    if let Some(before) = before {
+        let sent = api.send(&watch.id, key(SEVENTH), before).await;
+        assert_eq!(sent, Ok(CommandAck::Accepted));
+    }
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    (session, watch)
+}
+
+fn hold(on: bool) -> Command {
+    Command::HoldWakes { on }
+}
+
+/// Closes the session. By then it ran `causes`, and its model read the result of
+/// the moved call once.
+async fn assert_told_once(
+    api: &dyn SessionApi,
+    session: SessionId,
+    mut watch: Watch,
+    causes: &[RunCause],
+) {
+    api.close(session).await.expect(CLOSE_FAILED);
+    watch.rest().await;
+    let ran: Vec<&RunCause> = watch.view.root.runs.iter().map(|run| &run.cause).collect();
+    assert_eq!(ran, causes.iter().collect::<Vec<_>>(), "{NOT_WOKEN}");
+    let told = watch.seen.iter().filter(|event| {
+        matches!(&event.event, SessionEvent::MessageCommitted(committed)
+            if committed.message.settles().is_some())
+    });
+    assert_eq!(told.count(), 1, "{NOT_TOLD_ONCE}");
+}
+
+/// The run is nobody's, and like any other for whoever watches.
+async fn result_wakes_an_idle_session(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = waking_run(api, cwd, None).await;
+    let woken = watch
+        .find(|event| match &event.event {
+            SessionEvent::RunStarted { cause, .. } => Some((cause.clone(), event.by.clone())),
+            _ => None,
+        })
+        .await;
+    assert_eq!(woken, (RunCause::Wake, None), "{NOT_WOKEN}");
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    assert_told_once(api, session, watch, &[prompted(&[FIRST]), RunCause::Wake]).await;
+}
+
+/// Nothing is left to wake for, also once nobody holds any more.
+async fn prompt_sent_first_takes_the_result_along(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = waking_run(api, cwd, Some(hold(true))).await;
+    moved_call_ended(&mut watch).await;
+    for (item, holds) in [(SECOND, FOURTH), (THIRD, FIFTH)] {
+        api.send(&watch.id, key(item), prompt_text(FOLLOW_UP))
+            .await
+            .expect(SEND_FAILED);
+        assert_eq!(next_cause(&mut watch).await, prompted(&[item]));
+        watch.run_ended().await;
+        let released = api.send(&watch.id, key(holds), hold(false)).await;
+        assert_eq!(released, Ok(CommandAck::Accepted));
+    }
+    let causes = [FIRST, SECOND, THIRD].map(|item| prompted(&[item]));
+    assert_told_once(api, session, watch, &causes).await;
+}
+
+/// Each client holds for itself. One that is gone holds as long as it could still
+/// come back.
+async fn hold_puts_wakes_off(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = waking_run(api, cwd, Some(hold(true))).await;
+    let other = Watch::attach(api, &session, interactive()).await;
+    let held = api.send(&other.id, key(SECOND), hold(true)).await;
+    assert_eq!(held, Ok(CommandAck::Accepted));
+    moved_call_ended(&mut watch).await;
+    let released = api.send(&watch.id, key(THIRD), hold(false)).await;
+    assert_eq!(released, Ok(CommandAck::Accepted));
+
+    let (gone, ..) = other.drop_stream();
+    let is_gone = watch
+        .find(|event| match &event.event {
+            SessionEvent::Clients { clients } => clients
+                .iter()
+                .all(|client| client.subscription != gone)
+                .then_some(true),
+            SessionEvent::RunStarted { .. } => Some(false),
+            _ => None,
+        })
+        .await;
+    assert!(is_gone, "{HOLD_IGNORED}");
+    assert_eq!(next_cause(&mut watch).await, RunCause::Wake, "{NOT_WOKEN}");
+    watch.run_ended().await;
+    assert_told_once(api, session, watch, &[prompted(&[FIRST]), RunCause::Wake]).await;
+}
+
+/// The result comes long before the ask of other background work times out.
+async fn ask_puts_wakes_off(api: &dyn SessionApi, cwd: &Path) {
+    let session = open_waking(api, cwd).await;
+    let renders_nothing = subscriber(Attendance::Interactive, AskKinds::default());
+    let mut watch = Watch::attach(api, &session, renders_nothing).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    watch.run_ended().await;
+    let is_settled = watch
+        .find(|event| match &event.event {
+            SessionEvent::AskResolved { .. } => Some(true),
+            SessionEvent::RunStarted { .. } => Some(false),
+            _ => None,
+        })
+        .await;
+    assert!(is_settled, "{ASK_IGNORED}");
+    assert_eq!(next_cause(&mut watch).await, RunCause::Wake, "{NOT_WOKEN}");
+    watch.run_ended().await;
+    assert_told_once(api, session, watch, &[prompted(&[FIRST]), RunCause::Wake]).await;
+}
+
+/// Nobody sent the run, yet it is the user's: what is typed meanwhile joins it,
+/// and so does another client's steer. Its end is theirs.
+async fn prompts_typed_in_a_woken_run_join_it(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = waking_run(api, cwd, None).await;
+    let other = Watch::attach(api, &session, interactive()).await;
+    assert_eq!(next_cause(&mut watch).await, RunCause::Wake, "{NOT_WOKEN}");
+    held_call_runs(&mut watch).await;
+
+    api.send(&watch.id, key(SECOND), prompt_text(FOLLOW_UP))
+        .await
+        .expect(SEND_FAILED);
+    let steer = Command::Steer {
+        input: PromptInput {
+            text: FOLLOW_UP.into(),
+            images: Vec::new(),
+        },
+    };
+    api.send(&other.id, key(THIRD), steer)
+        .await
+        .expect(SEND_FAILED);
+    api.send(&watch.id, key(FOURTH), stop_call(HELD_CALL))
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    assert!(watch.view.queue.is_empty(), "{NOT_STEERED}");
+    for item in [SECOND, THIRD] {
+        assert!(read_under_its_key(&watch.view, item), "{NOT_READ}");
+        assert_eq!(
+            terminal_facts(&watch.seen).get(&QueueItemId(item.into())),
+            Some(&vec![None]),
+            "{NOT_ONE_END}"
+        );
+    }
+    let causes = [prompted(&[FIRST]), prompted(&[THIRD, SECOND])];
+    assert_told_once(api, session, watch, &causes).await;
+}
+
+/// It waits under a hold like the wake behind it.
+async fn requested_compaction_runs_before_the_wake(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = waking_run(api, cwd, Some(hold(true))).await;
+    moved_call_ended(&mut watch).await;
+    set_draft_heard(api, &mut watch).await;
+    assert_eq!(watch.runs_started(), 1, "{HOLD_IGNORED}");
+
+    let released = api.send(&watch.id, key(THIRD), hold(false)).await;
+    assert_eq!(released, Ok(CommandAck::Accepted));
+    let compaction = next_cause(&mut watch).await;
+    assert!(
+        matches!(compaction, RunCause::Compact { .. }),
+        "{compaction:?}"
+    );
+    let (outcome, _) = watch.run_ended().await;
+    assert!(
+        matches!(
+            outcome,
+            RunOutcome::Done {
+                reason: DoneReason::Compact,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(next_cause(&mut watch).await, RunCause::Wake, "{NOT_WOKEN}");
+    watch.run_ended().await;
+    let causes = [prompted(&[FIRST]), compaction, RunCause::Wake];
+    assert_told_once(api, session, watch, &causes).await;
+}
+
+/// All the session said by now came through before the draft.
+async fn set_draft_heard(api: &dyn SessionApi, watch: &mut Watch) {
+    let draft = set_draft(DRAFT.into(), None);
+    api.send(&watch.id, key(SECOND), draft)
+        .await
+        .expect(SEND_FAILED);
+    watch.drafted().await;
+}
+
+/// The session is idle again, and the result wakes it no more.
+async fn cancel_stops_a_woken_run(api: &dyn SessionApi, cwd: &Path) {
+    let (session, mut watch) = waking_run(api, cwd, None).await;
+    let run = streaming_run(&mut watch).await;
+    api.send(&watch.id, key(SECOND), cancel(CancelTarget::Run { run }))
+        .await
+        .expect(SEND_FAILED);
+    let (cut, _) = watch.run_ended().await;
+    assert!(
+        matches!(
+            cut,
+            RunOutcome::Done {
+                reason: DoneReason::Cancelled,
+                ..
+            }
+        ),
+        "{cut:?}"
+    );
+    api.send(&watch.id, key(THIRD), prompt_text(FOLLOW_UP))
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    let causes = [prompted(&[FIRST]), RunCause::Wake, prompted(&[THIRD])];
+    assert_told_once(api, session, watch, &causes).await;
 }

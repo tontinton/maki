@@ -154,6 +154,11 @@ impl AttachingHost {
     /// reopen does, and tells the host every change, so the host's
     /// transcript is the agent's and a cursor into it holds.
     pub fn attach(&self, request: AttachRequest) -> Attached {
+        // Its frontend still starts the runs its results wake.
+        self.attach_with(request, false)
+    }
+
+    fn attach_with(&self, request: AttachRequest, wakes: bool) -> Attached {
         let AttachRequest {
             session: session_ref,
             model,
@@ -261,7 +266,7 @@ impl AttachingHost {
             settings: host.params.settings.clone(),
             lua: None,
             plugin_ui: None,
-            inputs_name_runs: true,
+            wakes,
             recorder: Recorder::default(),
             writer: None,
         };
@@ -453,6 +458,7 @@ async fn authenticate_mcp(mcp: McpHandle) {
 #[cfg(test)]
 mod tests {
     use std::mem;
+    use std::time::Duration;
 
     use futures::StreamExt;
     use maki_agent::headless::no_prompt_slots;
@@ -464,13 +470,14 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_protocol::{
         ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PromptInput, QueueItemId, RejectCode, SessionApi, SessionEvent, SessionView,
-        SubscribeRequest, UiSupport, feature,
+        ConfigChange, PromptInput, QueueItemId, RejectCode, RunCause, SessionApi, SessionEvent,
+        SessionView, SubscribeRequest, UiSupport, feature,
     };
     use maki_providers::ThinkingConfig;
     use maki_storage::sessions::SESSIONS_DIR;
     use maki_storage::usage::usage_scan;
     use tempfile::TempDir;
+    use tokio::time::sleep;
 
     use super::super::{LocalInput, LocalPost, LocalWork};
     use super::*;
@@ -486,7 +493,10 @@ mod tests {
     const NO_GRANT: &str = "a folder the session moved to must still ask for a write";
     const ONE_STEP: &str = "prompts posted together must reach the host as one request";
     const ONLY_BORROWED: &str = "a frontend must still be able to shut its writer down";
+    /// The paused clock moves on only once nothing else can.
+    const A_WHILE: Duration = Duration::from_secs(1);
     const ONCE: &str = "a round is billed once, where the session was by then";
+    const TAKEN_BY_THE_OLD: &str = "a host that lets go of its session starts no more runs";
     const UNBILLED: &str = "the end must name what the runs spent";
 
     struct Rig {
@@ -514,7 +524,62 @@ mod tests {
         }
     }
 
+    /// The frontend's own ends of the session it attaches.
+    struct Ends {
+        spoken: UnboundedReceiver<Envelope>,
+        teardown: CancelTrigger,
+    }
+
+    fn request(
+        id: MakiId,
+        script: Vec<Turn>,
+        permissions: &Arc<PermissionManager>,
+        usage_cwd: &Arc<ArcSwap<String>>,
+    ) -> (AttachRequest, Ends) {
+        let (events, spoken) = unbounded_channel();
+        let (answer_tx, answers) = unbounded_channel();
+        let (teardown, stop) = CancelToken::new();
+        let model = ScriptedProvider::model();
+        let request = AttachRequest {
+            session: SessionRef::from(id),
+            config: SessionConfig {
+                model: model.spec(),
+                mode: Mode::Build,
+                thinking: None,
+                fast: false,
+                yolo: false,
+                workflow: false,
+                context_window: None,
+            },
+            model,
+            permissions: Arc::clone(permissions),
+            connector: Some(Arc::new(ScriptedProvider::new(script))),
+            mailbox: SessionMailbox::register(id),
+            stored: None,
+            transcript: Vec::new(),
+            frame: None,
+            call_ids: CallIds::default(),
+            mirror: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
+            gauge: ContextGauge::restored(0),
+            events,
+            answer_tx,
+            answers,
+            prompt_slots: no_prompt_slots(),
+            runs_from: 1,
+            stop,
+            cwd: PathBuf::from(&**usage_cwd.load()),
+            usage_cwd: Arc::clone(usage_cwd),
+            title: None,
+            subscriber: subscriber(),
+        };
+        (request, Ends { spoken, teardown })
+    }
+
     fn rig(script: Vec<Turn>) -> Rig {
+        rig_that(script, false)
+    }
+
+    fn rig_that(script: Vec<Turn>, wakes: bool) -> Rig {
         let state = TempDir::new().unwrap();
         let cwd = state.path().to_path_buf();
         let permissions = Arc::new(PermissionManager::new(
@@ -536,42 +601,8 @@ mod tests {
         let host = AttachingHost::new(HostParams::attached(storage), stack);
         let id = MakiId::generate();
         let usage_cwd = Arc::new(ArcSwap::from_pointee(cwd.to_string_lossy().into_owned()));
-        let (events, spoken) = unbounded_channel();
-        let (answer_tx, answers) = unbounded_channel();
-        let (teardown, stop) = CancelToken::new();
-        let model = ScriptedProvider::model();
-        let attached = host.attach(AttachRequest {
-            session: SessionRef::from(id),
-            config: SessionConfig {
-                model: model.spec(),
-                mode: Mode::Build,
-                thinking: None,
-                fast: false,
-                yolo: false,
-                workflow: false,
-                context_window: None,
-            },
-            model,
-            permissions: Arc::clone(&permissions),
-            connector: Some(Arc::new(ScriptedProvider::new(script))),
-            mailbox: SessionMailbox::register(id),
-            stored: None,
-            transcript: Vec::new(),
-            frame: None,
-            call_ids: CallIds::default(),
-            mirror: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
-            gauge: ContextGauge::restored(0),
-            events,
-            answer_tx,
-            answers,
-            prompt_slots: no_prompt_slots(),
-            runs_from: 1,
-            stop,
-            cwd,
-            usage_cwd: Arc::clone(&usage_cwd),
-            title: None,
-            subscriber: subscriber(),
-        });
+        let (request, Ends { spoken, teardown }) = request(id, script, &permissions, &usage_cwd);
+        let attached = host.attach_with(request, wakes);
         Rig {
             host,
             attached,
@@ -582,6 +613,99 @@ mod tests {
             id,
             state,
         }
+    }
+
+    /// Hands back what the session speaks on its frontend's stream, and stops the
+    /// session with its first run if it gets the `teardown`.
+    async fn pass_on(
+        mut spoken: UnboundedReceiver<Envelope>,
+        feed: EventStreamGuard,
+        mut teardown: Option<CancelTrigger>,
+    ) {
+        while let Some(envelope) = spoken.recv().await {
+            let is_last = matches!(envelope.event, AgentEvent::StreamClosed);
+            if matches!(envelope.event, AgentEvent::Done { .. }) {
+                drop(teardown.take());
+            }
+            let _ = feed.sender(envelope.run_id).send_envelope(envelope);
+            if is_last {
+                return;
+            }
+        }
+    }
+
+    /// Folds what the session tells until its root run ends.
+    async fn run_ended(events: &mut Subscription, view: &mut SessionView) {
+        loop {
+            let told = events.events.next().await.unwrap();
+            view.apply(&told);
+            if matches!(told.event, SessionEvent::RunEnded { .. }) {
+                return;
+            }
+        }
+    }
+
+    fn notify(id: MakiId) {
+        SessionMailbox::notify(id, REPLY.into(), None, true).unwrap();
+    }
+
+    /// Runs named by their inputs end like any other, so the session is idle
+    /// after one that no client sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_woken_run_leaves_a_tab_idle() {
+        let rig = rig_that(vec![Turn::Text(REPLY), Turn::Text(REPLY)], true);
+        let Attached {
+            session,
+            mut events,
+            feed,
+        } = rig.attached;
+        tokio::spawn(pass_on(rig.spoken, feed, None));
+        let mut view = SessionView::default();
+
+        notify(rig.id);
+        run_ended(&mut events, &mut view).await;
+        let input = PromptInput {
+            text: REPLY.into(),
+            images: Vec::new(),
+        };
+        let command = Command::Prompt { input };
+        let sent = session.post(CommandKey(FIRST.into()), command, None);
+        sent.await.unwrap();
+        run_ended(&mut events, &mut view).await;
+
+        let causes: Vec<&RunCause> = view.root.runs.iter().map(|run| &run.cause).collect();
+        let items = vec![QueueItemId(FIRST.into())];
+        assert_eq!(causes, [&RunCause::Wake, &RunCause::Prompt { items }]);
+        drop(rig.teardown);
+    }
+
+    /// Both hosts wait on one mailbox until the old one is gone. The old one goes to
+    /// sleep all the same, or the paused clock would never move on.
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_leaves_the_wake_to_the_new_host() {
+        let old = rig_that(Vec::new(), true);
+        let mut old_events = old.attached.events;
+        tokio::spawn(pass_on(old.spoken, old.attached.feed, None));
+        old.attached.session.withdraw();
+        notify(old.id);
+        sleep(A_WHILE).await;
+        let script = vec![Turn::Text(REPLY)];
+        let (request, ends) = request(old.id, script, &old.permissions, &old.usage_cwd);
+        let new = old.host.attach_with(request, true);
+        let mut events = new.events;
+        tokio::spawn(pass_on(ends.spoken, new.feed, None));
+
+        let mut view = SessionView::default();
+        run_ended(&mut events, &mut view).await;
+        assert_eq!(view.root.runs[0].cause, RunCause::Wake);
+
+        drop(old.teardown);
+        let mut old_view = SessionView::default();
+        while let Some(told) = old_events.events.next().await {
+            old_view.apply(&told);
+        }
+        assert!(old_view.root.runs.is_empty(), "{TAKEN_BY_THE_OLD}");
+        drop(ends.teardown);
     }
 
     impl Rig {
@@ -623,7 +747,7 @@ mod tests {
         rig.send(REPLY, Command::Prompt { input }).await.unwrap();
         let Rig {
             attached,
-            mut spoken,
+            spoken,
             teardown,
             state,
             id,
@@ -632,19 +756,7 @@ mod tests {
         let Attached {
             mut events, feed, ..
         } = attached;
-        tokio::spawn(async move {
-            let mut teardown = Some(teardown);
-            while let Some(envelope) = spoken.recv().await {
-                let is_last = matches!(envelope.event, AgentEvent::StreamClosed);
-                if matches!(envelope.event, AgentEvent::Done { .. }) {
-                    drop(teardown.take());
-                }
-                let _ = feed.sender(envelope.run_id).send_envelope(envelope);
-                if is_last {
-                    return;
-                }
-            }
-        });
+        tokio::spawn(pass_on(spoken, feed, Some(teardown)));
         let mut view = SessionView::default();
         let mut spent = None;
         while let Some(told) = events.events.next().await {

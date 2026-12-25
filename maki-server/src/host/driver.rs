@@ -43,6 +43,7 @@ use tokio::task::{self, AbortHandle};
 use tokio::time;
 use unicode_segmentation::UnicodeSegmentation;
 
+use self::wake::due;
 use super::acks::{Acks, digest};
 use super::lists::Lists;
 use super::log::{EventLog, Gone};
@@ -64,6 +65,8 @@ use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
 use crate::services::trust::FolderAnswer;
+
+mod wake;
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
 const ITEM_TAKEN: &str = "the run in flight already took the item";
@@ -131,9 +134,10 @@ pub(super) struct Opening {
     /// Hears of asks nobody attends.
     pub(super) lua: Option<LuaHost>,
     pub(super) plugin_ui: Option<PluginUi>,
-    /// The runtime names every run by the input it answers, see
-    /// [`SessionRuntime::attach`].
-    pub(super) inputs_name_runs: bool,
+    /// See [`BackgroundMode::Wake`].
+    ///
+    /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
+    pub(super) wakes: bool,
     /// Sealed for an attached session, whose frontend still saves it.
     pub(super) recorder: Recorder,
     /// The process's one writer, which lives as long as a session of the host
@@ -198,9 +202,9 @@ impl Lifecycle {
 /// There is one at most, since the host hands work only to an idle agent.
 ///
 /// Its run opens on the agent's own `RunStarted`, not at the hand-over: the
-/// agent may run something else first (a compaction a plugin asked for),
-/// and that run must keep its own cause. What may join it is offered at
-/// the hand-over, so its first turn boundary finds it.
+/// agent may run something else first (a compaction a plugin asked for, unless
+/// the host starts those), and that run must keep its own cause. What may join
+/// it is offered at the hand-over, so its first turn boundary finds it.
 struct Dispatch {
     /// What the run that answers it names in its `RunOrigin`.
     input: InputId,
@@ -231,12 +235,9 @@ impl Joining {
 impl Dispatch {
     /// Whether the root agent's `event` starts this work's run, or ends the
     /// work before its run could start: an error while no root run is open.
-    /// `named` is the input the event's run is named by, when the runtime
-    /// names runs so: a plugin's request queued as this work has an origin
-    /// that names none.
-    fn opened_by(&self, event: &AgentEvent, named: Option<InputId>, root_running: bool) -> bool {
+    fn opened_by(&self, event: &AgentEvent, root_running: bool) -> bool {
         match event {
-            AgentEvent::RunStarted { origin } => origin.input().or(named) == Some(self.input),
+            AgentEvent::RunStarted { origin } => origin.input() == Some(self.input),
             AgentEvent::Error { .. } => !root_running,
             _ => false,
         }
@@ -304,7 +305,8 @@ pub(super) struct Driver {
     /// run started carries for good. So an ask of work that outlived its run
     /// still finds whose work it is.
     root_runs: HashMap<u64, RunId>,
-    inputs_name_runs: bool,
+    /// See [`Opening::wakes`].
+    wakes: bool,
     /// What an in-process frontend built for the items it queued, kept
     /// while each can still run.
     local: HashMap<QueueItemId, LocalWork>,
@@ -411,7 +413,7 @@ impl Driver {
             settings,
             lua,
             plugin_ui,
-            inputs_name_runs,
+            wakes,
             recorder,
             writer,
         } = opening;
@@ -529,7 +531,7 @@ impl Driver {
             inboxes: HashMap::new(),
             messaged_by: HashMap::new(),
             root_runs: HashMap::new(),
-            inputs_name_runs,
+            wakes,
             local: HashMap::new(),
             joining: Joining::Closed,
             input_ended: false,
@@ -551,8 +553,9 @@ impl Driver {
     /// and a question whose call already ended is seen as ended. A dropped
     /// stream starts its grace before any request is taken. Deadlines come
     /// after requests, so an answer that arrives with its `deny_after` still
-    /// wins. A live tool body comes after them all, so a chatty call can't
-    /// starve them. The end comes last, once the session said everything.
+    /// wins. A wake comes after requests too, so a prompt or a hold sent before
+    /// it goes first. A live tool body comes after them all, so a chatty call
+    /// can't starve them. The end comes last, once the session said everything.
     ///
     /// Each step ends in a checkpoint, but one that only streamed a piece of
     /// something, which stores nothing and comes by the thousand.
@@ -563,6 +566,7 @@ impl Driver {
         let mut panicked = None;
         while !matches!(self.lifecycle, Lifecycle::Saved) {
             let deadline = self.next_deadline();
+            let mailbox = self.waking_mailbox();
             tokio::select! {
                 biased;
                 envelope = self.events.next(), if !self.events_ended => match envelope {
@@ -602,6 +606,7 @@ impl Driver {
                         self.stop(SessionEndReason::Shutdown, EndReason::Shutdown);
                     }
                 },
+                () = due(mailbox.as_ref()), if mailbox.is_some() => self.start_wake(),
                 () = answered_elsewhere(self.trust_settled.as_mut()), if self.router.awaits_trust() => {
                     let withdrawn = self.router.withdraw_trust();
                     self.publish_withdrawn(withdrawn);
@@ -687,9 +692,12 @@ impl Driver {
             subagent,
             run_id,
         } = envelope;
+        let running = self.root_running();
+        let waiting = self.dispatched.as_ref();
+        let waiting = waiting.filter(|dispatch| !dispatch.opened_by(&event, running));
+        let waiting = waiting.map_or(&[][..], |dispatch| dispatch.cause.items());
         self.recorder
-            .record(&event, subagent.as_ref(), &self.log.view);
-        let named = self.inputs_name_runs.then_some(run_id);
+            .record(&event, subagent.as_ref(), &self.log.view, waiting);
         let permission = match &event {
             AgentEvent::PermissionRequest {
                 id,
@@ -707,10 +715,9 @@ impl Driver {
         };
         let opens_root_run = subagent.is_none() && matches!(event, AgentEvent::RunStarted { .. });
         if subagent.is_none() {
-            let running = self.root_running();
             if let Some(dispatch) = self
                 .dispatched
-                .take_if(|dispatch| dispatch.opened_by(&event, named, running))
+                .take_if(|dispatch| dispatch.opened_by(&event, running))
             {
                 self.start(dispatch);
                 if opens_root_run {
@@ -1248,18 +1255,21 @@ impl Driver {
                 .is_some_and(|settled| *settled.borrow() == FolderAnswer::Moved)
     }
 
+    /// Whether the agent may be handed work: it answered all it was handed.
+    fn is_idle(&self) -> bool {
+        self.runtime().is_some_and(SessionRuntime::idle)
+            && !self.held_for_trust()
+            && self.dispatched.is_none()
+            && !self.root_running()
+    }
+
     /// Hands the oldest queued item to the agent once it answered every
     /// input before, so a run's cause names exactly the items it runs. The
     /// prompts behind it that would share its run go with it, so a burst
     /// that queued up behind a run costs one run and one request. An item
     /// that cannot run any more leaves the queue, and the next one goes.
     fn dispatch(&mut self) {
-        while self.runtime().is_some_and(SessionRuntime::idle)
-            && !self.held_for_trust()
-            && self.dispatched.is_none()
-            && !self.root_running()
-            && !self.log.view.queue.is_empty()
-        {
+        while self.is_idle() && !self.log.view.queue.is_empty() {
             let mut items = self.log.view.queue.clone();
             let QueueItem { id, by, work, .. } = items.remove(0);
             let input = match self.session_input(&id, work, by.as_ref()) {
@@ -1675,8 +1685,9 @@ impl Driver {
         queued: Queuing,
     ) -> Result<CommandAck, ApiError> {
         // Plugin UI input is no retried intent, so keystrokes never take the
-        // slots a prompt's ack needs.
-        if matches!(command, Command::Ui { .. }) {
+        // slots a prompt's ack needs. A hold ends with its subscription, so one
+        // sent again under a new one has to hold again.
+        if matches!(command, Command::Ui { .. } | Command::HoldWakes { .. }) {
             return self.act(&by, &key, command, found, queued);
         }
         let sent = digest(&command);
@@ -1750,7 +1761,10 @@ impl Driver {
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
             Command::TaskForget { call, part } => self.forget_task(call, part, by),
-            Command::HoldWakes { .. } => Err(unsupported(feature::HOLD_WAKES)),
+            Command::HoldWakes { on } => {
+                self.log.hold_wakes(by, on);
+                Ok(CommandAck::Accepted)
+            }
             Command::SubagentSend { child, input } => self.send_to_subagent(&child, input, by),
             Command::Btw { id, question } => self.ask_btw(id, question, by),
             Command::Shell { .. } => Err(unsupported(feature::SHELL)),
@@ -1824,20 +1838,18 @@ impl Driver {
             Queued::Command(name) => Some(name),
             Queued::Prompt => None,
         };
-        let (mode, workflow) = self
-            .log
-            .view
-            .config
-            .as_ref()
-            .map_or((Mode::Build, self.defaults.workflow), |config| {
-                (config.mode.clone(), config.workflow)
-            });
         Ok(QueuedWork::Prompt {
             input,
-            mode,
-            workflow,
+            mode: self.mode(),
+            workflow: self.defaults.workflow,
             command,
         })
+    }
+
+    /// The session's, for work that starts now.
+    fn mode(&self) -> Mode {
+        let config = self.log.view.config.as_ref();
+        config.map_or(Mode::Build, |config| config.mode.clone())
     }
 
     /// The item is the command's key (decision 15). A key the session
@@ -2708,7 +2720,7 @@ mod tests {
     #[test_case(prompted(INPUT), false, true ; "its_own_run_starts_it")]
     #[test_case(started(RunOrigin::Compact { input: INPUT }), false, true ; "its_compaction_starts_it")]
     #[test_case(prompted(INPUT + 1), false, false ; "another_inputs_run_does_not")]
-    #[test_case(started(RunOrigin::Requested), false, false ; "a_plugin_compaction_does_not")]
+    #[test_case(started(RunOrigin::Requested { input: None }), false, false ; "a_plugin_compaction_does_not")]
     #[test_case(failed(), false, true ; "an_error_before_any_run_ends_it")]
     #[test_case(failed(), true, false ; "an_error_in_another_run_does_not")]
     fn dispatched_work_opens_only_its_own_run(event: AgentEvent, root_running: bool, opens: bool) {
@@ -2717,7 +2729,7 @@ mod tests {
             cause: RunCause::Prompt { items: Vec::new() },
             by: None,
         };
-        assert_eq!(dispatch.opened_by(&event, None, root_running), opens);
+        assert_eq!(dispatch.opened_by(&event, root_running), opens);
     }
 
     /// A moved call with a part that is done and one that `ends` with it.

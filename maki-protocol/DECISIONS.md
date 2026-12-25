@@ -453,6 +453,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - `Command::Ui` is the exception to both rules above. A keystroke is no retried
   intent, so it keeps no ack and never evicts a prompt's. And it does not wait behind a
   command still resolving, so typing in a float never stalls on a model switch.
+- `Command::HoldWakes` keeps no ack either. The hold went with its subscription, so a client that
+  comes back as a new one and sends it again must not hear that it holds already.
 - Acks last one epoch (decision 21), but a prompt outlives it: its message keeps its key
   as `Message.message_id` (decision 17). A prompt resent after a host restart, or from
   another connection, is known by its message, answered `Queued { item }` and not run
@@ -507,8 +509,10 @@ later run, which the agent's input-id watermark does today.
   polls at each turn boundary. One it takes is announced as
   `Steered { kind: Interrupted, item }` once it lands, which the fold removes from the
   queue and adds to the open run's `RunCause::Prompt::items`, so that run's `RunEnded`
-  ends it. Until then the fold still lists it. One the agent took but never landed (its
-  run was cut first) stays queued.
+  ends it. A run a result woke has no items, so its first one makes the cause a `Prompt`
+  of that item. A client that attaches later then no longer sees that a result started
+  the run, but one that waits for the prompt hears its end. Until an item lands the fold
+  still lists it. One the agent took but never landed (its run was cut first) stays queued.
 - Only a `CancelTarget::Item` of a taken item cuts the run, as it cuts the run of any
   item that run holds. `QueueRemove` and `QueueMove` never cut a run: ACP's
   `$/cancel_request` is a remove, and must never stop a run. From the take on they are
@@ -523,6 +527,11 @@ later run, which the agent's input-id watermark does today.
   be queued in the same session, or it is refused with `ItemNotQueued`, as an unknown
   item is. The run may have taken the one named `before`, since that still sits in the
   queue until it lands.
+- What the first interactive client types under the session's own mode and workflow steers a
+  run a result woke, as if that client had sent the run. Its asks follow the session default
+  all the same. Another client's prompt waits for the end of the run, and any client's steer
+  joins. The host picks the client as the run starts, so one that attaches later has to steer
+  too, like a phone that comes back.
 - Compactions never steer. Prompts that queue up behind a run without steering it go
   out together as one run, as the TUI batched them.
 - Every prompt commits its user message under its item, the one that drives a run and
@@ -1621,10 +1630,11 @@ write. A host that cannot start a run by itself would also leave a TUI's backgro
 waiting for the next prompt.
 
 **Consequences.**
-- **What is served.** Every host does `SetTitle`, `SetPlanFile` and `TaskForget`, and the host
-  of a TUI does `SetCwd` too. None does `HoldWakes` yet, which is `Unsupported` and has no key.
-  The host refuses an open with `Wake` as `background_wake`, since a host that can name `Wake`
-  must not leave a client waiting for runs that never start. An older host cannot name it: it
+- **What is served.** Every host does `SetTitle`, `SetPlanFile`, `TaskForget`, `HoldWakes` and
+  an open with `Wake`, and the host of a TUI does `SetCwd` too. No client opens with `Wake` yet,
+  and a TUI still starts the runs its results wake by itself. A host that can name `Wake` and
+  cannot start those runs must refuse the open as `background_wake`, or it would leave a client
+  waiting for runs that never start. An older host cannot name it: it
   reads `Unknown`, falls back to `Blocking` and says nothing. So a client looks for the key in
   `SessionApi::info` before it opens with `Wake`.
 - **What is stored.** A title, a folder and the end of a forgotten task reach the file of any
@@ -1733,15 +1743,29 @@ waiting for the next prompt.
   this protocol without it.
 - **An empty draft has no writers**, whatever the event says, so a view built from the prefix is
   the same as a live one.
+- **When a result wakes.** Only an idle session, and the user goes first: not while a prompt is
+  queued, an ask waits (but for a login, which only parks the subagent that needs it), the
+  folder's trust is open, a rewind is on its way or a client holds wakes. A compaction a plugin
+  asked for waits for the same, and runs before the wake. A result wakes a session once. It leaves
+  the mailbox as its run is handed over, and stays owed in the file until the transcript has it
+  (decision 36). A run that fails or is stopped has told it, so it starts no second one. One the
+  user stopped, or whose call a rewind cut, wakes nobody. Once the input ended nothing wakes,
+  and the session ends with a compaction that is still queued, held or not. A
+  session that closes hands no run over, so after a reload the new host takes what is left.
+- **An ask nobody attends** holds wakes for as long as it waits. With `unattended_asks` at its
+  default `wait` (decision 7) one background task that asks for a permission over night also
+  holds back the results of all others until somebody answers. No result is lost by it, and
+  `deny_after` limits it.
 - **Holding wakes.** A TUI starts no woken run while a form or question of its own is open, or
   while the user has text to recover after an error. A compaction a plugin asked for waits for
   the same moments, so a hold covers it too. Only the client knows of those. The host
   keeps the hold beside the fold, as nothing a client draws changes with it. A hold is not
   counted, and wakes wait while any subscription has one. It ends with its subscription, after
   the rebind grace if only the stream dropped, so a client that is gone never holds a session for
-  good. After a host restart the client says it again. The host knows its own asks, the queue and
-  the open run, so nobody holds for those. A prompt runs all the same and takes the results along.
-  A `KeepAlive` wait runs on under a hold.
+  good. A client that gets a new subscription says it again, after a host restart or once it was
+  away longer than the grace. So a hold keeps no ack (decision 15). The host knows its own asks,
+  the queue and the open run, so nobody holds for those. A prompt runs all the same and takes the
+  results along. A `KeepAlive` wait runs on under a hold.
 - **On ACP** `still_running` is invalid params, as `not_running` is.
 - **On ACP v2** a maki client gets the events as `_sh.maki/cwd`, `_sh.maki/plan_file` and
   `_sh.maki/task_forgotten`, and `writers` in `_sh.maki/draft`. A plain client gets none of them.

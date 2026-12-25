@@ -19,9 +19,9 @@ use maki_agent::tools::{
     ToolRegistry, ToolSource,
 };
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, Delivery, Envelope, EventSender, InputSource,
-    SessionControl, SessionDefaults, SessionMailbox, SessionStub, SharedBuf, SnapshotLine,
-    SubagentInfo, TaskEnd, TaskHome, TaskLabel, ToolDoneEvent, ToolOutput,
+    AgentEvent, AgentInput, AgentMode, BackgroundNotice, Delivery, Envelope, EventSender,
+    InputSource, SessionControl, SessionDefaults, SessionMailbox, SessionStub, SharedBuf,
+    SnapshotLine, SubagentInfo, TaskEnd, TaskHome, TaskLabel, ToolDoneEvent, ToolOutput,
 };
 use maki_config::ToolKey;
 use maki_providers::{RequestOptions, ThinkingConfig};
@@ -419,11 +419,13 @@ async fn hold_subagent(ctx: &ToolContext) -> Option<AgentInput> {
     taken
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum DetachedEnd {
     #[default]
     Finished,
+    /// As `Finished`, and its plugin asks to compact the session first.
+    FinishedAndCompacts,
     /// Works until it is stopped.
     Stopped,
     /// Its work dies without a result.
@@ -478,6 +480,7 @@ struct Receipt {
     id: String,
     events: EventSender,
     mailbox: SessionMailbox,
+    compacts: bool,
 }
 
 impl Receipt {
@@ -486,7 +489,9 @@ impl Receipt {
             id,
             events,
             mailbox,
+            compacts,
         } = self;
+        let answer = done.as_ref().map(|done| done.output.as_text());
         events.try_send(AgentEvent::MovedCallEnded {
             id: id.clone(),
             end,
@@ -494,7 +499,20 @@ impl Receipt {
         });
         match end {
             TaskEnd::Lost => mailbox.lose(&id, &TaskLabel::new(DETACHED_TOOL, None)),
-            _ => mailbox.settle(&id, None),
+            _ => {
+                if compacts {
+                    let _ = SessionMailbox::request_compact(mailbox.session_id(), None);
+                }
+                // One the user stopped wakes nobody, as for a plugin.
+                let notice = answer.map(|text| BackgroundNotice {
+                    text,
+                    display: Some(DETACHED_TOOL),
+                    wake: end != TaskEnd::Cancelled,
+                    end,
+                    markdown: false,
+                });
+                mailbox.settle(&id, notice);
+            }
         }
     }
 }
@@ -504,7 +522,7 @@ fn detach(ctx: &ToolContext, end: DetachedEnd) -> Option<ToolExecResult> {
     let cancel = ctx.call.as_ref()?.cancel().clone();
     let work = async move {
         match end {
-            DetachedEnd::Finished => {
+            DetachedEnd::Finished | DetachedEnd::FinishedAndCompacts => {
                 sleep(DETACHED_WORK).await;
                 Some(ToolExecResult::from(Ok(ToolOutput::Plain(
                     DETACHED_RAN.into(),
@@ -521,7 +539,7 @@ fn detach(ctx: &ToolContext, end: DetachedEnd) -> Option<ToolExecResult> {
             DetachedEnd::LostAsItMoves => None,
         }
     };
-    move_call(ctx, work, matches!(end, DetachedEnd::LostAsItMoves))
+    move_call(ctx, work, end)
 }
 
 /// Moves the call to the background, where `work` goes on. `None` as for
@@ -529,7 +547,7 @@ fn detach(ctx: &ToolContext, end: DetachedEnd) -> Option<ToolExecResult> {
 fn move_call(
     ctx: &ToolContext,
     work: impl Future<Output = Option<ToolExecResult>> + Send + 'static,
-    lost_as_it_moves: bool,
+    end: DetachedEnd,
 ) -> Option<ToolExecResult> {
     let call = ctx.call.as_ref()?;
     let mailbox = ctx.mailbox.clone()?;
@@ -544,9 +562,12 @@ fn move_call(
         id: call.id().to_owned(),
         events: ctx.event_tx.clone(),
         mailbox,
+        compacts: end == DetachedEnd::FinishedAndCompacts,
     };
     let mut unsettled = Some(receipt);
-    if lost_as_it_moves && let Some(receipt) = unsettled.take() {
+    if end == DetachedEnd::LostAsItMoves
+        && let Some(receipt) = unsettled.take()
+    {
         receipt.settle(TaskEnd::Lost, None);
     }
     let land = move |done: Option<ToolDoneEvent>| {
@@ -750,7 +771,7 @@ impl ToolInvocation for InquireCall {
             let _ = child.cancel.race(inbox.wait_nonempty()).await;
             Some(ToolExecResult::from(inquire(child).await))
         };
-        let moved = move_call(ctx, work, false)
+        let moved = move_call(ctx, work, DetachedEnd::Finished)
             .unwrap_or_else(|| ToolExecResult::from(Err(NOT_A_MODEL_CALL.to_owned())));
         Box::pin(ready(moved))
     }

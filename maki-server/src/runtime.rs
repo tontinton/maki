@@ -20,9 +20,9 @@ use maki_agent::headless::{
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand, InputId,
-    InterruptInput, InterruptSource, ModelSlot, RunOrigin, RunTracker, SessionEndReason,
-    SessionEvents, SessionMailbox, SessionSpend, SharedMessages,
+    AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand, InputId, InterruptInput,
+    InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox,
+    SessionSpend, SharedMessages,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
@@ -389,7 +389,7 @@ impl SessionRuntime {
             usage,
         })
         .await;
-        let (reader, answered, events) = Reader::spawn(events, lua.clone(), false);
+        let (reader, answered, events) = Reader::spawn(events, lua.clone());
         (
             Self {
                 handle,
@@ -420,7 +420,7 @@ impl SessionRuntime {
             },
             Arc::clone(&steering) as Arc<dyn InterruptSource>,
         );
-        let (reader, answered, events) = Reader::spawn(events, None, true);
+        let (reader, answered, events) = Reader::spawn(events, None);
         (
             Self {
                 handle,
@@ -659,9 +659,6 @@ struct Reader {
     runs: RunTracker,
     lua: Option<LuaSession>,
     answered: watch::Sender<InputId>,
-    /// The session names every run by the input it answers, see
-    /// [`headless::spawn_attached`].
-    inputs_name_runs: bool,
     out: UnboundedSender<Envelope>,
 }
 
@@ -669,7 +666,6 @@ impl Reader {
     fn spawn(
         events: SessionEvents,
         lua: Option<LuaSession>,
-        inputs_name_runs: bool,
     ) -> (JoinHandle<()>, watch::Receiver<InputId>, RuntimeEvents) {
         let (answered, answered_rx) = watch::channel(0);
         let (out, out_rx) = unbounded_channel();
@@ -678,7 +674,6 @@ impl Reader {
             runs: RunTracker::default(),
             lua,
             answered,
-            inputs_name_runs,
             out,
         };
         (
@@ -701,30 +696,11 @@ impl Reader {
         if let Some(lua) = &self.lua {
             lua.observe(envelope, origin);
         }
-        if let Some(input) = answered(self.inputs_name_runs, envelope, origin) {
+        if let Some(input) = envelope.answered_input(origin) {
             self.answered
                 .send_modify(|answered| *answered = (*answered).max(input));
         }
     }
-}
-
-/// A session that names its runs by their inputs answers one with every
-/// root run's end, a plugin's request its host queued included, whose
-/// origin names no input.
-fn answered(
-    inputs_name_runs: bool,
-    envelope: &Envelope,
-    origin: Option<&RunOrigin>,
-) -> Option<InputId> {
-    if !inputs_name_runs {
-        return envelope.answered_input(origin);
-    }
-    let ends_run = envelope.subagent.is_none()
-        && matches!(
-            envelope.event,
-            AgentEvent::Done { .. } | AgentEvent::Error { .. }
-        );
-    ends_run.then_some(envelope.run_id)
 }
 
 impl RuntimeEvents {
@@ -745,8 +721,8 @@ pub fn background_after_input(wait: Option<Duration>) -> BackgroundMode {
 fn agent_background(mode: &BackgroundMode) -> AgentBackground {
     match mode {
         BackgroundMode::Blocking => AgentBackground::Blocking,
-        // The host refuses an open with `Wake` until it can start those runs.
-        BackgroundMode::Detached | BackgroundMode::Wake => AgentBackground::Detached,
+        BackgroundMode::Detached => AgentBackground::Detached,
+        BackgroundMode::Wake => AgentBackground::Hosted,
         BackgroundMode::KeepAlive { wait_ms } => {
             AgentBackground::KeepAlive(Duration::from_millis(*wait_ms))
         }
@@ -1258,12 +1234,14 @@ maki.api.register_tool({
         );
     }
 
-    /// The input ends on this, so only a run that answers host input
-    /// publishes it, and only once it ended.
+    /// The session is idle and its input ends on this, so every run a host
+    /// started publishes it, and only once it ended.
     #[test_case(RunOrigin::Prompt { input: ANSWERED_INPUT, text: String::new() }, ANSWERED_INPUT ; "prompt")]
     #[test_case(RunOrigin::Compact { input: ANSWERED_INPUT }, ANSWERED_INPUT ; "host_compact")]
-    #[test_case(RunOrigin::Woken { text: String::new() }, 0 ; "woken")]
-    #[test_case(RunOrigin::Requested, 0 ; "requested")]
+    #[test_case(RunOrigin::Woken { input: Some(ANSWERED_INPUT), text: String::new() }, ANSWERED_INPUT ; "host_wake")]
+    #[test_case(RunOrigin::Requested { input: Some(ANSWERED_INPUT) }, ANSWERED_INPUT ; "host_requested")]
+    #[test_case(RunOrigin::Woken { input: None, text: String::new() }, 0 ; "own_wake")]
+    #[test_case(RunOrigin::Requested { input: None }, 0 ; "own_requested")]
     fn a_run_ending_publishes_the_input_it_answered(origin: RunOrigin, expected: InputId) {
         let (_guard, events) = event_stream();
         let (answered, answered_rx) = watch::channel(0);
@@ -1272,7 +1250,6 @@ maki.api.register_tool({
             runs: RunTracker::default(),
             lua: None,
             answered,
-            inputs_name_runs: false,
             out: unbounded_channel().0,
         };
         let run = |event| Envelope {

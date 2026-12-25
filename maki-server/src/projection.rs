@@ -1095,9 +1095,9 @@ impl<M: FnMut() -> String> Projection<M> {
         match origin {
             RunOrigin::Prompt { .. } => RunCause::Prompt { items: Vec::new() },
             // The result that woke it lands as an observation.
-            RunOrigin::Woken { text: _ } => RunCause::Wake,
+            RunOrigin::Woken { .. } => RunCause::Wake,
             // A plugin's request is an item the host mints (decision 16).
-            RunOrigin::Compact { .. } | RunOrigin::Requested => RunCause::Compact {
+            RunOrigin::Compact { .. } | RunOrigin::Requested { .. } => RunCause::Compact {
                 item: QueueItemId((self.mint)()),
             },
         }
@@ -2066,6 +2066,7 @@ mod tests {
             root(done(AgentDoneReason::EndTurn, 2)),
             root(AgentEvent::RunStarted {
                 origin: RunOrigin::Woken {
+                    input: None,
                     text: WAKE_RESULT.into(),
                 },
             }),
@@ -3306,8 +3307,8 @@ mod tests {
 
     #[test_case(vec![Step::Started], RunCause::Prompt { items: vec![item()] } ; "started_work_names_its_items")]
     #[test_case(vec![root(prompt_run())], RunCause::Prompt { items: Vec::new() } ; "a_prompt_the_host_never_handed_over_names_none")]
-    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Woken { text: WAKE_RESULT.into() } })], RunCause::Wake ; "woken_is_a_wake")]
-    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Requested })], RunCause::Compact { item: QueueItemId(minted_id(1)) } ; "requested_compact_mints_its_item")]
+    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Woken { input: None, text: WAKE_RESULT.into() } })], RunCause::Wake ; "woken_is_a_wake")]
+    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Requested { input: None } })], RunCause::Compact { item: QueueItemId(minted_id(1)) } ; "requested_compact_mints_its_item")]
     #[test_case(vec![child(text(SUBAGENT_ANSWER))], RunCause::Prompt { items: Vec::new() } ; "subagent_runs_from_its_first_word")]
     fn each_run_starts_once_where_it_is_caused(steps: Vec<Step>, expected: RunCause) {
         let causes: Vec<RunCause> = project_all(steps)

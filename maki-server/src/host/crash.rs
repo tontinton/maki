@@ -29,6 +29,11 @@
 //!   a rewind cut, and one to nothing cuts them all, also those of a summary.
 //! - A tab's prompt is in the transcript or in the queue, once.
 //!
+//! Half the sessions wake. There a run nobody sent starts only for a result that
+//! came in this process, that nothing cut and nobody stopped, and that no run told
+//! yet. None starts while the client holds them. One that is held or on its way as
+//! a session rests or closes is told or owed.
+//!
 //! What a session closed in peace leaves is all its host told and what it spent
 //! untold, and nothing of what a rewind cut or left unreached, or of a deleted
 //! task. One that is only opened and closed keeps its file, byte by byte. A
@@ -67,9 +72,9 @@ use maki_config::ModelPolicy;
 use maki_protocol::{
     ApiError, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
     CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters,
-    ExcludedTools, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent, SubscribeRequest,
-    Subscriber, Subscription, ToolCallId, ToolStatus, UiSupport,
+    ExcludedTools, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, RunCause,
+    Sequenced, SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent,
+    SubscribeRequest, Subscriber, Subscription, ToolCallId, ToolStatus, UiSupport,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
 use maki_providers::{
@@ -95,8 +100,9 @@ use tokio::task::yield_now;
 use tokio::time::{Instant, sleep};
 
 use self::Step::{
-    Answer, BlockDisk, Cancel, Cd, Compact, Crash, Draft, EndWork, Forget, Look, Plan, PlanFile,
-    Prompt, Reload, Remove, Restart, Rewind, Save, Steer, Switch, Title, Turns, UnblockDisk, Wait,
+    Answer, AskCompact, BlockDisk, Cancel, Cd, Compact, Crash, Draft, EndWork, Forget, Hold, Look,
+    Plan, PlanFile, Prompt, Reload, Remove, Restart, Rewind, Save, Steer, Stop, Switch, Title,
+    Turns, UnblockDisk, Wait,
 };
 use super::{
     HostParams, Launch, LocalHost, Posted, Request, SessionFactory, SetupRequest, mint, request,
@@ -191,6 +197,12 @@ enum Step {
     Forget(u8),
     Answer(Reply),
     EndWork(u8),
+    /// The user stops a call in the background.
+    Stop(u8),
+    /// The client holds wakes, or no longer does.
+    Hold(bool),
+    /// A plugin asks for a compaction.
+    AskCompact,
     /// So many tasks get a turn.
     Turns(u8),
     Wait(u16),
@@ -600,7 +612,8 @@ impl Moving {
             let notice = BackgroundNotice {
                 text: format!("done {id}"),
                 display: None,
-                wake: true,
+                // As for a plugin, a stop wakes nobody.
+                wake: end != TaskEnd::Cancelled,
                 end,
                 markdown: false,
             };
@@ -800,6 +813,10 @@ struct Past {
     /// The model of the last run that got going.
     model: Option<String>,
     starting: Option<String>,
+    /// The results that may still start a run.
+    waking: HashSet<String>,
+    /// The results some run told, unless a rewind cut them since.
+    told: HashSet<String>,
 }
 
 /// How much was told by some moment, and from when on a crash may not take it.
@@ -832,6 +849,10 @@ struct Floor {
 
 struct World {
     keep: Keep,
+    wakes: bool,
+    holding: Option<Holding>,
+    /// What the host told and must not have.
+    wrong: Option<String>,
     script: Script,
     host: LocalHost,
     state: TempDir,
@@ -851,6 +872,12 @@ struct World {
 }
 
 type Checked = Result<(), String>;
+
+/// Since the client holds wakes. The host may have handed a run to the agent just
+/// before, unless another one was open.
+struct Holding {
+    may_start: bool,
+}
 
 impl Past {
     /// All that a prune to `kept` reaches, which has `at_work` beside it, and
@@ -933,9 +960,12 @@ impl Past {
     }
 }
 
-fn policy() -> Policy {
+fn policy(wakes: bool) -> Policy {
     Policy {
-        background: BackgroundMode::Detached,
+        background: match wakes {
+            true => BackgroundMode::Wake,
+            false => BackgroundMode::Detached,
+        },
         questions: QuestionMode::Excluded,
         tools: ExcludedTools::default(),
     }
@@ -1025,14 +1055,14 @@ fn ensure(holds: bool, why: impl FnOnce() -> String) -> Checked {
 }
 
 impl World {
-    async fn new(keep: Keep) -> Self {
+    async fn new(keep: Keep, wakes: bool) -> Self {
         let state = state_dir();
         let script = Script::default();
         let host = host_on(&state, &script, keep);
         let open = OpenSession::New {
             id: None,
             cwd: state.path().to_path_buf(),
-            policy: policy(),
+            policy: policy(wakes),
             config: StartConfig::default(),
             mcp_servers: Vec::new(),
         };
@@ -1041,6 +1071,9 @@ impl World {
         let settings = Settings::new(state.path());
         let mut world = Self {
             keep,
+            wakes,
+            holding: None,
+            wrong: None,
             script,
             host,
             state,
@@ -1081,6 +1114,9 @@ impl World {
         trace(format!("  {:?}", told.event));
         let root = told.origin.is_none();
         self.note_task(told);
+        if root {
+            self.note_wakes(told);
+        }
         match &told.event {
             SessionEvent::HistoryReset { keep_through, .. } if root => {
                 self.note_reset(keep_through.as_ref().map(|id| id.0.as_str()), &told.event);
@@ -1157,6 +1193,41 @@ impl World {
         });
     }
 
+    fn note_wakes(&mut self, told: &Sequenced) {
+        let past = &mut self.past;
+        let mut wrong = None;
+        match &told.event {
+            SessionEvent::ToolCall { call } => {
+                let id = &call.id.0;
+                let has_ended = call.ended_at.is_some() && call.status == ToolStatus::Done;
+                if has_ended && !past.cut.contains(id) && !past.told.contains(id) {
+                    past.waking.insert(id.clone());
+                }
+            }
+            SessionEvent::MessageCommitted(committed) => {
+                if let Some(id) = settles(&committed.message) {
+                    past.waking.remove(id);
+                    if !past.told.insert(id.clone()) {
+                        wrong = Some(format!("{id} was told twice"));
+                    }
+                }
+            }
+            SessionEvent::RunStarted { cause, .. } => {
+                let is_wake = *cause == RunCause::Wake;
+                if is_wake && (!self.wakes || past.waking.is_empty()) {
+                    wrong = Some("a run was woken for nothing".into());
+                }
+                let holding = self.holding.as_mut().filter(|_| self.wakes);
+                let may_start = holding.is_none_or(|holding| mem::take(&mut holding.may_start));
+                if told.by.is_none() && !may_start {
+                    wrong = Some(format!("{cause:?} started under a hold"));
+                }
+            }
+            _ => {}
+        }
+        self.wrong = self.wrong.take().or(wrong);
+    }
+
     fn note_task(&mut self, told: &Sequenced) {
         match (&told.event, &told.origin) {
             (
@@ -1230,6 +1301,11 @@ impl World {
                 .extend(named.chain(told).chain(past.owed.iter().cloned()));
         }
         self.past.cut.extend(calls(gone));
+        for id in gone.iter().filter_map(|gone| settles(&gone.message)) {
+            self.past.told.remove(id);
+        }
+        let Past { waking, cut, .. } = &mut self.past;
+        waking.retain(|id| !cut.contains(id));
         at_work.retain(|id| !self.past.cut.contains(id));
         self.past
             .prune(&calls(kept), at_work, Some(&calls(transcript)));
@@ -1362,12 +1438,31 @@ impl World {
             EndWork(nth) => {
                 end_work(*nth);
             }
+            Stop(nth) => {
+                if let Some(at) = pick(*nth, self.view.background.len()) {
+                    let call = self.view.background[at].call.clone();
+                    let target = CancelTarget::Tool { call };
+                    self.send(Command::Cancel { target }, None).await;
+                }
+            }
+            Hold(on) => self.hold(*on).await,
+            AskCompact => {
+                let _ = SessionMailbox::request_compact(self.id(), None);
+            }
             Turns(turns) => {
                 for _ in 0..*turns {
                     yield_now().await;
                 }
             }
-            Wait(ms) => sleep(Duration::from_millis((*ms).into())).await,
+            Wait(ms) => {
+                sleep(Duration::from_millis((*ms).into())).await;
+                self.look();
+                // The clock moves once nothing else can, so what was handed over
+                // before the hold has started.
+                if let Some(holding) = self.holding.as_mut().filter(|_| *ms > 0) {
+                    holding.may_start = false;
+                }
+            }
             Save => self.save().await?,
             BlockDisk => self.block(true),
             UnblockDisk => self.block(false),
@@ -1377,7 +1472,21 @@ impl World {
             Crash(cut) => self.crash(*cut).await?,
         }
         self.look();
-        Ok(())
+        self.wrong.take().map_or(Ok(()), Err)
+    }
+
+    async fn hold(&mut self, on: bool) {
+        self.send(Command::HoldWakes { on }, None).await;
+        let may_start = !self.is_running();
+        self.holding = match on {
+            true => self.holding.take().or(Some(Holding { may_start })),
+            false => None,
+        };
+    }
+
+    fn is_running(&self) -> bool {
+        let last = self.view.root.runs.last();
+        last.is_some_and(|run| run.ended.is_none())
     }
 
     fn check_own(&self) -> Checked {
@@ -1667,26 +1776,27 @@ impl World {
         Ok(())
     }
 
+    /// Whether something waits to start a run, which nothing but a hold may keep
+    /// it from in a session that rests.
+    fn is_due(&self) -> bool {
+        let mailbox = SessionMailbox::open(self.id());
+        self.wakes && mailbox.is_ok_and(|mailbox| mailbox.due().now_or_never().is_some())
+    }
+
     /// The model answers all it is asked, every work ends, and the disk works.
     async fn settle(&mut self) {
         self.block(false);
+        self.hold(false).await;
         for _ in 0..MAX_ROUNDS {
             self.look();
             while end_work(0) {}
-            let is_running = self
-                .view
-                .root
-                .runs
-                .last()
-                .is_some_and(|run| run.ended.is_none());
-            if is_running || !self.view.queue.is_empty() {
+            if self.is_running() || !self.view.queue.is_empty() {
                 self.script.say(Reply::Text);
             }
             sleep(A_WHILE).await;
             self.look();
-            let runs = self.view.root.runs.last();
-            let is_idle = runs.is_none_or(|run| run.ended.is_some());
-            if is_idle
+            if !self.is_running()
+                && !self.is_due()
                 && self.view.queue.is_empty()
                 && self.view.background.is_empty()
                 && WORKING.with_borrow(Vec::is_empty)
@@ -1764,6 +1874,15 @@ impl World {
         let back = tasks.find(|id| self.past.deleted.contains(*id));
         ensure(back.is_none(), || {
             format!("{back:?} was deleted and came back")
+        })?;
+        // One that no run told yet is owed. A stored session tells it as lost.
+        let moved = self.past.moved.iter();
+        let mut untold =
+            moved.filter(|id| !self.past.told.contains(*id) && !self.past.cut.contains(*id));
+        let owed = &loaded.meta.pending_background;
+        let lost = untold.find(|id| !owed.contains(id));
+        ensure(lost.is_none(), || {
+            format!("nobody was told of {lost:?}, and it is not owed")
         })?;
         if let Some(model) = &self.past.model
             && self.keep == Keep::Headless
@@ -1859,8 +1978,8 @@ impl World {
 
         let host = host_on(&self.state, &Script::default(), self.keep);
         let planned = session.meta.plan_path.clone().map(PathBuf::from);
-        let policy = policy();
-        let start = host.admit(&policy, StartConfig::default(), &[], planned);
+        let policy = policy(self.wakes);
+        let start = host.admit(StartConfig::default(), &[], planned);
         let start = start.await.unwrap();
         let launch = Launch {
             cwd: PathBuf::from(&session.cwd),
@@ -1934,7 +2053,7 @@ impl World {
         let loaded = StoredSession::read_only(self.id(), &storage(&self.state)).ok();
         self.script = Script::default();
         self.host = host_on(&self.state, &self.script, self.keep);
-        let (cwd, policy) = (self.state.path().to_path_buf(), policy());
+        let (cwd, policy) = (self.state.path().to_path_buf(), policy(self.wakes));
         let settings = match &loaded {
             Some(loaded) => Settings::of(loaded),
             None => Settings::new(&cwd),
@@ -1958,6 +2077,7 @@ impl World {
         };
         self.session = self.host.open(open).await.unwrap().id;
         self.subscription = subscribe(&self.host, &self.session).await;
+        self.holding = None;
         self.view = SessionView::default();
         let past = mem::take(&mut self.past);
         self.past.settings.push(settings);
@@ -1967,6 +2087,8 @@ impl World {
                 self.past.spent.push(loaded.usage_by_spec().clone());
                 self.past.model = Some(loaded.model.clone());
                 self.past.owed.clone_from(&loaded.meta.pending_background);
+                let told = loaded.messages().iter().filter_map(settles);
+                self.past.told.extend(told.cloned());
                 for (id, transcript) in loaded.subagent_messages() {
                     let kept = transcript.to_vec();
                     HANDED.with_borrow_mut(|handed| handed.insert(id.clone(), kept));
@@ -2188,7 +2310,7 @@ fn lines(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> {
 }
 
 /// Plays `steps`, then lets the session come to rest, close and open again.
-fn play(keep: Keep, steps: &[Step]) -> Checked {
+fn play(keep: Keep, wakes: bool, steps: &[Step]) -> Checked {
     TRACE.take();
     WORKING.take();
     HANDED.take();
@@ -2201,7 +2323,7 @@ fn play(keep: Keep, steps: &[Step]) -> Checked {
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let mut world = World::new(keep).await;
+        let mut world = World::new(keep, wakes).await;
         for (at, step) in steps.iter().enumerate() {
             trace(format!("{step:?}"));
             let taken = world.take(step).await;
@@ -2209,6 +2331,8 @@ fn play(keep: Keep, steps: &[Step]) -> Checked {
         }
         trace("settle".into());
         world.settle().await;
+        let untold = world.past.waking.iter().find(|_| world.wakes);
+        ensure(untold.is_none(), || format!("{untold:?} woke nobody"))?;
         world.save().await?;
         world.check_settled()?;
         world.restart().await
@@ -2250,6 +2374,9 @@ fn any_step() -> impl Strategy<Value = Step> {
         3 => PICKS.prop_map(Forget),
         16 => any_reply().prop_map(Answer),
         6 => PICKS.prop_map(EndWork),
+        1 => PICKS.prop_map(Stop),
+        2 => weighted(0.6).prop_map(Hold),
+        1 => Just(AskCompact),
         12 => TASK_TURNS.prop_map(Turns),
         6 => prop_oneof![SHORT_WAIT_MS, LONG_WAIT_MS].prop_map(Wait),
         4 => Just(Save),
@@ -2285,17 +2412,20 @@ fn a_crash_loses_nothing_that_was_flushed() {
     let steps = vec(any_step(), 1..=MAX_STEPS);
     // The writer runs free, so a failure may not replay. This is its own trace.
     let failed = RefCell::default();
-    let outcome = runner.run(&(any_keep(), steps), |(keep, steps)| {
-        play(keep, &steps).map_err(|why| {
-            failed.replace(traced());
-            TestCaseError::fail(why)
-        })
-    });
+    let outcome = runner.run(
+        &(any_keep(), any::<bool>(), steps),
+        |(keep, wakes, steps)| {
+            play(keep, wakes, &steps).map_err(|why| {
+                failed.replace(traced());
+                TestCaseError::fail(why)
+            })
+        },
+    );
     match outcome {
         Ok(()) => {}
-        Err(TestError::Fail(why, (keep, steps))) => {
+        Err(TestError::Fail(why, (keep, wakes, steps))) => {
             let trace = failed.into_inner();
-            panic!("{why}\nseed {seed}, replays as\nKeep::{keep:?}, &{steps:?}\n{trace}")
+            panic!("{why}\nseed {seed}, replays as\nKeep::{keep:?}, {wakes}, &{steps:?}\n{trace}")
         }
         Err(TestError::Abort(why)) => panic!("{why}"),
     }
@@ -2320,8 +2450,45 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Tab, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), Reload] ; "a_reload_of_a_session_with_no_file")]
 #[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, Reload] ; "a_reload_of_a_session_ahead_of_its_file")]
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Task])), Turns(8), Cancel, Answer(Reply::Text), Turns(14), Compact, Prompt, Rewind(4)] ; "a_rewind_to_nothing_past_a_summary_on_its_way")]
+#[test_case(Keep::Tab, &[Prompt, Wait(4), Restart, Prompt, Prompt, Turns(3), Rewind(1), Hold(false), Draft(true), AskCompact, Save, Look] ; "a_prompt_behind_a_compaction_as_it_closes")]
 fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
-    if let Err(why) = play(keep, steps) {
-        panic!("{why}\n{}", traced());
+    for wakes in [false, true] {
+        if let Err(why) = play(keep, wakes, steps) {
+            panic!("wakes {wakes}: {why}\n{}", traced());
+        }
+    }
+}
+
+#[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), EndWork(0), Turns(4), Crash(None)] ; "between_its_result_and_its_run")]
+#[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Hold(true), EndWork(0), Turns(30), Rewind(0), Hold(false), Turns(30)] ; "a_result_whose_call_a_rewind_cuts")]
+#[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), EndWork(0), Turns(4), Rewind(3), Turns(30)] ; "a_rewind_behind_a_wake")]
+#[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Stop(0), Turns(30), AskCompact, Hold(true), Prompt, Answer(Reply::Text), Turns(30)] ; "a_stopped_call_and_a_compaction")]
+#[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Hold(true), Wait(1), EndWork(0), Turns(30), Restart] ; "a_held_result_at_the_close")]
+fn a_waking_session_tells_each_result_once(steps: &[Step]) {
+    for keep in [Keep::Headless, Keep::Tab] {
+        if let Err(why) = play(keep, true, steps) {
+            panic!("{keep:?}: {why}\n{}", traced());
+        }
+    }
+}
+
+/// The rewind is asked for a moment before the result comes, a moment after, or
+/// between its coming and its run.
+#[test]
+fn a_rewind_cuts_a_result_at_any_moment() {
+    for turns in TASK_TURNS {
+        let steps = [
+            Prompt,
+            Answer(Reply::Calls(vec![Kind::Moved])),
+            Answer(Reply::Text),
+            Turns(TASK_TURNS.end),
+            EndWork(0),
+            Turns(turns),
+            Rewind(0),
+            Turns(TASK_TURNS.end),
+        ];
+        if let Err(why) = play(Keep::Headless, true, &steps) {
+            panic!("{turns} turns: {why}\n{}", traced());
+        }
     }
 }

@@ -459,9 +459,24 @@ impl Recorder {
 
     /// Takes in one event of the agent, ahead of the fold hearing of it, so
     /// whoever sees a call end finds its output here. `told` is the fold so
-    /// far. What a forgotten task still says is not stored.
-    pub fn record(&self, event: &AgentEvent, subagent: Option<&SubagentInfo>, told: &SessionView) {
-        self.with(|record| record.record(event, subagent, told));
+    /// far. What a forgotten task still says is not stored. `waiting` names what was
+    /// handed to a run that has yet to start, which the end of another leaves alone.
+    pub fn record(
+        &self,
+        event: &AgentEvent,
+        subagent: Option<&SubagentInfo>,
+        told: &SessionView,
+        waiting: &[QueueItemId],
+    ) {
+        self.with(|record| {
+            record.record(event, subagent, told);
+            if subagent.is_none()
+                && matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. })
+            {
+                let over = |(id, _): &mut Waiting| !waiting.contains(id);
+                record.left.extend(record.handed.extract_if(.., over));
+            }
+        });
     }
 
     /// The host announced a subagent, or something new of one.
@@ -679,11 +694,9 @@ impl Record {
             // A run that failed before any model answered gives no birth.
             AgentEvent::Done { .. } => {
                 self.unborn &= self.transcript.load().messages.is_empty();
-                self.left.append(&mut self.handed);
                 self.is_urgent = true;
             }
             AgentEvent::Error { .. } => {
-                self.left.append(&mut self.handed);
                 self.is_urgent = true;
             }
             _ => {}
@@ -1311,6 +1324,7 @@ mod tests {
         projection: Projection<fn() -> String>,
         view: SessionView,
         cutting: bool,
+        waiting: Vec<QueueItemId>,
         _tmp: Arc<TempDir>,
     }
 
@@ -1430,6 +1444,7 @@ mod tests {
             projection: Projection::new(mint as fn() -> String, SessionTotals::default()),
             view: SessionView::default(),
             cutting: false,
+            waiting: Vec::new(),
             _tmp: tmp,
             history,
             transcript,
@@ -1484,7 +1499,8 @@ mod tests {
 
         /// One step of the driver.
         fn tell(&mut self, event: AgentEvent, subagent: Option<&SubagentInfo>) {
-            self.recorder.record(&event, subagent, &self.view);
+            self.recorder
+                .record(&event, subagent, &self.view, &self.waiting);
             let projected = self.projection.project(Input::Agent {
                 event,
                 subagent: subagent.map(|info| Child {
@@ -2900,6 +2916,25 @@ mod tests {
         let stored = rig.stored().await;
         assert_eq!(texts(&stored).contains(&SECOND_PROMPT), !is_cut);
         assert!(stored.meta.queued_messages.is_empty(), "{ONCE}");
+    }
+
+    /// A compaction a plugin asked for goes ahead of a prompt the agent has already.
+    /// Its end is not the prompt's, which a close right then would lose.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_waits_out_the_end_of_the_run_ahead_of_it() {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.recorder.hand_over([queued(SECOND_PROMPT)]);
+        rig.waiting = vec![queued(SECOND_PROMPT).id];
+        rig.end();
+        let queue = rig.stored().await.meta.queued_messages.clone();
+        assert_eq!(queue, [SECOND_PROMPT], "{ONCE}");
+
+        rig.waiting.clear();
+        rig.start();
+        rig.end();
+        assert!(rig.stored().await.meta.queued_messages.is_empty(), "{ONCE}");
     }
 
     /// While a cut is on its way the session stands still, or the cut would

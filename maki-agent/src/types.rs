@@ -752,18 +752,26 @@ pub enum RunOrigin {
     Prompt { input: InputId, text: String },
     /// A host `/compact`.
     Compact { input: InputId },
-    /// Background work finished and woke the session.
-    Woken { text: String },
-    /// A plugin's `request_compact`. Answers no host input.
-    Requested,
+    /// Background work finished and woke the session. `input` is the one a host
+    /// started the run with, `None` for a run the session started itself.
+    Woken {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input: Option<InputId>,
+        text: String,
+    },
+    /// A plugin's `request_compact`, with `input` as for [`Self::Woken`].
+    Requested {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input: Option<InputId>,
+    },
 }
 
 impl RunOrigin {
-    /// The host input this run answers, `None` for one nobody sent.
+    /// The host input this run answers, `None` for one no host started.
     pub fn input(&self) -> Option<InputId> {
         match self {
             Self::Prompt { input, .. } | Self::Compact { input } => Some(*input),
-            Self::Woken { .. } | Self::Requested => None,
+            Self::Woken { input, .. } | Self::Requested { input } => *input,
         }
     }
 

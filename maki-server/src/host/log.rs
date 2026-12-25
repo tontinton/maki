@@ -66,6 +66,10 @@ pub(super) struct Client {
     pub(super) subscriber: Subscriber,
     stream: u64,
     link: Link,
+    /// See [`Command::HoldWakes`]. A rebind keeps it with the client.
+    ///
+    /// [`Command::HoldWakes`]: maki_protocol::Command::HoldWakes
+    holds_wakes: bool,
 }
 
 enum Link {
@@ -257,6 +261,7 @@ impl EventLog {
                     subscriber,
                     stream,
                     link: Link::Live(feed),
+                    holds_wakes: false,
                 });
                 self.publish_clients(&id);
                 id
@@ -327,6 +332,17 @@ impl EventLog {
         }
         client.subscriber = subscriber;
         self.publish_clients(subscription);
+    }
+
+    pub(super) fn hold_wakes(&mut self, subscription: &SubscriptionId, on: bool) {
+        let mut clients = self.clients.iter_mut();
+        if let Some(client) = clients.find(|client| client.id == *subscription) {
+            client.holds_wakes = on;
+        }
+    }
+
+    pub(super) fn wakes_are_held(&self) -> bool {
+        self.clients.iter().any(|client| client.holds_wakes)
     }
 
     /// Starts the grace of a subscription whose current stream was dropped.
@@ -893,9 +909,9 @@ mod tests {
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskKinds, Attendance, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer,
-        McpStatus, MessageId, PermissionRules, ProviderQuota, QuotaState, SessionId, ShellEnd,
-        ShellId, SpanStyle, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolOutput, ToolPart,
-        ToolStatus, UiSupport,
+        McpStatus, MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause,
+        RunId, SessionId, ShellEnd, ShellId, SpanStyle, SteerKind, StyledLine, StyledSpan,
+        ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus, UiSupport,
     };
     use maki_providers::Message;
     use proptest::collection::vec;
@@ -1358,6 +1374,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A client that attaches meanwhile hears the prompt's end by the run too.
+    #[test]
+    fn the_prefix_keeps_the_prompt_that_joined_a_woken_run() {
+        let item = QueueItemId(TITLE.into());
+        let view = fold([
+            at_root(SessionEvent::RunStarted {
+                run: RunId(CALL.into()),
+                cause: RunCause::Wake,
+            }),
+            at_root(SessionEvent::Steered {
+                kind: SteerKind::Interrupted,
+                text: TITLE.into(),
+                item: Some(item.clone()),
+            }),
+        ]);
+        assert_eq!(view.root.runs[0].cause.items(), [item]);
+        assert_eq!(fold(prefix(&view, Seq(0))), view);
     }
 
     fn child_said() -> Sequenced {

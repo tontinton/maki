@@ -359,7 +359,8 @@ pub enum RunCause {
     /// A queued compaction. A plugin's request is an item with no sender.
     Compact { item: QueueItemId },
     /// Background work finished and woke the session. Its asks follow the
-    /// session default.
+    /// session default. The first item that joins it (`Steered`) makes it a
+    /// `Prompt` of that item, and its asks go on as they did.
     Wake,
     #[serde(skip)]
     Unknown(Value),

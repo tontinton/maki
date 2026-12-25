@@ -401,12 +401,19 @@ impl SessionView {
             } => {
                 self.queue.retain(|queued| queued.id != *item);
                 if let Some(RunRecord {
-                    cause: RunCause::Prompt { items },
-                    ended: None,
-                    ..
+                    cause, ended: None, ..
                 }) = self.root.runs.last_mut()
                 {
-                    items.push(item.clone());
+                    match cause {
+                        RunCause::Prompt { items } => items.push(item.clone()),
+                        // Its end is the item's end, so it has to name it.
+                        RunCause::Wake => {
+                            *cause = RunCause::Prompt {
+                                items: vec![item.clone()],
+                            };
+                        }
+                        RunCause::Compact { .. } | RunCause::Unknown(_) => {}
+                    }
                 }
             }
             SessionEvent::Background { tasks } => self.background.clone_from(tasks),
@@ -1480,8 +1487,21 @@ mod tests {
         assert_eq!(view.queue, [queued(OTHER_ITEM)]);
     }
 
-    #[test]
-    fn a_steered_item_leaves_the_queue_and_joins_the_run_in_flight() {
+    fn prompt_of(items: &[&str]) -> RunCause {
+        RunCause::Prompt {
+            items: items
+                .iter()
+                .map(|item| QueueItemId((*item).into()))
+                .collect(),
+        }
+    }
+
+    #[test_case(prompt_of(&[OTHER_ITEM]), prompt_of(&[OTHER_ITEM, ITEM]) ; "of_a_prompt")]
+    #[test_case(RunCause::Wake, prompt_of(&[ITEM]) ; "woken_by_a_result")]
+    fn a_steered_item_leaves_the_queue_and_joins_the_run_in_flight(
+        cause: RunCause,
+        joined: RunCause,
+    ) {
         let view = fold(&[
             at(
                 None,
@@ -1493,9 +1513,7 @@ mod tests {
                 None,
                 SessionEvent::RunStarted {
                     run: RunId(RUN.into()),
-                    cause: RunCause::Prompt {
-                        items: vec![QueueItemId(OTHER_ITEM.into())],
-                    },
+                    cause,
                 },
             ),
             at(
@@ -1508,12 +1526,7 @@ mod tests {
             ),
         ]);
         assert!(view.queue.is_empty());
-        assert_eq!(
-            view.root.runs[0].cause,
-            RunCause::Prompt {
-                items: vec![QueueItemId(OTHER_ITEM.into()), QueueItemId(ITEM.into())],
-            }
-        );
+        assert_eq!(view.root.runs[0].cause, joined);
     }
 
     fn committed_id(event: &Sequenced) -> Option<&MessageId> {

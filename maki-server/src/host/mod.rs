@@ -88,6 +88,8 @@ const FEATURES: &[&str] = &[
     feature::SET_TITLE,
     feature::SET_PLAN_FILE,
     feature::TASK_FORGET,
+    feature::BACKGROUND_WAKE,
+    feature::HOLD_WAKES,
     feature::CONFIG_MODEL,
     feature::CONFIG_MODE,
     feature::CONFIG_YOLO,
@@ -957,12 +959,10 @@ impl LocalHost {
     /// plan file the session was stored with.
     async fn admit(
         &self,
-        policy: &Policy,
         config: StartConfig,
         mcp_servers: &[McpServerConfig],
         planned: Option<PathBuf>,
     ) -> Result<Start, ApiError> {
-        runnable_policy(policy)?;
         mcp::check(mcp_servers)?;
         let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
         let model_policy = self.params.factory.model_policy();
@@ -1073,6 +1073,7 @@ impl LocalHost {
         let lists = Lists::new(models, mcp.clone(), setup.mcp_error.take());
         let window = setup.model.context_window;
         let context_window = context_cap.map_or(window, |cap| cap.min(window));
+        let wakes = matches!(policy.background, BackgroundMode::Wake);
         let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
             setup,
             policy,
@@ -1123,7 +1124,7 @@ impl LocalHost {
             settings: self.params.settings.clone(),
             lua: self.params.lua.clone(),
             plugin_ui: self.params.plugin_ui.clone(),
-            inputs_name_runs: false,
+            wakes,
             recorder,
             writer: Some(writer),
         };
@@ -1169,7 +1170,7 @@ impl SessionApi for LocalHost {
                 mcp_servers,
             } => {
                 let (resumed, claim) = self.claim_new(id).await?;
-                let start = self.admit(&policy, config, &mcp_servers, None).await?;
+                let start = self.admit(config, &mcp_servers, None).await?;
                 Launch {
                     cwd,
                     resumed,
@@ -1199,7 +1200,7 @@ impl SessionApi for LocalHost {
                         .await?
                         .map_err(|e| storage_error(&id, &e))?;
                 let planned = session.meta.plan_path.clone().map(PathBuf::from);
-                let start = self.admit(&policy, config, &mcp_servers, planned).await?;
+                let start = self.admit(config, &mcp_servers, planned).await?;
                 Launch {
                     cwd: cwd.unwrap_or_else(|| PathBuf::from(&session.cwd)),
                     resumed: Resumed::stored(reference, session),
@@ -1221,7 +1222,7 @@ impl SessionApi for LocalHost {
             } => {
                 // The plan it copies from its source goes where plans are kept, so
                 // it knows none elsewhere.
-                let start = self.admit(&policy, config, &mcp_servers, None).await?;
+                let start = self.admit(config, &mcp_servers, None).await?;
                 let (cwd, resumed, claim) = self.fork(&source, id, cwd, at).await?;
                 Launch {
                     cwd,
@@ -1678,15 +1679,6 @@ fn with_plan_file(mode: Mode, storage: &StateDir) -> Result<Mode, ApiError> {
             Ok(Mode::Plan { path: Some(path) })
         }
         named => Ok(named),
-    }
-}
-
-/// A client that opens with `Wake` waits for runs this host never starts, so
-/// it hears so instead of getting another mode.
-fn runnable_policy(policy: &Policy) -> Result<(), ApiError> {
-    match policy.background {
-        BackgroundMode::Wake => Err(unsupported(feature::BACKGROUND_WAKE)),
-        _ => Ok(()),
     }
 }
 
@@ -3827,20 +3819,12 @@ maki.api.register_tool({
         }
     }
 
-    fn waking() -> Policy {
-        Policy {
-            background: BackgroundMode::Wake,
-            ..policy()
-        }
-    }
-
     /// An open the host refuses fails before the factory runs, so no MCP
     /// server starts and no plan file is made for it.
-    #[test_case(policy(), refused_model() ; "refused_model")]
-    #[test_case(policy(), unknown_mode() ; "unknown_mode")]
-    #[test_case(waking(), StartConfig::default() ; "background_mode_it_lacks")]
+    #[test_case(refused_model() ; "refused_model")]
+    #[test_case(unknown_mode() ; "unknown_mode")]
     #[tokio::test]
-    async fn a_refused_open_sets_nothing_up(policy: Policy, config: StartConfig) {
+    async fn a_refused_open_sets_nothing_up(config: StartConfig) {
         let state = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
         let factory = Arc::new(CountingFactory {
@@ -3856,7 +3840,7 @@ maki.api.register_tool({
             .open(OpenSession::New {
                 id: None,
                 cwd: cwd.path().to_path_buf(),
-                policy,
+                policy: policy(),
                 config,
                 mcp_servers: Vec::new(),
             })

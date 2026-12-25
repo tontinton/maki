@@ -53,7 +53,8 @@ struct TaskEntry {
 struct LiveSession {
     mailbox: Mutex<Mailbox>,
     seed: Mutex<Weak<AgentSeed>>,
-    /// Fires on every change a [`SessionMailbox::next_wake`] waiter waits for.
+    /// Fires on every change a waiter of [`SessionMailbox::next_wake`] or
+    /// [`SessionMailbox::due`] waits for.
     changed: Notify,
     /// The model calls running now, a moved one until its work settles, by
     /// call id, so a host stops one of them and nothing else.
@@ -578,6 +579,20 @@ impl SessionMailbox {
             let notified = self.live.changed.notified();
             if let Some(request) = self.take_compact() {
                 return request;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits until a wake or a compaction is queued, and takes neither.
+    pub async fn due(&self) {
+        loop {
+            let notified = self.live.changed.notified();
+            {
+                let mailbox = lock(&self.live.mailbox);
+                if mailbox.compact.is_some() || mailbox.wakes() {
+                    return;
+                }
             }
             notified.await;
         }
@@ -2012,6 +2027,22 @@ mod tests {
             Some(COMPACT_INSTRUCTIONS)
         );
         assert!(mailbox.take_compact().is_none());
+    }
+
+    #[test_case(|id| SessionMailbox::notify(id, NOTICE_BODY.into(), None, true) ; "a_wake")]
+    #[test_case(|id| SessionMailbox::request_compact(id, None) ; "a_compaction")]
+    #[tokio::test]
+    async fn what_is_due_stays_queued(queue: fn(MakiId) -> Result<(), MailboxError>) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let mut due = Box::pin(mailbox.due());
+        SessionMailbox::notify(id, QUIET_NOTICE.into(), None, false).unwrap();
+        assert!(due.as_mut().now_or_never().is_none());
+
+        queue(id).unwrap();
+
+        due.await;
+        assert!(mailbox.due().now_or_never().is_some());
     }
 
     #[test]

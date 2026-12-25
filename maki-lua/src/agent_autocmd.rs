@@ -321,7 +321,7 @@ pub fn host_event_for<'a>(
     let in_turn = origin.is_some_and(RunOrigin::is_turn);
     match event {
         AgentEvent::RunStarted {
-            origin: RunOrigin::Prompt { text, .. } | RunOrigin::Woken { text },
+            origin: RunOrigin::Prompt { text, .. } | RunOrigin::Woken { text, .. },
         } => Some(HostEvent::TurnStart { text }),
         AgentEvent::ToolStart(e) => Some(HostEvent::ToolStart {
             tool_id: &e.id,
@@ -552,9 +552,9 @@ mod tests {
     /// "continue" mid cleanup, so only a turn's run fires turn events, and
     /// whatever reason it ends with. Only a compaction run ends `Compact`.
     #[test_case(Some(prompted()), true ; "prompt")]
-    #[test_case(Some(RunOrigin::Woken { text: String::new() }), true ; "woken")]
+    #[test_case(Some(RunOrigin::Woken { input: None, text: String::new() }), true ; "woken")]
     #[test_case(Some(RunOrigin::Compact { input: PROMPT_INPUT }), false ; "manual_compact")]
-    #[test_case(Some(RunOrigin::Requested), false ; "requested_compact")]
+    #[test_case(Some(RunOrigin::Requested { input: None }), false ; "requested_compact")]
     #[test_case(None, false ; "unannounced_run")]
     fn turn_events_follow_the_origin(origin: Option<RunOrigin>, turn: bool) {
         let fired_by = |event: &AgentEvent| {
