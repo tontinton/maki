@@ -586,7 +586,7 @@ mod tests {
         );
         in_sync(&history, OTHER_NATIVE_MODEL);
 
-        history.restart(Vec::new(), new_frame(context("b", ""), None, &native));
+        history.restart(Vec::new(), new_frame(context("b", ""), None, &native), 0);
         in_sync(&history, NATIVE_MODEL);
     }
 
@@ -627,7 +627,7 @@ mod tests {
     fn restart(history: &mut History) -> &'static str {
         let messages = history.as_slice().to_vec();
         let frame = new_frame(context("a", ""), None, &model(NATIVE_MODEL));
-        history.restart(messages, frame);
+        history.restart(messages, frame, 0);
         NATIVE_MODEL
     }
 
