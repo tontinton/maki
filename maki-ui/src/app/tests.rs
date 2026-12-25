@@ -8731,8 +8731,7 @@ fn a_command_runs_into_history() {
 
 /// The palette matches loosely, so what was typed can run another row the next
 /// time. History gets the command that ran.
-#[test_case("/", "/workflow", "/workflow" ; "bare_slash")]
-#[test_case("/ workflow", "/workflow", "/workflow" ; "space_after_the_slash")]
+#[test_case("/bt why", "/btw", "/btw why" ; "args")]
 #[test_case("/pack! demo", "/packdel", "/packdel! demo" ; "bang_and_args")]
 fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
     typed: &str,
@@ -8753,6 +8752,18 @@ fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
 
     app.update(Msg::Key(key(KeyCode::Up)));
     assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+/// Without arguments there is nothing to get back, and `/exit` on top of the
+/// history would be the first thing ↑ shows in the next session.
+#[test]
+fn a_command_without_arguments_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, "/exit");
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
 }
 
 /// A command a plugin wrote stays out of the history, as on a submit.
