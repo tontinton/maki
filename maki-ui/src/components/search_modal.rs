@@ -382,16 +382,11 @@ fn build_highlighted_line<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+    use crossterm::event::KeyModifiers;
     use test_case::test_case;
 
     fn key_event(code: KeyCode) -> KeyEvent {
-        KeyEvent {
-            code,
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     fn modal_with_query(query: &str, texts: &[&str]) -> SearchModal {

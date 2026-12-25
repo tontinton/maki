@@ -647,12 +647,7 @@ pub(crate) fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
 
 #[cfg(test)]
 pub(crate) fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
-    crossterm::event::KeyEvent {
-        code,
-        modifiers: crossterm::event::KeyModifiers::NONE,
-        kind: crossterm::event::KeyEventKind::Press,
-        state: crossterm::event::KeyEventState::NONE,
-    }
+    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
 }
 
 #[cfg(test)]

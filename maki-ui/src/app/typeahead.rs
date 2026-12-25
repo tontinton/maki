@@ -317,7 +317,7 @@ impl Typeahead {
 fn waits(msg: &Msg) -> bool {
     match msg {
         Msg::Key(key) => !is_reserved(*key),
-        Msg::Paste(_) => true,
+        Msg::Paste(_) | Msg::PasteEvent(_) => true,
         Msg::Mouse(mouse) => matches!(
             mouse.kind,
             MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Drag(_)

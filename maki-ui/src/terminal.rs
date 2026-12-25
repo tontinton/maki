@@ -44,6 +44,11 @@ const BELL_SEQUENCE: &str = "\u{7}";
 /// title outlives the session. Terminals without a title stack ignore both.
 const PUSH_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[22;2t";
 const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
+/// Kitty clipboard protocol: with the mode set, a terminal sends a paste as
+/// an OSC 5522 listing under a one-time password instead of keystrokes.
+/// Set and reset go out raw, for the reason [`write_paste_read`] gives.
+const PASTE_EVENTS_SET: &str = "\u{1b}[?5522h";
+const PASTE_EVENTS_RESET: &str = "\u{1b}[?5522l";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -450,6 +455,22 @@ fn write_mux_sequence(sequence: &str) {
     let _ = write_sequence(&caps().mux.wrap_for_mux(sequence.into()));
 }
 
+/// Reads back a paste the terminal announced: the listing's password echoed
+/// verbatim, the one MIME type chosen, and the `name` field kitty's protocol
+/// asks for alongside the password, base64'd as the protocol asks.
+///
+/// Sent raw, not mux-wrapped like the OSC 52 copy: the wrap only pays off
+/// with a multiplexer that forwards both the mode and the OSC input, a stale
+/// TMUX env would otherwise hide the mode from the terminal outright, and
+/// under a real tmux the paste degrades to the text path either way.
+pub(crate) fn write_paste_read(password: &str, mime: &str) {
+    let name = STANDARD.encode("Paste event");
+    let mime = STANDARD.encode(mime);
+    let _ = write_sequence(&format!(
+        "\u{1b}]5522;type=read:pw={password}:name={name};{mime}\u{1b}\\"
+    ));
+}
+
 fn write_sequence(sequence: &str) -> std::io::Result<()> {
     let mut stdout = stdout().lock();
     stdout
@@ -667,6 +688,7 @@ impl TerminalGuard {
             restore_hook(info);
         }));
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
+        let _ = write_sequence(PASTE_EVENTS_SET);
         stdout().execute(EnableBracketedPaste)?;
         stdout().execute(EnableMouseCapture)?;
         enable_focus_change();
@@ -752,6 +774,7 @@ pub(crate) fn cursor_style(style: CursorStyle) -> SetCursorStyle {
 
 fn pop_terminal_modes() {
     write_mux_sequence(POP_WINDOW_TITLE_SEQUENCE);
+    let _ = write_sequence(PASTE_EVENTS_RESET);
     // An error or panic mid-frame leaves the synchronized update open, and the
     // terminal would hold its output until its own timeout.
     stdout().execute(EndSynchronizedUpdate).ok();
@@ -768,6 +791,7 @@ fn pop_terminal_modes() {
 pub(crate) fn resume(terminal: &mut Tui) {
     crate::terminal_image::invalidate();
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
+    let _ = write_sequence(PASTE_EVENTS_SET);
     stdout().execute(EnterAlternateScreen).ok();
     stdout().execute(EnableBracketedPaste).ok();
     stdout().execute(EnableMouseCapture).ok();
