@@ -6,6 +6,8 @@
 mod bodies;
 mod login;
 mod provider;
+pub mod sessions;
+mod shadow;
 mod suite;
 mod tools;
 mod ui;
@@ -30,6 +32,7 @@ pub use login::{
     WRONG_PASTE,
 };
 pub use provider::{ScriptedProvider, Turn};
+pub use shadow::Shadow;
 pub use suite::{Case, Watch, body_lines, chatty_call, guarded_call};
 pub use tools::{CHATTY_LINE_GAP, chatty_line};
 

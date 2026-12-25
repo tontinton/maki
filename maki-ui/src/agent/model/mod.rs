@@ -45,38 +45,53 @@
 //! - `/new` leaves each prompt in the file of its session, as said or as queued.
 //!   Gone are those cut, removed or dropped, those a summary stands for, and all
 //!   of a session that was empty, which has no file.
+//!
+//! The tab still writes its own sessions. The recorder of its host runs beside it, into
+//! a state directory of its own, and must store the same. At each [`Rest`], as a session
+//! is left and once all is settled:
+//! - Both have the same document, field by field, but for what [`shadow`] lists.
+//! - Each file has all its writer was given. One of a session that was only opened is
+//!   as it was.
+//! - The recorder owes or has every answer, runs no prompt twice and bills what the
+//!   models spent. File and archive have all that those of the tab have.
+//! - A reload keeps the draft and every prompt.
+//! - After a crash the next process finds a transcript the session once had. Without a
+//!   cut in the last append it is no older than the gap between two writes, and it has
+//!   every prompt.
 
 mod checks;
+mod disk;
+mod overheard;
+mod process;
 mod script;
+mod shadow;
 mod world;
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::env;
 use std::ops::Range;
-use std::str::FromStr;
-use std::sync::LazyLock;
 
 use maki_server::HostParams;
+use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
+use maki_server::testing::sessions::{Checked, Hunt, Kind, ensure, trace, traced};
 use maki_storage::StateDir;
 use proptest::collection::vec;
-use proptest::prelude::{Just, Strategy, prop_oneof};
-use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
+use proptest::option;
+use proptest::prelude::{Just, Strategy, any, prop_oneof};
 use test_case::test_case;
 use tokio::runtime::Builder;
 
 use self::Step::{
-    Call, CallInBackground, Cancel, Draft, EndWork, Fail, Finish, Hear, HearAll, New, Overload,
-    Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
-    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, Remove, Rewind, Run, RunAll, Say, Tap, Type,
-    TypeCompact, TypeInPlanMode, Wait,
+    BlockDisk, Call, Cancel, Cd, Crash, Draft, EndWork, Fail, Finish, ForgetTask, Hear, HearAll,
+    Load, New, Overload, Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact,
+    PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Reload,
+    Remove, Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact,
+    TypeInPlanMode, UnblockDisk, Wait,
 };
-use self::checks::Checked;
-use self::world::World;
+use self::world::{CWD, DRAFT_KEY, World};
 use super::HostUpdate;
+use crate::OpenSession;
+use crate::components::test_model;
 
-/// How many random sequences a run tries, and from which seed. A run that
-/// raises the count without a seed draws a new one.
+/// How many random sequences a run tries, and from which seed, see [`Hunt`].
 const CASES_VAR: &str = "MAKI_MODEL_CASES";
 const SEED_VAR: &str = "MAKI_MODEL_SEED";
 /// Set to print each step and what the tab hears as it goes. A failure prints
@@ -91,13 +106,10 @@ const PICKS: Range<u8> = 0..4;
 const TURNS: Range<u8> = 1..12;
 /// The tokens a compaction keeps as they are. A message has one or a few.
 const TAILS: Range<u32> = 1..24;
-const TAIL: u32 = 12;
+const SOME_TAILS: [u32; 3] = [0, 10, 12];
 /// So few events a stream that lags holds, and a log that forgets keeps.
 const FEW_LIVE: usize = 2;
 const FEW_RETAINED: usize = 3;
-
-const MAX_LINE: usize = 400;
-const MAX_LINES: usize = 150;
 
 /// What a client, the model or the clock does next. A number picks from what
 /// is there, so a step still means something once others were dropped.
@@ -113,8 +125,23 @@ enum Step {
     Cancel,
     Rewind(u8),
     New,
+    /// The user opens a session he left.
+    Load(u8),
+    /// The process starts over with what it had in memory.
+    Reload,
+    /// The process dies and the next one opens what the recorder wrote, with its last
+    /// append cut there if it was not on disk.
+    Crash(Option<u16>),
+    /// Every rewrite of the session's files fails.
+    BlockDisk,
+    UnblockDisk,
     /// The user types a key into the input and leaves it there.
     Draft,
+    Rename,
+    Cd(u8),
+    ShowPlan,
+    ForgetTask(u8),
+    PickThinking(u8),
     PhonePrompt,
     PhoneSteer,
     PhoneCompact,
@@ -128,8 +155,7 @@ enum Step {
     /// The model streams a word of its reply.
     Say,
     Finish,
-    Call,
-    CallInBackground,
+    Call(Kind),
     Fail,
     Overload,
     /// The work of a call ends, in the background or not.
@@ -147,6 +173,8 @@ enum Step {
     HearAll,
     /// What the event loop does between events.
     Pass,
+    /// All of it until nothing moves, and then the tab and its host keep the same.
+    Rest,
 }
 
 /// How far the tab's stream may fall behind, and what the log keeps for it.
@@ -177,34 +205,6 @@ impl Feed {
     }
 }
 
-/// `nth` of `len` things, whatever `len` is by now.
-fn pick(nth: u8, len: usize) -> Option<usize> {
-    usize::from(nth).checked_rem(len)
-}
-
-thread_local! {
-    /// The last of what the run on this thread did and heard.
-    static TRACE: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
-}
-
-fn trace(mut line: String) {
-    static IS_LIVE: LazyLock<bool> = LazyLock::new(|| env::var_os(TRACE_VAR).is_some());
-    line.truncate(line.floor_char_boundary(MAX_LINE));
-    if *IS_LIVE {
-        eprintln!("{line}");
-    }
-    TRACE.with_borrow_mut(|lines| {
-        if lines.len() == MAX_LINES {
-            lines.pop_front();
-        }
-        lines.push_back(line);
-    });
-}
-
-fn traced() -> String {
-    TRACE.with_borrow_mut(|lines| lines.make_contiguous().join("\n"))
-}
-
 /// What the tab is told, short of what fills a screen.
 fn outline(update: &HostUpdate) -> String {
     match update {
@@ -225,7 +225,16 @@ fn outline(update: &HostUpdate) -> String {
 
 /// Plays `steps` and checks the world after each, and once all is settled.
 fn play(feed: Feed, tail: u32, steps: &[Step]) -> Checked {
-    TRACE.take();
+    play_until(feed, tail, steps, async |mut world| world.settle().await)
+}
+
+/// The same with a check of its own in place of the last ones.
+fn play_until(
+    feed: Feed,
+    tail: u32,
+    steps: &[Step],
+    end: impl AsyncFnOnce(World) -> Checked,
+) -> Checked {
     // Retries wait a random while.
     fastrand::seed(SEED);
     let runtime = Builder::new_current_thread()
@@ -239,13 +248,13 @@ fn play(feed: Feed, tail: u32, steps: &[Step]) -> Checked {
         let mut world = World::new(feed, tail).await;
         for (at, step) in steps.iter().enumerate() {
             trace(format!("{step:?}"));
-            world.take(*step).await;
-            world.note_sent();
-            world
-                .check()
-                .map_err(|why| format!("after step {at}, {step:?}: {why}"))?;
+            let taken = world.take(*step).await.and_then(|()| {
+                world.note_sent();
+                world.check()
+            });
+            taken.map_err(|why| format!("after step {at}, {step:?}: {why}"))?;
         }
-        world.settle().await
+        end(world).await
     })
 }
 
@@ -257,8 +266,18 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => PICKS.prop_map(Remove),
         4 => Just(Cancel),
         2 => PICKS.prop_map(Rewind),
-        1 => Just(New),
+        3 => Just(New),
+        4 => PICKS.prop_map(Load),
+        1 => Just(Reload),
+        1 => option::of(any::<u16>()).prop_map(Crash),
+        1 => Just(BlockDisk),
+        1 => Just(UnblockDisk),
         2 => Just(Draft),
+        1 => Just(Rename),
+        1 => PICKS.prop_map(Cd),
+        1 => Just(ShowPlan),
+        2 => PICKS.prop_map(ForgetTask),
+        1 => PICKS.prop_map(PickThinking),
         1 => Just(PhoneDraft),
         3 => Just(PhonePrompt),
         2 => Just(PhoneSteer),
@@ -271,8 +290,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => PICKS.prop_map(PhoneRewind),
         5 => Just(Say),
         8 => Just(Finish),
-        3 => Just(Call),
-        2 => Just(CallInBackground),
+        8 => Kind::any().prop_map(Call),
         1 => Just(Fail),
         1 => Just(Overload),
         4 => PICKS.prop_map(EndWork),
@@ -283,6 +301,37 @@ fn any_step() -> impl Strategy<Value = Step> {
         4 => Just(Tap),
         8 => Just(HearAll),
         3 => Just(Pass),
+        4 => Just(Rest),
+    ]
+}
+
+fn replay(feed: Feed, steps: &[Step]) {
+    for tail in SOME_TAILS {
+        if let Err(why) = play(feed, tail, steps) {
+            panic!("with a tail of {tail}: {why}\n{}", traced());
+        }
+    }
+}
+
+/// What a user does who lets his agent work, so its calls leave something to store.
+fn quiet_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        3 => Just(Type),
+        6 => Just(Rest),
+        8 => Kind::any().prop_map(Call),
+        3 => PICKS.prop_map(EndWork),
+        3 => Just(Finish),
+        3 => PICKS.prop_map(ForgetTask),
+        1 => Just(TypeCompact),
+        1 => PICKS.prop_map(Rewind),
+    ]
+}
+
+fn any_steps() -> impl Strategy<Value = Vec<Step>> {
+    let mostly_quiet = prop_oneof![2 => quiet_step(), 1 => any_step()];
+    prop_oneof![
+        vec(any_step(), 1..=MAX_STEPS),
+        vec(mostly_quiet, 1..=MAX_STEPS),
     ]
 }
 
@@ -300,42 +349,20 @@ fn any_tail() -> impl Strategy<Value = u32> {
     prop_oneof![Just(0), TAILS]
 }
 
-fn number_from<T: FromStr>(var: &str) -> Option<T> {
-    env::var(var).ok()?.parse().ok()
-}
-
 #[test]
 fn a_tab_stays_in_step_in_any_order() {
-    let cases = number_from(CASES_VAR);
-    let drawn = cases.map_or(SEED, |_: u32| fastrand::u64(..));
-    let seed = number_from(SEED_VAR).unwrap_or(drawn);
-    let mut runner = TestRunner::new(Config {
-        cases: cases.unwrap_or(CASES),
-        max_shrink_iters: MAX_SHRINKS,
-        failure_persistence: None,
-        rng_seed: RngSeed::Fixed(seed),
-        ..Config::default()
-    });
-    let steps = vec(any_step(), 1..=MAX_STEPS);
-    // The steps may not replay elsewhere, so it is the trace of the failure
-    // itself.
-    let failed = RefCell::default();
-    let outcome = runner.run(&(any_feed(), any_tail(), steps), |(feed, tail, steps)| {
-        play(feed, tail, &steps).map_err(|why| {
-            failed.replace(traced());
-            TestCaseError::fail(why)
-        })
-    });
-    match outcome {
-        Ok(()) => {}
-        Err(TestError::Fail(why, (feed, tail, steps))) => {
-            let trace = failed.into_inner();
-            panic!(
-                "{why}\nseed {seed}, replays with a tail of {tail} as\nFeed::{feed:?}, &{steps:?}\n{trace}"
-            )
-        }
-        Err(TestError::Abort(why)) => panic!("{why}"),
-    }
+    let hunt = Hunt {
+        cases_var: CASES_VAR,
+        seed_var: SEED_VAR,
+        cases: CASES,
+        seed: SEED,
+        max_shrinks: MAX_SHRINKS,
+    };
+    hunt.run(
+        &(any_feed(), any_tail(), any_steps()),
+        |(feed, tail, steps)| play(*feed, *tail, steps),
+        |(feed, tail, steps)| format!("a tail of {tail}\nFeed::{feed:?}, &{steps:?}"),
+    );
 }
 
 /// What the test above found, shrunk.
@@ -366,22 +393,102 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Wait, Wait, HearAll, Rewind(0), RunAll, New] ; "a_session_left_as_it_was_emptied_leaves_disk")]
 #[test_case(Feed::Kept, &[Type, PhoneCancelAll, Run(7), Run(5), HearAll, Type, Wait, Rewind(0), Type, RunAll, New] ; "a_session_left_in_a_rewind_keeps_what_waited")]
 #[test_case(Feed::Kept, &[Type, Cancel, Type, Wait, Type, RunAll, TypeInPlanMode, Pass, Type, PhonePrompt, Wait, Finish, RunAll, Rewind(0), HearAll, Cancel, Say] ; "esc_lets_go_of_what_waits_behind_a_rewind")]
-#[test_case(Feed::Blind, &[Type, Wait, Wait, Call] ; "a_resync_draws_a_pending_call_once")]
+#[test_case(Feed::Blind, &[Type, Wait, Wait, Call(Held)] ; "a_resync_draws_a_pending_call_once")]
 #[test_case(Feed::Blind, &[Type, Wait, Wait, PhoneRewind(0), HearAll] ; "a_session_emptied_in_a_gap_leaves_disk")]
 #[test_case(Feed::Blind, &[TypeCompact, Run(8), PhoneRemove(0), PhonePrompt] ; "a_resync_into_a_run_tells_no_drain")]
 #[test_case(Feed::Blind, &[Type, Cancel, Wait, Wait, Type, PhoneCancelRun, Type, New] ; "a_session_left_unheard_keeps_its_queue")]
 #[test_case(Feed::Forgets, &[PhonePrompt, Wait, HearAll, Type, PhoneCancelRun, Type, Say, Type, Cancel] ; "a_resync_brings_no_cut_run_back")]
-#[test_case(Feed::Forgets, &[PhonePrompt, Wait, Wait, PhoneRewind(0), CallInBackground] ; "a_call_that_ended_and_was_cut_unheard_is_over")]
+#[test_case(Feed::Forgets, &[PhonePrompt, Wait, Wait, PhoneRewind(0), Call(Moved)] ; "a_call_that_ended_and_was_cut_unheard_is_over")]
 #[test_case(Feed::Forgets, &[Type, TypeInPlanMode, TypeCompact, Wait, Wait, Remove(0), Pass, Fail, Rewind(0)] ; "a_resync_ahead_of_a_prompt_settles_no_rewind")]
 #[test_case(Feed::Forgets, &[PhonePrompt, RunAll, Wait, HearAll, Rewind(0), RunAll, Type, Wait, Wait, Type, PhoneRewind(0), PhoneRewind(0), HearAll, RunAll, Rewind(0)] ; "a_rewind_is_not_settled_by_the_one_before")]
-#[test_case(Feed::Forgets, &[Type, Wait, Wait, Call, Cancel, Run(1), Run(10), PhonePrompt] ; "a_prompt_handed_over_in_a_gap_gets_its_bubble")]
+#[test_case(Feed::Forgets, &[Type, Wait, Wait, Call(Held), Cancel, Run(1), Run(10), PhonePrompt] ; "a_prompt_handed_over_in_a_gap_gets_its_bubble")]
 #[test_case(Feed::Forgets, &[PhoneCancelAll, Type, TypeInPlanMode, HearAll, Run(3), TypeInPlanMode, HearAll, PhonePrompt, Run(5), Remove(1)] ; "a_prompt_dropped_unheard_and_removed_is_let_go")]
 #[test_case(Feed::Forgets, &[PhonePrompt, TypeCompact, Run(9), TypeInPlanMode, Type, Run(7), PhoneCancelRun, HearAll, Type, Wait, Cancel] ; "esc_spares_a_prompt_given_up_for_lost")]
 #[test_case(Feed::Forgets, &[Type, Wait, RunAll, PhonePrompt, PhoneRemove(0), Cancel, HearAll, Say, Run(8), PhoneRewind(0), Run(7), Rewind(0)] ; "a_cut_behind_a_settled_rewind_shows")]
 fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
-    for tail in [0, TAIL] {
-        if let Err(why) = play(feed, tail, steps) {
-            panic!("with a tail of {tail}: {why}\n{}", traced());
+    replay(feed, steps);
+}
+
+/// The same for what the host's recorder stores. First what the test found wrong, then
+/// what the two may differ in, see [`shadow`].
+#[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Rewind(0), PhoneCompact] ; "a_rewind_keeps_the_spend_of_a_subagent")]
+#[test_case(Feed::Kept, &[TypeInPlanMode, Type, Wait, Reload] ; "a_tab_says_that_its_plan_file_is_gone")]
+#[test_case(Feed::Blind, &[Type, Run(3), New, Load(0)] ; "a_session_left_as_a_run_took_a_prompt_runs_it_once")]
+#[test_case(Feed::Kept, &[Type, Cancel, Rest, PickThinking(0)] ; "a_pick_of_the_level_in_use_is_stored")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Finish, Rest, EndWork(0), Rest] ; "a_wake_is_no_prompt_to_send_again")]
+#[test_case(Feed::Kept, &[PhonePrompt, Wait, TypeInPlanMode, Type, New, Load(0), New, Load(1), Type, New] ; "a_session_loaded_twice_keeps_what_was_typed_last")]
+#[test_case(Feed::Forgets, &[Type, Wait, Wait, Call(MovedTask), HearAll, Run(2), Rewind(0), Run(6), EndWork(0)] ; "the_result_of_a_call_cut_unheard_is_let_go")]
+#[test_case(Feed::Kept, &[Type, Reload] ; "a_reload_keeps_a_prompt_no_run_took")]
+#[test_case(Feed::Kept, &[Draft, Reload] ; "a_reload_keeps_the_draft_of_a_blank_tab")]
+#[test_case(Feed::Forgets, &[PhonePrompt, Wait, Wait, PhoneRewind(0), Call(Moved)] ; "a_call_that_came_and_went_within_a_frame")]
+#[test_case(Feed::Kept, &[Type, Wait, Wait, PhoneRewind(0), Type, PhoneRemove(0), RunAll] ; "a_title_that_came_and_went_within_a_frame")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), PhoneRewind(0), Rest] ; "a_receipt_another_client_cut")]
+#[test_case(Feed::Kept, &[Type, Rest, Rename, Call(MovedTask), RunAll, Crash(Some(1589)), PhoneRewind(0), Rest] ; "a_receipt_of_the_last_process_another_client_cut")]
+#[test_case(Feed::Drops, &[PhonePrompt, Rest, Finish, PhonePrompt, Rest, Call(MovedTask), PhoneRewind(1)] ; "a_cut_task_that_ends_later")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, PhoneRewind(0), PhonePrompt, RunAll, Wait, Call(Task)] ; "a_task_not_drawn_as_the_transcript_lost_turns")]
+#[test_case(Feed::Kept, &[Type, Rest, Rewind(0), Type, Wait, Wait, Call(Quick)] ; "a_call_that_ended_ahead_of_the_word_of_a_rewind")]
+#[test_case(Feed::Kept, &[Type, Rest, Rewind(0), RunAll, Type, Wait, New, Load(0)] ; "a_session_left_before_the_word_of_its_rewind")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Task), TypeCompact] ; "a_task_done_before_a_compaction")]
+#[test_case(Feed::Kept, &[Type, Wait, Wait, Call(Session), TypeCompact] ; "a_session_beside_the_chat_done_before_a_compaction")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, PhoneCompact, Call(Moved), Rest, Fail, Rest, Finish, EndWork(0)] ; "a_call_that_ends_just_before_a_compaction")]
+#[test_case(Feed::Kept, &[Type, RunAll, Wait, Call(Quick), PhoneCancelRun, TypeCompact, RunAll, Wait, Finish] ; "a_call_that_came_and_was_summed_up_within_a_frame")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(MovedTask), Wait, Cancel] ; "a_task_that_spent_before_the_tab_drew_it")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Batch), Run(10), HearAll, Cancel] ; "a_nested_task_not_drawn_as_esc_cut_its_run")]
+#[test_case(Feed::Kept, &[HearAll, PhonePrompt, Wait, Hear, Wait, Call(Task), Hear, Hear, Wait, Cancel, Say] ; "a_task_of_another_clients_run_that_esc_cut")]
+#[test_case(Feed::Kept, &[Type, RunAll, Wait, Call(Task), Rest, Cancel, ForgetTask(0)] ; "a_task_deleted_as_it_still_stops")]
+#[test_case(Feed::Kept, &[PhonePrompt, PhoneCompact, Rest, Call(Task), Rest, Cancel, Type] ; "a_task_esc_cut_whose_call_a_compaction_keeps")]
+#[test_case(Feed::Kept, &[Type, Rest, Type, Rewind(0), RunAll, Wait, Call(Batch), Rest, ForgetTask(0)] ; "a_deleted_task_only_an_archive_has")]
+#[test_case(Feed::Kept, &[TypeInPlanMode, Rest, Finish, PhoneRewind(0), Run(6), HearAll] ; "a_reply_that_lands_as_a_rewind_is_on_its_way")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Task), Run(3), PhoneCancelRun, Run(5), Run(9), HearAll, New, Type] ; "a_task_not_drawn_as_the_tab_left")]
+#[test_case(Feed::Kept, &[Type, Type, Type, Rest, PhonePrompt, Call(Task), Crash(None), Wait, Wait, PhoneRewind(1)] ; "a_rewind_behind_a_task_a_crash_cut_off")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Batch), TypeCompact, Type, Rest, Type, Type, PhoneCancelRun, Rest, Finish, Rest, EndWork(0), Call(Quick), Type, Rest, Rewind(0)] ; "a_moved_call_a_summary_and_a_rewind_took")]
+#[test_case(Feed::Kept, &[Type, PhoneCancelAll, Wait, Type, RunAll, Wait, Call(Task), Wait, Cancel] ; "a_task_of_an_unheard_run_that_esc_cut")]
+#[test_case(Feed::Drops, &[Type, Crash(None), TypeInPlanMode, TypeCompact, Run(3), PhoneCancelRun, HearAll, Wait, New] ; "a_mode_whose_ack_overtook_its_news")]
+#[test_case(Feed::Blind, &[Type, Rest, Call(Session), Run(7), EndWork(0), Type] ; "a_session_beside_the_chat_first_seen_in_a_fold")]
+#[test_case(Feed::Forgets, &[Type, Wait, Wait, Call(Task), Rest] ; "a_fold_lacks_the_last_spend_of_a_task")]
+#[test_case(Feed::Kept, &[Type, RunAll, Cancel, Run(1), Reload] ; "a_turn_the_reload_cuts_is_billed")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Run(6), HearAll, Reload] ; "a_reload_ahead_of_the_bill")]
+#[test_case(Feed::Kept, &[Type, Cancel, Rest, Type, Type, Run(1), Rewind(0), New] ; "a_session_left_with_two_prompts_in_a_rewind")]
+#[test_case(Feed::Blind, &[Type, Run(3), Reload] ; "a_reload_as_a_run_took_a_prompt")]
+#[test_case(Feed::Kept, &[TypeCompact, RunAll, Type, Run(7), Remove(0), Reload] ; "a_reload_as_a_run_took_a_prompt_the_user_removed")]
+#[test_case(Feed::Drops, &[PhoneDraft, PhoneCancelAll, Type, Type, Run(5), New, Type] ; "a_session_left_before_a_client_dropped_its_prompt")]
+#[test_case(Feed::Forgets, &[Type, Rest, Type, Call(Quick), PhonePrompt, PhoneCancelAll, PhoneRewind(0), Reload] ; "a_reload_before_a_client_cut_what_waited")]
+#[test_case(Feed::Blind, &[New, Rest, Type, Type, PhoneCancelItem(0), Rest, Cancel, New] ; "a_prompt_a_client_dropped_unheard_and_esc_cut")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Session), Rest, EndWork(0), PhoneRewind(0), Type, RunAll] ; "a_session_beside_the_chat_done_before_a_rewind")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Cancel, EndWork(0), Wait, HearAll, New] ; "an_answer_a_run_took_as_the_tab_left")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, New, Say, Load(0), New] ; "a_session_only_loaded_keeps_its_file")]
+#[test_case(Feed::Kept, &[Type, Wait, TypeInPlanMode, Crash(None), New] ; "a_new_plan_file_is_no_reason_to_write")]
+#[test_case(Feed::Kept, &[PhoneSteer, Wait, RunAll, ShowPlan, BlockDisk, Say, Reload, Run(11), ShowPlan, New] ; "a_plan_shown_again_is_no_reason_to_write")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Task), Crash(None)] ; "a_task_a_crash_cut_off")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Task), Type, Crash(None), Crash(None)] ; "a_crash_before_a_restored_prompt_ran")]
+#[test_case(Feed::Kept, &[PhonePrompt, Wait, Wait, Call(Held), Crash(None), Crash(None)] ; "a_crash_right_after_a_crash")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Held), Crash(None), PhoneCompact] ; "a_compaction_right_after_a_crash")]
+#[test_case(Feed::Kept, &[BlockDisk, PhonePrompt, Rest, New, UnblockDisk, Reload] ; "a_session_left_as_the_disk_failed")]
+fn the_host_keeps_what_the_tab_does(feed: Feed, steps: &[Step]) {
+    replay(feed, steps);
+}
+
+/// The stored draft must be back in the input by the first pass over a session, or the
+/// host stores an empty one over it. A resume, a fork and a load into a tab of its own
+/// open as the first three do, and the last one is a load into a blank tab.
+#[test_case(&[Type, Rest, Finish, Rest, Draft, Reload], false ; "a_reload")]
+#[test_case(&[Draft, Reload], false ; "a_reload_without_a_message")]
+#[test_case(&[Type, Rest, Finish, Rest, Draft, Rest, Crash(None)], false ; "the_next_process")]
+#[test_case(&[], true ; "a_load")]
+fn a_tab_opens_with_the_stored_draft_in_the_input(steps: &[Step], is_loaded: bool) {
+    let checked = play_until(Feed::Kept, SOME_TAILS[0], steps, async |mut world| {
+        let draft = DRAFT_KEY.to_string();
+        if is_loaded {
+            let mut open = OpenSession::fresh(&test_model().spec(), CWD, &world.disk.storage);
+            open.session.meta.input_draft = Some(draft.clone());
+            world.take_over(open).await;
         }
-    }
+        world.take(Rest).await?;
+        let drafts = world.phone.drafts().await;
+        ensure(
+            !drafts.is_empty() && drafts.iter().all(|it| *it == draft),
+            || format!("the host was told the drafts {drafts:?}"),
+        )
+    });
+    assert_eq!(checked, Ok(()), "{}", traced());
 }

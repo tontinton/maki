@@ -384,6 +384,9 @@ fn attach_session(
     // synchronously, before any handle escapes: a checkpoint adopting the
     // empty one would wipe a resumed conversation from disk.
     let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
+    let has_plan = stored
+        .as_ref()
+        .is_some_and(|stored| stored.meta.plan_path.is_some());
     publish_live_history(id.id(), &mirror);
     let mailbox = SessionMailbox::register(id.id());
     let (teardown, stop) = CancelToken::new();
@@ -418,6 +421,9 @@ fn attach_session(
     });
     let session = Arc::new(session);
     let (queue, queue_feed, posted) = shared_queue::queue(Some((Arc::clone(&session), config)));
+    if has_plan {
+        queue.starts_from_stored();
+    }
     let facts = HostFacts::new(
         mailbox.clone(),
         queue_feed.steering(),

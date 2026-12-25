@@ -689,7 +689,6 @@ impl SpawnCtx {
         );
         app.trust = self.trust.clone();
         let history = app.state.session.messages().to_vec();
-        let restored = !history.is_empty();
         let session = TabSession::open(
             TabStart::of(&app),
             resumed(&app, history),
@@ -702,7 +701,7 @@ impl SpawnCtx {
             },
         );
         session.apply_to_app(&mut app);
-        if restored {
+        if app.has_something_to_restore() {
             app.restore_resumed_session();
         }
         SessionTab::new(app, session)

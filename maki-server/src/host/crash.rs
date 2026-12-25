@@ -42,34 +42,22 @@
 //! reload hands the session over in memory, and what its disk never got of it is
 //! in the file once somebody opened and closed it.
 
-use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::env;
 use std::fs;
 use std::future::ready;
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::iter;
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
+use maki_agent::SessionMailbox;
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
-use maki_agent::tools::{
-    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    Tool, ToolContext, ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
-};
-use maki_agent::{
-    AgentEvent, BackgroundNotice, CancelToken, Envelope, EventSender, MovedTrigger, RunLedger,
-    SessionControl, SessionMailbox, SubagentInfo, TaskEnd, TaskHome, TextOutput, ToolDoneEvent,
-    ToolOutput, TurnCompleteEvent,
-};
+use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_config::ModelPolicy;
 use maki_protocol::{
     ApiError, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
@@ -91,13 +79,12 @@ use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
-use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::runtime::Builder;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{Notify, oneshot};
 use tokio::task::yield_now;
 use tokio::time::{Instant, sleep};
 
@@ -111,10 +98,14 @@ use super::{
     session_ref,
 };
 use crate::persist::{GAP, Keep, Recorder, Taken};
+use crate::testing::sessions::{
+    self, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call, check_receipts,
+    copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick, settles, state_dir,
+    state_of, stop_work, tear, trace, traced,
+};
 use crate::testing::{ScriptedProvider, ScriptedStack};
 
-/// How many random sessions a run tries, and from which seed. A run that raises
-/// the count without a seed draws a new one.
+/// How many random sessions a run tries, and from which seed, see [`Hunt`].
 const CASES_VAR: &str = "MAKI_CRASH_CASES";
 const SEED_VAR: &str = "MAKI_CRASH_SEED";
 /// Set to print each step and what the host tells. A failure prints the last of
@@ -124,10 +115,7 @@ const CASES: u32 = 150;
 const SEED: u64 = 7;
 const MAX_STEPS: usize = 40;
 const MAX_SHRINKS: u32 = 3_000;
-const MAX_LINES: usize = 200;
-const MAX_LINE: usize = 300;
 
-const RAM_DISK: &str = "/dev/shm";
 const PICKS: Range<u8> = 0..6;
 const TASK_TURNS: Range<u8> = 1..40;
 /// The tokens a compaction keeps as they are. A message has one or a few.
@@ -142,16 +130,8 @@ const A_TICK: Duration = Duration::from_millis(2);
 const A_WHILE: Duration = Duration::from_secs(5);
 const MAX_ROUNDS: usize = 200;
 
-const WORK: &str = "work";
-const KIND: &str = "kind";
-const INNER: &str = "i";
-const SESSION: &str = "s";
-const RECEIPT: &str = "moved to the background";
-const STOPPED: &str = "stopped";
 const REFUSED: &str = "the model refused";
 const TITLE: &str = "title-";
-const HELPER_MODEL: &str = "helper-model";
-const COST: f64 = 0.5;
 /// USD per million tokens: a token costs 1/1024, so no sum of bills is rounded.
 const PRICE: f64 = 976.5625;
 const UNWRITTEN: &str = "a session with an answer has no file";
@@ -164,20 +144,6 @@ enum Reply {
     Piece,
     Calls(Vec<Kind>),
     Refuse,
-}
-
-/// What a call does. All but `Quick` work until a step ends them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
-    Quick,
-    Held,
-    Moved,
-    Task,
-    MovedTask,
-    /// Moves with two tasks nested in it, one of them done at once.
-    Batch,
-    /// Done at once, but the session its plugin opened beside the chat works on.
-    Session,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,53 +191,6 @@ enum Step {
     Reload,
     /// The process dies, with the last append cut there if it was not on disk.
     Crash(Option<u16>),
-}
-
-thread_local! {
-    static TRACE: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
-    /// The work of the calls in flight, oldest first.
-    static WORKING: RefCell<Vec<oneshot::Sender<()>>> = const { RefCell::new(Vec::new()) };
-    /// What each subagent handed over last, by its call.
-    static HANDED: RefCell<HashMap<String, Vec<Message>>> = RefCell::default();
-    /// What each subagent at work bills to, by its call.
-    static BILLED: RefCell<HashMap<String, Arc<RunLedger>>> = RefCell::default();
-    /// Names every message, call and bill of a case, each once.
-    static NAMES: Cell<u64> = const { Cell::new(0) };
-}
-
-fn next_name() -> u64 {
-    NAMES.replace(NAMES.get() + 1)
-}
-
-fn trace(mut line: String) {
-    line.truncate(line.floor_char_boundary(MAX_LINE));
-    if env::var_os(TRACE_VAR).is_some() {
-        eprintln!("{line}");
-    }
-    TRACE.with_borrow_mut(|lines| {
-        if lines.len() == MAX_LINES {
-            lines.pop_front();
-        }
-        lines.push_back(line);
-    });
-}
-
-fn traced() -> String {
-    TRACE.with_borrow_mut(|lines| lines.make_contiguous().join("\n"))
-}
-
-fn pick(nth: u8, len: usize) -> Option<usize> {
-    usize::from(nth).checked_rem(len)
-}
-
-/// No two bills are alike, so a sum names what is in it.
-fn bill() -> TokenUsage {
-    TokenUsage {
-        input: 1 + next_name(),
-        output: 1,
-        cost: Some(COST),
-        ..TokenUsage::default()
-    }
 }
 
 /// A model that answers a request once a step says what.
@@ -342,10 +261,9 @@ impl Provider for Script {
                         (vec![ContentBlock::Text { text }], StopReason::EndTurn)
                     }
                     Reply::Calls(kinds) => {
-                        let calls = kinds.into_iter().map(|kind| {
-                            let input = json!({ KIND: format!("{kind:?}") });
-                            ContentBlock::tool_use(format!("c{}", next_name()), WORK, input)
-                        });
+                        let calls = kinds
+                            .into_iter()
+                            .map(|kind| call(format!("c{}", next_name()), kind));
                         (calls.collect(), StopReason::ToolUse)
                     }
                 };
@@ -378,262 +296,6 @@ impl Connector for Script {
     }
 }
 
-struct Work;
-
-struct WorkCall(Kind);
-
-impl Tool for Work {
-    fn name(&self) -> &str {
-        WORK
-    }
-
-    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
-        WORK.into()
-    }
-
-    fn schema(&self) -> Value {
-        json!({"type": "object", "properties": {KIND: {"type": "string"}}})
-    }
-
-    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        let named = input[KIND].as_str().unwrap_or_default();
-        let kinds = [
-            Kind::Held,
-            Kind::Moved,
-            Kind::Task,
-            Kind::MovedTask,
-            Kind::Batch,
-            Kind::Session,
-            Kind::Quick,
-        ];
-        let kind = kinds.into_iter().find(|kind| format!("{kind:?}") == named);
-        Ok(Box::new(WorkCall(kind.unwrap_or(Kind::Quick))))
-    }
-}
-
-impl ToolInvocation for WorkCall {
-    fn start_header(&self) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(WORK.into()))
-    }
-
-    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-        let id = ctx.tool_use_id.clone().unwrap_or_default();
-        let kind = self.0;
-        if kind == Kind::Quick {
-            return Box::pin(ready(ToolExecResult::from(Ok(output_of(&id)))));
-        }
-        if kind == Kind::Session {
-            let session = format!("{SESSION}{}", next_name());
-            let helper = Helper::open(ctx, &session, None, &CancelToken::none());
-            tokio::spawn(work(session, CancelToken::none(), Some(helper)));
-            return Box::pin(ready(ToolExecResult::from(Ok(output_of(&id)))));
-        }
-        let moves = matches!(kind, Kind::Moved | Kind::MovedTask | Kind::Batch);
-        let moving = moves.then(|| Moving::of(ctx)).flatten();
-        let cancel = match &moving {
-            Some(moving) => moving.cancel.clone(),
-            None => ctx.cancel.clone(),
-        };
-        let nested = || {
-            let task = format!("{SESSION}{}", next_name());
-            Helper::open(ctx, &task, Some(&id), &cancel)
-        };
-        let subagent = match kind {
-            Kind::Task | Kind::MovedTask => Some(Helper::open(ctx, &id, None, &cancel)),
-            Kind::Batch => {
-                nested().close();
-                Some(nested())
-            }
-            _ => None,
-        };
-        let work = work(id, cancel, subagent);
-        Box::pin(async move {
-            match moving {
-                Some(moving) => moving.land(work),
-                None => work.await,
-            }
-        })
-    }
-}
-
-fn output_of(id: &str) -> ToolOutput {
-    ToolOutput::Plain(TextOutput {
-        state: Some(state_of(id)),
-        ..format!("out of {id}").into()
-    })
-}
-
-fn state_of(id: &str) -> Value {
-    json!({ "call": id })
-}
-
-fn work(
-    id: String,
-    cancel: CancelToken,
-    helper: Option<Helper>,
-) -> BoxFuture<'static, ToolExecResult> {
-    let (done, ended) = oneshot::channel();
-    WORKING.with_borrow_mut(|working| working.push(done));
-    Box::pin(async move {
-        let result = match cancel.race(ended).await {
-            Ok(_) => Ok(output_of(&id)),
-            Err(_) => Err(STOPPED.to_owned()),
-        };
-        if let Some(helper) = helper {
-            helper.close();
-        }
-        ToolExecResult::from(result)
-    })
-}
-
-/// A subagent as the plugin that opens one speaks for it: it commits a prompt,
-/// makes a call, bills a turn, and hands its transcript over at its end.
-struct Helper {
-    info: SubagentInfo,
-    events: EventSender,
-    transcript: Vec<Message>,
-}
-
-impl Helper {
-    fn open(ctx: &ToolContext, id: &str, under: Option<&str>, cancel: &CancelToken) -> Self {
-        let inner = format!("{INNER}{}", next_name());
-        let calling = Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(inner.as_str(), WORK, json!({}))],
-            ..Message::default()
-        };
-        let helper = Self {
-            info: SubagentInfo {
-                parent_tool_use_id: id.to_owned(),
-                name: format!("t{id}"),
-                prompt: None,
-                model: Some(HELPER_MODEL.into()),
-                opts: None,
-                answer_tx: None,
-                control: Arc::new(SessionControl::new(cancel)),
-                parent_call: under.map(str::to_owned),
-                plugin: Some(Arc::from(WORK)),
-            },
-            events: ctx.event_tx.clone(),
-            transcript: vec![Message::user(format!("for {id}")), calling.clone()],
-        };
-        let usage = bill();
-        let ledger = RunLedger::child(&ctx.ledger);
-        ledger.add(usage, Some(COST), None);
-        BILLED.with_borrow_mut(|billed| billed.insert(id.to_owned(), ledger));
-        helper.say(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-            message: calling,
-            usage,
-            model: HELPER_MODEL.into(),
-            provider: Arc::from(WORK),
-            cost: Some(COST),
-            subsidised_list_cost: None,
-            context_size: None,
-            context_window: 0,
-            stop_reason: None,
-        })));
-        helper.say(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            tool: Arc::from(WORK),
-            output: Arc::new(output_of(&inner)),
-            id: inner,
-            is_error: false,
-            annotation: None,
-            written_path: None,
-            call: None,
-            backgrounded: false,
-        })));
-        helper
-    }
-
-    fn say(&self, event: AgentEvent) {
-        let _ = self.events.send_envelope(Envelope {
-            event,
-            subagent: Some(self.info.clone()),
-            run_id: self.events.run_id(),
-        });
-    }
-
-    fn close(self) {
-        let id = self.info.parent_tool_use_id.clone();
-        BILLED.with_borrow_mut(|billed| billed.remove(&id));
-        HANDED.with_borrow_mut(|handed| handed.insert(id.clone(), self.transcript.clone()));
-        let _ = self.events.send(AgentEvent::SubagentHistory {
-            tool_use_id: id,
-            messages: self.transcript.clone(),
-        });
-        self.say(AgentEvent::StreamClosed);
-    }
-}
-
-/// A call on its way to the background. No plugin host runs here, so it settles
-/// its receipt as that would.
-struct Moving {
-    id: String,
-    cancel: CancelToken,
-    trigger: MovedTrigger,
-    events: EventSender,
-    mailbox: SessionMailbox,
-}
-
-impl Moving {
-    fn of(ctx: &ToolContext) -> Option<Self> {
-        let call = ctx.call.as_ref()?;
-        let mailbox = ctx.mailbox.clone()?;
-        let id = call.id().to_owned();
-        let home = TaskHome {
-            chat: ctx.session_id.as_ref()?.id(),
-            id: id.clone(),
-            plugin: Arc::from(WORK),
-        };
-        let trigger = call.move_to(home).ok()?;
-        mailbox.track(&id);
-        Some(Self {
-            id,
-            cancel: call.cancel().clone(),
-            trigger,
-            events: ctx.event_tx.clone(),
-            mailbox,
-        })
-    }
-
-    fn land(self, work: BoxFuture<'static, ToolExecResult>) -> ToolExecResult {
-        let Self {
-            id,
-            cancel: _,
-            trigger,
-            events,
-            mailbox,
-        } = self;
-        let land = move |done: Option<ToolDoneEvent>| {
-            let end = match trigger.is_cancelled() {
-                true => TaskEnd::Cancelled,
-                false => TaskEnd::Finished,
-            };
-            events.try_send(AgentEvent::MovedCallEnded {
-                id: id.clone(),
-                end,
-                done: done.map(Box::new),
-            });
-            let notice = BackgroundNotice {
-                text: format!("done {id}"),
-                display: None,
-                // As for a plugin, a stop wakes nobody.
-                wake: end != TaskEnd::Cancelled,
-                end,
-                markdown: false,
-            };
-            mailbox.settle(&id, Some(notice));
-        };
-        ToolExecResult {
-            moved: Some(MovedCall {
-                result: Box::pin(work.map(Some)),
-                land: Box::new(land),
-            }),
-            ..ToolExecResult::from(Ok(ToolOutput::Plain(RECEIPT.into())))
-        }
-    }
-}
-
 type Spent = HashMap<String, StoredTokenUsage>;
 
 /// A subagent as far as it was told.
@@ -652,67 +314,6 @@ struct Told {
 impl Told {
     fn owner<'a>(&'a self, id: &'a String) -> &'a String {
         self.under.as_ref().unwrap_or(id)
-    }
-}
-
-/// What the file of a session and its archive hold between them, by the names of
-/// the messages, the calls and the subagents.
-#[derive(Default)]
-struct Held {
-    messages: HashSet<String>,
-    outputs: HashSet<String>,
-    transcripts: HashSet<String>,
-    subagents: HashSet<String>,
-}
-
-impl Held {
-    fn of(loaded: &StoredSession, dir: &StateDir) -> Result<Self, String> {
-        let mut held = Self::default();
-        held.add(loaded);
-        for window in StoredSession::archive_windows(loaded.id, dir) {
-            let archived = StoredSession::archive(loaded.id, window.seq, dir);
-            let archived = archived.map_err(|e| format!("an archive does not load: {e}"))?;
-            held.add(&archived.ok_or("an archive is gone")?);
-        }
-        Ok(held)
-    }
-
-    fn add(&mut self, session: &StoredSession) {
-        let messages = session.messages().iter();
-        self.messages
-            .extend(messages.filter_map(|m| m.message_id.clone()));
-        self.outputs.extend(session.tool_outputs().keys().cloned());
-        self.transcripts
-            .extend(session.subagent_messages().keys().cloned());
-        let subagents = session.subagents().iter();
-        self.subagents
-            .extend(subagents.map(|kept| kept.tool_use_id.clone()));
-    }
-
-    /// All but the messages.
-    fn state(&mut self) -> [&mut HashSet<String>; 3] {
-        [
-            &mut self.outputs,
-            &mut self.transcripts,
-            &mut self.subagents,
-        ]
-    }
-
-    /// Whether all of `flushed` is there.
-    fn check(&self, flushed: &Self) -> Checked {
-        let parts = [
-            ("message", &self.messages, &flushed.messages),
-            ("output", &self.outputs, &flushed.outputs),
-            ("transcript", &self.transcripts, &flushed.transcripts),
-            ("subagent", &self.subagents, &flushed.subagents),
-        ];
-        for (what, held, flushed) in parts {
-            let gone = flushed.difference(held).next();
-            ensure(gone.is_none(), || {
-                format!("the {what} {gone:?} was flushed and is gone")
-            })?;
-        }
-        Ok(())
     }
 }
 
@@ -877,8 +478,6 @@ struct World {
     graves: Vec<TempDir>,
 }
 
-type Checked = Result<(), String>;
-
 /// Since the client holds wakes. The host may have handed a run to the agent just
 /// before, unless another one was open.
 struct Holding {
@@ -1037,13 +636,6 @@ fn storage(state: &TempDir) -> StateDir {
     StateDir::from_path(state.path().to_path_buf())
 }
 
-/// In memory where that works, since a case writes the disk through many times.
-fn state_dir() -> TempDir {
-    TempDir::new_in(RAM_DISK)
-        .or_else(|_| TempDir::new())
-        .unwrap()
-}
-
 /// The prompts of `messages`, a steered one unwrapped.
 fn prompts_in(messages: &[Message]) -> Vec<String> {
     let texts = messages.iter().filter_map(Message::user_text);
@@ -1061,10 +653,6 @@ fn is_prompt(word: &str) -> bool {
 
 fn total(spent: &Spent) -> u64 {
     spent.values().map(|usage| usage.input).sum()
-}
-
-fn ensure(holds: bool, why: impl FnOnce() -> String) -> Checked {
-    if holds { Ok(()) } else { Err(why()) }
 }
 
 impl World {
@@ -1259,7 +847,7 @@ impl World {
                 task.has_ended = ended.is_some();
                 if task.has_ended {
                     let calls = |said: &Vec<Message>| said.iter().flat_map(tool_use_ids).collect();
-                    let handed = HANDED.with_borrow(|handed| handed.get(id).map(calls));
+                    let handed = sessions::handed(id).as_ref().map(calls);
                     task.calls = handed.unwrap_or_default();
                 }
             }
@@ -1515,14 +1103,13 @@ impl World {
         }
     }
 
-    /// A folder where a rewrite puts its temp file.
     fn block(&mut self, blocked: bool) {
-        let blocker = self.log().with_extension("jsonl.tmp");
+        let log = self.log();
         if blocked && !self.blocked {
-            self.blocked = fs::create_dir(&blocker).is_ok();
+            self.blocked = sessions::block(&log);
             self.was_blocked |= self.blocked;
         } else if !blocked && self.blocked {
-            fs::remove_dir(&blocker).unwrap();
+            sessions::unblock(&log);
             self.blocked = false;
         }
     }
@@ -1641,7 +1228,7 @@ impl World {
         self.check_state(&loaded, torn)?;
         self.check_flushed(&loaded, &held)?;
         self.check_listed(&loaded, &dir)?;
-        self.check_receipts(&loaded)?;
+        check_receipts(&loaded)?;
         if self.keep == Keep::Tab {
             self.check_queue(&loaded, at)?;
         }
@@ -1685,11 +1272,9 @@ impl World {
             })?;
         }
         for (id, transcript) in loaded.subagent_messages() {
-            let is_handed = HANDED.with_borrow(|handed| {
-                handed.get(id).is_some_and(|handed| match torn {
-                    true => handed.starts_with(transcript),
-                    false => handed == &**transcript,
-                })
+            let is_handed = sessions::handed(id).is_some_and(|handed| match torn {
+                true => handed.starts_with(transcript),
+                false => handed == **transcript,
             });
             ensure(is_handed, || format!("the transcript of {id} is another"))?;
         }
@@ -1748,23 +1333,6 @@ impl World {
             .map_err(|why| format!("{why}, and no archive has it"))
     }
 
-    /// Every receipt is answered or owed, never both and never twice.
-    fn check_receipts(&self, loaded: &StoredSession) -> Checked {
-        let owed = &loaded.meta.pending_background;
-        let mut answered = HashSet::new();
-        for id in loaded.messages().iter().filter_map(settles) {
-            ensure(answered.insert(id), || format!("{id} is answered twice"))?;
-            ensure(!owed.contains(id), || {
-                format!("{id} is answered and still owed")
-            })?;
-        }
-        let mut receipts = loaded.messages().iter().flat_map(|m| &m.receipts);
-        let forgotten = receipts.find(|id| !answered.contains(id) && !owed.contains(id));
-        ensure(forgotten.is_none(), || {
-            format!("nobody will answer {forgotten:?}")
-        })
-    }
-
     /// `at` is the transcript the file holds. A prompt it never landed waits.
     fn check_queue(&self, loaded: &StoredSession, at: usize) -> Checked {
         let landed: HashSet<String> = self.past.transcripts[..=at]
@@ -1813,7 +1381,7 @@ impl World {
                 && !self.is_due()
                 && self.view.queue.is_empty()
                 && self.view.background.is_empty()
-                && WORKING.with_borrow(Vec::is_empty)
+                && !is_working()
             {
                 return;
             }
@@ -1912,17 +1480,12 @@ impl World {
     /// it did not say: the last turn of each subagent still at work, which is
     /// cut once nobody listens any more.
     async fn close(&mut self) -> Vec<TokenUsage> {
-        let mut unheard = Vec::new();
-        for ledger in BILLED.take().into_values() {
-            let usage = bill();
-            ledger.add(usage, Some(COST), None);
-            unheard.push(usage);
-        }
+        let unheard = bill_untold();
         let _ = self.host.close(self.session.clone()).await;
         while let Some(told) = self.subscription.events.next().await {
             self.hear(&told);
         }
-        WORKING.take();
+        stop_work();
         self.until_gone().await;
         unheard
     }
@@ -2038,7 +1601,7 @@ impl World {
         if let Ok(stored) = StoredSession::read_only(self.id(), &storage(&self.state)) {
             let mut spent = self.past.spent.last().cloned().unwrap_or_default();
             for usage in unheard {
-                *spent.entry(stored.model.clone()).or_default() += usage.billed(Some(COST));
+                *spent.entry(stored.model.clone()).or_default() += usage.billed(usage.cost);
             }
             self.past.spent.push(spent);
         }
@@ -2104,8 +1667,7 @@ impl World {
                 let told = loaded.messages().iter().filter_map(settles);
                 self.past.told.extend(told.cloned());
                 for (id, transcript) in loaded.subagent_messages() {
-                    let kept = transcript.to_vec();
-                    HANDED.with_borrow_mut(|handed| handed.insert(id.clone(), kept));
+                    sessions::hand(id.clone(), transcript.to_vec());
                 }
                 loaded.meta.queued_messages.clone()
             }
@@ -2217,34 +1779,11 @@ fn has_subagent(session: &StoredSession, id: &str) -> bool {
         .any(|kept| kept.tool_use_id == *id)
 }
 
-fn settles(message: &Message) -> Option<&String> {
-    Some(&message.settles()?.task)
-}
-
 fn queued_text(work: &QueuedWork) -> Option<String> {
     match work {
         QueuedWork::Prompt { input, .. } => Some(input.text.clone()),
         _ => None,
     }
-}
-
-fn outline(messages: &[Message]) -> Vec<String> {
-    let said = messages.iter().map(|message| {
-        let calls = tool_use_ids(message).join(" ");
-        let text = message.first_text_content().unwrap_or_default();
-        format!("{:?} {text}{calls}", message.role)
-    });
-    said.collect()
-}
-
-fn end_work(nth: u8) -> bool {
-    WORKING.with_borrow_mut(|working| {
-        working.retain(|done| !done.is_closed());
-        let Some(at) = pick(nth, working.len()) else {
-            return false;
-        };
-        working.remove(at).send(()).is_ok()
-    })
 }
 
 async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
@@ -2266,70 +1805,9 @@ async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
     host.subscribe(request).await.unwrap()
 }
 
-fn log_in(state: &Path, id: MakiId) -> PathBuf {
-    state.join(SESSIONS_DIR).join(format!("{id}.jsonl"))
-}
-
-/// What a disk holds as the power goes. A temp file or a folder in its place may
-/// come and go meanwhile.
-fn copy_dir(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).into_iter().flatten().flatten() {
-        let (path, copy) = (entry.path(), to.join(entry.file_name()));
-        if path.is_dir() {
-            if path.extension().is_none() {
-                copy_dir(&path, &copy);
-            }
-        } else {
-            let _ = fs::copy(&path, &copy);
-        }
-    }
-}
-
-/// Cuts the log inside its last append, unless that was `flushed`. Returns
-/// whether the log ends in the middle of one, which it also does when the copy
-/// came as it was written.
-fn tear(log: &Path, flushed: &[u8], cut: Option<u16>) -> bool {
-    let Ok(bytes) = fs::read(log) else {
-        return false;
-    };
-    let ends_of_writes: Vec<usize> = lines(&bytes)
-        .filter(|line| bytes[line.clone()].starts_with(br#"{"t":"meta""#))
-        .map(|line| line.end)
-        .collect();
-    let was_torn = ends_of_writes.last() != Some(&bytes.len());
-    let least = if bytes.starts_with(flushed) {
-        flushed.len()
-    } else {
-        0
-    };
-    let before_last = ends_of_writes.iter().rev().nth(1).copied();
-    match (cut, before_last) {
-        (Some(cut), Some(start)) if !was_torn && start >= least => {
-            let at = start + usize::from(cut) % (bytes.len() - start);
-            fs::write(log, &bytes[..at]).unwrap();
-            at != start
-        }
-        _ => was_torn,
-    }
-}
-
-/// Each whole line with its end.
-fn lines(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> {
-    let mut start = 0;
-    iter::from_fn(move || {
-        let end = start + bytes[start..].iter().position(|&byte| byte == b'\n')? + 1;
-        Some(mem::replace(&mut start, end)..end)
-    })
-}
-
 /// Plays `steps`, then lets the session come to rest, close and open again.
 fn play(keep: Keep, wakes: bool, tail: u32, steps: &[Step]) -> Checked {
-    TRACE.take();
-    WORKING.take();
-    HANDED.take();
-    BILLED.take();
-    NAMES.set(0);
+    sessions::restart(TRACE_VAR);
     let runtime = Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -2354,19 +1832,10 @@ fn play(keep: Keep, wakes: bool, tail: u32, steps: &[Step]) -> Checked {
 }
 
 fn any_reply() -> impl Strategy<Value = Reply> {
-    let kind = prop_oneof![
-        4 => Just(Kind::Quick),
-        2 => Just(Kind::Held),
-        2 => Just(Kind::Moved),
-        2 => Just(Kind::Task),
-        2 => Just(Kind::MovedTask),
-        2 => Just(Kind::Batch),
-        1 => Just(Kind::Session),
-    ];
     prop_oneof![
         4 => Just(Reply::Text),
         1 => Just(Reply::Piece),
-        6 => vec(kind, 1..4).prop_map(Reply::Calls),
+        6 => vec(Kind::any(), 1..4).prop_map(Reply::Calls),
         1 => Just(Reply::Refuse),
     ]
 }
@@ -2412,44 +1881,23 @@ fn any_tail() -> impl Strategy<Value = u32> {
     prop_oneof![Just(0), TAILS]
 }
 
-fn number_from<T: FromStr>(var: &str) -> Option<T> {
-    env::var(var).ok()?.parse().ok()
-}
-
 #[test]
 fn a_crash_loses_nothing_that_was_flushed() {
-    let cases = number_from(CASES_VAR);
-    let drawn = cases.map_or(SEED, |_: u32| RandomState::new().build_hasher().finish());
-    let seed = number_from(SEED_VAR).unwrap_or(drawn);
-    let mut runner = TestRunner::new(Config {
-        cases: cases.unwrap_or(CASES),
-        max_shrink_iters: MAX_SHRINKS,
-        failure_persistence: None,
-        rng_seed: RngSeed::Fixed(seed),
-        ..Config::default()
-    });
+    let hunt = Hunt {
+        cases_var: CASES_VAR,
+        seed_var: SEED_VAR,
+        cases: CASES,
+        seed: SEED,
+        max_shrinks: MAX_SHRINKS,
+    };
     let steps = vec(any_step(), 1..=MAX_STEPS);
-    // The writer runs free, so a failure may not replay. This is its own trace.
-    let failed = RefCell::default();
-    let outcome = runner.run(
+    hunt.run(
         &(any_keep(), any::<bool>(), any_tail(), steps),
+        |(keep, wakes, tail, steps)| play(*keep, *wakes, *tail, steps),
         |(keep, wakes, tail, steps)| {
-            play(keep, wakes, tail, &steps).map_err(|why| {
-                failed.replace(traced());
-                TestCaseError::fail(why)
-            })
+            format!("wakes {wakes}, a tail of {tail}\nKeep::{keep:?}, &{steps:?}")
         },
     );
-    match outcome {
-        Ok(()) => {}
-        Err(TestError::Fail(why, (keep, wakes, tail, steps))) => {
-            let trace = failed.into_inner();
-            panic!(
-                "{why}\nseed {seed}, replays with wakes {wakes} and a tail of {tail} as\nKeep::{keep:?}, &{steps:?}\n{trace}"
-            )
-        }
-        Err(TestError::Abort(why)) => panic!("{why}"),
-    }
 }
 
 /// What the test above found, shrunk.

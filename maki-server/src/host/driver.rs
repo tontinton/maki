@@ -1178,7 +1178,7 @@ impl Driver {
                 .map(|config| config.model.clone())
                 .unwrap_or_default(),
             turn: SessionTotals::default(),
-            totals: view.root.totals.clone(),
+            totals: self.projection.totals().clone(),
             context_size: Some(context_size),
             context_window: view.context.as_ref().map_or(0, |context| context.window),
             stop_reason: None,

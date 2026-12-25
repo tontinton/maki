@@ -1,86 +1,87 @@
 //! The tab, its host and a second client, and what each step does to them.
 
 use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::future::ready;
 use std::mem;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
 use crossterm::event::KeyCode;
 use futures::{FutureExt, StreamExt};
 use maki_agent::channel::try_recv;
-use maki_agent::permissions::PermissionManager;
-use maki_agent::session::Resumed;
 use maki_agent::tools::{ToolRegistry, ToolSource};
-use maki_agent::{
-    AgentConfig, AgentEvent, CompactTrigger, HostPrompt, McpConfigErrors, McpSnapshotReader,
-    SharedMessages, ToolOutputLines,
-};
-use maki_config::project::{self, TrustMode};
-use maki_config::{PermissionsConfig, SessionDefaults, UiConfig};
-use maki_lua::test_support::{RequestProbe, probed_event_handle};
-use maki_lua::{HintReader, InputRulesReader, KeymapReader, LuaCommandReader};
+use maki_agent::{AgentEvent, CompactTrigger, SharedMessages};
+use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
-    PlanFile, PromptInput, QueueItemId, RunId, RunRecord, SessionApi, SessionEvent, SessionId,
-    SessionView, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    PlanFile, PromptInput, QueueItemId, ResumePoint, RunId, RunRecord, Seq, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId,
 };
-use maki_providers::{AgentError, ContentBlock, Message, Role, Timeouts};
-use maki_server::{AttachedStack, AttachingHost};
-use maki_storage::StateDir;
-use maki_storage::id::{MakiId, SessionRef};
-use tempfile::TempDir;
-use tokio::sync::mpsc::unbounded_channel;
+use maki_providers::{AgentError, ContentBlock, Message, Role};
+use maki_server::AttachingHost;
+use maki_server::persist::GAP;
+use maki_server::testing::sessions::{
+    Checked, WORK, Work, end_work, ensure, next_name, pick, restart, trace, work_as_plugins_do,
+};
+use maki_storage::id::MakiId;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
 
 use super::Step::{
-    Call, CallInBackground, Cancel, Draft, EndWork, Fail, Finish, Hear, HearAll, New, Overload,
-    Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
-    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, Remove, Rewind, Run, RunAll, Say, Tap, Type,
-    TypeCompact, TypeInPlanMode, Wait,
+    BlockDisk, Call, Cancel, Cd, Crash, Draft, EndWork, Fail, Finish, ForgetTask, Hear, HearAll,
+    Load, New, Overload, Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact,
+    PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Reload,
+    Remove, Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact,
+    TypeInPlanMode, UnblockDisk, Wait,
 };
-use super::script::{PLUGIN, Probe, Script, TOOL, Work, end_work, forget_work};
-use super::{Feed, Step, outline, pick, trace};
-use crate::OpenSession;
+use super::disk::Disk;
+use super::overheard::{Ids, Overheard};
+use super::process::open_tab;
+use super::script::Script;
+use super::shadow::{Accepted, check_bill, check_file, check_opened, check_recorded, compare};
+use super::{Feed, Step, TRACE_VAR, outline};
 use crate::agent::shared_queue::mint_key;
-use crate::agent::{AgentDeps, HostUpdate, TabSession, TabStart, tui_subscriber};
-use crate::app::tests::enter_runtime;
+use crate::agent::{DRAFT_GAP, HostUpdate, tui_subscriber};
 use crate::app::{App, Mode, Msg, QueuedMessage, SubmitOutcome};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::{Action, DisplayRole, key, test_model};
 use crate::event_loop::{SessionStatus, SessionTab};
-use crate::storage_writer::StorageWriter;
+use crate::{AppSession, OpenSession};
 
-const CWD: &str = "/tmp";
+pub(super) const CWD: &str = "/tmp";
 const PHONE: &str = "phone";
-const NEW_COMMAND: &str = "/new!";
 const COMPACT_COMMAND: &str = "/compact";
-const DRAFT_KEY: char = 'd';
+const CD_COMMAND: &str = "/cd";
+pub(super) const DRAFT_KEY: char = 'd';
+const TITLE: &str = "title-";
+const PLAN: &str = "plan-";
+const LEVELS: [&str; 3] = ["off", "low", "high"];
 const PHONE_DRAFT: &str = "typed on the phone";
 const REFUSED: &str = "the model refused";
 const OVERLOADED: u16 = 529;
-const INPUT_HISTORY_SIZE: usize = 100;
-const NO_STATE_DIR: &str = "the test needs a state directory of its own";
 const PHONE_CUT_OFF: &str = "the host takes no second client";
 const NOT_JUST_TYPED: &str = "the phone sends the prompt it just typed";
-const STILL_THE_OLD_SESSION: &str = "/new opened no session";
 const DRAINED_WITH_PROMPTS: &str = "the tab heard the queue drained with prompts in it";
 const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
+const NOT_RECORDED: &str = "the host records nothing of the session";
+const NO_FOLDER: &str = "the test makes the folder it moves to";
 
 /// Longer than a frame, a retry's backoff and any wait of a session's end.
 /// The clock is paused, so it passes once nothing else is left to do.
 pub(super) const A_WHILE: Duration = Duration::from_secs(60);
-const A_TICK: Duration = Duration::from_millis(1);
+pub(super) const A_TICK: Duration = Duration::from_millis(1);
+
 /// How often the world may come to rest and find more to do.
 pub(super) const MAX_ROUNDS: usize = 200;
 
 /// Another client of the tab's session. It sends without waiting for the
 /// host's answer, so its commands interleave with the tab's.
 pub(super) struct Phone {
-    host: Arc<AttachingHost>,
+    pub(super) host: Arc<AttachingHost>,
     session: SessionId,
     subscription: Subscription,
     view: SessionView,
@@ -106,7 +107,7 @@ fn phone_request(session: &SessionId, rebind: Option<SubscriptionId>) -> Subscri
 }
 
 impl Phone {
-    async fn attach(host: &Arc<AttachingHost>, session: SessionId) -> Self {
+    pub(super) async fn attach(host: &Arc<AttachingHost>, session: SessionId) -> Self {
         let subscription = host
             .api()
             .subscribe(phone_request(&session, None))
@@ -162,23 +163,41 @@ impl Phone {
         self.stopping.push((fate, sent));
     }
 
+    /// What a client that attaches now is told of the session so far, from `resume` on.
+    async fn told(&self, resume: Option<ResumePoint>) -> Vec<Sequenced> {
+        let request = SubscribeRequest {
+            resume,
+            ..phone_request(&self.session, None)
+        };
+        let fresh = self.host.api().subscribe(request).await;
+        let fresh = fresh.expect(PHONE_CUT_OFF);
+        let is_news = |told: &Sequenced| ready(!matches!(told.event, SessionEvent::ReplayComplete));
+        let told = fresh.events.take_while(is_news).collect().await;
+        let _ = self.host.api().detach(&fresh.id).await;
+        told
+    }
+
     /// The session as a client that attaches now is told it.
     pub(super) async fn fold(&self) -> SessionView {
-        let mut fresh = self
-            .host
-            .api()
-            .subscribe(phone_request(&self.session, None))
-            .await
-            .expect(PHONE_CUT_OFF);
         let mut view = SessionView::default();
-        while let Some(told) = fresh.events.next().await {
-            if matches!(told.event, SessionEvent::ReplayComplete) {
-                break;
-            }
+        for told in self.told(None).await {
             view.apply(&told);
         }
-        let _ = self.host.api().detach(&fresh.id).await;
         view
+    }
+
+    /// Every draft the session had since its host opened it.
+    pub(super) async fn drafts(&self) -> Vec<String> {
+        let opened = ResumePoint {
+            epoch: self.subscription.epoch.clone(),
+            seq: Seq(0),
+        };
+        let told = self.told(Some(opened)).await.into_iter();
+        let drafts = told.filter_map(|told| match told.event {
+            SessionEvent::Draft { text, .. } => Some(text),
+            _ => None,
+        });
+        drafts.collect()
     }
 }
 
@@ -201,11 +220,13 @@ pub(super) struct Prompt {
     /// Every item it went out under. A rewind sends it again.
     pub(super) items: Vec<QueueItemId>,
     pub(super) fate: Option<Fate>,
+    /// Another client dropped it, whatever the user did since.
+    pub(super) was_dropped: bool,
     /// The tab said what became of it.
     pub(super) told: bool,
     /// It waited as the user asked for a rewind, so it goes out again if a run
     /// took it before the cut.
-    awaits_cut: bool,
+    pub(super) awaits_cut: bool,
 }
 
 /// What of the chat the test knows: the prompts, the words of the replies and
@@ -217,7 +238,7 @@ fn is_followed(word: &str) -> bool {
     word.starts_with(['p', 'q', 'r', 'c']) && word[1..].starts_with(|it: char| it.is_ascii_digit())
 }
 
-fn words_of(text: &str) -> impl Iterator<Item = String> {
+pub(super) fn words_of(text: &str) -> impl Iterator<Item = String> {
     text.split_whitespace()
         .filter(|word| is_followed(word))
         .map(str::to_owned)
@@ -260,7 +281,7 @@ pub(super) fn open_run(view: &SessionView) -> Option<&RunRecord> {
     view.root.runs.last().filter(|it| it.ended.is_none())
 }
 
-/// A session `/new` left.
+/// A session `/new` left, or a load.
 pub(super) struct Left {
     pub(super) id: MakiId,
     /// What the user sent there and nobody took back.
@@ -272,10 +293,18 @@ pub(super) struct Left {
     /// The other client, which hears it to its end, and what it has to hear of the
     /// plan file. `None` if its stream may drop.
     pub(super) heard: Option<(Phone, Option<PlanFile>)>,
+    /// See [`Accepted::kept_queued`].
+    pub(super) kept_queued: HashSet<String>,
+    /// The file of the recorder as the tab opened it, if nothing happened until it left.
+    pub(super) untouched: Option<Vec<u8>>,
 }
 
 pub(super) struct World {
-    feed: Feed,
+    pub(super) feed: Feed,
+    pub(super) tail: u32,
+    pub(super) disk: Disk,
+    /// Those of the processes that crashed, whose writers may still run.
+    pub(super) graves: Vec<Disk>,
     pub(super) tab: SessionTab,
     pub(super) script: Script,
     pub(super) phone: Phone,
@@ -322,92 +351,44 @@ pub(super) struct World {
     phone_drafts: bool,
     pub(super) failed: Option<String>,
     pub(super) left: Vec<Left>,
-    pub(super) writer: Arc<StorageWriter>,
-    pub(super) storage: StateDir,
-    pub(super) _state: TempDir,
+    pub(super) overheard: Overheard,
+    /// The calls that moved, as the tab was told.
+    moved: HashSet<String>,
+    /// The prompts of other clients.
+    foreign: HashSet<String>,
+    /// Those the user took back from a session he left.
+    pub(super) taken_back: HashSet<String>,
+    /// The file of the recorder as the tab opened the session.
+    pub(super) opened: Option<Vec<u8>>,
+    /// Another client changed the order of the queue.
+    is_reordered: bool,
 }
 
 impl World {
     pub(super) async fn new(feed: Feed, tail: u32) -> Self {
-        forget_work();
+        restart(TRACE_VAR);
+        work_as_plugins_do();
+        env::set_current_dir(CWD).expect(NO_FOLDER);
         let source = ToolSource {
-            plugin: Arc::from(PLUGIN),
+            plugin: Arc::from(WORK),
         };
-        let _ = ToolRegistry::global().register(Arc::new(Probe), source);
-        let state = TempDir::new().expect(NO_STATE_DIR);
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        // Writes to disk run elsewhere, so they neither hold up the clock nor
-        // take a turn between the tasks under test.
-        let writer = {
-            let _elsewhere = enter_runtime();
-            Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0))
-        };
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig {
-                yolo: true,
-                ..PermissionsConfig::default()
-            },
-            PathBuf::from(CWD),
-            project::resolve_noninteractive(CWD.as_ref(), TrustMode::Session).project_config,
-            Arc::default(),
-        ));
-        let stack = AttachedStack {
-            config: AgentConfig {
-                compaction_keep_recent: tail,
-                ..AgentConfig::default()
-            },
-            tool_output_lines: ToolOutputLines::default(),
-            permissions: Arc::clone(&permissions),
-            mcp: None,
-            timeouts: Timeouts::default(),
-            model_policy: Arc::default(),
-            host_prompt: HostPrompt::default(),
-        };
-        let host = Arc::new(AttachingHost::new(feed.params(storage.clone()), stack));
-        host.save_through(&writer);
+        let _ = ToolRegistry::global().register(Arc::new(Work), source);
+        let disk = Disk::new();
+        let host = disk.host(feed, tail);
         let script = Script::default();
-        let model = test_model();
-        let open = OpenSession::fresh(&model.spec(), CWD, &storage);
+        let open = OpenSession::fresh(&test_model().spec(), CWD, &disk.storage);
         let id = open.session.id;
-        let (handle, plugins) = probed_event_handle();
-        let mut app = App::new(
-            &model,
-            open,
-            storage.clone(),
-            Arc::new(ArcSwapOption::empty()),
-            Arc::default(),
-            McpSnapshotReader::empty(),
-            McpConfigErrors::new(PathBuf::new()),
-            LuaCommandReader::empty(),
-            KeymapReader::empty(),
-            HintReader::empty(),
-            InputRulesReader::empty(),
-            Arc::clone(&writer),
-            UiConfig::default(),
-            SessionDefaults::default(),
-            INPUT_HISTORY_SIZE,
-            permissions,
-            Arc::from([]),
-            handle.clone(),
-        );
-        let deps = AgentDeps {
-            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
-            host: Arc::clone(&host),
-            connector: Some(Arc::new(script.clone())),
-        };
-        let session = TabSession::open(
-            TabStart::of(&app),
-            Resumed::empty(SessionRef::from(id)),
-            handle,
-            deps,
-        );
-        session.stream.keep_deltas_from_the_tab();
-        session.apply_to_app(&mut app);
+        let (tab, plugins) = open_tab(&disk, &host, &script, open);
         let phone = Phone::attach(&host, SessionId(id.to_string())).await;
         sleep(A_TICK).await;
+        let mut overheard = Overheard::default();
+        overheard.took(0, &tab.app.state.session, None, None);
         Self {
             feed,
-            tab: SessionTab::new(app, session),
+            tail,
+            disk,
+            graves: Vec::new(),
+            tab,
             script,
             phone,
             plugins,
@@ -436,9 +417,12 @@ impl World {
             phone_drafts: false,
             failed: None,
             left: Vec::new(),
-            writer,
-            storage,
-            _state: state,
+            overheard,
+            moved: HashSet::new(),
+            foreign: HashSet::new(),
+            taken_back: HashSet::new(),
+            opened: None,
+            is_reordered: false,
         }
     }
 
@@ -446,14 +430,10 @@ impl World {
         self.typed += 1;
         let who = if by_tab { 'p' } else { 'q' };
         let text = format!("{who}{}", self.typed);
-        self.prompts.push(Prompt {
-            text: text.clone(),
-            by_tab,
-            items: Vec::new(),
-            fate: None,
-            told: false,
-            awaits_cut: false,
-        });
+        if !by_tab {
+            self.foreign.insert(text.clone());
+        }
+        self.prompts.push(Prompt::sent(text.clone(), by_tab));
         text
     }
 
@@ -468,7 +448,7 @@ impl World {
         }
     }
 
-    fn type_command(&mut self, command: &str) {
+    pub(super) fn type_command(&mut self, command: &str) {
         self.tab.app.input_box.set_input("");
         for typed in command.chars() {
             self.press(KeyCode::Char(typed));
@@ -487,6 +467,7 @@ impl World {
                 Action::SendMessage(input) => self.tab.send(*input),
                 Action::CancelAgent { run_id } => {
                     self.note_cancel();
+                    self.overheard.cut(run_id, self.tab.app.told());
                     self.tab.cancel(run_id);
                 }
                 Action::Rewind(cursor) => self.tab.app.send_rewind(cursor),
@@ -545,7 +526,7 @@ impl World {
             .extend(open_run(self.tab.app.told()).map(|open| open.run.clone()));
     }
 
-    pub(super) async fn take(&mut self, step: Step) {
+    pub(super) async fn take(&mut self, step: Step) -> Checked {
         match step {
             Type => self.type_prompt(),
             TypeInPlanMode => {
@@ -557,7 +538,7 @@ impl World {
             Remove(nth) => {
                 let queue = &mut self.tab.app.queue;
                 let Some(at) = pick(nth, queue.panel_len()) else {
-                    return;
+                    return Ok(());
                 };
                 let removed = self.tab.session.queue.panel_item(at);
                 queue.remove(at);
@@ -594,7 +575,34 @@ impl World {
                 let compact = Command::Compact { instructions: None };
                 self.phone_items.push(self.phone.send(compact));
             }
+            Load(nth) => self.load(nth).await?,
+            Reload => self.reload().await?,
+            Crash(cut) => self.crash(cut).await?,
+            BlockDisk => self.disk.block(self.tab.app.state.session.id),
+            UnblockDisk => self.disk.unblock(),
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
+            Rename => self.tab.app.set_title(format!("{TITLE}{}", next_name())),
+            Cd(nth) => {
+                let folder = self.disk.state.path().join(format!("folder-{nth}"));
+                fs::create_dir_all(&folder).expect(NO_FOLDER);
+                self.type_command(&format!("{CD_COMMAND} {}", folder.display()));
+            }
+            ShowPlan => self.show_plan(),
+            ForgetTask(nth) => {
+                let app = &mut self.tab.app;
+                let tasks: Vec<_> = app.task_states().map(|task| Arc::clone(task.id)).collect();
+                if let Some(at) = pick(nth, tasks.len()) {
+                    // The tab refuses one that still runs.
+                    if app.remove_task(&tasks[at]).is_ok() {
+                        self.overheard.deleted(&tasks[at]);
+                    }
+                }
+            }
+            PickThinking(nth) => {
+                let level = LEVELS[usize::from(nth) % LEVELS.len()];
+                let picked = self.tab.app.set_thinking(level);
+                ensure(picked.is_ok(), || format!("{picked:?}"))?;
+            }
             PhoneDraft => {
                 self.phone_drafts = true;
                 self.phone.send(Command::SetDraft {
@@ -613,7 +621,7 @@ impl World {
             }
             PhoneCancelItem(nth) => {
                 let Some(item) = self.phone_item(nth, true).await else {
-                    return;
+                    return Ok(());
                 };
                 self.stopped_items.insert(item.clone());
                 self.doom(&item, Fate::Dropped);
@@ -633,17 +641,18 @@ impl World {
             }
             PhoneRemove(nth) => {
                 let Some(item) = self.phone_item(nth, false).await else {
-                    return;
+                    return Ok(());
                 };
                 self.doom(&item, Fate::Dropped);
                 self.phone.send(Command::QueueRemove { item });
             }
             PhoneMove(nth) => {
                 let Some(item) = self.phone_item(nth, false).await else {
-                    return;
+                    return Ok(());
                 };
                 let first = self.phone.view.queue.first().map(|it| it.id.clone());
                 let before = first.filter(|first| *first != item);
+                self.is_reordered = true;
                 self.phone.send(Command::QueueMove { item, before });
             }
             PhoneRewind(nth) => {
@@ -658,13 +667,14 @@ impl World {
                     .map(|told| told.id.clone())
                     .collect();
                 let Some(at) = pick(nth, prompts.len()) else {
-                    return;
+                    return Ok(());
                 };
                 self.rewound = true;
                 let to = Cursor {
                     message: prompts[at].clone(),
                     side: CursorSide::Before,
                 };
+                self.overheard.rewind_asked();
                 self.phone.stop(Command::Rewind { to }, Fate::Rewound);
             }
             Say => {
@@ -673,15 +683,12 @@ impl World {
             Finish => {
                 self.script.end(None);
             }
-            Call => {
-                self.script.end(Some(Work::Held));
-            }
-            CallInBackground => {
-                self.script.end(Some(Work::Moved));
+            Call(kind) => {
+                self.script.end(Some(kind));
             }
             Fail => {
                 self.script.fail(AgentError::Tool {
-                    tool: TOOL.into(),
+                    tool: WORK.into(),
                     message: REFUSED.into(),
                 });
             }
@@ -719,7 +726,21 @@ impl World {
                 self.pass();
             }
             Pass => self.pass(),
+            Rest => self.rest().await?,
         }
+        Ok(())
+    }
+
+    /// The run in plan mode wrote its plan and is over, so the tab shows it, and the
+    /// user goes back to build mode.
+    fn show_plan(&mut self) {
+        let app = &mut self.tab.app;
+        app.set_mode(Mode::Plan);
+        if let Some(path) = app.state.plan.path() {
+            let _ = fs::write(path, format!("{PLAN}{}", next_name()));
+        }
+        app.on_queue_drained();
+        app.set_mode(Mode::Build);
     }
 
     /// What of the queue, or of the run it went to, another client picks.
@@ -744,10 +765,13 @@ impl World {
         let Some(entry) = rewind_entry(app.state.session.messages(), nth) else {
             return;
         };
+        let through = app.queue_run();
         let actions = app.rewind_to(entry);
         if actions.is_empty() {
             return;
         }
+        self.overheard.rewind_asked();
+        self.overheard.cut(through, self.tab.app.told());
         // What the tab knows to run, or is about to.
         self.stopped_items.extend(self.known.iter().cloned());
         self.stopped_items.extend(self.phone_items.iter().cloned());
@@ -768,50 +792,127 @@ impl World {
         }
     }
 
-    /// The session before ends with its work, as the plugin host stops it.
-    async fn start_new(&mut self) {
-        let before = self.tab.session.mailbox().clone();
-        let history = Arc::clone(&self.tab.session.history);
-        let plan = self.tab.app.kept().plan;
-        self.type_command(NEW_COMMAND);
-        let id = self.tab.app.state.session.id;
-        if id == before.session_id() {
-            self.failed = Some(STILL_THE_OLD_SESSION.into());
-            return;
+    /// Runs on until nothing is left to do but what a step moves, and has both sides
+    /// keep the same.
+    async fn rest(&mut self) -> Checked {
+        let mut rested = 0;
+        while rested < 2 {
+            rested = match self.catch_up(DRAFT_GAP).await? {
+                true => 0,
+                false => rested + 1,
+            };
         }
-        for call in before.outstanding_receipts() {
-            before.cancel_call(&call);
+        self.compare()
+    }
+
+    /// Lets all behind the tab run for `time`, and the tab hear what comes of it.
+    /// `false` if that was nothing.
+    pub(super) async fn catch_up(&mut self, time: Duration) -> Result<bool, String> {
+        sleep(time).await;
+        let mut moved = false;
+        while self.tap() || self.hear() {
+            moved = true;
+            self.note_sent();
+            self.check()?;
         }
-        // Plugins heard the session end, and any turn with it.
-        while self.plugins.try_recv_autocmd().is_some() {}
-        self.in_turn = false;
-        self.turns = 0;
-        let sent = self.prompts.iter();
-        let kept = sent.filter(|it| it.by_tab && it.fate.is_none() && !it.told);
-        self.left.push(Left {
-            id: before.session_id(),
-            prompts: kept.map(|it| it.text.clone()).collect(),
-            said: mem::take(&mut self.said),
-            history,
-            heard: None,
-        });
-        self.stale
-            .extend(self.said_in.drain().map(|(word, _)| word));
-        self.stale
-            .extend(self.prompts.drain(..).map(|prompt| prompt.text));
-        self.stale.extend(self.script.words());
-        self.waiting.clear();
-        self.handed.clear();
-        self.committed.clear();
-        self.said_in.clear();
-        self.undrained = false;
-        self.compacted = false;
-        self.rewound = false;
-        let host = Arc::clone(&self.phone.host);
-        let phone = Phone::attach(&host, SessionId(id.to_string())).await;
-        let left = mem::replace(&mut self.phone, phone);
-        if let Some(session) = self.left.last_mut().filter(|_| self.feed == Feed::Kept) {
-            session.heard = Some((left, plan));
+        self.pass();
+        self.note_sent();
+        self.check()?;
+        Ok(moved)
+    }
+
+    /// The tab asked for a rewind and has yet to hear what came of it.
+    fn is_rewinding(&self) -> bool {
+        self.tab.app.tracked().contains(&"pending_rewind")
+    }
+
+    /// The session as the tab has it and as its host does. Not while a rewind is on its
+    /// way, for which the tab holds its copy back.
+    pub(super) fn compare(&self) -> Checked {
+        let app = &self.tab.app;
+        if self.is_rewinding() {
+            return Ok(());
+        }
+        let session = &app.state.session;
+        let host = self.recorded(session.id)?;
+        compare(session, &host, &self.accepted(session.id))?;
+        self.check_host(&host)
+    }
+
+    /// What must hold for the document of the recorder by itself.
+    pub(super) fn check_host(&self, host: &AppSession) -> Checked {
+        check_recorded(host)?;
+        check_bill(host, self.overheard.bill(host.id))
+    }
+
+    pub(super) fn recorded(&self, id: MakiId) -> Result<Arc<AppSession>, String> {
+        self.disk.shadow.session(id).ok_or(NOT_RECORDED.into())
+    }
+
+    /// For a session the tab left, which had `kept_queued` waiting by then.
+    pub(super) fn accepted_left(&self, id: MakiId, kept_queued: HashSet<String>) -> Accepted {
+        Accepted {
+            kept_queued: &kept_queued | &self.overheard.started,
+            has_ended: true,
+            is_behind: self.feed != Feed::Kept,
+            is_reordered: self.is_reordered,
+            ..self.accepted(id)
+        }
+    }
+
+    pub(super) fn accepted(&self, id: MakiId) -> Accepted {
+        let app = &self.tab.app;
+        let view = app.told();
+        let mut accepted = Accepted {
+            moved: self.moved.clone(),
+            unlisted: self.foreign.clone(),
+            taken_back: self.taken_back.clone(),
+            is_resynced: self.resynced,
+            phone_draft: self.phone_drafts.then(|| PHONE_DRAFT.into()),
+            ..self.overheard.accepted(id)
+        };
+        for subagent in view.subagents.values() {
+            accepted.moved.remove(&subagent.origin.parent_tool_call.0);
+        }
+        let mailbox = self.tab.session.mailbox();
+        accepted
+            .delivering
+            .extend(mailbox.owed(app.state.session.messages()));
+        let in_flight = app.queue.in_flight();
+        accepted
+            .unlisted
+            .extend(in_flight.filter_map(|(_, text, _)| text.map(str::to_owned)));
+        accepted
+    }
+
+    /// Both files have what their writers were given, once the gap between two writes
+    /// passed.
+    pub(super) async fn check_files(&mut self) -> Checked {
+        sleep(GAP + A_TICK).await;
+        self.tab.app.checkpoint_now();
+        self.disk.flush().await;
+        let session = &self.tab.app.state.session;
+        let id = session.id;
+        let host = self.recorded(id)?;
+        check_file(&self.disk.storage, session).map_err(|why| format!("the tab: {why}"))?;
+        self.check_host_file(&host, self.untouched(id).as_ref())
+    }
+
+    /// See [`Left::untouched`].
+    pub(super) fn untouched(&self, id: MakiId) -> Option<Vec<u8>> {
+        let is_as_opened = self.overheard.transcripts(id).len() == 1;
+        self.opened.clone().filter(|_| is_as_opened)
+    }
+
+    pub(super) fn check_host_file(
+        &self,
+        host: &AppSession,
+        untouched: Option<&Vec<u8>>,
+    ) -> Checked {
+        let dir = self.disk.shadow.storage();
+        match untouched.is_some() && untouched == self.disk.recorded(host.id).as_ref() {
+            true => check_opened(dir, host),
+            false => check_file(dir, host),
         }
     }
 
@@ -825,6 +926,12 @@ impl World {
         let Ok(envelope) = try_recv(&mut self.tab.session.agent_rx) else {
             return false;
         };
+        let open = open_run(self.tab.app.told());
+        let is_let_go = open.is_some_and(|open| self.left_runs.contains(&open.run));
+        let is_of_tab = envelope.run_id >= self.tab.app.runs_from;
+        let is_missed = is_let_go || self.is_rewinding();
+        self.overheard
+            .note(&envelope, &self.tab.app, is_of_tab, is_missed);
         match &envelope.event {
             AgentEvent::CompactionDone { summary, .. } => {
                 self.compacted = true;
@@ -841,12 +948,25 @@ impl World {
         true
     }
 
+    /// The tab may be about to take over a transcript that lost turns.
+    fn note_loss(&mut self) {
+        let SessionTab { app, session, .. } = &self.tab;
+        if app.state.session.loses_turns_to(&session.history.load()) {
+            self.overheard.lose_turns(app.told());
+        }
+    }
+
+    pub(super) fn told_transcripts(&self) -> &[Ids] {
+        self.overheard.transcripts(self.tab.app.state.session.id)
+    }
+
     /// `false` once the host has nothing more to tell the tab.
     pub(super) fn hear(&mut self) -> bool {
         let Ok(update) = try_recv(&mut self.tab.session.host_rx) else {
             return false;
         };
         trace(format!("  told {}", outline(&update)));
+        self.note_loss();
         let before = chat_words(&mut self.tab.app);
         let listed = self.tab.app.told().queue.iter();
         let listed: Vec<QueueItemId> = listed.map(|it| it.id.clone()).collect();
@@ -920,6 +1040,9 @@ impl World {
             }
         }
         let view = self.tab.app.told();
+        let calls = view.root.calls.values().map(|state| &state.call);
+        let moved = calls.filter(|call| call.moved_at.is_some());
+        self.moved.extend(moved.map(|call| call.id.0.clone()));
         self.handed.extend(listed);
         self.handed
             .retain(|item| !view.queue.iter().any(|queued| queued.id == *item));
@@ -947,6 +1070,9 @@ impl World {
                 self.said_in.entry(word).or_insert_with(|| open.run.clone());
             }
             let is_left = self.left_runs.contains(&open.run);
+            if is_left {
+                self.overheard.leaves(self.tab.app.told());
+            }
             let mut new = now.iter().filter(|word| !before.contains(word));
             if let Some(word) = new.find(|word| is_left && !redraws && word.starts_with(['r', 'c']))
             {
@@ -967,6 +1093,7 @@ impl World {
 
     /// What the event loop does after it drained its channels.
     pub(super) fn pass(&mut self) {
+        self.note_loss();
         let due = mem::take(&mut self.tab.app.pending_actions);
         self.dispatch(due);
         if let Some(actions) = self.tab.wake() {
@@ -1005,8 +1132,21 @@ impl World {
 }
 
 impl Prompt {
+    pub(super) fn sent(text: String, by_tab: bool) -> Self {
+        Self {
+            text,
+            by_tab,
+            items: Vec::new(),
+            fate: None,
+            was_dropped: false,
+            told: false,
+            awaits_cut: false,
+        }
+    }
+
     /// What the user did counts over what another client did.
     fn doom(&mut self, fate: Fate) {
+        self.was_dropped |= fate == Fate::Dropped;
         if fate != Fate::Dropped || self.fate.is_none() {
             self.fate = Some(fate);
         }

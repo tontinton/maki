@@ -58,8 +58,8 @@ use tracing::warn;
 
 use crate::clock::until;
 
-#[cfg(test)]
-pub(crate) use recorder::GAP;
+#[cfg(any(test, feature = "testing"))]
+pub use recorder::GAP;
 pub use recorder::{Asked, Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
@@ -699,8 +699,8 @@ pub struct HostFacts {
 /// run's cut-off note), and that must reach disk all the same.
 struct Stopped {
     /// The queue as the host withdrew it, so a message typed during a run is
-    /// kept.
-    queue: Vec<String>,
+    /// kept. `None` if there was none, which leaves the client's.
+    queue: Option<Vec<String>>,
     /// The client's last checkpoint since, which the host finishes.
     handed: Option<Handed>,
     /// The session as [`HostFacts::settle`] finished it.
@@ -760,7 +760,7 @@ impl HostFacts {
     /// from then on, so the queue taken down here is exactly what is left.
     pub fn withdraw_queue(&self) {
         lock(&self.stopped).get_or_insert_with(|| Stopped {
-            queue: self.queue.withdraw(),
+            queue: Some(self.queue.withdraw()).filter(|queue| !queue.is_empty()),
             handed: None,
             settled: None,
         });
@@ -771,7 +771,11 @@ impl HostFacts {
     /// which then reached the transcript and must not stay queued too.
     pub fn retake_queue(&self) {
         if let Some(stopped) = lock(&self.stopped).as_mut() {
-            stopped.queue = self.queue.withdraw();
+            let left = self.queue.withdraw();
+            // Empty by now is news: the transcript has what the client still lists.
+            if stopped.queue.is_some() || !left.is_empty() {
+                stopped.queue = Some(left);
+            }
         }
     }
 
@@ -857,11 +861,11 @@ impl HostFacts {
     fn stamp(&self, meta: &mut SessionMeta) {
         meta.context_size = self.context_size();
         meta.pending_background = self.mailbox.unsettled();
-        if let Some(stopped) = lock(&self.stopped)
-            .as_ref()
-            .filter(|stopped| !stopped.queue.is_empty())
+        if let Some(Stopped {
+            queue: Some(queue), ..
+        }) = lock(&self.stopped).as_ref()
         {
-            meta.queued_messages.clone_from(&stopped.queue);
+            meta.queued_messages.clone_from(queue);
         }
     }
 }
@@ -920,9 +924,11 @@ impl SessionKeeper {
     }
 
     /// The session was replaced under its owner (a load, a new session), so
-    /// the runtime that served it no longer speaks for it.
+    /// the runtime that served it no longer speaks for it. If the owner takes the
+    /// same session back later, its revisions start over and can look written.
     pub fn detach(&mut self) {
         self.host = None;
+        self.sent = None;
     }
 
     pub fn sent(&self) -> Option<&Sent> {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use maki_config::{Effect, SessionDefaults};
 use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
 use maki_storage::StateDir;
-use maki_storage::sessions::{SessionClaim, StoredEffect, StoredMode, StoredRule};
+use maki_storage::sessions::{SessionClaim, SessionMeta, StoredEffect, StoredMode, StoredRule};
 
 use crate::{AppSession, OpenSession};
 
@@ -221,8 +221,13 @@ impl SessionState {
         self.pending_thinking = None;
         self.thinking_explicit = true;
         // Seeding runs outside the app on tabs it does not own, and reads the
-        // meta, so the pick has to be there and not only in the state.
-        self.session_mut().meta.thinking_explicit = true;
+        // meta, so the pick has to be there and not only in the state. Through the
+        // setter, or a pick that changes nothing else would not reach the file.
+        let meta = SessionMeta {
+            thinking_explicit: true,
+            ..self.session.meta.clone()
+        };
+        self.session_mut().set_meta(meta);
     }
 
     pub fn update_model(&mut self, model: &Model) {

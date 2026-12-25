@@ -34,9 +34,18 @@ pub(super) struct Said {
     plan: Option<PlanFile>,
     asked: Option<Asked>,
     drafted_at: Option<Instant>,
+    /// See [`Self::starts_from_stored`].
+    is_plan_stale: bool,
 }
 
 impl Said {
+    /// The host may go on from the plan file the last process stored, and the tab can
+    /// have found it gone. So the tab says next what it has, changed or not. Not so the
+    /// draft: it is back in the input by then, so an empty one is never news.
+    pub(super) fn starts_from_stored(&mut self) {
+        self.is_plan_stale = true;
+    }
+
     /// What changed in the tab since it last said it. A draft waits until the last
     /// one is `draft_gap` old.
     pub(super) fn news(
@@ -51,7 +60,7 @@ impl Said {
             asked,
         } = kept;
         let mut commands = Vec::new();
-        if self.plan != plan {
+        if mem::take(&mut self.is_plan_stale) || self.plan != plan {
             commands.push(Command::SetPlanFile {
                 path: plan.as_ref().map(|plan| plan.path.clone()),
                 shown: plan.as_ref().is_some_and(|plan| plan.shown),
@@ -342,6 +351,19 @@ mod tests {
         };
         assert_eq!(said.news(planned(true), DRAFT_GAP), (None, vec![shown]));
         assert_eq!(said.news(planned(true), DRAFT_GAP), (None, Vec::new()));
+    }
+
+    /// The host still has the plan file of the last process, which is gone.
+    #[test]
+    fn a_tab_on_a_stored_session_says_that_it_has_no_plan() {
+        let mut said = Said::default();
+        said.starts_from_stored();
+        let none = [Command::SetPlanFile {
+            path: None,
+            shown: false,
+        }];
+        assert_eq!(said.news(kept(""), DRAFT_GAP).1, none);
+        assert_eq!(said.news(kept(""), DRAFT_GAP).1, Vec::new());
     }
 
     /// Only what changed goes to the host, the model ahead of the rest.

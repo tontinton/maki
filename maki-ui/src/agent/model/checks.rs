@@ -6,12 +6,11 @@ use std::mem;
 use maki_protocol::{
     DoneReason, MessageId, QueueItemId, RunCause, RunOutcome, RunRecord, SessionView,
 };
-use tokio::time::sleep;
+use maki_server::testing::sessions::{Checked, Held, end_work, trace};
 
-use super::script::end_work;
-use super::trace;
+use super::shadow::{check_runs_once, compare};
 use super::world::{
-    A_WHILE, Fate, MAX_ROUNDS, Prompt, Words, World, chat_words, message_words, open_run,
+    A_WHILE, Fate, Left, MAX_ROUNDS, Prompt, Words, World, chat_words, message_words, open_run,
     transcript_words,
 };
 use crate::AppSession;
@@ -41,8 +40,8 @@ const EMPTIED_ON_DISK: &str = "a session a rewind emptied is still on disk";
 const LEFT_NOT_AS_IT_ENDED: &str =
     "a session left has a file exactly when it ended with a transcript";
 const OUT_OF_ORDER: &str = "the rows are out of order";
-
-pub(super) type Checked = Result<(), String>;
+const LOST_DRAFT: &str = "a reload changed the draft";
+const ONE_FILE: &str = "of a session left, only one of the two writers has a file";
 
 macro_rules! check {
     ($holds:expr, $($why:tt)+) => {
@@ -68,6 +67,31 @@ fn message_ids(view: &SessionView) -> Vec<MessageId> {
     transcript.map(|told| told.id.clone()).collect()
 }
 
+/// Every one of `prompts` is in the transcript or in the queue, unless a summary stands
+/// for it.
+pub(super) fn check_kept(
+    saved: &AppSession,
+    prompts: &[String],
+    said: &HashSet<String>,
+) -> Checked {
+    let is_summed_up = saved.messages().iter().any(|it| it.compaction.is_some());
+    let transcript = saved.messages().iter().flat_map(message_words);
+    let queued = saved.meta.queued_messages.iter().cloned();
+    let words: Words = transcript.chain(queued).collect();
+    for text in prompts {
+        check!(
+            words.contains(text) || is_summed_up && said.contains(text),
+            "{text} is not in the session left: {words:?}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn same_draft(before: &str, after: &str) -> Checked {
+    check!(before == after, "{LOST_DRAFT}: {before:?} is {after:?}");
+    Ok(())
+}
+
 impl World {
     /// What must hold at any time.
     pub(super) fn check(&mut self) -> Checked {
@@ -75,16 +99,7 @@ impl World {
             return Err(why);
         }
         check!(!self.tab.session.is_finished(), "{HOST_TASK_ENDED}");
-        while let Some((event, _)) = self.plugins.try_recv_autocmd() {
-            trace(format!("  plugins hear {event}"));
-            let starts = event == TURN_START;
-            if !starts && !TURN_ENDS.contains(&event.as_str()) {
-                continue;
-            }
-            check!(self.in_turn != starts, "{NOT_OPENED_AND_CLOSED} {event}");
-            self.in_turn = starts;
-            self.turns += usize::from(!starts);
-        }
+        self.hear_plugins()?;
 
         let app = &self.tab.app;
         self.committed.extend(transcript_words(app.told()));
@@ -114,6 +129,20 @@ impl World {
         Ok(())
     }
 
+    pub(super) fn hear_plugins(&mut self) -> Checked {
+        while let Some((event, _)) = self.plugins.try_recv_autocmd() {
+            trace(format!("  plugins hear {event}"));
+            let starts = event == TURN_START;
+            if !starts && !TURN_ENDS.contains(&event.as_str()) {
+                continue;
+            }
+            check!(self.in_turn != starts, "{NOT_OPENED_AND_CLOSED} {event}");
+            self.in_turn = starts;
+            self.turns += usize::from(!starts);
+        }
+        Ok(())
+    }
+
     /// The prompts behind `items`.
     fn named<'a>(&self, items: impl IntoIterator<Item = &'a QueueItemId>) -> String {
         let names: Vec<&str> = items
@@ -129,19 +158,11 @@ impl World {
 
     /// Lets everything end: the model answers, and all work is done.
     pub(super) async fn settle(&mut self) -> Checked {
+        self.disk.unblock();
         let mut rested = 0;
         let mut wound_up = false;
         for _ in 0..MAX_ROUNDS {
-            sleep(A_WHILE).await;
-            let mut moved = false;
-            while self.tap() || self.hear() {
-                moved = true;
-                self.note_sent();
-                self.check()?;
-            }
-            self.pass();
-            self.note_sent();
-            self.check()?;
+            let mut moved = self.catch_up(A_WHILE).await?;
             moved |= self.script.end(None) || end_work(0);
             rested = if moved { 0 } else { rested + 1 };
             if rested > 1 && self.resynced && !mem::replace(&mut wound_up, true) {
@@ -219,8 +240,13 @@ impl World {
         self.check_runs(&view)?;
         self.check_words(&view)?;
         self.check_prompts(&view)?;
-        self.check_left().await?;
-        self.check_emptied(&view).await
+        for left in mem::take(&mut self.left) {
+            self.check_left(left).await?;
+        }
+        self.check_emptied(&view).await?;
+        self.compare()?;
+        self.check_files().await?;
+        self.check_archives()
     }
 
     /// A session a rewind emptied leaves disk, whoever asked for it.
@@ -228,23 +254,20 @@ impl World {
         if !self.rewound || !view.root.transcript.is_empty() {
             return Ok(());
         }
-        self.writer.flush().await;
+        self.disk.writer.flush().await;
         let id = self.tab.app.state.session.id;
         check!(
-            AppSession::load(id, &self.storage).is_err(),
+            AppSession::load(id, &self.disk.storage).is_err(),
             "{EMPTIED_ON_DISK}"
         );
         Ok(())
     }
 
-    /// `/new` leaves every prompt in the file of the session it was for.
-    async fn check_left(&mut self) -> Checked {
-        if self.left.is_empty() {
-            return Ok(());
-        }
-        self.writer.flush().await;
-        let heard = self.left.iter_mut().filter_map(|left| left.heard.take());
-        for (mut phone, plan) in heard.collect::<Vec<_>>() {
+    /// `/new` leaves every prompt in the file of the session it was for, and both
+    /// writers keep the same of it.
+    pub(super) async fn check_left(&mut self, mut left: Left) -> Checked {
+        self.disk.flush().await;
+        if let Some((mut phone, plan)) = left.heard.take() {
             let view = phone.look().await;
             check!(
                 self.is_tabs_draft(&view.draft, ""),
@@ -253,25 +276,43 @@ impl World {
             );
             check!(view.plan_file == plan, "{OTHER_PLAN} in a session left");
         }
-        for left in &self.left {
-            let saved = AppSession::load(left.id, &self.storage);
-            let is_empty = left.history.load().messages.is_empty();
-            check!(saved.is_err() == is_empty, "{LEFT_NOT_AS_IT_ENDED}");
-            let Ok(saved) = saved else {
-                continue;
-            };
-            let is_summed_up = saved.messages().iter().any(|it| it.compaction.is_some());
-            let transcript = saved.messages().iter().flat_map(message_words);
-            let queued = saved.meta.queued_messages.iter().cloned();
-            let words: Words = transcript.chain(queued).collect();
-            for text in &left.prompts {
-                check!(
-                    words.contains(text) || is_summed_up && left.said.contains(text),
-                    "{text} is not in the session left: {words:?}"
-                );
-            }
+        let saved = AppSession::load(left.id, &self.disk.storage);
+        let is_empty = left.history.load().messages.is_empty();
+        check!(saved.is_err() == is_empty, "{LEFT_NOT_AS_IT_ENDED}");
+        let Ok(saved) = saved else {
+            check!(self.disk.recorded(left.id).is_none(), "{ONE_FILE}");
+            return Ok(());
+        };
+        check_kept(&saved, &left.prompts, &left.said)?;
+        let host = self.recorded(left.id)?;
+        let accepted = self.accepted_left(left.id, left.kept_queued);
+        compare(&saved, &host, &accepted)
+            .and_then(|()| self.check_host_file(&host, left.untouched.as_ref()))
+            .and_then(|()| self.check_host(&host))
+            .and_then(|()| check_runs_once(&saved))
+            .map_err(|why| format!("in a session left: {why}"))
+    }
+
+    /// The recorder has all the tab does between file and archive. It can have more: a
+    /// frame can hide from the tab what came and was cut within it (D12).
+    fn check_archives(&self) -> Checked {
+        let id = self.tab.app.state.session.id;
+        let held = |dir| {
+            let stored = AppSession::read_only(id, dir).ok();
+            stored.map(|stored| Held::of(&stored, dir)).transpose()
+        };
+        let Some(mut tab) = held(&self.disk.storage)? else {
+            return Ok(());
+        };
+        // A task with nothing to show is in the tab's alone, see D2.
+        tab.subagents.retain(|id| tab.transcripts.contains(id));
+        for held in tab.state() {
+            held.retain(|id| !self.overheard.may_lack(id));
         }
-        Ok(())
+        tab.messages.retain(|id| !self.overheard.may_lack(id));
+        let host = held(self.disk.shadow.storage())?.unwrap_or_default();
+        host.check(&tab)
+            .map_err(|why| format!("on the recorder's disk {why}"))
     }
 
     /// A cancel hits only what the user saw, or another client named.

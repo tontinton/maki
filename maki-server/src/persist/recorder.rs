@@ -45,7 +45,7 @@ use super::{
 /// The shortest gap between two writes. A crash loses no more than this, or for
 /// a headless session the rest a slow disk gets if that is longer, see
 /// [`StorageWriter::offer`].
-pub(crate) const GAP: Duration = Duration::from_secs(1);
+pub const GAP: Duration = Duration::from_secs(1);
 /// The same for what the agent does in a tab, about a frame.
 const TAB_CONTENT_GAP: Duration = Duration::from_millis(16);
 const MS_PER_SECOND: u64 = 1000;
@@ -1085,10 +1085,13 @@ fn is_answered(messages: &[Message]) -> bool {
     roles.any(|role| *role == Role::Assistant)
 }
 
+/// `None` for a prompt without a text too: a tab sends one to wake its session, and the
+/// next process would send that again as if the user had. One of images alone goes with
+/// it, as the file keeps no images of what waits.
 fn waiting(item: QueueItem) -> Option<Waiting> {
     match item.work {
-        QueuedWork::Prompt { input, .. } => Some((item.id, input.text)),
-        QueuedWork::Compact { .. } | QueuedWork::Unknown(_) => None,
+        QueuedWork::Prompt { input, .. } if !input.text.is_empty() => Some((item.id, input.text)),
+        QueuedWork::Prompt { .. } | QueuedWork::Compact { .. } | QueuedWork::Unknown(_) => None,
     }
 }
 
@@ -1168,7 +1171,8 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use maki_protocol::{
-        MessageId, PromptInput, QueueItemId, Seq, Sequenced, SessionEvent, SessionTotals,
+        Image, ImageMediaType, MessageId, PromptInput, QueueItemId, Seq, Sequenced, SessionEvent,
+        SessionTotals,
     };
     use maki_providers::{ContentBlock, ContextGauge, ModelPricing};
     use maki_storage::StateDir;
@@ -1236,6 +1240,7 @@ mod tests {
     const LOADED_KEPT: &str = "a host must not wipe what it never loaded";
     const ONCE: &str = "a prompt is in the transcript or in the queue, never in both or neither";
     const SEALED: &str = "a sealed recorder must do nothing";
+    const IMAGE_DATA: &str = "aGk=";
     const TAKEN_ONCE: &str = "a session is handed back once";
     const GONE_FOR_GOOD: &str = "nothing may bring a deleted session back";
     const ANSWERED: &str = "whoever deletes a session must hear how it went";
@@ -2911,19 +2916,23 @@ mod tests {
         assert_eq!(rig.load().messages(), rig.history.as_slice(), "{NO_REST}");
     }
 
+    fn prompt_of(input: PromptInput) -> QueuedWork {
+        QueuedWork::Prompt {
+            input,
+            mode: Mode::Build,
+            workflow: false,
+            command: None,
+        }
+    }
+
     fn queued(id: &str) -> QueueItem {
         QueueItem {
             id: QueueItemId(id.into()),
             by: None,
-            work: QueuedWork::Prompt {
-                input: PromptInput {
-                    text: id.into(),
-                    images: Vec::new(),
-                },
-                mode: Mode::Build,
-                workflow: false,
-                command: None,
-            },
+            work: prompt_of(PromptInput {
+                text: id.into(),
+                images: Vec::new(),
+            }),
             steer: false,
         }
     }
@@ -2960,6 +2969,23 @@ mod tests {
         rig.hear();
         rig.end();
         check(&mut rig, true).await;
+    }
+
+    #[test_case(Vec::new() ; "a_wake")]
+    #[test_case(vec![Image { media_type: ImageMediaType::Png, data: IMAGE_DATA.into() }] ; "images_alone")]
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_without_a_text_is_not_stored(images: Vec<Image>) {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        let mut untyped = queued("");
+        let text = String::new();
+        untyped.work = prompt_of(PromptInput { text, images });
+        rig.publish(SessionEvent::Queue {
+            items: vec![untyped.clone()],
+        });
+        rig.recorder.checkpoint(&rig.view, false);
+        rig.recorder.hand_over([untyped]);
+        assert!(rig.stored().await.meta.queued_messages.is_empty());
     }
 
     /// The file keeps the transcript from before while a rewind is on its way, so

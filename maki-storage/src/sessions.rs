@@ -2866,7 +2866,7 @@ where
         self.touch();
     }
 
-    fn set_meta(&mut self, meta: SessionMeta) {
+    pub fn set_meta(&mut self, meta: SessionMeta) {
         if self.meta == meta {
             return;
         }

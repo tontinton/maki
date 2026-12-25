@@ -3,6 +3,7 @@
 //! still on screen. It is read for the call, the part or the subagent an event
 //! is about, and never while painting. Only a resync draws the chats from it.
 
+use std::collections::HashSet;
 use std::mem;
 use std::slice;
 use std::sync::Arc;
@@ -11,9 +12,9 @@ use std::time::{Duration, Instant};
 use maki_agent::ToolOutput;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin, PromptInput,
-    QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subagent,
-    SubagentEnd, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+    BackgroundTask, CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin,
+    PromptInput, QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
+    Subagent, SubagentEnd, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
 use maki_providers::{Message, TokenUsage, add_cost};
 
@@ -233,6 +234,14 @@ impl App {
                 let thread = self.view.thread(origin);
                 let known = thread.and_then(|thread| thread.calls.get(&call.id));
                 return EndOutput::of(known, call, stored);
+            }
+            // The end of a call comes ahead of the list without it.
+            SessionEvent::Background { tasks } if told.origin.is_none() => {
+                let is_listed = |list: &[BackgroundTask], call: &str| {
+                    list.iter().any(|task| task.call.0 == call)
+                };
+                let known = self.view.background.clone();
+                self.drop_results(|call| !is_listed(&known, call) || is_listed(tasks, call));
             }
             // Only a cut sends no messages.
             SessionEvent::HistoryReset {
@@ -697,6 +706,10 @@ impl App {
             return;
         }
         self.forget_ended_tasks();
+        let at_work = self.view.background.iter().map(|task| task.call.0.clone());
+        let known = self.view.root.calls.keys().map(|call| call.0.clone());
+        let known: HashSet<String> = at_work.chain(known).collect();
+        self.drop_results(|call| known.contains(call));
         if let Some(asked) = &self.pending_rewind {
             // The word of its cut may be in the gap, and what it took is in the fold
             // from before.

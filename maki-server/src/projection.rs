@@ -594,6 +594,12 @@ impl<M: FnMut() -> String> Projection<M> {
             .map(|subagent| &subagent.announced.origin)
     }
 
+    /// What the session spent, its subagents since its own last turn too, which no
+    /// `Usage` of the root told yet.
+    pub fn totals(&self) -> &SessionTotals {
+        &self.root.totals
+    }
+
     /// Adds spend from before this open that was priced only now to the
     /// root's totals, and returns them.
     pub fn settle(&mut self, priced: &SessionTotals) -> &SessionTotals {

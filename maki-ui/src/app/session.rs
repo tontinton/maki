@@ -454,6 +454,15 @@ impl App {
         self.permissions.set_session_yolo(meta.yolo);
     }
 
+    /// Whether the session a tab starts on has something to bring back. One without a
+    /// message still has what waited in it, a draft or prompts no run took.
+    pub(crate) fn has_something_to_restore(&self) -> bool {
+        let session = &self.state.session;
+        session_has_content(session)
+            || session.meta.input_draft.is_some()
+            || !session.meta.queued_messages.is_empty()
+    }
+
     /// Resume at process start, or a stored session loaded, forked or handed
     /// over by `/reload` into a new tab: the agent was already spawned with
     /// this history, so no attach follows and the restored queue must be

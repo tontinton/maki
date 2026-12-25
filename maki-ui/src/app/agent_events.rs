@@ -645,6 +645,14 @@ impl App {
         self.tapped.results.remove(&key)
     }
 
+    /// Lets go of the results of the session's calls that are over, but for those `waits`
+    /// names. A call a rewind cut goes on until its work ends, and nothing tells of that
+    /// end, so nobody else would take what it left.
+    pub(super) fn drop_results(&mut self, waits: impl Fn(&str) -> bool) {
+        let results = &mut self.tapped.results;
+        results.retain(|(thread, call), _| thread != MAIN_TASK_ID || waits(call));
+    }
+
     /// A restore reply goes to the chats that have the tool.
     fn restored(&mut self, event: AgentEvent) {
         let (id, snapshot, theme_gen, is_header) = match event {

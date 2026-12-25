@@ -181,7 +181,8 @@ impl Entry {
         }
     }
 
-    /// `None` for a compaction and a wake.
+    /// What the session file keeps of it. `None` for a compaction and a wake, and for
+    /// images alone, which the file has no place for.
     fn prompt(&self) -> Option<String> {
         match &self.shown {
             Label::Message { text, .. } => Some(text.clone()).filter(|text| !text.is_empty()),
@@ -748,6 +749,11 @@ impl TabQueue {
         }
     }
 
+    /// See [`Said::starts_from_stored`].
+    pub(crate) fn starts_from_stored(&self) {
+        self.shared.said().starts_from_stored();
+    }
+
     /// See [`Said::adopted_plan`].
     pub(crate) fn adopted_plan(&self, plan: Option<PlanFile>) {
         self.shared.said().adopted_plan(plan);
@@ -1225,6 +1231,16 @@ mod tests {
         let expected = usize::from(visible);
         assert_eq!(tx.panel_len(), expected);
         assert_eq!(tx.panel_entries().len(), expected);
+    }
+
+    #[test]
+    fn only_a_text_is_kept_queued() {
+        let (tab, feed) = detached();
+        for text in ["", FIRST] {
+            tab.push(message(text, RUN_ID, false));
+        }
+        assert_eq!(tab.text_messages(), [FIRST]);
+        assert_eq!(feed.steering().withdraw(), [FIRST]);
     }
 
     fn answered(feed: &QueueFeed, item: &QueueItemId) {

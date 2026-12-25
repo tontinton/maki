@@ -42,6 +42,8 @@ use super::{
 use crate::persist::{Recorder, StorageWriter};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
+#[cfg(any(test, feature = "testing"))]
+use crate::testing::Shadow;
 
 /// What every session a frontend attaches runs on, built once from the
 /// process's config.
@@ -120,6 +122,8 @@ pub struct AttachingHost {
     stack: AttachedStack,
     /// Signs in to the MCP servers that ask for it, once they are up.
     _mcp_logins: Option<AbortOnDrop>,
+    #[cfg(any(test, feature = "testing"))]
+    shadow: Option<Arc<Shadow>>,
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -141,6 +145,8 @@ impl AttachingHost {
             host: LocalHost::new(params),
             stack,
             _mcp_logins: mcp_logins,
+            #[cfg(any(test, feature = "testing"))]
+            shadow: None,
         }
     }
 
@@ -185,7 +191,7 @@ impl AttachingHost {
         } = request;
         // Ahead of the first run, which reads them, and of whoever asks the mailbox
         // what is owed.
-        if let Some(stored) = stored {
+        if let Some(stored) = &stored {
             mailbox.restore_lost(&stored.meta.pending_background, &transcript);
         }
         let host = &self.host;
@@ -206,6 +212,8 @@ impl AttachingHost {
                 .and_then(|setting| StoredThinking::parse_setting(setting).ok()),
         };
         let context_window = model.context_window;
+        #[cfg(any(test, feature = "testing"))]
+        let started_on = model.clone();
         let history = History::new(opened_history(transcript, session_ref.id()))
             .with_call_ids(call_ids)
             .with_frame(frame)
@@ -239,6 +247,13 @@ impl AttachingHost {
             stop,
             usage: Some(usage),
         });
+        #[cfg(any(test, feature = "testing"))]
+        let recorder = match &self.shadow {
+            Some(shadow) => shadow.open(stored, started_on, cwd.clone(), &runtime),
+            None => Recorder::default(),
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let recorder = Recorder::default();
         let steering = runtime.steering();
         let start_plan = named_plan(&mode).map(Path::to_path_buf);
         let plans = Plans::new(host.params.storage.clone(), start_plan);
@@ -267,7 +282,7 @@ impl AttachingHost {
             lua: None,
             plugin_ui: None,
             wakes,
-            recorder: Recorder::default(),
+            recorder,
             writer: None,
         };
         // Its frontend answers questions on its own until asks are commands.
@@ -311,6 +326,13 @@ impl AttachingHost {
     /// still shut it down.
     pub fn save_through(&self, writer: &Arc<StorageWriter>) {
         self.host.save_through(writer);
+    }
+
+    /// Each session attached from here on has its recorder run for real, beside the
+    /// frontend that still saves it. Only a test asks for that.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn shadow_in(&mut self, shadow: &Arc<Shadow>) {
+        self.shadow = Some(Arc::clone(shadow));
     }
 
     /// Where another client reaches the sessions attached here.

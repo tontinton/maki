@@ -1835,8 +1835,9 @@ a tab.
 - **`Keep::Tab`** is written from the first message on, with all a tab keeps: its queue, draft,
   plan file, rules and yolo, the title and the folder. It goes out 16 ms after the last write at
   the earliest, or 1 s when only the session's meta moved. A prompt a run took counts as queued
-  until the transcript has its `message_id`, so each write holds it once. No session uses it
-  yet, as the TUI still writes its own.
+  until the transcript has its `message_id`, so each write holds it once. One without a text,
+  which a tab sends to wake its session, is not stored. No session uses it yet, as the TUI still
+  writes its own.
 - **What the user asked his model for** is what a tab's file keeps of the thinking level and fast
   mode. `Config` says what the model runs, and one that cannot do the level yet runs another. So the
   TUI tells its host the wish with a request in process (`LocalSession::ask_for`), which no wire has:
