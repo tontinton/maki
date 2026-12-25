@@ -2443,6 +2443,13 @@ impl<'t> EventLoop<'t> {
                 self.focus.note_input();
                 (Some(Msg::Paste(text)), None)
             }
+            Event::Osc(payload) => {
+                self.focus.note_input();
+                (
+                    crate::app::paste_events::parse_packet(&payload).map(Msg::PasteEvent),
+                    None,
+                )
+            }
             Event::Mouse(mouse) => {
                 self.focus.note_input();
                 self.translate_mouse(mouse)
@@ -2451,6 +2458,8 @@ impl<'t> EventLoop<'t> {
                 terminal_image::invalidate_if_font_changed();
                 (None, None)
             }
+            // Forward compat: crossterm learns new events in minor releases.
+            _ => (None, None),
         }
     }
 

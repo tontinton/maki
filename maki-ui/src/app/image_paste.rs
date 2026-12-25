@@ -88,11 +88,22 @@ impl App {
     /// We only get `Ctrl+V` or an empty paste when the terminal could not
     /// paste for us, so we read the clipboard ourselves.
     pub(super) fn start_clipboard_paste(&mut self) {
+        self.spawn_clipboard_read();
+        self.status_bar.flash(READING_CLIPBOARD_MSG.into());
+    }
+
+    pub(super) fn spawn_clipboard_read(&mut self) {
         let vision = self.state.model.supports_vision();
         self.paste_rx.push(spawn_read(move || {
             pick_paste(vision, image::load_clipboard_image, clipboard::read_text)
         }));
-        self.status_bar.flash(READING_CLIPBOARD_MSG.into());
+    }
+
+    /// The chat draft owns pastes only while it holds the keyboard.
+    pub(super) fn start_clipboard_paste_if_chat_focused(&mut self) {
+        if self.input_focused() && self.paste_rx.is_empty() {
+            self.start_clipboard_paste();
+        }
     }
 
     pub fn poll_paste(&mut self) -> Dirty {

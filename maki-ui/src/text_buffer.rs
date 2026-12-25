@@ -1743,19 +1743,14 @@ mod tests {
         UNCLEAN_TEXT_ERR, VERSION_TOO_OLD_ERR,
     };
     use super::{Decoration, Mark, Reveal, RuleSet};
-    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use maki_lua::{InputRule, PatternRule, PluginPermissions, PluginReach};
     use std::ops::Range;
     use std::sync::Arc;
     use test_case::test_case;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent {
-            code,
-            modifiers,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
+        KeyEvent::new(code, modifiers)
     }
 
     /// Reads the lines through the line index and checks them against the

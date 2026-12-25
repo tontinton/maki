@@ -686,7 +686,7 @@ fn build_highlighted_line<'a>(
 mod tests {
     use super::*;
     use crate::repaint::expect::{OWED, QUIET};
-    use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+    use crossterm::event::KeyModifiers;
     use maki_agent::{FileIndex, FileQuery, Ranked, file_pattern};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -779,12 +779,7 @@ mod tests {
     }
 
     fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent {
-            code,
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     /// A picker over an index nothing walks, so a test can put the walk in
