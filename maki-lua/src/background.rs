@@ -383,7 +383,6 @@ impl BackgroundTasks {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.locked().iter().any(|entry| entry.info.id == id)
     }
@@ -467,21 +466,43 @@ impl BackgroundTasks {
     /// outside the lock. Nested sessions get the stop too: the token alone reads
     /// as a cancel, and a `task` in a stopped `batch` would offer a resume.
     pub(crate) fn stop(&self, id: &str, by: Cutter) {
-        let fired = {
-            let mut entries = self.locked();
-            let Some(entry) = entries.iter_mut().find(|e| e.info.id == id) else {
-                return;
+        self.stop_where(id, by, |_| true);
+    }
+
+    /// The user's stop of what `chat` runs under `id`, unless it is over or
+    /// somebody stopped it before. Answers the plugin it was of.
+    pub(crate) fn stop_in(&self, chat: MakiId, id: &str) -> Option<Arc<str>> {
+        self.stop_where(id, Cutter::User, |e| {
+            let is_running = match e.is_call() {
+                true => !e.cancel.stopped_by_host(),
+                false => e.live_session().is_some(),
             };
+            e.session == chat && e.stopped.is_none() && is_running
+        })
+    }
+
+    fn stop_where(
+        &self,
+        id: &str,
+        by: Cutter,
+        is_target: impl Fn(&BackgroundTask) -> bool,
+    ) -> Option<Arc<str>> {
+        let (plugin, fired) = {
+            let mut entries = self.locked();
+            let mut named = entries.iter_mut().filter(|e| e.info.id == id);
+            let entry = named.find(|e| is_target(e))?;
             entry.stop(by);
+            let plugin = Arc::clone(&entry.info.plugin);
             let fired = entry.is_call().then(|| entry.cancel.disarm());
             for nested in entries.iter_mut().filter(|e| e.parent() == Some(id)) {
                 nested.stop(by);
             }
-            fired
+            (plugin, fired)
         };
         if fired.is_none() {
             self.remove(id);
         }
+        Some(plugin)
     }
 
     /// The model's stop of one of the calls it moved, those reporting to its
@@ -1292,6 +1313,19 @@ pub(crate) mod tests {
         if let Some(found) = found {
             assert!(Arc::ptr_eq(&found, &control));
         }
+    }
+
+    /// A session its plugin still holds open is over once somebody ended it.
+    #[test]
+    fn only_a_live_session_is_the_users_to_stop() {
+        let chat = MakiId::generate();
+        let _live = live(chat);
+        let (registry, [ended, _]) = registry_with_nested(chat);
+        ended.end(EndReason::Stopped(Cutter::User));
+
+        assert_eq!(registry.stop_in(chat, NESTED_ID), None);
+        let stopped = registry.stop_in(chat, OTHER_NESTED_ID);
+        assert_eq!(stopped.as_deref(), Some(PLUGIN));
     }
 
     /// A moved batch: the call and two sessions nested in it, registered the

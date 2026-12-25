@@ -1136,6 +1136,13 @@ impl EventHandle {
         self.background.stop(id, Cutter::User);
     }
 
+    /// [`Self::cancel_plugin_session`] for a task of {chat} alone, since two
+    /// chats can have a call of the same id. Answers the plugin it was of, `None`
+    /// when {chat} runs none or it was stopped before.
+    pub fn stop_task(&self, chat: MakiId, id: &str) -> Option<Arc<str>> {
+        self.background.stop_in(chat, id)
+    }
+
     #[doc(hidden)]
     pub fn disconnected_for_test() -> Self {
         Self::from_tx(unbounded_channel().0)
@@ -1301,7 +1308,21 @@ impl EventHandle {
     /// Asks the call to move to the background. The answer arrives once its
     /// `ctx:on_background` hook ran.
     pub fn request_background(&self, tool_use_id: String) -> oneshot::Receiver<MoveOutcome> {
-        let (request, rx) = MoveRequest::by_user(tool_use_id);
+        self.request_move(None, tool_use_id)
+    }
+
+    /// [`Self::request_background`] for a call of {chat} alone, since two chats
+    /// can have a call of the same id.
+    pub fn request_background_in(
+        &self,
+        chat: MakiId,
+        tool_use_id: String,
+    ) -> oneshot::Receiver<MoveOutcome> {
+        self.request_move(Some(chat), tool_use_id)
+    }
+
+    fn request_move(&self, chat: Option<MakiId>, id: String) -> oneshot::Receiver<MoveOutcome> {
+        let (request, rx) = MoveRequest::by_user(chat, id);
         let _ = self.moves.send(request);
         rx
     }

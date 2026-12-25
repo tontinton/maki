@@ -44,7 +44,7 @@ use crate::front::{
     self, Front, Held, Incoming, Leftover, Methods, api_error, invalid_params, not_found, parse,
 };
 use crate::methods::{self, MODEL_CONFIG_ID};
-use crate::pump::{command_key, encode};
+use crate::pump::{command_key, encode, send_apart};
 use crate::router::Router;
 use crate::v2::codec::{
     self, Abilities, EPOCH_KEY, Encoder, MODE_CONFIG, Peer, SEQ_REPLAY, Wire, YOLO_CONFIG,
@@ -901,6 +901,7 @@ impl Server {
                     .prompt(params, responder, |input| Command::Steer { input })
                     .await;
             }
+            extensions::TOOL_BACKGROUND => return self.move_call(params, responder).await,
             extensions::ATTEND => self.attend(params).await,
             extensions::AUTH_CODE => self.paste(params).await,
             _ => self.session_call(method, params).await,
@@ -921,6 +922,31 @@ impl Server {
         };
         self.send(&shared, &session, command).await?;
         Ok(answer)
+    }
+
+    async fn move_call(&self, params: Value, responder: Responder) {
+        let asked = extensions::call(extensions::TOOL_BACKGROUND, params).and_then(|call| {
+            let shared = self.root(&call.session)?;
+            let live = lock(&shared).live.clone();
+            let subscription = live.ok_or_else(|| not_found(&call.session.0))?;
+            Ok((call, subscription))
+        });
+        let (
+            Call {
+                command, answer, ..
+            },
+            subscription,
+        ) = match asked {
+            Ok(asked) => asked,
+            Err(e) => return responder.respond(Err(e)),
+        };
+        let host = Arc::clone(&self.frontend.host);
+        send_apart(async move {
+            let acked = host.send(&subscription, command_key(), command).await;
+            let answer = acked.map(|_| answer);
+            responder.respond(answer.map_err(|e| api_error(&e, &host.info())));
+        })
+        .await;
     }
 
     /// Every later subscribe of the session sends the attendance too, so a

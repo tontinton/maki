@@ -31,7 +31,7 @@ use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
 };
 use crate::front::{INITIALIZE, invalid_params, parse};
-use crate::pump::encode;
+use crate::pump::{encode, send_apart};
 
 const NO_LOGIN: &str = "no login of this connection waits under this id";
 /// Bytes the connection may hold unwritten before the writer stops reading
@@ -83,8 +83,8 @@ type Lanes = Arc<Mutex<HashMap<Lane, VecDeque<Queued>>>>;
 
 /// A subscription's commands reach the host one at a time, in the order
 /// the client sent them, so the client may send the next before the last
-/// is acked. Keystrokes keep their own order and never wait behind a
-/// command.
+/// is acked. A move holds up none, see [`send_apart`]. Keystrokes keep their
+/// own order and never wait behind a command.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Lane {
     subscription: SubscriptionId,
@@ -378,18 +378,12 @@ async fn run_lane(
     mut next: Queued,
 ) {
     loop {
-        let (sent, responder) = next;
-        let SendParams {
-            subscription,
-            key,
-            command,
-        } = sent;
-        let answer = answer(host.send(&subscription, key, command).await);
-        let _ = writes.send(Write::Answer {
-            responder,
-            answer,
-            drain: Drain::Subscription(subscription),
-        });
+        let is_move = matches!(next.0.command, Command::Background { .. });
+        let applied = apply(Arc::clone(&host), writes.clone(), next);
+        match is_move {
+            true => send_apart(applied).await,
+            false => applied.await,
+        }
         let mut waiting = lock(&lanes);
         next = match waiting.get_mut(&lane).and_then(VecDeque::pop_front) {
             Some(queued) => queued,
@@ -399,6 +393,24 @@ async fn run_lane(
             }
         };
     }
+}
+
+async fn apply(
+    host: Arc<dyn SessionApi>,
+    writes: UnboundedSender<Write>,
+    (sent, responder): Queued,
+) {
+    let SendParams {
+        subscription,
+        key,
+        command,
+    } = sent;
+    let answer = answer(host.send(&subscription, key, command).await);
+    let _ = writes.send(Write::Answer {
+        responder,
+        answer,
+        drain: Drain::Subscription(subscription),
+    });
 }
 
 /// Attaches the stream once the host answered, unless the client gave the

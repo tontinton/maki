@@ -218,6 +218,7 @@ pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
 /// `ctx:on_background` hook to answer before the call stays put.
 const BACKGROUND_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 const ALREADY_MOVED_MSG: &str = "already moved";
+const ID_TAKEN_MSG: &str = "a background call of another session has the same id";
 const NO_LIVE_CHAT_MSG: &str = "no live chat";
 const BACKGROUND_OFF_MSG: &str = "background tasks are turned off here (--background-timeout 0)";
 const NO_RUN_MSG: &str = "no agent run to report to";
@@ -1234,7 +1235,13 @@ impl LiveTask {
         let Some(mailbox) = &self.mailbox else {
             return Err(not_movable(NO_RUN_MSG));
         };
-        let running = BackgroundTasks::of(lua)
+        let registry = BackgroundTasks::of(lua);
+        // Call ids are unique within a session alone, and the registry settles a
+        // moved call by its id.
+        if registry.contains(&self.id) {
+            return Err(not_movable(ID_TAKEN_MSG));
+        }
+        let running = registry
             .list(chat)
             .iter()
             .filter(|info| matches!(info.kind, Kind::Call { .. }))
@@ -1389,19 +1396,29 @@ impl LiveTask {
 
 /// A press of `Ctrl+B` on a call, or the call's own `ctx:background()`.
 pub(crate) struct MoveRequest {
+    /// Whose call it has to be, `None` for whichever runs under the id.
+    chat: Option<MakiId>,
     tool_use_id: String,
     trigger: MoveTrigger,
     reply: oneshot::Sender<MoveOutcome>,
 }
 
 impl MoveRequest {
-    pub(crate) fn by_user(tool_use_id: String) -> (Self, oneshot::Receiver<MoveOutcome>) {
-        Self::new(tool_use_id, MoveTrigger::User)
+    pub(crate) fn by_user(
+        chat: Option<MakiId>,
+        tool_use_id: String,
+    ) -> (Self, oneshot::Receiver<MoveOutcome>) {
+        Self::new(chat, tool_use_id, MoveTrigger::User)
     }
 
-    fn new(tool_use_id: String, trigger: MoveTrigger) -> (Self, oneshot::Receiver<MoveOutcome>) {
+    fn new(
+        chat: Option<MakiId>,
+        tool_use_id: String,
+        trigger: MoveTrigger,
+    ) -> (Self, oneshot::Receiver<MoveOutcome>) {
         let (reply, rx) = oneshot::channel();
         let request = Self {
+            chat,
             tool_use_id,
             trigger,
             reply,
@@ -1433,11 +1450,16 @@ async fn serve_moves(
 
 async fn serve_move(lua: Lua, live_tasks: LiveTasks, plugins: PluginMap, request: MoveRequest) {
     let MoveRequest {
+        chat,
         tool_use_id,
         trigger,
         reply,
     } = request;
-    let task = live_tasks.borrow().get(&tool_use_id).map(Rc::clone);
+    let task = live_tasks
+        .borrow()
+        .get(&tool_use_id)
+        .filter(|task| chat.is_none() || task.chat == chat)
+        .map(Rc::clone);
     let outcome = match (task, trigger) {
         (None, MoveTrigger::User) => MoveOutcome::NoHook,
         (None, _) => not_movable(NOT_LIVE_CALL_MSG),
@@ -1452,7 +1474,7 @@ pub(crate) async fn move_self(lua: &Lua, tool_use_id: &str) -> MoveOutcome {
     let Some(tx) = lua.app_data_ref::<Moves>().map(|own| own.0.clone()) else {
         return not_movable(NOT_LIVE_CALL_MSG);
     };
-    let (request, rx) = MoveRequest::new(tool_use_id.to_owned(), MoveTrigger::Model);
+    let (request, rx) = MoveRequest::new(None, tool_use_id.to_owned(), MoveTrigger::Model);
     if tx.send(request).is_err() {
         return not_movable(NOT_LIVE_CALL_MSG);
     }

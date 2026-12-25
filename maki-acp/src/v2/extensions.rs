@@ -360,7 +360,8 @@ mod tests {
 
     use maki_protocol::testing::FakeHost;
     use maki_protocol::{
-        Ask, AskKinds, LoginSite, Origin, PromptInput, Seq, Sequenced, SessionEvent, SessionInfo,
+        Ask, AskKinds, LoginSite, Origin, PromptInput, Seq, Sequenced, SessionApi, SessionEvent,
+        SessionInfo,
     };
     use test_case::test_case;
     use tokio::task::JoinHandle;
@@ -369,7 +370,7 @@ mod tests {
     use crate::connection::{ID, METHOD, METHOD_NOT_FOUND};
     use crate::front::INITIALIZE;
     use crate::server::{Service, serve_on};
-    use crate::testing::{RawPeer, pipe, request};
+    use crate::testing::{RawPeer, StuckMoves, pipe, request};
     use crate::v2::codec::{EVENTS_CAPABILITY, EVENTS_VERSION};
 
     const V2: u64 = 2;
@@ -468,6 +469,15 @@ mod tests {
         /// Initialized for `client`, with one session open whose child
         /// runs, on a host with `features`.
         async fn start(client: Client, features: &[&str]) -> Self {
+            Self::start_on(client, features, |fake| fake).await
+        }
+
+        /// `wrap` is what serves the fake.
+        async fn start_on(
+            client: Client,
+            features: &[&str],
+            wrap: fn(Arc<FakeHost>) -> Arc<dyn SessionApi>,
+        ) -> Self {
             let info = SessionInfo {
                 id: HostSessionId(SESSION.into()),
                 cwd: PathBuf::from(CWD),
@@ -476,7 +486,7 @@ mod tests {
             };
             let host = Arc::new(FakeHost::new(info, Vec::new()));
             let service = Service {
-                host: host.clone(),
+                host: wrap(host.clone()),
                 launch_dir: PathBuf::from(CWD),
                 child_env: Vec::new(),
                 relay: false,
@@ -625,6 +635,21 @@ mod tests {
             .collect();
         assert_eq!(commands, [steered, Command::Reload { force: false }]);
         agent.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_move_without_an_ack_holds_up_no_request() {
+        let mut agent = Agent::start_on(Client::Maki, &all_features(), |fake| {
+            Arc::new(StuckMoves(fake))
+        })
+        .await;
+        let params = json!({"sessionId": agent.session.clone(), "toolCallId": CALL});
+        agent.send(TOOL_BACKGROUND, params).await;
+
+        let answer = agent.extension(RELOAD, json!({})).await;
+
+        assert!(answer.get("result").is_some(), "{answer}");
+        assert_eq!(agent.last_command(), Some(Command::Reload { force: false }));
     }
 
     #[test_case(Client::Plain, &all_features() ; "plain_peer")]

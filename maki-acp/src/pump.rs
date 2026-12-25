@@ -12,7 +12,7 @@ use agent_client_protocol_schema::v1::{
     SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason, ToolCallId,
     ToolCallUpdate, ToolCallUpdateFields,
 };
-use futures::StreamExt;
+use futures::{StreamExt, poll};
 use maki_protocol::{
     Ask, AskAnswer, AskId, ChunkKind, Command, CommandKey, DropReason, EventStream, Failure,
     FailureKind, ModelInfo, Origin, PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome,
@@ -21,6 +21,7 @@ use maki_protocol::{
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::task::unconstrained;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
@@ -430,6 +431,17 @@ pub(crate) fn command_key() -> CommandKey {
     CommandKey(MakiId::generate().to_string())
 }
 
+/// Runs `send` up to its first wait, where its command has its place among the
+/// others, and lets it end apart. For a move to the background, whose ack waits
+/// for a plugin: a cancel sent after it must not.
+pub(crate) async fn send_apart(send: impl Future<Output = ()> + Send + 'static) {
+    // Or a busy task could have it wait before it took its place.
+    let mut send = Box::pin(unconstrained(send));
+    if poll!(&mut send).is_pending() {
+        tokio::spawn(send);
+    }
+}
+
 pub(crate) fn encode(value: impl Serialize) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|e| RpcError::internal(e.to_string()))
 }
@@ -480,6 +492,8 @@ fn notice(line: &str) -> SessionUpdate {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
     use maki_protocol::{
         CommittedMessage, DoneReason, EndReason, MessageId, Seq, SessionTotals,
         ToolCallId as HostToolCallId, ToolStatus,
@@ -489,7 +503,9 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
     use tokio::io::{duplex, split};
+    use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+    use tokio::task::consume_budget;
 
     use super::*;
     use crate::connection::{Handler, Notification, Request, ResponseFuture};
@@ -753,6 +769,20 @@ mod tests {
 
         let answer = wait.answer.await.unwrap();
         assert_eq!(answer.pointer(STOP_REASON), Some(&json!(CANCELLED)));
+    }
+
+    /// Tokio lets a task that did a lot at once wait, which is no turn.
+    #[tokio::test]
+    async fn a_send_set_apart_takes_its_place_at_once() {
+        while poll!(pin!(consume_budget())).is_ready() {}
+        let line = Arc::new(AsyncMutex::new(()));
+        let (sent, mut sends) = unbounded_channel();
+        send_apart(async move {
+            let _in_order = line.lock().await;
+            let _ = sent.send(());
+        })
+        .await;
+        assert_eq!(sends.try_recv(), Ok(()));
     }
 
     #[test_case(DropReason::Cancelled, CANCELLED ; "cancelled")]

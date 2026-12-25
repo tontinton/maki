@@ -1984,7 +1984,7 @@ impl SessionApi for Supervisor {
     /// The same as a worker says, since every worker is this build's `maki
     /// acp`, with the plugin providers of the workers running now.
     fn info(&self) -> HostInfo {
-        host_info(false, self.inner.providers())
+        host_info(true, false, self.inner.providers())
     }
 
     /// `site` is the daemon's transport's. A worker serves its own clients

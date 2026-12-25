@@ -47,6 +47,7 @@ use self::wake::due;
 use super::acks::{Acks, digest};
 use super::lists::Lists;
 use super::log::{EventLog, Gone};
+use super::moves::Moves;
 use super::paths::Found;
 use super::ui::{PluginLists, PluginUi};
 use super::{
@@ -74,6 +75,7 @@ const BEFORE_NOT_QUEUED: &str = "the item to move before is not queued";
 const CALL_NOT_RUNNING: &str = "no call of the session runs under this id";
 const SUBAGENT_NOT_RUNNING: &str = "no subagent of the session runs under this id";
 const TASK_RUNNING: &str = "the task still runs";
+const TASK_NOT_RUNNING: &str = "no task of the session runs under this id";
 /// A title is drawn on one row, wherever it goes.
 const MAX_TITLE_BYTES: usize = 256;
 const BLANK_TITLE: &str = "a title needs something to show";
@@ -272,6 +274,7 @@ pub(super) struct Driver {
     mcp: Option<McpHandle>,
     lists: Lists,
     btws: Btws,
+    moves: Moves,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
     storage: StateDir,
@@ -514,6 +517,7 @@ impl Driver {
             mcp,
             lists,
             btws: Btws::default(),
+            moves: Moves::default(),
             storage,
             usage_cwd,
             project_answers,
@@ -587,6 +591,7 @@ impl Driver {
                 },
                 Some(raised) = self.raised.recv() => self.on_question(raised),
                 Some((id, update)) = self.btws.updated.recv() => self.on_btw(id, update),
+                () = self.moves.answered() => {}
                 Ok(()) = self.kept_model.changed() => self.on_model_kept(),
                 Some(gone) = self.gone.recv() => self.log.gone(&gone),
                 () = mcp_ready(self.mcp_pending.as_ref()), if self.mcp_pending.is_some() => {
@@ -622,6 +627,7 @@ impl Driver {
                     self.lifecycle.finish();
                 }
             }
+            self.moves.settle(&self.log.view, &mut self.acks);
             let is_cutting = !self.rewinds.is_empty();
             self.recorder.checkpoint(&self.log.view, is_cutting);
             if self.events_ended && matches!(self.lifecycle, Lifecycle::Finished) {
@@ -732,7 +738,7 @@ impl Driver {
         if let Some(info) = &subagent {
             self.note_inbox(info);
         }
-        let (rewound_by, cut) = match (&event, &subagent) {
+        let (by, cut) = match (&event, &subagent) {
             (
                 AgentEvent::HistoryCut {
                     keep_through,
@@ -744,6 +750,9 @@ impl Driver {
                 Some((keep_through.is_none(), *context_size)),
             ),
             (AgentEvent::RewindMissed, None) => (self.rewinds.pop_front(), None),
+            (AgentEvent::ToolDone(done), _) if done.backgrounded => {
+                (self.moves.sender(&done.id), None)
+            }
             _ => (None, None),
         };
         let child = subagent.as_ref().map(|info| Child {
@@ -755,7 +764,7 @@ impl Driver {
             subagent: child,
             at: now_ms(),
         });
-        self.publish_projected(projected, rewound_by.as_ref());
+        self.publish_projected(projected, by.as_ref());
         if opens_root_run {
             self.name_root_run(run_id);
         }
@@ -1496,13 +1505,19 @@ impl Driver {
                 };
                 // The run may have taken an offered post already, so it is
                 // never refused for a subscription the host let go.
+                let sent_as = key.clone();
                 let acked = if posted != Posted::Offered && self.log.client(&by).is_none() {
                     Err(not_subscribed(&by))
                 } else {
                     let found = Resolved { model, path };
                     self.command(by, key, command, found, Queuing { local, held })
                 };
-                let _ = reply.send(acked);
+                match acked.transpose() {
+                    Some(acked) => {
+                        let _ = reply.send(acked);
+                    }
+                    None => self.moves.wait(&sent_as, reply),
+                }
                 if posted != Posted::Aside {
                     self.offer_steering();
                 }
@@ -1680,6 +1695,7 @@ impl Driver {
     }
 
     /// A resend gets its first ack, whatever the disk says of its path by now.
+    /// `None` leaves the ack to [`Moves`], see [`Moves::wait`].
     fn command(
         &mut self,
         by: SubscriptionId,
@@ -1687,19 +1703,31 @@ impl Driver {
         command: Command,
         found: Resolved,
         queued: Queuing,
-    ) -> Result<CommandAck, ApiError> {
+    ) -> Result<Option<CommandAck>, ApiError> {
         // Plugin UI input is no retried intent, so keystrokes never take the
         // slots a prompt's ack needs. A hold ends with its subscription, so one
         // sent again under a new one has to hold again.
         if matches!(command, Command::Ui { .. } | Command::HoldWakes { .. }) {
-            return self.act(&by, &key, command, found, queued);
+            return self.act(&by, &key, command, found, queued).map(Some);
         }
         let sent = digest(&command);
         let is_draft = matches!(command, Command::SetDraft { .. });
         for acks in [&self.acks, &self.draft_acks] {
             if let Some(resent) = acks.resend(&key, sent) {
-                return resent;
+                return resent.map(Some);
             }
+        }
+        if let Some(waits) = self.moves.resend(&key, sent) {
+            return waits.map(|()| None);
+        }
+        if let Command::Background { call } = &command
+            && let Some(lua) = &self.lua
+        {
+            let chat = session_ref(&self.session)?.id();
+            let ask = |call: &ToolCallId| lua.move_call(chat, call);
+            let view = &self.log.view;
+            self.moves.start(view, (key, sent), by, call.clone(), ask)?;
+            return Ok(None);
         }
         let ack = self.act(&by, &key, command, found, queued)?;
         let acks = match is_draft {
@@ -1707,7 +1735,7 @@ impl Driver {
             false => &mut self.acks,
         };
         acks.keep(key, sent, ack.clone());
-        Ok(ack)
+        Ok(Some(ack))
     }
 
     fn act(
@@ -1763,7 +1791,7 @@ impl Driver {
             }
             Command::Rewind { to } => self.rewind(&to, by),
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
-            Command::TaskStop { .. } => Err(unsupported(feature::TASK_STOP)),
+            Command::TaskStop { call } => self.stop_task(&call),
             Command::TaskForget { call, part } => self.forget_task(call, part, by),
             Command::HoldWakes { on } => {
                 self.log.hold_wakes(by, on);
@@ -2027,6 +2055,28 @@ impl Driver {
             CancelTarget::Shell { .. } => return Err(unsupported(feature::CANCEL_SHELL)),
             CancelTarget::Unknown(raw) => return Err(unknown(Some(feature::CANCEL), &raw)),
         }
+        Ok(CommandAck::Accepted)
+    }
+
+    /// What `/tasks` does to the task of `call`. The plugins' registry has all
+    /// that runs in the background, a moved call of a subagent too, also while
+    /// the session only waits for that work. Any other task is a subagent of the
+    /// open run.
+    fn stop_task(&self, call: &ToolCallId) -> Result<CommandAck, ApiError> {
+        let lua = self
+            .lua
+            .as_ref()
+            .ok_or_else(|| unsupported(feature::TASK_STOP))?;
+        let plugin = lua.stop_task(session_ref(&self.session)?.id(), call);
+        if plugin.is_none() {
+            if !self.end_subagent(&call.0) {
+                return Err(rejected(RejectCode::NotRunning, TASK_NOT_RUNNING));
+            }
+            if let Some(runtime) = self.runtime() {
+                runtime.cancel_subagent(&call.0);
+            }
+        }
+        lua.task_stopped(&self.session, call, plugin.as_deref());
         Ok(CommandAck::Accepted)
     }
 

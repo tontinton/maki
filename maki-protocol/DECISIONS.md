@@ -450,6 +450,11 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   Frontends rely on this: the v2 pump settles a resent prompt key this way (the prompt
   waits, runs, ran, or left the queue before this client heard of it). Any
   `RemoteHost` must keep the order, so it hands over a command's events before its ack.
+- **The ack of `Command::Background`** can take seconds, as the hook of a plugin decides and
+  the receipt is told after that. No other command waits for it, or an Esc sent right after
+  would. So its ack can come after those of later commands. The host asks the plugin in the
+  order the commands came. A resend that comes before the ack gets the same one, and moves
+  nothing again.
 - `Command::Ui` is the exception to both rules above. A keystroke is no retried
   intent, so it keeps no ack and never evicts a prompt's. And it does not wait behind a
   command still resolving, so typing in a float never stalls on a model switch.
@@ -722,6 +727,14 @@ tell a lost answer race from a bad cursor without parsing text.
   `config_thinking`). A variant the host cannot name is refused under its wire name,
   built the same way. What every host runs has no key: prompting, the queue,
   `EndInput`, cancelling a run, an item or all, and answering.
+- A host that runs plugins lists `background` and `task_stop`, since only calls of plugins move
+  and only plugins run tasks. The host of a TUI runs none itself, so it lists neither, and the TUI
+  moves and stops what it shows on its own. A session opened with `BackgroundMode::Blocking`
+  refuses each move as `not_movable`.
+- `not_movable` comes with the reason of the plugin when it gave one. A call that waits for a
+  permission, that is no longer in the foreground or that the session never made is refused by
+  the host. So is one whose id a background call of another session of the process has, as an id
+  is unique in its session alone (decision 32) and plugins settle a moved call by its id.
 - `RejectCode` is a bare string enum and stays one (decision 19). Details go in
   `message`.
 - A run or session that fails says what a client can do about it in
@@ -884,8 +897,16 @@ that already came.
 **Consequences.**
 - The agent keeps one stop per running call in the session's mailbox, from before the
   call starts until it returns, or, for a call moved to the background, until its work
-  settles. So the same cancel stops background work, and `Command::TaskStop` stays for
-  what a plugin owns.
+  settles. So the same cancel stops background work.
+- **`Command::TaskStop { call }`** is what `/tasks` does to one of its rows, by the call that opened
+  the task: a moved call, a subagent, or a session a plugin runs beside the chat, which goes by an
+  id of its own. It is the user's stop, as the two targets are, so nothing wakes the model or tells
+  it how to resume. It is no alias of them, for three reasons. It reaches a moved call of a
+  subagent, which no target names. It works while a session whose input ended waits for its
+  background work, when nothing is left to cancel. And plugins hear of it as `TaskStopped`, which
+  they rely on to drop what they still have queued, so a remote `/tasks` does what the local one
+  does. A plain call in the foreground is no task, so for that one it is `not_running`, as it is
+  for a task that is over or was stopped before. The host lists it as `task_stop`.
 - Subagents are stopped through the session's subagent cancel map, keyed by the call
   that opened them, as the TUI does. The run's end clears that map, so the subagent a
   moved call shares its id with is stopped through the call.

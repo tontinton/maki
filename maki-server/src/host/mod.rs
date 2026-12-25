@@ -13,6 +13,7 @@ mod crash;
 mod driver;
 mod lists;
 mod log;
+mod moves;
 mod paths;
 mod ui;
 
@@ -107,6 +108,8 @@ const FEATURES: &[&str] = &[
     feature::SUBAGENT_SEND,
     feature::STEER,
 ];
+/// What takes plugins: only their calls move, and they run all tasks.
+const PLUGIN_FEATURES: &[&str] = &[feature::BACKGROUND, feature::TASK_STOP];
 const MS_PER_SECOND: u64 = 1000;
 const UNKNOWN_MESSAGE: &str = "the cursor names no message this session committed";
 const CUT_AT_A_CALL: &str = "the cursor cuts between a tool call and its result";
@@ -196,11 +199,13 @@ pub struct TrustAsk {
 
 /// What a host with these parts does, as [`LocalHost`] says it. A relay
 /// of such hosts says the same.
-pub fn host_info(plugin_ui: bool, logins: Vec<LoginProvider>) -> HostInfo {
+pub fn host_info(plugins: bool, plugin_ui: bool, logins: Vec<LoginProvider>) -> HostInfo {
+    let with_plugins = if plugins { PLUGIN_FEATURES } else { &[] };
     let ui = plugin_ui.then_some(feature::UI);
     let login = (!logins.is_empty()).then_some(feature::LOGIN);
     let features: BTreeMap<String, u32> = FEATURES
         .iter()
+        .chain(with_plugins)
         .copied()
         .chain(ui)
         .chain(login)
@@ -646,7 +651,7 @@ struct Hosted {
     /// warming the catalog can take a while.
     model_policy: Arc<ModelPolicy>,
     plans: Arc<Plans>,
-    /// Held by one `send` from resolving its command to the driver's ack,
+    /// Held by one `send` from resolving its command until the driver has it,
     /// so the session applies commands in the order they were sent.
     sends: Arc<AsyncMutex<()>>,
 }
@@ -811,7 +816,8 @@ impl LocalHost {
             .as_ref()
             .map(HostLogins::providers)
             .unwrap_or_default();
-        let mut info = host_info(params.plugin_ui.is_some(), providers);
+        let (plugins, plugin_ui) = (params.lua.is_some(), params.plugin_ui.is_some());
+        let mut info = host_info(plugins, plugin_ui, providers);
         info.trusted = params.trusted;
         // The process of a tab goes where its user goes. Any other stays in the
         // folder it loaded its config for.
@@ -1314,14 +1320,14 @@ impl SessionApi for LocalHost {
         };
         // Looked up while it waits its turn, so the paths of many clients hold
         // up a command behind them no longer than one does.
-        let (_in_order, path) = join(in_order, hosted.plans.look_up(&cmd)).await;
+        let (in_order, path) = join(in_order, hosted.plans.look_up(&cmd)).await;
         let model = match &cmd {
             Command::Config {
                 change: ConfigChange::Model { model },
             } => Some(resolve_model(model, &hosted.model_policy).await?),
             _ => None,
         };
-        request(&hosted.requests, &session, |reply| Request::Command {
+        let acked = post(&hosted.requests, &session, |reply| Request::Command {
             by: sub.clone(),
             key,
             command: cmd,
@@ -1330,8 +1336,10 @@ impl SessionApi for LocalHost {
             local: None,
             posted: Posted::Aside,
             reply,
-        })
-        .await?
+        })?;
+        // The ack of a move waits for a plugin, and a cancel sent after it must not.
+        drop(in_order);
+        acked.await.map_err(|_| ended(&session))?
     }
 
     /// The driver registers the subscription it hands out. A log of an ended
@@ -1442,9 +1450,19 @@ async fn request<T>(
     session: &SessionId,
     make: impl FnOnce(oneshot::Sender<T>) -> Request,
 ) -> Result<T, ApiError> {
+    let answer = post(requests, session, make)?;
+    answer.await.map_err(|_| ended(session))
+}
+
+/// [`request`] without the wait for its answer.
+fn post<T>(
+    requests: &UnboundedSender<Request>,
+    session: &SessionId,
+    make: impl FnOnce(oneshot::Sender<T>) -> Request,
+) -> Result<oneshot::Receiver<T>, ApiError> {
     let (reply, answer) = oneshot::channel();
     requests.send(make(reply)).map_err(|_| ended(session))?;
-    answer.await.map_err(|_| ended(session))
+    Ok(answer)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -1801,9 +1819,9 @@ mod tests {
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters,
-        ExcludedTools, FileContext, MessageId, PermissionAnswer, PlanFile, PromptInput, Sequenced,
-        SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId, ToolStatus,
-        UiEvent, UiSupport, WinId,
+        ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
+        Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
+        ToolStatus, UiEvent, UiSupport, WinId,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -2886,6 +2904,7 @@ maki.api.register_tool({
     enum CutBy {
         StopOfTheSubagent,
         StopOfTheCall,
+        StopOfTheTask,
         Esc,
         Close,
     }
@@ -2902,6 +2921,10 @@ maki.api.register_tool({
     #[test_case(CutBy::StopOfTheCall, TASK_PLUGIN, Called::Blocks, true ; "the_call_of_a_task")]
     #[test_case(CutBy::StopOfTheCall, TASK_PLUGIN, Called::Moves, true ; "the_moved_call_of_a_task")]
     #[test_case(CutBy::StopOfTheCall, BATCH_PLUGIN, Called::Moves, true ; "a_moved_batch_with_a_task")]
+    #[test_case(CutBy::StopOfTheTask, TASK_PLUGIN, Called::Blocks, true ; "a_task_stopped_from_the_list")]
+    #[test_case(CutBy::StopOfTheTask, TASK_PLUGIN, Called::Moves, true ; "a_moved_task_stopped_from_the_list")]
+    #[test_case(CutBy::StopOfTheTask, TASK_PLUGIN, Called::MovesAhead, true ; "a_moved_task_stopped_from_the_list_with_its_run_open")]
+    #[test_case(CutBy::StopOfTheTask, BATCH_PLUGIN, Called::Moves, true ; "a_task_in_a_moved_batch_stopped_from_the_list")]
     #[test_case(CutBy::Esc, TASK_PLUGIN, Called::Blocks, false ; "esc")]
     #[test_case(CutBy::Close, TASK_PLUGIN, Called::Moves, false ; "the_end_of_the_session")]
     #[test_case(CutBy::Close, BATCH_PLUGIN, Called::Moves, false ; "the_end_of_the_session_with_a_batch")]
@@ -2960,26 +2983,32 @@ maki.api.register_tool({
         let mut waits_for_move = called == Called::MovesAhead;
         let mut heard = events_until(&mut subscription, |event| {
             if let SessionEvent::Subagent { origin, .. } = &event.event {
-                child = Some(origin.child.clone());
+                child = Some(origin.clone());
             }
             waits_for_run &= !root_run_ended(event);
             waits_for_move &= !moved_a_call(event);
             child.is_some() && !waits_for_run && !waits_for_move
         })
         .await;
-        let child = child.unwrap();
-        let target = match cut {
-            CutBy::StopOfTheSubagent => Some(CancelTarget::Subagent {
+        let Origin {
+            child,
+            parent_tool_call: call,
+            ..
+        } = child.unwrap();
+        let cancel = |target| Some(Command::Cancel { target });
+        let stop = match cut {
+            CutBy::StopOfTheSubagent => cancel(CancelTarget::Subagent {
                 child: child.clone(),
             }),
-            CutBy::StopOfTheCall => Some(CancelTarget::Tool {
+            CutBy::StopOfTheCall => cancel(CancelTarget::Tool {
                 call: ToolCallId(DELEGATED_CALL.into()),
             }),
-            CutBy::Esc => Some(CancelTarget::All),
+            CutBy::StopOfTheTask => Some(Command::TaskStop { call }),
+            CutBy::Esc => cancel(CancelTarget::All),
             CutBy::Close => None,
         };
-        if let Some(target) = target {
-            send(&host, &subscription, SECOND, Command::Cancel { target }).await;
+        if let Some(stop) = stop {
+            send(&host, &subscription, SECOND, stop).await;
             heard.extend(
                 events_until(&mut subscription, |event| {
                     matches!(&event.event, SessionEvent::ToolCall { call }

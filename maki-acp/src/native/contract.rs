@@ -17,16 +17,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::future::join;
+use futures::{StreamExt, poll};
 use maki_protocol::testing::FakeHost;
 use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
-    ApiError, AskAnswer, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck,
-    CommandKey, HostInfo, ListFilter, LogEpoch, LoginFlow, LoginPage, LoginRequest, LoginSite,
-    OpenSession, PermissionAnswer, PromptInput, RejectCode, Seq, Sequenced, SessionApi,
+    ApiError, AskAnswer, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind, Command,
+    CommandAck, CommandKey, HostInfo, ListFilter, LogEpoch, LoginFlow, LoginPage, LoginRequest,
+    LoginSite, OpenSession, PermissionAnswer, PromptInput, RejectCode, Seq, Sequenced, SessionApi,
     SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    Subscription, SubscriptionId, UiSupport,
+    Subscription, SubscriptionId, ToolCallId, UiSupport,
 };
 use maki_providers::LOG_FORMAT_VERSION;
 use maki_server::testing::{
@@ -54,7 +54,9 @@ use crate::remote_host::{
     DialedReader, DialedWriter, Dialer, NEWER_MESSAGES, RemoteHost, TIMED_OUT,
 };
 use crate::server::serve_on;
-use crate::testing::{NO_LATENCY, Pipes, RawPeer, cancel_request, notification, pipe, request};
+use crate::testing::{
+    NO_LATENCY, Pipes, RawPeer, StuckMoves, cancel_request, notification, pipe, request,
+};
 
 const FEED_CAPACITY: usize = 64;
 const CLIENT: &str = "contract";
@@ -641,6 +643,32 @@ async fn a_client_that_never_reads_is_dropped_by_the_host() {
         }
     }
     assert!(drafts < FLOOD, "{UNBOUNDED}");
+}
+
+/// A plugin takes its time over a move, and an Esc right behind it has to land.
+#[tokio::test(start_paused = true)]
+async fn a_move_without_an_ack_holds_up_no_command() {
+    let cwd = TempDir::new().unwrap();
+    let session = SessionId(SESSION.into());
+    let info = SessionInfo {
+        id: session.clone(),
+        cwd: cwd.path().to_path_buf(),
+        history_cwd: None,
+        host: HostInfo::default(),
+    };
+    let fake = Arc::new(FakeHost::new(info, Vec::new()));
+    let pipes = Pipes::new(Arc::new(StuckMoves(fake)), cwd.path(), NO_LATENCY);
+    let remote = remote_host(&pipes, FEED_CAPACITY).await;
+    let subscription = remote.subscribe(subscribe_request(&session)).await;
+    let sub = subscription.expect(SUBSCRIBE_FAILED).id;
+    let background = Command::Background {
+        call: ToolCallId(GUARDED_CALL.into()),
+    };
+    let mut moving = Box::pin(remote.send(&sub, key(FIRST), background));
+    assert!(poll!(&mut moving).is_pending());
+    let target = CancelTarget::All;
+    let cancel = remote.send(&sub, key(SECOND), Command::Cancel { target });
+    assert_eq!(guarded(cancel).await, Ok(CommandAck::Accepted));
 }
 
 /// The host applied an `Attend` and the connection took its ack: the

@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use maki_agent::headless::PromptSlots;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::{AgentMode, Envelope, RunOrigin, SessionEndReason};
-use maki_lua::EventHandle;
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
-use maki_protocol::{Ask, AskId, SessionId, SubscriptionId, UiEvent};
+use maki_lua::{EventHandle, MoveOutcome};
+use maki_protocol::{Ask, AskId, SessionId, SubscriptionId, ToolCallId, UiEvent};
 use maki_providers::provider::BoxFuture;
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
+use tokio::sync::oneshot;
 
 use crate::host::UiEvents;
 
@@ -79,6 +80,37 @@ impl LuaHost {
                 title,
             },
         );
+    }
+
+    /// Asks `call` of `chat` to move to the background, as Ctrl+B does. It
+    /// answers once the hook of its plugin ran.
+    pub(crate) fn move_call(
+        &self,
+        chat: MakiId,
+        call: &ToolCallId,
+    ) -> oneshot::Receiver<MoveOutcome> {
+        self.handle.request_background_in(chat, call.0.clone())
+    }
+
+    /// The user stops what `chat` runs in the background under `call`. Answers
+    /// the plugin it was of, `None` when nothing runs there or it was stopped
+    /// before.
+    pub(crate) fn stop_task(&self, chat: MakiId, call: &ToolCallId) -> Option<Arc<str>> {
+        self.handle.stop_task(chat, &call.0)
+    }
+
+    /// For after the stop, so a handler finds the task gone.
+    pub(crate) fn task_stopped(
+        &self,
+        session: &SessionId,
+        call: &ToolCallId,
+        plugin: Option<&str>,
+    ) {
+        let stopped = HostEvent::TaskStopped {
+            id: &call.0,
+            plugin,
+        };
+        self.handle.fire(Some(session), stopped);
     }
 
     /// An install is a queued request, so this never waits on the Lua thread.

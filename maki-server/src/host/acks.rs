@@ -32,7 +32,7 @@ impl Acks {
         Some(if *sent == digest {
             Ok(ack.clone())
         } else {
-            Err(rejected(RejectCode::KeyReused, KEY_REUSED))
+            Err(key_reused())
         })
     }
 
@@ -45,6 +45,10 @@ impl Acks {
         self.order.push_back(key.clone());
         self.kept.insert(key, (digest, ack));
     }
+}
+
+pub(super) fn key_reused() -> ApiError {
+    rejected(RejectCode::KeyReused, KEY_REUSED)
 }
 
 /// What a resend must match. It lives one epoch in one process, so the

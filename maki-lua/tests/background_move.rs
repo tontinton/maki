@@ -60,6 +60,7 @@ const MOVED_AT_TIMEOUT: &str = "Hit its 0 s timeout and was moved to the backgro
 const DECLINED: &str = "movable declined to move";
 const TIMED_OUT: &str = "timed out after";
 const RUN_ENDED: &str = "the run this call reports to has ended";
+const ID_TAKEN: &str = "a background call of another session has the same id";
 const CANCELLED: &str = "cancelled";
 const HOOK: &str = "hook";
 /// `MAX_BACKGROUND_TASKS`, which the crate keeps private.
@@ -352,6 +353,48 @@ fn a_receipt_answers_the_dispatcher_and_the_final_reply_reaches_the_chat_once() 
         (FINAL_REPLY.to_owned(), false)
     );
     assert_eq!(chat.mailbox.drain().len(), 1);
+}
+
+/// Two chats of one process can each have a call of the same id.
+#[test]
+fn a_host_moves_and_stops_only_what_its_chat_runs() {
+    let mut host = Host::new();
+    let (chat, other) = (Chat::live(), Chat::live());
+    let mut running = Running::start(&host, chat.id, MOVABLE, movable_input());
+    running.wait_movable();
+    let handle = host.host.event_handle();
+    let move_in = |chat| {
+        let asked = handle.request_background_in(chat, CALL_ID.to_owned());
+        wait_reply(asked, WAIT)
+    };
+
+    assert_eq!(move_in(other.id), Some(MoveOutcome::NoHook));
+    assert_eq!(move_in(chat.id), Some(MoveOutcome::Moved));
+    assert!(running.result().backgrounded);
+
+    assert_eq!(handle.stop_task(other.id, CALL_ID), None);
+    assert_eq!(handle.stop_task(chat.id, CALL_ID).as_deref(), Some(PLUGIN));
+    assert_eq!(handle.stop_task(chat.id, CALL_ID), None);
+    host.task_done();
+}
+
+/// A moved call is settled by its id alone, so the end of one would settle and
+/// stop the other.
+#[test]
+fn a_call_stays_while_another_chat_has_its_id_in_the_background() {
+    let host = Host::new();
+    let (chat, other) = (Chat::live(), Chat::live());
+    assert!(moved(&host, &other).result().backgrounded);
+    let mut running = Running::start(&host, chat.id, MOVABLE, movable_input());
+    running.wait_movable();
+
+    assert_eq!(host.request(), MoveOutcome::NotMovable(ID_TAKEN.to_owned()));
+    assert_eq!(other.mailbox.unsettled(), [CALL_ID]);
+
+    host.release(MOVABLE);
+    let done = running.result();
+    assert!(!done.backgrounded);
+    assert_eq!(done_text(&done), (FINAL_REPLY.to_owned(), false));
 }
 
 #[test]

@@ -1415,7 +1415,7 @@ fn header_line(header: &BufferSnapshot) -> Option<StyledLine> {
     header.lines.first().map(styled_line)
 }
 
-fn is_open(call: &ToolCall) -> bool {
+pub(crate) fn is_open(call: &ToolCall) -> bool {
     matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
 }
 

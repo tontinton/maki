@@ -28,6 +28,9 @@ use crate::remote_host::{DialedReader, DialedWriter, Dialer};
 use crate::server::{Service, serve_on};
 
 #[cfg(test)]
+pub(crate) use stuck_moves::StuckMoves;
+
+#[cfg(test)]
 pub(crate) use raw_peer::{PEER, RawPeer, cancel_request, connect, notification, pipe, request};
 
 pub const NO_LATENCY: Duration = Duration::ZERO;
@@ -164,6 +167,74 @@ async fn delay(
         let _ = to.shutdown().await;
     };
     join(take, deliver).await;
+}
+
+#[cfg(test)]
+mod stuck_moves {
+    use std::future::pending;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use maki_protocol::testing::FakeHost;
+    use maki_protocol::{
+        ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, LoginFlow, LoginRequest,
+        LoginSite, OpenSession, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals,
+        SubscribeRequest, Subscription, SubscriptionId,
+    };
+
+    /// The fake, whose plugins never answer a move.
+    pub struct StuckMoves(pub Arc<FakeHost>);
+
+    #[async_trait]
+    impl SessionApi for StuckMoves {
+        async fn send(
+            &self,
+            sub: &SubscriptionId,
+            key: CommandKey,
+            cmd: Command,
+        ) -> Result<CommandAck, ApiError> {
+            if matches!(cmd, Command::Background { .. }) {
+                pending::<()>().await;
+            }
+            self.0.send(sub, key, cmd).await
+        }
+
+        async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
+            self.0.open(req).await
+        }
+
+        async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
+            self.0.list(filter).await
+        }
+
+        async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError> {
+            self.0.subscribe(req).await
+        }
+
+        async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError> {
+            self.0.detach(sub).await
+        }
+
+        async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError> {
+            self.0.close(id).await
+        }
+
+        async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
+            self.0.delete(id).await
+        }
+
+        fn info(&self) -> HostInfo {
+            self.0.info()
+        }
+
+        async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
+            self.0.login(req, site).await
+        }
+
+        async fn logout(&self, provider: &str) -> Result<(), ApiError> {
+            self.0.logout(provider).await
+        }
+    }
 }
 
 #[cfg(test)]
