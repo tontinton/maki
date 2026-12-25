@@ -6504,6 +6504,7 @@ fn bash_permission_scopes_whole_line_keeps_deny_scopes() {
 #[test_case::test_case("echo \"$\\\n{x:-\"'\"}\"; touch m #'" ; "string_expansion_split_by_line_break")]
 #[test_case::test_case("echo \"\\\\`touch m`\"" ; "string_backtick_after_escaped_backslash")]
 #[test_case::test_case("echo \\\\`touch m`" ; "word_backtick_after_escaped_backslash")]
+#[test_case::test_case("cat <<E <(touch m)\nhi\nE" ; "process_substitution_after_heredoc_start")]
 #[test_case::test_case("echo hi \\\r\ntouch m" ; "escaped_crlf")]
 #[test_case::test_case("echo \"${x:-'`touch m`'}\"" ; "quoted_expansion_single_quoted_backtick")]
 #[test_case::test_case("echo \"${x:-'$(touch m)'}\"" ; "quoted_expansion_single_quoted_dollar_paren")]
@@ -6531,7 +6532,8 @@ fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
 
 /// Bash never expands single-quoted strings, `$'...'`, comments, a heredoc with
 /// a quoted delimiter or anything after a backslash, so `$(` or a backtick there
-/// is just text and an allowed command stays allowed.
+/// is just text and an allowed command stays allowed. The same goes for `<(` and
+/// `>(` in double quotes and in any heredoc.
 #[test_case::test_case("cat <<'E'\n $(touch m) `x`\nE" ; "single_quoted_delimiter")]
 #[test_case::test_case("cat <<\"E\"\n $(touch m)\nE" ; "double_quoted_delimiter")]
 #[test_case::test_case("cat <<\\E\n `touch m`\nE" ; "escaped_delimiter")]
@@ -6546,6 +6548,9 @@ fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
 #[test_case::test_case("cat <<'E' > out\n `x`\nE\necho hi" ; "quoted_heredoc_into_file")]
 #[test_case::test_case("cat <<-E\n\thi\n\tE" ; "heredoc_dash_tab_indented_end")]
 #[test_case::test_case("echo ${x%.*}" ; "expansion_pattern")]
+#[test_case::test_case("rg \"Vec<(String, u32)>\" src" ; "input_process_substitution_in_string")]
+#[test_case::test_case("node -e \"xs.map(x=>(x*2))\"" ; "output_process_substitution_in_string")]
+#[test_case::test_case("cat <<E\nx=>({a:x}) $HOME\nE" ; "process_substitution_in_heredoc")]
 fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
     let (reg, _host) = builtins_host();
 

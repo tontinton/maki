@@ -317,6 +317,11 @@ local COMPLEX_TYPES = {
 -- false hit is one more prompt.
 local SUBSTITUTION_MARKERS = { "$(", "`", "<(", ">(" }
 
+-- In double quotes and heredoc bodies bash leaves `<(` and `>(` alone, and code
+-- like `Vec<(A, B)>` or `x=>(x)` is full of them.
+local QUOTED_MARKERS = { "$(", "`" }
+local QUOTED_TYPES = { string = true, string_content = true, heredoc_body = true, heredoc_content = true }
+
 -- Bash glues the next line onto a `$` and ends the command at a CRLF. The tree
 -- does neither.
 local MISREAD_LINE_BREAKS = { "$\\\n", "\\\r\n" }
@@ -377,8 +382,10 @@ local function is_heredoc_misread(node, source)
     return true
   end
   if open == "" then
+    -- This also holds the rest of the `<<E` line. Bash does run `<(` there, but
+    -- the tree shows it, so `is_complex` finds it.
     body = strip_escapes(body)
-    if contains_any(body, SUBSTITUTION_MARKERS) then
+    if contains_any(body, QUOTED_MARKERS) then
       return true
     end
   end
@@ -416,7 +423,7 @@ local function is_text_misread(node, kind, source)
   if PATTERN_TYPES[kind] and (node:parent():type() == "command" or text:find(QUOTE_PATTERN)) then
     return true
   end
-  return contains_any(text, SUBSTITUTION_MARKERS)
+  return contains_any(text, QUOTED_TYPES[kind] and QUOTED_MARKERS or SUBSTITUTION_MARKERS)
 end
 
 local function is_complex(node, source)
