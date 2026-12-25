@@ -451,28 +451,6 @@ impl AgentError {
         self.non_login_error().is_some_and(|error| error.is_quota)
     }
 
-    /// Every server words the refusal its own way (`parameters: ['thinking']`,
-    /// `argument supplied: thinking`, `["body","thinking"]`), so we look for
-    /// the name as a whole word. `-` and `_` count as part of a word, or the
-    /// `kimi-k2-thinking` model id that servers echo back would match too.
-    /// A gateway that translates to the Responses API names `reasoning_effort`
-    /// as `reasoning.effort`.
-    pub fn rejects_param(&self, param: &str) -> bool {
-        let Self::Api {
-            status, message, ..
-        } = self
-        else {
-            return false;
-        };
-        BODY_REFUSED_STATUSES.contains(status)
-            && (message
-                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
-                .any(|word| word == param)
-                || param
-                    .split_once('_')
-                    .is_some_and(|(parent, child)| message.contains(&format!("{parent}.{child}"))))
-    }
-
     pub fn is_unsupported_reasoning_summary(&self) -> bool {
         let Self::Api { message, .. } = self else {
             return false;
@@ -778,30 +756,6 @@ mod tests {
             expected
         );
         assert!(!api(400).is_unsupported_reasoning_summary());
-    }
-
-    const THINKING_PARAM: &str = "thinking";
-
-    #[test_case(400, r#"{"error":{"message":"litellm.UnsupportedParamsError: azure does not support parameters: ['thinking'], for model=gpt-5.6-terra."}}"#, true ; "litellm")]
-    #[test_case(400, r#"{"error":{"message":"Unrecognized request argument supplied: thinking","param":null}}"#, true ; "azure_openai")]
-    #[test_case(422, r#"{"detail":[{"type":"extra_forbidden","loc":["body","thinking"]}]}"#, true ; "pydantic_extra_forbidden")]
-    #[test_case(400, r#"{"error":{"message":"model kimi-k2-thinking does not exist"}}"#, false ; "model_id_containing_the_name")]
-    #[test_case(400, r#"{"error":{"message":"unknown field reasoning_thinking_budget"}}"#, false ; "longer_field_name")]
-    #[test_case(500, r#"{"error":{"message":"unsupported parameter: thinking"}}"#, false ; "server_error")]
-    fn rejects_param_finds_the_name_as_a_token(status: u16, body: &str, expected: bool) {
-        assert_eq!(
-            api_msg(status, body).rejects_param(THINKING_PARAM),
-            expected
-        );
-    }
-
-    const EFFORT_PARAM: &str = "reasoning_effort";
-
-    #[test_case(r#"{"error":{"message":"unsupported parameter: reasoning_effort"}}"#, true ; "chat_spelling")]
-    #[test_case(r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning.effort"}}"#, true ; "responses_spelling")]
-    #[test_case(UNKNOWN_PARAMETER_BODY, false ; "other_reasoning_field")]
-    fn rejects_param_knows_both_effort_spellings(body: &str, expected: bool) {
-        assert_eq!(api_msg(400, body).rejects_param(EFFORT_PARAM), expected);
     }
 
     fn opencode_body(error_type: &str, message: &str) -> String {

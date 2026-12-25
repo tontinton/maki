@@ -932,6 +932,16 @@ mod tests {
         400,
         r#"{"error":{"message":"unsupported parameter: reasoning_effort","type":"invalid_request_error"}}"#,
     );
+    const XAI_REFUSAL: Canned = Canned::json(
+        400,
+        r#"{"code":"Client specified an invalid argument","error":"Model grok-4 does not support parameter reasoningEffort."}"#,
+    );
+    const STREAMED_REFUSAL: Canned = Canned::sse(
+        "data: {\"error\":{\"message\":\"unsupported parameter: reasoning_effort\"}}\n\n",
+    );
+    const BROKEN_STREAM: Canned = Canned::sse(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream broke\"}}\n\n",
+    );
     const HIGH_REFUSAL: Canned = Canned::json(
         400,
         r#"{"error":{"message":"Unsupported value: 'high'","param":"reasoning_effort"}}"#,
@@ -1045,17 +1055,28 @@ mod tests {
 
     /// `supports_thinking = true` was accepted and sent nothing before, so an
     /// entry that has it must keep working on a gateway that takes no effort.
+    #[test_case(&[XAI_REFUSAL, ANSWER, ANSWER] ; "worded_its_own_way")]
+    #[test_case(&[STREAMED_REFUSAL, ANSWER, ANSWER] ; "inside_the_stream")]
     #[tokio::test]
-    async fn a_refused_pinned_effort_is_dropped_and_remembered() {
-        const SCRIPT: &[Canned] = &[EFFORT_REFUSAL, ANSWER, ANSWER, EFFORT_REFUSAL];
+    async fn a_refused_pinned_effort_is_dropped_and_remembered(script: &'static [Canned]) {
         let gateway = Gateway::serve_model(
             json!({"id": GATEWAY_MODEL, "supports_thinking": true}),
-            SCRIPT,
+            script,
         );
 
         assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
         assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
         assert_eq!(gateway.sent(EFFORT_FIELD), [true, false, false]);
+    }
+
+    /// The user already sees the first half, so a replay would show it twice.
+    #[tokio::test]
+    async fn a_stream_that_breaks_halfway_is_not_replayed() {
+        const SCRIPT: &[Canned] = &[BROKEN_STREAM, ANSWER];
+        let gateway = Gateway::serve(Value::Null, SCRIPT);
+
+        assert!(gateway.ask().await.is_err());
+        assert_eq!(gateway.sent_thinking(), [true]);
     }
 
     /// LiteLLM in front of Azure refuses the block and takes the effort, so one
