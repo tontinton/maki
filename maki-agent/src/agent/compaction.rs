@@ -1322,6 +1322,10 @@ fn finish_compact(
         ttft_ms,
         ..
     } = answered;
+    if response.stop_reason == Some(StopReason::Refusal) {
+        // As in a turn, what came before the refusal is void.
+        response.message.content.clear();
+    }
     let called_tools = response.message.has_tool_calls();
     response
         .message
@@ -2238,6 +2242,7 @@ mod tests {
     enum Reply {
         Overflow,
         Empty,
+        RefusedMidway,
         Summary,
         ToolCall,
     }
@@ -2257,6 +2262,10 @@ mod tests {
                 usage,
                 stop_reason: Some(StopReason::MaxTokens),
                 ..Default::default()
+            }),
+            Reply::RefusedMidway => Ok(StreamResponse {
+                usage,
+                ..text_response(StopReason::Refusal)
             }),
             Reply::Summary => Ok(StreamResponse {
                 usage,
@@ -2289,6 +2298,8 @@ mod tests {
     #[test_case(&[Reply::Empty, Reply::Summary], true ; "empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Empty, Reply::Summary], true ; "overflow_then_empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Overflow, Reply::Empty], false ; "no_retry_past_the_attempt_budget")]
+    #[test_case(&[Reply::RefusedMidway, Reply::Summary], true ; "refused_midway_then_summary")]
+    #[test_case(&[Reply::RefusedMidway, Reply::RefusedMidway], false ; "refused_midway_twice_fails")]
     #[test_case(&[Reply::ToolCall, Reply::Summary], true ; "tool_call_then_summary")]
     #[test_case(&[Reply::ToolCall, Reply::ToolCall], false ; "tool_call_twice_fails")]
     #[tokio::test]
@@ -3745,6 +3756,7 @@ mod tests {
     /// The session provider holds one response, so a retry would panic, and
     /// a wait would hang. A smaller replayed budget would miss the cache.
     #[test_case(|| Ok(text_response(StopReason::MaxTokens)) ; "truncated")]
+    #[test_case(|| Ok(text_response(StopReason::Refusal)) ; "refused_midway")]
     #[test_case(empty_reply ; "empty")]
     #[test_case(tool_call_reply ; "called_tools")]
     #[test_case(|| Err(AgentError::api(RATE_LIMITED_STATUS, SUMMARY_FAILURE)) ; "rate_limited")]
