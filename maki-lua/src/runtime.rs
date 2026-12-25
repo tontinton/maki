@@ -4634,9 +4634,11 @@ impl LuaRuntime {
             return None;
         }
         let force_prompt: bool = table.opt_bool("force_prompt").unwrap_or(false);
+        let deny_scopes: Option<Vec<String>> = table.opt("deny_scopes").ok()?;
         Some(PermissionScopes {
             scopes,
             force_prompt,
+            deny_scopes: deny_scopes.unwrap_or_default(),
         })
     }
 
