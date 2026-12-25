@@ -20,6 +20,8 @@ use maki_config::Permission;
 /// Fields of the value a [`HookStage::Output`] hook sees and returns.
 pub const OUTPUT_TEXT: &str = "text";
 pub const OUTPUT_IS_ERROR: &str = "is_error";
+/// Only a returned value carries this one: markdown for the user alone.
+pub const OUTPUT_DISPLAY: &str = "display";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum HookStage {
@@ -173,7 +175,7 @@ pub trait ToolHook: Send + Sync + 'static {
 
     /// `value` is the call's input at [`HookStage::Input`], and
     /// `{ [OUTPUT_TEXT]: string, [OUTPUT_IS_ERROR]: bool }` at
-    /// [`HookStage::Output`].
+    /// [`HookStage::Output`]. A replaced output may add [`OUTPUT_DISPLAY`].
     fn run<'a>(
         &'a self,
         stage: HookStage,

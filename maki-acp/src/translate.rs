@@ -303,7 +303,7 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
         ToolCallStatus::Completed
     };
 
-    let content = match event.output.as_ref() {
+    let mut content = match event.output.as_ref() {
         ToolOutput::Diff {
             path,
             before,
@@ -324,6 +324,12 @@ pub fn tool_done(event: &ToolDoneEvent, cwd: &Path, home: Option<&Path>) -> Sess
             }
         }
     };
+
+    if let Some(display) = event.output.display() {
+        content.push(ToolCallContent::Content(Content::new(ContentBlock::Text(
+            TextContent::new(display),
+        ))));
+    }
 
     let raw_text = event.output.as_text();
     let mut fields = ToolCallUpdateFields::new().status(status).content(content);
@@ -481,6 +487,7 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
+    use maki_agent::TextOutput;
     use maki_providers::{ImageMediaType, ImageSource};
     use serde_json::json;
     use tempfile::TempDir;
@@ -784,6 +791,21 @@ mod tests {
             .unwrap()
             .get("locations")
             .cloned()
+    }
+
+    #[test]
+    fn done_sends_hook_display_after_the_output() {
+        const DISPLAY: &str = "for the user";
+        let output = ToolOutput::Plain(TextOutput {
+            display: Some(DISPLAY.into()),
+            ..TextOutput::from("done")
+        });
+        let event = done_event("bash", output, false, None);
+        let update = tool_done(&event, Path::new(CWD), Some(Path::new(HOME)));
+        let json = serde_json::to_value(update).unwrap();
+        let content = json["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["content"]["text"], DISPLAY);
     }
 
     #[test]

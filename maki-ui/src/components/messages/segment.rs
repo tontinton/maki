@@ -95,6 +95,7 @@ pub(super) struct Segment {
     typewriters: HashMap<u64, Typewriter>,
     elapsed: Option<ElapsedSpan>,
     snapshot_base: Option<usize>,
+    display_base: Option<usize>,
     /// The lines were built for another width or theme, so code blocks and
     /// tables are still wrapped to the old width and spans carry the old
     /// palette. Only the content ages, never the height, so a segment the
@@ -227,6 +228,10 @@ impl Segment {
         }
     }
 
+    pub fn in_display(&self, source_line: usize) -> bool {
+        self.display_base.is_some_and(|base| source_line >= base)
+    }
+
     fn invalidate_height(&self) {
         self.cached_height.set(None);
     }
@@ -352,6 +357,7 @@ impl Segment {
         self.gutter_spins = tl.gutter_spins;
         self.elapsed = tl.elapsed;
         self.snapshot_base = tl.snapshot_base;
+        self.display_base = tl.display_base;
         self.truncation = tl.truncation;
         self.set_lines(tl.lines);
     }
@@ -376,6 +382,7 @@ impl Segment {
             self.reveals = tl.reveals;
             self.elapsed = tl.elapsed;
             self.snapshot_base = tl.snapshot_base;
+            self.display_base = tl.display_base;
         } else {
             self.apply_highlight(tl, worker);
         }
@@ -816,6 +823,7 @@ mod tests {
             gutter,
             gutter_spins,
             snapshot_base: None,
+            display_base: None,
             truncation: SectionFlags::default(),
             elapsed: None,
         }

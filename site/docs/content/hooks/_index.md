@@ -125,6 +125,27 @@ first on the receipt the model gets at the move, with `ctx.receipt = true`, then
 the final result. Redact both, since a receipt can hold the last lines of the
 output. Turning a receipt into an error undoes the move and stops the work.
 
+### Showing text to the user only
+
+An output layer can set `display` to a markdown string. Maki draws it below the
+tool row and saves it with the session. The model does not get it, so it costs
+no tokens:
+
+```lua
+maki.api.set_slot("tool.bash.output", function(prev, out, ctx)
+  if out.is_error then
+    out.display = "Ran in `" .. (ctx.input.workdir or ".") .. "`"
+  end
+  return prev(out, ctx)
+end)
+```
+
+A collapsed row shows the first 20 lines, and a click shows the rest. Every
+layer shares the one `display` string, so append to it if it is already set.
+ACP clients get it as an extra content block of the call. It is not shown for a
+call inside `batch` or `code_execution`, or for a call that moved to the
+background.
+
 ### Asking the user
 
 Some calls are risky in a way only a plugin can spot. Return
