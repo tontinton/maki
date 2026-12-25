@@ -6,6 +6,7 @@ use std::sync::Arc;
 use base64::Engine;
 use image::{ImageBuffer, RgbaImage};
 use maki_agent::{ImageMediaType, ImageSource};
+use maki_providers::avif;
 
 pub(crate) const MAX_IMAGE_PIXELS: usize = 8_000_000;
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -17,6 +18,8 @@ const IMAGE_EXTENSIONS: &[(&str, ImageMediaType)] = &[
     ("jpeg", ImageMediaType::Jpeg),
     ("gif", ImageMediaType::Gif),
     ("webp", ImageMediaType::Webp),
+    // What `load_file_image` turns it into.
+    ("avif", ImageMediaType::Png),
 ];
 
 pub fn media_type_for(path: &Path) -> Option<ImageMediaType> {
@@ -75,6 +78,9 @@ pub fn load_file_image(path: &Path, media_type: ImageMediaType) -> Result<ImageS
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(FILE_TOO_LARGE_MSG.into());
     }
+    if avif::is_avif(&bytes) {
+        return avif::to_png(&bytes).map_err(|e| format!("{}: {e}", path.display()));
+    }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(ImageSource::new(media_type, Arc::from(b64)))
 }
@@ -116,12 +122,15 @@ mod tests {
 
     const SMALL_IMAGE_BYTES: u64 = 13;
     const IMAGE_FILE_NAME: &str = "test.png";
+    const AVIF: &[u8] = include_bytes!("../../maki-providers/tests/fixtures/avif/still.avif");
+    const HUGE_AVIF: &[u8] = include_bytes!("../../maki-providers/tests/fixtures/avif/huge.avif");
 
     #[test_case("file:///home/user/photo.png",      "/home/user/photo.png",  ImageMediaType::Png  ; "file_uri_png")]
     #[test_case("file:///home/user/photo.jpg",      "/home/user/photo.jpg",  ImageMediaType::Jpeg ; "file_uri_jpg")]
     #[test_case("file:///home/user/photo.jpeg",     "/home/user/photo.jpeg", ImageMediaType::Jpeg ; "file_uri_jpeg")]
     #[test_case("file:///home/user/photo.gif",       "/home/user/photo.gif",  ImageMediaType::Gif  ; "file_uri_gif")]
     #[test_case("file:///home/user/photo.webp",      "/home/user/photo.webp", ImageMediaType::Webp ; "file_uri_webp")]
+    #[test_case("file:///home/user/photo.AVIF",      "/home/user/photo.AVIF", ImageMediaType::Png  ; "file_uri_avif")]
     #[test_case("/home/user/photo.png",              "/home/user/photo.png",  ImageMediaType::Png  ; "absolute_path")]
     #[test_case("  /home/user/photo.jpg\n",          "/home/user/photo.jpg",  ImageMediaType::Jpeg ; "trimmed_whitespace")]
     #[test_case("'/home/user/photo.png'",            "/home/user/photo.png",  ImageMediaType::Png  ; "single_quoted")]
@@ -184,5 +193,30 @@ mod tests {
         let path = dir.path().join(IMAGE_FILE_NAME);
         File::create(&path).unwrap().set_len(len).unwrap();
         load_file_image(&path, ImageMediaType::Png).map(|source| source.media_type)
+    }
+
+    /// Sites serve AVIF under any name, so the bytes decide.
+    #[test_case("photo.AVIF" ; "uppercase_extension")]
+    #[test_case("photo.jpg"  ; "wrong_extension")]
+    fn load_file_image_turns_avif_into_png(file_name: &str) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(file_name);
+        fs::write(&path, AVIF).unwrap();
+        let source = load_file_image(&path, media_type_for(&path).unwrap()).unwrap();
+        assert_eq!(source.media_type, ImageMediaType::Png);
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&*source.data)
+            .unwrap();
+        let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!((img.width(), img.height()), (16, 32));
+    }
+
+    #[test_case(&AVIF[..AVIF.len() - 1] ; "truncated")]
+    #[test_case(HUGE_AVIF               ; "pixel_bomb")]
+    fn load_file_image_rejects_a_bad_avif(bytes: &[u8]) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("photo.avif");
+        fs::write(&path, bytes).unwrap();
+        assert!(load_file_image(&path, ImageMediaType::Png).is_err());
     }
 }
