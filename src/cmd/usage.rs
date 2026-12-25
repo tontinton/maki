@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env;
@@ -273,25 +274,35 @@ fn past_paid(total: &StoredTokenUsage, claimed: &StoredTokenUsage) -> StoredToke
 /// model keeps a session that moved models from pricing its whole remainder
 /// against the last one. The part past the breakdown that a headless run never
 /// splits lands under the model it recorded.
+///
+/// The breakdown can claim too much. A headless run saves only a total, and when
+/// the TUI later opens that session it books all of it under one model, even what
+/// the rounds billed on others. So the shares only get what the rounds left over.
 fn leftover(session: &SessionUsage, rows: &[TurnUsage]) -> HashMap<String, StoredTokenUsage> {
     let mut claimed: HashMap<String, StoredTokenUsage> = HashMap::new();
-    let mut total = StoredTokenUsage::default();
     for row in rows {
         *claimed.entry(row.model.clone()).or_default() += row.usage;
-        total += row.usage;
     }
+    let mut unclaimed = breakdown_gap(&session.total, &claimed);
     let mut left: HashMap<String, StoredTokenUsage> = HashMap::new();
-    let mut placed = StoredTokenUsage::default();
-    for (spec, recorded) in &session.usage_by_spec {
+    // When the shares do not all fit, the last ones are cut. Sorting makes that
+    // the same ones on every run.
+    for (spec, recorded) in BTreeMap::from_iter(&session.usage_by_spec) {
         let share = past_paid(recorded, &claimed.get(spec).copied().unwrap_or_default());
-        placed += share;
-        if !is_zero(&share) {
-            left.insert(spec.clone(), share);
+        let excess = past(&share, &unclaimed);
+        let mut placed = past(&share, &excess);
+        if is_zero(&placed) {
+            continue;
         }
+        // A cut share keeps its price in proportion. Without one it would be
+        // billed at list rates, which a subscription never paid.
+        let kept = placed.total() as f64 / share.total() as f64;
+        placed.cost = share.cost.map(|cost| cost * kept);
+        unclaimed = past(&unclaimed, &placed);
+        left.insert(spec.clone(), placed);
     }
-    let rest = past_paid(&past_paid(&session.total, &total), &placed);
-    if !is_zero(&rest) {
-        *left.entry(session.model.clone()).or_default() += rest;
+    if !is_zero(&unclaimed) {
+        *left.entry(session.model.clone()).or_default() += unclaimed;
     }
     left
 }
@@ -649,6 +660,7 @@ mod tests {
     const USAGE_DAY_B: Tokens = (30, 40, 15, 8);
     const USAGE_SUM: Tokens = (40, 60, 20, 10);
     const NO_TOKENS: Tokens = (0, 0, 0, 0);
+    const HALF_OF_SUM: Tokens = (20, 30, 10, 5);
     const RECORDED_COST: f64 = 1.25;
     const RECORDED_PAID: f64 = 0.75;
     const DAY: u64 = 86_400;
@@ -1144,20 +1156,25 @@ mod tests {
         assert_eq!(tokens(&spec(&usage, "2026-01-03", GLM)), NO_TOKENS);
     }
 
-    #[test]
-    fn a_session_that_moved_models_keeps_each_models_own_remainder() {
+    /// Sonnet spent [`USAGE_DAY_A`] and GLM [`USAGE_DAY_B`] in every case.
+    /// "Seeded" is a headless session the TUI opened on Sonnet, so the breakdown
+    /// says Sonnet spent it all.
+    #[test_case(&[(SONNET, USAGE_DAY_A), (GLM, USAGE_DAY_B)], &[(GLM, USAGE_DAY_B)] ; "moved_models")]
+    #[test_case(&[(SONNET, USAGE_SUM)], &[(SONNET, USAGE_DAY_A), (GLM, USAGE_DAY_B)] ; "seeded_and_all_claimed")]
+    #[test_case(&[(SONNET, USAGE_SUM)], &[(GLM, USAGE_DAY_B)] ; "seeded_and_partly_claimed")]
+    fn a_session_on_two_models_reports_each_models_own_spend(
+        breakdown: &[SpecTokens<'_>],
+        billed: &[SpecTokens<'_>],
+    ) {
         let mut usage = Accumulator::default();
-        // The ledger only saw the GLM rounds, so the session's Sonnet spend is
-        // unclaimed and must stay Sonnet rather than follow the last model.
-        let s = session(
-            EPOCH,
-            GLM,
-            &[(SONNET, USAGE_DAY_A), (GLM, USAGE_DAY_B)],
-            USAGE_SUM,
-        );
+        let s = session(EPOCH, GLM, breakdown, USAGE_SUM);
+        let rows: Vec<TurnUsage> = billed
+            .iter()
+            .map(|(model, tokens)| round(EPOCH, model, *tokens))
+            .collect();
         attribute_rounds(
             &s,
-            &[round(EPOCH, GLM, USAGE_DAY_B)],
+            &rows,
             &default_opts(),
             &TimeZone::UTC,
             &open_range(),
@@ -1239,18 +1256,18 @@ mod tests {
         assert_eq!(tokens(&spec(&there, "2026-01-03", GLM)), USAGE_DAY_B);
     }
 
-    #[test]
-    fn the_unclaimed_spend_keeps_what_it_was_recorded_to_cost() {
+    #[test_case(NO_TOKENS, RECORDED_PAID ; "whole_share")]
+    #[test_case(HALF_OF_SUM, RECORDED_PAID / 2.0 ; "share_cut_by_a_round_on_another_model")]
+    fn the_unclaimed_spend_keeps_what_it_was_recorded_to_cost(claimed: Tokens, paid: f64) {
         // A subscription session stored what it actually paid. Repricing its
         // unclaimed share at list rates would invent a bill for that month.
-        let mut s = session(EPOCH, GLM, &[(SONNET, USAGE_DAY_A)], USAGE_DAY_A);
+        let mut s = session(EPOCH, GLM, &[(SONNET, USAGE_SUM)], USAGE_SUM);
         s.usage_by_spec.get_mut(SONNET).unwrap().cost = Some(RECORDED_PAID);
-        s.total.cost = Some(RECORDED_PAID);
 
-        let left = leftover(&s, &[]);
+        let left = leftover(&s, &[round(EPOCH, GLM, claimed)]);
         assert_eq!(
             left.get(SONNET).and_then(|usage| usage.cost),
-            Some(RECORDED_PAID),
+            Some(paid),
             "the recorded price survives instead of a list-rate guess"
         );
     }
