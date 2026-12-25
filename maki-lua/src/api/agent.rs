@@ -2091,12 +2091,6 @@ impl RunState {
     }
 }
 
-/// Auto-compaction can shrink the history mid-run, so the start is clamped.
-/// After a rewrite the tail is this call's output either way.
-fn messages_since(history: &History, start: usize) -> &[Message] {
-    &history.as_slice()[start.min(history.len())..]
-}
-
 /// The last reply is the answer: a resume with nothing new to answer leaves
 /// the one before it standing. When the output limit cut it, the replies it
 /// continues are part of it too.
@@ -2447,7 +2441,7 @@ async fn prompt(
     // calls without results, and the provider rejects those. The session lives
     // on, so we close them before going again.
     s.history.close_dangling_tool_calls(UNAVAILABLE_RESULT);
-    let history_len = s.history.len();
+    s.history.start_prompt();
     let input = AgentInput {
         earlier,
         mode: s.mode.clone(),
@@ -2505,7 +2499,7 @@ async fn prompt(
     painter.finish(turns.is_ok());
     // Only this call's messages count: older turns may hold stale preamble
     // text.
-    let messages = messages_since(&s.history, history_len);
+    let messages = s.history.since_prompt();
     if let Err(cut_short) = turns {
         // The agent loop's empty-response retry leaves a synthetic "(empty)"
         // assistant marker that must not pass for a real response.
@@ -2818,6 +2812,7 @@ mod tests {
     const FIRST_REPLY: &str = "The build runs in the background.";
     const WOKEN_REPLY: &str = "The build passed.";
     const WHOLE_ANSWER: &str = "The bug is in auth.rs, line 7.";
+    const SUMMARY: &str = "They looked for a bug.";
     const MOVED_CALL_ID: &str = "toolu_moved";
     const NOTICE_TEXT: &str = "Background bash toolu_moved (cargo build) finished:\n\nok";
     const SENT_MESSAGE: &str = "Wrap up now.";
@@ -5070,6 +5065,37 @@ mod tests {
                 (Some(answer.to_owned()), None)
             );
         }
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+    }
+
+    /// The earlier prompts make the old transcript at least as long as the
+    /// compacted one, so an index taken before the prompt misses the answer.
+    #[tokio::test]
+    async fn a_prompt_that_compacts_mid_run_returns_its_whole_answer() {
+        let lua = Lua::new();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut filling = response("The bug is in ", StopReason::MaxTokens);
+        filling.usage.input = u64::from(ctx.model.context_window);
+        let replies = [
+            response(FIRST_REPLY, StopReason::EndTurn),
+            response(FIRST_REPLY, StopReason::EndTurn),
+            response(FIRST_REPLY, StopReason::EndTurn),
+            filling,
+            response(SUMMARY, StopReason::EndTurn),
+            response("auth.rs, line 7.", StopReason::EndTurn),
+        ];
+        ctx.provider = Arc::new(ResponseProvider(AsyncMutex::new(replies.into())));
+        let sess = native_session(&lua, &ctx).await;
+        for _ in 0..3 {
+            prompt_text(&lua, &sess).await;
+        }
+
+        assert_eq!(
+            prompt_text(&lua, &sess).await,
+            (Some(WHOLE_ANSWER.to_owned()), None)
+        );
         close(lua.clone(), sess.borrow().unwrap(), None)
             .await
             .unwrap();
