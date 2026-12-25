@@ -1802,7 +1802,9 @@ impl App {
                 // Commands act on the session, so the main chat comes to
                 // front. Save the line first, then clear the box, or the
                 // command would stay behind as the subagent chat's draft.
-                self.input_box.remember(cmd.line());
+                if !cmd.args.is_empty() {
+                    self.input_box.remember(cmd.line());
+                }
                 self.input_box.discard();
                 self.set_active_chat(MAIN_CHAT);
                 PaletteKey::Handled(self.execute_command(cmd, 0))
