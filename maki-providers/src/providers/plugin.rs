@@ -200,6 +200,11 @@ pub struct ProviderDecl {
     /// reasoning back.
     #[serde(default)]
     pub replay_reasoning: bool,
+    /// How long the provider's prompt cache lasts, in seconds. When set, fork
+    /// compaction treats the warm cache as valid for that long. Off when unset,
+    /// so existing configs are unchanged.
+    #[serde(default)]
+    pub prompt_cache_ttl_secs: Option<u64>,
     /// This and the next three describe a model no row or listing covers.
     /// Each falls back to the native provider behind the codec or base. The
     /// two limits also fill in any row that leaves its own out.
@@ -1422,8 +1427,14 @@ impl Provider for PluginProvider {
         self.inner.served_context_window(model)
     }
 
+    /// A declaration's own TTL wins; the base behind it keeps its own, so a
+    /// plugin over Anthropic is still warm for Anthropic's window.
     fn prompt_cache_ttl(&self) -> Option<Duration> {
-        self.inner.prompt_cache_ttl()
+        self.entry
+            .decl
+            .prompt_cache_ttl_secs
+            .map(Duration::from_secs)
+            .or_else(|| self.inner.prompt_cache_ttl())
     }
 }
 
@@ -2744,6 +2755,36 @@ mod tests {
             login.default_model,
             Some(format!("{SLUG}/{MODEL_ID}").as_str())
         );
+    }
+
+    /// A declaration states its own cache window, and the fork gate reads it
+    /// back through the provider rather than through `providers.toml`.
+    #[test]
+    fn a_declaration_reports_its_prompt_cache_ttl() {
+        const SLUG: &str = "ttl-plugin";
+        const TTL_SECS: u64 = 7200;
+        let mut reg = registration(SLUG);
+        reg.decl.prompt_cache_ttl_secs = Some(TTL_SECS);
+        register_loaded(reg).unwrap();
+
+        let provider = create(SLUG, Timeouts::default()).unwrap();
+        assert_eq!(
+            provider.prompt_cache_ttl(),
+            Some(Duration::from_secs(TTL_SECS))
+        );
+    }
+
+    /// Nothing declared means nothing claimed: the gate refuses rather than
+    /// guessing a window for a provider that never stated one.
+    #[test]
+    fn an_undeclared_ttl_is_not_invented() {
+        const SLUG: &str = "ttl-silent-plugin";
+        let mut reg = registration(SLUG);
+        reg.decl.prompt_cache_ttl_secs = None;
+        register_loaded(reg).unwrap();
+
+        let provider = create(SLUG, Timeouts::default()).unwrap();
+        assert_eq!(provider.prompt_cache_ttl(), None);
     }
 
     #[test_case(None ; "codec_lends_only_its_wire")]

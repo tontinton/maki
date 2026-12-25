@@ -574,8 +574,9 @@ maki forks only when all of these hold:
   (`agent.compaction_keep_recent`) summarizes less than the last request
   sent, so this condition fails and a regular summary runs instead.
 - The provider declares how long its cache lasts, and that request is
-  younger. Anthropic (Bedrock included) and OpenAI declare 5 minutes. Other
-  providers never fork.
+  younger. Anthropic (Bedrock included) and OpenAI declare 5 minutes.
+  When nobody declares a TTL, a genuinely free model forks anyway: a
+  discovery-reported $0, like the ones llama.cpp and ollama report.
 - The session model bills cached input below fresh input, or has no price.
 - The fork, with the output limit of that request, fits the session model's
   window.

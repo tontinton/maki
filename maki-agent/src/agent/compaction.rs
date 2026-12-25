@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_config::AgentConfig;
+use maki_config::providers::ProvidersConfig;
 use maki_providers::provider::Provider;
 use maki_providers::retry::RetryPolicy;
 use maki_providers::{
@@ -956,8 +957,9 @@ impl Summarizer<'_> {
     /// The live prefix a fork would read from the prompt cache, only while
     /// the fork pays: the prefix did not just overflow, a request on this
     /// frame for this model was answered since the last rewrite, `inputs`
-    /// extends exactly that request, its cache entry is still warm and
-    /// cheaper than fresh input, and the replay fits the window.
+    /// extends exactly that request, its cache entry is still warm (or the
+    /// model is genuinely free with no TTL declared anywhere), it is cheaper
+    /// than fresh input, and the replay fits the window.
     fn fork_prefix<'h>(
         &self,
         replaced: &Replaced<'h>,
@@ -978,10 +980,16 @@ impl Summarizer<'_> {
         if inputs.kept_prefix(replaced.summarized) < live.messages_len {
             return refused("the input does not extend the last request");
         }
-        let warm = self
-            .session_provider
-            .prompt_cache_ttl()
-            .is_some_and(|ttl| live.at.elapsed() < ttl);
+        // The declared TTL wins over whatever the provider reports, so one
+        // lookup covers custom, built-in and plugin providers alike.
+        let declared_ttl = ProvidersConfig::load()
+            .get(&model.provider)
+            .and_then(|def| def.prompt_cache_ttl_secs)
+            .map(Duration::from_secs);
+        let warm = match declared_ttl.or_else(|| self.session_provider.prompt_cache_ttl()) {
+            Some(ttl) => live.at.elapsed() < ttl,
+            None => model.is_free(),
+        };
         if !warm {
             return refused("the prompt cache is cold");
         }
@@ -1725,6 +1733,8 @@ mod tests {
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
+    use maki_providers::FactSources;
+    use maki_providers::test_support::isolated_home;
 
     #[test]
     fn rebuild_history_keeps_timestamps_monotonic_at_the_join() {
@@ -3673,6 +3683,7 @@ mod tests {
     #[test_case(|case| case.history = live_session(&Model::from_spec(OTHER_SPEC).unwrap(), Some(thinking_opts())), false ; "switched_model")]
     #[tokio::test]
     async fn fork_only_extends_a_warm_sent_request(change: fn(&mut ForkCase), forked: bool) {
+        let _home = isolated_home();
         let mut case = fork_case();
         change(&mut case);
         let ForkCase {
@@ -3709,6 +3720,99 @@ mod tests {
             (asked(&session), asked(&summary)),
             (usize::from(forked), usize::from(!forked))
         );
+    }
+
+    /// The `providers.toml` inside the home [`isolated_home`] pinned for this
+    /// test process, so the lookup reads the file the test just wrote.
+    fn write_providers_toml(body: &str) {
+        // The guard points Unix at XDG_CONFIG_HOME and Windows at APPDATA,
+        // which is what etcetera reads on each.
+        let base = if cfg!(windows) {
+            std::env::var_os("APPDATA")
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME")
+        }
+        .expect("isolated_home sets the one etcetera reads");
+        let dir = std::path::Path::new(&base).join("maki");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("providers.toml"), body).unwrap();
+    }
+
+    /// One compaction through the fork gate with a session provider whose own
+    /// TTL is `ttl`. Answers whether the fork ran and the request counts.
+    async fn run_fork_case(ttl: Option<Duration>, model: &Model) -> (bool, usize, usize) {
+        let mut history = live_session(model, Some(thinking_opts()));
+        let reply = || vec![Ok(text_response(StopReason::EndTurn))];
+        let session = MockProvider {
+            cache_ttl: ttl,
+            ..MockProvider::new(reply())
+        };
+        let summary = MockProvider::new(reply());
+        compact_forked(
+            CompactReason::Manual,
+            &summary,
+            &session,
+            &mut history,
+            model,
+            fork_inputs,
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+        let asked = |provider: &MockProvider| provider.requests.lock().unwrap().len();
+        let (session_asks, summary_asks) = (asked(&session), asked(&summary));
+        (session_asks == 1, session_asks, summary_asks)
+    }
+
+    /// A declared `prompt_cache_ttl_secs` keeps the fork warm even when the
+    /// session provider reports no TTL of its own.
+    #[tokio::test]
+    async fn a_declared_ttl_keeps_the_fork_warm() {
+        let _home = isolated_home();
+        write_providers_toml("[anthropic]\nprompt_cache_ttl_secs = 7200\n");
+        let (forked, session_asks, summary_asks) = run_fork_case(None, &default_model()).await;
+        assert!(forked, "the declared TTL must warm the fork");
+        assert_eq!((session_asks, summary_asks), (1, 0));
+    }
+
+    /// Without the key, the session provider's own `prompt_cache_ttl()`
+    /// decides: warm forks, cold summarizes.
+    #[tokio::test]
+    async fn without_the_key_the_provider_ttl_decides() {
+        let _home = isolated_home();
+        let (forked, session_asks, summary_asks) =
+            run_fork_case(Some(CACHE_TTL), &default_model()).await;
+        assert!(forked);
+        assert_eq!((session_asks, summary_asks), (1, 0));
+        let (forked, session_asks, summary_asks) = run_fork_case(None, &default_model()).await;
+        assert!(!forked);
+        assert_eq!((session_asks, summary_asks), (0, 1));
+    }
+
+    /// With nobody declaring a TTL, a genuinely free model (llama.cpp,
+    /// ollama) forks anyway.
+    #[tokio::test]
+    async fn a_free_model_forks_without_a_declared_ttl() {
+        let _home = isolated_home();
+        let mut model = default_model();
+        model.discovered_free = true;
+        let (forked, session_asks, summary_asks) = run_fork_case(None, &model).await;
+        assert!(forked);
+        assert_eq!((session_asks, summary_asks), (1, 0));
+    }
+
+    /// The same absence of a TTL leaves an unpriced paid model summarizing,
+    /// never forking blind.
+    #[tokio::test]
+    async fn an_unpriced_paid_model_does_not_fork_without_a_ttl() {
+        let _home = isolated_home();
+        let mut model = default_model();
+        model.id = "custom-paid".into();
+        model.pricing = ModelPricing::default();
+        model.sources = FactSources::default();
+        let (forked, session_asks, summary_asks) = run_fork_case(None, &model).await;
+        assert!(!forked);
+        assert_eq!((session_asks, summary_asks), (0, 1));
     }
 
     fn tool_call_reply() -> Result<StreamResponse, AgentError> {
