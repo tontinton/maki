@@ -707,7 +707,16 @@ fn validate_object(
         match map.remove(*name) {
             Some(v) if v.is_null() && !required => {}
             Some(v) => {
-                let validated = path.with_field(name, |p| walk(sub_schema, v, p))?;
+                let is_null = v.is_null();
+                let validated =
+                    path.with_field(name, |p| walk(sub_schema, v, p))
+                        .map_err(|mut err| {
+                            // To a model, null is how you leave a field out.
+                            if is_null && err.hint.is_empty() {
+                                err.hint = *hint;
+                            }
+                            err
+                        })?;
                 out.insert((*name).into(), validated);
             }
             None if *required => {
