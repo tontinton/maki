@@ -461,7 +461,9 @@ only when all of these hold:
 - The session sent a request since the last compaction or resume, and the
   prompt, tools, model and history have not changed since.
 - That request is younger than the provider's cache lifetime. Anthropic (Bedrock
-  included) and OpenAI declare 5 minutes. Other providers never fork.
+  included) and OpenAI declare 5 minutes. When nobody declares a TTL, a
+  genuinely free model forks anyway: a discovery-reported $0, like the ones
+  llama.cpp and ollama report.
 - `input` is unset or starts with every message of that request. Keeping a
   [recent tail](/docs/context/#keep-the-last-messages) usually breaks this.
 - The session model bills cached input below fresh input, or has no price.
