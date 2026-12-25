@@ -58,6 +58,11 @@ const BUILTIN_COMMANDS: &[&str] = &["/sessions", "/rename", "/tasks"];
 const SNAPSHOT_ENVIRONMENT: &str =
     "Environment:\n- Working directory: /example\n- Platform: example\n- Date: 2000-01-01";
 const SNAPSHOT_INSTRUCTIONS: &str = "\n\nEXAMPLE_INSTRUCTIONS";
+const AVIF_STILL: &[u8] = include_bytes!("../../maki-providers/tests/fixtures/avif/still.avif");
+const AVIF_ANIMATED: &[u8] =
+    include_bytes!("../../maki-providers/tests/fixtures/avif/animated.avif");
+const AVIF_GRAIN: &[u8] = include_bytes!("../../maki-providers/tests/fixtures/avif/grain.avif");
+const AVIF_HUGE: &[u8] = include_bytes!("../../maki-providers/tests/fixtures/avif/huge.avif");
 const BASH_HIGHLIGHT_TIMEOUT_SECS: u64 = 10;
 const BASH_HIGHLIGHT_COMMAND: &str = "printf ready";
 const BASH_HIGHLIGHT_OUTPUT: &str = "ready";
@@ -7308,6 +7313,49 @@ fn view_image_small_gif_passes_through_unchanged() {
         std::fs::read(&path).unwrap(),
         "under-limit gif must ship byte-identical, not re-encoded"
     );
+}
+
+fn view_avif(bytes: &[u8]) -> Result<maki_agent::ToolOutput, String> {
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.AVIF");
+    std::fs::write(&path, bytes).unwrap();
+    exec_tool_output(
+        &reg,
+        "view_image",
+        serde_json::json!({"path": path.to_str().unwrap()}),
+    )
+}
+
+/// The grain is under a kilobyte of AVIF but over 3MB as PNG. Judged by its
+/// file size, it would reach a provider that refuses it.
+#[test_case::test_case(AVIF_STILL, image::ImageFormat::Png, (16, 32), "re-encoded" ; "small_becomes_png")]
+#[test_case::test_case(AVIF_ANIMATED, image::ImageFormat::Png, (1568, 32), "downscaled from 3136x64" ; "wide_is_downscaled")]
+#[test_case::test_case(AVIF_GRAIN, image::ImageFormat::Jpeg, (1536, 1152), "re-encoded" ; "heavy_as_png_becomes_jpeg")]
+fn view_image_converts_avif(
+    bytes: &[u8],
+    expected: image::ImageFormat,
+    (width, height): (u32, u32),
+    note: &str,
+) {
+    let maki_agent::ToolOutput::Image { source, text } = view_avif(bytes).unwrap() else {
+        panic!("expected Image output");
+    };
+    assert_eq!(source.media_type.mime(), expected.to_mime_type());
+    assert_eq!(probe_output(&source.data), (expected, width, height));
+    assert!(
+        text.contains(&format!("{width}x{height}")),
+        "caption: {text}"
+    );
+    assert!(text.contains(note), "caption: {text}");
+    assert!(text.contains("first frame only"), "caption: {text}");
+}
+
+#[test_case::test_case(AVIF_HUGE, "too large to decode" ; "pixel_bomb")]
+#[test_case::test_case(&AVIF_STILL[..AVIF_STILL.len() - 1], "cannot decode" ; "truncated")]
+fn view_image_rejects_a_bad_avif(bytes: &[u8], expected: &str) {
+    let err = view_avif(bytes).unwrap_err();
+    assert!(err.contains(expected), "got: {err}");
 }
 
 #[test]
