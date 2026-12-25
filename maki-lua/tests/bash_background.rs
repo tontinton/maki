@@ -519,7 +519,11 @@ fn a_bash_in_a_moved_batch_logs_the_output_it_prints_after_the_move() {
     poll_until("the batch never moved", || {
         (run.request_move() == MoveOutcome::Moved).then_some(())
     });
-    run.reply().expect("a receipt is a success");
+    let receipt = run.reply().expect("a receipt is a success");
+    assert!(
+        receipt.contains(&format!("- {BASH_TOOL}: echo before; ")),
+        "a call without a description is named by its command: {receipt}"
+    );
 
     run.release();
     let notice = run.final_notice();
