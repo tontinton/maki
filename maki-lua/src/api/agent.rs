@@ -24,7 +24,7 @@ use maki_agent::{
     EventStreamGuard, History, HistorySnapshot, InputSource, McpHandle, McpSession, RunContext,
     RunContextBuilder, RunLedger, RunTotals, SessionControl, SessionEvents, SessionMailbox,
     SessionStub, SubagentInfo, TaskHome, ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream,
-    run_turns,
+    is_continue_prompt, run_turns,
 };
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
 use maki_providers::model::ModelTier;
@@ -1962,6 +1962,30 @@ fn messages_since(history: &History, start: usize) -> &[Message] {
     &history.as_slice()[start.min(history.len())..]
 }
 
+/// The last reply is the answer: a resume with nothing new to answer leaves
+/// the one before it standing. When the output limit cut it, the replies it
+/// continues are part of it too.
+fn final_answer(messages: &[Message]) -> String {
+    let is_reply = |m: &&Message| matches!(m.role, Role::Assistant);
+    let mut newest_first = messages.iter().rev().skip_while(|m| !is_reply(m));
+    let mut parts = Vec::new();
+    while let Some(reply) = newest_first.next().filter(is_reply) {
+        parts.extend(reply.content.iter().find_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        }));
+        if !newest_first.next().is_some_and(is_continue_prompt) {
+            break;
+        }
+    }
+    // A part that came back empty is only a marker, not text of the answer.
+    if parts.len() > 1 {
+        parts.retain(|text| *text != EMPTY_RESPONSE_MARKER);
+    }
+    parts.reverse();
+    parts.concat()
+}
+
 fn unsettled_receipts(history: &[Message]) -> Vec<String> {
     let settled: HashSet<&String> = history
         .iter()
@@ -2342,13 +2366,13 @@ async fn prompt(
     painter.finish(turns.is_ok());
     // Only this call's messages count: older turns may hold stale preamble
     // text.
-    let mut replies = messages_since(&s.history, history_len)
-        .iter()
-        .filter(|m| matches!(m.role, Role::Assistant));
+    let messages = messages_since(&s.history, history_len);
     if let Err(cut_short) = turns {
         // The agent loop's empty-response retry leaves a synthetic "(empty)"
         // assistant marker that must not pass for a real response.
-        let partial = replies
+        let partial = messages
+            .iter()
+            .filter(|m| matches!(m.role, Role::Assistant))
             .flat_map(|m| m.content.iter())
             .filter_map(|b| match b {
                 ContentBlock::Text { text } if text != EMPTY_RESPONSE_MARKER => Some(text.as_str()),
@@ -2367,18 +2391,8 @@ async fn prompt(
     }
     let usage = s.params.ledger.totals().usage;
 
-    // The last reply is the answer: a resume with nothing new to answer
-    // leaves the one before it standing.
-    let text = replies.next_back().and_then(|m| {
-        m.content.iter().find_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-    });
-    let text = text.map_or_else(String::new, str::to_owned);
-
     let tbl = lua.create_table()?;
-    tbl.set("text", text)?;
+    tbl.set("text", final_answer(messages))?;
     tbl.set("duration_ms", control.opened().elapsed().as_millis() as u64)?;
     tbl.set("input_tokens", usage.total_input())?;
     tbl.set("output_tokens", usage.output)?;
@@ -2620,6 +2634,7 @@ mod tests {
     use maki_storage::sessions::Effort;
     use mlua::AnyUserData;
     use serde_json::json;
+    use std::collections::VecDeque;
     use std::iter;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, channel};
@@ -2651,6 +2666,7 @@ mod tests {
     const CALL_SUMMARY: &str = "cargo test -p maki-lua";
     const FIRST_REPLY: &str = "The build runs in the background.";
     const WOKEN_REPLY: &str = "The build passed.";
+    const WHOLE_ANSWER: &str = "The bug is in auth.rs, line 7.";
     const MOVED_CALL_ID: &str = "toolu_moved";
     const NOTICE_TEXT: &str = "Background bash toolu_moved (cargo build) finished:\n\nok";
     const SENT_MESSAGE: &str = "Wrap up now.";
@@ -4812,6 +4828,87 @@ mod tests {
             wake,
             end: TaskEnd::Finished,
         }
+    }
+
+    /// Answers each request with the next whole response, stop reason included.
+    struct ResponseProvider(AsyncMutex<VecDeque<StreamResponse>>);
+
+    impl Provider for ResponseProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a JsonValue,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move { Ok(self.0.lock().await.pop_front().unwrap()) })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn response(text: &str, stop_reason: StopReason) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                ..Default::default()
+            },
+            stop_reason: Some(stop_reason),
+            ..Default::default()
+        }
+    }
+
+    fn tool_response(text: &str) -> StreamResponse {
+        let mut response = response(text, StopReason::ToolUse);
+        response
+            .message
+            .content
+            .push(ContentBlock::tool_use(CALL_ID, OTHER_TOOL, json!({})));
+        response
+    }
+
+    /// The parent only sees this text, so a report cut at the output limit
+    /// has to come back whole, without the text of the turns before it.
+    #[test_case(vec![
+        tool_response(FIRST_REPLY),
+        response("The bug is in au", StopReason::MaxTokens),
+        response("th.rs, ", StopReason::MaxTokens),
+        response("line 7.", StopReason::EndTurn),
+    ] ; "after_a_tool_call")]
+    #[test_case(vec![
+        response("The bug is in ", StopReason::MaxTokens),
+        response("", StopReason::MaxTokens),
+        response("auth.rs, line 7.", StopReason::EndTurn),
+    ] ; "with_an_empty_part")]
+    #[test_case(vec![
+        response("The bug ", StopReason::MaxTokens),
+        response("is in ", StopReason::MaxTokens),
+        response("auth.rs, ", StopReason::MaxTokens),
+        response("line 7.", StopReason::MaxTokens),
+    ] ; "out_of_continuations")]
+    #[tokio::test]
+    async fn a_cut_answer_comes_back_whole(mut responses: Vec<StreamResponse>) {
+        let lua = Lua::new();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        responses.push(response(CHILD_RESPONSE, StopReason::EndTurn));
+        ctx.provider = Arc::new(ResponseProvider(AsyncMutex::new(responses.into())));
+        let sess = native_session(&lua, &ctx).await;
+
+        for answer in [WHOLE_ANSWER, CHILD_RESPONSE] {
+            assert_eq!(
+                prompt_text(&lua, &sess).await,
+                (Some(answer.to_owned()), None)
+            );
+        }
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
     }
 
     /// The agent loop's own append-only contract: `system` and `tools` stay

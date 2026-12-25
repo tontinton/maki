@@ -145,7 +145,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 |-------|------|---------|-----|-------------|
 | `max_output_bytes` | usize | `51200` | 1024 | Max bytes of tool output the model sees |
 | `max_output_lines` | usize | `2000` | 10 | Max lines of tool output the model sees |
-| `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuation turns |
+| `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuations in a row when the output limit cuts a turn |
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
 | `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
 | `compaction_keep_recent` | u32 | `0` | - | Tokens of recent conversation kept verbatim after a compaction summary, newest first, so the model keeps the last messages. 0 disables |
