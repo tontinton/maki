@@ -153,7 +153,7 @@ Return a compact overview of a source file: imports, type definitions, function 
 
 ### `view_image` {#view_image}
 
-View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
+View an image file (png, jpeg, gif, webp, avif) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
 
 **Permission:** `fs_read`
 
