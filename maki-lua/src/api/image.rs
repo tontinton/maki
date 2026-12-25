@@ -11,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader};
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
-use maki_providers::{ImageMediaType, ImageSource};
+use maki_providers::{ImageMediaType, ImageSource, avif};
 use mlua::{
     AnyUserData, Lua, LuaString, Result as LuaResult, Table, UserDataRef, Value as LuaValue,
 };
@@ -55,6 +55,10 @@ fn resized_media_type(source: ImageMediaType) -> ImageMediaType {
 }
 
 fn probe_bytes(bytes: &[u8]) -> Result<(ImageFormat, u32, u32), String> {
+    if avif::is_avif(bytes) {
+        let (width, height) = avif::dimensions(bytes)?;
+        return Ok((ImageFormat::Avif, width, height));
+    }
     let format =
         image::guess_format(bytes).map_err(|_| "not an image (unrecognized format)".to_owned())?;
     let (width, height) = ImageReader::with_format(Cursor::new(bytes), format)
@@ -70,8 +74,11 @@ fn decode_bytes(bytes: &[u8]) -> Result<(ImageFormat, DynamicImage), String> {
             "image too large to decode ({width}x{height}; limit {MAX_PIXELS} pixels)"
         ));
     }
-    let pixels = image::load_from_memory_with_format(bytes, format)
-        .map_err(|e| format!("cannot decode: {e}"))?;
+    let pixels = match format {
+        ImageFormat::Avif => avif::decode(bytes)?,
+        _ => image::load_from_memory_with_format(bytes, format)
+            .map_err(|e| format!("cannot decode: {e}"))?,
+    };
     Ok((format, pixels))
 }
 
@@ -322,8 +329,8 @@ fn probe(lua: &Lua, data: LuaValue) -> LuaResult<Pair<Table>> {
 /// Decode raw image bytes into an Image handle you can resize and re-encode.
 /// The whole image is decoded up front, so corrupt input fails here rather
 /// than later. Images larger than 50 megapixels are rejected to prevent
-/// memory bombs. Formats other than png, jpeg, gif, and webp (like bmp) are
-/// converted to png, so the image can go into a message.
+/// memory bombs. Formats other than png, jpeg, gif, and webp (like avif and
+/// bmp) are converted to png, so the image can go into a message.
 ///
 /// @param data string|buffer Raw image bytes.
 /// @return (maki.image.Image?, string?) Decoded image, or `(nil, err)` on failure.
