@@ -827,6 +827,7 @@ pub struct UiFileConfig {
     pub typewriter_ms_per_char: Option<u64>,
     pub mouse_scroll_lines: Option<u32>,
     pub thinking_lines: Option<ThinkingLines>,
+    pub transparent_background: Option<bool>,
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     #[merge(nested_option)]
@@ -1424,6 +1425,12 @@ pub struct UiConfig {
     )]
     pub thinking_lines: ThinkingLines,
 
+    #[config(
+        default = false,
+        desc = "When true, paint the terminal's own background instead of the theme's. Use it when your terminal theme already sets a background you want Maki to blend into"
+    )]
+    pub transparent_background: bool,
+
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
 
@@ -1455,6 +1462,7 @@ impl UiConfig {
             thinking_lines: f
                 .thinking_lines
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
+            transparent_background: f.transparent_background.unwrap_or(false),
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
@@ -5059,6 +5067,15 @@ mod tests {
     fn thinking_lines_rejects_below_minus_one() {
         let err = toml::from_str::<RawConfig>("[ui]\nthinking_lines = -2\n").unwrap_err();
         assert!(err.to_string().contains(THINKING_LINES_RANGE), "got: {err}");
+    }
+
+    #[test]
+    fn transparent_background_defaults_false_and_deserializes() {
+        let raw: RawConfig = toml::from_str("").unwrap();
+        assert!(!raw.into_config(&[]).unwrap().ui.transparent_background);
+
+        let raw: RawConfig = toml::from_str("[ui]\ntransparent_background = true\n").unwrap();
+        assert_eq!(raw.ui.transparent_background, Some(true));
     }
 
     #[test]

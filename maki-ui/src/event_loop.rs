@@ -1152,6 +1152,9 @@ impl<'t> EventLoop<'t> {
         let app = &mut self.sessions[self.focused].app;
         present(self.terminal, |frame| {
             let position = app.view(frame);
+            if app.ui_config.transparent_background {
+                crate::theme::clear_background(frame.buffer_mut());
+            }
             color_compat::downgrade_if_needed(frame.buffer_mut());
             position.map(|position| Caret {
                 position,
