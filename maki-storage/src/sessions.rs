@@ -273,7 +273,7 @@ impl SessionClaim {
     /// claim keeps still describes the file, a full rewrite otherwise.
     pub fn persist<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: LoggedMessage + Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -800,6 +800,14 @@ pub trait TitleSource {
     fn first_user_text(&self) -> Option<&str>;
 }
 
+/// What tells a new compaction from an edit of the old transcript.
+pub trait LoggedMessage {
+    /// Whether it is the last message a compaction wrote.
+    fn ends_compaction_head(&self) -> bool;
+    /// The part of it no later edit takes out.
+    fn without_thinking(&self) -> Self;
+}
+
 /// A pasted code block bakes `\n` into a title and skews width-based padding
 /// in single-line UI like the picker, so every title entry point calls this.
 /// Titles reach terminals as they are (`maki session list`), and an imported
@@ -910,7 +918,7 @@ fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, us
 /// crash-safety promise.
 fn archive_if_dropping<M, U, T>(dir: &Path, session: &Session<M, U, T>)
 where
-    M: Serialize + DeserializeOwned,
+    M: LoggedMessage + Serialize + DeserializeOwned,
 {
     let path = jsonl_path(dir, session.id);
     if !log_holds_dropped_messages(&path, &session.messages) {
@@ -951,8 +959,27 @@ where
 /// kept tail can be as long as the turns it replaced, so the count alone
 /// misses it. Edits further in, like thinking unbound by a new frame, drop
 /// nothing.
-fn drops_messages<M: PartialEq>(prev: &[M], next: &[M]) -> bool {
-    next.len() < prev.len() || prev.first().is_some_and(|head| next.first() != Some(head))
+///
+/// It must say what [`log_holds_dropped_messages`] says of the log, or the
+/// archive names no reason and the state of the dropped turns stays.
+fn drops_messages<M: LoggedMessage + PartialEq + Serialize>(prev: &[M], next: &[M]) -> bool {
+    next.len() < prev.len()
+        || prev
+            .iter()
+            .zip(next)
+            .take(head_len(next))
+            .any(|(prev, next)| prev != next && !is_same_message(prev, next))
+}
+
+/// How many messages up front say which compaction wrote them. All of its head,
+/// because two over the same kept tail open with the same question and stamp,
+/// and differ only in the summary behind it. Without a compaction the first
+/// message is enough.
+fn head_len<M: LoggedMessage>(messages: &[M]) -> usize {
+    messages
+        .iter()
+        .position(M::ends_compaction_head)
+        .map_or(1, |last| last + 1)
 }
 
 /// The message half of a [`LogRecord::Msg`] line, so reading one needs no
@@ -971,11 +998,12 @@ struct MsgLine<M> {
 /// the old file would not read.
 fn log_holds_dropped_messages<M>(path: &Path, next: &[M]) -> bool
 where
-    M: Serialize + DeserializeOwned,
+    M: LoggedMessage + Serialize + DeserializeOwned,
 {
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
+    let head_len = head_len(next);
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut count = 0;
@@ -989,25 +1017,31 @@ where
             continue;
         }
         count += 1;
-        if count > next.len() || (count == 1 && head_changed(&line, &next[0])) {
+        if count > next.len() || (count <= head_len && message_changed(&line, &next[count - 1])) {
             return true;
         }
     }
 }
 
 /// Every headless process starts with a rewrite, so a wrong yes here would
-/// copy the whole log into the archive on each run. That is why the old head is read
-/// and written again the way this build writes it: a head an older build
-/// wrote in another shape is still the same head. A head this build cannot
+/// copy the whole log into the archive on each run. That is why the old message
+/// is read and written again the way this build writes it: one an older build
+/// wrote in another shape is still the same message. One this build cannot
 /// read gives no verdict and leaves it to the count.
-fn head_changed<M>(line: &[u8], next_head: &M) -> bool
+fn message_changed<M>(line: &[u8], next: &M) -> bool
 where
-    M: Serialize + DeserializeOwned,
+    M: LoggedMessage + Serialize + DeserializeOwned,
 {
-    let Ok(MsgLine { d: head }) = serde_json::from_slice::<MsgLine<M>>(line) else {
+    let Ok(MsgLine { d: prev }) = serde_json::from_slice::<MsgLine<M>>(line) else {
         return false;
     };
-    serde_json::to_vec(&head).ok() != serde_json::to_vec(next_head).ok()
+    !is_same_message(&prev, next)
+}
+
+/// The host takes thinking out of old messages in place, which drops no turn.
+fn is_same_message<M: LoggedMessage + Serialize>(prev: &M, next: &M) -> bool {
+    let [prev, next] = [prev, next].map(|m| serde_json::to_vec(&m.without_thinking()).ok());
+    prev == next
 }
 
 /// The archive is a second name for the log's current inode. The rewrite
@@ -1165,7 +1199,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: LoggedMessage + Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -1181,7 +1215,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: LoggedMessage + Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -1199,7 +1233,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize + DeserializeOwned,
+        M: LoggedMessage + Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -1764,7 +1798,7 @@ fn remove_legacy_files(dir: &Path, id: MakiId) -> Result<bool, SessionError> {
 /// session another process owns is left for that process to migrate.
 fn migrate_legacy<M, U, T>(dir: &Path, session: &Session<M, U, T>, held: Option<&SessionClaim>)
 where
-    M: Serialize + DeserializeOwned,
+    M: LoggedMessage + Serialize + DeserializeOwned,
     U: Serialize,
     T: Serialize,
 {
@@ -2156,7 +2190,7 @@ where
 
 impl<M, U, T> Session<M, U, T>
 where
-    M: Serialize + DeserializeOwned + TitleSource + Clone,
+    M: LoggedMessage + Serialize + DeserializeOwned + TitleSource + Clone,
     U: Serialize + DeserializeOwned + Default,
     T: Serialize + DeserializeOwned,
 {
@@ -2833,7 +2867,7 @@ mod tests {
         next_epoch, update_cwd_index, write_full_session,
     };
     use super::{
-        ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
+        ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, LoggedMessage, NEWER_LOG_FORMAT,
         OLDEST_LOG_FORMAT_VERSION, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
         SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, check_log_format,
         scan_usage,
@@ -2890,6 +2924,20 @@ mod tests {
                     None
                 }
             })
+        }
+    }
+
+    impl LoggedMessage for Value {
+        fn ends_compaction_head(&self) -> bool {
+            self.get("compaction").is_some()
+        }
+
+        fn without_thinking(&self) -> Self {
+            let mut message = self.clone();
+            if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
+                content.retain(|block| block["type"] != "thinking");
+            }
+            message
         }
     }
 
@@ -4024,6 +4072,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(archived.messages(), turns.as_slice());
+    }
+
+    fn compacted(mut summary: Value, turns: &[&str]) -> Vec<Value> {
+        summary["compaction"] = json!({"len": 2});
+        let turns = turns.iter().map(|text| user_message(text));
+        [user_message("so far?"), summary]
+            .into_iter()
+            .chain(turns)
+            .collect()
+    }
+
+    /// Both compactions kept the same tail, so they start with the same
+    /// question and no turn is missing. Only the summary went.
+    #[test_case(&["kept"] ; "same_count")]
+    #[test_case(&["kept", "newer"] ; "grown")]
+    fn a_summary_replaced_over_the_same_tail_is_archived(turns: &[&str]) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let first = compacted(assistant_message("first summary"), &["kept"]);
+        let mut session: TestSession = Session::new("model", "/p");
+        let claim = claim_for(dir, &session);
+        session.replace_messages(first.clone());
+        claim.persist(&session).unwrap();
+
+        session.replace_messages(compacted(assistant_message("second summary"), turns));
+        claim.persist(&session).unwrap();
+
+        let windows = TestSession::archive_windows_in(session.id, dir);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].sealed_by, SealedBy::Compaction);
+        let archived = TestSession::archive_in(session.id, windows[0].seq, dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived.messages(), first);
+    }
+
+    /// The host takes thinking out of old messages in place, a compaction's
+    /// own included, and that drops no turn.
+    #[test]
+    fn thinking_gone_from_a_summary_does_not_archive() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let summary = assistant_message("summary");
+        let mut thought = summary.clone();
+        let thinking = json!({"type": "thinking", "thinking": "hm"});
+        thought["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, thinking);
+        let mut session: TestSession = Session::new("model", "/p");
+        session.replace_messages(compacted(thought, &["kept"]));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        session.replace_messages(compacted(summary, &["kept"]));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert_eq!(session.sealed_by, SealedBy::Unknown);
+        assert!(!archive_dir_for(dir, session.id).exists());
     }
 
     /// An older build may have written the same head in other bytes. Every

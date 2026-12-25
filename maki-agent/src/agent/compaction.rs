@@ -1712,6 +1712,7 @@ mod tests {
         RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
     use maki_storage::id::{MakiId, SessionRef};
+    use maki_storage::sessions::{SealedBy, SessionClaim};
     use maki_storage::usage::{UsageLog, usage_scan};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1726,6 +1727,7 @@ mod tests {
     use crate::agent::hook::testing::{script, script_compact};
     use crate::agent::testing::{default_model, text_response};
     use crate::cancel::CancelToken;
+    use crate::session::StoredSession;
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
@@ -4338,6 +4340,7 @@ mod tests {
     }
 
     const TAIL_TEXT: &str = "the tail question";
+    const NEXT_SUMMARY: &str = "We fixed the flaky test and then its neighbour";
     const TAIL_UNSENT_MSG: &str = "the kept tail is not the summariser's to read";
     const TAIL_KEPT_MSG: &str = "the kept tail must outlive the summary verbatim";
 
@@ -4505,6 +4508,67 @@ mod tests {
         assert_eq!(msgs.len(), 3);
         assert!(matches!(msgs[0].role, Role::User));
         assert!(matches!(msgs[1].role, Role::Assistant));
+    }
+
+    /// Two compactions over the same first kept message write the same
+    /// question with the same stamp, so only the summary tells them apart.
+    #[test_case(5, 0 ; "kept_tail")]
+    #[test_case(0, 1 ; "unanswered_prompt")]
+    #[tokio::test]
+    async fn a_summary_replaced_over_the_same_tail_is_archived(keep: u32, carry_len: usize) {
+        let summary = |text: &str| {
+            Ok(StreamResponse {
+                message: thinking_reply(text),
+                ..text_response(StopReason::EndTurn)
+            })
+        };
+        let provider = MockProvider::new(vec![summary(SUMMARY), summary(NEXT_SUMMARY)]);
+        let stamped = (1..)
+            .zip(sized_tail_history())
+            .map(|(at, message)| Message {
+                created_at: Some(at),
+                ..message
+            });
+        let mut history = History::new(stamped.collect());
+        let config = AgentConfig {
+            compaction_keep_recent: keep,
+            ..AgentConfig::default()
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut session = Arc::new(StoredSession::new("model", "/p"));
+        let claim = SessionClaim::acquire_in(session.id, tmp.path()).unwrap();
+        let mut save = |history: &History| {
+            let meta = session.meta.clone();
+            StoredSession::checkpoint(
+                &mut session,
+                Some(history.snapshot()),
+                meta,
+                TokenUsage::default(),
+                |_| Vec::new(),
+                Vec::new,
+            );
+            claim.persist(&session).unwrap();
+        };
+
+        save(&history);
+        summarize_history(&provider, &mut history, carry_len, None, &config).await;
+        save(&history);
+        let summarized_once = history.as_slice().to_vec();
+        summarize_history(&provider, &mut history, carry_len, None, &config).await;
+        save(&history);
+        save(&history);
+
+        assert_eq!(history.as_slice()[0], summarized_once[0]);
+        assert!(contains_text(history.as_slice(), NEXT_SUMMARY));
+        let windows = StoredSession::archive_windows_in(claim.id(), tmp.path());
+        let [_, last] = windows[..] else {
+            panic!("{windows:?}");
+        };
+        assert_eq!(last.sealed_by, SealedBy::Compaction);
+        let archived = StoredSession::archive_in(claim.id(), last.seq, tmp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived.messages(), summarized_once);
     }
 
     #[tokio::test]

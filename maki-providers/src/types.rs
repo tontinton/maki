@@ -15,7 +15,9 @@ use maki_config::ThinkingDisplay;
 use maki_storage::frame::FactsUpdate;
 use maki_storage::intern;
 pub use maki_storage::sessions::Effort;
-use maki_storage::sessions::{MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, TitleSource};
+use maki_storage::sessions::{
+    LoggedMessage, MIN_THINKING_BUDGET, StoredThinking, THINKING_ADAPTIVE, TitleSource,
+};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -1082,6 +1084,17 @@ impl TitleSource for Message {
             return None;
         }
         self.user_text()
+    }
+}
+
+impl LoggedMessage for Message {
+    fn ends_compaction_head(&self) -> bool {
+        self.compaction.is_some()
+    }
+
+    fn without_thinking(&self) -> Self {
+        let kept = self.content.iter().filter(|block| !block.is_thinking());
+        self.with_content(kept.cloned().collect())
     }
 }
 
