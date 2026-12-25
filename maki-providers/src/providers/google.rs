@@ -29,6 +29,7 @@ use crate::{
 use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, http_client, ok_sse, ok_text};
 
 pub(crate) const SLUG: &str = "google";
+const RECITATION: &str = "RECITATION";
 const DISPLAY_NAME: &str = "Google";
 const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const ENV_VAR: &str = "GEMINI_API_KEY";
@@ -574,6 +575,7 @@ async fn parse_sse(
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
+    let mut recited = false;
 
     while let Some(event) = events.try_next().await? {
         let Some(data) = event.data else {
@@ -605,6 +607,7 @@ async fn parse_sse(
 
         for candidate in candidates {
             if let Some(reason) = candidate.finish_reason {
+                recited |= reason == RECITATION;
                 stop_reason = Some(StopReason::from_google(&reason)).or(stop_reason);
             }
 
@@ -648,6 +651,18 @@ async fn parse_sse(
                 }
             }
         }
+    }
+
+    // What came before the cut is worth keeping, but an empty turn would be
+    // nudged again and again, and each retry sends the whole prompt.
+    let replied = content_blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }
+        )
+    });
+    if recited && !replied {
+        stop_reason = Some(StopReason::Refusal);
     }
 
     Ok(assistant_response(content_blocks, usage, stop_reason))
@@ -864,7 +879,7 @@ mod tests {
     #[test_case("STOP", StopReason::EndTurn ; "stop")]
     #[test_case("MAX_TOKENS", StopReason::MaxTokens ; "max_tokens")]
     #[test_case("SAFETY", StopReason::Refusal ; "safety")]
-    #[test_case("RECITATION", StopReason::Refusal ; "recitation")]
+    #[test_case(RECITATION, StopReason::EndTurn ; "recitation")]
     #[test_case("PROHIBITED_CONTENT", StopReason::Refusal ; "prohibited_content")]
     #[test_case("unknown", StopReason::EndTurn ; "unknown")]
     fn stop_reason_from_google(input: &str, expected: StopReason) {
@@ -1066,6 +1081,21 @@ mod tests {
             &result.message.content[0],
             ContentBlock::Text { text } if text == "hello"
         ));
+    }
+
+    #[test_case(json!([{"text": "partial"}]), StopReason::EndTurn ; "text_is_kept")]
+    #[test_case(json!([{"text": "hm", "thought": true}]), StopReason::Refusal ; "only_thinking")]
+    #[test_case(json!([]), StopReason::Refusal ; "empty")]
+    #[tokio::test]
+    async fn parse_sse_recitation_refuses_only_without_a_reply(parts: Value, expected: StopReason) {
+        let chunk = json!({
+            "candidates": [{"content": {"parts": parts}, "finishReason": RECITATION}]
+        });
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(format!("data: {chunk}\n\n")), &tx)
+            .await
+            .unwrap();
+        assert_eq!(result.stop_reason, Some(expected));
     }
 
     #[tokio::test]

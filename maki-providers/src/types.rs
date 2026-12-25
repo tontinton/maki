@@ -1145,7 +1145,7 @@ impl StopReason {
         match s {
             "STOP" => Self::EndTurn,
             "MAX_TOKENS" => Self::MaxTokens,
-            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => Self::Refusal,
+            "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => Self::Refusal,
             _ => Self::EndTurn,
         }
     }
