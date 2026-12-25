@@ -35,7 +35,7 @@ pub(crate) const IMAGE_EVICTION_STEP: usize = 25;
 /// roughly 4MB.
 const MAX_RAW_BYTES: usize = 3 * 1024 * 1024;
 /// Decode-bomb guard: a tiny header can declare gigabytes of RGBA.
-const MAX_PIXELS: u64 = 50_000_000;
+pub(crate) const MAX_PIXELS: u64 = 50_000_000;
 /// How much base64 a header probe may look at. Every format a provider takes
 /// puts its dimensions in the first bytes, so this only has to cover what can
 /// sit in front of them: a JPEG carrying an EXIF thumbnail is the fat case, and
@@ -129,7 +129,7 @@ fn flatten(img: &DynamicImage) -> RgbImage {
 
 /// The label is chosen before the bytes exist, so an output can never be sent
 /// under a media type its own magic bytes disagree with.
-fn encode(img: &DynamicImage, media: ImageMediaType) -> Result<Vec<u8>, String> {
+pub(crate) fn encode(img: &DynamicImage, media: ImageMediaType) -> Result<Vec<u8>, String> {
     let (format, flattened) = match media {
         ImageMediaType::Png => (ImageFormat::Png, None),
         // JPEG carries no alpha channel, and the encoder refuses RGBA outright.
