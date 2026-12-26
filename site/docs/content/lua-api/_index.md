@@ -7029,7 +7029,8 @@ maki.treesitter.language.register({lang}, {filetype})
 ```
 
 Associates {lang} with one or more filetypes, so you can look up the right
-parser language for a given filetype later with `get_lang()`.
+parser language for a given filetype later with `get_lang()`. A `highlights`
+query set for {lang} applies to these filetypes too.
 
 **Parameters:**
 
@@ -7162,7 +7163,8 @@ local q = maki.treesitter.query.parse("lua", "(identifier) @id")
 maki.treesitter.query.get({lang}, {name})
 ```
 
-Looks up a named built-in query for {lang} (not yet implemented, always returns nil).
+Looks up the query {name} that `set()` stored for {lang}. Maki ships no
+queries of its own, so anything else returns nil.
 
 **Parameters:**
 
@@ -7170,6 +7172,40 @@ Looks up a named built-in query for {lang} (not yet implemented, always returns 
 - `{name}` (`string`) Query name, e.g. `"highlights"`.
 
 **Returns:** ([`Query|nil`](#maki-treesitter-Query)) Query object, or nil if not found.
+
+---
+
+### `maki.treesitter.query.set()` {#maki-treesitter-query-set}
+
+```lua
+maki.treesitter.query.set({lang}, {name}, {text})
+```
+
+Sets the query {name} for {lang} to {text}, like `vim.treesitter.query.set`.
+Add a Wasm language with `language.add` first.
+
+A `highlights` query makes `maki.ui.highlight` color {lang} with tree-sitter
+instead of the built-in syntaxes. Code blocks in chat follow it only for
+compiled-in languages, not for Wasm ones.
+
+It yields while the query compiles, like `parse()`. The query is removed
+when the plugin that set it unloads.
+
+**Parameters:**
+
+- `{lang}` (`string`) Language name.
+- `{name}` (`string`) Query name, e.g. `"highlights"`.
+- `{text}` (`string`) Tree-sitter S-expression query.
+
+**Returns:** (`boolean?`, `string?`) `true`, or nil and an error if {lang} is unknown or the query has a syntax error.
+
+**Example:**
+
+```lua
+assert(maki.treesitter.language.add("nu", { path = "/opt/grammars/nu.wasm" }))
+local text = assert(maki.fs.read("/opt/grammars/nu/highlights.scm"))
+assert(maki.treesitter.query.set("nu", "highlights", text))
+```
 
 
 ## maki.treesitter.Query {#maki-treesitter-Query}

@@ -4062,6 +4062,7 @@ impl LuaRuntime {
             store.detach_plugin_callbacks(&self.lua, name);
         });
         BackgroundTasks::of(&self.lua).end_plugin(name);
+        crate::api::treesitter::clear_plugin(&self.lua, name);
         if let Some(mut store) = self.lua.app_data_mut::<PluginOptionSpecs>() {
             store.remove(name);
         }

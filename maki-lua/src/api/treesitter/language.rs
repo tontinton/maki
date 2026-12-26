@@ -66,7 +66,8 @@ async fn add(
 }
 
 /// Associates {lang} with one or more filetypes, so you can look up the right
-/// parser language for a given filetype later with `get_lang()`.
+/// parser language for a given filetype later with `get_lang()`. A `highlights`
+/// query set for {lang} applies to these filetypes too.
 ///
 /// @param lang string Language name.
 /// @param filetype string|table A single filetype string or an array of filetype strings.
@@ -76,6 +77,7 @@ async fn add(
 fn register(
     _lua: &Lua,
     #[ctx] reg: Arc<Mutex<LangRegistry>>,
+    #[ctx] plugin: Arc<str>,
     lang: String,
     filetype: LuaValue,
 ) -> mlua::Result<()> {
@@ -100,6 +102,7 @@ fn register(
         .map_err(|_| mlua::Error::runtime("language registry lock poisoned"))?;
     for ft in &filetypes {
         reg.filetype_to_lang.insert(ft.clone(), lang.clone());
+        maki_highlight::treesitter::alias(&plugin, ft, &lang);
     }
     let existing = reg.lang_to_filetypes.entry(lang.clone()).or_default();
     for ft in filetypes {
@@ -219,16 +222,18 @@ lua_table! {
     extend "maki.treesitter.language" => fn language_fns(
         reg: Arc<Mutex<LangRegistry>>,
         permissions: PluginPermissions,
+        plugin: Arc<str>,
     ), DOCS [
-        add(permissions), register(reg), get_lang(reg), get_filetypes(reg), inspect,
+        add(permissions), register(reg, plugin), get_lang(reg), get_filetypes(reg), inspect,
     ]
 }
 
 pub(crate) fn create_language_module(
     lua: &Lua,
     permissions: PluginPermissions,
+    plugin: Arc<str>,
 ) -> mlua::Result<Table> {
     let t = lua.create_table()?;
-    language_fns(&t, lua, Arc::default(), permissions)?;
+    language_fns(&t, lua, Arc::default(), permissions, plugin)?;
     Ok(t)
 }
