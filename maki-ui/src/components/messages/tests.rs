@@ -2756,6 +2756,37 @@ fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
     );
 }
 
+#[test_case("", "─", "" => true ; "a_rule")]
+#[test_case("head", " ", "3 lines" => true ; "a_padded_row")]
+#[test_case("", "x", "" => false ; "long_text_still_wraps")]
+fn a_row_painted_wide_takes_one_row_when_narrow(head: &str, fill: &str, slot: &str) -> bool {
+    const ID: &str = "t1";
+    let cols = usize::from(body_width(WIDE - 1));
+    let fill = fill.repeat(cols - head.len() - slot.len());
+    let spans = [head, &fill, slot].map(|text| SnapshotSpan {
+        text: text.into(),
+        style: SpanStyle::Named("dim".into()),
+    });
+    let snapshot = BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine {
+        spans: spans.into(),
+    }]));
+    let mut panel = panel_with_tools(&[(ID, BASH_TOOL_NAME)]);
+    panel.tool_done(done(ID));
+    panel.tool_snapshot(ID, snapshot, None);
+
+    render(&mut panel, WIDE, VIEW_HEIGHT);
+    assert!(
+        seg_text(&panel, ID).ends_with(&format!("{head}{fill}{slot}")),
+        "the row keeps its full width while it fits"
+    );
+
+    render(&mut panel, NARROW_WIDTH, VIEW_HEIGHT);
+    assert!(seg_text(&panel, ID).ends_with(slot), "the text stays");
+    let seg = panel.cache.find_by_tool_id(ID).unwrap();
+    let row = panel.cache.get(seg).unwrap().lines().last().unwrap();
+    wrap::Measure::new(body_width(NARROW_WIDTH - 1)).rows(row) == 1
+}
+
 #[test]
 fn big_widen_keeps_no_stale_segment_in_the_viewport() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
