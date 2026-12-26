@@ -33,7 +33,7 @@ const PROMPT_WORDS: [&str; 2] = ["prompt", "input"];
 /// counts both halves names the input too.
 const PROMPT_BLAMED: [&str; 7] = [
     "prompt is too long",
-    "prompt contains",
+    "too large for model with",
     "input is too long",
     "input context is too long",
     "input exceeds",
@@ -359,6 +359,7 @@ impl AgentError {
     /// - OpenAI:     400 "maximum context length is X tokens"  <https://platform.openai.com/docs/guides/error-codes>
     /// - vLLM:       400 "... you requested N tokens (A in the messages, B in the completion)"
     /// - vLLM:       400 "'max_tokens' is too large: B. Your request has A input tokens (B > C - A)"
+    /// - vLLM:       400 "... you requested B output tokens and your prompt contains at least A input tokens"
     /// - Gemini:     400 "input token count exceeds" / "too many tokens"  <https://ai.google.dev/gemini-api/docs/troubleshooting>
     /// - Ollama:     400 "context length exceeded"  <https://docs.ollama.com/api/errors>
     /// - llama.cpp:  400 "exceeds the available context size"  <https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-context.cpp>
@@ -1042,7 +1043,6 @@ mod tests {
     // DeepSeek: https://api-docs.deepseek.com/quick_start/pricing
     #[test_case(400, "This model's maximum context length is 131072 tokens. However, you requested 168754 tokens", true ; "deepseek")]
     // Mistral: https://docs.mistral.ai/resources/known-limitations
-    #[test_case(400, "Prompt contains 321774 tokens and 0 draft tokens, too large for model with 262144 maximum context length", true ; "mistral")]
     // OpenRouter: https://openrouter.ai/docs/api/reference/errors-and-debugging.mdx
     #[test_case(400, "This endpoint's maximum context length is 200000 tokens. However, you requested about 5028244 tokens", true ; "openrouter")]
     // Bedrock: https://repost.aws/knowledge-center/bedrock-validation-exception-errors
@@ -1132,10 +1132,12 @@ mod tests {
     #[test_case("Input is too long for requested model.", Overflow::Prompt ; "input_blamed")]
     #[test_case("Your input exceeds the context window of this model.", Overflow::Prompt ; "input_blamed_against_the_window")]
     #[test_case("This model's maximum context length is 128000 tokens. However, your messages resulted in 131000 tokens.", Overflow::Prompt ; "messages_blamed")]
+    #[test_case("Prompt contains 321774 tokens and 0 draft tokens, too large for model with 262144 maximum context length", Overflow::Prompt ; "mistral_prompt_blamed")]
     // Neither of these says which half overflowed, so the caller can still try
     // a smaller cap before summarizing the session away.
     #[test_case("the request is too long for this model's context", Overflow::Unclear ; "nothing_blamed")]
     #[test_case("maximum context length is 200000 tokens. However, you requested about 210000 tokens (190000 of text input, 20000 in the output).", Overflow::Unclear ; "both_halves_named")]
+    #[test_case("This model's maximum context length is 128000 tokens. However, you requested 65535 output tokens and your prompt contains at least 62466 input tokens, for a total of at least 128001 tokens. Please reduce the length of the input prompt or the number of requested output tokens.", Overflow::Unclear ; "vllm_output_and_prompt_named")]
     fn overflow_kind_is_read_off_the_message(message: &str, expected: Overflow) {
         assert_eq!(api_msg(400, message).overflow(), Some(expected));
     }
