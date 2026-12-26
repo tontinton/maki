@@ -940,7 +940,7 @@ mod tests {
         default: OverrideFields,
         models: &[(&str, OverrideFields)],
     ) {
-        let mut config = ProvidersConfig::load_or_default();
+        let mut config = Arc::unwrap_or_clone(ProvidersConfig::load_or_default());
         config
             .providers
             .entry(SLUG.to_string())

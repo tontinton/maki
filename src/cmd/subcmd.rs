@@ -1,5 +1,6 @@
 use std::env;
 use std::path::Path;
+use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
@@ -76,7 +77,7 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
         return Ok(());
     }
 
-    let mut config = ProvidersConfig::load();
+    let mut config = Arc::unwrap_or_clone(ProvidersConfig::load());
     let def = config.get(slug).cloned();
 
     // Past the check above, an `Unknown` owner is a `providers.toml` entry with
@@ -343,7 +344,7 @@ async fn login_custom(storage: &StateDir) -> Result<()> {
 
     let api_key = stdin::prompt("  API key (or Enter to skip): ").await?;
 
-    let mut config = ProvidersConfig::load();
+    let mut config = Arc::unwrap_or_clone(ProvidersConfig::load());
     let provider_def = ProviderDef {
         display_name: Some(display_name),
         protocol: Some(
@@ -465,7 +466,7 @@ pub async fn auth_logout(provider: &str, storage: &StateDir) -> Result<()> {
             if removed_login {
                 println!("Removed the plugin login for '{slug}'.");
             }
-            let mut config = ProvidersConfig::load();
+            let mut config = Arc::unwrap_or_clone(ProvidersConfig::load());
             if config.remove(&slug) {
                 config.save().context("save providers.toml")?;
             }
