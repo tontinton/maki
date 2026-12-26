@@ -460,15 +460,22 @@ impl FloatManager {
     /// goes when the window does, through the one removal path, and a list can
     /// never outlive what the user can see.
     pub fn take_claimed(&self, id: u32, key: Key) -> bool {
-        let Some(win) = self
-            .windows
-            .iter()
-            .find(|w| w.id == id && w.config.keys.contains(&key))
-        else {
+        let Some(win) = self.claimant(id, key) else {
             return false;
         };
         send_key(win, key);
         true
+    }
+
+    /// Whether [`Self::take_claimed`] would take {key}, without sending it.
+    pub fn claims(&self, id: u32, key: Key) -> bool {
+        self.claimant(id, key).is_some()
+    }
+
+    fn claimant(&self, id: u32, key: Key) -> Option<&FloatWindow> {
+        self.windows
+            .iter()
+            .find(|w| w.id == id && w.config.keys.contains(&key))
     }
 
     pub fn handle_paste(&self, text: &str) -> bool {

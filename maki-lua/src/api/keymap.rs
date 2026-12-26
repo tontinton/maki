@@ -354,6 +354,11 @@ impl KeymapReader {
             .and_then(|entry| KeybindTicket::claim(entry, key));
         ticket.is_some_and(run)
     }
+
+    /// Whether [`Self::dispatch`] would find a binding, without running it.
+    pub fn is_bound(&self, key: Key, mode: InputMode, buffer: Option<&Arc<SharedBuf>>) -> bool {
+        self.dispatch(key, mode, buffer, |_| true)
+    }
 }
 
 pub(crate) struct KeymapWriter {
@@ -1039,6 +1044,9 @@ lua_table! {
     ///   `<S-Space>` is `<Space>`. With alt the prefix stays: `<M-S-1>`.
     /// - Shift+Tab is always `<S-Tab>`, with or without the kitty keyboard
     ///   protocol.
+    /// - Without that protocol, some terminals send the same byte for
+    ///   Backspace and Ctrl+H. Maki reads it as `<BS>`, unless a `<C-h>`
+    ///   binding is active. On those terminals Backspace runs that binding too.
     ///
     /// Key strings in a plugin and every module it `require`s are checked at
     /// load. Each invalid one is logged with its file and line, and the status

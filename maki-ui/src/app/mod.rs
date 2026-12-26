@@ -61,6 +61,7 @@ use crate::components::{
 };
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
+use crate::terminal::ctrl_h_is_backspace;
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -1987,6 +1988,11 @@ impl App {
     /// way back is `ev.fallback()`, which runs step 6, or the focused window's
     /// `recv` for its own buffer's binding, while the keys after it still wait.
     fn handle_key(&mut self, key: KeyEvent, sight: Sight, turn: &Turn) -> Vec<Action> {
+        let key = if ctrl_h_is_backspace() {
+            self.backspace_unless_bound(key)
+        } else {
+            key
+        };
         self.clear_selection_unless_pending_copy();
         if !key::QUIT.matches(key) {
             self.quit_copied = false;
@@ -2011,6 +2017,45 @@ impl App {
         }
 
         self.handle_builtin_key(key, sight, self.sync_input_mode())
+    }
+
+    /// Asked at the key's turn, since a handler it waited for may have switched
+    /// the mode or moved the keyboard.
+    fn backspace_unless_bound(&mut self, key: KeyEvent) -> KeyEvent {
+        let unbound = ctrl_h_to_backspace(key);
+        if unbound != key && self.has_active_binding(key) {
+            key
+        } else {
+            unbound
+        }
+    }
+
+    /// Whether a plugin binding or a window's `keys` could answer {key} now.
+    /// Only the scopes [`Self::handle_key`] would ask count, so a global
+    /// `<C-h>` does not take Backspace from the search field of a picker.
+    fn has_active_binding(&mut self, key: KeyEvent) -> bool {
+        let Some(key) = Key::from_event(key) else {
+            return false;
+        };
+        let mode = self.sync_input_mode();
+        let owner = self.keyboard_owner();
+        let bound =
+            |buffer: Option<&Arc<SharedBuf>>| self.keymap_reader.is_bound(key, mode, buffer);
+        match owner {
+            KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => self
+                .float_mgr
+                .focused_buf()
+                .is_some_and(|buf| bound(Some(&buf))),
+            KeyboardOwner::Chat => {
+                bound(None)
+                    || self
+                        .float_mgr
+                        .on_screen_bufs()
+                        .iter()
+                        .any(|(id, buf)| bound(Some(buf)) || self.float_mgr.claims(*id, key))
+            }
+            _ => false,
+        }
     }
 
     /// Step 6, also what `ev.fallback()` runs for a key.
@@ -2176,13 +2221,20 @@ impl App {
         let focus = self.keyboard_focus();
         let input = self.input_at();
         let mode = self.sync_input_mode();
-        let Some(pressed) = self.typeahead.take_fallback(ticket, focus, mode, &input) else {
+        let Some(mut pressed) = self.typeahead.take_fallback(ticket, focus, mode, &input) else {
             tracing::debug!(
                 ticket,
                 "ev.fallback() dropped: its key no longer holds the keys after it, or the keyboard, the mode, the cursor or the selection moved"
             );
             return vec![];
         };
+        // A fallback acts as if nothing bound the key, and an unbound Ctrl+H is
+        // Backspace here.
+        if let Pressed::Key(key, _) = &mut pressed
+            && ctrl_h_is_backspace()
+        {
+            *key = ctrl_h_to_backspace(*key);
+        }
         if self.send_to_focused_window(&pressed) {
             return vec![];
         }
@@ -2912,6 +2964,17 @@ impl App {
             }
         }
     }
+}
+
+/// Alt is kept, so Alt+Backspace still deletes a word.
+fn ctrl_h_to_backspace(mut key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Char('h')
+        && key.modifiers.difference(KeyModifiers::ALT) == KeyModifiers::CONTROL
+    {
+        key.code = KeyCode::Backspace;
+        key.modifiers.remove(KeyModifiers::CONTROL);
+    }
+    key
 }
 
 fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
