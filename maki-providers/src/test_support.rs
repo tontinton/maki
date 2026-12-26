@@ -47,7 +47,6 @@ const NEXTEST_VAR: &str = "NEXTEST";
 const NOT_NEXTEST: &str = "isolated_home needs a process per test, run the suite with `cargo nextest run`: \
 under `cargo test` an earlier test can fix the base dirs to the real home first";
 const HOME_VARS: &[&str] = &["HOME", "USERPROFILE"];
-// Logs sit beside the state base, so keep its parent inside the guard.
 // Windows reads `APPDATA` and `LOCALAPPDATA` instead of the XDG variables.
 const USER_DIRS: &[(&str, &str)] = &[
     ("XDG_CONFIG_HOME", "config"),

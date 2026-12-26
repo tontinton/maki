@@ -704,7 +704,7 @@ mod tests {
             root.join("config"),
             root.join("data"),
             root.join("state"),
-            root.join("logs"),
+            root.join("state").join("logs"),
         ]
     }
 

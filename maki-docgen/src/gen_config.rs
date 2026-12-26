@@ -571,7 +571,7 @@ Maki follows platform directory conventions. On Linux and macOS that is XDG. On 
 | Config | `~/.config/maki/` | `%APPDATA%\\maki\\` |
 | Data | `~/.local/share/maki/` | `%APPDATA%\\maki\\` |
 | State | `~/.local/state/maki/` | `%APPDATA%\\maki\\` |
-| Logs | `~/.local/logs/maki/` | `%APPDATA%\\maki\\` |
+| Logs | `~/.local/state/maki/logs/` | `%APPDATA%\\maki\\logs\\` |
 | Cache | `~/.cache/maki/` | `%LOCALAPPDATA%\\maki\\` |
 
 Config holds `init.lua`, `permissions.toml`, `mcp.toml`, `providers.toml`, and `commands/`. State holds sessions, auth tokens, memories, plans, folder trust, and model-tier overrides. The install script puts the binary under `%LOCALAPPDATA%\\maki` on Windows; that is separate from these runtime dirs.

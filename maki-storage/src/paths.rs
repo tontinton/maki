@@ -227,15 +227,11 @@ fn strip_windows_extended_prefix(canon: &Path) -> PathBuf {
 }
 
 fn state_logs(s: &impl BaseStrategy, fallback: &Path) -> (PathBuf, PathBuf) {
-    let state_base = s.state_dir();
-    let state = state_base
-        .as_ref()
+    let state = s
+        .state_dir()
         .map(|d| d.join(APP_NAME))
         .unwrap_or_else(|| fallback.to_path_buf());
-    let logs = state_base
-        .as_ref()
-        .and_then(|d| d.parent().map(|p| p.join("logs").join(APP_NAME)))
-        .unwrap_or_else(|| fallback.to_path_buf());
+    let logs = state.join("logs");
     (state, logs)
 }
 
