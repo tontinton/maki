@@ -1,4 +1,4 @@
-local th = require("maki.test_helpers")
+local th = require("@maki/test_helpers")
 local indexer = require("indexer")
 local languages = require("languages")
 local case = th.case

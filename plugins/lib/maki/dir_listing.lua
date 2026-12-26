@@ -2,7 +2,7 @@
 -- shows a directory the same way. Listing also loads the directory's
 -- instruction files onto the call.
 
-local ToolView = require("maki.tool_view")
+local ToolView = require("./tool_view")
 
 local DEFAULT_MAX_LINES = 0
 
