@@ -178,6 +178,8 @@ maki "fix the bug" --print --output-format json
 
 Same JSON fields, same `--output-format` options, same `--verbose` behavior. Scripts that parse Claude Code output work unchanged.
 
+One difference: in Claude Code `--allowed-tools` pre-approves tools, in maki it only picks which tools the model is offered. [Permission rules](/docs/permissions/) still apply, so tools like `bash` also need an allow rule in `permissions.toml`, or `--yolo`, in an unattended run.
+
 ## SDK / Stream Mode
 
 For tools like Conductor, Windsurf, or custom orchestrators that speak the Claude Code SDK wire protocol, use `--input-format stream-json`:
