@@ -407,7 +407,8 @@ impl OpenAiCompatProvider {
             .as_u64()
             .or_else(|| m["max_output_length"].as_u64())
             .or_else(|| m["max_output_tokens"].as_u64())
-            .and_then(|v| u32::try_from(v).ok());
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
         let supports_vision = m["input_modalities"]
             .as_array()
             .or_else(|| m["architecture"]["input_modalities"].as_array())
@@ -1036,12 +1037,13 @@ data: [DONE]\n\n";
 
     #[test_case(json!({"id": "m"}) ; "missing")]
     #[test_case(json!({"id": "m", "context_window": "32768"}) ; "string")]
-    #[test_case(json!({"id": "m", "context_window": 0}) ; "zero")]
+    #[test_case(json!({"id": "m", "context_window": 0, "max_output_tokens": 0}) ; "zero")]
     #[test_case(json!({"id": "m", "context_window": -1}) ; "negative")]
     #[test_case(json!({"id": "m", "context_window": 1_u64 << 32}) ; "above_u32")]
-    fn default_model_parser_unusable_context_stays_none(m: Value) {
+    fn default_model_parser_unusable_limits_stay_none(m: Value) {
         let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
         assert_eq!(info.context_window, None);
+        assert_eq!(info.max_output_tokens, None);
     }
 
     #[test]
