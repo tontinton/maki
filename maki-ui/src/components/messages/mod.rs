@@ -64,6 +64,8 @@ const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.25;
+/// What a plugin repeats in a dim span to make a row reach the right edge.
+const FILL_CHARS: [char; 2] = [' ', '─'];
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
@@ -1515,6 +1517,9 @@ impl MessagesPanel {
                 .filter(|_| msg.timestamp.is_some());
             append_right_info(header, hint, usage, msg.timestamp.as_deref(), rctx.width);
         }
+        if let Some(base) = tl.snapshot_base {
+            shrink_fills(&mut tl.lines[base..], rctx.width);
+        }
         tl
     }
 
@@ -1797,6 +1802,29 @@ impl MessagesPanel {
         seg.gutter = view.gutter;
         seg.set_lines(view.lines);
         seg.truncation.output = view.collapsed;
+    }
+}
+
+/// A finished row keeps the rules and the padding painted for the terminal it
+/// ended on. When the pane is narrower now, those give way first, so a row
+/// wraps only when its text does not fit.
+fn shrink_fills(lines: &mut [Line<'static>], width: u16) {
+    let dim = theme::current().tool_dim;
+    let is_fill = |span: &Span| {
+        let text = span.content.as_ref();
+        span.style == dim
+            && FILL_CHARS
+                .iter()
+                .any(|&fill| text.starts_with(fill) && text.trim_start_matches(fill).is_empty())
+    };
+    for line in lines {
+        let overflow = line.width().saturating_sub(usize::from(width));
+        if overflow > 0
+            && let Some(span) = line.spans.iter_mut().rfind(|span| is_fill(span))
+        {
+            let kept = span.width().saturating_sub(overflow).max(1);
+            span.content = span.content.chars().take(kept).collect();
+        }
     }
 }
 
