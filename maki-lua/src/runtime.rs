@@ -3711,9 +3711,12 @@ fn spawn_async_task(lua: &Lua, gate: &Rc<InflightGate>, task: PendingAsyncTask) 
 
     let lua = lua.clone();
     let g = Rc::clone(gate);
+    // Taken before the first poll, so [`drain_barrier`] counts a task from the
+    // moment it starts it.
+    let hold = (!detached).then(|| DrainHold::new(gate));
 
     spawn_local(async move {
-        let slot = Some(g.admit((!detached).then(|| DrainHold::new(&g))).await);
+        let slot = Some(g.admit(hold).await);
 
         let mut cell = TaskCell::new(task.cancel.clone(), task.deadline, task.live_ctx.clone());
         cell.lineage = task.lineage.clone();
@@ -3800,18 +3803,18 @@ fn spawn_plugin_task(lua: &Lua, spawned: SpawnedTask, task: PendingAsyncTask) {
     });
 }
 
-/// Barrier for load/clear ops: drains queued `maki.async.run` tasks and
-/// waits for every in-flight task, looping until both are quiescent. A bare
-/// `gate.drain()` is not enough: a click handler that runs during the drain
-/// can enqueue an async job into the spawn queue, which only the dispatcher
-/// loop would spawn - after the barrier already passed.
+/// Barrier for load/clear ops: waits until no held work is running or queued.
 ///
-/// Detached and spawned work is started but neither waited for nor a reason
-/// to loop again, see [`TaskLifetime::Detached`].
+/// The dispatcher is stuck in here meanwhile, so this has to start what gets
+/// queued. Held work may be waiting for that very task or timer, and would
+/// never end without it.
 ///
-/// Held work may itself wait for a timer, so timers set meanwhile start here
-/// too. Their callbacks never hold, or a few that keep setting themselves
-/// again could block the barrier forever.
+/// Queued tasks go before the drain check, because work can queue a held task
+/// and end right after. Detached and spawned ones are started but not waited
+/// for, see [`TaskLifetime::Detached`].
+///
+/// Timer callbacks started here never hold, or a few that keep setting
+/// themselves again could block the barrier forever.
 async fn drain_barrier(
     lua: &Lua,
     gate: &Rc<InflightGate>,
@@ -3819,24 +3822,15 @@ async fn drain_barrier(
     defer_rx: &mut UnboundedReceiver<DeferredCallback>,
 ) {
     let never_holds = Arc::new(AtomicBool::new(false));
+    let mut drained = pin!(gate.drain());
     loop {
-        let mut drained = pin!(gate.drain());
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut drained => break,
-                Some(cb) = defer_rx.recv() => {
-                    spawn_deferred_callback(lua, gate, &never_holds, cb);
-                }
+        tokio::select! {
+            biased;
+            Some(task) = spawn_rx.recv() => spawn_async_task(lua, gate, task),
+            () = &mut drained => return,
+            Some(cb) = defer_rx.recv() => {
+                spawn_deferred_callback(lua, gate, &never_holds, cb);
             }
-        }
-        let mut held = false;
-        while let Some(task) = recv_ready(spawn_rx) {
-            held |= matches!(task.lifetime, TaskLifetime::Held);
-            spawn_async_task(lua, gate, task);
-        }
-        if !held {
-            return;
         }
     }
 }

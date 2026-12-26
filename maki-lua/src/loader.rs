@@ -3080,16 +3080,29 @@ mod tests {
     end)
     "#;
 
+    /// `join` queues each job as a run of its own once the one before it ends.
+    const RUN_AWAITING_RUNS: &str = r#"
+    maki.async.run(function()
+        local jobs = {}
+        for i = 1, 20 do
+            jobs[i] = function() maki.async.sleep(1) end
+        end
+        maki.async.join(1, jobs)
+        maki.async.spawn(ask)
+    end)
+    "#;
+
     /// All ask the UI while plugins still load and nobody can answer. The
     /// later loads must get past them, and the answer comes once the UI is up.
     ///
-    /// The next load does wait for a run, and the run for its timers, so those
-    /// have to fire without the UI. There are many of them so that some are set
-    /// while that load already waits.
+    /// The next load does wait for a run, and the run for its timers or nested
+    /// runs, so those have to go on without the UI. There are many of them so
+    /// that some are queued while that load already waits.
     #[test_case("maki.defer_fn(ask, 0)" ; "timer")]
     #[test_case("maki.defer_fn(function() maki.async.run(ask) end, 0)" ; "run_under_a_timer")]
     #[test_case("maki.async.spawn(ask)" ; "spawned_task")]
     #[test_case(RUN_AWAITING_TIMERS ; "run_awaiting_timers")]
+    #[test_case(RUN_AWAITING_RUNS ; "run_awaiting_runs")]
     fn a_ui_roundtrip_from_startup_waits_for_the_ui_and_blocks_no_load(call: &str) {
         let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
         let asking = format!(
