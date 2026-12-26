@@ -337,6 +337,13 @@ pub struct ProviderDef {
         deserialize_with = "de_top_p"
     )]
     pub top_p: Option<f64>,
+    /// How long the provider's prompt cache lasts, in seconds. When set, fork
+    /// compaction treats the warm cache as valid for that long, so a fork can
+    /// reuse it. When unset, the provider's own TTL decides, and with none
+    /// reported only genuinely free models fork, so existing configs are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub discover_models: bool,
     /// Extra HTTP headers sent with every request to this provider. Values

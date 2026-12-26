@@ -829,6 +829,10 @@ pub fn fetch_provider_usage<'a>(
 ///           worked out earlier. Only `codec = "openai-responses"` accepts
 ///           it. Set it when the provider takes reasoning back, plaintext or
 ///           encrypted. Defaults to `false`.
+///   `prompt_cache_ttl_secs` (integer) How long the provider's prompt cache
+///           lasts, in seconds. When set, fork compaction treats the warm
+///           cache as valid for that long. Off when unset, so existing
+///           configs are unchanged.
 ///   `models` (table) Static model rows, read once at registration. They
 ///            describe models and add to the runtime list. See
 ///            [model rows](/docs/providers/#model-rows).
