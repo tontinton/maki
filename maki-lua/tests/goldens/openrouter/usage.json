@@ -1,0 +1,88 @@
+{
+  "call": {
+    "endpoint": "usage"
+  },
+  "script": [
+    {
+      "body": "{\"data\":{\"label\":\"sk-or-v1-replay\",\"usage\":19.016693989,\"usage_daily\":0.028642052,\"usage_weekly\":12.073148357,\"usage_monthly\":18.836941639,\"is_free_tier\":false,\"free_model_daily_requests\":{\"used\":12,\"limit\":1000,\"remaining\":988},\"budgets\":[{\"budget_id\":null,\"guardrail_id\":\"gr-policy-1\",\"include_byok\":false,\"limit_usd\":50,\"remaining_usd\":17.5,\"reset_interval\":\"weekly\",\"resets_at\":\"2027-01-04T00:00:00.000Z\",\"scope\":\"member\",\"spend_usd\":32.5},{\"budget_id\":\"wb-1\",\"guardrail_id\":null,\"include_byok\":false,\"limit_usd\":200,\"remaining_usd\":150,\"reset_interval\":\"monthly\",\"resets_at\":\"2027-01-01T00:00:00.000Z\",\"scope\":\"workspace\",\"spend_usd\":50},{\"budget_id\":null,\"guardrail_id\":null,\"include_byok\":false,\"limit_usd\":100,\"remaining_usd\":74.5,\"reset_interval\":\"monthly\",\"resets_at\":\"2027-01-01T00:00:00.000Z\",\"scope\":\"key_limit\",\"spend_usd\":25.5}]}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/key",
+      "status": 200
+    },
+    {
+      "body": "{\"data\":{\"total_credits\":40,\"total_usage\":19.016693989}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/credits",
+      "status": 200
+    }
+  ],
+  "expected": {
+    "outcome": {
+      "usage": {
+        "limits": [
+          {
+            "detail": "$20.98 left of $40.00",
+            "label": "Credits"
+          },
+          {
+            "detail": "$17.50 left of $50.00",
+            "label": "Member guardrail",
+            "percentage": 65,
+            "reset_at": 1799020800000
+          },
+          {
+            "detail": "$150.00 left of $200.00",
+            "label": "Workspace budget",
+            "percentage": 25,
+            "reset_at": 1798761600000
+          },
+          {
+            "detail": "$74.50 left of $100.00",
+            "label": "Key limit",
+            "percentage": 25,
+            "reset_at": 1798761600000
+          },
+          {
+            "detail": "total: $19.02, today: $0.03, week: $12.07, month: $18.84",
+            "label": "Spend"
+          },
+          {
+            "detail": "988 of 1000 left",
+            "label": "Free models today",
+            "percentage": 1
+          }
+        ]
+      }
+    },
+    "requests": [
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/credits"
+      },
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/key"
+      }
+    ]
+  }
+}
