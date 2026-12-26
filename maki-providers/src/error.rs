@@ -118,17 +118,30 @@ fn number_after(text: &str, marker: &str) -> Option<u32> {
 /// All three numbers have to parse, or any prose with a `+` and a `>` would
 /// match.
 ///
-/// A message with a `>` but no `+` quotes the prompt against the limit and no
-/// output half, as in `prompt is too long: 250000 tokens > 200000 maximum`.
+/// vLLM puts the prompt on the other side and refuses the cap for not fitting
+/// in what is left: `65536 > 262144 - 203462`.
+///
+/// A message with only a `>` quotes the prompt against the limit and has
+/// no output half, as in `prompt is too long: 250000 tokens > 200000 maximum`.
 /// Image sizes and output caps are refused in the same shape, so it only counts
 /// when the text before the `>` is about the prompt.
 fn arithmetic_overflow(text: &str) -> Option<Overflow> {
-    let (head, limit) = text.split_once(" > ")?;
-    let limit = leading_number(limit)?;
+    let (head, tail) = text.split_once(" > ")?;
+    let limit = leading_number(tail)?;
     if let Some((prompt, output)) = head.rsplit_once(" + ") {
         leading_number(output)?;
         return Some(Overflow::Budget {
             prompt: Some(trailing_number(prompt)?),
+            limit: Some(limit),
+        });
+    }
+    if let Some(prompt) = tail
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .strip_prefix(" - ")
+        .and_then(leading_number)
+    {
+        return Some(Overflow::Budget {
+            prompt: Some(prompt),
             limit: Some(limit),
         });
     }
@@ -345,6 +358,7 @@ impl AgentError {
     /// - Anthropic:  400 "input length and `max_tokens` exceed context limit: A + B > C"
     /// - OpenAI:     400 "maximum context length is X tokens"  <https://platform.openai.com/docs/guides/error-codes>
     /// - vLLM:       400 "... you requested N tokens (A in the messages, B in the completion)"
+    /// - vLLM:       400 "'max_tokens' is too large: B. Your request has A input tokens (B > C - A)"
     /// - Gemini:     400 "input token count exceeds" / "too many tokens"  <https://ai.google.dev/gemini-api/docs/troubleshooting>
     /// - Ollama:     400 "context length exceeded"  <https://docs.ollama.com/api/errors>
     /// - llama.cpp:  400 "exceeds the available context size"  <https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-context.cpp>
@@ -1091,6 +1105,7 @@ mod tests {
     const THINKING_UNBOUND_MESSAGE: &str = "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". The `tools` list differs from when the block was created.";
     const ANTHROPIC_BUDGET: &str = "input length and `max_tokens` exceed context limit: 199773 + 8192 > 200000, decrease input length or max_tokens and try again";
     const VLLM_BUDGET: &str = "This model's maximum context length is 1048576 tokens. However, you requested 1051000 tokens (100000 in the messages, 951000 in the completion). Please reduce the length of the messages or completion.";
+    const VLLM_CAP_OVER_THE_ROOM_LEFT: &str = "'max_tokens' is too large: 65536. Your request has 203462 input tokens (65536 > 262144 - 203462)";
     const VLLM_PROMPT_ONLY: &str = "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens (9000 in the messages, 0 in the completion).";
 
     /// These servers name `max_tokens` while reporting a budget overflow, which
@@ -1105,6 +1120,11 @@ mod tests {
         VLLM_BUDGET,
         Overflow::Budget { prompt: Some(100_000), limit: Some(1_048_576) }
         ; "vllm_reports_the_halves"
+    )]
+    #[test_case(
+        VLLM_CAP_OVER_THE_ROOM_LEFT,
+        Overflow::Budget { prompt: Some(203_462), limit: Some(262_144) }
+        ; "vllm_cap_next_to_the_input"
     )]
     // No budget is small enough to fit a prompt that already overflows alone.
     #[test_case(VLLM_PROMPT_ONLY, Overflow::Prompt ; "an_empty_completion_half_is_a_prompt_overflow")]
@@ -1123,7 +1143,6 @@ mod tests {
     /// Compacting fixes none of these, so they must not read as an overflow.
     #[test_case("max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens" ; "anthropic_cap")]
     #[test_case("maxOutputTokens: 100000 > 65536" ; "google_cap")]
-    #[test_case("'max_tokens' is too large: 65536. Your request has 203462 input tokens (65536 > 262144 - 203462)" ; "vllm_cap_next_to_the_input")]
     #[test_case("image exceeds 5 MB maximum: 5316852 bytes > 5242880 bytes" ; "image")]
     fn a_limit_that_is_not_the_window_is_not_an_overflow(message: &str) {
         assert_eq!(api_msg(400, message).overflow(), None);
