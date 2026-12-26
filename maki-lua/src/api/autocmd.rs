@@ -250,52 +250,45 @@ fn make_ev_table(
 }
 
 /// Listen for one or more events. Returns an id you can pass to
-/// `del_autocmd` later to remove the listener.
+/// `del_autocmd` later to remove the listener. Plugins can fire events of
+/// their own with `exec_autocmds`.
 ///
-/// Built-in events fired by the host: `"TurnStart"`, `"TurnEnd"`,
-/// `"TurnError"`, `"TurnComplete"`, `"ToolStart"`, `"ToolDone"`,
-/// `"AutoCompacting"`, `"CompactionDone"`, `"PlanReady"`, `"SessionReset"`, `"SessionEnd"`,
-/// `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionTitleChanged"`,
-/// `"SessionCwdChanged"`, `"TaskStatusChanged"`, `"TaskStopped"`, `"TaskFocusChanged"`, `"ModelChanged"`, `"InputChanged"`,
-/// `"ModeChanged"`, `"FileIndexReady"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
-/// events with `exec_autocmds`.
+/// Maki fires the events below. `data.session_id` says which session an event
+/// is about. For `"SessionReset"` and `"SessionEnd"` that is the session being
+/// left. `"FileIndexReady"` and `"ModeChanged"` have none.
 ///
-/// Every host event carries `data.session_id` except `"FileIndexReady"`,
-/// which is about a directory rather than a session, and `"ModeChanged"`,
-/// since the mode is the same in every session. For `"SessionReset"` and
-/// `"SessionEnd"` that is the session being left behind, the other events
-/// name the session now running or focused. What each event adds:
+/// - `"TurnStart"`: `data.text`, the message that started the turn. It is
+///   empty for a turn woken by background work.
+/// - `"TurnEnd"`: once per turn, before the next `"TurnStart"`. `data.reason`
+///   is `"finished"`, `"max_tokens"`, `"max_turns"`, `"max_budget"`,
+///   `"cancelled"`, or `"dropped"` when an `agent.user_message` layer refused
+///   the message. `data.cost` is what the turn was billed, and
+///   `data.list_cost` its list price without a subscription. `data.usage` has
+///   `input_tokens`, `output_tokens`, `cache_read_input_tokens` and
+///   `cache_creation_input_tokens`, where `input_tokens` leaves out cached
+///   tokens. Also `data.context_size`, `data.context_window` and
+///   `data.num_turns`, the number of model round trips.
+/// - `"TurnError"`: `data.message`, the error text.
+/// - `"TurnComplete"`: after each model response, before its tool calls run.
+///   `data.message` is the response, shaped like a
+///   [`maki.session.messages`](#maki-session-messages) entry. `data.usage` has
+///   the fields of `"TurnEnd"`, for this response only. `data.duration_ms` is
+///   how long the request took, without failed attempts. `data.ttft_ms` is the
+///   time to the first output, absent when nothing was streamed. Tokens per
+///   second is `1000 * output_tokens / (duration_ms - ttft_ms)`. Also
+///   `data.context_window`, and `data.context_size` when known.
 ///
-/// - `"ToolStart"`, `"ToolDone"`: `data.tool_id` and `data.tool`.
-/// - `"ToolDone"` adds `data.is_error` and `data.bytes`, the size of the
-///   text the model reads. A call that ran also carries `data.duration_ms`
-///   and `data.input`, the input after every `tool.*.input` layer. A call
-///   that never ran, like a cancelled one, has neither.
-/// - `"TurnStart"`: `data.text`, the message that started the turn.
-/// - `"TurnEnd"`: `data.reason` (`"finished"`, `"max_tokens"`,
-///   `"max_turns"`, `"max_budget"`, `"cancelled"`, or `"dropped"` when an
-///   `agent.user_message` layer refused the message), `data.usage` (four
-///   token fields, cache included), `data.cost`, `data.list_cost`, `data.context_size`,
-///   `data.context_window`, and `data.num_turns` (model round-trips the
-///   turn took). `list_cost` is the un-subsidised list price and `cost` is
-///   the real bill, so a budget plugin charges against whichever one it
-///   wants.
-/// - `"TurnComplete"`: `data.message` and `data.context_window`, plus
-///   `data.context_size` when the host knows it. Fires after each model
-///   response, before its tool calls run. `data.message` is that response,
-///   shaped like a [`maki.session.messages`](#maki-session-messages) entry.
-///   A subagent's response fires it too, with the subagent's own message
-///   and sizes and `data.id`, its task id. Pass that id as `task` to
-///   `maki.session.notify` or `maki.session.request_compact`. Skip events
-///   with an `id` to watch only the main context. A compaction's summary
-///   request fires it as well, with the summary as `data.message`. Nothing
-///   marks it as a summary, and it fires even when the summary comes back
-///   empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
-///   `data.usage` has the same four token fields as `"TurnEnd"`, for this
-///   response only. `data.duration_ms` is how long the request behind it took,
-///   without failed attempts or the waits between them. `data.ttft_ms` counts
-///   from the same start to the first output, and is absent when nothing was
-///   streamed. Tokens per second is `output_tokens / (duration_ms - ttft_ms)`.
+///   Subagents fire it too, with their task id in `data.id`, so skip events
+///   with an `id` to watch only the main chat. You can pass the id as `task`
+///   to `maki.session.notify` and `maki.session.request_compact`. The summary
+///   request of a compaction also fires it, and nothing marks it as one. To
+///   track cost, use `"TurnEnd"`.
+/// - `"ToolStart"`: `data.tool_id` and `data.tool`.
+/// - `"ToolDone"`: `data.tool_id`, `data.tool`, `data.is_error` and
+///   `data.bytes`, the size of the text the model reads. A call that ran also
+///   has `data.duration_ms` and `data.input`, the input after every
+///   `tool.*.input` layer. A call that never ran, like a cancelled one, has
+///   neither.
 /// - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
 ///   trigger time.
 /// - `"CompactionDone"`: `data.context_size_before`,
@@ -303,116 +296,90 @@ fn make_ev_table(
 ///   the text that replaced the history. `data.plugin` is the plugin whose
 ///   `agent.compact` layer wrote the summary, and is absent when maki wrote it.
 /// - `"PlanReady"`: `data.path`, the absolute path of the plan shown for
-///   review. Fires each time the user is shown a changed plan. Plan state is
-///   per session, so pass `data.session_id` to `maki.plan.read`.
+///   review. Fires in the TUI only, each time the user is shown a changed
+///   plan. Pass `data.session_id` to `maki.plan.read` to read it.
 /// - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
 ///   first focus at startup.
 /// - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
 ///   or `"idle"`), `data.title` and `data.focused` (boolean). A
 ///   `"needs_input"` session also has `data.attention`, as in
-///   `maki.session.live()`. It fires when `status` or `attention` changes.
-///   So a permission prompt for another tool fires again with the same
-///   `"needs_input"`, and a prompt that reads the same does not. A session
-///   stays `"working"` while a background task it waits on still runs.
+///   `maki.session.live()`. Fires when `status` or `attention` changes, so
+///   `"needs_input"` can come twice in a row. A session stays `"working"`
+///   while a background task it waits on still runs.
 /// - `"SessionTitleChanged"`: `data.title` and `data.focused` (boolean),
 ///   when the title changes (rename or auto-generation).
 /// - `"SessionCwdChanged"`: `data.cwd`, the session's new working
 ///   directory, when `/cd` changes it.
+/// - `"SessionReset"`: `/new` in the TUI, together with `"SessionEnd"`.
+/// - `"SessionEnd"`: `data.reason` and `data.deadline_ms`, see below.
 /// - `"TaskStatusChanged"`: `data.id`, `data.name`, and `data.status`
 ///   (`"working"`, `"idle"`, `"done"`, `"error"`, or `"cancelled"`), when a subagent starts
 ///   or changes status. A task a plugin opened with `maki.agent.session`
-///   carries `data.plugin`, and `"idle"` is such a task between prompts. A
-///   task that comes back from disk already finished stays quiet, so
-///   reloading a session does not replay old tasks.
+///   also has `data.plugin`, and is `"idle"` between prompts. Finished tasks
+///   of a reloaded session do not fire it.
 /// - `"TaskStopped"`: `data.id`, when the user stops a task with Esc in its
-///   tab or through `maki.task.stop`. A plugin task carries `data.plugin`,
-///   and by then it is already gone from `maki.agent.list()`.
-///   `"TaskStatusChanged"` compares tasks once per frame, so it can miss a
-///   task that opened and stopped in the same frame. This event never does,
-///   so an owner can rely on it to drop work it still has queued.
-/// - `"TaskFocusChanged"`: `data.id`, the task now on screen (`"main"` or a
-///   subagent's id, what `ctx:task_id()` reports inside a tool). Fires for
-///   the chat cycling keys, `maki.task.focus`, and a session switch that
-///   lands on another task.
+///   tab or through `maki.task.stop`. A plugin task also has `data.plugin`,
+///   and is already gone from `maki.agent.list()`. Use this event to drop work
+///   you still have queued for the task. `"TaskStatusChanged"` can miss a task
+///   that opens and stops within one frame.
+/// - `"TaskFocusChanged"`: `data.id`, the task now on screen: `"main"` or a
+///   subagent's id, as `ctx:task_id()` reports it.
 /// - `"ModelChanged"`: `data.model` in the shape `maki.model.get` returns,
-///   plus `data.previous_spec`. Picking the model already in use stays
-///   quiet, and so does startup.
-/// - `"JobStart"`, `"JobExit"`: session-owned jobs (`scope = { session =
-///   ... }`) only. Both carry `data.id`, `data.plugin` and `data.shared`,
-///   true only for jobs other plugins may list. `"JobStart"` adds
-///   `data.name` and `data.command`; `"JobExit"` adds `data.exit_code` and
-///   fires when a job ends on its own as well as when it is killed.
-///   A killed job exits with `-1`, and an unnamed job has no `data.name`.
-/// - `"InputChanged"`: `data.text`, `data.cursor`, `data.anchor`,
-///   `data.version` and `data.session_id`, as
-///   [`maki.ui.input`](#maki-ui-input) reports them. `data.cursor_only` is
-///   true when only the cursor or the selection moved. `data.source` names
-///   the plugin whose `maki.ui.input_edit` made the only change since the
-///   last `"InputChanged"`, and is nil otherwise, so a handler can skip its
-///   own edits. A package goes by its
-///   [package name](/docs/packages/#install-from-git), and `init.lua` code
-///   by `"global/init.lua"` or `"project/init.lua"`. Fires at most once per
-///   screen redraw, and again for the input of a tab that takes focus.
-///   [Marks](#input-marks) alone do not fire it, so a handler can call
+///   plus `data.previous_spec`. Does not fire at startup.
+/// - `"JobStart"`, `"JobExit"`: session jobs only
+///   (`scope = { session = ... }`). Both have `data.id`, `data.plugin` and
+///   `data.shared`, true when other plugins may list the job. `"JobStart"`
+///   adds `data.command`, and `data.name` for a named job. `"JobExit"` adds
+///   `data.exit_code`, which is `-1` for a killed job.
+/// - `"InputChanged"`: `data.text`, `data.cursor`, `data.anchor` and
+///   `data.version`, as [`maki.ui.input`](#maki-ui-input) reports them. Fires
+///   at most once per screen redraw, and when a tab takes focus.
+///   `data.cursor_only` is true when the text did not change. `data.source`
+///   names the plugin whose `maki.ui.input_edit` made the only change since
+///   the last event, so a handler can skip its own edits. It is the
+///   [package name](/docs/packages/#install-from-git) for a package, and
+///   `"global/init.lua"` or `"project/init.lua"` for `init.lua` code.
+///   [Marks](#input-marks) do not fire it, so a handler can call
 ///   `maki.ui.input_decorate` without looping.
 /// - `"ModeChanged"`: `data.old_mode` and `data.new_mode`, each `"n"` or
-///   `"i"`. Fires whenever `maki.fn.mode()` changes: on `maki.ui.set_mode`,
-///   and when the chat input gains or loses the keyboard, as when a picker
-///   opens. Use it to draw a mode indicator. Like `"InputChanged"`, it fires
-///   only with a UI.
-/// - `"FileIndexReady"`: `data.root`, the absolute directory that was
-///   walked, `data.files`, how many paths the walk left, and `data.crashed`
-///   and `data.truncated`, the two ways that list is not the whole tree.
-///   Fires once per walk that ends, whatever `maki.fs.fuzzy_files` or the
-///   `Ctrl+S` picker started it, so a plugin ranking files asks again
-///   instead of polling. A walk cancelled before it ended stays quiet.
-///   `data.root` is absent for a directory with no UTF-8 spelling, and so is
-///   the `root` of the call that asked for the walk, so a plugin matching
-///   the two takes an event without a root as a reason to ask again. Asking
-///   again only ever re-reads the root the plugin passed.
+///   `"i"`. Fires whenever `maki.fn.mode()` changes, also when a picker takes
+///   the keyboard from the chat input. Like `"InputChanged"`, it fires only
+///   with a UI.
+/// - `"FileIndexReady"`: a walk started by `maki.fs.fuzzy_files` or the file
+///   picker ended, so ask for the files again. `data.root` is the absolute
+///   directory, absent when its path is not UTF-8. `data.files` is the number
+///   of paths found. `data.crashed` or `data.truncated` is true when the list
+///   is not complete. A cancelled walk does not fire it.
 ///
-/// Conversation content needs the `session_read` permission. Without it a
-/// host event still arrives, carrying only its metadata fields:
-/// `"TurnStart"` without `data.text`, `"ToolDone"` without `data.input`,
-/// `"TurnComplete"` without `data.message`, `"CompactionDone"` without
-/// `data.summary`, and `"InputChanged"` without `data.text`. Maki warns once
-/// per plugin and event, naming what was left out. Events a plugin fires
-/// under its own names arrive as fired.
+/// Conversation content needs the `session_read` permission. Without it the
+/// events still arrive, but `"TurnStart"` and `"InputChanged"` have no
+/// `data.text`, `"ToolDone"` no `data.input`, `"TurnComplete"` no
+/// `data.message`, and `"CompactionDone"` no `data.summary`.
 ///
-/// A subagent's run fires only `"TurnComplete"`, never tool or other turn
-/// events. In the main session, `"TurnEnd"` fires once per turn, and
-/// `"TurnStart"` fires as each turn starts, after the `"TurnEnd"` of the turn
-/// before. A turn woken by background work has an empty `data.text`.
+/// A subagent fires `"TurnComplete"` but no tool or other turn events. A
+/// compaction started by `/compact` or `maki.session.request_compact` is not a
+/// turn, so it fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`. Under ACP,
+/// plugins get no turn or tool events yet.
 ///
-/// A compaction started by `/compact` or `maki.session.request_compact` is
-/// not a turn. It fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
-/// `"CompactionDone"` reports it when it finishes.
+/// Use `"SessionEnd"` to clean up. It fires before the session's jobs are
+/// killed, so handlers can still inspect them. `data.reason` is one of:
 ///
-/// `"PlanReady"` fires only in the TUI. Under ACP, plugins get no turn
-/// events yet, because `maki-acp` runs the agent on its own loop.
+/// - `"reset"`: `/new` in the TUI.
+/// - `"load"`: the tab opened another session.
+/// - `"delete"`: the tab was closed, or an ACP client closed the session.
+/// - `"replaced"`: an ACP client loaded the open session again.
+/// - `"reload"`: `/reload` restarts the plugins, and the session goes on.
+/// - `"shutdown"`: maki exits.
+/// - `"completed"`: a headless run finished.
 ///
-/// `"SessionEnd"` is the teardown signal: it fires first so handlers can
-/// still inspect or stop the session's jobs, then session-owned jobs are
-/// reaped. `data.reason` names the path it came from: `"reset"` (TUI
-/// `/new`), `"load"` (the tab opened another session), `"delete"` (tab
-/// closed, or ACP `session/close`), `"shutdown"`, `"reload"` (`/reload` is
-/// rebuilding the plugin host, and the session carries on in the new one),
-/// `"replaced"` (an ACP client loaded the open session again), or
-/// `"completed"` (a headless run finished).
+/// For the last four, the UI is already gone, so `maki.fn` calls that need it
+/// fail. All handlers share one grace period, and `data.deadline_ms` is what
+/// is left of it. Save your state with `maki.fs` right away and do not wait
+/// for anything else. For the other reasons `data.deadline_ms` is nil.
 ///
-/// On `"shutdown"`, `"reload"`, `"replaced"`, and `"completed"` the host is
-/// already tearing down, so the UI is detached (`maki.fn` roundtrips fail
-/// right away) and every handler shares one grace period. `data.deadline_ms`
-/// is how much of it is left at dispatch, so write state out with `maki.fs`
-/// and do not park. On the other reasons nothing waits and `data.deadline_ms`
-/// is nil.
-///
-/// `"SessionReset"` stays TUI-only (`/new`) and fires on the same path as
-/// `"SessionEnd"` with `reason = "reset"`.
-///
-/// Jobs started inside a callback die with the dispatch unless you await
-/// them there (`jobwait`) or hand them to a session
-/// (`scope = { session = ... }`).
+/// A job started in a callback is killed when the callback returns. To avoid
+/// that, wait for it with `jobwait` or start it with
+/// `scope = { session = ... }`.
 ///
 /// @param event string|string[] Event name or list of names.
 /// @param opts table Options:

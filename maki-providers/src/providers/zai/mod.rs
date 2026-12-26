@@ -34,7 +34,7 @@ const DEFAULT_MODEL: &str = "zai/glm-5.3";
 const CODING_MODEL: &str = "zai/glm-5.4";
 const LOGIN_URL: &str = "https://z.ai/manage-apikey/apikey-list";
 const AUTH_NOTE: &str = "(shared across both endpoints)";
-const MODELS_NOTE: &str = "The model list comes from the `/models` endpoint of the plan you log in with, so a model Z.AI adds shows up without a Maki update. A model missing from the table above reads its limits, vision and rates from models.dev, and its tier from the closest row (`glm-5.5` is strong like `glm-5`). The coding plan's models.dev entry lends limits and vision to a model only that plan serves so far, and never its zero rates.";
+const MODELS_NOTE: &str = "The model list comes from the plan you log in with, so new models show up without a Maki update. See [Models newer than your Maki version](#models-newer-than-your-maki-version) for where their limits and prices come from.";
 
 static CONFIG_STANDARD: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(SLUG),

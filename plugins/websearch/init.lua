@@ -21,7 +21,7 @@ local opts = maki.api.register_options(output_limits.extend({
   searxng_base_url = {
     default = "",
     type = "string",
-    desc = "SearXNG instance URL; falls back to the `SEARXNG_BASE_URL` env var. A LAN instance also needs its host in `net.allowed_private_hosts`. Only this backend accepts websearch's `time_range` (day, week, month, or year); its `num_results` is capped by the instance page size.",
+    desc = "SearXNG instance URL. Falls back to the `SEARXNG_BASE_URL` env var. A LAN instance also needs its host in `net.allowed_private_hosts`.",
   },
   max_response_bytes = {
     default = 5 * 1024 * 1024,

@@ -1171,119 +1171,107 @@ async fn dispatch_child(
     Ok(Ok(done))
 }
 
-/// Create a new subagent session. The session inherits the parent model and
-/// MCP handle unless you override them. You get back a `Session` object that
-/// you can send messages to with `:prompt()`.
+/// Open a subagent: a conversation with its own history and tools. Send it
+/// messages with `:prompt()`, and call `:close()` when you are done.
 ///
-/// This is the main way to spin up a sub-conversation with its own history
-/// and tool set.
+/// It runs on the parent's model unless you pass `model_spec`. It has no
+/// system prompt, tools or MCP access until you pass `system`, `tools` or
+/// `mcp`.
 ///
-/// Without a `ctx`, `maki.agent.session({ session = id, ... })` opens a
-/// background session. It borrows the model, permissions and MCP of the live
-/// chat session `id` and is not tied to any turn. Call it and its `:prompt()`
-/// from a task: a `maki.async.spawn` task, an autocmd callback or a tool
-/// handler. This form needs the `agent` plugin permission.
+/// The plugin must hold every permission the subagent's tools need, because
+/// YOLO and allow rules can run them without asking the user:
+///
+/// - A tool that declares a permission needs that one, like `run` for `bash`.
+/// - A tool that declares `permission = {}` needs none, and neither do your
+///   `local_tools`.
+/// - A tool that declares nothing, like `batch` or `code_execution`, needs
+///   every permission except `agent` and `input`. So does `mcp = true` on a
+///   chat with MCP servers.
+///
+/// If one is missing, the error names the tools to leave out. To see what a
+/// tool declares, use `maki.api.get_tool` or the [Tools](/docs/tools/) page.
+///
+/// **Background sessions**
+///
+/// `maki.agent.session({ session = id, ... })`, without a `ctx`, opens a
+/// subagent for the live chat `id` that is not tied to a tool call. Use it for
+/// monitors and other work between turns. The [maki.agent](#maki-agent)
+/// overview has a full example.
+///
+/// It needs the `agent` plugin permission. Open and prompt it from a
+/// `maki.async.spawn` task, an autocmd callback or a tool handler.
 ///
 /// Nobody can answer its permission prompts, so a call that would prompt is
-/// denied and the subagent is told why. Your rules, "allow for this session"
-/// answers and YOLO still apply, so add allow rules for what it runs (see
-/// [Permissions](/docs/permissions/)). It always runs in build mode. While the
-/// chat is in plan mode its file-write tools are denied. Its thinking never
-/// goes above the chat's current setting.
+/// denied. Add [allow rules](/docs/permissions/) for what it runs. While the
+/// chat is in plan mode, its file-write tools are denied.
 ///
-/// With or without a ctx, the plugin must hold what its tools reach, because
-/// YOLO, allow rules and background sessions skip the prompt. Each tool costs:
+/// By default it ends with the task that opened it: an autocmd callback when
+/// it returns, a tool handler with its call. With `scope = "session"` it stays
+/// open, so you can keep the handle and prompt it from later callbacks. Either
+/// way it ends when the chat session ends and when the plugin unloads.
 ///
-/// - A declared permission (`bash`: `run`, `read`: `fs_read`): that one.
-/// - `permission = {}`, and `local_tools` (they run as the plugin): nothing.
-/// - No declaration (`batch`, `code_execution`), or `mcp = true` on a chat
-///   with MCP servers: every permission except `agent` and `input`.
+/// The chat shows it as a task with its own tab, and its spend counts toward
+/// the chat's totals. The user can stop it there, and `:prompt()` then returns
+/// `"stopped by user"`. End your loop on that error instead of opening a new
+/// session.
 ///
-/// Look a tool up with `maki.api.get_tool` or on the [Tools](/docs/tools/)
-/// page. If the plugin cannot pay, the error names each tool it cannot pay
-/// for and the `except` list that leaves them out. The bundled `task` plugin
-/// hands over the whole chat, so it holds every permission.
+/// In `maki -p` and SDK mode, opening one fails with "session not live" unless
+/// maki runs with `--background-timeout`.
 ///
-/// `scope` sets the lifetime. `"task"`, the default, ends the session with
-/// the task that opened it: an autocmd callback when it returns, a tool
-/// handler with its tool call, a `maki.async.spawn` task when it finishes.
-/// `"session"` outlives the task. Both end at `:close()`, when the chat
-/// session ends (`/new`, closing the tab) and when the plugin unloads
-/// (`/reload`). Turn ends, Esc and rewinds leave it alone. Esc on a tool
-/// call still cancels a prompt that the tool's handler is waiting on.
+/// **Forks**
 ///
-/// A polling monitor opens one per round inside a `maki.async.spawn` loop.
-/// An event-driven one opens once with `scope = "session"`, keeps the handle
-/// and prompts it from autocmd callbacks.
+/// `fork` opens a subagent that has already read a live chat. Use it to ask
+/// about the chat, or to do side work, without adding to the chat itself. It
+/// is cheap while the chat's prompt cache is warm, because it reads the
+/// transcript from that cache.
 ///
-/// Opened by chat session id, it shows up in that chat as a task owned by
-/// the plugin as soon as it opens: a transcript tab, a `plugin` field in
-/// `/tasks` and `maki.task.list()`, `"idle"` before and between prompts, and
-/// its spend in the chat's totals after each turn. Esc in its tab or Ctrl+S in
-/// `/tasks` closes it, and the pending `:prompt()` returns `"stopped by user"`
-/// rather than `"cancelled"`, so a loop can tell the user's stop from its own
-/// task ending and stop rather than reopen. Permission prompts stay denied even
-/// though the task has a tab: a prompt in an unfocused tab would stall a
-/// monitor silently, a denial reaches the plugin as an error it can handle.
-/// Setting `plugins.<name>.enabled = false` stops a plugin's monitors from
-/// the next `/reload`. Under `maki -p` and ACP there is no live chat
-/// session, so opening one fails with "session not live". The
-/// [maki.agent](#maki-agent) overview has a full monitor.
+/// These make the first prompt pay full price for the transcript:
 ///
-/// `fork` opens a side agent that already knows a live chat. It starts from
-/// the chat's messages and system prompt, and sends the chat's own tool array
-/// with them, so it reads the chat's prompt cache instead of paying for the
-/// transcript again. The chat itself never changes.
-/// A fork of a chat in plan mode is in plan mode too.
+/// - `local_tools`, or a `model_spec` other than the chat's model.
+/// - On Anthropic, a `thinking` level other than the chat's.
+/// - A chat that has not sent a request since it was resumed.
 ///
-/// So a fork lists every tool of the chat, but it may run only those its
-/// `audience` can use, narrowed by `only`, and MCP tools only with
-/// `mcp = true`. Any other call is refused. Tell the fork in its prompt what
-/// it may use, so it does not waste a turn on the rest. The plugin pays only
-/// for what may run, so with `only = {}` the tools cost nothing.
-///
-/// A chat that sent nothing since it was resumed has no cache to share, and
-/// `local_tools` or another `model_spec` miss it. The fork still works, but it
-/// pays full price for the transcript and lists only what it may run.
-/// Leave `thinking` out too: on Anthropic, a setting other than the chat's
-/// drops the cached messages.
+/// The model sees every tool of the chat but can run only those that
+/// `audience` and `only` allow, and MCP tools only with `mcp = true`. Other
+/// calls are refused, so name the allowed tools in your prompt or the model
+/// wastes turns on the rest. The plugin needs permissions only for the tools
+/// the fork can run. A fork of a chat in plan mode is in plan mode too.
 ///
 /// @param ctx LuaCtx|table Agent context, or `opts` when called without one.
 /// @param opts table? Required with a ctx. Optional fields:
 ///   `session` (string) - required without a ctx: id of the live chat session
-///     that owns it. Returns `(nil, "session not live: <id>")` once that
-///     session has ended.
+///     that owns it.
 ///   `scope` (string?) - only without a ctx: `"task"` (default) or
 ///     `"session"`, see above.
 ///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`
-///     or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
-///     permissions still come from the new session.
+///     or `maki.agent.load_checkpoint`. Requires `session_read`. Pass `system`
+///     and `tools` again, since the new session does not take them from it.
 ///   `fork` (string?) - id of a live chat session to start from, see above.
 ///     Requires `session_read`. Cannot be combined with `checkpoint`, `tools`
-///     or `system`, since the chat brings its own.
+///     or `system`.
 ///   `only` (string[]?) - only with `fork`: names of the tools it may run.
-///     `{}` means none. Default: every tool `audience` can use. MCP tools
-///     follow `mcp` instead.
-///   `model_spec` (string?) - model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
-///     A `fork` defaults to the model its chat last ran on.
+///     `{}` means none. Default: every tool `audience` can use. It cannot add a
+///     tool that `audience` excludes, and MCP tools follow `mcp` instead.
+///   `model_spec` (string?) - model to use, as `provider/model`. Default: the
+///     parent's model, or for a `fork` the model its chat last ran on.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
 ///   `local_tools` (table?) - map of `name -> spec` for Lua-backed tools. Each spec
 ///     requires `description` (string), `input_schema` (table), and
 ///     `handler` (function). The handler receives the input table and must return
-///     `(string)` or `(nil, err)`. Optional `audiences` (string[]) gates who may
-///     call it, the same way `maki.api.register_tool` does. The default is the
-///     model alone, so a script cannot reach it through `code_execution`.
+///     `(string)` or `(nil, err)`. It must not yield. Optional `audiences`
+///     (string[]) gates who may call it, the same way `maki.api.register_tool`
+///     does. The default is the model alone, so a script cannot reach it
+///     through `code_execution`.
 ///   `name` (string?) - display name for logs and UI.
 ///   `audience` (string?) - tool audience for capability gating. Default: `"general_sub"`.
-///   `mcp` (boolean?) - give the session MCP tools. Their definitions are
-///     injected each turn (deferred behind `tool_search`), so do not put MCP
-///     definitions in `tools`. A `fork` lists the chat's MCP tools either way,
-///     and this lets it call them. Default: `false`.
+///   `mcp` (boolean?) - let the session call MCP tools. Maki adds their
+///     definitions itself, so do not put them in `tools`. Default: `false`.
 ///   `thinking` (string|integer?) - thinking mode: `"off"`, `"adaptive"`, an
 ///     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
-///     `"max"`), or a budget integer (token count). Inherits the parent
-///     setting if omitted, and is capped at it otherwise.
+///     `"max"`), or a budget in tokens. Never goes above the parent's level.
+///     Default: the level [`provider.models`](/docs/configuration/#provider-models)
+///     sets for another `model_spec`, else the parent's.
 ///   `fast` (boolean?) - use fast mode. Inherits parent setting if omitted.
 /// @return (Session?, string?) Session handle, or `(nil, err)` on failure.
 /// @example
@@ -1300,11 +1288,12 @@ async fn dispatch_child(
 /// sess:close()
 /// if prompt_err then error(prompt_err) end
 ///
-/// -- Ask about a live chat on its warm cache, with no tools to run.
+/// -- Ask about the live chat `id`, with no tools to run.
 /// local side, fork_err = maki.agent.session(ctx, { fork = id, only = {} })
 /// if fork_err then error(fork_err) end
-/// local answer = side:prompt("Answer from this chat only: why sqlite?")
+/// local answer, side_err = side:prompt("Answer from this chat only, without tools: why sqlite?")
 /// side:close()
+/// if side_err then error(side_err) end
 #[lua_fn]
 async fn session(
     lua: Lua,
@@ -1796,14 +1785,12 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 }
 
 lua_table! {
-    /// Subagent primitives for plugins that need to talk to an LLM.
+    /// Run subagents and call tools from a plugin.
     ///
-    /// This module gives you the building blocks: resolve which model to use,
-    /// build a system prompt, list available tools, call a tool directly, or
-    /// open a full session with its own conversation history.
-    ///
-    /// Policy like retries, validation, and concurrency lives in the calling
-    /// plugin, not here.
+    /// Open a session to give a model a task of its own, with its own history and
+    /// tools. The other functions pick its model, build its system prompt and list
+    /// its tools, or run one tool without a model. Retries, validation and
+    /// concurrency are up to your plugin.
     ///
     /// ```lua
     /// local tools = maki.agent.tools(ctx, { audience = "general_sub" })
@@ -1816,12 +1803,10 @@ lua_table! {
     /// sess:close()
     /// ```
     ///
-    /// A CI monitor for each chat session the user opens. It wakes the agent
-    /// once when CI turns red and stays quiet until CI is green again. Each
-    /// wake costs a full agent turn, and the model words the same failure
-    /// differently every round, so comparing replies would wake it every time.
-    /// `SessionFocusChanged` also fires after `/reload`, so the monitor comes
-    /// back on its own.
+    /// A CI monitor for each chat session the user opens. It wakes the chat's
+    /// agent once when CI turns red, and stays quiet until CI is green again,
+    /// because each wake costs a full agent turn. `SessionFocusChanged` also fires
+    /// after `/reload`, so the monitor comes back on its own.
     ///
     /// ```lua
     /// local tasks, failing = {}, {}
@@ -2297,36 +2282,42 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
     }
 }
 
-/// Send a message to the subagent and wait for its full response. The agent
-/// loop runs to completion, calling tools as needed. Conversation history is
-/// kept across calls, so you can have a multi-turn conversation.
+/// Send a message to the subagent and wait until it is done, tool calls
+/// included. The session keeps its history, so a later prompt continues the
+/// conversation.
 ///
-/// The returned table has fields: `text` (string), `duration_ms` (integer),
-/// `input_tokens` (integer), `output_tokens` (integer),
-/// `cache_read_input_tokens` (integer), `cache_creation_input_tokens`
-/// (integer). `input_tokens` counts every input token, cached ones included.
-/// `text` is an empty string when the subagent produced no text block (e.g.
-/// it only called tools). `stats` counts this session's own work since it
-/// opened, even without a view: `turns` (completed model responses),
-/// `tool_calls` (completed calls, including errors), and
-/// `failed_tool_calls`. A new session starts at zero, even when opened from
-/// a checkpoint or a fork.
+/// The result table holds the answer to this prompt, and totals that count
+/// from when the session opened. For the numbers of one prompt, subtract the
+/// previous totals.
 ///
-/// A tool call the user moves to the background (Ctrl+B in the session's tab)
-/// keeps the prompt waiting. When the call finishes, the subagent gets its
-/// result and runs another turn, and `text` is that last turn's. Closing the
-/// session, or the end of the task that opened it, stops such calls.
+///   `text` (string) the final answer, empty when the last reply had no text.
+///   `duration_ms` (integer) time since the session opened, including idle
+///     time between prompts.
+///   `input_tokens` (integer) all input tokens, cached ones included.
+///   `output_tokens` (integer) all output tokens.
+///   `cache_read_input_tokens` (integer) the part of the input read from the
+///     prompt cache.
+///   `cache_creation_input_tokens` (integer) the part of the input written to
+///     the prompt cache.
+///   `stats` (table) `turns` (completed model responses), `tool_calls`
+///     (completed calls, including errors) and `failed_tool_calls`.
 ///
-/// `view` draws recent steps into a buffer. Use a scratch buffer and pass
-/// it to `ctx:live_buf()` to show it on a tool row. Reuse the buffer across
-/// prompts to keep recent steps. While the prompt runs, clicks expand steps
-/// unless the buffer has its own click handler. Return `false` from that
-/// handler to let the view handle the click. The final frame stays until
-/// you replace it, for example with the tool result's `body`.
+/// A session opened from a checkpoint or a fork starts at zero.
 ///
-/// `on_event` observes this prompt's own activity, with or without a view.
-/// It receives a table for each event in order. It must not yield. An error
-/// disables the callback for the rest of the prompt. Event fields by `kind`:
+/// If the user moves a tool call to the background (Ctrl+B in the session's
+/// tab), the prompt keeps waiting. It returns after the call has finished and
+/// the subagent has answered its result.
+///
+/// `view` draws the recent steps into a buffer. Pass a scratch buffer, and
+/// give the same one to `ctx:live_buf()` to show it on a tool row. Reuse it
+/// across prompts to keep the earlier steps. The last frame stays until you
+/// replace it, for example with the tool result's `body`. Clicks expand steps
+/// while the prompt runs. If the buffer has its own click handler, return
+/// `false` from it to let the view handle the click.
+///
+/// `on_event` receives a table for each step of this prompt, in order. It
+/// must not yield. An error disables it for the rest of the prompt. Fields by
+/// `kind`:
 ///
 /// - `tool_start`: `tool_id`, `tool`.
 /// - `tool_done`: `tool_id`, `tool`, `is_error`. A rejected call can finish
@@ -2339,16 +2330,16 @@ pub(crate) fn delivery(opts: Option<&Table>) -> Delivery {
 /// @param opts table? Optional fields:
 ///   `on_event` (function?) - observe tool calls, model turns and retries.
 ///   `view` (Buf?) - buffer from `maki.ui.buf` to draw the live card into.
-///   `lines` (integer?) - steps the card shows, shared with the line for a
-///     wait. The top row and an open step's details come on top. Clamped to 1
-///     to 12. Default: 3.
-/// @return (table?, string?) Result table on success, or `(nil, err)` on
-/// failure. A run cut short after streaming some text hands you both: the
-/// error and a `{ text = <what it streamed> }` table. `"cancelled"` means the
-/// task that opened or prompted the session ended. `"session closed"` means
-/// `:close()` ended it. `"stopped by user"` means Esc in its tab stopped it,
-/// and `"stopped by parent agent"` that the model stopped the background task
-/// it runs in. Every later prompt answers the same.
+///   `lines` (integer?) - steps the card shows, from 1 to 12. The top row and
+///     the details of an open step come on top. Default: 3.
+/// @return (table?, string?) Result table, or `(nil, err)` on failure. A run
+/// cut short after streaming some text returns both the error and
+/// `{ text = <what it streamed> }`, so check `err` first. `"cancelled"` means
+/// the task that opened or prompted the session ended, `"session closed"` that
+/// `:close()` ended it, `"stopped by user"` that the user stopped it, and
+/// `"stopped by parent agent"` that the model stopped the background task it
+/// runs in. Once the session has ended, every later prompt returns the same
+/// error.
 /// @example
 /// local r, err = sess:prompt("What files are in this project?", {
 ///   on_event = function(ev)
@@ -2620,9 +2611,12 @@ async fn load_checkpoint(
     ))
 }
 
-/// Keep an in-memory copy of the conversation to continue after `:close()`.
-/// Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
-/// messages and their request prefix, not the running agent or its tools.
+/// Save the conversation in memory, to continue it in a new session after
+/// `:close()`. Pass the result as `checkpoint` to `maki.agent.session`,
+/// together with `system` and `tools`, which it does not restore. To keep it
+/// across restarts, use `:save_to()`.
+///
+/// Take it before `:close()` and while no prompt runs.
 ///
 /// @return (userdata?) A checkpoint, or nil for an empty, active or ended session.
 #[lua_fn]
@@ -2675,21 +2669,20 @@ async fn save_to(
     Ok(pair(saved.map(|()| true)))
 }
 
-/// Close the session and flush its history back to the parent agent. Calling
-/// it more than once is safe.
+/// Close the session and hand its history back to the parent agent. Call it on
+/// every path, error paths included: a session you only drop can stay open for
+/// the rest of the run. Closing twice is safe.
 ///
-/// Close on every path, error paths included. Dropping the session instead
-/// leaves the work to the Lua garbage collector, which may never run while
-/// the VM sits idle, and the subagent's event relay stays alive until it does.
+/// A prompt that is still running is cancelled. It returns `"session closed"`
+/// and any partial text.
 ///
-/// Close cancels a running prompt before waiting to flush its history. That
-/// prompt returns `"session closed"` and any partial text.
+/// {result} tells headless clients and the subagent's tab how the work ended.
 ///
-/// {result} tells headless clients how the subagent ended and what it found.
-/// On an error the subagent's tab ends on `reason`, so leave out what its
-/// transcript already shows. Without one it ends on `llm_output`.
-///
-/// @param result table? `{ llm_output, is_error, reason? }`, the shape a tool handler returns, plus the reason.
+/// @param result table? Optional fields:
+///   `llm_output` (string?) - what the subagent found, or the error text.
+///   `is_error` (boolean?) - whether the work failed. Default: `false`.
+///   `reason` (string?) - on an error, the line the tab shows in place of
+///     `llm_output`. Leave out what the transcript above it already says.
 /// @return
 #[lua_fn]
 async fn close(_lua: Lua, this: UserDataRef<LuaSession>, result: Option<Table>) -> LuaResult<()> {
@@ -2720,16 +2713,11 @@ fn id(_lua: &Lua, this: &LuaSession) -> LuaResult<String> {
 }
 
 lua_class! {
-    /// A subagent session with its own conversation history.
+    /// A subagent with its own conversation history.
     ///
-    /// Create one with `maki.agent.session()`, then send messages with
-    /// `:prompt()`. The session remembers previous turns, so you can have
-    /// a multi-step conversation. `:send()` nudges a prompt that is still
-    /// running.
-    ///
-    /// Always call `:close()` when you are done, on error paths too. The
-    /// garbage collector is a fallback that may never run while the VM sits
-    /// idle, so a session you only drop can stay open for the rest of the run.
+    /// Open one with `maki.agent.session()` and send it messages with `:prompt()`.
+    /// It remembers earlier prompts. `:send()` reaches a prompt that is still
+    /// running. Call `:close()` when you are done, on error paths too.
     "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, checkpoint, save_to, close, id]
 }
 

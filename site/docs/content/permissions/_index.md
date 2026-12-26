@@ -14,18 +14,16 @@ answered once per folder. See [folder trust](/docs/folder-trust/).
 
 ## Rule Layers
 
-Rules come from four layers, combined for resolution:
+Rules come from four layers:
 
-1. **Session rules**, set during the current session and stored with the session, so a resume keeps them
-2. **Config rules**, loaded from TOML permission files
+1. **Session rules**, set during the current session and stored with it, so a resume keeps them
+2. **Config rules**, loaded from the global and project `permissions.toml`
 3. **Builtin rules**, the hardcoded defaults
 4. **Plugin rules**, declared by plugins via [`maki.api.register_permission_rule`](/docs/lua-api/#maki-api-register_permission_rule)
 
-Any matching deny blocks the tool. No exceptions, so a config deny always beats a plugin allow.
+A matching deny in any layer blocks the tool, so a config deny always beats a plugin allow.
 
-A [`tool.<name>.input` hook](/docs/hooks/) runs before any of this. Rules are
-resolved against the call as the hook left it, so what the prompt shows you is
-what runs.
+If a plugin [rewrites a call](/docs/hooks/#tool-slots), the rules and the prompt see the rewritten call.
 
 ## Check Flow
 
@@ -46,41 +44,32 @@ plan file write?    ── yes ──►  runs
 default: prompt / allow / deny
 ```
 
-A plugin can answer the prompt in the user's place through the
+A plugin can answer the prompt in your place through the
 [`permission.prompt` slot](/docs/hooks/#permission-prompt).
 
-Deny rules are checked across all layers before anything else, so a deny cannot be bypassed by YOLO or the plan-file auto-allow. In plan mode, writes to any path other than the plan file are rejected before this flow; this applies to the file-write tools only. All other tools, including MCP tools, follow the check flow below as usual. `default` resolves per-tool first, then global; the built-in default is `"prompt"`.
+### Plan Mode
+
+Plan mode changes the flow for two kinds of tools:
+
+- **File-write tools** may only write the plan file. No rule and no YOLO opens another path.
+- **MCP tools** ask unless an allow rule names that tool. YOLO, `default = "allow"` and rules for the whole server do not count.
+
+`bash` follows the normal flow. The agent is told to only read with it, but a command that an allow rule or YOLO covers can still change files.
 
 ## Builtin Defaults
 
-File-write tools are pre-allowed inside the project working directory (cwd at session start, canonicalized). Paths outside that tree still need a prompt or an explicit allow rule:
+| Tool | Without a rule of yours |
+|------|-------------------------|
+| `write`, `edit`, `multiedit`, `edit_lines`, `insert_lines` | Run inside the directory Maki started in (`/cd` does not move it) and in the memory notes. Any other path prompts |
+| `task` | Runs |
+| `bash`, `websearch`, `webfetch`, MCP tools | Prompt, or follow your `default` |
+| `read`, `list`, `glob`, `grep`, `index`, `memory`, `skill`, `todo_write` | Always run, on any path. **Rules for them have no effect** |
 
-| Tool | Scope | Notes |
-|------|-------|-------|
-| `write` | `<cwd>/**` | Outside cwd requires permission |
-| `edit` | `<cwd>/**` | Outside cwd requires permission |
-| `multiedit` | `<cwd>/**` | Outside cwd requires permission |
-| `edit_lines` | `<cwd>/**` | Outside cwd requires permission |
-| `insert_lines` | `<cwd>/**` | Same, when the opt-in tool is enabled |
-| `task` | `*` | Subagent spawning always allowed |
-| `read` | `<state>/sessions/data/<session>/bash/**` | The calling session's [bash logs](/docs/background-tasks/#bash-logs). Subagents share their parent's session. Other sessions' logs prompt like any path outside cwd |
-| `read` | `<state>/sessions/data/<session>/webfetch/**` | The calling session's fetched pages, which `webfetch` saves when a page is too long to return whole. Same rules as the bash logs |
+To block a tool from the last row, turn its plugin off in `init.lua` with `plugins.read = { enabled = false }`.
 
-The cwd allow excludes Maki's own config: any `.maki` folder and the global config directory. Code there runs at startup and can allow tools, so a write there always prompts. An explicit allow rule still covers it, and answering the prompt allows that one file rather than its folder.
+Writes to Maki's own config prompt even inside your project. That covers any `.maki` folder and the global config directory, because code there runs at startup and can allow tools. Answering "always" there allows that one file rather than its folder.
 
-The memory plugin uses a plugin rule to pre-allow the file-write tools inside its notes directory (under maki's state dir), so the agent can edit memory notes directly without a prompt.
-
-These tools have no builtin allow rule, so they prompt (or follow your `default`) every time unless you add rules:
-
-- `bash` - Shell commands (scopes come from tree-sitter parsing)
-- `websearch` - Web search queries
-- `webfetch` - URL fetching
-
-Tools that never declare permission scopes (for example `read`, `glob`, `grep`, `index`, `memory`, `skill`, `todo_write`) **skip** the permission manager entirely. They always run. If you need to block one of them, turn the plugin off in `init.lua` (`plugins.read = { enabled = false }`) rather than using `permissions.toml`.
-
-Container tools like `batch` and `code_execution` prompt for each inner tool individually.
-
-Inside `code_execution`, `open()` goes through the `read` and `write` tools, so their rules apply. Metadata and listings (`os.stat`, `os.walk`, `Path.glob`) need the `list` tool and never prompt. Creating a directory also needs `list`, and works only where `write` would run without a prompt. Removing and renaming files needs `bash`.
+`batch` and `code_execution` run without a prompt of their own, and each tool they call is checked separately. Inside `code_execution`, `open()` counts as `read` or `write`. Creating a directory works only where `write` would run without a prompt.
 
 ## TOML Configuration
 
@@ -88,10 +77,10 @@ There are two permission files:
 
 - **Global**: `~/.config/maki/permissions.toml`
 - **Project**: `.maki/permissions.toml` in the active Git checkout, or in the
-  working directory outside Git (takes precedence over global)
+  working directory outside Git
 
-The project file's `deny` scopes always apply. The rest of it waits on
-[folder trust](/docs/folder-trust/).
+Rules from both files apply together. Where both set a `default`, the project wins.
+In a folder you have not [trusted](/docs/folder-trust/), only the project's `deny` lists apply.
 
 ```toml
 default = "deny"
@@ -102,27 +91,24 @@ allow = [
     "git *",
 ]
 deny = [
-    "rm -rf *",
+    "rm *",
     "sudo *",
 ]
 
-[read]
-default = "allow"
+[webfetch]
+allow = ["https://docs.rs/*"]
 
 [mcp.deepwiki]
 allow = ["search", "fetch"]
-
-[mcp.github]
-deny = ["admin_delete"]
 ```
 
-Each tool gets its own section with `allow` and `deny` arrays. Values are glob-like scope patterns.
+Each tool gets its own section with `allow` and `deny` lists of [scope patterns](#scope-patterns). To cover every call of a tool, write `allow = true` or `deny = true`. MCP sections take [tool names](#mcp-tool-permissions) instead.
 
-> **Note:** In MCP server sections (`[mcp.*]`), `allow` and `deny` take tool names only. Set a server-wide default with `default = "allow"` or `default = "deny"`. Native tool sections (e.g. `[bash]`) also accept `allow = true`.
+> **Check your deny rules with `/permissions`.** A file with a syntax error is skipped as a whole, deny rules included, and only the log says so. A tool section with a wrong value type, such as `deny = "rm *"` without the brackets, is dropped without a warning.
 
 ### The `default` key
 
-Controls what happens when no allow or deny rule matches. Can be `"prompt"` (built-in default), `"deny"`, or `"allow"`. Set it globally or per-tool:
+Controls what happens when no allow or deny rule matches: `"prompt"` (built-in default), `"deny"`, or `"allow"`. Set it globally or per tool:
 
 ```toml
 default = "deny"
@@ -132,29 +118,29 @@ default = "prompt"
 allow = ["cargo *"]
 ```
 
-Here everything is denied by default, except `bash` which still prompts, and `cargo *` commands which are allowed.
+Here `cargo` commands run, other `bash` commands prompt, and every other tool that would prompt is denied.
 
-Project files **cannot** set `default = "allow"` (top-level, per-tool, or MCP).
-That value is ignored so a repository cannot grant itself full access. Project
-**allow lists** work once the folder is [trusted](/docs/folder-trust/). Put
-`default = "allow"` only in the global file.
+`default = "allow"` works only in the global file. In a project file Maki ignores it, so a repository cannot grant itself full access.
 
 ## Scope Patterns
 
+A pattern is compared with the command for `bash`, the path for file-write tools, the URL for `webfetch`, and the query for `websearch`.
+
 | Pattern | Matches |
 |---------|--------|
-| `*` or `**` | Any value (full wildcard) |
+| `*` or `**` | Any value |
 | `prefix*` | Values starting with prefix |
 | `cmd *` | Bare `cmd` or `cmd` plus args (`pwd *` matches `pwd` and `pwd -L`, not `pwdx`) |
-| `dir/**` | `dir` itself or anything under it (path-aware on Windows and Unix) |
+| `dir/**` | `dir` itself or anything under it |
 | `exact` | Exact match only |
+
+A `*` works only at the end of a pattern. `git * --force` does not match `git push --force`, because a `*` in the middle is a plain character.
 
 ## MCP Tool Permissions
 
-MCP tools use natural TOML nesting. Server names are table keys under `[mcp]`, tool names are array values:
+The server name goes in the section title, and the lists hold tool names:
 
 ```toml
-# Global permissions.toml (default = "allow" is ignored in project files)
 [mcp.deepwiki]
 allow = ["search", "fetch"]
 
@@ -162,63 +148,64 @@ allow = ["search", "fetch"]
 deny = ["admin_delete"]
 
 [mcp.lean-lsp]
-default = "allow"               # allow all tools on this server (global only)
+allow = ["*"]                   # every tool on this server
 ```
 
-Tool names must match `^[a-zA-Z0-9_-]{1,64}$` (no dots, max 64 chars). Server names cannot contain dots.
+`default` works here too, for the tools no list names.
+
+Server names may hold letters, digits and hyphens. Tool names may also hold underscores. Maki skips a rule with any other name and logs a warning.
 
 ## Permission Prompts
 
-When a gated tool needs permission, Maki asks you.
-
 | Key | Action |
 |-----|--------|
-| `y` | Allow once (immediate) |
-| `s` | Allow for this session (confirm with `Enter` or `y`; any other key cancels) |
-| `a` | Always allow for this project (confirm; saved to `.maki/permissions.toml`) |
-| `A` | Always allow globally (confirm; saved to `~/.config/maki/permissions.toml`) |
-| `n` | Open deny guidance editor (type optional guidance, then `Enter` to deny once; `Esc` cancels) |
-| `d` | Deny always for this project (confirm; saved to `.maki/permissions.toml`) |
-| `D` | Deny always globally (confirm) |
+| `y` | Allow once |
+| `s` | Allow for this session |
+| `a` | Always allow for this project, saved to `.maki/permissions.toml` |
+| `A` | Always allow globally, saved to `~/.config/maki/permissions.toml` |
+| `n` | Deny once. You can type a reason for the agent, then press `Enter` |
+| `d` | Always deny for this project |
+| `D` | Always deny globally |
 
-Session and always-allow / always-deny choices need a second key (`Enter` or `y`) so a fat-finger does not rewrite your rules. Deny-once with `n` lets you type a short reason the agent will see.
+`s`, `a`, `A`, `d` and `D` ask for a second key: `Enter` or `y` confirms, any other key cancels.
 
-The keys are the same in a folder you have not
-[trusted](/docs/folder-trust/#in-an-untrusted-folder), even one with no `.maki`
-files. There `a` and `d` last for the session instead of reaching
-`.maki/permissions.toml`.
+In a folder you have not [trusted](/docs/folder-trust/#in-an-untrusted-folder),
+`a` and `d` last for the session.
 
-ACP clients offer the four options the protocol defines. "Allow always" lasts
-for the session, and "Reject always" is a project answer that follows folder
-trust like the TUI, reading "Reject for this session" in an untrusted folder.
+When nobody can answer, a call that would prompt is denied. This happens with
+`maki -p` and in [background subagents](/docs/lua-api/#maki-agent-session) that a
+plugin starts. Add allow rules for what they need.
 
-Plugin [background subagents](/docs/lua-api/#maki-agent-session) follow these
-rules, but nobody can answer their prompts, so a call that would prompt is
-denied. Give them allow rules for what they run. In plan mode their file writes
-are denied too.
+In ACP clients, "Allow always" lasts for the session. "Reject always" is saved
+for the project, or reads "Reject for this session" in an untrusted folder.
 
 ### Scope Generalization
 
-When you pick "always allow" (or always deny for MCP), the saved scope is generalized so it stays useful beyond that one call:
+Allowing for the session or for longer saves a wider scope than the call you saw:
 
-- **bash**: `cargo test --all` becomes `cargo *`
-- **write / edit / multiedit / edit_lines / insert_lines**: `/path/to/file.rs` becomes `/path/to/**`
-- **MCP tools**: always `*` (per-tool, so allowing `deepwiki.search` will not cover `deepwiki.fetch`)
-- **webfetch / websearch** (and anything else gated): the exact URL or query string is stored as-is
+| Tool | You allow | Saved rule |
+|------|-----------|------------|
+| `bash` | `cargo test --all` | `cargo *` |
+| File-write tools | `/path/to/file.rs` | `/path/to/**` |
+| MCP tools | one call | Every call of that tool |
+| `webfetch`, `websearch` | a URL or query | Exactly that URL or query |
 
-For MCP tools, both allow and deny decisions generalize to `*` (the entire tool). MCP inputs are opaque JSON with no meaningful scope pattern. Denying a single MCP invocation denies that tool until you revoke the rule with `/permissions`.
+A deny is saved as it is: `d` on `rm -rf build` blocks only `rm -rf build`. To block every `rm`, write `rm *` in `permissions.toml`. MCP is the exception, where a saved deny blocks the whole tool.
 
 ## Viewing and Removing Rules
 
 `/permissions` lists the session, project, and global rules. Builtin and plugin rules are not listed. Select a rule and press `Ctrl+D` twice to remove it.
 
-- Removing a project or global rule rewrites its `permissions.toml` and reloads, like `/trust`. The first press warns when the reload would stop background tasks or a running turn.
-- An "always" answer saves the rule in the file and in the session. Removing the saved rule removes the session copy too, in every open tab.
-- In an untrusted folder only the project's deny rules apply, so only those are listed, and they are read-only.
+- Removing a project or global rule edits its `permissions.toml` and reloads Maki.
+- In an untrusted folder the project's deny rules are listed read-only.
 
 ## YOLO Mode
 
-To skip prompts on gated tools, toggle YOLO with `/yolo`, or run with `--yolo`. Explicit deny rules still apply. The status bar shows `[yolo]` while it is on, and `/yolo` is stored with the session, so a resume comes back the same way. `--yolo` only sets the starting value for sessions you never toggled. Tools that never declare permission scopes are unaffected (they never prompted).
+YOLO mode skips the prompts. Toggle it with `/yolo`, or start with `--yolo`. The status bar shows `[yolo]` while it is on.
+
+Deny rules still apply. Two kinds of calls still ask: MCP tools in [plan mode](#plan-mode), and calls that a [plugin sends to you](/docs/hooks/#asking-the-user).
+
+`/yolo` is stored with the session, so a resume comes back the same way. `--yolo` only sets the starting value for sessions you never toggled.
 
 To start in YOLO mode every time:
 
@@ -231,43 +218,66 @@ maki.setup({
 
 ## Bash Command Parsing
 
-Bash commands get parsed with tree-sitter to extract individual commands. Something like `cd /tmp && cargo test` is checked as two separate commands.
+Maki splits a line into its commands and checks each one. `cd /tmp && cargo test` needs both `cd` and `cargo` to be allowed.
 
-Some constructs are too complex to analyze statically, so they always trigger a prompt:
+An allow rule covers the rest of the command, redirects included. `echo *` also allows `echo x > ~/.bashrc`.
+
+A loop, an `if` or a `{ ... }` block counts as one command. With `cargo *` allowed, `for p in a b; do cargo test -p $p; done` still prompts.
+
+### Lines That Allow Rules Cannot Cover
+
+Maki cannot tell for sure what these lines run, so no allow rule covers them, not even `*`. They prompt, or follow your `default`, and run under YOLO:
 
 - Command substitution: `$(...)`, backticks
 - Process substitution: `<(...)`, `>(...)`
 - Subshells: `(...)`
 - Arithmetic expansion: `$((...))`
-- A pipe, `&&` or `||` on the first line of a heredoc: `cat <<EOF | sh`
-- Quotes the parser may read differently than Bash: `"${x:-'...'}"`, `$'it\'s'`
+- A heredoc with a pipe, `&&` or `||` on its first line: `cat <<EOF | sh`
+- Quotes that Maki and Bash may read differently: `"${x:-'...'}"`, `$'it\'s'`
 
-Brace groups `{ ... }` and control flow (`if`, `for`, …) are checked as one scope, and they do not by themselves force a prompt the way substitutions do.
+An "always" answer does not help here. It saves a rule such as `echo *`, and the next `echo $(...)` prompts again.
 
-Deny rules also look at the commands inside all of these, so `deny = ["rm *"]` blocks `for f in *; do rm "$f"; done` and `echo $(rm x)`, with YOLO on too. In a line the parser cannot fully read, they see only the commands it did find. A pattern matches from the start of a command, so `sudo rm x`, `FOO=1 rm x` and `bash -c "rm x"` need rules of their own.
+### What a Deny Rule Misses
+
+Deny rules also look inside loops, blocks and the lines above, with YOLO on too. `deny = ["rm *"]` blocks `for f in *; do rm "$f"; done` and `echo $(rm x)`.
+
+A pattern matches from the start of a command, so **`rm *` does not stop an `rm` that another command starts**. Each form needs its own rule:
+
+| Command | Rule that blocks it |
+|---------|------|
+| `sudo rm x` | `sudo *` |
+| `bash -c "rm x"` | `bash -c *` |
+| `find . \| xargs rm` | `xargs *` |
+| `/bin/rm x` | `/bin/rm *` |
+| `FOO=1 rm x` | `FOO=*`, for this variable only |
+
+A deny list cannot name every form. To limit what the agent may run, set `default = "deny"` and list the commands you allow. A line with a syntax error is checked only for the commands Maki could find in it.
 
 ## Plugin Permissions
 
 Lua plugins have a separate, unrelated gate. A `plugin.toml` manifest next to the Lua file controls which gated `maki.*` APIs it may call. No manifest means every gated call is denied, including for your own `init.lua`. The [Lua API reference](/docs/lua-api/#plugin-permissions) documents the manifest and lists every permission.
 
-It runs after [folder trust](/docs/folder-trust/) has let the Lua file load, and
-limits which APIs the file reaches rather than sandboxing the file.
+A `plugin.toml` you write grants everything it does not set to `false`, so an empty file grants everything.
 
-A plugin that changes the chat input needs `input`, and changing its text also needs `agent` and `session_write`, since Enter sends it. `maki.ui.input_edit` needs `session_read` as well. Enter refuses a `/` command or a `!` line when a plugin that wrote it may not run it itself, see [chat input](/docs/lua-api/#chat-input).
+These permissions limit which `maki.*` APIs a file reaches. They do not sandbox it, so [trust a folder](/docs/folder-trust/) only when you trust its Lua code.
+
+Plugins that read or change the chat input need more permissions, see [chat input](/docs/lua-api/#chat-input).
 
 ### Session permissions
 
-Three keys cover the session APIs, split by what a call does to the transcript:
+Three keys cover the session APIs:
 
-- `session_read`: any call that reads what the conversation says, such as `maki.session.export`, `maki.session.messages`, `maki.ui.input` and `maki.ui.input_edit`. It also covers `ev.input` and `ev.text` in a key handler, and a key binding on a key that types text, in any mode.
-- `session_write`: any call that adds to, removes, or creates conversation content, such as `new`, `prompt`, `notify`, `delete` and `maki.task.remove`.
-- `session_settings`: any call that changes how a session runs without touching its content, such as `set_mode`, `set_title` and `maki.model.set`.
+| Key | Needed to | Examples |
+|-----|-----------|----------|
+| `session_read` | read what the conversation or the chat input says | `maki.session.export`, `maki.session.messages`, `maki.ui.input` |
+| `session_write` | add, remove or create conversation content | `new`, `prompt`, `notify`, `delete`, `maki.task.remove` |
+| `session_settings` | change how a session runs | `set_mode`, `set_title`, `maki.model.set` |
 
-`maki.session.read`, `list`, `live`, `current` and `focus` need none of them. A call that also starts a turn, such as `prompt`, needs `agent` as well. So does `new` with a user turn that starts with `/` or `!`, or is `exit`. `maki.api.run_command` follows the same rules. The [commands page](/docs/commands/#plugin-access) lists what each command needs.
+`maki.session.read`, `list`, `live`, `current` and `focus` need none of them. A call that also starts a turn, such as `prompt`, needs `agent` as well. For `maki.api.run_command`, the [commands page](/docs/commands/#plugin-access) lists what each command needs.
 
-A plugin without `session_read` still receives events, with only their metadata fields. That leaves out `data.text` on `TurnStart` and `InputChanged`, `data.input` on `ToolDone`, and `data.summary` on `CompactionDone`. Maki warns once per plugin and event, naming the event and the keys left out. Events a plugin fires under its own names arrive as fired.
+Without `session_read`, a plugin still receives [events](/docs/lua-api/#maki-api-create_autocmd), but without their conversation text. Maki warns once per plugin and event.
 
-A layer on a tool call or on `permission.prompt` sees the call, so it needs session permissions as well as the tool's own capability. The [price table](/docs/hooks/#rules) on the hooks page lists them.
+A layer on a tool call or on `permission.prompt` needs session permissions and the tool's own capability, see the [price table](/docs/hooks/#rules).
 
 ### Plugin egress: net_hosts
 
@@ -275,47 +285,34 @@ A layer on a tool call or on `permission.prompt` sees the call, so it needs sess
 table narrows that to an allowlist:
 
 ```toml
+# plugin.toml
 [permissions]
 net = true
 net_hosts = ["api.acme.com", "*.acme.dev", "127.0.0.1:7777"]
 ```
 
-A pattern is an exact host or a single leading `*.` label. `*.acme.dev` matches
-`api.acme.dev`, and it does not match `acme.dev` or `evilacme.dev`. An empty
-list reaches no host at all, which differs from leaving the key out.
+| Pattern | Allows |
+|---------|--------|
+| `api.acme.com` | That host, on every port |
+| `*.acme.dev` | `api.acme.dev`, but not `acme.dev` itself |
+| `api.acme.com:443`, `*.acme.dev:8443`, `[::1]:7777` | That port only |
 
-Add `:port` to allow one port only, as in `api.acme.com:443` or
-`*.acme.dev:8443`. Write an IPv6 address in brackets when it has a port, as in
-`[::1]:7777`. A pattern without a port allows every port on that host. Maki
-ignores a pattern it cannot read, such as `acme.com:x` or a bare `*`, and logs a
-warning naming the plugin.
+An empty list reaches no host at all. Maki ignores a pattern it cannot read, such as a bare `*`, and logs a warning.
 
-The list covers the plugin's `maki.net` calls and the `base_url` of any
-[provider it registers](/docs/providers/#plugin-providers), so an auth hook
-cannot send credentials to a host the manifest does not name. A plugin that
-calls `maki.provider.register` must declare a non-empty list.
+The list also covers the `base_url` of any [provider the plugin registers](/docs/providers/#plugin-providers), so an auth hook cannot send credentials to a host the manifest does not name. A plugin that calls `maki.provider.register` must declare a non-empty list.
 
-`maki.net.connect` opens raw TCP and only reaches hosts in `net_hosts`, so
-`net = true` alone is not enough for it. Give these entries a port, as in
-`127.0.0.1:7777`. A loopback or LAN address also needs
-`net.allowed_private_hosts`, as described below.
-
-For an installed [package](/docs/packages/#package-permissions), Maki stores
-the hosts with the approval and asks again when an update widens or drops the
-list.
+`maki.net.connect` opens raw TCP and only reaches hosts in `net_hosts`, so `net = true` alone is not enough for it. A loopback or LAN address also needs [`net.allowed_private_hosts`](#network-addresses).
 
 ## Network Addresses
 
-`webfetch`, `websearch` and every plugin that calls `maki.net` go through one guard. A request to a private, loopback or link-local address is refused, and so is a redirect that lands on one. The model picks these URLs, so a page it reads could otherwise talk it into fetching `http://169.254.169.254/` or an admin panel on your LAN.
+`webfetch`, `websearch` and plugins that call `maki.net` cannot reach private, loopback or link-local addresses, even through a redirect. The model picks these URLs, so a page it reads could otherwise talk it into fetching `http://169.254.169.254/` or an admin panel on your LAN.
 
-To reach a service on your own machine or network, list it in [`net.allowed_private_hosts`](/docs/configuration/#net). An allowed host also keeps plain `http://` instead of being upgraded to `https://`, since a service on your LAN rarely has a certificate.
+To reach a service on your own machine or network, list it in [`net.allowed_private_hosts`](/docs/configuration/#net).
 
-A provider plugin calling its own origin also skips the guard, since chat requests already go there. This covers an origin you set with `<SLUG>_BASE_URL` or `providers.toml`, and a built-in provider's default. It does not cover a `base_url` that a third-party plugin declares.
+A provider plugin may call its own origin without this check when the origin is a built-in default or one you set with `<SLUG>_BASE_URL` or `providers.toml`. A `base_url` that a third-party plugin declares is still checked.
 
-Maki reads proxy variables the way curl does: `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` in either case, and `http_proxy` (lowercase only) for plain `http://`.
+### Proxies
 
-A host Maki cannot resolve is left to the proxy. Sandboxes such as nono need this, because they block DNS and only let traffic out through their proxy. A host that resolves to a private address is still refused. Two cases always resolve locally: `maki.net.connect`, which skips the proxy, and `socks4://` or `socks5://` proxies, which take an address. Use `socks4a://` or `socks5h://` to let the proxy resolve names.
+Maki reads `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` in either case, and lowercase `http_proxy` for plain `http://`.
 
-## Session Persistence
-
-When you save a session, its permission rules are saved too. Loading the session restores them.
+In a sandbox that blocks DNS, the proxy resolves the names. This does not work with `socks4://` and `socks5://`, so use `socks4a://` or `socks5h://` there. `maki.net.connect` skips the proxy.

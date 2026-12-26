@@ -444,7 +444,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str("none"),
         min: None,
         env: None,
-        description: "Pin the thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level",
+        description: "Thinking level of every new session: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Unset, new sessions start at the last `/thinking` level. [`provider.models`](#provider-models) can override it per model",
     },
     ConfigField {
         name: "context_window",
@@ -1382,7 +1382,7 @@ pub struct UiConfig {
 
     #[config(
         default = true,
-        desc = "Render inline images in terminals with graphics support, falling back to an [image] line where nothing else names the image"
+        desc = "Render inline images in terminals with graphics support"
     )]
     pub inline_images: bool,
 
@@ -1427,7 +1427,7 @@ pub struct UiConfig {
 
     #[config(
         default = false,
-        desc = "When true, paint the terminal's own background instead of the theme's. Use it when your terminal theme already sets a background you want Maki to blend into"
+        desc = "Show your terminal's background instead of the theme's"
     )]
     pub transparent_background: bool,
 
@@ -1563,16 +1563,16 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_OUTPUT_LINES, min = MIN_OUTPUT_LINES, desc = "Max lines of tool output the model sees")]
     pub max_output_lines: usize,
 
-    #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Max automatic continuations in a row when the output limit cuts a turn")]
+    #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Times in a row Maki asks the model to continue after the output limit cuts its reply")]
     pub max_continuation_turns: u32,
 
-    #[config(default = DEFAULT_MAX_TURN_OUTPUT, min = MIN_MAX_TURN_OUTPUT, desc = "Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit")]
+    #[config(default = DEFAULT_MAX_TURN_OUTPUT, min = MIN_MAX_TURN_OUTPUT, desc = "Output tokens requested per turn. A high thinking level can raise it, and the model's own limit caps it")]
     pub max_turn_output: u32,
 
-    #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Context reserved for compaction: token count or percent of the context window (e.g. \"20%\")")]
+    #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Room kept free in the context window, in tokens or percent. Compaction starts when the conversation reaches it. Capped at half the window")]
     pub compaction_buffer: CompactionBuffer,
 
-    #[config(default = DEFAULT_COMPACTION_KEEP_RECENT, desc = "Tokens of recent conversation kept verbatim after a compaction summary, newest first, so the model keeps the last messages. 0 disables")]
+    #[config(default = DEFAULT_COMPACTION_KEEP_RECENT, desc = "Tokens of recent messages kept word for word after a compaction summary. 0 keeps none. See [the tradeoff](/docs/context/#keep-the-last-messages)")]
     pub compaction_keep_recent: u32,
 
     #[config(
@@ -1613,7 +1613,7 @@ pub struct AgentConfig {
         default = ThinkingDisplay::Summarized,
         ty = "string",
         default_doc = "summarized",
-        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models stay on `summarized`, and so does a model whose API refuses `updates`, until restart"
+        desc = "`summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models ignore it"
     )]
     pub thinking_display: ThinkingDisplay,
 
@@ -1681,14 +1681,14 @@ pub struct ProviderConfig {
     #[config(
         ty = "string[]",
         default_doc = "[]",
-        desc = "Glob patterns for permitted qualified model specs; empty permits all models"
+        desc = "Globs of the `provider/model-id` specs you can use. Empty allows all"
     )]
     pub allowed_models: Vec<String>,
 
     #[config(
         ty = "string[]",
         default_doc = "[]",
-        desc = "Glob patterns for excluded qualified model specs; exclusions take precedence"
+        desc = "Globs of specs to exclude. Wins over `allowed_models`"
     )]
     pub excluded_models: Vec<String>,
 
@@ -1705,7 +1705,7 @@ pub struct ProviderConfig {
 
     #[config(key = "low_speed_timeout_secs", ty = "u64", default = DEFAULT_LOW_SPEED_TIMEOUT_SECS,
              min = MIN_LOW_SPEED_TIMEOUT_SECS, val = "self.low_speed_timeout.as_secs()",
-             desc = "Low speed timeout (seconds with less than 1 byte received)")]
+             desc = "Give up on a connection that sends no data for this long (seconds)")]
     pub low_speed_timeout: Duration,
 
     #[config(key = "stream_timeout_secs", ty = "u64", default = DEFAULT_STREAM_TIMEOUT_SECS,
@@ -1720,11 +1720,11 @@ pub struct ProviderConfig {
 
     #[config(key = "retry_max_ms", ty = "u64", default = DEFAULT_RETRY_MAX_MS,
              min = MIN_RETRY_MAX_MS,
-             desc = "Cap on the guessed retry backoff (milliseconds)")]
+             desc = "Longest delay between retries, unless the server names its own (milliseconds)")]
     pub retry_max_ms: u64,
 
     #[config(key = "max_retries", ty = "u32", default = DEFAULT_MAX_RETRIES,
-             desc = "Max retries on a rate limit the server sent no Retry-After for, 0 to never retry them")]
+             desc = "Max retries on a failed connection, and on a rate limit without a Retry-After header. 0 never retries either")]
     pub max_retries: u32,
 
     #[config(key = "max_timeout_retries", ty = "u32", default = DEFAULT_MAX_TIMEOUT_RETRIES,

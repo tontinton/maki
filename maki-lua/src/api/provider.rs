@@ -824,11 +824,11 @@ pub fn fetch_provider_usage<'a>(
 ///           `{ body_field = "prompt_cache_key" }`, or both. A
 ///           listed header replaces one the credentials set. The `google`
 ///           codec refuses it.
-///   `replay_reasoning` (boolean) Sends past assistant reasoning back as
-///           `reasoning` input items, so a follow-up keeps what the model
-///           worked out earlier. Only `codec = "openai-responses"` accepts
-///           it. Set it when the provider takes reasoning back, plaintext or
-///           encrypted. Defaults to `false`.
+///   `replay_reasoning` (boolean) Sends the model's past reasoning back with
+///           each request, so a follow-up keeps what it worked out earlier.
+///           Set it when the provider accepts `reasoning` input items,
+///           plaintext or encrypted. Only with `codec = "openai-responses"`.
+///           Defaults to `false`.
 ///   `models` (table) Static model rows, read once at registration. They
 ///            describe models and add to the runtime list. See
 ///            [model rows](/docs/providers/#model-rows).

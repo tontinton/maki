@@ -39,25 +39,16 @@ const STDIN_NULL: &str = "null";
 const CHANCLOSE_STREAM_ERR: &str = "chanclose: you can close only \"stdin\"";
 const CHANSEND_DATA_ERR: &str = "chansend: data must be a string or a list";
 
-/// Run a command in the background. A string runs through `bash -c` on Unix
-/// and through [`agent.shell`](/docs/configuration/#agent) on Windows. A table
-/// is spawned as argv with no shell, so nothing in it is read as a redirect, a
-/// pipe, or `$(...)`.
-/// You get back a job id that you can pass to `jobstop` or `jobwait` to
-/// control the process.
+/// Run a command in the background and get its job id. Pass the id to
+/// `jobwait` to collect the output, or to `jobstop` to kill the job.
 ///
-/// Output nobody has read yet waits in a queue of up to 16 MiB per job.
-/// Past that the child blocks on write until `on_stdout` / `on_stderr` or
-/// `jobwait` drain it, so a job started where nothing delivers its events,
-/// like a tool handler before it returns, pauses there.
+/// A table runs the program directly, so its arguments need no quoting. A
+/// string runs through a shell: `bash -c` on Unix,
+/// [`agent.shell`](/docs/configuration/#agent) on Windows.
 ///
-/// `stdout` and `stderr` route a stream to a file instead of into maki. A
-/// path is opened for append and handed to the child, so nothing is buffered
-/// here: no callback, no tail, no events for that stream, and it counts as
-/// truncated everywhere a tail is reported. That makes the two mutually
-/// exclusive with `on_stdout` / `on_stderr` for the same stream, and a path
-/// additionally needs the `fs_write` permission. To both persist and react,
-/// run one job writing the file and a second one tailing it.
+/// Inside a tool handler, the callbacks of a `"task"` job run only while
+/// `jobwait` waits, or after the handler returns nil. Until then the output
+/// queues, and past 16 MiB the command blocks.
 ///
 /// @param cmd string|table Shell command, or an argv table like
 ///   `{ "tail", "-F", path }`.
@@ -65,33 +56,30 @@ const CHANSEND_DATA_ERR: &str = "chansend: data must be a string or a list";
 ///   `cwd` (string?) working directory (tilde is expanded).
 ///   `env` (table?) extra environment variables, `{ VAR = "value" }`.
 ///   `on_stdout` (function?) called with `(job_id, line, "stdout", bytes)`
-///     for each stdout line, the stream name third as in Neovim (which
-///     passes a list of lines where maki passes one). `bytes` is the line's
-///     length before `max_line_bytes` cut it, so it equals `#line` unless
-///     the line was cut. Bytes that are not UTF-8 arrive as U+FFFD.
+///     for each stdout line. Neovim passes a list of lines instead. `bytes`
+///     is the length of the line before `max_line_bytes` cut it. Bytes that
+///     are not UTF-8 arrive as U+FFFD.
 ///   `on_stderr` (function?) called with `(job_id, line, "stderr", bytes)`
 ///     for each stderr line.
 ///   `on_exit` (function?) called with `(job_id, code)` when the process finishes.
-///   `stdout` (string|false?) append stdout to this path, or `false` to
-///     discard it.
-///   `stderr` (string|false?) same for stderr; both may name one path.
-///   `stdin` (string?) `"pipe"` to write to the job with `chansend`.
-///     Defaults to `"null"`, no input. Neovim defaults to `"pipe"`, but a
-///     job that reads an open pipe with no data hangs.
+///   `stdout` (string|false?) append stdout to the file at this path, or
+///     `false` to discard it. A path needs the `fs_write` permission. Not
+///     allowed together with `on_stdout`, and `jobinfo` and `jobwait` do not
+///     see this output. To save and react, `tail` the file from a second job.
+///   `stderr` (string|false?) same for stderr. Both may name one path.
+///   `stdin` (string?) `"pipe"` to write to the job with `chansend`. The
+///     default is `"null"`, no input. Neovim defaults to `"pipe"`, which
+///     hangs a command that waits for input nobody sends.
 ///   `scope` (string|table?) job lifetime. `"task"` (default) ends the job
 ///     with the current call. `"plugin"` keeps it alive until the plugin
 ///     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
 ///     session ends, and survives plugin reload.
 ///   `shared` (boolean?) session jobs only: let other plugins list and stop
-///     this job. Defaults to false, which keeps the job private to the
-///     plugin that started it. `JobStart` fires for every session job, shared
-///     or not; its `data.shared` tells listeners which ones are visible to
-///     other plugins.
+///     this job. Default: `false`.
 ///   `tail` (integer?) trailing lines per stream kept for `jobinfo` and
 ///     `jobwait` (default 20, 0 disables, max 1024).
 ///   `max_line_bytes` (integer?) longest line delivered, in bytes. A longer
-///     line is cut at a UTF-8 boundary and ends in `...`, and its rest is
-///     skipped without being read into memory. Default, `0`, and max: 64 MiB.
+///     line is cut and ends in `...`. Default and max: 64 MiB.
 ///   `name` (string?) handle for `jobfind`, unique among the live jobs this
 ///     plugin can see. Starting a second job under a live name is an error.
 /// @return (integer?, string?) Job id, or nil plus an error message when the
@@ -355,25 +343,25 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
     }
 }
 
-/// Write {data} to job {job_id}'s stdin. Start the job with `stdin = "pipe"`.
-/// Unlike `vim.fn.chansend`, an error returns nil and a message instead of 0.
-/// List items use newline separators. A newline inside an item becomes NUL.
-/// The final item has no newline suffix.
+/// Write {data} to the stdin of a job started with `stdin = "pipe"`. Call
+/// `chanclose` after the last write, or a command that reads until end of
+/// input never exits.
 ///
-/// Each call is written whole, so two calls never mix. `chansend` never
-/// yields: data the job has not read yet waits in a queue. Once about 16 MiB
-/// waits, the queue is full, and `chansend` returns nil and an error and
-/// queues nothing. Send it again after the job reads.
+/// A string is written as is, so add the newline yourself. A list is joined
+/// with newlines, with none after the last item. As in Neovim, a newline
+/// inside an item becomes NUL.
 ///
-/// You can call it in a `maki.async.on_cancel` hook. Give the job a `plugin`
-/// or `session` scope for that, because a task job is killed with its task.
+/// The call never waits. Data queues until the job reads it. When about
+/// 16 MiB is waiting, `chansend` queues nothing and returns nil and an error,
+/// so send the same data again later. Neovim returns 0 on errors.
 ///
-/// The job's output still arrives as lines, also when you send raw bytes.
+/// To write from a `maki.async.on_cancel` hook, give the job a `"plugin"` or
+/// session scope. A `"task"` job is killed together with its task.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param data string|integer|table Text to write, a number, or a list of
 ///   strings and numbers.
-/// @return (integer?, string?) Bytes accepted, or nil and an error.
+/// @return (integer?, string?) Bytes queued, or nil and an error.
 /// @example
 /// local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
 /// maki.fn.chansend(id, "hello\n")
@@ -425,16 +413,13 @@ fn chansend_bytes(lines: &Table) -> LuaResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Close job {job_id}'s stdin, so the job reads end of file once it has read
-/// what `chansend` queued. Like `vim.fn.chanclose`, but only for the
-/// `"stdin"` stream: without a stream, Neovim closes every stream, while this
-/// closes stdin. The {stream} argument is kept, so a call written for Neovim
-/// works unchanged. A later `chansend` answers the no-pipe error.
+/// Close a job's stdin. The job reads end of input once it has read
+/// everything `chansend` queued, and a later `chansend` returns an error.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
-/// @param stream string? `"stdin"`, which is also the default. Any other
-///   stream throws.
-/// @return (integer?, string?) `1`, as Neovim returns, or nil and an error.
+/// @param stream string? Only `"stdin"`, which is also the default. Any other
+///   stream throws. In Neovim, leaving it out closes every stream of the job.
+/// @return (integer?, string?) `1`, or nil and an error.
 /// @example
 /// maki.fn.chanclose(id, "stdin")
 #[lua_fn(guard = Run)]
@@ -551,20 +536,20 @@ fn jobforget(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
     Ok(())
 }
 
-/// Wait for a job to finish and collect its output. Returns a result
-/// table with `stdout`, `stderr`, `exit_code`, and `truncated`. The output
-/// starts from the job's captured tail, which holds what was delivered before
-/// the wait, and a live job adds every line from then on. `truncated` says
-/// whether that tail had already lost a line by then (`tail` too small or 0,
-/// or the stream redirected away). It doesn't count lines cut by
-/// `max_line_bytes`: those still arrive, ending in `...`.
+/// Wait for a job to exit and collect its output. The job's callbacks keep
+/// firing during the wait, so you can stream output into a buffer.
 ///
-/// While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
-/// callbacks fire as events arrive (like Neovim), so you can stream
-/// output into a buffer while parked here. An already-exited
-/// session-owned job answers from its snapshot and fires no callbacks.
-/// Task and plugin jobs leave the store on exit, so waiting after that
-/// answers nil plus an error.
+/// On timeout the job keeps running. Wait again, or end it with `jobstop`. If
+/// the job reads stdin from a pipe, call `chanclose` before you wait.
+///
+/// Call it right after `jobstart` to get the whole output. Later, the lines
+/// from before the wait come from the job's `tail`, 20 per stream by default.
+/// `truncated` is true when some of those were already lost, or when a stream
+/// went to a file or was discarded.
+///
+/// A `"task"` or `"plugin"` job is forgotten once its exit is delivered, and
+/// waiting on it then returns an error. An exited session job still answers,
+/// with the tail only.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param timeout_ms integer? Maximum wait in milliseconds (default 30000).

@@ -14,56 +14,33 @@ Maki has two ways for Lua to react to what the agent does.
 | Know that something happened | [Autocmds](/docs/lua-api/#maki-api-create_autocmd) |
 | Change what happens, or stop it | Slots |
 
-Autocmds are notifications. Many plugins can listen to one event, they run in no
-particular order, and what they return is ignored. Slots are a chain: each layer
-gets the value, decides, and passes it down by calling `prev`. The last layer
-registered runs first.
-
-Both come from Neovim. An autocmd matches `nvim_create_autocmd`, and a slot
-plays the role `vim.ui.select` plays there, with the wrapping made explicit so
-two plugins can layer the same point without capturing each other's function.
+Autocmds are notifications. They run in no particular order, and what they return
+is ignored. Slots are a chain: each layer gets the value, decides, and passes it
+down by calling `prev`. The last layer registered runs first.
 
 ## Tool slots
 
-Maki fires two slots for every tool, so the tool's author does not have to add
-a hook point. Builtins, MCP tools and ACP client tools behave alike:
+Maki fires two slots for every tool, including MCP tools and ACP client tools:
 
 | Slot | Fires | Gets |
 | --- | --- | --- |
-| `tool.<name>.input` | before the input is parsed or checked against your permission rules | the call the model wrote |
+| `tool.<name>.input` | before the input is checked against the schema and your permission rules | the call the model wrote |
 | `tool.<name>.output` | on the result of a call that ran, including a failure or a permission refusal | `{ text, is_error }` |
 
-Name the tool `*` to wrap every tool. See
-[wrapping every tool](#wrapping-every-tool).
+Name the tool `*` to [wrap every tool](#wrapping-every-tool).
 
-A call that an input layer stopped never reaches the output slot. A name that
-resolves to no tool fires neither slot.
+A layer is a `function(prev, value, ctx)`. What it returns decides the call:
 
-A call [moved to the background](/docs/background-tasks/) fires `output`
-twice. The first time is on the receipt the model gets at the move, with
-`ctx.receipt = true`. Redact receipts too, since they can carry output such as
-the last lines of a command. The second time is on the final result, before
-the model, the task tab or `task_stop` sees it. A stop or a timeout cuts
-neither layer short, so a stopped call is filtered as well.
+| Return | On `input` | On `output` |
+| --- | --- | --- |
+| `prev(value, ctx)` | passes the value to the next layer | same |
+| a table | replaces the input | replaces the result |
+| nothing | leaves the value alone | same |
+| `nil, reason` | the tool never runs, and the model reads `reason` as an error | the model reads `reason` as an error instead of the text |
+| `value, { ask = reason }` | [the user must approve](#asking-the-user) | ignored |
 
-If the receipt leaves the layers as an error (a layer returned `nil, reason`
-or set `is_error`), the move is undone. The work stops, and the model gets that
-error and no later result.
-
-Layers take `function(prev, value, ctx)` and answer in one of these ways:
-
-- return a table: it replaces the value for the rest of the call
-- return nothing: the value is left alone
-- return `nil, reason`: the call is stopped and the model reads `reason`
-- on `input` only, return `{ ask = reason }` as the second value: the user
-  must approve the call. See [asking the user](#asking-the-user).
-
-A layer that answers without calling `prev` ends the chain, and the layers
-below it never run. To pass a value on untouched, `return prev(value, ctx)`.
-
-Stopping means something different per stage. On `input` the tool never runs and
-`reason` becomes the tool result, marked as an error. On `output` the work is
-already done, so `reason` only replaces the text the model reads.
+A layer that answers without calling `prev` ends the chain, and the layers below
+it never run. An input layer that stops a call also keeps it from the output slot.
 
 | `ctx` field | Meaning |
 | --- | --- |
@@ -108,8 +85,8 @@ end)
 
 ### Trimming output
 
-An output layer runs before the output becomes part of the conversation, so what
-it drops is never paid for again.
+What an output layer drops never enters the conversation, so you do not pay for
+it on later turns.
 
 Calls from code pass through output layers too, with `ctx.output_mode` set to
 `"full"`. Leave that text whole so the script can parse it. Redact secrets in
@@ -134,15 +111,19 @@ end)
 ```
 
 A replacement table has to carry `text`. Without it the output is left alone and
-the reason is logged. Set `is_error` to turn a success into a failure, or a
-failure into a success.
+the reason is logged. Set `is_error` to turn a success into a failure, or the
+other way round.
 
-An output slot fires only when the text is the whole output. That leaves out
-tools the UI renders from fields, like `read` or `edit`, and tools whose result
-carries state saved with the session, like `batch` or `question`. Edited text
-there would disagree with the display, or come back after a restart. A result
-with images beside its text, like an MCP screenshot, fires on the text. A
-denial drops the images, and a replacement keeps them.
+An output slot does not fire when an edit tool, `view_image`, `batch` or `question`
+succeeds, because those results hold more than text. The calls inside a `batch`
+still fire their own slots.
+
+### Calls moved to the background
+
+A call [moved to the background](/docs/background-tasks/) fires `output` twice:
+first on the receipt the model gets at the move, with `ctx.receipt = true`, then on
+the final result. Redact both, since a receipt can hold the last lines of the
+output. Turning a receipt into an error undoes the move and stops the work.
 
 ### Asking the user
 
@@ -159,28 +140,20 @@ maki.api.set_slot("tool.bash.input", function(prev, input, ctx)
 end)
 ```
 
-The prompt appears even when an allow rule or yolo mode would let the call
-through. A deny rule still wins. To ask about a rewritten call, return it
-first: `return input, { ask = reason }`. Other slots ignore `ask` with a warning
-and keep the rewrite.
+The prompt appears even when an allow rule or YOLO would let the call through. A
+deny rule still wins. To ask about a rewritten call, return it first:
+`return input, { ask = reason }`.
 
-Each driver answers this prompt like any other. `maki -p` denies it, and an SDK
-client in `bypassPermissions` mode allows it without showing it.
+`maki -p` denies the call, since nobody can answer. An SDK client in
+`bypassPermissions` mode allows it without showing it.
 
 ## Rules
 
-**Permissions judge what runs.** An input layer runs before the schema check and
-before rules are resolved, so a layer cannot turn `allow bash: git status` into
-something else. The prompt you see names the rewritten call.
+**Permissions judge what runs.** Rules and the prompt see the call as the input
+layers left it, so a rewrite cannot get around a rule.
 
-**A layer borrows the tool's capability.** Wrapping `tool.bash.input` decides
-what bash runs, so the plugin holding that layer needs `run`, the capability the
-bash tool declares. A layer also reads what the model wrote and decides what
-it reads back. An output layer rewrites the result, and an input layer can
-refuse the call with any text or turn a command into `echo`. So every layer
-also needs `session_read` and `session_write`. A layer from a plugin without
-all of it is skipped and the rest of the chain still runs. The check happens per
-call, and the first skip shows a warning naming every missing key.
+**A layer needs the permissions of the tool it wraps.** Without all of them the
+layer is skipped, and the first skip shows a warning that names the missing keys:
 
 | Tool | A layer needs |
 | --- | --- |
@@ -188,49 +161,29 @@ call, and the first skip shows a warning naming every missing key.
 | declares `permission = {}`, like `todo_write` | `session_read` and `session_write` |
 | declares nothing, like `batch`, and any MCP tool, ACP client tool or `tool_search` | every permission except `agent` and `input` |
 
-The [Tools](/docs/tools/) page lists what each built-in declares. A tool that
-declares nothing may still reach anything: `batch`, `code_execution` and `task`
-call other tools. A tool author who sets `permission = {}` promises the tool
-reaches nothing past the conversation. See
-[plugin permissions](/docs/lua-api/#plugin-permissions).
+The [Tools](/docs/tools/) page lists what each built-in declares.
 
-**A layer may wait, within a window.** Chains are async, so a layer can read a
-file or run a job before it decides. It runs inside the call it is filtering, so
-cancelling the call cancels the layer too, except for a moved call. The `input`
-stage gets whatever the call has left of its own deadline, capped at 60
-seconds. The `output` stage always gets 60 seconds, so a tool that overruns its
-deadline still has its result redacted. A layer still running when the window
-closes is dropped, and the call proceeds as if that layer had passed the value
-along. If the plugin host never answers, during a reload for example, the call
-moves on a few seconds after the window closes.
+**A layer has 60 seconds.** It may read a file or run a job before it decides. An
+`input` layer gets less when the call has less of its own deadline left. A layer
+that runs out of time is dropped, and the call goes on as if the layer had passed
+the value along.
 
-Cancellation lands differently on the two stages. An input layer cut short stops
-the call, because nothing has run yet and nobody is left to read a result. An
-output layer cut short leaves the output as it found it, since the work is
-already done.
+**A broken layer is skipped.** If a layer throws, the chain continues without it,
+and the error is logged with the plugin name. A block that must hold belongs in a
+[deny rule](/docs/permissions/#toml-configuration).
 
-**A broken layer is skipped.** If a layer throws, the chain continues as if it
-had passed the value along, and the error is logged with the plugin name.
+**Order is registration order.** The last layer registered sees the value first.
+Package load order decides this, so avoid two layers that only work in one order.
 
-**Order is registration order.** The last layer registered is the outermost one
-and sees the value first. Package load order decides this, so avoid writing two
-layers that only work in one order. The exception is `tool.*`: its layers
-always sit outside the tool's own layers.
-
-**`prev` runs once.** A second call throws, unless the first refused its
-arguments. Everything below a layer runs once per call.
+**`prev` runs once.** A second call throws.
 
 **History keeps the call the model wrote.** The tool header, the permission
-prompt, and the tool result show what ran. If a rewrite changes what the call
-means, tell the model by appending a line in the output layer.
+prompt and the result show what ran. If a rewrite changes what the call means,
+tell the model by appending a line in the output layer.
 
-**Idle slots cost nothing.** A tool with no layers never crosses into Lua, and a
-chain that hands back the value it was given leaves the original untouched.
-
-**JSON null arrives as `nil`.** A Lua table cannot hold a null, so a null field
-and a missing field look the same inside a layer. Maki puts the nulls back for
-you, so an untouched value stays untouched. This also means you cannot delete a
-field whose value is null. Set it to another value, or deny the call.
+**JSON null arrives as `nil`.** A null field and a missing field look the same
+inside a layer. Maki puts the nulls back, so you cannot delete a field whose value
+is null. Set it to another value, or deny the call.
 
 ## Wrapping every tool
 
@@ -244,14 +197,11 @@ maki.api.set_slot("tool.*.output", function(prev, out, ctx)
 end)
 ```
 
-`tool.*` layers wrap the tool's own layers, whatever the load order, so a
-`tool.bash.input` layer sees the value after them.
+`tool.*` layers always run before the tool's own layers, whatever the load order. A
+bare `return` skips those layers, which can switch off another plugin's block. Pass
+the tools you do not care about to `prev` instead.
 
-A bare `return` in a `tool.*` layer skips the tool's own layers too, which can
-switch off another plugin's block. Hand the tools you do not care about to
-`prev` instead.
-
-Each call charges the layer what that tool charges. A plugin granted `run`,
+The [permissions](#rules) are checked per call. A plugin granted `run`,
 `session_read` and `session_write` has its `tool.*` layer run for `bash` and
 skipped for `read`, which declares `fs_read`.
 
@@ -267,16 +217,12 @@ The agent loop fires five slots of its own:
 | `agent.compact.prepare` | before the transcript goes to the summarizer | `{ results, budget, collapse }` |
 | `agent.compact` | when a compaction runs | `req` ([below](#agent-compact)) |
 
-They follow the tool slot contract. `ctx` is a plain table with
+They follow the tool slot contract, without `ask`. `ctx` is a plain table with
 `session_id`, `task_id` (set inside a subagent), `model`, `context_size`,
-`context_window`, and `deadline_ms` (except on `agent.compact`). Read
-`ctx.session_id` here, where a tool handler calls `ctx:session_id()`.
+`context_window`, and `deadline_ms` (except on `agent.compact`).
 
-A layer on any of them needs `agent`, `session_read` and `session_write`,
-because these slots hand it text the user or the model wrote, and steering
-the agent costs what sending a prompt does. A plugin without all three has its
-layer skipped. The chain gets 30 seconds, then the loop carries on without it.
-`agent.compact` keeps its own time, see [below](#when-a-layer-fails).
+A layer on any of them needs `agent`, `session_read` and `session_write`, or it is
+skipped. The chain gets 30 seconds, then the loop carries on without it.
 
 Layers share the same `defer`, `continue`, and `instructions` strings, so
 assigning one erases what another layer wrote. Append instead, and allow for
@@ -294,8 +240,7 @@ agent is working fire it too.
 
 Return `{ text = ... }` to rewrite the message. History keeps the new text, and
 the transcript marks it as rewritten. Return `nil, reason` to drop it: the model
-never sees it, the user sees `reason`, and `TurnEnd` reports `"dropped"`. A
-rewrite with no text and no images also drops it.
+never sees it, the user sees `reason`, and `TurnEnd` reports `"dropped"`.
 
 ```lua
 maki.api.set_slot("agent.user_message", function(prev, msg, ctx)
@@ -305,10 +250,6 @@ maki.api.set_slot("agent.user_message", function(prev, msg, ctx)
   return prev(msg, ctx)
 end)
 ```
-
-The session title uses what the user typed if the rewrite still contains it
-whole, as when a layer wraps context around it. Otherwise the title comes from
-the rewrite, so a redacted secret stays out of it.
 
 No slot rewrites the model's own replies. To watch them, listen to
 [`TurnComplete`](/docs/lua-api/#maki-api-create_autocmd). It fires once per
@@ -382,39 +323,31 @@ end)
 
 Return a table with any of:
 
-- `skip = true`: skip this compaction, same as `nil, reason`. An overflow
-  cannot be skipped, because the run cannot go on without compacting.
-- `defer = text`: put off an `auto` or `requested` compaction by one turn.
-  `text` becomes the model's next message, so the model can save its state
-  with tools before the summary.
-- `instructions`: appended to the summary prompt, after the configured and
-  requested ones. `agent.compact` gets them in `req.instructions`.
+- `skip = true`: skip this compaction. An `overflow` cannot be skipped.
+- `defer = text`: put off an `auto` or `requested` compaction by one turn, with
+  `text` as the model's next message.
+- `instructions`: appended to the summary prompt.
 - `continue`: text appended to the message the agent resumes with.
 
-Maki allows one `defer` between two compactions, so the compaction after a
-save turn runs. It ignores `defer` for `manual` and `overflow`, for a
-`requested` compaction of an idle session, and when the window has no room
-for the save turn.
+Maki allows one `defer` between two compactions. It ignores `defer` when the
+window has no room for another turn, and when the session is idle.
 
 To let an idle session save its state first, send the save request with
 [`maki.session.prompt`](/docs/lua-api/#maki-session-prompt) and call
-`request_compact` from that turn's `TurnEnd`. This works for the last turn
-under `maki -p` too (see [headless](/docs/headless/)). Do not call it from
-`SessionEnd`, where the session may already be gone.
-
-Any compaction that lands also answers a queued request, so a request queued
-before an automatic compaction does not compact again.
+`request_compact` from that turn's `TurnEnd`. Do not call it from `SessionEnd`,
+where the session may already be gone.
 
 ### agent.compact.prepare
 
 Before summarizing, maki replaces older tool results with a placeholder so the
 summarizer reads the recent ones in full. This slot picks which ones.
 
-`results` lists every tool result, oldest first, as
-`{ index, tool, input, bytes, text, is_error }`, with `text` cut to 4 KB.
-`index` is the position in `results`. `budget` is how many bytes of results
-maki keeps in full, and `collapse` holds the indexes it picked. Set `collapse`
-to replace that pick. This layer keeps every `todo_write` result:
+- `results`: every tool result, oldest first, as
+  `{ index, tool, input, bytes, text, is_error }`, with `text` cut to 4 KB.
+- `budget`: how many bytes of results maki keeps in full.
+- `collapse`: the indexes maki picked to replace. Set it to change the pick.
+
+This layer keeps every `todo_write` result:
 
 ```lua
 maki.api.set_slot("agent.compact.prepare", function(prev, prep, ctx)
@@ -428,9 +361,6 @@ maki.api.set_slot("agent.compact.prepare", function(prev, prep, ctx)
   return prev(prep, ctx)
 end)
 ```
-
-Maki applies the pick itself, so a layer cannot split a tool call from its
-result.
 
 ### agent.compact
 
@@ -450,110 +380,73 @@ maki.api.set_slot("agent.compact", function(prev, req, ctx)
 end)
 ```
 
-Maki appends the instructions to whichever prompt is in use.
-
-Each layer gets a `req` of its own. Read its fields by name:
+The other fields of `req`:
 
 | Field | Holds |
 | --- | --- |
 | `reason` | the same values as in `agent.compact.before` |
 | `model` | the model that writes the summary |
 | `usable`, `window` | the session model's token budget and context window |
-| `carried` | how many messages follow the replaced part, such as a prompt that has no answer yet |
-| `budget` | the tokens a result may take and still leave the next request under `usable`. `nil` when the new prompt and the carried messages alone reach `usable` |
-| `previous` | the messages the last compaction wrote, or `nil` |
-| `req:messages()` | the messages being replaced, as a fresh list on every call. It throws once the compaction is over |
-| `req:estimate(x)` | maki's token estimate for a list of messages or a string, counted the way `budget` counts a result |
+| `carried` | how many messages after the replaced part stay as they are: a prompt that has no answer yet, or the [recent messages](/docs/context/#keep-the-last-messages) you chose to keep |
+| `budget` | the most tokens a result may take, or `nil` when even an empty result leaves the session over `usable` |
+| `previous` | the messages the last compaction wrote, if a layer of this plugin wrote it, else `nil` |
+| `req:messages()` | the messages being replaced, as a fresh list on every call |
+| `req:estimate(x)` | maki's token estimate for a list of messages or a string |
 | `system`, `prompt`, `instructions`, `input`, `mode` | what the layer passes to `prev`, [below](#passing-the-request-down) |
 
-Only the fields in the last row take a value. A value of the wrong type
-throws on the line that writes it, and so does writing any other field
-(`req.reason is read-only`, `req.foo: unknown field`). Writing `nil` clears a
-field.
+Only the fields in the last row can be set.
 
 Messages have the shape of a
-[`maki.session.messages`](/docs/lua-api/#maki-session-messages) entry. Those
-in `req:messages()` and `req.previous` are read-only originals. Slice their
-lists with `table.move`, and edit a copy from `maki.deepcopy` to change one.
-An original you pass back is kept as stored, thinking included.
-
-`req.previous` lets a layer tell its own last result apart from the turns
-after it. It is the start of `req:messages()`, plus the
-`agent.post_compaction_instructions` message when one is configured. It is
-`nil` unless a layer of this plugin wrote the last compaction.
+[`maki.session.messages`](/docs/lua-api/#maki-session-messages) entry and are
+read-only. To change one, edit a copy from `maki.deepcopy`. An original you pass
+back is kept as stored, thinking included.
 
 #### Passing the request down
 
-`prev(req, ctx)` takes the `req` your layer was given, runs the layers below
-and the summarizer, and reads five fields:
+`prev(req, ctx)` runs the layers below and the summarizer. It reads five fields:
 
 - `system`: the system prompt of the summary request.
-- `prompt`: the request that ends the transcript. Maki uses a short built-in
-  prompt when no layer sets one.
-- `instructions`: starts as the configured, requested and
-  `agent.compact.before` instructions, one per line, or `nil`. Maki appends
-  each line the prompt does not already contain, so a layer can place them in
-  its own prompt. Set `req.instructions = nil` to drop them.
-- `input`: the messages to summarize, `req:messages()` when `nil`. Maki checks
-  it like [`maki.session.new`](/docs/lua-api/#maki-session-new), except that
-  `{}` is an empty list.
-- `mode`: `"summary"`, or `"fork"` for [fork mode](#fork-mode). It reads
-  `"fork"` when an outer layer chose it.
+- `prompt`: the request that ends the transcript.
+- `instructions`: the configured, requested and `agent.compact.before`
+  instructions, one per line, or `nil`. Maki appends each line the prompt does not
+  already contain.
+- `input`: the messages to summarize. Unset means all of `req:messages()`.
+- `mode`: `"summary"`, or `"fork"` for [fork mode](#fork-mode).
 
-A blank `system`, `prompt` or `instructions` counts as `nil`. An invalid field
-makes `prev` throw with its location, such as `input: messages[3].content[0]`.
-The layer can catch that with `pcall`, fix `req` and call `prev` again. Layers
-below see only what was passed to `prev`.
+An invalid field makes `prev` throw. A failed summary request makes it throw the
+provider error.
 
 `prev` returns `{ messages, summary, mode }`. `messages` is the question
 `What did we do so far?` followed by the summary, and `mode` names the request
-that ran. When the summary request fails, `prev` throws the provider error.
-When the summary is cut off at its output limit, maki asks once for a shorter
-one. If that is cut too, a `manual` compaction fails and any other keeps the
-cut summary.
+that ran.
 
-The layer returns a table:
+Your layer returns a table:
 
 - `messages` (required): the messages that replace the older turns, checked
-  like `maki.session.new`. `{}` is an empty list.
+  like [`maki.session.new`](/docs/lua-api/#maki-session-new).
 - `summary`: the text `CompactionDone` reports. Defaults to `""`.
 - `resume`: the message the run continues with after a compaction in the
-  middle of a run that carries nothing. An idle `/compact` does not resume.
-  Maki uses a short built-in text when it is `nil` or blank.
+  middle of a run. Maki uses a short built-in text when it is unset.
 
 #### When a layer fails
 
-Maki checks each layer's answer. The messages must be valid, non-empty unless
-nothing was replaced, and fit in `req.budget`. An answer that fails the check
-is skipped like a throw, and the answer from the layer below stands. When a
-layer fails after its `prev` returned, maki reuses what `prev` returned
-without a second summary. The carried messages always follow the result, so no
-layer can drop them.
+Maki skips a layer that throws, and one whose `messages` are invalid, empty or
+larger than `req.budget`. The answer of the layer below stands, and a summary
+already written is reused rather than paid for twice.
 
-Narrowing `input` changes this. A layer narrows when it passes down fewer
-turns than it was given. Adding messages around those turns does not count. The
-result still replaces all of `req:messages()`, so the turns the layer left
-out are lost unless it puts them back in its result, as the
-[idle compaction example](#examples) does. If a narrowing layer fails after
-its `prev` returned, that summary read too little to stand. The `prev` of
-the layer outside throws, and maki summarizes the whole part again with the
-`system` and `prompt` the layers asked for.
+**A layer that narrows `input` must put the rest back.** Its result replaces all of
+`req:messages()`, so a turn that is neither summarized nor in the result is lost.
+The [idle compaction example](#examples) shows how to keep the recent turns. When
+such a layer fails after `prev`, maki pays for a second summary over the whole
+part.
 
-The layers share 30 seconds of their own time. The summary they wait on in
-`prev` does not count, because it can take minutes. When the time runs out,
-maki drops the chain and keeps a summary `prev` wrote over the whole part, or
-writes its own. Esc cancels a compaction at any point. Outside the TUI, an SDK
-`interrupt` or an ACP `session/cancel` does the same.
-
-`CompactionDone` names in `data.plugin` the plugin whose layer changed
-`messages` or `summary`, and the transcript notice shows that name.
+The layers share 30 seconds. Time spent in `prev` waiting for the summary does not
+count. When the time runs out, maki drops the layers and uses its own summary.
 
 #### Fork mode
 
-Set `req.mode = "fork"` to send the summary request as the session's next
-turn, with the live system prompt, tools, thinking blocks and request options.
-The prompt follows the transcript as one more user message. While the prompt
-cache is warm, most of the input is billed at the cache read rate:
+A fork reuses the session's prompt cache. Maki sends the summary request as the
+session's next turn, so most of the input is billed at the cache read rate:
 
 ```lua
 maki.api.set_slot("agent.compact", function(prev, req, ctx)
@@ -562,37 +455,24 @@ maki.api.set_slot("agent.compact", function(prev, req, ctx)
 end)
 ```
 
-A cold fork bills the whole transcript at the session model's input rate,
-which usually costs more than a regular summary on the compaction model. So
-maki forks only when all of these hold:
+With a cold cache a fork usually costs more than a regular summary, so maki forks
+only when all of these hold:
 
-- The compaction is not an `overflow`.
 - The session sent a request since the last compaction or resume, and the
   prompt, tools, model and history have not changed since.
-- `input` starts with every message of that request, as `req:messages()`
-  gives them. An unset `input` does. A compaction that kept a recent tail
-  (`agent.compaction_keep_recent`) summarizes less than the last request
-  sent, so this condition fails and a regular summary runs instead.
-- The provider declares how long its cache lasts, and that request is
-  younger. Anthropic (Bedrock included) and OpenAI declare 5 minutes. Other
-  providers never fork.
+- That request is younger than the provider's cache lifetime. Anthropic (Bedrock
+  included) and OpenAI declare 5 minutes. Other providers never fork.
+- `input` is unset or starts with every message of that request. Keeping a
+  [recent tail](/docs/context/#keep-the-last-messages) usually breaks this.
 - The session model bills cached input below fresh input, or has no price.
-- The fork, with the output limit of that request, fits the session model's
-  window.
+- The transcript and the reply fit the session model's window.
+- The compaction is not an `overflow`.
 
-Otherwise maki sends a regular summary request. It does the same when a fork
-fails for any reason other than a cancel. The `mode` that `prev` returns says
-which request ran.
+Otherwise, or when the fork fails, maki sends a regular summary request. The `mode`
+that `prev` returns says which one ran.
 
-A fork differs from a regular summary request in a few ways:
-
-- It runs on the session's model and provider, at the session's rate.
-  `req.model` does not apply.
-- It ignores `system` and skips `agent.compact.prepare`, because they would
-  change the cached prefix. Images and thinking stay in for the same reason.
-- Maki adds a line before the prompt that asks for text only, since the tools
-  are there only for the cache. A reply that calls a tool or is cut off at its
-  output limit counts as a failed fork.
+A fork runs on the session's model, so `req.model` and `system` do not apply, and
+`agent.compact.prepare` does not fire.
 
 #### Examples
 
@@ -658,12 +538,9 @@ maki.api.set_slot("agent.compact", function(prev, req, ctx)
 end)
 ```
 
-The next layer updates the previous checkpoint rather than summarizing it
-again, and frames it as a handoff. `req.previous` reaches it because its own
-layer wrote that checkpoint. It loads its text with `require("prompts")` from
-`lua/prompts.lua` in the same config dir (see
-[where plugin code goes](/docs/plugins/#where-plugin-code-goes)), which
-returns `system`, `template`, `update`, `header` and `resume`:
+The next layer updates the previous checkpoint rather than summarizing it again.
+Its texts come from `lua/prompts.lua` in the same config dir (see
+[where plugin code goes](/docs/plugins/#where-plugin-code-goes)):
 
 ```lua
 local P = require("prompts")
@@ -702,10 +579,8 @@ maki.api.set_slot("agent.compact", function(prev, req, ctx)
 end)
 ```
 
-On an overflow, maki retries with less `input` and keeps the prompt whole, so
-the checkpoint survives. To fit a small compaction model, a layer can drop the
-oldest turns of `req.input` until `req:estimate` of the input, prompt and
-system leaves room for the reply in
+To fit a small compaction model, drop the oldest turns of `req.input` until
+`req:estimate` of the input, prompt and system leaves room for the reply in
 `maki.model.info(req.model).context_window`.
 
 ## Completion sources
@@ -743,36 +618,29 @@ end)
 | `name` | unique across sources. A second source with the same name is ignored. |
 | `complete` | `function(query, ctx)` returning items. `query` is the text after the trigger. |
 
-An item is `{ text, label, score }`. The row shows `text`, and Enter puts it and
-a space in place of the mention. An item whose `text` does not fit on one row is
-left out: one with a line break or another control character, a character that
-hides or reorders text, or more than 120 bytes. `label` is optional and only
-shown: it is drawn dim after `text` on the same row and cut to 60 characters.
-Rows sort by `score`, highest first. File rows score `0` and win ties, so use a
-positive score to rank above them.
+An item is `{ text, label, score }`:
 
-On each keystroke, maki asks every source for that trigger in parallel and
-shows rows as they arrive. A newer keystroke replaces the query, and a source
-that has not answered within one second is left out. `ctx.cancelled()` turns
-true at that point, so a long loop can stop early. `ctx` also carries
-`trigger`, `session_id`, and `cwd`. A source that throws or returns `nil, err`
-shows no rows, and the error is logged.
+- `text` is shown in the row, and Enter inserts it. An item is left out when its
+  `text` has a line break or is longer than 120 bytes.
+- `label` is optional dim text after it, cut to 60 characters.
+- `score` sorts the rows, highest first. File rows score `0` and win ties.
+
+Maki asks every source for that trigger on each keystroke. A source that has not
+answered within one second is left out, and `ctx.cancelled()` turns true so a long
+loop can stop. `ctx` also carries `trigger`, `session_id`, and `cwd`. A source that
+throws or returns `nil, err` shows no rows, and the error is logged.
 
 `complete` runs with the permissions of the plugin that wrote it, so the example
 needs `run` as well.
 
-The popup does not open on a `!` line. Completion holds no `run`, so Enter
-would refuse a shell line it completed.
-
 ## Permission prompt
 
-`permission.prompt` fires where the permission prompt would show, once the
-rules and YOLO have had their say. The prompt is its default, so a layer either
-answers for the user or passes the call on:
+`permission.prompt` fires when a call is about to prompt. A layer answers for the
+user or passes the call on:
 
 ```lua
 maki.api.set_slot("permission.prompt", function(prev, req, ctx)
-  if req.tool == "bash" and req.input.command:match("^git status") then
+  if req.tool == "bash" and req.input.command == "git status" then
     return { decision = "allow" }
   end
   return prev(req, ctx)
@@ -784,38 +652,27 @@ about. A layer answers `decision = "allow"` or `decision = "deny"`, and a
 `"deny"` may carry `guidance`, which the model reads under the plugin's name
 rather than as the user's words. Anything else leaves the call to the prompt.
 
-A verdict settles the call in front of it and records nothing. The prompt's
-own answers, like `"allow_session"` or `"allow_always_global"`, write rules,
-so a layer cannot give them. Allowing `git status` with `allow_session` would
-leave a `git *` rule behind, and a later `git push --force` would never reach
-the layer. To avoid asking its model about the same call twice, a layer can
-cache the exact scopes on its own side.
+An answer counts for this one call and saves no rule.
 
-An escalated call never reaches the layers. When another plugin's
-`tool.*.input` layer returns `ask`, it sent that call to a human on purpose,
-and no `permission.prompt` layer may answer it. Under YOLO only escalated
-calls reach the prompt, so the layers never run.
+The layers do not see calls that never reach the prompt, such as those a rule or
+YOLO settled. A call that another plugin [sent to the user](#asking-the-user) also
+skips them, so only a human can answer it.
 
 `ctx` is the agent ctx of the call. `ctx:session_id()` and `ctx:task_id()` say
-whose call it is, a subagent included, and `maki.agent.session(ctx, ...)` with
-no tools can ask a model, billed to that session.
+whose call it is. To let a model decide, call `maki.agent.session(ctx, ...)` with
+no tools. It is billed to that session.
 
-When a layer allows a call, its tool row shows which plugin allowed it, since
-the user never saw a prompt. A call inside `batch` gets the mark on its own
-line, and a call inside `code_execution` puts it on the script's row. A layer
-that throws, answers something the prompt does not offer, or is still running
-after the same 60 second window, leaves the call to the prompt. Where nobody
-can answer a prompt, as with `maki -p`, the default denies, the same as without
-a layer. Wrapping costs the same as a `tool.<name>.input` layer, see the
+When a layer allows a call, its tool row names the plugin. A layer that throws,
+gives any other answer or runs longer than 60 seconds leaves the call to the
+prompt. Under `maki -p` nobody can answer the prompt, so the call is denied. A
+layer needs the same permissions as a `tool.<name>.input` layer, see the
 [price table](#rules).
 
 ## Plugin slots
 
 A plugin can define an extension point of its own with
-[`declare_slot`](/docs/lua-api/#maki-api-declare_slot). The declaring plugin
-owns the name and supplies the default, and its own layers are free. A layer
-from any other plugin pays a price the owner sets, because only the owner knows
-what its default does with the arguments:
+[`declare_slot`](/docs/lua-api/#maki-api-declare_slot). It supplies the default and
+sets the price other plugins pay to layer it:
 
 ```lua
 -- owner: layering this only rewrites text, so say so
@@ -831,22 +688,16 @@ end)
 -- render("hi") now returns "[HI]"
 ```
 
-`capability` is a list of permission names, and a layer needs all of them. An
-empty list is free for anyone. Leaving `capability` out charges every
-permission, because the owner made no promise about what its default does. You
-can only name permissions your own plugin holds.
+`capability` lists the permissions a layer needs. An empty list is free for anyone,
+and leaving `capability` out charges every permission. You can only name
+permissions your own plugin holds. Maki checks the grant on every call and skips a
+layer whose plugin lacks it.
 
-As with tool slots, maki checks the grant on every call. A layer from a plugin
-without it is skipped and the call carries on. A reload that narrows a
-plugin's permissions costs it the layer on the next call.
-
-A slot name belongs to the plugin that declared it for as long as maki runs.
-Unloading the owner stops the chain firing, but does not free the name: nobody
-else can take it over, or re-declare it at a cheaper price and inherit the
-layers that trusted the old one.
+A slot name belongs to the plugin that declared it for as long as maki runs, even
+after that plugin unloads.
 
 Names starting with `tool.`, `ui.`, `agent.`, and `permission.` are reserved for
-maki, which fires them at points whose ordering it guarantees.
+maki.
 
 Use `maki.api.get_slots()` to see who owns and who wraps each slot.
 
@@ -856,7 +707,6 @@ teach `index` a new language.
 
 ## Limits
 
-Most layers have no agent context, so `maki.agent.call_tool` and
-`maki.agent.session` are out of reach inside them. The exception is
-`permission.prompt`, whose `ctx` can start a `maki.agent.session`.
-Read files, run jobs, and decide from those.
+Most layers cannot call `maki.agent.call_tool` or `maki.agent.session`, because
+their `ctx` is a plain table. The exception is `permission.prompt`, whose `ctx` can
+start a `maki.agent.session`.

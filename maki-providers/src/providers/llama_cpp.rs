@@ -17,8 +17,8 @@ use super::{ResolvedAuth, Timeouts};
 const FEATURES: &str =
     "Local or remote inference via LLAMA_CPP_HOST, set optional key via LLAMA_CPP_API_KEY";
 
-const DISCOVERY_NOTE: &str = "Connects to any OpenAI-compatible `/v1` endpoint. Point `LLAMA_CPP_HOST` \
-     to your server address (defaults to `http://localhost:8080`).";
+const DISCOVERY_NOTE: &str = "Connects to any OpenAI-compatible `/v1` endpoint. Set `LLAMA_CPP_HOST` \
+     to your server address (e.g. `http://localhost:8080`). There is no default.";
 
 pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     slug: LLAMACPP.slug,

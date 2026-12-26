@@ -209,8 +209,8 @@ maki.provider.register({
   context_window = 200000,
   aperture = { path_prefix = "/v1" },
   docs = {
-    features = "300+ models behind one key, prompt caching, provider routing; "
-      .. "`/usage` shows the balance, the key's spend, spending limits and free-model allowance",
+    features = "300+ models behind one key, prompt caching, provider routing. "
+      .. "`/usage` shows your balance, spend and limits",
     discovery_note = "Use any model id from [openrouter.ai/models](https://openrouter.ai/models), "
       .. "e.g. `openrouter/anthropic/claude-sonnet-4`.",
   },

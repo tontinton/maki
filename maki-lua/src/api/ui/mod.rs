@@ -1418,13 +1418,14 @@ fn open_win(
     Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
 }
 
-/// Shows your plugin's key hints in the status bar. Other plugins' hints are
-/// not affected. By default the hints show in every tab, even when set from a
-/// tool call. With `opts.session` they show only in that session's tab,
-/// replacing your every-tab hints there, and are cleared when the session
-/// leaves the tab.
+/// Shows your plugin's key hints in the status bar, next to those of other
+/// plugins. A new call replaces the hints you set before.
 ///
-/// @param spans table|nil Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.
+/// The hints show in every tab, even when set from a tool call. For one tab,
+/// pass `opts.session`. Those replace your every-tab hints there, and are
+/// cleared when the session leaves the tab.
+///
+/// @param spans table|nil Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints when it is not set.
 /// @param opts table? `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
 /// @return
 /// @example

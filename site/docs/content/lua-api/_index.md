@@ -120,8 +120,8 @@ The rules:
 | [`maki.pack`](#maki-pack) | Declare global packages and inspect package state. |
 | [`maki.api`](#maki-api) | Plugin registration. |
 | [`maki.plan`](#maki-plan) | Plan-mode surface for plugins. |
-| [`maki.agent`](#maki-agent) | Subagent primitives for plugins that need to talk to an LLM. |
-| [`maki.agent.Session`](#maki-agent-Session) | A subagent session with its own conversation history. |
+| [`maki.agent`](#maki-agent) | Run subagents and call tools from a plugin. |
+| [`maki.agent.Session`](#maki-agent-Session) | A subagent with its own conversation history. |
 | [`maki.async`](#maki-async) | Tools for running things concurrently in Lua plugins. |
 | [`maki.async.Semaphore`](#maki-async-Semaphore) | A counting semaphore for limiting how many tasks run at once. |
 | [`maki.async.Permit`](#maki-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
@@ -908,52 +908,45 @@ maki.api.create_autocmd({event}, {opts})
 ```
 
 Listen for one or more events. Returns an id you can pass to
-`del_autocmd` later to remove the listener.
+`del_autocmd` later to remove the listener. Plugins can fire events of
+their own with `exec_autocmds`.
 
-Built-in events fired by the host: `"TurnStart"`, `"TurnEnd"`,
-`"TurnError"`, `"TurnComplete"`, `"ToolStart"`, `"ToolDone"`,
-`"AutoCompacting"`, `"CompactionDone"`, `"PlanReady"`, `"SessionReset"`, `"SessionEnd"`,
-`"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionTitleChanged"`,
-`"SessionCwdChanged"`, `"TaskStatusChanged"`, `"TaskStopped"`, `"TaskFocusChanged"`, `"ModelChanged"`, `"InputChanged"`,
-`"ModeChanged"`, `"FileIndexReady"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
-events with `exec_autocmds`.
+Maki fires the events below. `data.session_id` says which session an event
+is about. For `"SessionReset"` and `"SessionEnd"` that is the session being
+left. `"FileIndexReady"` and `"ModeChanged"` have none.
 
-Every host event carries `data.session_id` except `"FileIndexReady"`,
-which is about a directory rather than a session, and `"ModeChanged"`,
-since the mode is the same in every session. For `"SessionReset"` and
-`"SessionEnd"` that is the session being left behind, the other events
-name the session now running or focused. What each event adds:
+- `"TurnStart"`: `data.text`, the message that started the turn. It is
+  empty for a turn woken by background work.
+- `"TurnEnd"`: once per turn, before the next `"TurnStart"`. `data.reason`
+  is `"finished"`, `"max_tokens"`, `"max_turns"`, `"max_budget"`,
+  `"cancelled"`, or `"dropped"` when an `agent.user_message` layer refused
+  the message. `data.cost` is what the turn was billed, and
+  `data.list_cost` its list price without a subscription. `data.usage` has
+  `input_tokens`, `output_tokens`, `cache_read_input_tokens` and
+  `cache_creation_input_tokens`, where `input_tokens` leaves out cached
+  tokens. Also `data.context_size`, `data.context_window` and
+  `data.num_turns`, the number of model round trips.
+- `"TurnError"`: `data.message`, the error text.
+- `"TurnComplete"`: after each model response, before its tool calls run.
+  `data.message` is the response, shaped like a
+  [`maki.session.messages`](#maki-session-messages) entry. `data.usage` has
+  the fields of `"TurnEnd"`, for this response only. `data.duration_ms` is
+  how long the request took, without failed attempts. `data.ttft_ms` is the
+  time to the first output, absent when nothing was streamed. Tokens per
+  second is `1000 * output_tokens / (duration_ms - ttft_ms)`. Also
+  `data.context_window`, and `data.context_size` when known.
 
-- `"ToolStart"`, `"ToolDone"`: `data.tool_id` and `data.tool`.
-- `"ToolDone"` adds `data.is_error` and `data.bytes`, the size of the
-  text the model reads. A call that ran also carries `data.duration_ms`
-  and `data.input`, the input after every `tool.*.input` layer. A call
-  that never ran, like a cancelled one, has neither.
-- `"TurnStart"`: `data.text`, the message that started the turn.
-- `"TurnEnd"`: `data.reason` (`"finished"`, `"max_tokens"`,
-  `"max_turns"`, `"max_budget"`, `"cancelled"`, or `"dropped"` when an
-  `agent.user_message` layer refused the message), `data.usage` (four
-  token fields, cache included), `data.cost`, `data.list_cost`, `data.context_size`,
-  `data.context_window`, and `data.num_turns` (model round-trips the
-  turn took). `list_cost` is the un-subsidised list price and `cost` is
-  the real bill, so a budget plugin charges against whichever one it
-  wants.
-- `"TurnComplete"`: `data.message` and `data.context_window`, plus
-  `data.context_size` when the host knows it. Fires after each model
-  response, before its tool calls run. `data.message` is that response,
-  shaped like a [`maki.session.messages`](#maki-session-messages) entry.
-  A subagent's response fires it too, with the subagent's own message
-  and sizes and `data.id`, its task id. Pass that id as `task` to
-  `maki.session.notify` or `maki.session.request_compact`. Skip events
-  with an `id` to watch only the main context. A compaction's summary
-  request fires it as well, with the summary as `data.message`. Nothing
-  marks it as a summary, and it fires even when the summary comes back
-  empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
-  `data.usage` has the same four token fields as `"TurnEnd"`, for this
-  response only. `data.duration_ms` is how long the request behind it took,
-  without failed attempts or the waits between them. `data.ttft_ms` counts
-  from the same start to the first output, and is absent when nothing was
-  streamed. Tokens per second is `output_tokens / (duration_ms - ttft_ms)`.
+  Subagents fire it too, with their task id in `data.id`, so skip events
+  with an `id` to watch only the main chat. You can pass the id as `task`
+  to `maki.session.notify` and `maki.session.request_compact`. The summary
+  request of a compaction also fires it, and nothing marks it as one. To
+  track cost, use `"TurnEnd"`.
+- `"ToolStart"`: `data.tool_id` and `data.tool`.
+- `"ToolDone"`: `data.tool_id`, `data.tool`, `data.is_error` and
+  `data.bytes`, the size of the text the model reads. A call that ran also
+  has `data.duration_ms` and `data.input`, the input after every
+  `tool.*.input` layer. A call that never ran, like a cancelled one, has
+  neither.
 - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,
@@ -961,116 +954,90 @@ name the session now running or focused. What each event adds:
   the text that replaced the history. `data.plugin` is the plugin whose
   `agent.compact` layer wrote the summary, and is absent when maki wrote it.
 - `"PlanReady"`: `data.path`, the absolute path of the plan shown for
-  review. Fires each time the user is shown a changed plan. Plan state is
-  per session, so pass `data.session_id` to `maki.plan.read`.
+  review. Fires in the TUI only, each time the user is shown a changed
+  plan. Pass `data.session_id` to `maki.plan.read` to read it.
 - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
   first focus at startup.
 - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
   or `"idle"`), `data.title` and `data.focused` (boolean). A
   `"needs_input"` session also has `data.attention`, as in
-  `maki.session.live()`. It fires when `status` or `attention` changes.
-  So a permission prompt for another tool fires again with the same
-  `"needs_input"`, and a prompt that reads the same does not. A session
-  stays `"working"` while a background task it waits on still runs.
+  `maki.session.live()`. Fires when `status` or `attention` changes, so
+  `"needs_input"` can come twice in a row. A session stays `"working"`
+  while a background task it waits on still runs.
 - `"SessionTitleChanged"`: `data.title` and `data.focused` (boolean),
   when the title changes (rename or auto-generation).
 - `"SessionCwdChanged"`: `data.cwd`, the session's new working
   directory, when `/cd` changes it.
+- `"SessionReset"`: `/new` in the TUI, together with `"SessionEnd"`.
+- `"SessionEnd"`: `data.reason` and `data.deadline_ms`, see below.
 - `"TaskStatusChanged"`: `data.id`, `data.name`, and `data.status`
   (`"working"`, `"idle"`, `"done"`, `"error"`, or `"cancelled"`), when a subagent starts
   or changes status. A task a plugin opened with `maki.agent.session`
-  carries `data.plugin`, and `"idle"` is such a task between prompts. A
-  task that comes back from disk already finished stays quiet, so
-  reloading a session does not replay old tasks.
+  also has `data.plugin`, and is `"idle"` between prompts. Finished tasks
+  of a reloaded session do not fire it.
 - `"TaskStopped"`: `data.id`, when the user stops a task with Esc in its
-  tab or through `maki.task.stop`. A plugin task carries `data.plugin`,
-  and by then it is already gone from `maki.agent.list()`.
-  `"TaskStatusChanged"` compares tasks once per frame, so it can miss a
-  task that opened and stopped in the same frame. This event never does,
-  so an owner can rely on it to drop work it still has queued.
-- `"TaskFocusChanged"`: `data.id`, the task now on screen (`"main"` or a
-  subagent's id, what `ctx:task_id()` reports inside a tool). Fires for
-  the chat cycling keys, `maki.task.focus`, and a session switch that
-  lands on another task.
+  tab or through `maki.task.stop`. A plugin task also has `data.plugin`,
+  and is already gone from `maki.agent.list()`. Use this event to drop work
+  you still have queued for the task. `"TaskStatusChanged"` can miss a task
+  that opens and stops within one frame.
+- `"TaskFocusChanged"`: `data.id`, the task now on screen: `"main"` or a
+  subagent's id, as `ctx:task_id()` reports it.
 - `"ModelChanged"`: `data.model` in the shape `maki.model.get` returns,
-  plus `data.previous_spec`. Picking the model already in use stays
-  quiet, and so does startup.
-- `"JobStart"`, `"JobExit"`: session-owned jobs (`scope = { session =
-  ... }`) only. Both carry `data.id`, `data.plugin` and `data.shared`,
-  true only for jobs other plugins may list. `"JobStart"` adds
-  `data.name` and `data.command`; `"JobExit"` adds `data.exit_code` and
-  fires when a job ends on its own as well as when it is killed.
-  A killed job exits with `-1`, and an unnamed job has no `data.name`.
-- `"InputChanged"`: `data.text`, `data.cursor`, `data.anchor`,
-  `data.version` and `data.session_id`, as
-  [`maki.ui.input`](#maki-ui-input) reports them. `data.cursor_only` is
-  true when only the cursor or the selection moved. `data.source` names
-  the plugin whose `maki.ui.input_edit` made the only change since the
-  last `"InputChanged"`, and is nil otherwise, so a handler can skip its
-  own edits. A package goes by its
-  [package name](/docs/packages/#install-from-git), and `init.lua` code
-  by `"global/init.lua"` or `"project/init.lua"`. Fires at most once per
-  screen redraw, and again for the input of a tab that takes focus.
-  [Marks](#input-marks) alone do not fire it, so a handler can call
+  plus `data.previous_spec`. Does not fire at startup.
+- `"JobStart"`, `"JobExit"`: session jobs only
+  (`scope = { session = ... }`). Both have `data.id`, `data.plugin` and
+  `data.shared`, true when other plugins may list the job. `"JobStart"`
+  adds `data.command`, and `data.name` for a named job. `"JobExit"` adds
+  `data.exit_code`, which is `-1` for a killed job.
+- `"InputChanged"`: `data.text`, `data.cursor`, `data.anchor` and
+  `data.version`, as [`maki.ui.input`](#maki-ui-input) reports them. Fires
+  at most once per screen redraw, and when a tab takes focus.
+  `data.cursor_only` is true when the text did not change. `data.source`
+  names the plugin whose `maki.ui.input_edit` made the only change since
+  the last event, so a handler can skip its own edits. It is the
+  [package name](/docs/packages/#install-from-git) for a package, and
+  `"global/init.lua"` or `"project/init.lua"` for `init.lua` code.
+  [Marks](#input-marks) do not fire it, so a handler can call
   `maki.ui.input_decorate` without looping.
 - `"ModeChanged"`: `data.old_mode` and `data.new_mode`, each `"n"` or
-  `"i"`. Fires whenever `maki.fn.mode()` changes: on `maki.ui.set_mode`,
-  and when the chat input gains or loses the keyboard, as when a picker
-  opens. Use it to draw a mode indicator. Like `"InputChanged"`, it fires
-  only with a UI.
-- `"FileIndexReady"`: `data.root`, the absolute directory that was
-  walked, `data.files`, how many paths the walk left, and `data.crashed`
-  and `data.truncated`, the two ways that list is not the whole tree.
-  Fires once per walk that ends, whatever `maki.fs.fuzzy_files` or the
-  `Ctrl+S` picker started it, so a plugin ranking files asks again
-  instead of polling. A walk cancelled before it ended stays quiet.
-  `data.root` is absent for a directory with no UTF-8 spelling, and so is
-  the `root` of the call that asked for the walk, so a plugin matching
-  the two takes an event without a root as a reason to ask again. Asking
-  again only ever re-reads the root the plugin passed.
+  `"i"`. Fires whenever `maki.fn.mode()` changes, also when a picker takes
+  the keyboard from the chat input. Like `"InputChanged"`, it fires only
+  with a UI.
+- `"FileIndexReady"`: a walk started by `maki.fs.fuzzy_files` or the file
+  picker ended, so ask for the files again. `data.root` is the absolute
+  directory, absent when its path is not UTF-8. `data.files` is the number
+  of paths found. `data.crashed` or `data.truncated` is true when the list
+  is not complete. A cancelled walk does not fire it.
 
-Conversation content needs the `session_read` permission. Without it a
-host event still arrives, carrying only its metadata fields:
-`"TurnStart"` without `data.text`, `"ToolDone"` without `data.input`,
-`"TurnComplete"` without `data.message`, `"CompactionDone"` without
-`data.summary`, and `"InputChanged"` without `data.text`. Maki warns once
-per plugin and event, naming what was left out. Events a plugin fires
-under its own names arrive as fired.
+Conversation content needs the `session_read` permission. Without it the
+events still arrive, but `"TurnStart"` and `"InputChanged"` have no
+`data.text`, `"ToolDone"` no `data.input`, `"TurnComplete"` no
+`data.message`, and `"CompactionDone"` no `data.summary`.
 
-A subagent's run fires only `"TurnComplete"`, never tool or other turn
-events. In the main session, `"TurnEnd"` fires once per turn, and
-`"TurnStart"` fires as each turn starts, after the `"TurnEnd"` of the turn
-before. A turn woken by background work has an empty `data.text`.
+A subagent fires `"TurnComplete"` but no tool or other turn events. A
+compaction started by `/compact` or `maki.session.request_compact` is not a
+turn, so it fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`. Under ACP,
+plugins get no turn or tool events yet.
 
-A compaction started by `/compact` or `maki.session.request_compact` is
-not a turn. It fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
-`"CompactionDone"` reports it when it finishes.
+Use `"SessionEnd"` to clean up. It fires before the session's jobs are
+killed, so handlers can still inspect them. `data.reason` is one of:
 
-`"PlanReady"` fires only in the TUI. Under ACP, plugins get no turn
-events yet, because `maki-acp` runs the agent on its own loop.
+- `"reset"`: `/new` in the TUI.
+- `"load"`: the tab opened another session.
+- `"delete"`: the tab was closed, or an ACP client closed the session.
+- `"replaced"`: an ACP client loaded the open session again.
+- `"reload"`: `/reload` restarts the plugins, and the session goes on.
+- `"shutdown"`: maki exits.
+- `"completed"`: a headless run finished.
 
-`"SessionEnd"` is the teardown signal: it fires first so handlers can
-still inspect or stop the session's jobs, then session-owned jobs are
-reaped. `data.reason` names the path it came from: `"reset"` (TUI
-`/new`), `"load"` (the tab opened another session), `"delete"` (tab
-closed, or ACP `session/close`), `"shutdown"`, `"reload"` (`/reload` is
-rebuilding the plugin host, and the session carries on in the new one),
-`"replaced"` (an ACP client loaded the open session again), or
-`"completed"` (a headless run finished).
+For the last four, the UI is already gone, so `maki.fn` calls that need it
+fail. All handlers share one grace period, and `data.deadline_ms` is what
+is left of it. Save your state with `maki.fs` right away and do not wait
+for anything else. For the other reasons `data.deadline_ms` is nil.
 
-On `"shutdown"`, `"reload"`, `"replaced"`, and `"completed"` the host is
-already tearing down, so the UI is detached (`maki.fn` roundtrips fail
-right away) and every handler shares one grace period. `data.deadline_ms`
-is how much of it is left at dispatch, so write state out with `maki.fs`
-and do not park. On the other reasons nothing waits and `data.deadline_ms`
-is nil.
-
-`"SessionReset"` stays TUI-only (`/new`) and fires on the same path as
-`"SessionEnd"` with `reason = "reset"`.
-
-Jobs started inside a callback die with the dispatch unless you await
-them there (`jobwait`) or hand them to a session
-(`scope = { session = ... }`).
+A job started in a callback is killed when the callback returns. To avoid
+that, wait for it with `jobwait` or start it with
+`scope = { session = ... }`.
 
 **Parameters:**
 
@@ -1458,14 +1425,12 @@ end
 
 ## maki.agent {#maki-agent}
 
-Subagent primitives for plugins that need to talk to an LLM.
+Run subagents and call tools from a plugin.
 
-This module gives you the building blocks: resolve which model to use,
-build a system prompt, list available tools, call a tool directly, or
-open a full session with its own conversation history.
-
-Policy like retries, validation, and concurrency lives in the calling
-plugin, not here.
+Open a session to give a model a task of its own, with its own history and
+tools. The other functions pick its model, build its system prompt and list
+its tools, or run one tool without a model. Retries, validation and
+concurrency are up to your plugin.
 
 ```lua
 local tools = maki.agent.tools(ctx, { audience = "general_sub" })
@@ -1478,12 +1443,10 @@ print(r.text)
 sess:close()
 ```
 
-A CI monitor for each chat session the user opens. It wakes the agent
-once when CI turns red and stays quiet until CI is green again. Each
-wake costs a full agent turn, and the model words the same failure
-differently every round, so comparing replies would wake it every time.
-`SessionFocusChanged` also fires after `/reload`, so the monitor comes
-back on its own.
+A CI monitor for each chat session the user opens. It wakes the chat's
+agent once when CI turns red, and stays quiet until CI is green again,
+because each wake costs a full agent turn. `SessionFocusChanged` also fires
+after `/reload`, so the monitor comes back on its own.
 
 ```lua
 local tasks, failing = {}, {}
@@ -1781,121 +1744,109 @@ print(out)
 maki.agent.session({ctx}, {opts?})
 ```
 
-Create a new subagent session. The session inherits the parent model and
-MCP handle unless you override them. You get back a `Session` object that
-you can send messages to with `:prompt()`.
+Open a subagent: a conversation with its own history and tools. Send it
+messages with `:prompt()`, and call `:close()` when you are done.
 
-This is the main way to spin up a sub-conversation with its own history
-and tool set.
+It runs on the parent's model unless you pass `model_spec`. It has no
+system prompt, tools or MCP access until you pass `system`, `tools` or
+`mcp`.
 
-Without a `ctx`, `maki.agent.session({ session = id, ... })` opens a
-background session. It borrows the model, permissions and MCP of the live
-chat session `id` and is not tied to any turn. Call it and its `:prompt()`
-from a task: a `maki.async.spawn` task, an autocmd callback or a tool
-handler. This form needs the `agent` plugin permission.
+The plugin must hold every permission the subagent's tools need, because
+YOLO and allow rules can run them without asking the user:
+
+- A tool that declares a permission needs that one, like `run` for `bash`.
+- A tool that declares `permission = {}` needs none, and neither do your
+  `local_tools`.
+- A tool that declares nothing, like `batch` or `code_execution`, needs
+  every permission except `agent` and `input`. So does `mcp = true` on a
+  chat with MCP servers.
+
+If one is missing, the error names the tools to leave out. To see what a
+tool declares, use `maki.api.get_tool` or the [Tools](/docs/tools/) page.
+
+**Background sessions**
+
+`maki.agent.session({ session = id, ... })`, without a `ctx`, opens a
+subagent for the live chat `id` that is not tied to a tool call. Use it for
+monitors and other work between turns. The [maki.agent](#maki-agent)
+overview has a full example.
+
+It needs the `agent` plugin permission. Open and prompt it from a
+`maki.async.spawn` task, an autocmd callback or a tool handler.
 
 Nobody can answer its permission prompts, so a call that would prompt is
-denied and the subagent is told why. Your rules, "allow for this session"
-answers and YOLO still apply, so add allow rules for what it runs (see
-[Permissions](/docs/permissions/)). It always runs in build mode. While the
-chat is in plan mode its file-write tools are denied. Its thinking never
-goes above the chat's current setting.
+denied. Add [allow rules](/docs/permissions/) for what it runs. While the
+chat is in plan mode, its file-write tools are denied.
 
-With or without a ctx, the plugin must hold what its tools reach, because
-YOLO, allow rules and background sessions skip the prompt. Each tool costs:
+By default it ends with the task that opened it: an autocmd callback when
+it returns, a tool handler with its call. With `scope = "session"` it stays
+open, so you can keep the handle and prompt it from later callbacks. Either
+way it ends when the chat session ends and when the plugin unloads.
 
-- A declared permission (`bash`: `run`, `read`: `fs_read`): that one.
-- `permission = {}`, and `local_tools` (they run as the plugin): nothing.
-- No declaration (`batch`, `code_execution`), or `mcp = true` on a chat
-  with MCP servers: every permission except `agent` and `input`.
+The chat shows it as a task with its own tab, and its spend counts toward
+the chat's totals. The user can stop it there, and `:prompt()` then returns
+`"stopped by user"`. End your loop on that error instead of opening a new
+session.
 
-Look a tool up with `maki.api.get_tool` or on the [Tools](/docs/tools/)
-page. If the plugin cannot pay, the error names each tool it cannot pay
-for and the `except` list that leaves them out. The bundled `task` plugin
-hands over the whole chat, so it holds every permission.
+In `maki -p` and SDK mode, opening one fails with "session not live" unless
+maki runs with `--background-timeout`.
 
-`scope` sets the lifetime. `"task"`, the default, ends the session with
-the task that opened it: an autocmd callback when it returns, a tool
-handler with its tool call, a `maki.async.spawn` task when it finishes.
-`"session"` outlives the task. Both end at `:close()`, when the chat
-session ends (`/new`, closing the tab) and when the plugin unloads
-(`/reload`). Turn ends, Esc and rewinds leave it alone. Esc on a tool
-call still cancels a prompt that the tool's handler is waiting on.
+**Forks**
 
-A polling monitor opens one per round inside a `maki.async.spawn` loop.
-An event-driven one opens once with `scope = "session"`, keeps the handle
-and prompts it from autocmd callbacks.
+`fork` opens a subagent that has already read a live chat. Use it to ask
+about the chat, or to do side work, without adding to the chat itself. It
+is cheap while the chat's prompt cache is warm, because it reads the
+transcript from that cache.
 
-Opened by chat session id, it shows up in that chat as a task owned by
-the plugin as soon as it opens: a transcript tab, a `plugin` field in
-`/tasks` and `maki.task.list()`, `"idle"` before and between prompts, and
-its spend in the chat's totals after each turn. Esc in its tab or Ctrl+S in
-`/tasks` closes it, and the pending `:prompt()` returns `"stopped by user"`
-rather than `"cancelled"`, so a loop can tell the user's stop from its own
-task ending and stop rather than reopen. Permission prompts stay denied even
-though the task has a tab: a prompt in an unfocused tab would stall a
-monitor silently, a denial reaches the plugin as an error it can handle.
-Setting `plugins.<name>.enabled = false` stops a plugin's monitors from
-the next `/reload`. Under `maki -p` and ACP there is no live chat
-session, so opening one fails with "session not live". The
-[maki.agent](#maki-agent) overview has a full monitor.
+These make the first prompt pay full price for the transcript:
 
-`fork` opens a side agent that already knows a live chat. It starts from
-the chat's messages and system prompt, and sends the chat's own tool array
-with them, so it reads the chat's prompt cache instead of paying for the
-transcript again. The chat itself never changes.
-A fork of a chat in plan mode is in plan mode too.
+- `local_tools`, or a `model_spec` other than the chat's model.
+- On Anthropic, a `thinking` level other than the chat's.
+- A chat that has not sent a request since it was resumed.
 
-So a fork lists every tool of the chat, but it may run only those its
-`audience` can use, narrowed by `only`, and MCP tools only with
-`mcp = true`. Any other call is refused. Tell the fork in its prompt what
-it may use, so it does not waste a turn on the rest. The plugin pays only
-for what may run, so with `only = {}` the tools cost nothing.
-
-A chat that sent nothing since it was resumed has no cache to share, and
-`local_tools` or another `model_spec` miss it. The fork still works, but it
-pays full price for the transcript and lists only what it may run.
-Leave `thinking` out too: on Anthropic, a setting other than the chat's
-drops the cached messages.
+The model sees every tool of the chat but can run only those that
+`audience` and `only` allow, and MCP tools only with `mcp = true`. Other
+calls are refused, so name the allowed tools in your prompt or the model
+wastes turns on the rest. The plugin needs permissions only for the tools
+the fork can run. A fork of a chat in plan mode is in plan mode too.
 
 **Parameters:**
 
 - `{ctx}` (`LuaCtx|table`) Agent context, or `opts` when called without one.
 - `{opts?}` (`table?`) Required with a ctx. Optional fields:
   - `session` (`string`) required without a ctx: id of the live chat session
-    that owns it. Returns `(nil, "session not live: <id>")` once that
-    session has ended.
+    that owns it.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
   - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`
-    or `maki.agent.load_checkpoint`. Requires `session_read`. Tools and
-    permissions still come from the new session.
+    or `maki.agent.load_checkpoint`. Requires `session_read`. Pass `system`
+    and `tools` again, since the new session does not take them from it.
   - `fork` (`string?`) id of a live chat session to start from, see above.
     Requires `session_read`. Cannot be combined with `checkpoint`, `tools`
-    or `system`, since the chat brings its own.
+    or `system`.
   - `only` (`string[]?`) only with `fork`: names of the tools it may run.
-    `{}` means none. Default: every tool `audience` can use. MCP tools
-    follow `mcp` instead.
-  - `model_spec` (`string?`) model spec string to use instead of the parent model. Naming the parent's own model keeps the parent's resolved model, cap included.
-    A `fork` defaults to the model its chat last ran on.
+    `{}` means none. Default: every tool `audience` can use. It cannot add a
+    tool that `audience` excludes, and MCP tools follow `mcp` instead.
+  - `model_spec` (`string?`) model to use, as `provider/model`. Default: the
+    parent's model, or for a `fork` the model its chat last ran on.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
   - `local_tools` (`table?`) map of `name -> spec` for Lua-backed tools. Each spec
     requires `description` (string), `input_schema` (table), and
     `handler` (function). The handler receives the input table and must return
-    `(string)` or `(nil, err)`. Optional `audiences` (string[]) gates who may
-    call it, the same way `maki.api.register_tool` does. The default is the
-    model alone, so a script cannot reach it through `code_execution`.
+    `(string)` or `(nil, err)`. It must not yield. Optional `audiences`
+    (string[]) gates who may call it, the same way `maki.api.register_tool`
+    does. The default is the model alone, so a script cannot reach it
+    through `code_execution`.
   - `name` (`string?`) display name for logs and UI.
   - `audience` (`string?`) tool audience for capability gating. Default: `"general_sub"`.
-  - `mcp` (`boolean?`) give the session MCP tools. Their definitions are
-    injected each turn (deferred behind `tool_search`), so do not put MCP
-    definitions in `tools`. A `fork` lists the chat's MCP tools either way,
-    and this lets it call them. Default: `false`.
+  - `mcp` (`boolean?`) let the session call MCP tools. Maki adds their
+    definitions itself, so do not put them in `tools`. Default: `false`.
   - `thinking` (`string|integer?`) thinking mode: `"off"`, `"adaptive"`, an
     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
-    `"max"`), or a budget integer (token count). Inherits the parent
-    setting if omitted, and is capped at it otherwise.
+    `"max"`), or a budget in tokens. Never goes above the parent's level.
+    Default: the level [`provider.models`](/docs/configuration/#provider-models)
+    sets for another `model_spec`, else the parent's.
   - `fast` (`boolean?`) use fast mode. Inherits parent setting if omitted.
 
 **Returns:** ([`Session?`](#maki-agent-Session), `string?`) Session handle, or `(nil, err)` on failure.
@@ -1916,11 +1867,12 @@ local result, prompt_err = sess:prompt("Summarize this file.")
 sess:close()
 if prompt_err then error(prompt_err) end
 
--- Ask about a live chat on its warm cache, with no tools to run.
+-- Ask about the live chat `id`, with no tools to run.
 local side, fork_err = maki.agent.session(ctx, { fork = id, only = {} })
 if fork_err then error(fork_err) end
-local answer = side:prompt("Answer from this chat only: why sqlite?")
+local answer, side_err = side:prompt("Answer from this chat only, without tools: why sqlite?")
 side:close()
+if side_err then error(side_err) end
 ```
 
 ---
@@ -1993,16 +1945,11 @@ if save_err then maki.log.warn(save_err) end
 
 ## maki.agent.Session {#maki-agent-Session}
 
-A subagent session with its own conversation history.
+A subagent with its own conversation history.
 
-Create one with `maki.agent.session()`, then send messages with
-`:prompt()`. The session remembers previous turns, so you can have
-a multi-step conversation. `:send()` nudges a prompt that is still
-running.
-
-Always call `:close()` when you are done, on error paths too. The
-garbage collector is a fallback that may never run while the VM sits
-idle, so a session you only drop can stay open for the rest of the run.
+Open one with `maki.agent.session()` and send it messages with `:prompt()`.
+It remembers earlier prompts. `:send()` reaches a prompt that is still
+running. Call `:close()` when you are done, on error paths too.
 
 ---
 
@@ -2012,36 +1959,42 @@ idle, so a session you only drop can stay open for the rest of the run.
 Session:prompt({message}, {opts?})
 ```
 
-Send a message to the subagent and wait for its full response. The agent
-loop runs to completion, calling tools as needed. Conversation history is
-kept across calls, so you can have a multi-turn conversation.
+Send a message to the subagent and wait until it is done, tool calls
+included. The session keeps its history, so a later prompt continues the
+conversation.
 
-The returned table has fields: `text` (string), `duration_ms` (integer),
-`input_tokens` (integer), `output_tokens` (integer),
-`cache_read_input_tokens` (integer), `cache_creation_input_tokens`
-(integer). `input_tokens` counts every input token, cached ones included.
-`text` is an empty string when the subagent produced no text block (e.g.
-it only called tools). `stats` counts this session's own work since it
-opened, even without a view: `turns` (completed model responses),
-`tool_calls` (completed calls, including errors), and
-`failed_tool_calls`. A new session starts at zero, even when opened from
-a checkpoint or a fork.
+The result table holds the answer to this prompt, and totals that count
+from when the session opened. For the numbers of one prompt, subtract the
+previous totals.
 
-A tool call the user moves to the background (Ctrl+B in the session's tab)
-keeps the prompt waiting. When the call finishes, the subagent gets its
-result and runs another turn, and `text` is that last turn's. Closing the
-session, or the end of the task that opened it, stops such calls.
+- `text` (`string`) the final answer, empty when the last reply had no text.
+- `duration_ms` (`integer`) time since the session opened, including idle
+  time between prompts.
+- `input_tokens` (`integer`) all input tokens, cached ones included.
+- `output_tokens` (`integer`) all output tokens.
+- `cache_read_input_tokens` (`integer`) the part of the input read from the
+  prompt cache.
+- `cache_creation_input_tokens` (`integer`) the part of the input written to
+  the prompt cache.
+- `stats` (`table`) `turns` (completed model responses), `tool_calls`
+  (completed calls, including errors) and `failed_tool_calls`.
 
-`view` draws recent steps into a buffer. Use a scratch buffer and pass
-it to `ctx:live_buf()` to show it on a tool row. Reuse the buffer across
-prompts to keep recent steps. While the prompt runs, clicks expand steps
-unless the buffer has its own click handler. Return `false` from that
-handler to let the view handle the click. The final frame stays until
-you replace it, for example with the tool result's `body`.
+A session opened from a checkpoint or a fork starts at zero.
 
-`on_event` observes this prompt's own activity, with or without a view.
-It receives a table for each event in order. It must not yield. An error
-disables the callback for the rest of the prompt. Event fields by `kind`:
+If the user moves a tool call to the background (Ctrl+B in the session's
+tab), the prompt keeps waiting. It returns after the call has finished and
+the subagent has answered its result.
+
+`view` draws the recent steps into a buffer. Pass a scratch buffer, and
+give the same one to `ctx:live_buf()` to show it on a tool row. Reuse it
+across prompts to keep the earlier steps. The last frame stays until you
+replace it, for example with the tool result's `body`. Clicks expand steps
+while the prompt runs. If the buffer has its own click handler, return
+`false` from it to let the view handle the click.
+
+`on_event` receives a table for each step of this prompt, in order. It
+must not yield. An error disables it for the rest of the prompt. Fields by
+`kind`:
 
 - `tool_start`: `tool_id`, `tool`.
 - `tool_done`: `tool_id`, `tool`, `is_error`. A rejected call can finish
@@ -2056,17 +2009,17 @@ disables the callback for the rest of the prompt. Event fields by `kind`:
 - `{opts?}` (`table?`) Optional fields:
   - `on_event` (`function?`) observe tool calls, model turns and retries.
   - `view` (`Buf?`) buffer from `maki.ui.buf` to draw the live card into.
-  - `lines` (`integer?`) steps the card shows, shared with the line for a
-    wait. The top row and an open step's details come on top. Clamped to 1
-    to 12. Default: 3.
+  - `lines` (`integer?`) steps the card shows, from 1 to 12. The top row and
+    the details of an open step come on top. Default: 3.
 
-**Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
-failure. A run cut short after streaming some text hands you both: the
-error and a `{ text = <what it streamed> }` table. `"cancelled"` means the
-task that opened or prompted the session ended. `"session closed"` means
-`:close()` ended it. `"stopped by user"` means Esc in its tab stopped it,
-and `"stopped by parent agent"` that the model stopped the background task
-it runs in. Every later prompt answers the same.
+**Returns:** (`table?`, `string?`) Result table, or `(nil, err)` on failure. A run
+cut short after streaming some text returns both the error and
+`{ text = <what it streamed> }`, so check `err` first. `"cancelled"` means
+the task that opened or prompted the session ended, `"session closed"` that
+`:close()` ended it, `"stopped by user"` that the user stopped it, and
+`"stopped by parent agent"` that the model stopped the background task it
+runs in. Once the session has ended, every later prompt returns the same
+error.
 
 **Example:**
 
@@ -2138,9 +2091,12 @@ sess:send("Stop, the bug is in lexer.rs, not parser.rs.", { interrupt = true })
 Session:checkpoint()
 ```
 
-Keep an in-memory copy of the conversation to continue after `:close()`.
-Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
-messages and their request prefix, not the running agent or its tools.
+Save the conversation in memory, to continue it in a new session after
+`:close()`. Pass the result as `checkpoint` to `maki.agent.session`,
+together with `system` and `tools`, which it does not restore. To keep it
+across restarts, use `:save_to()`.
+
+Take it before `:close()` and while no prompt runs.
 
 **Returns:** (`userdata?`) A checkpoint, or nil for an empty, active or ended session.
 
@@ -2188,23 +2144,22 @@ sess:close()
 Session:close({result?})
 ```
 
-Close the session and flush its history back to the parent agent. Calling
-it more than once is safe.
+Close the session and hand its history back to the parent agent. Call it on
+every path, error paths included: a session you only drop can stay open for
+the rest of the run. Closing twice is safe.
 
-Close on every path, error paths included. Dropping the session instead
-leaves the work to the Lua garbage collector, which may never run while
-the VM sits idle, and the subagent's event relay stays alive until it does.
+A prompt that is still running is cancelled. It returns `"session closed"`
+and any partial text.
 
-Close cancels a running prompt before waiting to flush its history. That
-prompt returns `"session closed"` and any partial text.
-
-{result} tells headless clients how the subagent ended and what it found.
-On an error the subagent's tab ends on `reason`, so leave out what its
-transcript already shows. Without one it ends on `llm_output`.
+{result} tells headless clients and the subagent's tab how the work ended.
 
 **Parameters:**
 
-- `{result?}` (`table?`) `{ llm_output, is_error, reason? }`, the shape a tool handler returns, plus the reason.
+- `{result?}` (`table?`) Optional fields:
+  - `llm_output` (`string?`) what the subagent found, or the error text.
+  - `is_error` (`boolean?`) whether the work failed. Default: `false`.
+  - `reason` (`string?`) on an error, the line the tab shows in place of
+    `llm_output`. Leave out what the transcript above it already says.
 
 ---
 
@@ -2783,25 +2738,16 @@ local id = maki.fn.jobstart("git status", {
 maki.fn.jobstart({cmd}, {opts?})
 ```
 
-Run a command in the background. A string runs through `bash -c` on Unix
-and through [`agent.shell`](/docs/configuration/#agent) on Windows. A table
-is spawned as argv with no shell, so nothing in it is read as a redirect, a
-pipe, or `$(...)`.
-You get back a job id that you can pass to `jobstop` or `jobwait` to
-control the process.
+Run a command in the background and get its job id. Pass the id to
+`jobwait` to collect the output, or to `jobstop` to kill the job.
 
-Output nobody has read yet waits in a queue of up to 16 MiB per job.
-Past that the child blocks on write until `on_stdout` / `on_stderr` or
-`jobwait` drain it, so a job started where nothing delivers its events,
-like a tool handler before it returns, pauses there.
+A table runs the program directly, so its arguments need no quoting. A
+string runs through a shell: `bash -c` on Unix,
+[`agent.shell`](/docs/configuration/#agent) on Windows.
 
-`stdout` and `stderr` route a stream to a file instead of into maki. A
-path is opened for append and handed to the child, so nothing is buffered
-here: no callback, no tail, no events for that stream, and it counts as
-truncated everywhere a tail is reported. That makes the two mutually
-exclusive with `on_stdout` / `on_stderr` for the same stream, and a path
-additionally needs the `fs_write` permission. To both persist and react,
-run one job writing the file and a second one tailing it.
+Inside a tool handler, the callbacks of a `"task"` job run only while
+`jobwait` waits, or after the handler returns nil. Until then the output
+queues, and past 16 MiB the command blocks.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -2813,33 +2759,30 @@ Requires the `run` [plugin permission](#plugin-permissions).
   - `cwd` (`string?`) working directory (tilde is expanded).
   - `env` (`table?`) extra environment variables, `{ VAR = "value" }`.
   - `on_stdout` (`function?`) called with `(job_id, line, "stdout", bytes)`
-    for each stdout line, the stream name third as in Neovim (which
-    passes a list of lines where maki passes one). `bytes` is the line's
-    length before `max_line_bytes` cut it, so it equals `#line` unless
-    the line was cut. Bytes that are not UTF-8 arrive as U+FFFD.
+    for each stdout line. Neovim passes a list of lines instead. `bytes`
+    is the length of the line before `max_line_bytes` cut it. Bytes that
+    are not UTF-8 arrive as U+FFFD.
   - `on_stderr` (`function?`) called with `(job_id, line, "stderr", bytes)`
     for each stderr line.
   - `on_exit` (`function?`) called with `(job_id, code)` when the process finishes.
-  - `stdout` (`string|false?`) append stdout to this path, or `false` to
-    discard it.
-  - `stderr` (`string|false?`) same for stderr; both may name one path.
-  - `stdin` (`string?`) `"pipe"` to write to the job with `chansend`.
-    Defaults to `"null"`, no input. Neovim defaults to `"pipe"`, but a
-    job that reads an open pipe with no data hangs.
+  - `stdout` (`string|false?`) append stdout to the file at this path, or
+    `false` to discard it. A path needs the `fs_write` permission. Not
+    allowed together with `on_stdout`, and `jobinfo` and `jobwait` do not
+    see this output. To save and react, `tail` the file from a second job.
+  - `stderr` (`string|false?`) same for stderr. Both may name one path.
+  - `stdin` (`string?`) `"pipe"` to write to the job with `chansend`. The
+    default is `"null"`, no input. Neovim defaults to `"pipe"`, which
+    hangs a command that waits for input nobody sends.
   - `scope` (`string|table?`) job lifetime. `"task"` (default) ends the job
     with the current call. `"plugin"` keeps it alive until the plugin
     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
     session ends, and survives plugin reload.
   - `shared` (`boolean?`) session jobs only: let other plugins list and stop
-    this job. Defaults to false, which keeps the job private to the
-    plugin that started it. `JobStart` fires for every session job, shared
-    or not; its `data.shared` tells listeners which ones are visible to
-    other plugins.
+    this job. Default: `false`.
   - `tail` (`integer?`) trailing lines per stream kept for `jobinfo` and
     `jobwait` (default 20, 0 disables, max 1024).
   - `max_line_bytes` (`integer?`) longest line delivered, in bytes. A longer
-    line is cut at a UTF-8 boundary and ends in `...`, and its rest is
-    skipped without being read into memory. Default, `0`, and max: 64 MiB.
+    line is cut and ends in `...`. Default and max: 64 MiB.
   - `name` (`string?`) handle for `jobfind`, unique among the live jobs this
     plugin can see. Starting a second job under a live name is an error.
 
@@ -2918,20 +2861,20 @@ maki.fn.jobforget(id)
 maki.fn.jobwait({job_id}, {timeout_ms?})
 ```
 
-Wait for a job to finish and collect its output. Returns a result
-table with `stdout`, `stderr`, `exit_code`, and `truncated`. The output
-starts from the job's captured tail, which holds what was delivered before
-the wait, and a live job adds every line from then on. `truncated` says
-whether that tail had already lost a line by then (`tail` too small or 0,
-or the stream redirected away). It doesn't count lines cut by
-`max_line_bytes`: those still arrive, ending in `...`.
+Wait for a job to exit and collect its output. The job's callbacks keep
+firing during the wait, so you can stream output into a buffer.
 
-While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
-callbacks fire as events arrive (like Neovim), so you can stream
-output into a buffer while parked here. An already-exited
-session-owned job answers from its snapshot and fires no callbacks.
-Task and plugin jobs leave the store on exit, so waiting after that
-answers nil plus an error.
+On timeout the job keeps running. Wait again, or end it with `jobstop`. If
+the job reads stdin from a pipe, call `chanclose` before you wait.
+
+Call it right after `jobstart` to get the whole output. Later, the lines
+from before the wait come from the job's `tail`, 20 per stream by default.
+`truncated` is true when some of those were already lost, or when a stream
+went to a file or was discarded.
+
+A `"task"` or `"plugin"` job is forgotten once its exit is delivered, and
+waiting on it then returns an error. An exited session job still answers,
+with the tail only.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -3091,20 +3034,20 @@ end
 maki.fn.chansend({job_id}, {data})
 ```
 
-Write {data} to job {job_id}'s stdin. Start the job with `stdin = "pipe"`.
-Unlike `vim.fn.chansend`, an error returns nil and a message instead of 0.
-List items use newline separators. A newline inside an item becomes NUL.
-The final item has no newline suffix.
+Write {data} to the stdin of a job started with `stdin = "pipe"`. Call
+`chanclose` after the last write, or a command that reads until end of
+input never exits.
 
-Each call is written whole, so two calls never mix. `chansend` never
-yields: data the job has not read yet waits in a queue. Once about 16 MiB
-waits, the queue is full, and `chansend` returns nil and an error and
-queues nothing. Send it again after the job reads.
+A string is written as is, so add the newline yourself. A list is joined
+with newlines, with none after the last item. As in Neovim, a newline
+inside an item becomes NUL.
 
-You can call it in a `maki.async.on_cancel` hook. Give the job a `plugin`
-or `session` scope for that, because a task job is killed with its task.
+The call never waits. Data queues until the job reads it. When about
+16 MiB is waiting, `chansend` queues nothing and returns nil and an error,
+so send the same data again later. Neovim returns 0 on errors.
 
-The job's output still arrives as lines, also when you send raw bytes.
+To write from a `maki.async.on_cancel` hook, give the job a `"plugin"` or
+session scope. A `"task"` job is killed together with its task.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -3114,7 +3057,7 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{data}` (`string|integer|table`) Text to write, a number, or a list of
   strings and numbers.
 
-**Returns:** (`integer?`, `string?`) Bytes accepted, or nil and an error.
+**Returns:** (`integer?`, `string?`) Bytes queued, or nil and an error.
 
 **Example:**
 
@@ -3133,21 +3076,18 @@ maki.fn.jobwait(id)
 maki.fn.chanclose({job_id}, {stream})
 ```
 
-Close job {job_id}'s stdin, so the job reads end of file once it has read
-what `chansend` queued. Like `vim.fn.chanclose`, but only for the
-`"stdin"` stream: without a stream, Neovim closes every stream, while this
-closes stdin. The {stream} argument is kept, so a call written for Neovim
-works unchanged. A later `chansend` answers the no-pipe error.
+Close a job's stdin. The job reads end of input once it has read
+everything `chansend` queued, and a later `chansend` returns an error.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{job_id}` (`integer`) Job id returned by `jobstart`.
-- `{stream}` (`string?`) `"stdin"`, which is also the default. Any other
-  stream throws.
+- `{stream}` (`string?`) Only `"stdin"`, which is also the default. Any other
+  stream throws. In Neovim, leaving it out closes every stream of the job.
 
-**Returns:** (`integer?`, `string?`) `1`, as Neovim returns, or nil and an error.
+**Returns:** (`integer?`, `string?`) `1`, or nil and an error.
 
 **Example:**
 
@@ -4499,9 +4439,9 @@ Terminals report some keys differently, so maki picks one form:
   `<S-Space>` is `<Space>`. With alt the prefix stays: `<M-S-1>`.
 - Shift+Tab is always `<S-Tab>`, with or without the kitty keyboard
   protocol.
-- Without that protocol, some terminals send the same byte for
-  Backspace and Ctrl+H. Maki reads it as `<BS>`, unless a `<C-h>`
-  binding is active. On those terminals Backspace runs that binding too.
+- Without that protocol, some terminals send the same byte for Backspace
+  and Ctrl+H, and maki reads it as `<BS>`. While a `<C-h>` binding is
+  active on such a terminal, Backspace runs the binding too.
 
 Key strings in a plugin and every module it `require`s are checked at
 load. Each invalid one is logged with its file and line, and the status
@@ -5437,11 +5377,11 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   `{ body_field = "prompt_cache_key" }`, or both. A
   listed header replaces one the credentials set. The `google`
   codec refuses it.
-- `replay_reasoning` (`boolean`) Sends past assistant reasoning back as
-  `reasoning` input items, so a follow-up keeps what the model
-  worked out earlier. Only `codec = "openai-responses"` accepts
-  it. Set it when the provider takes reasoning back, plaintext or
-  encrypted. Defaults to `false`.
+- `replay_reasoning` (`boolean`) Sends the model's past reasoning back with
+  each request, so a follow-up keeps what it worked out earlier.
+  Set it when the provider accepts `reasoning` input items,
+  plaintext or encrypted. Only with `codec = "openai-responses"`.
+  Defaults to `false`.
 - `models` (`table`) Static model rows, read once at registration. They
   describe models and add to the runtime list. See
   [model rows](/docs/providers/#model-rows).
@@ -8624,15 +8564,16 @@ local win = maki.ui.open_win(buf, {
 maki.ui.set_status_hint({spans}, {opts?})
 ```
 
-Shows your plugin's key hints in the status bar. Other plugins' hints are
-not affected. By default the hints show in every tab, even when set from a
-tool call. With `opts.session` they show only in that session's tab,
-replacing your every-tab hints there, and are cleared when the session
-leaves the tab.
+Shows your plugin's key hints in the status bar, next to those of other
+plugins. A new call replaces the hints you set before.
+
+The hints show in every tab, even when set from a tool call. For one tab,
+pass `opts.session`. Those replace your every-tab hints there, and are
+cleared when the session leaves the tab.
 
 **Parameters:**
 
-- `{spans}` (`table|nil`) Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints if `opts.session` is not set.
+- `{spans}` (`table|nil`) Sequence of {key, label} pairs, e.g. `{{"q", "quit"}, {"j", "down"}}`. nil clears your hints for `opts.session`, or all your hints when it is not set.
 - `{opts?}` (`table?`) `session` (string): id of the session whose tab shows the hints, e.g. `ev.data.session_id` or `ctx:session_id()`. Default: every tab.
 
 **Example:**
