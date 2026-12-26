@@ -18,6 +18,8 @@
 //! A write that failed is tried again on a timer that slows down, until it
 //! lands or the writer shuts down and names the session.
 //!
+//! Only one writer of a process writes at a time, see [`Pen`].
+//!
 //! Other state files have no session to coalesce under, so they ride the
 //! wake itself as one-off jobs and land in the order they were queued.
 //!
@@ -43,8 +45,7 @@ use maki_storage::sessions::{
 };
 use maki_storage::{StateDir, StorageError, blocking};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::time::{self, timeout};
 use tracing::warn;
 
@@ -66,6 +67,11 @@ const MAX_REST: Duration = Duration::from_secs(30);
 /// up to [`MAX_RETRY_DELAY`].
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// A writer holds it from before its first write until after its last. A `/reload` does
+/// not wait for a disk that hangs, so it starts a writer while the last one still has
+/// work. Without a pen for both, that older work could land on top of what is new.
+pub type Pen = Arc<AsyncMutex<()>>;
 
 type SharedQueue = Arc<Mutex<Queue>>;
 
@@ -118,6 +124,8 @@ enum Wake {
     /// The same, and what failed is tried again. With whom to tell, once it is
     /// done, which sessions it still owes.
     Flush(oneshot::Sender<Vec<MakiId>>),
+    /// The same for the last time, whoever still holds the writer.
+    Stop(oneshot::Sender<Vec<MakiId>>),
     /// Something may go once the disk had its rest.
     Offer,
     Run(Job),
@@ -178,22 +186,27 @@ struct Delete {
     replaced: Option<Save>,
 }
 
+/// One let go without [`Self::shutdown`] still drains what was queued, as long as the
+/// runtime lives.
 pub struct StorageWriter {
     queue: SharedQueue,
     wake: UnboundedSender<Wake>,
-    /// Not aborted on drop: a writer let go without [`Self::shutdown`] still
-    /// drains what was queued, as long as the runtime lives.
-    task: JoinHandle<Vec<MakiId>>,
 }
 
 impl StorageWriter {
     /// Spawns the writer task, so it needs a runtime.
     pub fn new(dir: StateDir, warn_tx: UnboundedSender<String>) -> Self {
+        Self::with_pen(Pen::default(), dir, warn_tx)
+    }
+
+    /// [`Self::new`] for one that takes over from another, under the pen of both.
+    pub fn with_pen(pen: Pen, dir: StateDir, warn_tx: UnboundedSender<String>) -> Self {
         let queue: SharedQueue = Arc::default();
         let writer_queue = Arc::clone(&queue);
         let (wake, mut wake_rx) = unbounded_channel::<Wake>();
 
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
+            let _pen = pen.lock_owned().await;
             let mut writer = Writer {
                 dir,
                 warn_tx,
@@ -205,13 +218,13 @@ impl StorageWriter {
             };
             // When what was offered may go, once the disk had its rest.
             let mut offered: Option<time::Instant> = None;
-            loop {
+            let told = loop {
                 let due = offered.into_iter().chain(writer.retry_at).min();
                 let wake = tokio::select! {
                     biased;
                     wake = wake_rx.recv() => match wake {
                         Some(wake) => wake,
-                        None => break,
+                        None => break None,
                     },
                     () = until(due) => Wake::Write,
                 };
@@ -227,6 +240,7 @@ impl StorageWriter {
                     }
                     Wake::Offer | Wake::Write => None,
                     Wake::Flush(told) => Some(told),
+                    Wake::Stop(told) => break Some(told),
                 };
                 let is_due = |at| at <= time::Instant::now();
                 let retries = told.is_some() || writer.retry_at.is_some_and(is_due);
@@ -235,16 +249,14 @@ impl StorageWriter {
                 if let Some(told) = told {
                     let _ = told.send(writer.failing.iter().copied().collect());
                 }
+            };
+            let writer = writer.flushed(&writer_queue, true).await;
+            if let Some(told) = told {
+                let _ = told.send(writer.failing.into_iter().collect());
             }
-            writer
-                .flushed(&writer_queue, true)
-                .await
-                .failing
-                .into_iter()
-                .collect()
         });
 
-        Self { queue, wake, task }
+        Self { queue, wake }
     }
 
     /// Writes the session at once.
@@ -372,21 +384,24 @@ impl StorageWriter {
     }
 
     /// Returns the sessions whose last write never reached disk. The caller
-    /// reports them, since the screen is still up here.
+    /// reports them, since the screen is still up here. A writer that is not done by
+    /// `limit` goes on until it is, and the next one waits for it, see [`Pen`].
     #[must_use]
-    pub async fn shutdown(self, limit: Duration) -> Vec<MakiId> {
-        drop(self.wake);
-        match timeout(limit, self.task).await {
+    pub async fn shutdown(&self, limit: Duration) -> Vec<MakiId> {
+        let (done, drained) = oneshot::channel();
+        // Fails without a writer task, and then so does the wait.
+        let _ = self.wake.send(Wake::Stop(done));
+        match timeout(limit, drained).await {
             Ok(Ok(failing)) => failing,
             // The rest of the shutdown still has to run, so a writer that died
             // or hangs is no failure of it. What it left behind is named.
-            Ok(Err(error)) => {
-                warn!(%error, "storage writer stopped before it drained");
-                lock(&self.queue).owed()
+            Ok(Err(_)) => {
+                warn!("storage writer stopped before it drained");
+                self.owed()
             }
             Err(_) => {
                 warn!("storage writer did not drain within {limit:?}");
-                lock(&self.queue).owed()
+                self.owed()
             }
         }
     }
@@ -685,9 +700,9 @@ mod tests {
     use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::runtime::Runtime;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
-    use tokio::task::yield_now;
 
     use super::*;
 
@@ -721,6 +736,7 @@ mod tests {
     const OWED: &str = "a flush must name the sessions it still owes";
     const STILL_HELD: &str = "the write was not held up";
     const NAMED_ONCE: &str = "a session that ends unsaved is named once, whoever ends with it";
+    const NEWEST: &str = "what a writer still has to do goes ahead of the next one's";
     const NOT_DUE: &str = "a failed save waits for its turn, or for something new";
     const BOTH_ANSWERED: &str = "each caller of a delete must hear how it went";
     const SAVE_LOST: &str = "only a delete that went through may drop a save";
@@ -819,13 +835,21 @@ mod tests {
     /// The disk is at a write until the sender drops. Returns whose it is too.
     async fn hold(writer: &StorageWriter, dir: &StateDir) -> (MakiId, std_mpsc::Sender<()>) {
         let (session, claim) = with_a_message(dir);
-        let id = session.id;
+        (session.id, hold_at(writer, session, claim).await)
+    }
+
+    /// The same at the write of this session.
+    async fn hold_at(
+        writer: &StorageWriter,
+        session: Arc<StoredSession>,
+        claim: SessionClaim,
+    ) -> std_mpsc::Sender<()> {
         let (release, held) = std_mpsc::channel::<()>();
         let (began, begun) = oneshot::channel();
-        lock(&HELD).insert(id, (began, held));
+        lock(&HELD).insert(session.id, (began, held));
         writer.send(session, claim);
         begun.await.expect(STILL_HELD);
-        (id, release)
+        release
     }
 
     fn sorted(mut ids: Vec<MakiId>) -> Vec<MakiId> {
@@ -977,6 +1001,75 @@ mod tests {
             sorted(vec![held, id]),
             "{REPORTED_UNSAVED}"
         );
+    }
+
+    /// What a writer has yet to do as its disk hangs.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Left {
+        /// It hangs at this one.
+        Begun,
+        Save,
+        /// A save, and what only the archive gets.
+        Cut,
+        Delete,
+    }
+
+    /// A `/reload` gives up on a disk that hangs and goes on from memory, so all the last
+    /// writer has left is older than what the next one gets. It still has to land, or the
+    /// archive would miss what a cut dropped.
+    #[test_case(Left::Begun ; "a_save_it_is_at")]
+    #[test_case(Left::Save ; "a_save")]
+    #[test_case(Left::Cut ; "a_cut")]
+    #[test_case(Left::Delete ; "a_delete")]
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_never_writes_over_the_next_one(left: Left) {
+        let (_tmp, dir) = state_dir();
+        let pen = Pen::default();
+        let writer = || StorageWriter::with_pen(pen.clone(), dir.clone(), unbounded_channel().0);
+        // The clock stands still while a write is under way in its own runtime.
+        let elsewhere = Runtime::new().unwrap();
+        let last = {
+            let _there = elsewhere.enter();
+            writer()
+        };
+        let (session, claim) = with_a_message(&dir);
+        let mut session = StoredSession::clone(&session);
+        let snapshot = Arc::new(session.clone());
+        let release = match left {
+            Left::Begun => hold_at(&last, snapshot, claim.clone()).await,
+            Left::Save | Left::Cut | Left::Delete => {
+                let (_, release) = hold(&last, &dir).await;
+                last.send(snapshot, claim.clone());
+                release
+            }
+        };
+        if left == Left::Cut {
+            session.replace_messages(vec![user_message(1)]);
+            last.send(Arc::new(session.clone()), claim.clone());
+        }
+        if left == Left::Delete {
+            last.delete(session.id, Some(claim.clone()), |_| {});
+        }
+        assert!(!last.shutdown(Duration::ZERO).await.is_empty());
+
+        let next = writer();
+        session.push_message(Message::user(RESUMED_MSG.into()));
+        next.send(Arc::new(session.clone()), claim);
+        let early = timeout(DRAIN_TIMEOUT, next.flush()).await;
+        drop(release);
+        last.wake.closed().await;
+        assert!(next.flush().await.is_empty(), "{OWED}");
+
+        let stored = StoredSession::load(session.id, &dir).unwrap();
+        assert_eq!(message_texts(&stored), message_texts(&session), "{NEWEST}");
+        assert!(early.is_err(), "{NEWEST}");
+        let windows = StoredSession::archive_windows(session.id, &dir);
+        assert_eq!(
+            windows.len(),
+            usize::from(left == Left::Cut),
+            "{NOT_ARCHIVED}"
+        );
+        elsewhere.shutdown_background();
     }
 
     /// Each session is named once, by its own owner while the host goes on and
@@ -1152,9 +1245,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
         writer.delete(MakiId::generate(), None, |_| panic!("{JOB_PANIC}"));
-        while !writer.task.is_finished() {
-            yield_now().await;
-        }
+        writer.wake.closed().await;
         let (session, claim) = with_a_message(&dir);
         let id = session.id;
         writer.send(session, claim);

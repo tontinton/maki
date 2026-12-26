@@ -87,7 +87,7 @@ use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, Claimed, OpenSession};
 
-use crate::storage_writer::{self, StorageWriter};
+use crate::storage_writer::{self, Pen, StorageWriter};
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
 use crate::terminal_image;
 
@@ -139,6 +139,8 @@ pub struct EventLoopParams {
     /// Shown in a popup that stays up until dismissed, not a flash.
     pub startup_alert: Option<String>,
     pub storage: StateDir,
+    /// The same for every generation of the process.
+    pub pen: Pen,
     pub ui_config: UiConfig,
     /// What the config asks a new session to run with.
     pub session_defaults: SessionDefaults,
@@ -1017,6 +1019,7 @@ impl<'t> EventLoop<'t> {
             startup_notice,
             startup_alert,
             storage,
+            pen,
             ui_config,
             session_defaults,
             input_history_size,
@@ -1058,7 +1061,8 @@ impl<'t> EventLoop<'t> {
 
         let model_policy = Arc::clone(host.model_policy());
         let bg = spawn_model_fetch(Arc::clone(&host));
-        let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
+        let writer = StorageWriter::with_pen(pen, storage.clone(), bg.warn_tx.clone());
+        let storage_writer = Arc::new(writer);
         host.save_through(&storage_writer);
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
@@ -2789,14 +2793,8 @@ impl<'t> EventLoop<'t> {
         {
             warn!("stored session writes did not finish within {AGENT_SHUTDOWN_TIMEOUT:?}");
         }
-        let unsaved = match Arc::try_unwrap(self.ctx.storage_writer) {
-            Ok(writer) => writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await,
-            Err(writer) => {
-                warn!("storage writer has outstanding references, flushing it instead");
-                let flushed = timeout(AGENT_SHUTDOWN_TIMEOUT, writer.flush()).await;
-                flushed.unwrap_or_else(|_| writer.owed())
-            }
-        };
+        let writer = &self.ctx.storage_writer;
+        let unsaved = writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await;
         let storage_drain_ms = lap();
         info!(
             session_end_ms,

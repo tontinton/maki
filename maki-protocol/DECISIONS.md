@@ -1878,6 +1878,12 @@ a tab.
   turns alone, since only a driver knows what went with them, and then the turns after the cut are
   missing too. A permission ask waits at most 2 s for the file it is about, and says so if it
   could not read it. A relative path is one under the folder of the process, as for tools.
+- **A disk that hangs through a `/reload`** keeps the writer of the last generation busy, and
+  nobody can call off a write that began. So the writers of a TUI process share a `Pen`, and the
+  next one touches no file until the last one is done. A number in the claim that makes older
+  writes void would lose the turns that only a queued snapshot from before a cut still has. A
+  headless host needs no pen, since an owed write holds the claim, and nobody opens the session
+  before it landed. Where the filesystem has no locks, nothing protects that one.
 - **A compaction, a rewind and a fork** store no more than something still reaches: a call
   of the transcript, one of a kept subagent, or work that still runs. A subagent is reached
   through the call it ran under, stored as `parent_call`. A rewind and a fork also keep the

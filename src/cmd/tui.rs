@@ -12,6 +12,7 @@ use color_eyre::eyre::bail;
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::mcp;
 use maki_agent::permissions::PermissionManager;
+use maki_server::persist::Pen;
 use maki_server::{AttachedStack, AttachingHost, HostParams};
 use maki_ui::{OpenSession, RunOutcome};
 
@@ -148,6 +149,7 @@ async fn run_ui(
     )];
     let mut focused = 0;
     let mut handed_over = Vec::new();
+    let pen = Pen::default();
     let mut initial_prompt = read_initial_prompt(launch.cli.initial_prompt.take())?;
 
     loop {
@@ -205,6 +207,7 @@ async fn run_ui(
                     .flatten()
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
                 storage: launch.storage.clone(),
+                pen: Pen::clone(&pen),
                 ui_config: stack.config.ui.clone(),
                 session_defaults: stack.config.session_defaults,
                 input_history_size: stack.config.storage.input_history_size,
