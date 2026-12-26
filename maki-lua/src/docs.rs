@@ -76,6 +76,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::image::DOCS,
         &api::image::IMAGE_DOCS,
         &api::interpreter::DOCS,
+        &api::interpreter::SESSION_DOCS,
         &api::json::DOCS,
         &api::json::VALIDATOR_DOCS,
         &api::keymap::DOCS,

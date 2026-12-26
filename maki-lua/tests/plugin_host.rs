@@ -7093,6 +7093,50 @@ fn interpreter_on_output_streams_lines() {
     assert_eq!(out, "a|b;stdout=a\nb");
 }
 
+/// The first run stays in its tool call until the second has asked for the
+/// session.
+#[test]
+fn interpreter_session_keeps_globals_and_queues_a_second_run() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "interp_session",
+            description = "test",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local lines, second_asked = {{}}, false
+                local opts = {{
+                    session = maki.interpreter.session({{ max_memory_mb = 50 }}),
+                    timeout = 10,
+                    on_output = function(line) table.insert(lines, line) end,
+                    tools = {{
+                        hold = function()
+                            while not second_asked do maki.async.sleep(0) end
+                            return ""
+                        end,
+                    }},
+                }}
+                maki.async.gather({{
+                    function()
+                        maki.interpreter.run("kept = 41\nawait hold()\nkept += 1\nprint('first')", opts)
+                    end,
+                    function()
+                        second_asked = true
+                        local _, err = maki.interpreter.run("print(kept)", opts)
+                        table.insert(lines, err)
+                    end,
+                }})
+                return table.concat(lines, "|")
+            end
+        }})"#,
+    );
+    host.load_source("interp_session_plugin", &src).unwrap();
+    let out = exec_tool(&reg, "interp_session", serde_json::json!({})).unwrap();
+    assert_eq!(out, "first|42");
+}
+
 const SESSION_CLOSED_ERR: &str = "session closed";
 
 fn interp_tool_plugin(name: &str, python: &str, tools_lua: &str) -> String {

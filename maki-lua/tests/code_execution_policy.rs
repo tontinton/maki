@@ -8,15 +8,19 @@ use maki_lua::test_support::wait_next;
 use std::collections::HashMap;
 use std::iter;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::{sleep, timeout};
 
-use maki_agent::AgentMode;
+use maki_agent::cancel::CancelToken;
 use maki_agent::mcp::test_support::stub_session;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{
-    DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry, local_tool,
+    DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolLive, ToolRegistry, local_tool,
 };
+use maki_agent::{AgentMode, SharedBuf};
 use maki_config::{PluginFileConfig, PluginsConfig};
 use maki_lua::PluginHost;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
@@ -48,6 +52,22 @@ const HYPHEN_ALIAS: &str = "srv__get_docs";
 /// call reached MCP instead of dying at name lookup.
 const MCP_REACHED_ERR: &str = "unknown MCP tool";
 const NAME_ERROR: &str = "NameError";
+const LOST_GLOBALS_HINT_SUBSTR: &str = "started with an empty sandbox";
+const MEMORY_HINT_SUBSTR: &str = "the sandbox was emptied";
+const OVER_LIMIT_ALLOC: &str = "big = [0] * 10_000_000";
+/// About 30 MB, past the share of the default 50 MB limit that warns.
+const OVER_WARN_SHARE_ALLOC: &str = "big = [0] * 2_000_000";
+const KEPT_NOTE_SUBSTR: &str = "MB of the 50 MB memory limit";
+/// Split in the script, so only its output holds the whole marker.
+const LOOP_MARKER: &str = "looping";
+const BUSY_LOOP: &str = "kept = 41\nprint('loop' + 'ing')\nwhile True: pass";
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SHOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const WAITING_FOR_SCRIPT: &str = "Waiting for another script to finish";
+const KEEPS_GLOBALS_LINE: &str = "- Globals persist between runs";
+const FRESH_SANDBOX_LINE: &str = "- Fresh sandbox each run";
+const AGENT_SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
+const SUBAGENT_TASK: &str = "sub-1";
 const CODE_EXECUTION: &str = "code_execution";
 const TOOLS_MCP_PROBE: &str = "tools_mcp_probe";
 /// Stands in for an ACP client tool: dispatched from the context, not the
@@ -511,6 +531,187 @@ fn an_error_quoted_in_a_longer_message_gets_no_hint(code: &str) {
 fn a_missing_attribute_that_is_no_method_value_gets_no_method_hint(code: &str) {
     let err = run_code(code).expect_err("the script raises");
     assert!(!err.contains(METHOD_VALUE_HINT_SUBSTR), "got: {err}");
+}
+
+fn in_session(ctx: &mut ToolContext) {
+    ctx.session_id = Some(AGENT_SESSION.parse().expect("a session id"));
+}
+
+fn as_subagent(ctx: &mut ToolContext) {
+    in_session(ctx);
+    ctx.task_id = Some(Arc::from(SUBAGENT_TASK));
+}
+
+/// Runs `first` as the main agent of a session, then `second` in a context
+/// of the caller's shape.
+fn run_after(
+    first: &str,
+    second: &str,
+    shape: impl FnOnce(&mut ToolContext),
+) -> Result<String, String> {
+    let (reg, _host) = setup();
+    let _ = exec_code(&reg, &shaped_ctx(&reg, in_session), first);
+    exec_code(&reg, &shaped_ctx(&reg, shape), second)
+}
+
+#[test]
+fn globals_persist_between_runs_of_one_agent() {
+    let out = run_after("kept = 41", "print(kept + 1)", in_session).expect("kept must be there");
+    assert_eq!(out, "42");
+}
+
+#[test_case::test_case(as_subagent ; "a_subagent")]
+#[test_case::test_case(|_| {} ; "a_run_outside_a_session")]
+fn only_the_main_agent_of_a_session_sees_its_globals(shape: fn(&mut ToolContext)) {
+    let err = run_after("kept = 41", "print(kept)", shape).expect_err("kept must be unknown");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+}
+
+#[test]
+fn a_subagent_keeps_no_globals() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, as_subagent);
+    exec_code(&reg, &ctx, "kept = 41").expect("the first run succeeds");
+    let err = exec_code(&reg, &ctx, "print(kept)").expect_err("kept must be gone");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+}
+
+#[test]
+fn a_new_sandbox_explains_a_missing_name() {
+    let (reg, _host) = setup();
+    let err = exec_code(&reg, &shaped_ctx(&reg, in_session), "print(kept)")
+        .expect_err("kept was never set");
+    assert!(err.contains(LOST_GLOBALS_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case(ToolAudience::MAIN, KEEPS_GLOBALS_LINE ; "main_agent")]
+#[test_case::test_case(ToolAudience::GENERAL_SUB, FRESH_SANDBOX_LINE ; "subagent")]
+fn describe_says_whether_globals_persist(audience: ToolAudience, line: &str) {
+    let (reg, _host) = setup();
+    let desc = describe(&reg, &ToolFilter::All, audience, false);
+    assert!(desc.contains(line), "got: {desc}");
+    assert!(!desc.contains("%s"), "got: {desc}");
+}
+
+#[test]
+fn a_typo_in_a_sandbox_with_globals_gets_no_lost_globals_hint() {
+    let err = run_after("kept = 41", "print(kpet)", in_session).expect_err("typo must raise");
+    assert!(err.contains(NAME_ERROR), "got: {err}");
+    assert!(!err.contains(LOST_GLOBALS_HINT_SUBSTR), "got: {err}");
+}
+
+#[test_case::test_case(OVER_WARN_SHARE_ALLOC, true ; "past_the_share_a_copy_needs")]
+#[test_case::test_case("small = [0] * 1000", false ; "with_room_to_spare")]
+fn a_run_says_when_the_globals_fill_the_sandbox(code: &str, noted: bool) {
+    let out = run_after("kept = 41", code, in_session).expect("the run fits");
+    assert_eq!(out.contains(KEPT_NOTE_SUBSTR), noted, "got: {out}");
+}
+
+#[test]
+fn parallel_runs_of_the_main_agent_all_keep_their_globals() {
+    let (reg, _host) = setup();
+    let ctx = shaped_ctx(&reg, in_session);
+    exec_code(&reg, &ctx, "seen = []").expect("the first run succeeds");
+
+    let code = "before = len(seen)\nawait interp_echo(msg='hi')\nseen.append(before)";
+    let run = || parse_code(&reg, code).execute(&ctx);
+    let (a, b) = runtime().block_on(async { tokio::join!(run(), run()) });
+    a.output.expect("one run succeeds");
+    b.output.expect("the other run succeeds");
+
+    let out = exec_code(&reg, &ctx, "print(seen)").expect("seen must be there");
+    assert_eq!(out, "[0, 1]");
+}
+
+/// The loop calls no tool, so the cancel cannot reach it and it holds the
+/// sandbox until its timeout.
+#[test]
+fn a_run_after_a_cancelled_busy_loop_starts_in_a_new_sandbox() {
+    let (reg, _host) = setup();
+    let (trigger, cancel) = CancelToken::new();
+    let (live_tx, live_rx) = unbounded_channel();
+    let looping = shaped_ctx(&reg, |ctx| {
+        in_session(ctx);
+        ctx.cancel = cancel;
+        ctx.live_sink = Some(live_tx);
+    });
+    let run = parse_code(&reg, BUSY_LOOP);
+    let cancel_once_looping = async {
+        wait_until_shown(live_rx, LOOP_MARKER).await;
+        trigger.cancel();
+    };
+    runtime().block_on(async { tokio::join!(run.execute(&looping), cancel_once_looping) });
+
+    let err = exec_code(&reg, &shaped_ctx(&reg, in_session), "print(kept)")
+        .expect_err("the new sandbox has no globals");
+    assert!(err.contains(LOST_GLOBALS_HINT_SUBSTR), "got: {err}");
+}
+
+/// The first script holds the sandbox in a tool call until the second one
+/// shows that it waits.
+#[test]
+fn a_run_behind_another_script_shows_that_it_waits() {
+    let (reg, _host) = setup();
+    let (holding, shown) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let tool = local_tool(ToolAudience::MAIN | ToolAudience::INTERPRETER, {
+        let (holding, shown) = (Arc::clone(&holding), Arc::clone(&shown));
+        move |_, _| {
+            let (holding, shown) = (Arc::clone(&holding), Arc::clone(&shown));
+            Box::pin(async move {
+                holding.notify_one();
+                shown.notified().await;
+                Ok(CLIENT_TOOL_OUT.to_owned())
+            })
+        }
+    });
+    let first = shaped_ctx(&reg, |ctx| {
+        in_session(ctx);
+        ctx.local_tools = Arc::new(HashMap::from([(CLIENT_TOOL.to_owned(), tool)]));
+    });
+    let (live_tx, live_rx) = unbounded_channel();
+    let second = shaped_ctx(&reg, |ctx| {
+        in_session(ctx);
+        ctx.live_sink = Some(live_tx);
+    });
+    let code = format!("kept = 41\nawait {CLIENT_TOOL}()");
+    let release_once_shown = async {
+        wait_until_shown(live_rx, WAITING_FOR_SCRIPT).await;
+        shown.notify_one();
+    };
+    let queued = async {
+        holding.notified().await;
+        tokio::join!(
+            parse_code(&reg, "print(kept)").execute(&second),
+            release_once_shown
+        )
+        .0
+    };
+    let (_, queued) =
+        runtime().block_on(async { tokio::join!(parse_code(&reg, &code).execute(&first), queued) });
+    let out = queued.output.expect("the queued run succeeds");
+    assert_eq!(out.as_text(), "41");
+}
+
+async fn wait_until_shown(mut live: UnboundedReceiver<ToolLive>, text: &str) {
+    let mut bufs: Vec<Arc<SharedBuf>> = Vec::new();
+    timeout(SHOWN_TIMEOUT, async {
+        while !bufs.iter().any(|buf| buf.take().text().contains(text)) {
+            while let Ok(event) = live.try_recv() {
+                if let ToolLive::Buf(buf) = event {
+                    bufs.push(buf);
+                }
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never showed {text:?}"));
+}
+
+#[test]
+fn running_out_of_memory_says_the_globals_are_gone() {
+    let err = run_after("kept = 41", OVER_LIMIT_ALLOC, in_session).expect_err("must not fit");
+    assert!(err.contains(MEMORY_HINT_SUBSTR), "got: {err}");
 }
 
 #[test]
