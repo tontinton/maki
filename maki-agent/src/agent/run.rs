@@ -713,11 +713,10 @@ impl<'h> Agent<'h> {
         }
         // After a cut-off answer the request continues it, and an update
         // there would get a reply instead. The next request tells it.
-        let continues_answer = self
-            .history
-            .as_slice()
-            .last()
-            .is_some_and(|m| matches!(m.role, Role::Assistant) || is_continue_prompt(m));
+        let continues_answer =
+            self.history.as_slice().last().is_some_and(|m| {
+                matches!(m.role, Role::Assistant) || is_synthetic(m, CONTINUE_PROMPT)
+            });
         if !continues_answer {
             self.tell_changes();
         }
@@ -1400,11 +1399,14 @@ impl<'h> Agent<'h> {
     }
 }
 
-/// True for the message that asks the model to go on with a cut answer, so
-/// the replies on both sides of it are one answer.
-pub fn is_continue_prompt(message: &Message) -> bool {
-    message.display_text.as_deref() == Some("")
-        && message.first_text_content() == Some(CONTINUE_PROMPT)
+/// True for the message that asks the model to go on after a reply was cut or
+/// came back empty, so the replies on both sides of it are one answer.
+pub fn asks_to_go_on(message: &Message) -> bool {
+    is_synthetic(message, CONTINUE_PROMPT) || is_synthetic(message, NUDGE_PROMPT)
+}
+
+fn is_synthetic(message: &Message, text: &str) -> bool {
+    message.display_text.as_deref() == Some("") && message.first_text_content() == Some(text)
 }
 
 fn no_frame() -> AgentError {
