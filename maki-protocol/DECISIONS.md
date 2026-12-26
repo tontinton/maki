@@ -1158,6 +1158,13 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   worker never runs a prompt under a trust `maki trust remove` took back. The worker
   saves and ends its sessions, their streams end without `SessionEnded`, and each
   session resumes in a new worker on its next open or subscribe.
+- **A listing says `Running` from the ack on.** `SessionSummary::state` also counts what the fold does
+  not show yet: a prompt that was handed over and whose run has yet to open, one that waits for a
+  rewind, and a rewind on its way. Else a drain could end the daemon between the ack of a prompt and
+  its run, and the prompt would be lost.
+- **Settings across workers.** A host reads mode, model, `yolo`, `fast` and `workflow` of a session back
+  from no file at a `Resume`. So the daemon keeps what the clients set, and the new worker opens the
+  session with it (decision 38).
 - **Queues across a trust change.** An answer that moved the trust holds every queue
   of the worker for good, so nothing runs under the trust being replaced. A host saves
   no queue, so before letting the worker go the daemon waits for the commands already
@@ -2009,9 +2016,11 @@ session is the wrong machine.
 **Consequences.**
 - **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
   cancel and `ReadQuota`, that of a TUI too. The `!` and the `/usage` of the TUI itself do not use
-  them yet. No host does `Reload` yet, and refuses it as `Unsupported` under its key. The keys
-  are the wire `type`s and `cancel_shell`. `shell` and `reload` were never served before their
-  fields came, so `hide_from_model` and `force` need no keys of their own.
+  them yet. Only the daemon does `Reload`. A worker and any other host refuse it as `Unsupported`
+  under its key, since a process cannot replace itself. The daemon adds the key to what its workers
+  say of themselves. Every host but that of a TUI sends the text of a plan. The keys are the wire
+  `type`s and `cancel_shell`. `shell` and `reload` were never served before their fields came, so
+  `hide_from_model` and `force` need no keys of their own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
   session that reads maki's events, also one that attaches later. Both say more than the session
   does: what the account spent everywhere, and which commands and paths the user allowed. But
@@ -2039,7 +2048,7 @@ session is the wrong machine.
   Esc should has to name it. It ends by itself after 300 s. What a command left running in the
   background with its output closed lives on, as after a `bash` call.
 - **`!` is work.** While one runs `SessionView::state` is never `Idle`, so a drain of the daemon
-  waits for it. A `Reload` without `force` has to count it as it counts a run. After `EndInput` the
+  waits for it. A `Reload` without `force` counts it as it counts a run. After `EndInput` the
   session ends only once it did, and takes no new one. It holds no wake and no prompt back.
 - **When the model hears of `!`.** With the next prompt of the root that a run reads, also one that
   joins a run on its way, ahead of the oldest message of it. A woken run leaves it, and so does a
@@ -2101,8 +2110,55 @@ session is the wrong machine.
   without `force` the host refuses with `still_running` while any of them has a run or background
   work, the sender's included, and `message` says how many. The client asks its user and sends it
   again with `force`.
+- **What a reload counts.** Runs, also one that waits for an answer, prompts and rewinds that were
+  acked and wait for their turn, `!`, calls that moved to the background, those of subagents too, and
+  subagents that run on or that a plugin keeps open. It is refused in the same way, without a number,
+  while a session of the folder is being opened, while a login runs in its worker and when the worker
+  does not say in time what it runs. A prompt held for the trust ask cuts nothing and goes along. A
+  side question (`Btw`) is cut and not counted, and so is the result of a `!` that the model has yet
+  to hear.
+- **Nothing starts while the daemon looks.** It keeps back all commands of the folder, has every
+  session hold its wakes, asks the worker what it runs, and lets it go only then. A command that came
+  meanwhile goes to the worker that stays, or is refused as after a trust change. A folder that is at
+  work at the first look keeps nobody waiting. The daemon waits for the commands already on their way,
+  but not for one whose ack waits for a plugin or a disk (decision 15), as that may never come.
+- **How it reloads.** As a trust change does (decision 27): the streams end without `SessionEnded`,
+  each session resumes at its next subscribe, and a prompt that was queued runs in the new worker
+  while a client watches. The ack comes once no session can open in the old worker any more. The new
+  one starts at the next use. It reads `init.lua`, plugins, `.env`, commands, MCP servers and
+  credentials anew, on the env the daemon started with (decision 28). A client's own env never goes
+  there. The servers a client brought with its open go back to its session, with the env it gave
+  them. If the new config does not load, the subscribe says why, and the next one tries again. A
+  prompt that was queued is dropped then, so its client has to send it again.
+- **A worker that hangs** goes only by `force`. The daemon gives it 10 seconds to finish the commands on
+  their way, 10 to give up its queues and 40 to end, and then kills it. Until then the streams stay
+  open, so a client waits about a minute for the end of its own. What the worker had queued is lost.
+- **Two reloads at once** are one. Whoever sends it while the worker is on its way out gets the ack,
+  as long as the next one has yet to start. After that the command is refused as any other of the old
+  worker is, and the client subscribes again. The daemon keeps the key of each reload with the
+  session, so one sent again after a lost ack does nothing, also on the new subscription. A daemon
+  that drains refuses it, since no session could come back.
+- **What a session keeps over a reload,** or another change of its worker: its history and title, its
+  mode with the plan file, its model once it answered or a client picked it, and what a client set of
+  `yolo`, `fast`, `workflow` and the thinking level. The rest follows the new config. If that has the
+  model no more, the session goes on with the model of the config, and `Config` says so. Its runs, the
+  output of its `!`, its draft and the text of its plan are gone (decision 35). A worker that died
+  told nobody the path of a plan file it made itself, so the session plans in a new one. Of what a
+  client set, the old worker's last word goes, as two clients may have set it at once. A session that
+  ended and was opened again since keeps nothing of its earlier life.
 - **Plan text** belongs to the path beside it. A `PlanFile` says all three fields each time, and
   another path in `Config` drops the text. Without `content` a client says where the file is.
+- **When the host reads the plan.** As a root run ends and the session is in plan mode, unless the
+  next run starts right behind it. Then the end of that one reads it, as a text read meanwhile may be
+  half written. The read has two seconds and holds nothing up. One session never has two reads at a
+  disk at once, so a disk that hangs costs it one thread. The host says the text only if it
+  changed, and `shown` is `false` then, as nobody saw the new one. A file that is gone, that is no
+  UTF-8 or no plain file, or that the disk does not give in time has no text any more. `SetPlanFile`
+  of the same path keeps it, and a rewind changes nothing, as the file stays as it is. So a client
+  offers the plan at a `PlanFile` with `content` that is not `shown`, up to two seconds after the end
+  of the run. No event says that the text is as it was.
+- **The host of a TUI reads no plan.** Its tab reads the file itself and says when the plan was shown.
+  A host that took that back at each new text would have the next start offer the plan again.
 - **MCP counts** are in `Connected`, as no other state has any. `NeedsAuth` carries no URL, since
   the login runs on the host. A config file that cannot be read has no server to show the error at,
   and a `Notice` at open would reach nobody, as no client is attached yet. So `Mcp` has `error`,

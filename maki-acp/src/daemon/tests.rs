@@ -58,6 +58,8 @@ use crate::router::{ChildIo, RELAYED_ENV, RELAYED_VALUE, Spawner};
 use crate::server::{Service, serve_on};
 use crate::testing::{NO_LATENCY, PIPE_CAPACITY, Pipes, RawPeer, notification, pipe};
 
+mod reload;
+
 const FEED_CAPACITY: usize = 64;
 const CLIENT: &str = "daemon-test";
 const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -530,11 +532,19 @@ async fn answer_subscribe(
     id: &str,
     queue: Vec<QueueItem>,
 ) -> u64 {
+    let told = SessionEvent::Queue { items: queue };
+    answer_subscribe_with(worker, asked, id, told).await
+}
+
+/// Answers a subscribe under `id`, whose catch-up is `told` alone.
+async fn answer_subscribe_with(
+    worker: &mut RawPeer,
+    asked: &Value,
+    id: &str,
+    told: SessionEvent,
+) -> u64 {
     let subscribe: Subscribe = serde_json::from_value(asked[PARAMS].clone()).unwrap();
-    for event in [
-        SessionEvent::Queue { items: queue },
-        SessionEvent::ReplayComplete,
-    ] {
+    for event in [told, SessionEvent::ReplayComplete] {
         let sequenced = Sequenced {
             seq: Seq(CAUGHT_UP),
             origin: None,
@@ -1769,6 +1779,12 @@ async fn a_session_resumed_while_its_worker_lists_is_not_forgotten() {
     // The paused clock moves on, so the resume is later than the listing.
     stays_quiet(&mut worker).await;
     let resuming = async {
+        // Asked by the open, which would start one that ended anew.
+        let still_live = expect(&mut worker, LIST).await;
+        let listed = Listed {
+            sessions: vec![live_as(&session, LiveState::Idle)],
+        };
+        worker.answer(&still_live, to_value(listed)).await;
         let open = expect(&mut worker, OPEN).await;
         answer_open(&mut worker, &open, &session, &canonical).await;
     };

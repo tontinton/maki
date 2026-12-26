@@ -491,10 +491,10 @@ async fn authenticate_mcp(mcp: McpHandle) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::time::Duration;
+    use std::{fs, mem};
 
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use maki_agent::headless::no_prompt_slots;
     use maki_agent::permissions::PermissionCheck;
     use maki_agent::{
@@ -505,8 +505,8 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_protocol::{
         ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq, SessionApi,
-        SessionEvent, SessionView, SubscribeRequest, UiSupport, feature,
+        ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
+        SessionApi, SessionEvent, SessionView, SubscribeRequest, UiSupport, feature,
     };
     use maki_providers::ThinkingConfig;
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
@@ -1117,6 +1117,52 @@ mod tests {
 
         let stored = rig.attached.saved.take().unwrap().session;
         assert_eq!(stored.meta.thinking, Some(StoredThinking::Off));
+    }
+
+    /// The tab reads the file itself. A host that told the text would take back
+    /// that the user was shown the plan.
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_is_told_no_text_of_its_plan() {
+        let rig = rig(vec![Turn::Text(REPLY)]);
+        let path = rig.state.path().join(PLAN);
+        fs::write(&path, REPLY).unwrap();
+        let mode = Mode::Plan {
+            path: Some(path.clone()),
+        };
+        let shown = PlanFile {
+            path: path.clone(),
+            shown: true,
+            content: None,
+        };
+        let input = PromptInput {
+            text: REPLY.into(),
+            images: Vec::new(),
+        };
+        let commands = [
+            Command::Config {
+                change: ConfigChange::Mode { mode },
+            },
+            Command::SetPlanFile {
+                path: Some(path),
+                shown: true,
+            },
+            Command::Prompt { input },
+        ];
+        for (nth, command) in commands.into_iter().enumerate() {
+            rig.send(&format!("k-{nth}"), command).await.unwrap();
+        }
+        let Attached {
+            mut events, feed, ..
+        } = rig.attached;
+        tokio::spawn(pass_on(rig.spoken, feed, None));
+        let mut view = SessionView::default();
+        run_ended(&mut events, &mut view).await;
+        sleep(A_WHILE).await;
+        while let Some(Some(told)) = events.events.next().now_or_never() {
+            view.apply(&told);
+        }
+        assert_eq!(view.plan_file, Some(shown));
+        drop(rig.teardown);
     }
 
     /// The frontend is this process and may plan in any file. Another client

@@ -990,6 +990,15 @@ impl RemoteHost {
         self.shared.link.borrow().hang_up();
     }
 
+    /// For a host that was killed: ends the connection without waiting for the end
+    /// of its output, which a process it left behind may hold open.
+    #[cfg(unix)]
+    pub(crate) fn give_up(&self) {
+        if let Some(conn) = self.shared.link.borrow().connected() {
+            conn.give_up();
+        }
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: &str,

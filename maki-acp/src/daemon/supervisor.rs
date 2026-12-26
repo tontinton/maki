@@ -43,10 +43,15 @@ use tokio::time::{Instant, interval, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
+use self::reload::{served, with_reload};
 use super::VERSION;
 use crate::connection::lock;
+use crate::native::acks_late;
 use crate::remote_host::RemoteHost;
 use crate::router::{SHUTDOWN_GRACE, Spawner, Supervised, agent_name, supervise};
+
+mod reload;
+mod settings;
 
 /// A first start may install plugins before the worker answers.
 const WORKER_START: Duration = Duration::from_secs(120);
@@ -80,8 +85,8 @@ const AMBIGUOUS_LOGIN: &str =
     "more than one project offers this provider, name the folder to sign in from";
 const SHUT_DOWN: &str = "maki serve shut down";
 const WENT_AWAY: &str = "the worker went away as it started";
-const RESTARTING: &str =
-    "the folder's trust changed and its worker is restarting, subscribe again and resend";
+const RESTARTING: &str = "the folder's worker is restarting, subscribe again and resend";
+const TRUST_CHANGED: &str = "the folder's trust changed";
 const NOT_CAUGHT_UP: &str = "the worker went away before the session caught up";
 const QUEUE_KEPT: &str = "the worker did not give up the session's queue in time";
 const UNWATCHED: &str = "no client watches the session, dropping what its last worker queued";
@@ -122,6 +127,10 @@ struct Worker {
 }
 
 impl Worker {
+    fn is_retiring(&self) -> bool {
+        self.retiring.load(Ordering::Acquire)
+    }
+
     fn offers(&self, provider: &str) -> bool {
         self.host
             .info()
@@ -162,6 +171,8 @@ impl Worker {
             }
         }
         self.process.abort();
+        // A child in a session of its own may still hold the worker's output.
+        self.host.give_up();
     }
 
     /// Waits until a let go worker is gone, killing it once it outlives
@@ -220,12 +231,10 @@ impl Fate {
     /// already, before its watch forgets it.
     fn now(&self) -> Self {
         match self {
-            Self::Live(worker) if worker.host.is_gone() => {
-                match worker.retiring.load(Ordering::Acquire) {
-                    true => Self::Moving,
-                    false => Self::Lost,
-                }
-            }
+            Self::Live(worker) if worker.host.is_gone() => match worker.is_retiring() {
+                true => Self::Moving,
+                false => Self::Lost,
+            },
             fate => fate.clone(),
         }
     }
@@ -238,11 +247,16 @@ struct Placed {
     /// asked before then may be of an earlier life of the session.
     opened: Instant,
     /// What a new worker resumes it with: the frame it opened with
-    /// (decision 6), and its start for one that ran nothing, which no
-    /// worker stored.
+    /// (decision 6), and the settings it has by now. A worker reads those back
+    /// from no file.
     policy: Policy,
     mcp_servers: Vec<McpServerConfig>,
     config: StartConfig,
+    /// What a client set, `None` for what the config says.
+    workflow: Option<bool>,
+    /// The key of each acked reload, and whether it was forced. The worker that
+    /// took the command is gone when a client sends it again.
+    reloads: HashMap<CommandKey, bool>,
     /// What the daemon took out of its last worker's queue when it was let
     /// go. A worker keeps no queue across a restart, so these are sent
     /// again in the next one.
@@ -296,6 +310,22 @@ impl State {
         if self.lists(folder, worker) {
             self.folders.remove(folder);
         }
+    }
+
+    /// Marks `worker` as on its way out and takes it off its folder, so nothing
+    /// new reaches it. Whoever gets `true` has to [`Inner::wind_down`] it.
+    fn let_go(&mut self, worker: &Worker, why: &str) -> bool {
+        if worker.retiring.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        info!(
+            worker = worker.id.0,
+            folder = %worker.folder.display(),
+            why,
+            "restarting the folder's worker"
+        );
+        self.unlist(&worker.folder, worker.id);
+        true
     }
 
     /// Whether a client subscribes to the session, or is subscribing.
@@ -522,7 +552,7 @@ impl Supervisor {
                     .filter(|placed| placed.lives_on(worker.id))
                     .count(),
                 trusted: worker.trusted,
-                retiring: worker.retiring.load(Ordering::Acquire),
+                retiring: worker.is_retiring(),
             })
             .collect()
     }
@@ -695,7 +725,7 @@ impl Inner {
         };
         let mut state = lock(&self.state);
         // Its sessions leave it to move to the next worker, and none ended.
-        if worker.retiring.load(Ordering::Acquire) {
+        if worker.is_retiring() {
             return;
         }
         for id in &unwatched {
@@ -745,20 +775,20 @@ impl Inner {
         expired
     }
 
+    /// For a trust that changed, unless the worker is on its way out already.
+    async fn retire(self: &Arc<Self>, worker: &Arc<Worker>) {
+        let is_first = lock(&self.state).let_go(worker, TRUST_CHANGED);
+        if is_first {
+            Arc::clone(self).wind_down(Arc::clone(worker)).await;
+        }
+    }
+
     /// New sessions of the folder go to a new worker. This one winds down,
     /// saving its sessions, which the new one resumes. Their queues are
     /// taken first, since the worker saves none. What a client watches is
     /// sent to the new one at once, and the rest is dropped.
-    async fn retire(self: &Arc<Self>, worker: &Arc<Worker>) {
-        if worker.retiring.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        info!(
-            worker = worker.id.0,
-            folder = %worker.folder.display(),
-            "the folder's trust changed, restarting its worker"
-        );
-        self.unlist(&worker.folder, worker.id);
+    async fn wind_down(self: Arc<Self>, worker: Arc<Worker>) {
+        let _in_transit = InTransit::new(&self.in_transit);
         // A send that passed its check before the swap may still be queueing
         // an item, which must be in the queue taken below.
         if timeout(SENDS_WAIT, worker.sends.write()).await.is_err() {
@@ -778,35 +808,32 @@ impl Inner {
                 .map(|(id, _)| (id.clone(), state.watched(id)))
                 .collect()
         };
-        let mut held = false;
-        for (id, watched) in sessions {
-            let taken = take_queue(worker, &id).await;
-            if taken.is_empty() {
-                continue;
+        // At once, so a worker that hangs costs one wait and not one per session.
+        let takes = sessions.into_iter().map(async |(id, watched)| {
+            let Taken { queue, view } = take_queue(&worker, &id).await;
+            let mut state = lock(&self.state);
+            let Some(placed) = state.sessions.get_mut(&id) else {
+                return;
+            };
+            placed.settle(&view);
+            if watched {
+                placed.held.extend(queue);
+            } else if !queue.is_empty() {
+                info!(session = %id, dropped = queue.len(), "{UNWATCHED}");
             }
-            if !watched {
-                info!(session = %id, dropped = taken.len(), "{UNWATCHED}");
-                continue;
-            }
-            if let Some(placed) = lock(&self.state).sessions.get_mut(&id) {
-                placed.held.extend(taken);
-                held = true;
-            }
-        }
+        });
+        join_all(takes).await;
         worker.host.hang_up();
-        if held {
-            tokio::spawn(Arc::clone(self).carry_held(Arc::clone(worker)));
-        }
+        tokio::spawn(Arc::clone(&self).carry_held(worker));
     }
 
-    /// Sends what `retired` still queued to the worker that replaces it as
-    /// soon as it is gone, under a subscription of the daemon's own, for
-    /// each session a client still watches. A drain or idle stop waits.
-    /// Boxed, since bringing a session back may let a worker go again,
-    /// which spawns this.
+    /// Makes sure that `retired` goes, or its clients would read streams that
+    /// never end. Then sends what it still queued to the worker that replaces it,
+    /// under a subscription of the daemon's own, for each session a client still
+    /// watches. A drain or idle stop waits while anything is held. Boxed, since
+    /// bringing a session back may let a worker go again, which spawns this.
     fn carry_held(self: Arc<Self>, retired: Arc<Worker>) -> BoxFuture<'static, ()> {
         async move {
-            let _in_transit = InTransit::new(&self.in_transit);
             retired.wound_down().await;
             let sessions: Vec<SessionId> = lock(&self.state)
                 .sessions
@@ -820,6 +847,8 @@ impl Inner {
                 }
                 if let Err(error) = self.carry(&session).await {
                     warn!(%session, %error, "held items wait for the session's next subscriber");
+                    // Whoever watched as this began may have left since.
+                    self.keep_held_if_watched(&session);
                 }
             }
         }
@@ -870,7 +899,7 @@ impl Inner {
     /// Its sessions stay known, so a client sees them unreachable, or
     /// moving if it was let go, and the next use brings them back.
     fn forget(&self, worker: &Worker) {
-        let retiring = worker.retiring.load(Ordering::Acquire);
+        let retiring = worker.is_retiring();
         let mut state = lock(&self.state);
         state.unlist(&worker.folder, worker.id);
         state.workers.remove(&worker.id);
@@ -921,10 +950,10 @@ impl Inner {
             placed.opened = opened;
             return;
         }
-        let held = state
+        let (held, reloads) = state
             .sessions
             .remove(id)
-            .map(|placed| placed.held)
+            .map(|placed| (placed.held, placed.reloads))
             .unwrap_or_default();
         let placed = Placed {
             folder: worker.folder.clone(),
@@ -933,6 +962,8 @@ impl Inner {
             policy,
             mcp_servers,
             config,
+            workflow: None,
+            reloads,
             held,
         };
         state.sessions.insert(id.clone(), placed);
@@ -943,7 +974,10 @@ impl Inner {
     /// session. That worker's subscriptions went with it, so whoever comes
     /// first, the daemon or a client, takes them.
     async fn resend_held(&self, worker: &Worker, session: &SessionId, sub: &SubscriptionId) {
-        if worker.retiring.load(Ordering::Acquire) || !self.keep_held_if_watched(session) {
+        // A worker on its way out leaves them for the next one, and a reload that
+        // finds nothing at work waits for what is sent here.
+        let _sending = worker.sends.read().await;
+        if worker.is_retiring() || !self.keep_held_if_watched(session) {
             return;
         }
         let _in_transit = InTransit::new(&self.in_transit);
@@ -979,7 +1013,7 @@ impl Inner {
         lock(&self.state)
             .left
             .values()
-            .filter(|left| left.rebindable() && !left.worker.retiring.load(Ordering::Acquire))
+            .filter(|left| left.rebindable() && !left.worker.is_retiring())
             .any(|left| match left.ending {
                 Ending::Unknown => live.iter().all(|summary| summary.id != left.session),
                 Ending::Untold => true,
@@ -1065,35 +1099,39 @@ impl Inner {
             .map(|placed| placed.fate.now())
     }
 
-    /// The worker of a subscription's session. `None` once that worker went
+    /// A subscription's session and its worker. `None` once that worker went
     /// away, which took the subscription with it.
-    fn subscribed(&self, sub: &SubscriptionId) -> Result<Option<Arc<Worker>>, ApiError> {
+    fn subscribed(
+        &self,
+        sub: &SubscriptionId,
+    ) -> Result<(SessionId, Option<Arc<Worker>>), ApiError> {
         let state = lock(&self.state);
         let Subscribed { session, .. } = state
             .subscriptions
             .get(sub)
             .ok_or_else(|| not_subscribed(sub))?;
-        Ok(
-            match state.sessions.get(session).map(|placed| placed.fate.now()) {
-                Some(Fate::Live(worker)) => Some(worker),
-                _ => None,
-            },
-        )
+        let worker = match state.sessions.get(session).map(|placed| placed.fate.now()) {
+            Some(Fate::Live(worker)) => Some(worker),
+            _ => None,
+        };
+        Ok((session.clone(), worker))
     }
 
     /// The worker that runs `id`, bringing it back in a new one if its own
-    /// went away or no longer runs under the trust the store holds.
+    /// went away, is on its way out or no longer runs under the trust the store
+    /// holds.
     async fn routed(
         self: &Arc<Self>,
         id: &SessionId,
         caller: Caller,
     ) -> Result<Arc<Worker>, ApiError> {
         match self.fate(id) {
-            Some(Fate::Live(worker)) => match self.retire_if_trust_moved(&worker).await {
-                false => Ok(worker),
-                true => self.revive(id, caller).await,
-            },
-            Some(Fate::Lost | Fate::Moving) => self.revive(id, caller).await,
+            Some(Fate::Live(worker))
+                if !worker.is_retiring() && !self.retire_if_trust_moved(&worker).await =>
+            {
+                Ok(worker)
+            }
+            Some(_) => self.revive(id, caller).await,
             None => Err(self.unknown(id).await),
         }
     }
@@ -1133,12 +1171,12 @@ impl Inner {
     /// Opens the session in its folder's current worker, once the worker
     /// it last ran on is gone and let go of its claim.
     async fn bring_back(self: &Arc<Self>, id: &SessionId) -> Result<Arc<Worker>, ApiError> {
-        let (folder, policy, mcp_servers, config, last) = {
+        let (folder, policy, mcp_servers, config, workflow, last) = {
             let state = lock(&self.state);
             let placed = state.sessions.get(id).ok_or_else(|| ended(id))?;
             // A caller that read its fate before the last revive ended.
             if let Fate::Live(worker) = placed.fate.now()
-                && !worker.retiring.load(Ordering::Acquire)
+                && !worker.is_retiring()
             {
                 return Ok(worker);
             }
@@ -1151,6 +1189,7 @@ impl Inner {
                 placed.policy.clone(),
                 placed.mcp_servers.clone(),
                 placed.config.clone(),
+                placed.workflow,
                 last,
             )
         };
@@ -1159,25 +1198,25 @@ impl Inner {
         }
         self.claim_released(id).await;
         let worker = self.current_worker(&folder, Caller::Daemon).await?;
-        let resume = OpenSession::Resume {
+        let resume = |config| OpenSession::Resume {
             id: id.clone(),
             cwd: Some(folder.clone()),
             policy: policy.clone(),
-            config: StartConfig::default(),
+            config,
             mcp_servers: mcp_servers.clone(),
         };
-        match worker.host.open(resume).await {
+        match settings::open(&worker, &config, resume).await {
             // It ran nothing, so it was never stored, like one that waited
             // on its trust ask: it starts again under its id.
             Err(ApiError::NotFound { .. }) => {
-                let again = OpenSession::New {
+                let again = |config| OpenSession::New {
                     id: Some(id.clone()),
-                    cwd: folder,
-                    policy,
+                    cwd: folder.clone(),
+                    policy: policy.clone(),
                     config,
-                    mcp_servers,
+                    mcp_servers: mcp_servers.clone(),
                 };
-                match worker.host.open(again).await {
+                match settings::open(&worker, &config, again).await {
                     // A client's open of its id was first.
                     Ok(_)
                     | Err(ApiError::Rejected {
@@ -1190,6 +1229,11 @@ impl Inner {
             opened => {
                 opened?;
             }
+        }
+        if let Some(on) = workflow
+            && let Err(error) = settings::set_workflow(&worker, id, on).await
+        {
+            warn!(session = %id, %error, "the session lost its workflow setting");
         }
         if let Some(placed) = lock(&self.state).sessions.get_mut(id) {
             placed.fate = Fate::Live(Arc::clone(&*worker));
@@ -1317,7 +1361,7 @@ impl Inner {
             .folders
             .values()
             .filter_map(|(id, _)| state.workers.get(id))
-            .filter(|worker| !worker.host.is_gone() && !worker.retiring.load(Ordering::Acquire))
+            .filter(|worker| !worker.host.is_gone() && !worker.is_retiring())
             .filter(|worker| worker.offers(provider))
             .collect();
         match offering.as_slice() {
@@ -1466,11 +1510,18 @@ async fn trusted(storage: &StateDir, folder: &Path) -> bool {
     .unwrap_or_default()
 }
 
+/// What a session leaves in a worker being let go.
+#[derive(Default)]
+struct Taken {
+    queue: Vec<QueueItem>,
+    view: SessionView,
+}
+
 /// Takes `session`'s queue out of a worker being let go. Only the items
 /// whose removal it accepted come back: one it refuses already went to a
 /// run, and must not run again in the next worker.
-async fn take_queue(worker: &Worker, session: &SessionId) -> Vec<QueueItem> {
-    let mut taken = Vec::new();
+async fn take_queue(worker: &Worker, session: &SessionId) -> Taken {
+    let mut taken = Taken::default();
     // `taken` lives outside the wait, so what was removed before it ran
     // out is never lost.
     let taking = timeout(LIST_WAIT, take_into(worker, session, &mut taken)).await;
@@ -1483,7 +1534,7 @@ async fn take_queue(worker: &Worker, session: &SessionId) -> Vec<QueueItem> {
         %session,
         folder = %worker.folder.display(),
         error = %failed,
-        taken = taken.len(),
+        taken = taken.queue.len(),
         "could not take the whole queue of the session"
     );
     taken
@@ -1494,24 +1545,17 @@ async fn take_queue(worker: &Worker, session: &SessionId) -> Vec<QueueItem> {
 async fn take_into(
     worker: &Worker,
     session: &SessionId,
-    taken: &mut Vec<QueueItem>,
+    taken: &mut Taken,
 ) -> Result<(), ApiError> {
-    let Subscription { id, mut events, .. } = worker.host.subscribe(reader(session)).await?;
-    let mut view = SessionView::default();
-    loop {
-        match events.next().await {
-            Some(event) if matches!(event.event, SessionEvent::ReplayComplete) => break,
-            Some(event) => view.apply(&event),
-            None => return Err(transport(NOT_CAUGHT_UP)),
-        }
-    }
-    for item in view.queue {
+    let (id, events, view) = read(worker, session).await?;
+    taken.view = view;
+    for item in taken.view.queue.clone() {
         let key = CommandKey(format!("{TAKE_KEY}{}", item.id.0));
         let remove = Command::QueueRemove {
             item: item.id.clone(),
         };
         match worker.host.send(&id, key, remove).await {
-            Ok(_) => taken.push(item),
+            Ok(_) => taken.queue.push(item),
             Err(error) => {
                 info!(
                     %session,
@@ -1525,6 +1569,24 @@ async fn take_into(
     let detached = worker.host.detach(&id).await;
     drop(events);
     detached
+}
+
+/// The session as it is now, by a subscription that is the caller's to detach. Its
+/// stream has to be held until then, or the worker takes the drop for its end.
+async fn read(
+    worker: &Worker,
+    session: &SessionId,
+) -> Result<(SubscriptionId, EventStream, SessionView), ApiError> {
+    let Subscription { id, mut events, .. } = worker.host.subscribe(reader(session)).await?;
+    let mut view = SessionView::default();
+    loop {
+        match events.next().await {
+            Some(event) if matches!(event.event, SessionEvent::ReplayComplete) => break,
+            Some(event) => view.apply(&event),
+            None => return Err(transport(NOT_CAUGHT_UP)),
+        }
+    }
+    Ok((id, events, view))
 }
 
 /// Answers no ask, so reading a session never takes one from its clients.
@@ -1626,7 +1688,7 @@ impl Drop for StreamWatch {
         let worker = self
             .worker
             .upgrade()
-            .filter(|worker| !worker.retiring.load(Ordering::Acquire) && !worker.host.is_gone());
+            .filter(|worker| !worker.is_retiring() && !worker.host.is_gone());
         match worker {
             Some(worker) => state.leave(&self.sub, &worker, Ending::Unknown),
             None => {
@@ -1713,7 +1775,7 @@ impl SessionApi for Supervisor {
                 };
                 let info = worker.host.open(request).await?;
                 inner.place(&info.id, &worker, policy, mcp_servers, config);
-                Ok(info)
+                Ok(served(info))
             }
             OpenSession::Resume {
                 id,
@@ -1722,6 +1784,10 @@ impl SessionApi for Supervisor {
                 config,
                 mcp_servers,
             } => {
+                // One that ended unheard starts anew, with what this open says.
+                if let Some(Fate::Live(worker)) = inner.fate(&id) {
+                    inner.forget_ended(&worker).await;
+                }
                 // One placed here comes back by the revive its other callers
                 // share, with the frame it first opened with (decision 6).
                 if inner.fate(&id).is_some() {
@@ -1738,7 +1804,7 @@ impl SessionApi for Supervisor {
                     };
                     let info = worker.host.open(request).await?;
                     inner.place(&info.id, &worker, policy, mcp_servers, config);
-                    return Ok(info);
+                    return Ok(served(info));
                 }
                 let folder = match &cwd {
                     Some(cwd) => folder_of(cwd)?,
@@ -1754,7 +1820,7 @@ impl SessionApi for Supervisor {
                 };
                 let info = worker.host.open(request).await?;
                 inner.place(&info.id, &worker, policy, mcp_servers, config);
-                Ok(info)
+                Ok(served(info))
             }
             // A source live in another folder's worker forks from storage
             // here: the fork must run on its own folder's stack.
@@ -1783,7 +1849,7 @@ impl SessionApi for Supervisor {
                 };
                 let info = worker.host.open(request).await?;
                 inner.place(&info.id, &worker, policy, mcp_servers, config);
-                Ok(info)
+                Ok(served(info))
             }
             OpenSession::Unknown(raw) => Err(ApiError::Unsupported {
                 feature: feature::unknown(None, &raw),
@@ -1843,22 +1909,23 @@ impl SessionApi for Supervisor {
     /// A trust answer that changed the folder's trust restarts the worker
     /// once acked (decision 10). A worker being let go takes no command, as
     /// its queue is taken for the next one, and the restart waits for the
-    /// commands already on their way.
+    /// commands already on their way. [`Command::Reload`] is the daemon's own.
     async fn send(
         &self,
         sub: &SubscriptionId,
         key: CommandKey,
         cmd: Command,
     ) -> Result<CommandAck, ApiError> {
-        let worker = self
-            .inner
-            .subscribed(sub)?
-            .ok_or_else(|| not_subscribed(sub))?;
+        let (session, worker) = self.inner.subscribed(sub)?;
+        let worker = worker.ok_or_else(|| not_subscribed(sub))?;
+        if let Command::Reload { force } = cmd {
+            return self.inner.reload(&worker, &session, key, force).await;
+        }
         // A `maki trust` change since the worker started reaches it at its
         // next prompt at the latest, which must not run under the old trust.
         let starts_work = matches!(&cmd, Command::Prompt { .. } | Command::Steer { .. });
         if starts_work && self.inner.retire_if_trust_moved(&worker).await {
-            return Err(naming(&worker.folder, transport(RESTARTING)));
+            return Err(restarting(&worker));
         }
         let answers_trust = matches!(
             &cmd,
@@ -1867,13 +1934,25 @@ impl SessionApi for Supervisor {
                 ..
             }
         );
+        let change = match &cmd {
+            Command::Config { change } => Some(change.clone()),
+            _ => None,
+        };
         // Let go before the restart it may start, which waits for it.
         let acked = {
-            let _sending = worker.sends.read().await;
-            if worker.retiring.load(Ordering::Acquire) {
-                return Err(naming(&worker.folder, transport(RESTARTING)));
+            let sending = worker.sends.read().await;
+            if worker.is_retiring() {
+                return Err(restarting(&worker));
             }
-            worker.host.send(sub, key, cmd).await
+            // An ack that may never come would hold up every restart. It queues
+            // nothing and sets nothing a restart has to take along.
+            let _sending = (!acks_late(&cmd)).then_some(sending);
+            let acked = worker.host.send(sub, key, cmd).await;
+            // Before a restart can read it.
+            if let Some(change) = change.filter(|_| acked.is_ok()) {
+                self.inner.note(&session, change);
+            }
+            acked
         };
         if answers_trust && acked.is_ok() {
             self.inner.retire_if_trust_moved(&worker).await;
@@ -1887,15 +1966,19 @@ impl SessionApi for Supervisor {
         if let Some(rest) = self.inner.rebind_ended(&req).await {
             return Ok(rest);
         }
-        let worker = self.inner.routed(&session, Caller::Client).await?;
-        let asked = Instant::now();
-        let subscription = match worker.host.subscribe(req).await {
-            Ok(subscription) => subscription,
-            Err(e @ (ApiError::Ended { .. } | ApiError::NotFound { .. })) => {
-                self.inner.end(&session, &worker, asked);
-                return Err(e);
+        let (worker, asked, subscription) = loop {
+            let worker = self.inner.routed(&session, Caller::Client).await?;
+            let asked = Instant::now();
+            match worker.host.subscribe(req.clone()).await {
+                Ok(subscription) => break (worker, asked, subscription),
+                // It was let go meanwhile, and the session did not end with it.
+                Err(_) if worker.is_retiring() => {}
+                Err(e @ (ApiError::Ended { .. } | ApiError::NotFound { .. })) => {
+                    self.inner.end(&session, &worker, asked);
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         let stream = {
             let mut state = lock(&self.inner.state);
@@ -1927,7 +2010,7 @@ impl SessionApi for Supervisor {
         if let Some(left) = left {
             return left.worker.host.detach(sub).await;
         }
-        let detached = match self.inner.subscribed(sub)? {
+        let detached = match self.inner.subscribed(sub)?.1 {
             Some(worker) => worker.host.detach(sub).await,
             None => Ok(()),
         };
@@ -1982,9 +2065,10 @@ impl SessionApi for Supervisor {
     }
 
     /// The same as a worker says, since every worker is this build's `maki
-    /// acp`, with the plugin providers of the workers running now.
+    /// acp`, with the plugin providers of the workers running now, and what the
+    /// daemon does itself.
     fn info(&self) -> HostInfo {
-        host_info(true, false, self.inner.providers())
+        with_reload(host_info(true, false, self.inner.providers()))
     }
 
     /// `site` is the daemon's transport's. A worker serves its own clients
@@ -2096,6 +2180,10 @@ fn live_only() -> ListFilter {
 /// ended session's log for it.
 pub(super) fn rebind_grace() -> Duration {
     HostSettings::default().rebind_grace
+}
+
+fn restarting(worker: &Worker) -> ApiError {
+    naming(&worker.folder, transport(RESTARTING))
 }
 
 fn transport(message: &str) -> ApiError {

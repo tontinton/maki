@@ -370,6 +370,17 @@ impl Native {
     }
 }
 
+/// Whether the ack of `command` waits for a plugin or a disk, which may never
+/// answer.
+pub(crate) fn acks_late(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Background { .. }
+            | Command::ReadPermissionRules
+            | Command::RemovePermissionRule { .. }
+    )
+}
+
 /// Applies a lane's commands in turn, and ends once none is left.
 async fn run_lane(
     host: Arc<dyn SessionApi>,
@@ -379,14 +390,9 @@ async fn run_lane(
     mut next: Queued,
 ) {
     loop {
-        let acks_late = matches!(
-            next.0.command,
-            Command::Background { .. }
-                | Command::ReadPermissionRules
-                | Command::RemovePermissionRule { .. }
-        );
+        let is_acked_late = acks_late(&next.0.command);
         let applied = apply(Arc::clone(&host), writes.clone(), next);
-        match acks_late {
+        match is_acked_late {
             true => send_apart(applied).await,
             false => applied.await,
         }

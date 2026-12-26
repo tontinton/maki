@@ -173,7 +173,7 @@ fn find_folder(named: &Path) -> Found {
 }
 
 /// Runs `ask` on a thread of its own, for as long as a disk may take.
-async fn on_disk<T: Send + 'static>(
+pub(super) async fn on_disk<T: Send + 'static>(
     ask: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
     let answer = in_time(async {
@@ -186,6 +186,12 @@ async fn on_disk<T: Send + 'static>(
     });
     let answer = answer.await.flatten();
     answer.ok_or_else(|| rejected(RejectCode::InvalidValue, DISK_IS_SILENT))
+}
+
+/// How many threads are asking a disk, those that hang too.
+#[cfg(test)]
+pub(super) fn lookups_under_way() -> usize {
+    MAX_LOOKUPS - LOOKUPS.available_permits()
 }
 
 #[cfg(test)]

@@ -85,7 +85,7 @@ use crate::services::trust::FolderAnswer;
 use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const FEATURE_VERSION: u32 = 1;
+pub const FEATURE_VERSION: u32 = 1;
 /// What this host does beyond what every host does.
 const FEATURES: &[&str] = &[
     feature::FORK,

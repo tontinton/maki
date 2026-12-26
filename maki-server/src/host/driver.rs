@@ -43,6 +43,7 @@ use tokio::task::{self, AbortHandle};
 use tokio::time;
 use unicode_segmentation::UnicodeSegmentation;
 
+use self::plan::PlanText;
 use self::wake::due;
 use super::acks::{Acks, digest};
 use super::lists::Lists;
@@ -72,6 +73,8 @@ use crate::services::trust::FolderAnswer;
 #[cfg(any(test, feature = "testing"))]
 use crate::testing::sessions::Gate;
 
+mod live;
+mod plan;
 mod wake;
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
@@ -294,6 +297,7 @@ pub(super) struct Driver {
     rules: Rules,
     shells: Shells,
     quotas: Quotas,
+    plan: PlanText,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
     storage: StateDir,
@@ -538,6 +542,7 @@ impl Driver {
             settled,
             pricing,
             defaults,
+            plan: PlanText::new(configured.is_some()),
             configured,
             is_thinking_picked,
             frontend: Vec::new(),
@@ -641,6 +646,7 @@ impl Driver {
                 (providers, by) = self.quotas.heard() => {
                     self.log.publish(None, by, SessionEvent::Quota { providers });
                 }
+                (path, text) = self.plan.read() => self.on_plan_text(path, text),
                 () = self.moves.answered() => {}
                 Ok(()) = self.kept_model.changed() => self.on_model_kept(),
                 Some(gone) = self.gone.recv() => self.log.gone(&gone),
@@ -1103,6 +1109,7 @@ impl Driver {
                         self.settle_unlanded();
                         self.dispatch();
                         self.offer_steering();
+                        self.read_plan();
                         self.end_if_drained();
                     }
                 }
@@ -1664,7 +1671,7 @@ impl Driver {
                 let _ = reply.send(LiveSummary {
                     cwd: self.cwd.clone(),
                     title: self.log.view.title.clone(),
-                    state: self.log.view.state(),
+                    state: self.live_state(),
                     needs_input: self.router.needs_input(),
                     updated_at: self.log.updated_at(),
                 });
@@ -2301,10 +2308,11 @@ impl Driver {
             return Err(rejected(RejectCode::InvalidValue, PLAN_MODE_LEADS));
         }
         let shown = shown && path.is_some();
+        let content = path.as_deref().and_then(|path| self.told_plan(path));
         let told = SessionEvent::PlanFile {
             path,
             shown,
-            content: None,
+            content,
         };
         self.set(told, by)
     }
