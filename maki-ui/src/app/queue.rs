@@ -241,12 +241,6 @@ impl MessageQueue {
         }
     }
 
-    /// The tab's id of a run of `items`, `None` for one it did not send.
-    pub(super) fn run_of(&self, items: &[QueueItemId]) -> Option<u64> {
-        let of_run = self.in_flight.iter().filter(|it| items.contains(&it.item));
-        of_run.filter_map(|sent| sent.sent_under).max()
-    }
-
     /// The tab hears no more of `item`, unless a run takes it after all.
     pub(crate) fn lose(&mut self, item: &QueueItemId) {
         for sent in self.in_flight.iter_mut().filter(|sent| sent.item == *item) {
@@ -308,7 +302,11 @@ impl MessageQueue {
     }
 
     pub(crate) fn settled(&mut self, items: &[QueueItemId]) {
-        self.in_flight.retain(|sent| !items.contains(&sent.item));
+        self.forget_where(|item| items.contains(item));
+    }
+
+    pub(super) fn forget_where(&mut self, is_over: impl Fn(&QueueItemId) -> bool) {
+        self.in_flight.retain(|sent| !is_over(&sent.item));
     }
 
     /// Whether something waits for its run. Between leaving the host's queue

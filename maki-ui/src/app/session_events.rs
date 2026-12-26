@@ -675,9 +675,12 @@ impl App {
     /// already ended the task, its `Cancelled` stays. A close mid-prompt leaves
     /// tools without a result, and nothing after this would settle them.
     pub(super) fn end_subagent(&mut self, idx: usize, ended: Option<&SubagentEnd>) {
-        let Some(ended) = ended else {
-            return;
-        };
+        if ended.is_some() {
+            self.finish_subagent(idx, ended);
+        }
+    }
+
+    fn finish_subagent(&mut self, idx: usize, ended: Option<&SubagentEnd>) {
         let chat = &mut self.chats[idx];
         let is_off_the_turn = chat.plugin.is_some();
         if is_off_the_turn {
@@ -686,8 +689,10 @@ impl App {
         if chat.is_finished() {
             return;
         }
-        match (&ended.status, &ended.summary) {
-            (SubagentStatus::Error, Some(error)) => chat.mark_finished(TaskOutcome::Error, error),
+        match ended.map(|ended| (&ended.status, &ended.summary)) {
+            Some((SubagentStatus::Error, Some(error))) => {
+                chat.mark_finished(TaskOutcome::Error, error);
+            }
             _ => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
         }
         let badge = match chat.finish_outcome() {
@@ -742,6 +747,12 @@ impl App {
             self.queue.forget_lost(record.cause.items());
         }
         let transcript = &self.view.root.transcript;
+        // A host that restarted has the prompts of before, but none of their runs.
+        let runs = &self.view.root.runs;
+        self.queue.forget_where(|item| {
+            transcript.iter().any(|told| told.id.0 == item.0)
+                && !runs.iter().any(|it| it.cause.items().contains(item))
+        });
         let mut is_open = false;
         for record in &self.view.root.runs {
             is_open = record.ended.is_none();
@@ -822,13 +833,15 @@ impl App {
         {
             let context = self.view.context.as_ref();
             let context_size = context.and_then(|context| context.size);
-            // The host cuts between runs, so one that is open came after.
-            let open = self.open_run().map(|record| record.cause.items().to_vec());
+            // The host cuts between runs, so one that is open came after. The tab is in it
+            // already, unless Esc cut it.
+            let is_open = self.open_run().is_some();
+            let was_cut = self.root_cut;
             let actions = self.rewound(context_size.unwrap_or_default());
             self.pending_actions.extend(actions);
-            if let Some(items) = open {
-                self.enter_run(self.queue.run_of(&items));
-                if !self.root_cut {
+            if is_open {
+                self.root_cut = was_cut;
+                if !was_cut {
                     self.run_began();
                 }
             }
@@ -869,6 +882,15 @@ impl App {
     }
 
     fn resync_subagents(&mut self, before: &SessionView) {
+        // Nothing will say how one ended that the fold has no more, as one that went with
+        // its host.
+        for (child, subagent) in &before.subagents {
+            if !self.view.subagents.contains_key(child)
+                && let Some(idx) = self.chat_of_subagent(&subagent.origin)
+            {
+                self.finish_subagent(idx, None);
+            }
+        }
         let mut children: Vec<(u64, SessionId)> = self
             .view
             .subagents

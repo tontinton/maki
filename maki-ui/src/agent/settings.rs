@@ -33,7 +33,7 @@ pub(crate) struct Kept {
 }
 
 /// What of [`Kept`] the tab said last.
-pub(super) struct Said {
+pub(crate) struct Said {
     draft: Draft,
     plan: Option<PlanFile>,
     asked: Asked,

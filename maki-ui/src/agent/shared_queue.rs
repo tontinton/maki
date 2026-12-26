@@ -13,17 +13,17 @@ use std::time::Duration;
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
 use maki_protocol::{
-    ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandAck, CommandKey, ConfigChange,
-    Cursor, DropReason, Image, PermissionAnswer, PlanFile, PromptInput, QueueItemId, RunCause,
-    RunId, RunRecord, SessionConfig, SessionId, SubscriptionId, ToolCallId,
+    ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
+    DropReason, Image, PermissionAnswer, PlanFile, PromptInput, QueueItemId, RunCause, RunId,
+    RunRecord, SessionConfig, SessionId, SubscriptionId, ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
-use maki_server::persist::{Asked as Wish, Leaving, Waiting};
-use maki_server::{LocalInput, LocalPost, LocalSession, LocalWork};
+use maki_server::persist::{Leaving, Waiting};
+use maki_server::{LocalInput, LocalPost, LocalWork};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::SessionMeta;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::port::{Acked, SessionPort};
 use super::settings::{Kept, Said, Settings};
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
@@ -121,7 +121,7 @@ impl QueueItem {
 /// A command the tab posted, and the host's answer to come.
 pub(crate) struct Posted {
     pub(crate) asked: Asked,
-    pub(crate) ack: BoxFuture<'static, Result<CommandAck, ApiError>>,
+    pub(crate) ack: BoxFuture<'static, Acked>,
 }
 
 /// What a refusal undoes.
@@ -143,6 +143,11 @@ pub(crate) enum Asked {
     Answer(AskId),
     /// The folder the user went to. The process is there all the same.
     Cwd,
+    /// What the user stopped or took back. A host refuses that only for what is over, so
+    /// nothing but a lost link leaves it going.
+    Stop,
+    /// Nothing. Its answer comes behind all that a host which restarted queues again.
+    Unrun,
 }
 
 /// What the panel shows of an item.
@@ -244,6 +249,8 @@ struct Entries {
     withdrawn: bool,
     /// The tab's run id of every item it posted that has not ended.
     runs: HashMap<QueueItemId, u64>,
+    /// Those of them the host has yet to answer, so they may still be on their way.
+    unanswered: HashSet<QueueItemId>,
     open: Option<OpenRun>,
     /// A running subagent's child session, by the call that opened it.
     subagents: HashMap<String, SessionId>,
@@ -438,7 +445,7 @@ impl Entries {
 
 /// The session on its host, and what the tab told it.
 struct Host {
-    session: Arc<LocalSession>,
+    session: Arc<dyn SessionPort>,
     /// The session's settings as the tab shows them.
     settings: Mutex<Settings>,
     said: Mutex<Said>,
@@ -456,7 +463,7 @@ impl Shared {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn host(&self) -> Option<&LocalSession> {
+    fn host(&self) -> Option<&dyn SessionPort> {
         self.host.as_ref().map(|host| &*host.session)
     }
 
@@ -480,6 +487,7 @@ impl Shared {
         }
         entries.items.push(Entry::of(item.clone(), queued));
         entries.runs.insert(item.clone(), queued.run_id());
+        entries.unanswered.insert(item.clone());
         Some(item)
     }
 }
@@ -498,18 +506,17 @@ pub(crate) struct QueueFeed {
 }
 
 /// What the tab starts its session with, which the host knows.
-pub(crate) struct Start<'a> {
-    pub(crate) host: Arc<LocalSession>,
+pub(crate) struct Start {
+    pub(crate) host: Arc<dyn SessionPort>,
     pub(crate) config: SessionConfig,
-    pub(crate) asked: Wish,
-    pub(crate) meta: &'a SessionMeta,
+    pub(crate) said: Said,
 }
 
 pub(crate) fn queue(start: Option<Start>) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
     let (posted, posted_rx) = unbounded_channel();
     let host = start.map(|start| Host {
         settings: Mutex::new(Settings::new(start.config)),
-        said: Mutex::new(Said::starting(start.meta, start.asked)),
+        said: Mutex::new(start.said),
         session: start.host,
     });
     let shared = Arc::new(Shared {
@@ -535,10 +542,9 @@ impl TabQueue {
         let item = self.shared.list(&key, &queued)?;
         if let Some(host) = self.shared.host() {
             let (command, local) = command_of(queued);
-            let ack = Box::pin(host.post(key, command, Some(local)));
             let _ = self.posted.send(Posted {
                 asked: Asked::Item(item.clone()),
-                ack,
+                ack: host.post(key, command, Some(local)),
             });
         }
         Some(item)
@@ -566,7 +572,7 @@ impl TabQueue {
             for (item, ack) in sent.zip(host.post_all(posts)) {
                 let _ = self.posted.send(Posted {
                     asked: Asked::Item(item),
-                    ack: Box::pin(ack),
+                    ack,
                 });
             }
         }
@@ -591,7 +597,7 @@ impl TabQueue {
 
     /// Drops `item` unless it runs already.
     pub(crate) fn withdraw(&self, item: QueueItemId) {
-        self.post(Command::QueueRemove { item });
+        self.stop(Command::QueueRemove { item });
     }
 
     /// `item` runs as `run` from here on, unless it ran already.
@@ -625,7 +631,8 @@ impl TabQueue {
     /// included.
     pub(crate) fn close(&self) -> u64 {
         self.shared.entries().withdrawn = true;
-        self.shared.host().map_or(0, LocalSession::withdraw)
+        let newest = self.shared.host().and_then(SessionPort::leave);
+        newest.unwrap_or_default()
     }
 
     /// What the tab knows better than the host of what it sent, once it
@@ -701,7 +708,7 @@ impl TabQueue {
     pub(crate) fn cancel_through(&self, run_id: u64) {
         let commands = self.shared.entries().cancel_through(run_id);
         for command in commands {
-            self.post(command);
+            self.stop(command);
         }
     }
 
@@ -715,7 +722,7 @@ impl TabQueue {
                 call: ToolCallId(tool_use_id),
             },
         };
-        self.post(Command::Cancel { target });
+        self.stop(Command::Cancel { target });
     }
 
     /// The running subagent the call {call} opened, as the host announced
@@ -751,11 +758,17 @@ impl TabQueue {
         }
     }
 
+    /// For a command that stops something. The tab shows it as over, so the user has to
+    /// hear if that never reaches the host.
+    pub(super) fn stop(&self, command: Command) {
+        self.ask(mint_key(), command, Asked::Stop);
+    }
+
     /// For a command the tab shows as done already: its refusal comes back
     /// as what it undoes, see [`super::HostUpdate`].
     fn ask(&self, key: CommandKey, command: Command, asked: Asked) {
         if let Some(host) = self.shared.host() {
-            let ack = Box::pin(host.post(key, command, None));
+            let ack = host.post(key, command, None);
             let _ = self.posted.send(Posted { asked, ack });
         }
     }
@@ -886,6 +899,7 @@ impl TabQueue {
             ("items", !entries.items.is_empty()),
             ("handed", !entries.handed.is_empty()),
             ("runs", !entries.runs.is_empty()),
+            ("unanswered", !entries.unanswered.is_empty()),
             ("open", entries.open.is_some()),
             ("others", !entries.others.is_empty()),
             ("ended", entries.ended.is_some()),
@@ -1037,6 +1051,41 @@ impl QueueFeed {
             .map(|entry| entry.as_queue_entry().text.into_owned())
     }
 
+    /// The transcript has them, though the tab heard of no run that took them.
+    pub(super) fn landed(&self, is_told: impl Fn(&QueueItemId) -> bool) {
+        let mut entries = self.shared.entries();
+        entries.items.retain(|entry| !is_told(&entry.item));
+        entries.handed.retain(|entry| !is_told(&entry.item));
+    }
+
+    /// What of the tab's the host had queued, and no run is known to have.
+    pub(super) fn unrun(&self) -> Vec<Waiting> {
+        let entries = self.shared.entries();
+        let listed = entries.items.iter().filter(|entry| entry.confirmed);
+        let live = listed
+            .chain(&entries.handed)
+            .filter(|entry| !entries.taken_back.contains(&entry.item));
+        live.map(|entry| (entry.item.clone(), entry.as_queue_entry().text.into_owned()))
+            .collect()
+    }
+
+    pub(super) fn open_run(&self) -> Option<RunId> {
+        let entries = self.shared.entries();
+        entries.open.as_ref().map(|open| open.run.clone())
+    }
+
+    /// See [`Entries::holds`].
+    pub(super) fn holds(&self, item: &QueueItemId) -> bool {
+        self.shared.entries().holds(item)
+    }
+
+    /// Whether the panel has `item`, and the tab never saw the host list it.
+    pub(super) fn is_unheard(&self, item: &QueueItemId) -> bool {
+        let entries = self.shared.entries();
+        let mut items = entries.items.iter();
+        items.any(|entry| entry.item == *item && !entry.confirmed)
+    }
+
     /// The host refused it, so it never runs. One refused as the session
     /// ends stays queued like the rest.
     pub(super) fn refused(&self, item: &QueueItemId, error: &ApiError) -> Option<Drain> {
@@ -1044,6 +1093,7 @@ impl QueueFeed {
             ApiError::Ended { .. } => DropReason::SessionEnded,
             _ => DropReason::Removed,
         };
+        self.shared.entries().unanswered.remove(item);
         self.dropped(item, &reason)
     }
 
@@ -1052,6 +1102,7 @@ impl QueueFeed {
     /// went while the tab was behind. `true` for such a one, which goes.
     pub(super) fn took_unheard(&self, item: &QueueItemId) -> bool {
         let mut entries = self.shared.entries();
+        entries.unanswered.remove(item);
         let is_unheard = |entry: &mut Entry| !entry.confirmed && entry.item == *item;
         let gone: Vec<Entry> = entries.items.extract_if(.., is_unheard).collect();
         let is_gone = !gone.is_empty();
@@ -1079,7 +1130,9 @@ impl QueueFeed {
         entries.lost.extend(own);
         // What the user removed and Esc covered may have dropped unheard too.
         let sent = entries.runs.keys();
-        let unnamed = sent.filter(|item| !entries.holds(item));
+        let is_gone =
+            |item: &&QueueItemId| !entries.holds(item) && !entries.unanswered.contains(*item);
+        let unnamed = sent.filter(is_gone);
         entries.unnamed = unnamed.cloned().collect();
         gone
     }

@@ -17,7 +17,7 @@ use maki_agent::session::{SessionHeader, tool_use_ids};
 use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
-use maki_protocol::{Cursor, CursorSide, MessageId, PlanFile, SessionView};
+use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
 use maki_providers::{Message, Model, RequestOptions};
 use maki_server::persist::{Asked, Draft, Recorder, unnamed_tasks};
 use maki_server::stored_message_id;
@@ -831,6 +831,15 @@ impl App {
         self.pending_rewind = None;
         self.queue.take_resend();
         self.flash(message);
+    }
+
+    /// See [`HostUpdate::RewindLost`](crate::agent::HostUpdate::RewindLost).
+    pub(crate) fn rewind_lost(&mut self, key: &CommandKey, message: String) {
+        self.settle_rewind(Some(key));
+        let asked = self.pending_rewind.as_ref();
+        if asked.is_some_and(|asked| asked.key.as_ref() == Some(key)) {
+            self.rewind_skipped(message);
+        }
     }
 
     /// Puts back a draft from disk or a rewound turn. Its {writers} come back

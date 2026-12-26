@@ -55,6 +55,7 @@ rustix = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+maki-acp = { workspace = true, features = ["testing"] }
 maki-server = { workspace = true, features = ["testing"] }
 test-case = { workspace = true }
 insta = { workspace = true }

@@ -8,32 +8,38 @@
 //! [`TabQueue`]: super::shared_queue::TabQueue
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::{pending, ready};
 use std::mem;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
-use futures::StreamExt;
+use futures::future::{Fuse, FusedFuture};
 use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use maki_agent::{AgentEvent, Envelope, EventStreamGuard};
 use maki_protocol::{
-    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandKey, DropReason, LogEpoch, Mode,
-    Origin, PermissionAsk, QueueItemId, RejectCode, ResumePoint, RunRecord, Seq, Sequenced,
-    SessionConfig, SessionEvent, SessionView, Subscription, SubscriptionId, ToolBodyPatch,
-    splice_lines,
+    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandKey, DropReason, Failure,
+    FailureKind, LogEpoch, Mode, Origin, PermissionAsk, QueueItemId, RejectCode, ResumePoint,
+    RunEnd, RunOutcome, RunRecord, Seq, Sequenced, SessionConfig, SessionEvent, SessionTotals,
+    SessionView, Subscription, SubscriptionId, ToolBodyPatch, splice_lines,
 };
-use maki_server::persist::Recorder;
+use maki_providers::provider::BoxFuture;
+use maki_server::persist::{Recorder, Waiting};
 use maki_server::{LocalSession, WRITER_DRAIN};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::shared_queue::{Asked, Drain, Posted, QueueFeed};
+use super::port::{Acked, SessionPort, nothing};
+use super::shared_queue::{Asked, Drain, Posted, QueueFeed, mint_key};
 use crate::animation::SPINNER_FRAME;
 
-const DROPPED: &str = "Not sent";
-const DROPPED_ON: &str = "dropped on";
+pub(super) const DROPPED: &str = "Not sent";
+const UNRUN: &str = "The session ended or its host restarted before this was seen to run";
+const HOST_RESTARTED: &str = "the host restarted in the middle of the run";
+pub(super) const DROPPED_ON: &str = "dropped on";
 const CHANGED_ON: &str = "changed on";
 const ANSWERED_ON: &str = "answered on";
 const ANOTHER_CLIENT: &str = "another client";
@@ -101,6 +107,9 @@ pub(crate) enum HostUpdate {
     /// The host refused the tab's rewind, or the agent skipped it, so
     /// nothing was cut.
     RewindSkipped { message: String },
+    /// The tab's rewind never got to the host, or to one that restarted since. Then only
+    /// what the tab was told since says whether that cut.
+    RewindLost { key: CommandKey, message: String },
     /// The host asks the user about a call of the session, or of the
     /// subagent the call `subagent` opened, and waits on its answer.
     Ask {
@@ -397,14 +406,62 @@ fn route_of(routes: &[Route], run_id: u64) -> Option<&Route> {
     routes.iter().rev().find(|route| route.runs_from <= run_id)
 }
 
-pub(super) struct TabHost {
+/// What the runtime of a session in this process says. The tab reads it first and hands
+/// the session its copy.
+struct Tap {
     stream: TabStream,
-    agent_tx: UnboundedSender<Envelope>,
-    /// The session as its host stores it.
+    tab: UnboundedSender<Envelope>,
+    runs_from: u64,
+    /// The stream, once the host before let go of it.
+    held: Option<OwnedMutexGuard<UnboundedReceiver<Envelope>>>,
+}
+
+impl Tap {
+    async fn pass_on(&mut self) -> Infallible {
+        let held = match self.held.take() {
+            Some(held) => held,
+            None => Arc::clone(&self.stream.rx).lock_owned().await,
+        };
+        let held = self.held.insert(held);
+        while let Some(envelope) = held.recv().await {
+            self.stream.pass_on(envelope, &self.tab);
+        }
+        pending().await
+    }
+
+    /// The session is over, so the next host reads on.
+    fn let_go(mut self) {
+        if let Some(mut held) = self.held.take() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runs on a tokio worker, which has a parker of its own"
+            )]
+            while let Ok(envelope) = held.try_recv() {
+                self.stream.pass_on(envelope, &self.tab);
+            }
+        }
+        self.stream.unroute(self.runs_from);
+    }
+}
+
+pub(super) struct TabHost {
+    /// `None` for a session on another host.
+    tap: Option<Tap>,
+    /// Where the WP2 harness waits for the drain of its own runs.
+    #[cfg(test)]
+    drains: UnboundedSender<Envelope>,
+    /// The session as its host stores it. Sealed for one on another host.
     saved: Recorder,
     queue: QueueFeed,
     posted: UnboundedReceiver<Posted>,
-    runs_from: u64,
+    /// Pipelined, so the stream is read while the host answers.
+    acks: FuturesUnordered<BoxFuture<'static, (Asked, Acked)>>,
+    /// The answers ahead of the events that tell what they mean.
+    early: Vec<(Asked, Acked)>,
+    /// What the host took, of which all events are read once nothing else is left to read.
+    taken: Vec<QueueItemId>,
+    /// What a host that restarted had queued, until it had its chance to queue that again.
+    unrun: Vec<Waiting>,
     updates: UnboundedSender<HostUpdate>,
     /// This tab's subscriptions, which name what it caused. A stream lost for
     /// longer than the host's grace comes back under a new one, and what the
@@ -432,13 +489,37 @@ impl TabHost {
         runs_from: u64,
         updates: UnboundedSender<HostUpdate>,
     ) -> Self {
-        Self {
+        let mut host = Self::remote((queue, posted), updates);
+        #[cfg(test)]
+        {
+            host.drains = agent_tx.clone();
+        }
+        host.saved = saved;
+        host.tap = Some(Tap {
             stream,
-            agent_tx,
-            saved,
+            tab: agent_tx,
+            runs_from,
+            held: None,
+        });
+        host
+    }
+
+    /// For a session another process runs and stores.
+    pub(super) fn remote(
+        (queue, posted): (QueueFeed, UnboundedReceiver<Posted>),
+        updates: UnboundedSender<HostUpdate>,
+    ) -> Self {
+        Self {
+            tap: None,
+            #[cfg(test)]
+            drains: unbounded_channel().0,
+            saved: Recorder::default(),
             queue,
             posted,
-            runs_from,
+            acks: FuturesUnordered::new(),
+            early: Vec::new(),
+            taken: Vec::new(),
+            unrun: Vec::new(),
             updates,
             own: Vec::new(),
             config: None,
@@ -450,16 +531,38 @@ impl TabHost {
         }
     }
 
-    /// Serves until the session ended, which only teardown does: Esc ends a
-    /// run, never the session. After a session swap the old host holds the
+    /// Serves a session of this process until it ended, which only teardown does: Esc
+    /// ends a run, never the session. After a session swap the old host holds the
     /// stream until its own session ended, so this one waits for it, and
     /// whichever reads it hands each event to the session it belongs to.
-    /// The host drops a subscriber that falls behind, which ends no session:
-    /// this one subscribes again from where it was.
     ///
     /// The session is on disk once it ended. One whose host died without a word
     /// is stored here instead.
     pub(super) async fn serve(mut self, session: Arc<LocalSession>, subscription: Subscription) {
+        let mut tap = self.tap.take();
+        let ended = tokio::select! {
+            biased;
+            never = spoken(tap.as_mut()) => match never {},
+            ended = self.listen(&*session, subscription) => ended,
+        };
+        // Ahead of the write below, so the next host reads on.
+        if let Some(tap) = tap {
+            tap.let_go();
+        }
+        self.saved.close();
+        if let Some(flushed) = self.saved.flush().filter(|_| !ended) {
+            let _ = timeout(WRITER_DRAIN, flushed).await;
+        }
+    }
+
+    /// Follows the session until its stream is over for good. `true` if the session said
+    /// that it ended. A stream that ends without that, as of a tab that fell behind, ends
+    /// no session: the tab subscribes again from where it was.
+    pub(super) async fn listen(
+        &mut self,
+        session: &dyn SessionPort,
+        subscription: Subscription,
+    ) -> bool {
         let Subscription {
             id,
             epoch,
@@ -467,69 +570,126 @@ impl TabHost {
             ..
         } = subscription;
         self.subscribed(id);
+        // Moves on only once a catch-up came through, so one that breaks off starts over.
         let mut resume = ResumePoint { epoch, seq: Seq(0) };
+        let mut new_epoch = None;
         let mut ended = false;
-        // Pipelined, so the stream is read while the host answers.
-        let mut acks = FuturesUnordered::new();
-        let mut taken = Vec::new();
-        let mut lock = Box::pin(Arc::clone(&self.stream.rx).lock_owned());
-        let mut stream = None;
+        // Takes for as long as a host is away, while the user goes on.
+        let mut again = Fuse::terminated();
         loop {
+            let is_attached = again.is_terminated();
+            // The host tells what a command caused before it answers. So the answer counts
+            // only once all it told is read, and a catch-up is still on its way for a while.
+            let is_current = is_attached && self.catch_up.is_none();
             tokio::select! {
                 biased;
-                held = &mut lock, if stream.is_none() => stream = Some(held),
-                Some(envelope) = next(stream.as_deref_mut()) => {
-                    self.stream.pass_on(envelope, &self.agent_tx);
-                }
-                event = events.next() => match event {
+                event = events.next(), if is_attached => match event {
                     Some(told) => {
-                        resume.seq = told.seq;
+                        let seq = told.seq;
                         ended |= told.origin.is_none()
                             && matches!(told.event, SessionEvent::SessionEnded { .. });
                         self.hear(told);
-                    }
-                    None if ended => break,
-                    None => match session.resubscribe(resume.clone()).await {
-                        Ok(again) => {
-                            self.rebound(again.id, CatchUp::after(&resume, &again.epoch));
-                            resume.epoch = again.epoch;
-                            events = again.events;
+                        if self.catch_up.is_none() {
+                            resume.seq = seq;
+                            if let Some(epoch) = new_epoch.take() {
+                                resume.epoch = epoch;
+                            }
                         }
-                        Err(_) => break,
-                    },
+                    }
+                    None if ended && self.catch_up.is_none() => return true,
+                    None => again = session.resubscribe(resume.clone()).fuse(),
                 },
-                // The host tells what a command caused before it answers, and
-                // by now all it told is read.
-                () = ready(()), if !taken.is_empty() => self.check_taken(mem::take(&mut taken)),
-                () = self.bodies.due() => self.tell_bodies(),
-                Some(Posted { asked, ack }) = self.posted.recv() => {
-                    acks.push(async move { (asked, ack.await) });
+                subscribed = &mut again, if !is_attached => match subscribed {
+                    Ok(subscription) => {
+                        let catch_up = CatchUp::after(&resume, &subscription.epoch);
+                        if catch_up.restarted {
+                            // A daemon that moved the queue brings it back ahead of this.
+                            let ack = session.post(mint_key(), nothing(), None);
+                            self.await_ack(Posted {
+                                asked: Asked::Unrun,
+                                ack,
+                            });
+                        }
+                        self.rebound(subscription.id, catch_up);
+                        new_epoch = Some(subscription.epoch);
+                        events = subscription.events;
+                    }
+                    Err(_) => return false,
+                },
+                () = ready(()), if is_current && !self.early.is_empty() => {
+                    for (asked, acked) in mem::take(&mut self.early) {
+                        self.answered(asked, acked);
+                    }
                 }
-                Some((asked, acked)) = acks.next(), if !acks.is_empty() => match acked {
-                    Ok(_) => match asked {
-                        Asked::Item(item) => taken.push(item),
-                        asked => self.accepted(asked),
-                    },
-                    Err(error) => self.refused(asked, &error),
-                },
+                () = ready(()), if is_current && !self.taken.is_empty() => {
+                    let taken = mem::take(&mut self.taken);
+                    self.check_taken(taken);
+                }
+                () = self.bodies.due() => self.tell_bodies(),
+                Some(posted) = self.posted.recv() => self.await_ack(posted),
+                Some((asked, acked)) = self.acks.next(), if !self.acks.is_empty() => {
+                    // No event tells of what the link refused. The port held back a refusal
+                    // of what may have got there, until all that tells of it was read.
+                    if is_current || acked.as_ref().is_err_and(is_of_the_link) {
+                        self.answered(asked, acked);
+                    } else {
+                        self.early.push((asked, acked));
+                    }
+                }
             }
         }
-        // Released before the write below, its place in line too, so the next
-        // host reads on.
-        drop(lock);
-        if let Some(mut stream) = stream {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "runs on a tokio worker, which has a parker of its own"
-            )]
-            while let Ok(envelope) = stream.try_recv() {
-                self.stream.pass_on(envelope, &self.agent_tx);
+    }
+
+    /// The tab hears no more of the session, and no file of this process keeps what it
+    /// posted. So the user hears of all that was refused or never got an answer. Waits
+    /// for the answers, which must not take long any more. If the session `is_over`, what it
+    /// had queued never runs either.
+    #[cfg(test)]
+    pub(super) async fn settle(&mut self, is_over: bool) {
+        self.posted.close();
+        while let Some(posted) = self.posted.recv().await {
+            self.await_ack(posted);
+        }
+        while let Some(answer) = self.acks.next().await {
+            self.early.push(answer);
+        }
+        for (asked, acked) in mem::take(&mut self.early) {
+            self.answered(asked, acked);
+        }
+        if is_over {
+            for (item, text) in self.queue.unrun() {
+                let drain = drained(self.queue.dropped(&item, &DropReason::Removed));
+                self.tell_unrun(item, &text);
+                if let Some(drain) = drain {
+                    self.tell(drain);
+                }
             }
         }
-        self.stream.unroute(self.runs_from);
-        self.saved.close();
-        if let Some(flushed) = self.saved.flush().filter(|_| !ended) {
-            let _ = timeout(WRITER_DRAIN, flushed).await;
+    }
+
+    fn tell_unrun(&self, item: QueueItemId, text: &str) {
+        let note = Some(format!("{UNRUN}: {text}"));
+        self.tell(HostUpdate::ItemGone { item, note });
+    }
+
+    /// The host that restarted has queued again all it ever will.
+    fn check_unrun(&mut self) {
+        for (item, text) in mem::take(&mut self.unrun) {
+            if !self.queue.holds(&item) {
+                self.tell_unrun(item, &text);
+            }
+        }
+    }
+
+    fn await_ack(&self, Posted { asked, ack }: Posted) {
+        self.acks.push(async move { (asked, ack.await) }.boxed());
+    }
+
+    fn answered(&mut self, asked: Asked, acked: Acked) {
+        match (asked, acked) {
+            (Asked::Item(item), Ok(_)) => self.taken.push(item),
+            (asked, Ok(_)) => self.accepted(asked),
+            (asked, Err(error)) => self.refused(asked, &error),
         }
     }
 
@@ -637,6 +797,12 @@ impl TabHost {
         for told in &catch_up.told {
             view.apply(told);
         }
+        if catch_up.restarted {
+            let transcript = &view.root.transcript;
+            self.queue
+                .landed(|item| transcript.iter().any(|told| told.id.0 == item.0));
+            self.unrun.extend(self.queue.unrun());
+        }
         let queued: Vec<_> = view.queue.iter().map(|queued| queued.id.clone()).collect();
         self.queue.queued(&queued);
         let runs = view.root.runs.clone();
@@ -653,6 +819,25 @@ impl TabHost {
         let missed_end = last
             .filter(|_| runs.iter().any(is_news))
             .and_then(|record| Some((record.run.clone(), record.ended.clone()?)));
+        let is_missed = missed_end.is_some();
+        // A host that restarted names no run of before, so nobody else ends the open one.
+        let cut_off = self.queue.open_run().filter(|_| catch_up.restarted);
+        // Only the last end can have left nothing to run.
+        let mut drain = cut_off
+            .as_ref()
+            .and_then(|run| drained(self.queue.run_ended(run)));
+        let is_quiet = last.is_none_or(|record| record.ended.is_some());
+        let missed_end = missed_end.or_else(|| {
+            let failure = Failure {
+                message: HOST_RESTARTED.into(),
+                kind: FailureKind::Other,
+            };
+            let end = RunEnd {
+                outcome: RunOutcome::Error(failure),
+                spent: SessionTotals::default(),
+            };
+            Some((cut_off.filter(|_| is_quiet)?, end))
+        });
         let attached = catch_up.attaching;
         let standing = catch_up.standing();
 
@@ -660,7 +845,7 @@ impl TabHost {
             view,
             run,
             attached,
-            missed_end: missed_end.is_some(),
+            missed_end: is_missed,
             rewind_taken: self.rewind_taken.clone(),
         }));
         if let Some((ended, end)) = missed_end {
@@ -678,8 +863,6 @@ impl TabHost {
             self.tell_event(event, None);
         }
         self.replaying = true;
-        // Only the last end can have left nothing to run.
-        let mut drain = None;
         for told in &catch_up.told {
             let is_known = match &told.event {
                 SessionEvent::RunStarted { run, .. } | SessionEvent::RunEnded { run, .. } => {
@@ -731,7 +914,7 @@ impl TabHost {
             run_id: Some(run_id),
         } = update
         {
-            let _ = self.agent_tx.send(Envelope {
+            let _ = self.drains.send(Envelope {
                 event: AgentEvent::QueueDrained,
                 subagent: None,
                 run_id,
@@ -853,16 +1036,33 @@ impl TabHost {
                 self.rewind_taken = Some(key.clone());
                 self.tell(HostUpdate::RewindTaken(key));
             }
+            Asked::Unrun => self.check_unrun(),
             _ => {}
         }
+    }
+
+    /// Whether the user waits for `item` and nothing says that it got to the host.
+    fn is_unsent(&self, item: &QueueItemId) -> bool {
+        self.queue.is_unheard(item) && self.queue.waiting(item).is_some()
     }
 
     /// The tab shows what it asked as done already, so a refusal undoes
     /// it: a queued item never runs, a side question ends unanswered, and a
     /// change gives way to the host's setting, with why.
     fn refused(&mut self, asked: Asked, error: &ApiError) {
-        let message = error.to_string();
+        let is_lost = is_of_the_link(error);
+        let message = match error {
+            ApiError::Transport { message } => message.clone(),
+            _ => error.to_string(),
+        };
         let update = match asked {
+            // The host may have it all the same: it listed it, or the user took it back on
+            // its way there. So a run of it that starts yet is the tab's.
+            Asked::Item(item) if is_lost && !self.is_unsent(&item) => {
+                self.taken.push(item.clone());
+                let is_wanted = self.queue.waiting(&item).is_some();
+                (!is_wanted).then_some(HostUpdate::ItemGone { item, note: None })
+            }
             Asked::Item(item) => {
                 let note = match error {
                     ApiError::Ended { .. } => None,
@@ -882,6 +1082,7 @@ impl TabHost {
                 Some(HostUpdate::Config { note })
             }
             Asked::McpToggle => Some(HostUpdate::Refused { message }),
+            Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
             Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
             Asked::SubagentSend => {
                 let reason = subagent_refusal(error);
@@ -892,8 +1093,13 @@ impl TabHost {
                     code: RejectCode::AlreadyResolved,
                     ..
                 } => Some(HostUpdate::AnswerLost { id }),
-                _ => None,
+                _ => is_lost.then_some(HostUpdate::Refused { message }),
             },
+            Asked::Stop => is_lost.then_some(HostUpdate::Refused { message }),
+            Asked::Unrun => {
+                self.check_unrun();
+                None
+            }
             Asked::Cwd => {
                 self.saved.folder_refused();
                 match error {
@@ -925,6 +1131,8 @@ struct CatchUp {
     attaching: bool,
     /// The seq a replay of the log goes on with.
     next: Seq,
+    /// The host lost all it had only in memory.
+    restarted: bool,
     rebuilt: bool,
     told: Vec<Sequenced>,
 }
@@ -934,6 +1142,7 @@ impl CatchUp {
         Self {
             attaching: true,
             next: Seq(0),
+            restarted: false,
             rebuilt: true,
             told: Vec::new(),
         }
@@ -942,10 +1151,12 @@ impl CatchUp {
     /// From `resume`, on the log of `epoch`. A log of another epoch has
     /// nothing to replay from it.
     fn after(resume: &ResumePoint, epoch: &LogEpoch) -> Self {
+        let restarted = resume.epoch != *epoch;
         Self {
             attaching: false,
             next: Seq(resume.seq.0 + 1),
-            rebuilt: resume.epoch != *epoch,
+            restarted,
+            rebuilt: restarted,
             told: Vec::new(),
         }
     }
@@ -1042,11 +1253,18 @@ fn rewind_outcome(
     }
 }
 
-async fn next(stream: Option<&mut UnboundedReceiver<Envelope>>) -> Option<Envelope> {
-    match stream {
-        Some(stream) => stream.recv().await,
+/// A session on another host speaks through its events alone.
+async fn spoken(tap: Option<&mut Tap>) -> Infallible {
+    match tap {
+        Some(tap) => tap.pass_on().await,
         None => pending().await,
     }
+}
+
+/// Whether the way to the host refused it, and not the host. No session of this process
+/// has such a way.
+fn is_of_the_link(error: &ApiError) -> bool {
+    matches!(error, ApiError::Transport { .. })
 }
 
 /// What a change from `old` to `new` touched, so a change made elsewhere
@@ -1088,20 +1306,23 @@ fn described(config: &SessionConfig) -> [String; 7] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::iter;
     use std::slice;
     use std::time::Duration;
 
-    use futures::FutureExt;
+    use futures::stream;
     use maki_agent::{
-        AgentInput, AgentMode, InputSource, SessionDefaults, SessionEvents, TaskEnd, event_stream,
+        AgentInput, AgentMode, InputId, InputSource, SessionDefaults, SessionEvents, TaskEnd,
+        event_stream,
     };
     use maki_protocol::{
-        CommittedMessage, DoneReason, DropReason, MessageId, ProjectAnswers, PromptInput,
-        QueueItem, QueuedWork, RunCause, RunId, RunOutcome, SessionId, SessionTotals, SpanStyle,
-        StyledLine, StyledSpan, ToolCallId,
+        Command, CommittedMessage, DoneReason, DropReason, EndReason, MessageId, ProjectAnswers,
+        PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, SpanStyle, StyledLine,
+        StyledSpan, ToolCallId,
     };
     use maki_providers::Message;
+    use maki_server::LocalWork;
     use maki_server::testing::{LiveBody, body_edit, body_runner};
     use proptest::bool::weighted;
     use proptest::collection::vec;
@@ -1837,6 +2058,113 @@ mod tests {
 
         told.hear(RESUMED_AT, started(NEXT_RUN, &second));
         assert_eq!(told.bubbles(), 2, "{DRAWN_ONCE}");
+    }
+
+    /// Tells the tab one stream after the other, then that the session is over.
+    #[derive(Default)]
+    struct Scripted {
+        streams: StdMutex<VecDeque<Subscription>>,
+        resumed: StdMutex<Vec<ResumePoint>>,
+    }
+
+    impl SessionPort for Scripted {
+        fn post(
+            &self,
+            _key: CommandKey,
+            _command: Command,
+            _local: Option<LocalWork>,
+        ) -> BoxFuture<'static, Acked> {
+            pending().boxed()
+        }
+
+        fn leave(&self) -> Option<InputId> {
+            None
+        }
+
+        fn resubscribe(
+            &self,
+            resume: ResumePoint,
+        ) -> BoxFuture<'_, Result<Subscription, ApiError>> {
+            self.resumed.lock().unwrap().push(resume);
+            let next = self.streams.lock().unwrap().pop_front();
+            let over = ApiError::Ended {
+                session: SessionId(CHILD.into()),
+            };
+            ready(next.ok_or(over)).boxed()
+        }
+    }
+
+    fn streamed(epoch: &str, told: Vec<Sequenced>) -> Subscription {
+        Subscription {
+            id: SubscriptionId(OWN.into()),
+            epoch: LogEpoch(epoch.into()),
+            events: stream::iter(told).boxed(),
+        }
+    }
+
+    /// A far host tells its catch-up over time, so the link can break in the middle. What
+    /// came so far tells the tab nothing, and says not where to go on.
+    #[tokio::test]
+    async fn a_catch_up_that_breaks_off_starts_over() {
+        let mut told = Hosted::new();
+        told.host.catch_up = Some(CatchUp::attaching());
+        let first = streamed(
+            EPOCH,
+            vec![
+                at(RESUMED_AT, SessionEvent::ReplayComplete),
+                at(RESUMED_AT + 1, skipped()),
+            ],
+        );
+        let port = Scripted::default();
+        port.streams.lock().unwrap().extend([
+            streamed(NEW_EPOCH, vec![at(HEAD, skipped())]),
+            streamed(NEW_EPOCH, vec![at(HEAD, SessionEvent::ReplayComplete)]),
+        ]);
+
+        assert!(!told.host.listen(&port, first).await);
+
+        let seen = ResumePoint {
+            epoch: LogEpoch(EPOCH.into()),
+            seq: Seq(RESUMED_AT + 1),
+        };
+        let caught_up = ResumePoint {
+            epoch: LogEpoch(NEW_EPOCH.into()),
+            seq: Seq(HEAD),
+        };
+        let resumed = port.resumed.lock().unwrap();
+        assert_eq!(*resumed, [seen.clone(), seen, caught_up]);
+    }
+
+    /// The session ended while the tab was away, and the link breaks again before the tab
+    /// has all of it.
+    #[tokio::test]
+    async fn an_end_the_tab_heard_half_of_is_asked_for_again() {
+        let mut told = Hosted::new();
+        told.host.catch_up = Some(CatchUp::attaching());
+        let first = streamed(EPOCH, vec![at(RESUMED_AT, SessionEvent::ReplayComplete)]);
+        let ended = || {
+            let ended = SessionEvent::SessionEnded {
+                reason: EndReason::Closed,
+                failure: None,
+                totals: SessionTotals::default(),
+            };
+            at(RESUMED_AT + 1, ended)
+        };
+        let whole = at(RESUMED_AT + 1, SessionEvent::ReplayComplete);
+        let port = Scripted::default();
+        port.streams.lock().unwrap().extend([
+            streamed(EPOCH, vec![ended()]),
+            streamed(EPOCH, vec![ended(), whole]),
+        ]);
+
+        assert!(told.host.listen(&port, first).await);
+
+        let updates = iter::from_fn(|| told.updates.try_recv().ok());
+        let ends = updates.filter(|update| {
+            matches!(update, HostUpdate::Session(told)
+                if matches!(told.event.event, SessionEvent::SessionEnded { .. }))
+        });
+        assert_eq!(ends.count(), 1);
     }
 
     /// A run woken by background work was asked nothing, so no redraw shows an

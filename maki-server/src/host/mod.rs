@@ -489,7 +489,7 @@ impl LocalSession {
                 reply,
             })
             .map_err(|_| ended(&session))?;
-        let subscription = answer.await.map_err(|_| ended(&session))?;
+        let subscription = answered(&self.requests, answer, &session).await?;
         *self.subscription() = subscription.id.clone();
         Ok(subscription)
     }
@@ -1374,7 +1374,7 @@ impl SessionApi for LocalHost {
         })?;
         // An ack can wait for a plugin or a disk, and a cancel sent after it must not.
         drop(in_order);
-        acked.await.map_err(|_| ended(&session))?
+        answered(&hosted.requests, acked, &session).await?
     }
 
     /// The driver registers the subscription it hands out. A log of an ended
@@ -1486,7 +1486,23 @@ async fn request<T>(
     make: impl FnOnce(oneshot::Sender<T>) -> Request,
 ) -> Result<T, ApiError> {
     let answer = post(requests, session, make)?;
-    answer.await.map_err(|_| ended(session))
+    answered(requests, answer, session).await
+}
+
+/// What the session answers to a request. One that was on its way as the session's task
+/// went is dropped by nobody while somebody may still send others, so its answer alone
+/// would be waited for in vain.
+async fn answered<T>(
+    requests: &UnboundedSender<Request>,
+    mut answer: oneshot::Receiver<T>,
+    session: &SessionId,
+) -> Result<T, ApiError> {
+    tokio::select! {
+        biased;
+        told = &mut answer => told.ok(),
+        () = requests.closed() => answer.try_recv().ok(),
+    }
+    .ok_or_else(|| ended(session))
 }
 
 /// [`request`] without the wait for its answer.
@@ -1880,6 +1896,7 @@ mod tests {
         Case, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, guarded_call, local_host,
     };
 
+    const SESSION_GONE: &str = "session-gone";
     const FIRST: &str = "k-1";
     const SECOND: &str = "k-2";
     const THIRD: &str = "k-3";
@@ -3689,6 +3706,32 @@ maki.api.register_tool({
         assert!(host.registry.subscriptions().is_empty());
         assert_eq!(host.detach(&dropped).await, Err(not_subscribed(&dropped)));
         host.close(session).await.unwrap();
+    }
+
+    /// The task of the session goes while a request is on its way. Whoever waits hears that
+    /// the session ended, or the answer if that was sent just before.
+    #[test_case(false ; "unread")]
+    #[test_case(true ; "answered_last")]
+    #[tokio::test]
+    async fn a_request_to_a_session_that_is_gone_is_answered(is_told: bool) {
+        let session = SessionId(SESSION_GONE.into());
+        let (requests, inbox) = unbounded_channel();
+        let (reply, answer) = oneshot::channel();
+        drop(inbox);
+        // The queue has it still.
+        let mut unread = Some(reply);
+        if is_told {
+            let _ = unread.take().unwrap().send(());
+        }
+
+        let told = answered(&requests, answer, &session).now_or_never();
+
+        let expected = if is_told {
+            Ok(())
+        } else {
+            Err(ended(&session))
+        };
+        assert_eq!(told, Some(expected));
     }
 
     /// A caller that gave up before the reply leaves no client behind to

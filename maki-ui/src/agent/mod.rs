@@ -1,6 +1,9 @@
 mod host;
 #[cfg(test)]
 mod model;
+mod port;
+#[cfg(test)]
+mod remote;
 mod settings;
 pub(crate) mod shared_queue;
 
@@ -40,6 +43,7 @@ use crate::{AppSession, Claimed};
 
 pub(crate) use self::host::{HostUpdate, Resync, Told};
 use self::host::{TabHost, TabStream};
+use self::settings::Said;
 pub(crate) use self::settings::{DRAFT_GAP, Kept};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 
@@ -374,10 +378,9 @@ fn attach_session(
     });
     let session = Arc::new(session);
     let (queue, queue_feed, posted) = shared_queue::queue(Some(shared_queue::Start {
-        host: Arc::clone(&session),
+        host: Arc::clone(&session) as _,
         config,
-        asked,
-        meta: &opened.meta,
+        said: Said::starting(&opened.meta, asked),
     }));
     stream.route(runs_from, feed);
     let (updates, host_rx) = unbounded_channel();

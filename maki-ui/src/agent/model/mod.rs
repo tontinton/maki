@@ -89,6 +89,7 @@ mod overheard;
 mod process;
 mod script;
 mod stored;
+mod wire;
 mod world;
 
 use std::ops::Range;

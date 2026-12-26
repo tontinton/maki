@@ -1,0 +1,1454 @@
+//! Random orders of what a tab, another client, the model and the link do to one session
+//! of another host. The tab's end of the session, the wire and the host are the real ones.
+//! The app is the one of a local tab until a tab without a stored session exists, so the
+//! world hands it what a rewind picks from.
+//!
+//! The files are the host's and the tab has no tap, so nothing here looks at either.
+//!
+//! What must hold after each step, whatever the order:
+//! - The tab is on its session, however long the host was away.
+//! - The tab reads as streaming in an open run and as working while something it sent is
+//!   not over, unless the user let go of that.
+//! - No prompt, word of a reply or call shows twice.
+//! - A run the user cut shows nothing more, unless the chat is drawn anew.
+//!
+//! What must hold once the link is back and all is settled:
+//! - The host has nothing queued or open, and the tab folded what a client that just came
+//!   is told.
+//! - The tab is idle and lists nothing. It shows what the transcript has, in its order, but
+//!   for what the user cut.
+//! - Each prompt is in the transcript once at most and in the order typed. It ran, waits
+//!   in the input again or was dropped by who sent it, or the user was told. That is only
+//!   for one another client dropped or a host lost, as a link that is gone is waited for.
+//! - A cancel cut only what somebody meant to stop.
+//! - What the user stopped is over, before the model or the work of a call ends it.
+//! - The host has what the user picked, and the draft of the tab unless the phone set one.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::mem;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::KeyCode;
+use maki_acp::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY};
+use maki_acp::{Dialer, RemoteHost};
+use maki_agent::channel::try_recv;
+use maki_agent::tools::{ToolRegistry, ToolSource};
+use maki_agent::{CompactTrigger, SessionMailbox};
+use maki_protocol::{
+    ApiError, BackgroundMode, CancelTarget, Command, Cursor, CursorSide, DoneReason, ExcludedTools,
+    OpenSession, Policy, PromptInput, QuestionMode, QueueItemId, RunCause, RunId, RunOutcome,
+    SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
+};
+use maki_providers::AgentError;
+use maki_server::persist::Recorder;
+use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
+use maki_server::testing::sessions::{
+    Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, restart, state_dir, trace, traced,
+    work_as_plugins_do, work_ignores_stops,
+};
+use maki_server::testing::{ScriptedStack, Watch};
+use maki_server::{HostParams, LocalHost};
+use maki_storage::StateDir;
+use proptest::collection::vec;
+use proptest::prelude::{Just, Strategy, any, prop_oneof};
+use tempfile::TempDir;
+use test_case::test_case;
+use tokio::runtime::Builder;
+use tokio::task::yield_now;
+use tokio::time::sleep;
+
+use self::Step::{
+    Away, Call, Cancel, Cut, Draft, EndWork, Fail, Finish, Hear, HearAll, Overload, Pass,
+    PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer,
+    PickThinking, PlugIn, Remove, Rest, Restart, Rewind, Run, RunAll, Say, Tick, Type, TypeCompact,
+    Unplug, Wait,
+};
+use super::script::Script;
+use super::world::{
+    A_TICK, A_WHILE, DRAFT_KEY, Fate, MAX_ROUNDS, Phone, Prompt, Words, chat_words, is_prompt,
+    message_words, open_run, rewind_entry, transcript_words, words_of,
+};
+use super::{
+    CASES_VAR, FEW_LIVE, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed,
+    outline,
+};
+use crate::agent::host::{DROPPED, DROPPED_ON};
+use crate::agent::remote::RemoteTab;
+use crate::agent::shared_queue::{QueueItem, QueuedInput};
+use crate::agent::{HostUpdate, tui_subscriber};
+use crate::app::tests::test_app;
+use crate::app::{App, Msg, QueuedMessage, SubmitOutcome};
+use crate::components::{Action, Status, key, test_model};
+use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
+
+const CASES: u32 = 100;
+const SEED: u64 = 17;
+const COMPACT_COMMAND: &str = "/compact";
+const LEVELS: [&str; 2] = ["off", "high"];
+const PHONE_DRAFT: &str = "typed on the phone";
+const REFUSED: &str = "the model refused";
+const OVERLOADED: u16 = 529;
+/// Of the client, as a tab reads at once.
+const FEED_CAPACITY: usize = 4096;
+/// A part of a round trip.
+const A_MOMENT: Duration = Duration::from_millis(70);
+/// Longer than a round trip and any wait before a redial or another subscribe.
+const A_REST: Duration = Duration::from_secs(6);
+/// Past the grace, so the host lets the subscription go.
+const LONG: Duration = Duration::from_secs(6 * 60);
+
+/// How the client says that it refused a command itself.
+const OFFLINE: &str = "offline";
+const COMMAND_FILE: &str = ".maki/commands/greet.md";
+const GREET_COMMAND: &str = "/project:greet";
+const GREETING: &str = "say hello to";
+const GREETED: &str = "world";
+
+const NO_COMMAND: &str = "the test writes a custom command";
+const NOT_CONNECTED: &str = "the tab reaches its host";
+const NOT_OPENED: &str = "the host opens a session";
+const HOST_TASK_ENDED: &str = "the tab let go of its session";
+const IDLE_IN_A_RUN: &str = "the user knows of an open run, and the tab reads";
+const NEVER_RESTS: &str = "it never comes to rest";
+const HOST_STILL_QUEUES: &str = "the host still has prompts queued";
+const HOST_STILL_RUNS: &str = "the host still has a run open";
+const OTHER_FOLD: &str = "the tab folded another session than a client that just came";
+const NEVER_IDLE: &str = "the tab works for good";
+const PANEL_NOT_EMPTY: &str = "the panel still lists prompts";
+const NEVER_NOTIFIED: &str = "the end of a turn is never notified";
+const STILL_TRACKED: &str = "the tab still tracks";
+const OUT_OF_ORDER: &str = "the rows are out of order";
+const OUT_OF_TURN: &str = "the prompts ran in another order than they were typed";
+const OTHER_CONFIG: &str = "the host has other settings than the tab";
+const OTHER_DRAFT: &str = "the host has another draft than the tab";
+const REFUSED_FOR_THE_LINK: &str = "a prompt that could wait for the link was refused";
+const DRAINED_IN_A_RUN: &str = "the tab heard the queue drained in a run";
+
+/// What the user, another client, the model, the link or the clock does next. A number
+/// picks from what is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Type,
+    TypeCompact,
+    Remove(u8),
+    /// Esc twice.
+    Cancel,
+    Rewind(u8),
+    Draft,
+    PickThinking(u8),
+    PhonePrompt,
+    PhoneSteer,
+    PhoneDraft,
+    PhoneCancelRun,
+    PhoneCancelAll,
+    PhoneRemove(u8),
+    PhoneRewind(u8),
+    Say,
+    Finish,
+    Call(Kind),
+    Fail,
+    Overload,
+    EndWork(u8),
+    /// The link breaks with all that is on its way, and the next dial gets through.
+    Cut,
+    /// The same, and no dial does until [`PlugIn`].
+    Unplug,
+    PlugIn,
+    /// The host is out of reach until it let go of the subscription.
+    Away,
+    /// The host dies with its queue, its acks and the run in flight, and the session comes
+    /// back from its file.
+    Restart,
+    /// Shorter than the way to a far host.
+    Tick,
+    Wait,
+    /// So many tasks behind the tab get a turn.
+    Run(u8),
+    RunAll,
+    /// The tab hears one update.
+    Hear,
+    HearAll,
+    /// What the event loop does between events.
+    Pass,
+    /// All of it until nothing moves.
+    Rest,
+}
+
+fn any_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        10 => Just(Type),
+        1 => Just(TypeCompact),
+        2 => PICKS.prop_map(Remove),
+        5 => Just(Cancel),
+        2 => PICKS.prop_map(Rewind),
+        2 => Just(Draft),
+        1 => PICKS.prop_map(PickThinking),
+        3 => Just(PhonePrompt),
+        1 => Just(PhoneSteer),
+        1 => Just(PhoneDraft),
+        1 => Just(PhoneCancelRun),
+        1 => Just(PhoneCancelAll),
+        1 => PICKS.prop_map(PhoneRemove),
+        1 => PICKS.prop_map(PhoneRewind),
+        5 => Just(Say),
+        8 => Just(Finish),
+        4 => Kind::any().prop_map(Call),
+        1 => Just(Fail),
+        1 => Just(Overload),
+        3 => PICKS.prop_map(EndWork),
+        6 => Just(Cut),
+        3 => Just(Unplug),
+        4 => Just(PlugIn),
+        1 => Just(Away),
+        1 => Just(Restart),
+        8 => Just(Tick),
+        2 => Just(Wait),
+        6 => TURNS.prop_map(Run),
+        4 => Just(RunAll),
+        6 => Just(Hear),
+        8 => Just(HearAll),
+        3 => Just(Pass),
+        5 => Just(Rest),
+    ]
+}
+
+struct Wire {
+    pipes: Arc<Pipes>,
+    host: Arc<LocalHost>,
+    session: SessionId,
+    script: Script,
+    phone: Phone<LocalHost>,
+    app: App,
+    tab: RemoteTab,
+    notifications: RunNotificationState,
+    prompts: Vec<Prompt>,
+    typed: usize,
+    /// What the tab sent whose end it has not heard.
+    waiting: HashSet<QueueItemId>,
+    /// Every item the tab sent.
+    known: HashSet<QueueItemId>,
+    /// What the tab saw leave the host's queue, for a run it has yet to hear of.
+    handed: HashSet<QueueItemId>,
+    /// Items and runs some client meant to stop, and those of them the user let go of.
+    stopped_items: HashSet<QueueItemId>,
+    stopped_runs: HashSet<RunId>,
+    left_items: HashSet<QueueItemId>,
+    left_runs: HashSet<RunId>,
+    /// The run that said each word, as the tab heard it.
+    said_in: HashMap<String, RunId>,
+    /// The tab took a fold, which tells no single end.
+    resynced: bool,
+    compacted: bool,
+    rewound: bool,
+    /// The thinking level the user picked last.
+    picked: Option<&'static str>,
+    phone_drafts: bool,
+    /// The host lost the draft, and all but the transcript of what had run.
+    restarted: bool,
+    ran_before: HashSet<QueueItemId>,
+    failed: Option<String>,
+    dir: TempDir,
+}
+
+impl Wire {
+    async fn new(feed: Feed, latency: Duration) -> Self {
+        restart(TRACE_VAR);
+        work_as_plugins_do();
+        let dir = state_dir();
+        let command = dir.path().join(COMMAND_FILE);
+        let written = fs::create_dir_all(command.parent().expect(NO_COMMAND));
+        let written = written.and_then(|()| fs::write(command, format!("{GREETING} $ARGUMENTS")));
+        written.expect(NO_COMMAND);
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let script = Script::default();
+        let host = Arc::new(host_on(feed, &script, storage));
+        let open = new_session(None, dir.path());
+        let session = host.open(open).await.expect(NOT_OPENED).id;
+        let phone = Phone::attach(&host, session.clone()).await;
+        let pipes = Pipes::new(host.clone(), dir.path(), latency);
+        let capacity = if feed == Feed::Kept {
+            FEED_CAPACITY
+        } else {
+            FEW_LIVE
+        };
+        let (app, tab) = open_tab(pipes.clone(), session.clone(), capacity).await;
+        Self {
+            pipes,
+            host,
+            session,
+            script,
+            phone,
+            app,
+            tab,
+            notifications: RunNotificationState::default(),
+            prompts: Vec::new(),
+            typed: 0,
+            waiting: HashSet::new(),
+            known: HashSet::new(),
+            handed: HashSet::new(),
+            stopped_items: HashSet::new(),
+            stopped_runs: HashSet::new(),
+            left_items: HashSet::new(),
+            left_runs: HashSet::new(),
+            said_in: HashMap::new(),
+            resynced: false,
+            compacted: false,
+            rewound: false,
+            picked: None,
+            phone_drafts: false,
+            restarted: false,
+            ran_before: HashSet::new(),
+            failed: None,
+            dir,
+        }
+    }
+
+    fn unplug(&self) {
+        self.pipes.unplug(io::ErrorKind::ConnectionRefused);
+    }
+
+    fn next_prompt(&mut self, by_tab: bool) -> String {
+        self.typed += 1;
+        let who = if by_tab { 'p' } else { 'q' };
+        let text = format!("{who}{}", self.typed);
+        self.prompts.push(Prompt::sent(text.clone(), by_tab));
+        text
+    }
+
+    fn type_prompt(&mut self) {
+        let text = self.next_prompt(true);
+        self.submit(text);
+    }
+
+    fn submit(&mut self, text: String) {
+        let images = Vec::new();
+        let typed = QueuedMessage { text, images };
+        if let SubmitOutcome::Started(actions) = self.app.submit_prompt(typed) {
+            self.dispatch(actions);
+        }
+    }
+
+    fn press(&mut self, code: KeyCode) {
+        let actions = self.app.update(Msg::Key(key(code)));
+        self.dispatch(actions);
+    }
+
+    fn type_command(&mut self, command: &str) {
+        self.app.input_box.set_input("");
+        for typed in command.chars() {
+            self.press(KeyCode::Char(typed));
+        }
+        self.press(KeyCode::Enter);
+    }
+
+    /// What the event loop does about them.
+    fn dispatch(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::SendMessage(input) => {
+                    self.notifications = RunNotificationState::default();
+                    self.app.send_prompt(QueuedInput {
+                        text: input.message.clone(),
+                        input: *input,
+                        run_id: self.app.run_id,
+                        displayed: true,
+                    });
+                }
+                Action::CancelAgent { run_id } => {
+                    self.note_cancel();
+                    self.notifications = RunNotificationState::default();
+                    self.tab.queue.cancel_through(run_id);
+                }
+                Action::CancelSubagent { tool_use_id } => {
+                    self.tab.queue.cancel_subagent(tool_use_id);
+                }
+                Action::Rewind(cursor) => self.app.send_rewind(cursor),
+                Action::Compact(extra) => {
+                    self.notifications = RunNotificationState::default();
+                    self.app.queue_compact(CompactTrigger::Manual(extra));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Esc lets go of the run on screen, of all the user sent and of what the host was
+    /// handing to a run.
+    fn note_cancel(&mut self) {
+        let view = self.app.told();
+        let ended = view.root.runs.iter().filter(|it| it.ended.is_some());
+        let ended: HashSet<&QueueItemId> = ended.flat_map(|it| it.cause.items()).collect();
+        let sent = self.known.iter().chain(&self.handed);
+        self.left_items
+            .extend(sent.filter(|item| !ended.contains(item)).cloned());
+        if let Some(open) = open_run(view) {
+            self.left_runs.insert(open.run.clone());
+            self.left_items.extend(open.cause.items().iter().cloned());
+        }
+        self.waiting.clear();
+        self.stopped_runs.extend(self.left_runs.iter().cloned());
+        self.stopped_items.extend(self.left_items.iter().cloned());
+        for prompt in &mut self.prompts {
+            let is_left = prompt.items.iter().any(|it| self.left_items.contains(it));
+            if prompt.awaits_cut || is_left {
+                prompt.doom(Fate::Cut);
+            }
+        }
+    }
+
+    /// All that is there as a client cancels all or cuts the session.
+    fn note_stop(&mut self) {
+        self.stopped_items.extend(self.known.iter().cloned());
+        let items = self.prompts.iter().flat_map(|prompt| &prompt.items);
+        self.stopped_items.extend(items.cloned());
+        let open = open_run(self.app.told()).map(|open| open.run.clone());
+        self.stopped_runs.extend(open);
+    }
+
+    fn doom(&mut self, item: &QueueItemId, fate: Fate) {
+        let mut prompts = self.prompts.iter_mut();
+        if let Some(prompt) = prompts.find(|prompt| prompt.items.contains(item)) {
+            prompt.doom(fate);
+        }
+    }
+
+    async fn take(&mut self, step: Step) -> Checked {
+        match step {
+            Type => self.type_prompt(),
+            TypeCompact => self.type_command(COMPACT_COMMAND),
+            Remove(nth) => {
+                if let Some(at) = pick(nth, self.app.queue.panel_len()) {
+                    let removed = self.tab.queue.panel_item(at);
+                    self.app.queue.remove(at);
+                    if let Some(item) = removed {
+                        self.waiting.remove(&item);
+                        self.doom(&item, Fate::Removed);
+                    }
+                }
+            }
+            Cancel => {
+                self.press(KeyCode::Esc);
+                self.press(KeyCode::Esc);
+                if self.app.any_overlay_open() {
+                    self.press(KeyCode::Esc);
+                }
+            }
+            Rewind(nth) => self.rewind(nth),
+            Draft => self.press(KeyCode::Char(DRAFT_KEY)),
+            PickThinking(nth) => {
+                let level = LEVELS[usize::from(nth) % LEVELS.len()];
+                self.app.set_thinking(level)?;
+                self.picked = Some(level);
+            }
+            PhonePrompt | PhoneSteer => {
+                let text = self.next_prompt(false);
+                let images = Vec::new();
+                let input = PromptInput { text, images };
+                let item = self.phone.send(match step {
+                    PhoneSteer => Command::Steer { input },
+                    _ => Command::Prompt { input },
+                });
+                if let Some(sent) = self.prompts.last_mut() {
+                    sent.items.push(item);
+                }
+            }
+            PhoneDraft => {
+                self.phone_drafts = true;
+                self.phone.send(Command::SetDraft {
+                    text: PHONE_DRAFT.into(),
+                    writers: None,
+                });
+            }
+            PhoneCancelRun => {
+                let open = open_run(self.phone.look().await).map(|open| open.run.clone());
+                if let Some(run) = open {
+                    self.stopped_runs.insert(run.clone());
+                    self.phone.cancel(CancelTarget::Run { run });
+                }
+            }
+            PhoneCancelAll => {
+                let open = open_run(self.phone.look().await).map(|open| open.run.clone());
+                self.stopped_runs.extend(open);
+                let target = CancelTarget::All;
+                self.phone.stop(Command::Cancel { target }, Fate::Dropped);
+            }
+            PhoneRemove(nth) => {
+                let queue = &self.phone.look().await.queue;
+                let item = pick(nth, queue.len()).map(|at| queue[at].id.clone());
+                if let Some(item) = item {
+                    self.doom(&item, Fate::Dropped);
+                    self.phone.send(Command::QueueRemove { item });
+                }
+            }
+            PhoneRewind(nth) => {
+                let transcript = &self.phone.look().await.root.transcript;
+                let prompts = transcript.iter().filter(|told| is_prompt(&told.message));
+                let prompts: Vec<_> = prompts.map(|told| told.id.clone()).collect();
+                if let Some(at) = pick(nth, prompts.len()) {
+                    self.rewound = true;
+                    let to = Cursor {
+                        message: prompts[at].clone(),
+                        side: CursorSide::Before,
+                    };
+                    self.phone.stop(Command::Rewind { to }, Fate::Rewound);
+                }
+            }
+            Say => {
+                self.script.say();
+            }
+            Finish => {
+                self.script.end(None);
+            }
+            Call(kind) => {
+                self.script.end(Some(kind));
+            }
+            Fail => {
+                self.script.fail(AgentError::Tool {
+                    tool: WORK.into(),
+                    message: REFUSED.into(),
+                });
+            }
+            Overload => {
+                self.script.fail(AgentError::Api {
+                    status: OVERLOADED,
+                    message: REFUSED.into(),
+                    retry_after: None,
+                    retry_refused: false,
+                    uncapped: false,
+                });
+            }
+            EndWork(nth) => {
+                end_work(nth);
+            }
+            Cut => self.pipes.cut(),
+            Unplug => self.unplug(),
+            PlugIn => self.pipes.plug_in(),
+            Away => {
+                self.unplug();
+                sleep(LONG).await;
+                self.pipes.plug_in();
+            }
+            Restart => {
+                self.unplug();
+                self.restart().await?;
+                self.pipes.plug_in();
+            }
+            Tick => sleep(A_MOMENT).await,
+            Wait => sleep(A_WHILE).await,
+            Run(turns) => {
+                for _ in 0..turns {
+                    yield_now().await;
+                }
+            }
+            RunAll => sleep(A_TICK).await,
+            Hear => {
+                self.hear();
+            }
+            HearAll => {
+                while self.hear() {}
+                self.pass();
+            }
+            Pass => self.pass(),
+            Rest => while self.catch_up(A_REST).await? {},
+        }
+        // A client binds its dropped stream again within the grace.
+        self.phone.look().await;
+        Ok(())
+    }
+
+    /// While the link is cut, so the tab hears of no end. A host that dies tells none.
+    async fn restart(&mut self) -> Checked {
+        let said = |error: ApiError| error.to_string();
+        let runs = self.phone.look().await.root.runs.iter();
+        self.ran_before
+            .extend(runs.flat_map(|record| record.cause.items().iter().cloned()));
+        self.host.close(self.session.clone()).await.map_err(said)?;
+        let resume = OpenSession::Resume {
+            id: self.session.clone(),
+            cwd: None,
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let resumed = match self.host.open(resume).await {
+            // It ran nothing yet, so no file has it.
+            Err(ApiError::NotFound { .. }) => {
+                let id = Some(self.session.clone());
+                self.host.open(new_session(id, self.dir.path())).await
+            }
+            resumed => resumed,
+        };
+        resumed.map_err(said)?;
+        self.phone = Phone::attach(&self.host, self.session.clone()).await;
+        // One may have begun as the host went.
+        let stored = self.phone.look().await.root.transcript.iter();
+        self.ran_before
+            .extend(stored.map(|told| QueueItemId(told.id.0.clone())));
+        self.restarted = true;
+        for prompt in self.prompts.iter_mut().filter(|prompt| !prompt.by_tab) {
+            prompt.doom(Fate::Dropped);
+        }
+        Ok(())
+    }
+
+    fn rewind(&mut self, nth: u8) {
+        let transcript = self.app.told().root.transcript.iter();
+        let messages: Vec<_> = transcript.map(|told| told.message.clone()).collect();
+        let entry = rewind_entry(&messages, nth);
+        self.app.state.session_mut().replace_messages(messages);
+        let Some(entry) = entry else {
+            return;
+        };
+        let actions = self.app.rewind_to(entry);
+        if actions.is_empty() {
+            return;
+        }
+        self.rewound = true;
+        self.note_stop();
+        self.dispatch(actions);
+        let shown = chat_words(&mut self.app);
+        for prompt in &mut self.prompts {
+            if !prompt.by_tab || shown.contains(&prompt.text) {
+                prompt.doom(Fate::Rewound);
+            } else {
+                prompt.awaits_cut = true;
+            }
+        }
+    }
+
+    /// Lets all behind the tab run for `time`, and the tab hear what comes of it.
+    /// `false` if that was nothing.
+    async fn catch_up(&mut self, time: Duration) -> Result<bool, String> {
+        sleep(time).await;
+        self.phone.look().await;
+        let mut moved = false;
+        while self.hear() {
+            moved = true;
+            self.note_sent();
+            self.check()?;
+        }
+        self.pass();
+        self.note_sent();
+        self.check()?;
+        Ok(moved)
+    }
+
+    /// `false` once the host has nothing more to tell the tab.
+    fn hear(&mut self) -> bool {
+        let Ok(update) = try_recv(&mut self.tab.host_rx) else {
+            return false;
+        };
+        trace(format!("  told {}", outline(&update)));
+        let before = chat_words(&mut self.app);
+        let listed = self.app.told().queue.iter().map(|it| it.id.clone());
+        self.handed.extend(listed);
+        let flashed = self.app.flash_text().map(str::to_owned);
+        let mut redraws = false;
+        let mut said = Words::new();
+        let mut gone = None;
+        match &update {
+            HostUpdate::Session(told) if told.event.origin.is_none() => match &told.event.event {
+                SessionEvent::MessageChunk { delta, .. } => said.extend(words_of(delta)),
+                SessionEvent::MessageCommitted(told) => said = message_words(&told.message),
+                SessionEvent::ToolCall { call } => said.push(call.id.0.clone()),
+                SessionEvent::ItemDropped { item, .. } => gone = Some(item.clone()),
+                SessionEvent::Compaction { .. } => self.compacted = true,
+                _ => {}
+            },
+            HostUpdate::Resync(resync) => {
+                redraws = true;
+                self.resynced |= !resync.attached;
+                let view = &resync.view;
+                let open = open_run(view).map(|open| open.cause.items());
+                self.waiting.retain(|item| {
+                    view.queue.iter().any(|queued| queued.id == *item)
+                        || open.is_some_and(|items| items.contains(item))
+                });
+            }
+            HostUpdate::ItemGone { item, note } => {
+                gone = Some(item.clone());
+                let mut prompts = self.prompts.iter();
+                let is_wanted =
+                    prompts.any(|prompt| prompt.items.contains(item) && prompt.fate.is_none());
+                let refused = note.as_ref().filter(|it| it.starts_with(DROPPED));
+                if refused.is_some_and(|it| is_wanted && !it.contains(DROPPED_ON)) {
+                    self.fail(REFUSED_FOR_THE_LINK.into());
+                }
+            }
+            HostUpdate::CutElsewhere => redraws = true,
+            HostUpdate::Rewound { .. }
+            | HostUpdate::RewindSkipped { .. }
+            | HostUpdate::RewindLost { .. } => {
+                redraws = true;
+                for prompt in &mut self.prompts {
+                    prompt.awaits_cut = false;
+                }
+            }
+            HostUpdate::Drained { .. } if open_run(self.app.told()).is_some() => {
+                self.fail(DRAINED_IN_A_RUN.into());
+            }
+            _ => {}
+        }
+        let queue = &self.tab.queue;
+        let actions = follow_host(&mut self.app, queue, &mut self.notifications, update);
+        self.dispatch(actions);
+
+        let view = self.app.told();
+        self.handed
+            .retain(|item| !view.queue.iter().any(|queued| queued.id == *item));
+        for record in &view.root.runs {
+            for item in record.cause.items() {
+                self.handed.remove(item);
+                if record.ended.is_some() {
+                    self.waiting.remove(item);
+                }
+            }
+        }
+        if let Some(item) = gone {
+            self.waiting.remove(&item);
+            self.handed.remove(&item);
+            let flash = self.app.flash_text().map(str::to_owned);
+            let mut prompts = self.prompts.iter_mut();
+            if let Some(prompt) = prompts.find(|prompt| prompt.items.contains(&item)) {
+                let is_news = flash != flashed;
+                prompt.told |= is_news && flash.is_some_and(|it| it.contains(&prompt.text));
+            }
+        }
+        self.note_words(&before, said, redraws);
+        true
+    }
+
+    /// What is new on screen is of no run the user cut.
+    fn note_words(&mut self, before: &Words, said: Words, redraws: bool) {
+        let Some(open) = self.app.told().root.runs.last().cloned() else {
+            return;
+        };
+        // The host started it before it heard of the Esc, maybe with a steer of the phone.
+        let items = open.cause.items().iter();
+        let mut own = items.filter(|item| self.known.contains(item)).peekable();
+        if own.peek().is_some() && own.all(|item| self.left_items.contains(item)) {
+            self.left_runs.insert(open.run.clone());
+        }
+        for word in said {
+            let run = self.said_in.entry(word);
+            run.or_insert_with(|| open.run.clone());
+        }
+        if redraws || !self.left_runs.contains(&open.run) {
+            return;
+        }
+        let now = chat_words(&mut self.app);
+        let mut new = now.iter().filter(|word| !before.contains(word));
+        if let Some(word) = new.find(|word| word.starts_with(['r', 'c'])) {
+            self.fail(format!("{word} shows, though the user cut its run"));
+        }
+    }
+
+    fn fail(&mut self, why: String) {
+        self.failed.get_or_insert(why);
+    }
+
+    /// What the event loop does after it drained its channels.
+    fn pass(&mut self) {
+        let due = mem::take(&mut self.app.pending_actions);
+        self.dispatch(due);
+        let status = SessionStatus::of(&self.app);
+        let _ = self.notifications.reconcile(&status);
+        self.app.sync_host();
+    }
+
+    /// The items the tab sent since the last look, by prompt, and the stops of the phone
+    /// that may have landed.
+    fn note_sent(&mut self) {
+        for (item, text, is_own) in self.app.queue.in_flight() {
+            if !is_own || !self.known.insert(item.clone()) {
+                continue;
+            }
+            self.waiting.insert(item.clone());
+            let mut prompts = self.prompts.iter_mut();
+            if let Some(prompt) = prompts.find(|it| it.by_tab && Some(it.text.as_str()) == text) {
+                prompt.items.push(item.clone());
+                prompt.awaits_cut = false;
+            }
+        }
+        for (fate, sent) in mem::take(&mut self.phone.stopping) {
+            self.note_stop();
+            // One the host woke meanwhile, which the tab may have yet to hear of.
+            let found = self.phone.view.root.runs.last();
+            self.stopped_runs.extend(found.map(|it| it.run.clone()));
+            for prompt in &mut self.prompts {
+                prompt.doom(fate);
+            }
+            if !sent.is_finished() {
+                self.phone.stopping.push((fate, sent));
+            }
+        }
+    }
+
+    fn check(&mut self) -> Checked {
+        if let Some(why) = self.failed.take() {
+            return Err(why);
+        }
+        ensure(!self.tab.is_finished(), || HOST_TASK_ENDED.into())?;
+        let app = &self.app;
+        let open = open_run(app.told()).filter(|open| !self.left_runs.contains(&open.run));
+        ensure(open.is_none() || app.status == Status::Streaming, || {
+            format!("{IDLE_IN_A_RUN} {:?}", app.status)
+        })?;
+        ensure(self.waiting.is_empty() || app.is_working(), || {
+            format!("the tab reads idle, though {:?} is not over", self.waiting)
+        })?;
+        let words = chat_words(&mut self.app);
+        for (at, word) in words.iter().enumerate() {
+            ensure(!words[..at].contains(word), || {
+                format!("{word} shows twice: {words:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The link is back, the model answers, and all work is done.
+    async fn settle(&mut self) -> Checked {
+        self.pipes.plug_in();
+        while self.catch_up(A_WHILE).await? {}
+        self.check_stopped().await?;
+        let mut rested = 0;
+        let mut wound_up = false;
+        for _ in 0..MAX_ROUNDS {
+            let mut moved = self.catch_up(A_WHILE).await?;
+            moved |= self.script.end(None) || end_work(0);
+            rested = if moved { 0 } else { rested + 1 };
+            if rested > 1 && !mem::replace(&mut wound_up, true) {
+                // What the tab lost sight of is let go of as the next run starts.
+                self.type_prompt();
+                self.note_sent();
+                rested = 0;
+            }
+            if rested > 1 {
+                return self.check_settled().await;
+            }
+        }
+        Err(NEVER_RESTS.into())
+    }
+
+    /// What the user stopped hears of it however late, and nothing but that ends it.
+    async fn check_stopped(&mut self) -> Checked {
+        let Some(open) = open_run(self.phone.look().await) else {
+            return Ok(());
+        };
+        let items = open.cause.items();
+        let is_left = self.left_runs.contains(&open.run)
+            || !items.is_empty() && items.iter().all(|item| self.left_items.contains(item));
+        ensure(!is_left, || {
+            format!("{open:?} goes on, though the user stopped it")
+        })
+    }
+
+    async fn check_settled(&mut self) -> Checked {
+        let mut fresh = Watch::attach(&*self.host, &self.session, tui_subscriber()).await;
+        self.catch_up(A_WHILE).await?;
+        fresh.ready();
+        let view = &fresh.view;
+        // The one that just came may be dropped before it hears who is there.
+        let without_clients = |view: &SessionView| SessionView {
+            clients: Vec::new(),
+            ..view.clone()
+        };
+        ensure(view.queue.is_empty(), || HOST_STILL_QUEUES.into())?;
+        ensure(open_run(view).is_none(), || HOST_STILL_RUNS.into())?;
+        let app = &self.app;
+        let is_same = without_clients(app.told()) == without_clients(view);
+        ensure(is_same, || {
+            format!("{OTHER_FOLD}: {:?}, not {view:?}", app.told())
+        })?;
+        let is_idle = matches!(app.status, Status::Idle | Status::Error { .. });
+        ensure(is_idle && !app.is_working(), || {
+            format!("{NEVER_IDLE} as {:?}", app.status)
+        })?;
+        ensure(app.queue.panel_len() == 0, || PANEL_NOT_EMPTY.into())?;
+        ensure(!self.notifications.waiting_for_drain(), || {
+            NEVER_NOTIFIED.into()
+        })?;
+        let in_flight = app.queue.in_flight().map(|_| "in_flight");
+        let left = self.tab.queue.tracked().into_iter().chain(in_flight);
+        let left: Vec<_> = left.collect();
+        ensure(left.is_empty(), || format!("{STILL_TRACKED} {left:?}"))?;
+        let shown = self.tab.queue.shown_config();
+        ensure(shown == view.config, || {
+            format!("{OTHER_CONFIG}: {:?}, not {shown:?}", view.config)
+        })?;
+        let thinking = view.config.as_ref().and_then(|it| it.thinking.as_deref());
+        // A host stores a level only once a run had it.
+        let is_kept = self.picked.is_none() || self.picked == thinking || self.restarted;
+        ensure(is_kept, || {
+            format!("the user picked {:?}, not {thinking:?}", self.picked)
+        })?;
+        let draft = app.kept().draft.text;
+        let is_the_phones = self.phone_drafts && view.draft == PHONE_DRAFT;
+        ensure(
+            view.draft == draft || is_the_phones || self.restarted,
+            || format!("{OTHER_DRAFT}: {:?}, not {draft:?}", view.draft),
+        )?;
+        let mut causes = view.root.runs.iter().map(|record| &record.cause);
+        self.compacted |= causes.any(|cause| matches!(cause, RunCause::Compact { .. }));
+        self.check_runs(view)?;
+        self.check_words(view)?;
+        self.check_prompts(view)
+    }
+
+    /// A cancel hits only what the user saw, or another client named.
+    fn check_runs(&self, view: &SessionView) -> Checked {
+        for record in &view.root.runs {
+            let is_cancelled = record.ended.as_ref().is_some_and(|end| {
+                let outcome = &end.outcome;
+                matches!(outcome, RunOutcome::Done { reason, .. } if *reason == DoneReason::Cancelled)
+            });
+            let items = record.cause.items();
+            let is_own = items.iter().any(|item| self.known.contains(item));
+            // A cut hits what it finds there, which nobody knew as they asked for it.
+            let is_meant = self.rewound && !is_own
+                || self.stopped_runs.contains(&record.run)
+                || items.iter().any(|item| self.stopped_items.contains(item));
+            ensure(!is_cancelled || is_meant, || {
+                format!("the run {record:?} was cut, though nobody meant it")
+            })?;
+            let is_new =
+                |item: &&QueueItemId| self.known.contains(item) && !self.left_items.contains(item);
+            let is_left = is_cancelled && self.left_runs.contains(&record.run);
+            ensure(!is_left || !items.iter().any(|it| is_new(&it)), || {
+                format!("a prompt typed after Esc went with {record:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Whether the user cut the run `word` is of.
+    fn is_left(&self, word: &str) -> bool {
+        let run = self.said_in.get(word);
+        let mut prompts = self.prompts.iter().filter(|prompt| prompt.text == word);
+        run.is_some_and(|run| self.left_runs.contains(run))
+            || prompts.any(|it| it.items.iter().any(|item| self.left_items.contains(item)))
+    }
+
+    /// The rows agree with the transcript.
+    fn check_words(&mut self, view: &SessionView) -> Checked {
+        let told = transcript_words(view);
+        let shown = chat_words(&mut self.app);
+        let seen = format!("shown {shown:?}, told {told:?}");
+        for word in &told {
+            ensure(
+                shown.contains(word) || self.is_left(word) || self.compacted,
+                || format!("{word} does not show: {seen}"),
+            )?;
+        }
+        let common = |words: &Words, others: &Words| -> Words {
+            let is_placed = |word: &&String| others.contains(word) && !self.is_left(word);
+            words.iter().filter(is_placed).cloned().collect()
+        };
+        ensure(common(&told, &shown) == common(&shown, &told), || {
+            format!("{OUT_OF_ORDER}: {seen}")
+        })
+    }
+
+    /// No prompt is lost or ran twice, and each that ran has its bubble.
+    fn check_prompts(&mut self, view: &SessionView) -> Checked {
+        let told = transcript_words(view);
+        let shown = chat_words(&mut self.app);
+        let draft = self.app.input_box.buffer.value();
+        for prompt in &self.prompts {
+            let Prompt { text, fate, .. } = prompt;
+            let times = told.iter().filter(|word| *word == text).count();
+            ensure(times < 2, || format!("{text} ran {times} times: {told:?}"))?;
+            ensure(times == 0 || !prompt.told, || {
+                format!("{text} ran, though the user was told that it did not")
+            })?;
+            let mut runs = view.root.runs.iter().map(|record| record.cause.items());
+            let ran = runs.any(|items| items.iter().any(|item| prompt.items.contains(item)));
+            let ran_before = prompt.items.iter().any(|it| self.ran_before.contains(it));
+            let ran = ran || ran_before;
+            let is_dropped = self.resynced && *fate == Some(Fate::Dropped);
+            let is_accounted_for = prompt.told || draft.contains(text) || prompt.is_known();
+            ensure(ran || is_accounted_for || is_dropped, || {
+                format!("{text} is lost ({fate:?})")
+            })?;
+            // A cut on its way takes what the phone sends until it lands.
+            let is_cut = self.rewound && !prompt.by_tab && times == 0;
+            // A host stores no session before the first answer of a model.
+            let is_unstored = ran_before && times == 0;
+            let is_shown = shown.contains(text) || self.is_left(text) || is_cut || is_unstored;
+            ensure(!ran || fate.is_some() || self.compacted || is_shown, || {
+                format!("{text} ran and has no bubble: shown {shown:?}, told {told:?}")
+            })?;
+        }
+        let own = told.iter().filter_map(|word| word.strip_prefix('p'));
+        let own: Vec<u32> = own.filter_map(|nth| nth.parse().ok()).collect();
+        ensure(self.rewound || own.is_sorted(), || {
+            format!("{OUT_OF_TURN}: {told:?}")
+        })
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        background: BackgroundMode::Wake,
+        questions: QuestionMode::Excluded,
+        tools: ExcludedTools::default(),
+    }
+}
+
+fn new_session(id: Option<SessionId>, cwd: &Path) -> OpenSession {
+    OpenSession::New {
+        id,
+        cwd: cwd.to_path_buf(),
+        policy: policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+fn host_on(feed: Feed, script: &Script, storage: StateDir) -> LocalHost {
+    let registry = ToolRegistry::new();
+    let source = ToolSource {
+        plugin: Arc::from(WORK),
+    };
+    let _ = registry.register(Arc::new(Work), source);
+    let stack = ScriptedStack::with_registry(script.clone(), Arc::new(registry));
+    let settings = feed.params(storage.clone()).settings;
+    LocalHost::new(HostParams {
+        settings,
+        ..HostParams::new(Arc::new(stack), storage)
+    })
+}
+
+/// An app on a session of the host `dialer` leads to.
+async fn open_tab(
+    dialer: Arc<dyn Dialer>,
+    session: SessionId,
+    capacity: usize,
+) -> (App, RemoteTab) {
+    let remote = RemoteHost::connect_to_stay(dialer, capacity).await;
+    let remote = Arc::new(remote.expect(NOT_CONNECTED));
+    let opened = RemoteTab::open(remote, session).await;
+    let (tab, view) = opened.expect(NOT_CONNECTED);
+    let mut app = test_app();
+    app.state.update_model(&test_model());
+    app.show_saved(Recorder::default());
+    // An app says nothing to a host without one yet. Nobody ever puts anything in there.
+    app.mailbox = Some(SessionMailbox::register(app.state.session.id));
+    app.queue.set_shared(tab.queue.clone());
+    if let Some(config) = &view.config {
+        tab.queue.adopted_config(app.adopt_config(config));
+    }
+    (app, tab)
+}
+
+/// Plays `steps` and checks the world after each, then looks at the end of it.
+fn play_until(
+    feed: Feed,
+    latency: Duration,
+    steps: &[Step],
+    end: impl AsyncFnOnce(Wire) -> Checked,
+) -> Checked {
+    // Retries wait a random while.
+    fastrand::seed(SEED);
+    let runtime = Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .event_interval(1)
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let mut wire = Wire::new(feed, latency).await;
+        for (at, step) in steps.iter().enumerate() {
+            trace(format!("{step:?}"));
+            let taken = wire.take(*step).await.and_then(|()| {
+                wire.note_sent();
+                wire.check()
+            });
+            taken.map_err(|why| format!("after step {at}, {step:?}: {why}"))?;
+        }
+        end(wire).await
+    })
+}
+
+fn play(feed: Feed, latency: Duration, steps: &[Step]) -> Checked {
+    play_until(feed, latency, steps, async |mut wire| wire.settle().await)
+}
+
+fn latency(is_far: bool) -> Duration {
+    if is_far { REMOTE_LATENCY } else { NO_LATENCY }
+}
+
+#[test]
+fn a_remote_tab_stays_in_step_in_any_order() {
+    let hunt = Hunt {
+        cases_var: CASES_VAR,
+        seed_var: SEED_VAR,
+        cases: CASES,
+        seed: SEED,
+        max_shrinks: MAX_SHRINKS,
+    };
+    hunt.run(
+        &(any_feed(), any::<bool>(), vec(any_step(), 1..=MAX_STEPS)),
+        |(feed, is_far, steps)| play(*feed, latency(*is_far), steps),
+        |(feed, is_far, steps)| format!("far {is_far}\nFeed::{feed:?}, &{steps:?}"),
+    );
+}
+
+/// What the test above found, shrunk, and what a user of a bad link does.
+#[test_case(Feed::Kept, &[Type, Rest, Say, Finish, Rest] ; "a_prompt_and_its_reply")]
+#[test_case(Feed::Kept, &[Type, Cut, Type, Tick, Cut, Rest, Finish] ; "prompts_on_their_way_as_the_link_breaks")]
+#[test_case(Feed::Kept, &[Type, Rest, Unplug, Say, Cancel, Tick, Type, PlugIn, Rest] ; "esc_offline")]
+#[test_case(Feed::Kept, &[Type, Rest, Say, Away, Type, Rest, Finish] ; "a_run_after_the_grace")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Unplug, Type, Rewind(0), HearAll, PlugIn] ; "a_rewind_offline")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Finish, Rest, Away, EndWork(0), Rest] ; "a_result_that_comes_while_the_tab_is_away")]
+#[test_case(Feed::Forgets, &[Type, Type, RunAll, Cancel, Type, HearAll, Rewind(0), Type, Tick, Say, Cancel] ; "an_esc_behind_a_rewind_whose_cut_went_unheard")]
+#[test_case(Feed::Kept, &[Type, Type, Rest, Rewind(0), Finish, Tick, Tick, Tick, Cut] ; "a_rewind_whose_answer_the_link_took")]
+#[test_case(Feed::Forgets, &[Type, Type, Rest, Rewind(0), Finish, Tick, Tick, Tick, Away] ; "a_rewind_whose_cut_the_tab_never_saw")]
+#[test_case(Feed::Kept, &[Type, PhonePrompt, Run(8), Cancel, Away, Finish] ; "an_esc_whose_prompt_the_host_had")]
+#[test_case(Feed::Kept, &[Type, Tick, Tick, PhonePrompt, Tick, Finish, Cut, Cancel] ; "an_esc_as_the_prompt_goes_out_again")]
+#[test_case(Feed::Kept, &[Type, Run(1), PhonePrompt, PhoneCancelAll, Cancel] ; "an_esc_ahead_of_the_first_catch_up")]
+#[test_case(Feed::Kept, &[Type, Type, Rest, Restart, Type] ; "a_host_that_restarts_in_a_run")]
+#[test_case(Feed::Kept, &[Type, Rest, Cancel, Tick, Type, Run(4), Run(5), Rewind(0), Restart] ; "a_prompt_that_ran_unheard_as_the_host_restarts")]
+#[test_case(Feed::Kept, &[PhonePrompt, RunAll, Call(Batch), Rest, Restart] ; "a_host_that_restarts_with_work_in_the_background")]
+#[test_case(Feed::Kept, &[Type, RunAll, Call(MovedTask), Rest, PhoneCancelRun, Tick, EndWork(0), Run(1), PhoneCancelAll] ; "a_cancel_of_all_that_finds_a_woken_run")]
+#[test_case(Feed::Blind, &[Type, Rest, Call(Held), Cut, Cancel, Rest, Type, Call(Quick)] ; "every_event_drops_the_stream")]
+fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
+    for latency in [NO_LATENCY, REMOTE_LATENCY] {
+        if let Err(why) = play(feed, latency, steps) {
+            panic!("at {latency:?}: {why}\n{}", traced());
+        }
+    }
+}
+
+/// Steps, and then what the user of the tab goes through.
+fn wired(latency: Duration, steps: &[Step], end: impl AsyncFnOnce(Wire) -> Checked) {
+    let checked = play_until(Feed::Kept, latency, steps, end);
+    assert_eq!(checked, Ok(()), "{}", traced());
+}
+
+impl Wire {
+    /// The tab hears all there is by then, also of a session that is over.
+    async fn hear_for(&mut self, time: Duration) {
+        sleep(time).await;
+        while self.hear() {}
+        self.note_sent();
+    }
+
+    fn flash(&self) -> &str {
+        self.app.flash_text().unwrap_or_default()
+    }
+
+    async fn said(&self) -> Vec<String> {
+        let view = self.phone.fold().await;
+        let transcript = view.root.transcript.iter();
+        transcript
+            .filter_map(|told| told.message.user_text().map(str::to_owned))
+            .collect()
+    }
+
+    async fn runs(&self) -> usize {
+        self.phone.fold().await.root.runs.len()
+    }
+}
+
+/// The user hears of it at once, and not once the host is back.
+#[test_case(false, A_TICK ; "a_rewind")]
+#[test_case(false, LONG ; "a_rewind_after_the_grace")]
+#[test_case(true, A_TICK ; "a_cancel_of_all")]
+#[test_case(true, LONG ; "a_cancel_of_all_after_the_grace")]
+fn what_must_not_act_late_is_refused_on_screen(cancels: bool, away: Duration) {
+    let steps = [Type, Rest, Finish, Rest];
+    wired(NO_LATENCY, &steps, async |mut wire| {
+        wire.unplug();
+        sleep(away).await;
+        if cancels {
+            let target = CancelTarget::All;
+            wire.tab.queue.stop(Command::Cancel { target });
+        } else {
+            wire.take(Rewind(0)).await?;
+        }
+        wire.hear_for(A_TICK).await;
+        ensure(wire.flash().contains(OFFLINE), || {
+            format!("the user is told {:?}", wire.flash())
+        })?;
+        wire.settle().await
+    });
+}
+
+/// Esc names what it stops, so the host hears of it however late.
+#[test_case(A_TICK ; "for_a_moment")]
+#[test_case(LONG ; "after_the_grace")]
+fn an_esc_offline_stops_the_run_once_the_host_is_back(away: Duration) {
+    wired(
+        REMOTE_LATENCY,
+        &[Type, Rest, Say, Rest],
+        async |mut wire| {
+            wire.unplug();
+            sleep(away).await;
+            wire.take(Cancel).await?;
+            wire.pipes.plug_in();
+            wire.take(Rest).await?;
+            let view = wire.phone.fold().await;
+            ensure(open_run(&view).is_none(), || HOST_STILL_RUNS.into())?;
+            wire.settle().await
+        },
+    );
+}
+
+/// The prompt got to the host or not, and the user took it back before he could know. The
+/// host has to hear that, and must not get the prompt again.
+#[test_case(&[Unplug, Type], Remove(0) ; "removed_before_it_went_out")]
+#[test_case(&[Unplug, Type], Cancel ; "cut_before_it_went_out")]
+#[test_case(&[Type, Tick, Unplug], Remove(0) ; "removed_on_its_way")]
+#[test_case(&[Type, Tick, Unplug], Cancel ; "cut_on_its_way")]
+#[test_case(&[Finish, Rest, Type, Tick, Unplug], Cancel ; "cut_on_its_way_to_an_idle_host")]
+#[test_case(&[Type, Tick, Tick, Tick, Unplug], Remove(0) ; "removed_as_the_host_has_it")]
+#[test_case(&[Type, Tick, Tick, Tick, Unplug], Cancel ; "cut_as_the_host_has_it")]
+fn a_prompt_taken_back_offline_never_runs(sent: &[Step], takes_back: Step) {
+    let steps = [&[Type, Rest, Say], sent, &[takes_back]].concat();
+    wired(REMOTE_LATENCY, &steps, async |mut wire| {
+        let taken = wire.prompts[1].text.clone();
+        sleep(A_REST).await;
+        // Only once the run ahead of it is over could it start.
+        wire.settle().await?;
+        let words: Words = wire
+            .said()
+            .await
+            .iter()
+            .flat_map(|it| words_of(it))
+            .collect();
+        ensure(!words.contains(&taken), || {
+            format!("{taken} ran, though it was taken back: {words:?}")
+        })
+    });
+}
+
+/// A hold goes with its subscription, so a tab that comes back as another says it again.
+#[test]
+fn a_hold_of_wakes_outlives_its_subscription() {
+    let steps = [Type, Rest, Call(Moved), Rest, Finish, Rest];
+    wired(NO_LATENCY, &steps, async |mut wire| {
+        let hold = |wire: &Wire, on| wire.tab.queue.stop(Command::HoldWakes { on });
+        hold(&wire, true);
+        wire.take(Rest).await?;
+        let before = wire.runs().await;
+        wire.take(Away).await?;
+        wire.take(Rest).await?;
+        wire.take(EndWork(0)).await?;
+        wire.take(Rest).await?;
+        let held = wire.runs().await;
+        ensure(held == before, || "a held wake ran".into())?;
+        hold(&wire, false);
+        wire.take(Rest).await?;
+        let woken = wire.runs().await;
+        ensure(woken == before + 1, || "the wake never ran".into())?;
+        wire.settle().await
+    });
+}
+
+/// The app builds an input for the agent of its own process. Another host gets what was
+/// typed, and knows its commands itself.
+#[test]
+fn a_command_goes_out_as_it_was_typed() {
+    wired(NO_LATENCY, &[], async |mut wire| {
+        let typed = format!("{GREET_COMMAND} {GREETED}");
+        let input = wire.app.build_agent_input(&QueuedMessage {
+            text: PHONE_DRAFT.into(),
+            images: Vec::new(),
+        });
+        wire.tab.queue.push(QueueItem::Message(QueuedInput {
+            text: typed,
+            input,
+            run_id: 1,
+            displayed: false,
+        }));
+        wire.take(Rest).await?;
+        let said = wire.said().await;
+        ensure(said == [format!("{GREETING} {GREETED}")], || {
+            format!("the model was asked {said:?}")
+        })
+    });
+}
+
+/// Nothing the user typed is lost without a word as he quits.
+#[test]
+fn a_tab_that_leaves_waits_for_what_it_sent() {
+    wired(
+        REMOTE_LATENCY,
+        &[Type, Rest, Finish, Rest, Type],
+        async |wire| {
+            let sent = wire.prompts[1].text.clone();
+            ensure(wire.tab.queue.close() == 0, || {
+                "the tab numbers runs it never made".into()
+            })?;
+            let notes = wire.tab.leave().await;
+            ensure(notes.is_empty(), || format!("the user is told {notes:?}"))?;
+            sleep(A_REST).await;
+            let view = wire.phone.fold().await;
+            let words = transcript_words(&view);
+            ensure(words.contains(&sent), || {
+                format!("{sent} never ran: {words:?}")
+            })?;
+            let clients = view.clients.len();
+            ensure(clients == 1, || {
+                format!("{clients} clients are there beside the one that asks")
+            })
+        },
+    );
+}
+
+#[test_case(A_TICK ; "for_a_moment")]
+#[test_case(LONG ; "after_the_grace")]
+fn a_tab_that_leaves_offline_says_what_never_went_out(away: Duration) {
+    let steps = [Type, Rest, Finish, Rest];
+    wired(NO_LATENCY, &steps, async |mut wire| {
+        wire.unplug();
+        sleep(away).await;
+        wire.take(Type).await?;
+        let lost = wire.prompts[1].text.clone();
+        let notes = wire.tab.leave().await;
+        ensure(notes.iter().any(|note| note.contains(&lost)), || {
+            format!("{lost} is lost, and the user is told {notes:?}")
+        })
+    });
+}
+
+/// The host took the rewind and waits for the end of the run it cuts, but the link broke
+/// before it could say so. The prompt comes back for the user to change all the same.
+#[test]
+fn a_rewind_whose_answer_got_lost_ahead_of_its_cut_goes_on() {
+    wired(
+        REMOTE_LATENCY,
+        &[Type, Rest, Call(Held), Rest],
+        async |mut wire| {
+            work_ignores_stops(true);
+            wire.take(Rewind(0)).await?;
+            sleep(REMOTE_LATENCY + A_MOMENT).await;
+            wire.take(Cut).await?;
+            wire.take(Rest).await?;
+            end_work(0);
+            wire.take(Rest).await?;
+            let draft = wire.app.input_box.buffer.value();
+            ensure(draft == wire.prompts[0].text, || {
+                format!(
+                    "the input has {draft:?}, and the user is told {:?}",
+                    wire.flash()
+                )
+            })?;
+            wire.settle().await
+        },
+    );
+}
+
+/// The link broke with a rewind on its way, and the user heard that the host did not cut. So
+/// it must not do that when the rewind gets there after all.
+#[test]
+fn a_rewind_the_tab_gave_up_on_comes_too_late() {
+    wired(
+        REMOTE_LATENCY,
+        &[Type, Rest, Finish, Rest],
+        async |mut wire| {
+            let transcript = wire.phone.look().await.root.transcript.clone();
+            let to = Cursor {
+                message: transcript[0].id.clone(),
+                side: CursorSide::Before,
+            };
+            let key = wire.tab.queue.rewind(to.clone(), Vec::new());
+            wire.take(Cut).await?;
+            wire.take(Rest).await?;
+            let late = wire.phone.resend(key, Command::Rewind { to }).await;
+            ensure(late.is_err(), || format!("the host takes it: {late:?}"))?;
+            wire.take(Rest).await?;
+            ensure(!wire.said().await.is_empty(), || "it cut after all".into())
+        },
+    );
+}
+
+/// Nobody keeps what a session on another host had queued as it went.
+#[test_case(false, false ; "closed_by_another_client")]
+#[test_case(false, true ; "closed_while_the_tab_was_away")]
+#[test_case(true, true ; "lost_with_the_host")]
+fn a_prompt_that_went_with_its_host_is_told(restarts: bool, is_away: bool) {
+    let steps = [Type, Rest, Say, Type, Rest];
+    wired(REMOTE_LATENCY, &steps, async |mut wire| {
+        if is_away {
+            wire.unplug();
+            sleep(A_TICK).await;
+        }
+        if restarts {
+            wire.restart().await?;
+        } else {
+            let closed = wire.host.close(wire.session.clone()).await;
+            closed.map_err(|error| error.to_string())?;
+        }
+        wire.pipes.plug_in();
+        wire.hear_for(A_WHILE).await;
+        let [ran, queued] = &wire.prompts[..] else {
+            return Err("two were typed".into());
+        };
+        ensure(!ran.told && queued.told, || {
+            format!("the user is told {:?}", wire.flash())
+        })?;
+        ensure(!restarts || !wire.app.is_working(), || NEVER_IDLE.into())?;
+        ensure(wire.app.queue.panel_len() == 0, || PANEL_NOT_EMPTY.into())
+    });
+}
+
+/// As he quits, so nothing on screen says it.
+#[test]
+fn a_tab_that_leaves_offline_says_what_was_not_set() {
+    wired(NO_LATENCY, &[], async |mut wire| {
+        wire.unplug();
+        sleep(A_TICK).await;
+        wire.take(PickThinking(1)).await?;
+        wire.take(Pass).await?;
+        let notes = wire.tab.leave().await;
+        ensure(notes.len() == 1, || format!("the user is told {notes:?}"))
+    });
+}
+
+/// How a session or its host goes for good.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    Closed,
+    ClosedOffline,
+    HostRefuses,
+}
+
+/// Only then does the tab's stream end, and the user hears of what he typed since.
+#[test_case(Over::Closed ; "closed_by_another_client")]
+#[test_case(Over::ClosedOffline ; "closed_while_the_tab_was_away")]
+#[test_case(Over::HostRefuses ; "a_host_that_lets_nobody_in")]
+fn a_session_that_is_over_ends_the_tab(over: Over) {
+    let steps = [Type, Rest, Finish, Rest];
+    wired(REMOTE_LATENCY, &steps, async |mut wire| {
+        if over != Over::Closed {
+            wire.unplug();
+            wire.hear_for(A_TICK).await;
+        }
+        if over != Over::HostRefuses {
+            let closed = wire.host.close(wire.session.clone()).await;
+            closed.map_err(|error| error.to_string())?;
+        }
+        wire.type_prompt();
+        wire.note_sent();
+        match over {
+            Over::HostRefuses => wire.pipes.unplug(io::ErrorKind::PermissionDenied),
+            Over::Closed | Over::ClosedOffline => wire.pipes.plug_in(),
+        }
+        wire.hear_for(A_WHILE).await;
+        ensure(wire.tab.is_finished(), || "the tab goes on".into())?;
+        let lost = &wire.prompts[1];
+        ensure(lost.told, || {
+            format!(
+                "{} is lost, and the user is told {:?}",
+                lost.text,
+                wire.flash()
+            )
+        })
+    });
+}

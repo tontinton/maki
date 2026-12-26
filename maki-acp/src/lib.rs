@@ -19,7 +19,7 @@ pub mod testing;
 pub mod translate;
 pub mod v2;
 
-pub use outbox::Outbox;
+pub use outbox::{Outbox, may_have_acted};
 pub use remote_host::{Dialer, LinkState, RemoteHost};
 pub use router::RELAYED_ENV;
 

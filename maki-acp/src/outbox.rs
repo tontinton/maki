@@ -4,6 +4,7 @@
 //! lost link left unanswered go out again under their keys, which the host
 //! acts on once (decision 15).
 
+use std::collections::HashSet;
 use std::future::ready;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,14 +14,15 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_agent::command::{COMMAND_PREFIX, COMPACT_NAME};
 use maki_protocol::{
-    ApiError, CancelTarget, Command, CommandAck, CommandKey, LogEpoch, Subscription, SubscriptionId,
+    ApiError, CancelTarget, Command, CommandAck, CommandKey, LogEpoch, QueueItemId, Subscription,
+    SubscriptionId,
 };
 use serde_json::Value;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::connection::{Connection, RpcError, lock};
+use crate::connection::{Connection, MAX_LINE_BYTES, RpcError, lock};
 use crate::native::{API_ERROR, SEND, SendParams};
 use crate::remote_host::{RemoteHost, Shared, internal, read, request, transport};
 
@@ -30,17 +32,25 @@ pub(crate) const IN_FLIGHT_MAX: usize = 64;
 /// What may wait for a host that stays away.
 pub(crate) const QUEUED_MAX: usize = 1024;
 pub(crate) const QUEUED_BYTES_MAX: usize = 64 * 1024 * 1024;
+/// The longest command a line has room for, beside its key, its subscription and the call.
+const COMMAND_BYTES_MAX: usize = MAX_LINE_BYTES - 512;
 /// How long a command waits that the daemon had no worker for. The stream
 /// ends with the worker, so mostly the next subscription cuts it short.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 pub(crate) const OFFLINE: &str = "offline, and this command is not kept until the host is back";
 pub(crate) const FULL: &str = "too many commands wait for the host already";
+pub(crate) const TOO_LONG: &str = "more than the 32 MiB that go to the host at once";
 pub(crate) const UNANSWERED: &str =
     "the link dropped before the host answered, so the command may have run";
 pub(crate) const RESTARTED: &str =
     "the host restarted before it answered, so the command may have run";
 pub(crate) const TAKEN_BACK: &str = "taken back before it went out";
 pub(crate) const CLOSED: &str = "the session was left before the host answered";
+
+/// Whether the host may have acted on a command that an [`Outbox`] refused with `error`.
+pub fn may_have_acted(error: &ApiError) -> bool {
+    matches!(error, ApiError::Transport { message } if message == UNANSWERED || message == RESTARTED)
+}
 
 type Acked = Result<CommandAck, ApiError>;
 type Answers = FuturesUnordered<BoxFuture<'static, (CommandKey, Result<Value, RpcError>)>>;
@@ -63,7 +73,9 @@ struct Queue {
     /// Oldest first. Those in flight come before the rest.
     entries: Vec<Entry>,
     bytes: usize,
-    /// Set once the host is out of reach for good.
+    /// How many there are.
+    waiting: watch::Sender<usize>,
+    /// Set once the host is out of reach for good, or the caller closed it.
     gone: Option<ApiError>,
 }
 
@@ -160,6 +172,17 @@ impl Entry {
     }
 }
 
+/// The item `command` takes back, if it does.
+fn taken_back_by(command: &Command) -> Option<&QueueItemId> {
+    match command {
+        Command::QueueRemove { item }
+        | Command::Cancel {
+            target: CancelTarget::Item { item },
+        } => Some(item),
+        _ => None,
+    }
+}
+
 /// Whether the host queues a prompt of `text` as a compaction, which leaves
 /// no message it is known by.
 fn is_compaction(text: &str) -> bool {
@@ -173,7 +196,12 @@ impl Queue {
     fn take(&mut self, at: usize) -> Entry {
         let entry = self.entries.remove(at);
         self.bytes -= entry.bytes;
+        self.count();
         entry
+    }
+
+    fn count(&self) {
+        self.waiting.send_replace(self.entries.len());
     }
 
     /// Settles every command `which` picks out of those not in flight.
@@ -185,6 +213,7 @@ impl Queue {
             self.bytes -= entry.bytes;
             entry.settle(acked.clone());
         }
+        self.count();
     }
 
     /// A draft says all the ones before it did, so they count as accepted.
@@ -205,11 +234,7 @@ impl Queue {
     /// start it before it reads the command. `true` if the host never heard of
     /// the item, so there is nothing to tell it.
     fn take_back(&mut self, command: &Command) -> bool {
-        let (Command::QueueRemove { item }
-        | Command::Cancel {
-            target: CancelTarget::Item { item },
-        }) = command
-        else {
+        let Some(item) = taken_back_by(command) else {
             return false;
         };
         let waits = |entry: &Entry| !entry.in_flight && entry.params.key.0 == item.0;
@@ -228,6 +253,16 @@ impl Queue {
         self.settle(&Err(transport(OFFLINE)), |entry| {
             entry.offline() == Offline::Refuse
         });
+        // They were on their way as the caller took them back, and may never have got
+        // there. Sent again they would run before the host reads that.
+        let commands = self.entries.iter().map(|entry| &entry.params.command);
+        let taken: HashSet<String> = commands
+            .filter_map(taken_back_by)
+            .map(|item| item.0.clone())
+            .collect();
+        self.settle(&Err(transport(UNANSWERED)), |entry| {
+            taken.contains(&entry.params.key.0)
+        });
         self.keep_newest_draft();
     }
 }
@@ -243,6 +278,7 @@ impl Outbox {
                 epoch: subscription.epoch.clone(),
                 entries: Vec::new(),
                 bytes: 0,
+                waiting: watch::channel(0).0,
                 gone: None,
             }),
             changed: Notify::new(),
@@ -271,8 +307,9 @@ impl Outbox {
     /// nothing back.
     ///
     /// Out of reach of the host, a command that must not act late is refused
-    /// at once. A draft that a newer one replaced counts as accepted. An item
-    /// taken back before it went out never does.
+    /// at once. So is one too long for a line, before it holds up the rest. A
+    /// draft that a newer one replaced counts as accepted. An item taken back
+    /// before it went out never does.
     pub fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
         let (reply, answer) = oneshot::channel();
         let mut queue = lock(&self.inner.queue);
@@ -301,6 +338,9 @@ impl Outbox {
             Ok(encoded) => encoded.len(),
             Err(e) => return refused(internal(&e)),
         };
+        if bytes > COMMAND_BYTES_MAX {
+            return refused(transport(TOO_LONG));
+        }
         // At most one draft waits, so it always fits.
         let is_full = queue.entries.len() >= QUEUED_MAX || queue.bytes + bytes > QUEUED_BYTES_MAX;
         if is_full && offline != Offline::KeepNewest {
@@ -314,10 +354,23 @@ impl Outbox {
             sent: None,
             reply,
         });
+        queue.count();
         queue.keep_newest_draft();
         drop(queue);
         self.inner.changed.notify_one();
         async move { answer.await.unwrap_or_else(|_| Err(transport(CLOSED))) }.boxed()
+    }
+
+    /// Resolves once nothing waits for an answer.
+    pub async fn drained(&self) {
+        let mut waiting = lock(&self.inner.queue).waiting.subscribe();
+        let _ = waiting.wait_for(|waiting| *waiting == 0).await;
+    }
+
+    /// The caller needs the session no more, or it is over. All that waits and all that
+    /// comes is refused with `why`, though the host may have what went out.
+    pub fn close(&self, why: ApiError) {
+        self.inner.give_up(why);
     }
 }
 
@@ -460,6 +513,8 @@ impl Inner {
         for entry in queue.entries.drain(..) {
             entry.settle(Err(gone.clone()));
         }
+        queue.bytes = 0;
+        queue.count();
         queue.gone = Some(gone);
     }
 }

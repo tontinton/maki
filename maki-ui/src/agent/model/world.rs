@@ -22,12 +22,12 @@ use maki_protocol::{
     SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
-use maki_server::AttachingHost;
 use maki_server::persist::rules_to_stored;
 use maki_server::testing::sessions::{
     Checked, WORK, Work, end_work, hosts_fall_behind, hosts_go_on, next_name, pick, restart, trace,
     work_as_plugins_do, work_ignores_stops,
 };
+use maki_server::{AttachingHost, LocalHost};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::StoredMode;
 use tokio::task::{JoinHandle, yield_now};
@@ -47,6 +47,7 @@ use super::script::{Censor, Script};
 use super::stored::Wanted;
 use super::{Feed, Step, TRACE_VAR, outline};
 use crate::OpenSession;
+use crate::agent::port::Acked;
 use crate::agent::shared_queue::mint_key;
 use crate::agent::{DRAFT_GAP, HostUpdate, tui_subscriber};
 use crate::app::{App, Mode, Msg, QueuedMessage, SubmitOutcome};
@@ -84,16 +85,33 @@ pub(super) const A_TICK: Duration = Duration::from_millis(1);
 /// How often the world may come to rest and find more to do.
 pub(super) const MAX_ROUNDS: usize = 200;
 
+/// A host the phone reaches in this process.
+pub(super) trait Reachable: Send + Sync + 'static {
+    fn api(&self) -> &LocalHost;
+}
+
+impl Reachable for AttachingHost {
+    fn api(&self) -> &LocalHost {
+        self.api()
+    }
+}
+
+impl Reachable for LocalHost {
+    fn api(&self) -> &LocalHost {
+        self
+    }
+}
+
 /// Another client of the tab's session. It sends without waiting for the
 /// host's answer, so its commands interleave with the tab's.
-pub(super) struct Phone {
-    pub(super) host: Arc<AttachingHost>,
+pub(super) struct Phone<H = AttachingHost> {
+    pub(super) host: Arc<H>,
     session: SessionId,
     subscription: Subscription,
-    view: SessionView,
+    pub(super) view: SessionView,
     /// A cancel of all or a rewind the host has yet to answer. It hits what is
     /// there once it lands.
-    stopping: Vec<(Fate, JoinHandle<()>)>,
+    pub(super) stopping: Vec<(Fate, JoinHandle<()>)>,
     /// The same for a cancel of one run or item.
     cancelling: Vec<JoinHandle<()>>,
 }
@@ -114,8 +132,8 @@ fn phone_request(session: &SessionId, rebind: Option<SubscriptionId>) -> Subscri
     }
 }
 
-impl Phone {
-    pub(super) async fn attach(host: &Arc<AttachingHost>, session: SessionId) -> Self {
+impl<H: Reachable> Phone<H> {
+    pub(super) async fn attach(host: &Arc<H>, session: SessionId) -> Self {
         let subscription = host
             .api()
             .subscribe(phone_request(&session, None))
@@ -162,17 +180,23 @@ impl Phone {
         (key, sent)
     }
 
+    /// A command of somebody else that comes again.
+    pub(super) async fn resend(&self, key: CommandKey, command: Command) -> Acked {
+        let by = &self.subscription.id;
+        self.host.api().send(by, key, command).await
+    }
+
     /// Returns the item the command queues, if it does.
-    fn send(&self, command: Command) -> QueueItemId {
+    pub(super) fn send(&self, command: Command) -> QueueItemId {
         QueueItemId(self.post(command).0.0)
     }
 
-    fn stop(&mut self, command: Command, fate: Fate) {
+    pub(super) fn stop(&mut self, command: Command, fate: Fate) {
         let (_, sent) = self.post(command);
         self.stopping.push((fate, sent));
     }
 
-    fn cancel(&mut self, target: CancelTarget) {
+    pub(super) fn cancel(&mut self, target: CancelTarget) {
         let (_, sent) = self.post(Command::Cancel { target });
         self.cancelling.push(sent);
     }
@@ -1131,7 +1155,7 @@ impl Prompt {
     }
 
     /// What the user did counts over what another client did.
-    fn doom(&mut self, fate: Fate) {
+    pub(super) fn doom(&mut self, fate: Fate) {
         self.was_dropped |= fate == Fate::Dropped;
         if fate != Fate::Dropped || self.fate.is_none() {
             self.fate = Some(fate);
@@ -1153,12 +1177,12 @@ impl Prompt {
     }
 }
 
-fn is_prompt(message: &Message) -> bool {
+pub(super) fn is_prompt(message: &Message) -> bool {
     message.role == Role::User && !message.is_from_host() && message.user_text().is_some()
 }
 
 /// What the rewind picker hands the tab for its `nth` prompt.
-fn rewind_entry(messages: &[Message], nth: u8) -> Option<RewindEntry> {
+pub(super) fn rewind_entry(messages: &[Message], nth: u8) -> Option<RewindEntry> {
     let prompts = messages.iter().filter(|message| is_prompt(message)).count();
     let at = pick(nth, prompts)?;
     let mut picker = RewindPicker::new();

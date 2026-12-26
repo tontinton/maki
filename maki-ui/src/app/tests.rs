@@ -5461,6 +5461,22 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     assert!(app.chat_of_task(CUT_TURN_ID).is_err());
 }
 
+/// The answer to a rewind the tab saw cut long ago got lost, and only then does the tab
+/// hear of that. The one it asked for since goes on.
+#[test]
+fn a_lost_rewind_takes_no_later_one_with_it() {
+    let mut app = test_app();
+    let messages = [FIRST_PROMPT_ID, SECOND_PROMPT_ID].map(|id| Message::user(id.into()));
+    app.state.session_mut().replace_messages(messages.into());
+    app.rewind_to(entry_at(1));
+    app.pending_rewind.as_mut().unwrap().key = Some(CommandKey(REWIND_KEY.into()));
+
+    app.rewind_lost(&CommandKey(FIRST_PROMPT_ID.into()), String::new());
+    assert!(app.pending_rewind.is_some());
+    app.rewind_lost(&CommandKey(REWIND_KEY.into()), String::new());
+    assert!(app.pending_rewind.is_none());
+}
+
 fn told_alone(event: SessionEvent) -> Told {
     let event = Sequenced {
         seq: Seq(0),

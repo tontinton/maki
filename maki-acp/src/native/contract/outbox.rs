@@ -39,11 +39,13 @@ use super::{
     new_session, prompt, refuse, scripted, serve_subscribe, subscribe_request, subscribed_remote,
     subscriber, to_value,
 };
-use crate::connection::{ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, PARAMS, RpcError};
+use crate::connection::{
+    ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, MAX_LINE_BYTES, PARAMS, RpcError,
+};
 use crate::native::{END, SEND, SendParams, Tagged, rpc_error};
 use crate::outbox::{
     CLOSED, FULL, IN_FLIGHT_MAX, OFFLINE, Outbox, QUEUED_BYTES_MAX, QUEUED_MAX, RESTARTED,
-    TAKEN_BACK, UNANSWERED,
+    TAKEN_BACK, TOO_LONG, UNANSWERED,
 };
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, HOST_GONE, RemoteHost, transport};
 use crate::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY, RawPeer, notification};
@@ -876,6 +878,50 @@ async fn a_prompt_taken_back_after_a_lost_ack_is_not_sent_again() {
     assert_eq!((sent.key, sent.command), (key(SECOND), removal));
 }
 
+/// Both were on their way as the link broke, so the host may have neither. It would run
+/// the prompt before it reads that nobody wants it.
+#[test_case(remove ; "removed")]
+#[test_case(|item| cancel(CancelTarget::Item { item }) ; "cancelled")]
+#[tokio::test(start_paused = true)]
+async fn a_prompt_taken_back_on_its_way_is_not_sent_again(take_back: fn(QueueItemId) -> Command) {
+    let (dialer, [mut first, mut second]) = scripted::<2>();
+    let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
+    let outbox = Outbox::new(&remote, &subscription);
+    let prompted = outbox.post(key(FIRST), prompt());
+    take_send(&mut first).await;
+    let removal = take_back(QueueItemId(FIRST.into()));
+    let removed = outbox.post(key(SECOND), removal.clone());
+    take_send(&mut first).await;
+    drop(first);
+    assert_eq!(guarded(prompted).await, Err(transport(UNANSWERED)));
+
+    guarded(greet(&mut second)).await;
+    serve_subscribe(&mut second, &subscription.id).await;
+    let (asked, sent) = guarded(take_send(&mut second)).await;
+    assert_eq!((sent.key, sent.command), (key(SECOND), removal));
+    accept(&mut second, &asked).await;
+    assert_eq!(guarded(removed).await, Ok(CommandAck::Accepted));
+}
+
+/// A tab that leaves waits for the answers, and gives up on the rest.
+#[tokio::test(start_paused = true)]
+async fn a_closed_outbox_refuses_what_is_left() {
+    let rig = Rig::new(1, REMOTE_LATENCY).await;
+    let prompted = rig.outbox.post(key(FIRST), prompt());
+    guarded(rig.outbox.drained()).await;
+    assert!(prompted.now_or_never().is_some_and(|acked| acked.is_ok()));
+
+    rig.unplug();
+    sleep(TICK).await;
+    let waits = rig.outbox.post(key(SECOND), title(1));
+    assert!(rig.outbox.drained().now_or_never().is_none(), "{EARLY}");
+    rig.outbox.close(transport(CLOSED));
+    rig.outbox.drained().await;
+    for late in [waits, rig.outbox.post(key(THIRD), prompt())] {
+        assert_eq!(late.now_or_never(), Some(Err(transport(CLOSED))));
+    }
+}
+
 /// The host may still have the older draft of the lost link waiting behind a
 /// slow command. Sent again ahead of the newest, it cannot act after it.
 #[tokio::test(start_paused = true)]
@@ -967,6 +1013,17 @@ async fn a_command_the_wire_cannot_carry_is_refused() {
     accept(&mut host, &asked).await;
     assert_eq!(guarded(ack).await, Err(transport(PROMPT)));
     assert_eq!(guarded(next).await, Ok(CommandAck::Accepted));
+}
+
+/// The host would refuse it only once all of it got there, with an Esc waiting behind it.
+#[tokio::test(start_paused = true)]
+async fn a_command_longer_than_a_line_is_refused_at_once() {
+    let (dialer, [mut host]) = scripted::<1>();
+    let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
+    let outbox = Outbox::new(&remote, &subscription);
+    let long = text(PROMPT[..1].repeat(MAX_LINE_BYTES));
+    let refused = outbox.post(key(FIRST), long).now_or_never();
+    assert_eq!(refused, Some(Err(transport(TOO_LONG))));
 }
 
 /// The host keeps the order of one subscription's commands, never of two.

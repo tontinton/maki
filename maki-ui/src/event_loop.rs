@@ -627,6 +627,7 @@ pub(crate) fn follow_host(
         }
         HostUpdate::RewindTaken(key) => app.settle_rewind(Some(&key)),
         HostUpdate::RewindSkipped { message } => app.rewind_skipped(message),
+        HostUpdate::RewindLost { key, message } => app.rewind_lost(&key, message),
         HostUpdate::Ask {
             id,
             subagent,
