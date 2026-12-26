@@ -691,6 +691,11 @@ function collect_commands(node, source, nested)
   if not WALK_THROUGH_TYPES[node:type()] then
     collect_nested(node, source, nested)
     local text = node_text(node, source)
+    -- `git () { rm x; }` starts like a `git` command, so a `git *` rule would
+    -- allow it.
+    if node:type() == "function_definition" and not text:find("^function%s") then
+      text = "function " .. text
+    end
     return text ~= "" and { text } or {}
   end
 

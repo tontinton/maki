@@ -6434,6 +6434,11 @@ fn bash_permission_scopes_never_falls_back_to_json(command: &str) {
     &["cd /tmp", "> log"]
     ; "bodiless_redirect_is_its_own_scope"
 )]
+#[test_case::test_case(
+    "git () { rm x; }",
+    &["function git () { rm x; }"]
+    ; "function_is_not_the_command_it_is_named_after"
+)]
 fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
     let (reg, _host) = builtins_host();
 
