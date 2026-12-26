@@ -7175,6 +7175,30 @@ fn a_normal_binding_rests_while_typing_and_fires_in_normal_mode() {
     assert_eq!(app.input_box.buffer.value(), "j");
 }
 
+/// {bound} lists the modes a plugin binds `<C-h>` in. The app is in insert
+/// mode, so a normal mode binding is not active.
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, &[], KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_is_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, INSERT, KeyCode::Char('h'), KeyModifiers::CONTROL ; "bound_ctrl_h_stays")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, NORMAL, KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_bound_in_another_mode_is_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::ALT), INSERT, KeyCode::Backspace, KeyModifiers::ALT ; "ctrl_alt_h_is_alt_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::NONE, &[], KeyCode::Char('h'), KeyModifiers::NONE ; "plain_h_untouched")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT), &[], KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT) ; "ctrl_shift_h_untouched")]
+#[test_case(KeyCode::Char('g'), KeyModifiers::CONTROL, &[], KeyCode::Char('g'), KeyModifiers::CONTROL ; "other_ctrl_untouched")]
+fn backspace_unless_bound_cases(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    bound: &[InputMode],
+    want_code: KeyCode,
+    want_modifiers: KeyModifiers,
+) {
+    let mut app = test_app();
+    let ctrl_h = plugin_key(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    let _probe = install_binding(&mut app, bound, ctrl_h);
+
+    let got = app.backspace_unless_bound(KeyEvent::new(code, modifiers));
+    assert_eq!((got.code, got.modifiers), (want_code, want_modifiers));
+}
+
 fn type_keys(app: &mut App, text: &str) {
     for c in text.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
@@ -10150,6 +10174,16 @@ fn a_key_an_unfocused_popup_claimed_never_reaches_the_chat_input() {
     assert!(actions.is_empty(), "no turn was sent");
     assert_eq!(app.input_box.buffer.value(), TYPED.to_string());
     assert!(took_a_key(&mut events), "{CLAIM_DELIVERED}");
+}
+
+#[test]
+fn a_ctrl_h_a_popup_claimed_is_not_a_backspace() {
+    let mut app = test_app();
+    let (_events, _cmd_tx) =
+        open_claiming_popup(&mut app, KeyCode::Char('h'), KeyModifiers::CONTROL);
+
+    let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    assert_eq!(app.backspace_unless_bound(ctrl_h), ctrl_h);
 }
 
 /// Everything the popup did not claim is still the chat input's, which is the

@@ -997,7 +997,7 @@ static CTRL_H_IS_BACKSPACE: OnceLock<bool> = OnceLock::new();
 
 /// Some terminals send 0x08 for Backspace, the same byte as Ctrl+H. Only the
 /// Kitty protocol tells the two apart, so without it both are Backspace, like
-/// in readline. Windows reports real keys.
+/// in readline, unless a plugin asked for `<C-h>`. Windows reports real keys.
 ///
 /// `tty_probe::query` would throw away what you type while maki starts, so we
 /// ask through crossterm, which keeps it for the input reader. The price: a

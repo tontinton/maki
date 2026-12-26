@@ -4499,6 +4499,9 @@ Terminals report some keys differently, so maki picks one form:
   `<S-Space>` is `<Space>`. With alt the prefix stays: `<M-S-1>`.
 - Shift+Tab is always `<S-Tab>`, with or without the kitty keyboard
   protocol.
+- Without that protocol, some terminals send the same byte for
+  Backspace and Ctrl+H. Maki reads it as `<BS>`, unless a `<C-h>`
+  binding is active. On those terminals Backspace runs that binding too.
 
 Key strings in a plugin and every module it `require`s are checked at
 load. Each invalid one is logged with its file and line, and the status
