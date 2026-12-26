@@ -2078,6 +2078,7 @@ impl RunState {
             },
         )
         .with_reauth(self.reauth)
+        .with_mode(self.mode.clone())
         .with_loaded_instructions(
             self.loaded_instructions.clone(),
             Arc::clone(&self.instruction_files),
@@ -2444,7 +2445,6 @@ async fn prompt(
     s.history.start_prompt();
     let input = AgentInput {
         earlier,
-        mode: s.mode.clone(),
         ..plugin_input(message, s.opts)
     };
     let (tx, mut feed) = unbounded_channel();
@@ -5502,8 +5502,12 @@ mod tests {
         );
     }
 
+    /// Both ways to go on past the first turn: a new run, and a message that
+    /// carries a mode of its own.
+    #[test_case(false ; "when_a_moved_call_ends")]
+    #[test_case(true ; "when_a_message_comes")]
     #[tokio::test]
-    async fn a_fork_of_a_chat_in_plan_mode_stays_in_it() {
+    async fn a_fork_of_a_chat_in_plan_mode_stays_in_it(message: bool) {
         let lua = Lua::new();
         let (mut ctx, mut requests) = scripted_ctx();
         let chat = origin_chat(&mut ctx, true).snapshot;
@@ -5521,15 +5525,26 @@ mod tests {
         let origin = Origin::publish(planning);
 
         let sess = open_fork(&lua, &ctx, &origin, "").await;
-        prompt_text(&lua, &sess).await;
-        let mode = session_state(&sess, |state| state.mode.clone());
+        let mailbox = session_mailbox(&sess);
+        mailbox.track(MOVED_CALL_ID);
+        let (_, second) = futures::future::join(prompt_text(&lua, &sess), async {
+            requests.recv().await.unwrap();
+            if message {
+                let session = sess.borrow::<LuaSession>().unwrap();
+                send(&lua, &session, SENT_MESSAGE.into(), None).unwrap();
+            } else {
+                mailbox.settle(MOVED_CALL_ID, Some(moved_call_notice(true)));
+            }
+            let second = requests.recv().await.unwrap();
+            mailbox.settle(MOVED_CALL_ID, None);
+            second
+        })
+        .await;
         close(lua.clone(), sess.borrow().unwrap(), None)
             .await
             .unwrap();
 
-        assert_eq!(mode, AgentMode::Plan(FORK_PLAN.into()));
-        let request = requests.recv().await.unwrap();
-        let told = request
+        let told = second
             .messages
             .iter()
             .filter_map(Message::facts_update)
