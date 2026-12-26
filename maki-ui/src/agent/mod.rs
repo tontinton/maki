@@ -1275,8 +1275,7 @@ maki.api.register_tool({
     }
 
     /// A quit cuts a blocking task as Esc does. Its error is the only place the
-    /// model learns the resume id from, and it comes after the tab's last
-    /// checkpoint.
+    /// model learns the resume id from, and it comes after the tab let go.
     #[test]
     fn a_quit_saves_the_resume_id_of_the_task_it_cuts() {
         let task = json!({ "description": RESEARCH_NAME, "prompt": SECOND_PROMPT });

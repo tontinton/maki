@@ -2376,7 +2376,7 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// The only writer of a tab's model, so the app that draws and persists
+    /// The only writer of a tab's model, so the app that draws
     /// it, the host the next pass tells and the per provider usage panel all
     /// move together. Spread over callers, one of them always forgets a piece.
     fn apply_model(&mut self, idx: usize, model: &Model) {

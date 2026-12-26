@@ -23,9 +23,7 @@
 //!
 //! The [`Recorder`] is what writes the sessions of every host, those of a TUI's
 //! tabs too. As a session ends it stores what the loop added while it stopped,
-//! and the host waits for the disk before it lets go of the session. Nobody
-//! uses [`SessionKeeper`] and [`HostFacts`] any more, with which a tab wrote
-//! its own.
+//! and the host waits for the disk before it lets go of the session.
 
 mod recorder;
 
@@ -33,18 +31,15 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem;
 use std::process;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use maki_agent::session::{StoreError, StoredSession, save_new, tool_use_ids};
-use maki_agent::{AgentEvent, Envelope, HistorySnapshot, SessionMailbox};
+use maki_agent::{AgentEvent, HistorySnapshot};
 use maki_config::{Effect, PermissionRule};
-use maki_providers::TokenUsage;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
-    SessionClaim, SessionError, SessionMeta, StoredEffect, StoredRule, StoredSubagent,
-    has_same_head,
+    SessionClaim, SessionError, StoredEffect, StoredRule, StoredSubagent, has_same_head,
 };
 use maki_storage::{StateDir, StorageError, blocking};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -660,219 +655,6 @@ pub fn rules_to_stored(rules: &[PermissionRule]) -> Vec<StoredRule> {
         .collect()
 }
 
-/// What a checkpoint last handed to the writer: which session, how far along
-/// it was, and when. The id is part of it because a session swapped in under
-/// the same owner starts its revisions back at zero and would otherwise look
-/// older than the stamp left by the one it replaced.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sent {
-    pub id: MakiId,
-    pub revision: u64,
-    pub content_revision: u64,
-    pub at: Instant,
-}
-
-/// The queue a session's loop steers on, as the host stopping it sees it.
-pub trait SteeredQueue: Send + Sync {
-    /// Offers the loop nothing more, and returns the messages still queued,
-    /// in one step: a loop winding down then takes nothing that is also kept
-    /// as queued, so no message reaches the transcript and the queue both.
-    fn withdraw(&self) -> Vec<String>;
-}
-
-/// What the host serving a session knows better than any client: what its
-/// last request measured, which receipts its mailbox still waits on, and
-/// what was queued when it stopped. Built by the host for each runtime it
-/// spawns and fed from the events it relays.
-pub struct HostFacts {
-    mailbox: SessionMailbox,
-    queue: Arc<dyn SteeredQueue>,
-    context_size: AtomicU32,
-    /// The first run this runtime serves. The tab's stream outlives the
-    /// runtime, so what an older one still reports is not this one's measure.
-    runs_from: u64,
-    /// A rewind cut the transcript to nothing. It may have been filled since.
-    emptied: AtomicBool,
-    /// Set once the host stops the loop.
-    stopped: Mutex<Option<Stopped>>,
-}
-
-/// What the host takes down as it stops the loop. A loop winding down still
-/// adds to the transcript after the client's last checkpoint (a cancelled
-/// run's cut-off note), and that must reach disk all the same.
-struct Stopped {
-    /// The queue as the host withdrew it, so a message typed during a run is
-    /// kept. `None` if there was none, which leaves the client's.
-    queue: Option<Vec<String>>,
-    /// The client's last checkpoint since, which the host finishes.
-    handed: Option<Handed>,
-    /// The session as [`HostFacts::settle`] finished it.
-    settled: Option<Arc<StoredSession>>,
-}
-
-/// A checkpoint the keeper made while the loop was stopping.
-struct Handed {
-    session: Arc<StoredSession>,
-    claim: SessionClaim,
-    /// Weak, so an owner shutting its writer down never waits on a host
-    /// that is stuck.
-    writer: Weak<StorageWriter>,
-    /// The keeper held this revision back, so its write is owed even if the
-    /// loop adds nothing.
-    unsent: bool,
-    /// What ran at that checkpoint, see [`SessionKeeper::checkpoint`].
-    running: Vec<String>,
-}
-
-impl HostFacts {
-    /// `context_size` is what the transcript the runtime starts on measures:
-    /// the stored count.
-    pub fn new(
-        mailbox: SessionMailbox,
-        queue: Arc<dyn SteeredQueue>,
-        context_size: u32,
-        runs_from: u64,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            mailbox,
-            queue,
-            context_size: AtomicU32::new(context_size),
-            runs_from,
-            emptied: AtomicBool::new(false),
-            stopped: Mutex::default(),
-        })
-    }
-
-    pub fn observe(&self, envelope: &Envelope) {
-        if envelope.subagent.is_some() || envelope.run_id < self.runs_from {
-            return;
-        }
-        let Some(measured) = measured(&envelope.event) else {
-            return;
-        };
-        self.context_size.store(measured, Ordering::Relaxed);
-        if let AgentEvent::HistoryCut {
-            keep_through: None, ..
-        } = &envelope.event
-        {
-            self.emptied.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Called before the loop is told to stop. The loop is offered nothing
-    /// from then on, so the queue taken down here is exactly what is left.
-    pub fn withdraw_queue(&self) {
-        lock(&self.stopped).get_or_insert_with(|| Stopped {
-            queue: Some(self.queue.withdraw()).filter(|queue| !queue.is_empty()),
-            handed: None,
-            settled: None,
-        });
-    }
-
-    /// Once the loop stopped, the queue as the host left it: a run that
-    /// ended between the withdrawal and the stop may have taken an item,
-    /// which then reached the transcript and must not stay queued too.
-    pub fn retake_queue(&self) {
-        if let Some(stopped) = lock(&self.stopped).as_mut() {
-            let left = self.queue.withdraw();
-            // Empty by now is news: the transcript has what the client still lists.
-            if stopped.queue.is_some() || !left.is_empty() {
-                stopped.queue = Some(left);
-            }
-        }
-    }
-
-    /// Once the loop is stopping, every checkpoint is the one the host
-    /// finishes when it stopped.
-    fn hand_over(&self, handed: impl FnOnce() -> Handed) {
-        if let Some(stopped) = lock(&self.stopped).as_mut() {
-            stopped.handed = Some(handed());
-        }
-    }
-
-    fn forget_handed(&self) {
-        if let Some(stopped) = lock(&self.stopped).as_mut() {
-            stopped.handed = None;
-        }
-    }
-
-    /// The loop stopped. What it said while it stopped, a cancelled run's
-    /// cut-off note among it, came after the client's last checkpoint, so
-    /// the host writes the session handed over once more with the
-    /// transcript as the loop left it, and waits until that is on disk. It
-    /// holds the writer only to queue that write. One a rewind emptied leaves
-    /// disk instead, as the client may have left before it heard of the cut.
-    pub async fn settle(&self, transcript: &HistorySnapshot) {
-        let handed = lock(&self.stopped)
-            .as_mut()
-            .and_then(|stopped| stopped.handed.take());
-        let Some(Handed {
-            mut session,
-            claim,
-            writer,
-            unsent,
-            mut running,
-        }) = handed
-        else {
-            return;
-        };
-        let flushed = {
-            let Some(writer) = writer.upgrade() else {
-                return;
-            };
-            let mut meta = session.meta.clone();
-            self.stamp(&mut meta);
-            let (usage, revision) = (session.token_usage, session.revision());
-            running.extend(spared_tasks(&session, transcript, &HashSet::new()));
-            StoredSession::checkpoint(
-                &mut session,
-                Some(transcript),
-                meta,
-                usage,
-                tool_use_ids,
-                || running,
-            );
-            if let Some(stopped) = lock(&self.stopped).as_mut() {
-                stopped.settled = Some(Arc::clone(&session));
-            }
-            if !session_has_content(&session) {
-                if self.emptied.load(Ordering::Relaxed) {
-                    writer.delete(session.id, Some(claim), |_| {});
-                }
-            } else if unsent || session.revision() != revision {
-                writer.send(session, claim);
-            }
-            writer.flush()
-        };
-        flushed.await;
-    }
-
-    /// The session as the host last wrote it once the loop stopped, for an
-    /// owner that keeps it open past this runtime (a reload): adopting any
-    /// older copy, the next write would drop what the host added.
-    pub fn take_settled(&self) -> Option<Arc<StoredSession>> {
-        lock(&self.stopped).as_mut()?.settled.take()
-    }
-
-    pub fn context_size(&self) -> u32 {
-        self.context_size.load(Ordering::Relaxed)
-    }
-
-    /// The host's word wins for every field it owns. A queue withdrawn empty
-    /// leaves the client's, which is where a queue an agent error took off
-    /// the live one is kept for recovery.
-    fn stamp(&self, meta: &mut SessionMeta) {
-        meta.context_size = self.context_size();
-        meta.pending_background = self.mailbox.unsettled();
-        if let Some(Stopped {
-            queue: Some(queue), ..
-        }) = lock(&self.stopped).as_ref()
-        {
-            meta.queued_messages.clone_from(queue);
-        }
-    }
-}
-
 /// What the transcript measures after `event` of the root session. Every
 /// change to it ends a turn, a compaction, a run or a rewind, and each of
 /// those reports it.
@@ -891,200 +673,16 @@ fn measured(event: &AgentEvent) -> Option<u32> {
     })
 }
 
-/// The host's half of a tab's checkpoint. The client proposes the session as it
-/// sees it and the keeper decides what of it reaches disk: it stamps the
-/// fields the host owns, writes only on a real change and holds
-/// keystroke-only changes back for `soft_delay`. A session leaves disk only
-/// through [`Self::delete`] or [`Self::delete_if_emptied`]. No dirty flags and no per-event save calls, so
-/// there is nothing left to forget.
-pub struct SessionKeeper {
-    writer: Arc<StorageWriter>,
-    host: Option<Arc<HostFacts>>,
-    sent: Option<Sent>,
-}
-
-impl SessionKeeper {
-    pub fn new(writer: Arc<StorageWriter>) -> Self {
-        Self {
-            writer,
-            host: None,
-            sent: None,
-        }
-    }
-
-    /// A runtime serves the session from here on.
-    pub fn attach(&mut self, host: Arc<HostFacts>) {
-        self.host = Some(host);
-    }
-
-    /// The owner is about to take another session. The host hands nothing more
-    /// over from here on, and finishes the owner's last checkpoint, which comes
-    /// after this, once its session ended, see [`HostFacts::settle`].
-    pub fn leave(&self) {
-        if let Some(host) = &self.host {
-            host.withdraw_queue();
-        }
-    }
-
-    /// The session was replaced under its owner (a load, a new session), so
-    /// the runtime that served it no longer speaks for it. If the owner takes the
-    /// same session back later, its revisions start over and can look written.
-    pub fn detach(&mut self) {
-        self.host = None;
-        self.sent = None;
-    }
-
-    pub fn sent(&self) -> Option<&Sent> {
-        self.sent.as_ref()
-    }
-
-    pub fn writer(&self) -> &Arc<StorageWriter> {
-        &self.writer
-    }
-
-    /// `session` is the owner's copy: it adopts `transcript` and the stamped
-    /// `meta` in place, so the snapshot queued for the writer is a refcount
-    /// bump, and `checkpoint` never resends a revision it already sent. Once
-    /// the host is stopping the loop, it gets each checkpoint to finish, see
-    /// [`HostFacts::settle`].
-    ///
-    /// `running` names the tasks at work and the calls they made, whose state a
-    /// compaction must spare: their transcripts are not stored yet.
-    #[allow(clippy::too_many_arguments)]
-    pub fn checkpoint(
-        &mut self,
-        session: &mut Arc<StoredSession>,
-        claim: &SessionClaim,
-        transcript: Option<&HistorySnapshot>,
-        mut meta: SessionMeta,
-        usage: TokenUsage,
-        soft_delay: Duration,
-        running: impl Fn() -> Vec<String>,
-    ) {
-        if let Some(host) = &self.host {
-            host.stamp(&mut meta);
-        }
-        if transcript.is_some_and(|next| session.loses_turns_to(next)) {
-            self.save_before_cut(session, claim, usage);
-        }
-        let spared = transcript.map(|next| spared_tasks(session, next, &HashSet::new()));
-        let spared = spared.unwrap_or_default();
-        StoredSession::checkpoint(session, transcript, meta, usage, tool_use_ids, || {
-            [running(), spared].concat()
-        });
-        self.write(session, claim, soft_delay);
-        if let Some(host) = &self.host {
-            let unsent = self
-                .sent
-                .as_ref()
-                .is_none_or(|last| last.id != session.id || last.revision != session.revision());
-            host.hand_over(|| Handed {
-                session: Arc::clone(session),
-                claim: claim.clone(),
-                writer: Arc::downgrade(&self.writer),
-                unsent,
-                running: running(),
-            });
-        }
-    }
-
-    /// For right before `session` loses turns. What came since the last
-    /// checkpoint may go with them, and the archive has only what was written.
-    pub fn save_before_cut(
-        &mut self,
-        session: &mut Arc<StoredSession>,
-        claim: &SessionClaim,
-        usage: TokenUsage,
-    ) {
-        let meta = session.meta.clone();
-        StoredSession::checkpoint(session, None, meta, usage, tool_use_ids, Vec::new);
-        self.write(session, claim, Duration::ZERO);
-    }
-
-    fn write(&mut self, session: &Arc<StoredSession>, claim: &SessionClaim, soft_delay: Duration) {
-        // An empty transcript never replaces a stored one: a restore repaired
-        // down to nothing would wipe the only copy. Only an explicit delete
-        // takes a session off disk.
-        if !session_has_content(session) {
-            return;
-        }
-        let sent = Sent {
-            id: session.id,
-            revision: session.revision(),
-            content_revision: session.content_revision(),
-            at: Instant::now(),
-        };
-        if let Some(last) = &self.sent
-            && last.id == sent.id
-        {
-            if last.revision == sent.revision {
-                return;
-            }
-            // Only meta moved: a keystroke in the draft, the queue or a
-            // session rule. Each one costs a meta record plus an fsync, so they
-            // land at most once per `soft_delay`, which bounds what a crash
-            // takes with it. Anything the agent produced skips the wait.
-            if last.content_revision == sent.content_revision && last.at.elapsed() < soft_delay {
-                return;
-            }
-        }
-
-        self.writer.send(Arc::clone(session), claim.clone());
-        self.sent = Some(sent);
-    }
-
-    /// Deletes the session this keeper writes. A save queued after it still
-    /// wins, see [`StorageWriter::delete`], so the host's last checkpoint
-    /// goes too.
-    pub fn delete(
-        &mut self,
-        claim: SessionClaim,
-        done: impl FnOnce(Result<(), SessionError>) + Send + 'static,
-    ) {
-        if let Some(host) = self.host.take() {
-            host.forget_handed();
-        }
-        self.remove(claim, done);
-    }
-
-    /// The session stays this keeper's: the next write stores it in full.
-    fn remove(
-        &mut self,
-        claim: SessionClaim,
-        done: impl FnOnce(Result<(), SessionError>) + Send + 'static,
-    ) {
-        let id = claim.id();
-        if self.sent.as_ref().is_some_and(|last| last.id == id) {
-            self.sent = None;
-        }
-        self.writer.delete(id, Some(claim), done);
-    }
-
-    /// A rewind the host made emptied `session`, which the picker would
-    /// still offer to resume. The user asked for it, so it leaves disk under
-    /// `claim` whether or not this keeper wrote it, unless a turn since
-    /// filled it again. The host keeps serving it, so a prompt after brings
-    /// it back.
-    pub fn delete_if_emptied(&mut self, session: &StoredSession, claim: &SessionClaim) {
-        if !session_has_content(session) {
-            self.remove(claim.clone(), |_| {});
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::pin::pin;
     use std::sync::LazyLock;
     use std::sync::mpsc as std_mpsc;
 
-    use futures::FutureExt;
     use maki_agent::ToolOutput;
-    use maki_providers::{ContentBlock, Message, Role};
+    use maki_providers::Message;
     use maki_storage::model::{persist_model, push_recent, read_model, read_recents};
     use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
-    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -1102,9 +700,6 @@ mod tests {
     const RESUMED_MSG: &str = "resumed";
     const TOOL_ID: &str = "tool-1";
     const TOOL_TEXT: &str = "tool output";
-    const BESIDE: &str = "session-monitor";
-    const BESIDE_CALL: &str = "tool-0";
-    const GONE_CALL: &str = "tool-2";
     const TITLE: &str = "renamed after reload";
     const OWED_WRITE_HOLDS: &str = "a session with a write still owed must stay claimed";
     const LANDED_RELEASES: &str = "a session let go is free once its last snapshot landed";
@@ -1113,9 +708,6 @@ mod tests {
     const WRITER_GONE: &str = "the writer task ended without warning";
     const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
     const REPORTED_UNSAVED: &str = "a transcript that never landed must be named on the way out";
-    const QUEUE_KEPT: &str = "a message queued when the host stopped must reach disk";
-    const KEEPER_LET_GO: &str = "a dropped keeper holds no writer reference";
-    const STALE_MEASURE: &str = "only this runtime's runs measure its transcript";
     pub(super) const NOT_ARCHIVED: &str = "what a cut drops must be in the archive";
     /// An unknown block in a message, and an unknown record.
     const NEWER_RECORDS: &str = concat!(
@@ -1124,13 +716,6 @@ mod tests {
         r#"{"t":"hologram","d":{"payload":[2]}}"#,
         "\n",
     );
-    const NOT_WIPED: &str = "an empty history must not replace the transcript it came from";
-    const LAST_WORDS: &str = "what the loop added while it stopped must reach disk";
-    const SETTLE_WAITS: &str = "settle returns only once its write landed";
-    const SETTLE_LET_GO: &str = "settle must not hold the writer while it waits for the disk";
-    const SETTLED_ADOPTED: &str = "an owner keeping the session must see what the host wrote";
-    const EMPTIED_DELETES: &str =
-        "a rewind to empty deletes the session whoever wrote it, unless it was filled again";
     const RESTED: &str = "an offer must wait until the disk had its rest";
     const URGENT: &str = "what is asked for at once must not wait for the disk to rest";
     const OWED: &str = "a flush must name the sessions it still owes";
@@ -1139,15 +724,10 @@ mod tests {
     const NOT_DUE: &str = "a failed save waits for its turn, or for something new";
     const BOTH_ANSWERED: &str = "each caller of a delete must hear how it went";
     const SAVE_LOST: &str = "only a delete that went through may drop a save";
-    const RUNS_FROM: u64 = 3;
     pub(super) const SLOW_FLUSH: Duration = Duration::from_secs(1);
     const HUNG_FLUSH: Duration = Duration::from_secs(3_600);
     const A_MOMENT: Duration = Duration::from_millis(1);
     const LONG_OUTAGE: Duration = Duration::from_secs(600);
-    const CONTEXT_BEFORE: u32 = 40_000;
-    const CONTEXT_AFTER: u32 = 6_000;
-    const CONTEXT_RESUMED: u32 = 12_000;
-    const CONTEXT_WINDOW: u32 = 200_000;
 
     fn state_dir() -> (TempDir, StateDir) {
         let tmp = TempDir::new().unwrap();
@@ -1197,25 +777,6 @@ mod tests {
 
     fn user_message(n: usize) -> Message {
         Message::user(msg_text(n))
-    }
-
-    /// A checkpoint of a tab that waits for nothing.
-    fn keep(
-        keeper: &mut SessionKeeper,
-        session: &mut Arc<StoredSession>,
-        claim: &SessionClaim,
-        transcript: &HistorySnapshot,
-    ) {
-        let (meta, usage) = (SessionMeta::default(), TokenUsage::default());
-        keeper.checkpoint(
-            session,
-            claim,
-            Some(transcript),
-            meta,
-            usage,
-            Duration::ZERO,
-            Vec::new,
-        );
     }
 
     /// A plain file where the sessions dir should be. `create_dir_all` cannot
@@ -1842,215 +1403,6 @@ mod tests {
         assert!(warn_rx.is_empty());
     }
 
-    /// The tab's queue as the host withdraws it.
-    struct TypedQueue(Vec<String>);
-
-    impl SteeredQueue for TypedQueue {
-        fn withdraw(&self) -> Vec<String> {
-            self.0.clone()
-        }
-    }
-
-    fn host_facts(id: MakiId, queued: Vec<String>, context_size: u32) -> Arc<HostFacts> {
-        HostFacts::new(
-            SessionMailbox::register(id),
-            Arc::new(TypedQueue(queued)),
-            context_size,
-            RUNS_FROM,
-        )
-    }
-
-    fn compacted(run_id: u64, context_size_after: u32) -> Envelope {
-        Envelope {
-            event: AgentEvent::CompactionDone {
-                context_size_before: CONTEXT_BEFORE,
-                context_size_after,
-                context_window: CONTEXT_WINDOW,
-                summary: String::new(),
-                duration_ms: 0,
-                plugin: None,
-            },
-            subagent: None,
-            run_id,
-        }
-    }
-
-    /// The quit: the host withdraws the queue before it stops the loop, so
-    /// the tab's last checkpoint stores what was queued then, whatever the
-    /// tab proposes.
-    #[tokio::test]
-    async fn a_quit_keeps_what_was_queued_when_the_host_stopped() {
-        let (_tmp, dir) = state_dir();
-        let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let (mut session, claim) = fresh(&dir);
-        session.push_message(user_message(0));
-        let id = session.id;
-        let facts = host_facts(id, vec![RESUMED_MSG.into()], 0);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-        keeper.attach(Arc::clone(&facts));
-
-        facts.withdraw_queue();
-        keeper.checkpoint(
-            &mut Arc::new(session),
-            &claim,
-            None,
-            SessionMeta::default(),
-            TokenUsage::default(),
-            Duration::ZERO,
-            Vec::new,
-        );
-        drop(keeper);
-        drain(Arc::into_inner(writer).expect(KEEPER_LET_GO)).await;
-
-        let saved = StoredSession::load(id, &dir).unwrap();
-        assert_eq!(saved.meta.queued_messages, [RESUMED_MSG], "{QUEUE_KEPT}");
-    }
-
-    /// A quit while a run streams: the tab's last checkpoint comes before the
-    /// loop hears the stop, so the cut-off note the loop adds as it stops is
-    /// the host's to write. The host holds the writer only to queue that
-    /// write, so the owner's shutdown never waits on it, and an owner that
-    /// keeps the session (a reload) adopts what the host wrote.
-    #[tokio::test]
-    async fn the_host_writes_what_the_loop_added_after_the_last_checkpoint() {
-        let (_tmp, dir) = state_dir();
-        let (writer, _warn_rx) = writer(&dir);
-        let (session, claim) = fresh(&dir);
-        let id = session.id;
-        let facts = host_facts(id, Vec::new(), 0);
-        // The owner's, which outlives the tab's keeper as the event loop's does.
-        let writer = Arc::new(writer);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-        keeper.attach(Arc::clone(&facts));
-
-        facts.withdraw_queue();
-        keeper.checkpoint(
-            &mut Arc::new(session),
-            &claim,
-            Some(&HistorySnapshot::new(vec![user_message(0)])),
-            SessionMeta::default(),
-            TokenUsage::default(),
-            Duration::ZERO,
-            Vec::new,
-        );
-        drop(keeper);
-        let stopped = HistorySnapshot::new(vec![user_message(0), user_message(1)]);
-        let mut settling = pin!(facts.settle(&stopped));
-        assert!(settling.as_mut().now_or_never().is_none(), "{SETTLE_WAITS}");
-        assert_eq!(Arc::strong_count(&writer), 1, "{SETTLE_LET_GO}");
-        settling.await;
-
-        let saved = StoredSession::load(id, &dir).unwrap();
-        assert_eq!(
-            message_texts(&saved),
-            [msg_text(0), msg_text(1)],
-            "{LAST_WORDS}"
-        );
-        let settled = facts.take_settled().expect(SETTLED_ADOPTED);
-        assert_eq!(
-            message_texts(&settled),
-            message_texts(&saved),
-            "{SETTLED_ADOPTED}"
-        );
-    }
-
-    /// The loop's last word can be a summary, or a cut the tab left before it
-    /// heard of it, with or without a new prompt. What ran at the tab's last
-    /// checkpoint outlives all, and only a cut spares the task that ended beside
-    /// the chat.
-    #[test_case(&[1], &[TOOL_ID] ; "summarized")]
-    #[test_case(&[0], &[BESIDE_CALL, TOOL_ID] ; "cut")]
-    #[test_case(&[0, 1], &[BESIDE_CALL, TOOL_ID] ; "cut_and_prompted")]
-    #[tokio::test]
-    async fn a_session_settles_with_what_ran_at_its_last_checkpoint(left: &[usize], kept: &[&str]) {
-        let (_tmp, dir) = state_dir();
-        let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let (mut session, claim) = fresh(&dir);
-        let id = session.id;
-        let calling = |call: &str| Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(call, TOOL_ID, Value::Null)],
-            ..Message::default()
-        };
-        let output = || Arc::new(ToolOutput::Plain(TOOL_TEXT.into()));
-        for call in [TOOL_ID, BESIDE_CALL, GONE_CALL] {
-            session.insert_tool_output(call.into(), output());
-        }
-        session.set_subagent_messages(BESIDE.into(), vec![calling(BESIDE_CALL)], tool_use_ids);
-        session.set_subagents(vec![StoredSubagent {
-            tool_use_id: BESIDE.into(),
-            name: BESIDE.into(),
-            model: None,
-            thinking: None,
-            fast: false,
-            plugin: Some(Arc::from(BESIDE)),
-            parent_call: None,
-            cost: None,
-            started_at: None,
-            ended_at: None,
-        }]);
-        let facts = host_facts(id, Vec::new(), 0);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-        keeper.attach(Arc::clone(&facts));
-
-        facts.withdraw_queue();
-        keeper.checkpoint(
-            &mut Arc::new(session),
-            &claim,
-            Some(&HistorySnapshot::new(vec![
-                user_message(0),
-                calling(GONE_CALL),
-                user_message(2),
-            ])),
-            SessionMeta::default(),
-            TokenUsage::default(),
-            Duration::ZERO,
-            || vec![TOOL_ID.to_owned()],
-        );
-        let left = left.iter().copied().map(user_message).collect();
-        facts.settle(&HistorySnapshot::new(left)).await;
-
-        let saved = StoredSession::load(id, &dir).unwrap();
-        let mut outputs: Vec<&String> = saved.tool_outputs().keys().collect();
-        outputs.sort_unstable();
-        assert_eq!(outputs, kept);
-    }
-
-    /// A frame can block for long, and then one checkpoint gets both what a task
-    /// left and the summary that dropped it.
-    #[tokio::test]
-    async fn a_tab_archives_what_came_with_the_summary_that_drops_it() {
-        let (_tmp, dir) = state_dir();
-        let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let (session, claim) = fresh(&dir);
-        let id = session.id;
-        let mut session = Arc::new(session);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-        let turn = HistorySnapshot::new(vec![user_message(0)]);
-        keep(&mut keeper, &mut session, &claim, &turn);
-
-        let output = Arc::new(ToolOutput::Plain(TOOL_TEXT.into()));
-        Arc::make_mut(&mut session).insert_tool_output(TOOL_ID.into(), output);
-        let summary = HistorySnapshot::new(vec![user_message(1)]);
-        keep(&mut keeper, &mut session, &claim, &summary);
-        writer.flush().await;
-
-        let live = StoredSession::load(id, &dir).unwrap();
-        assert!(live.tool_outputs().is_empty());
-        let [window] = StoredSession::archive_windows(id, &dir)[..] else {
-            panic!("{NOT_ARCHIVED}");
-        };
-        let archived = StoredSession::archive(id, window.seq, &dir).unwrap();
-        let archived = archived.expect(NOT_ARCHIVED);
-        assert!(
-            archived.tool_outputs().contains_key(TOOL_ID),
-            "{NOT_ARCHIVED}"
-        );
-    }
-
     /// What only a newer build can read is lost with the first rewrite, so the
     /// archive takes the file before that, and only once if it has all there is.
     #[test_case(false, true ; "a_summary")]
@@ -2069,23 +1421,19 @@ mod tests {
         found.push_str(NEWER_RECORDS);
         std::fs::write(&log, &found).unwrap();
 
-        let (session, claim) = StoredSession::claim_and_load(id, &dir).unwrap();
+        let (mut session, claim) = StoredSession::claim_and_load(id, &dir).unwrap();
         assert_eq!(session.messages().len(), 2);
-        let mut session = Arc::new(session);
         let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
         if has_more {
-            Arc::make_mut(&mut session).push_message(user_message(2));
+            session.push_message(user_message(2));
         }
+        writer.send(Arc::new(session.clone()), claim.clone());
         if is_summary {
-            let summary = HistorySnapshot::new(vec![user_message(3)]);
-            keep(&mut keeper, &mut session, &claim, &summary);
+            session.replace_messages(vec![user_message(3)]);
         } else {
-            keeper.save_before_cut(&mut session, &claim, TokenUsage::default());
-            Arc::make_mut(&mut session).truncate_messages(1);
-            writer.send(session, claim);
+            session.truncate_messages(1);
         }
+        writer.send(Arc::new(session), claim);
         writer.flush().await;
 
         assert_eq!(StoredSession::load(id, &dir).unwrap().messages().len(), 1);
@@ -2129,136 +1477,5 @@ mod tests {
         });
         let expected: Vec<_> = (0..3).map(|nth| vec![msg_text(nth)]).collect();
         assert_eq!(archived.collect::<Vec<_>>(), expected, "{NOT_ARCHIVED}");
-    }
-
-    /// An empty history, like a restore repaired down to nothing, may not
-    /// delete the only copy of a transcript, not even one this keeper wrote.
-    /// Only an explicit delete takes a session off disk.
-    #[test_case(true ; "written_by_this_keeper")]
-    #[test_case(false ; "written_before_it")]
-    #[tokio::test]
-    async fn an_empty_history_does_not_wipe_a_stored_transcript(written_here: bool) {
-        let (_tmp, dir) = state_dir();
-        let (session, claim) = fresh(&dir);
-        let id = session.id;
-        let mut session = Arc::new(session);
-        let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-        let transcript = HistorySnapshot::new(vec![user_message(0)]);
-        if written_here {
-            keep(&mut keeper, &mut session, &claim, &transcript);
-        } else {
-            Arc::make_mut(&mut session).push_message(user_message(0));
-            claim.persist(&*session).unwrap();
-        }
-
-        keep(
-            &mut keeper,
-            &mut session,
-            &claim,
-            &HistorySnapshot::default(),
-        );
-        writer.flush().await;
-
-        let stored = StoredSession::load(id, &dir).unwrap();
-        assert_eq!(message_texts(&stored), [msg_text(0)], "{NOT_WIPED}");
-    }
-
-    /// The user asked for the rewind, so an emptied session leaves disk even
-    /// if this keeper never wrote it, as one loaded and rewound before any
-    /// turn. One a later turn filled again keeps its file.
-    #[test_case(true, true ; "written_by_this_keeper_is_deleted")]
-    #[test_case(false, true ; "loaded_and_never_written_here_is_deleted")]
-    #[test_case(true, false ; "filled_again_stays")]
-    #[tokio::test]
-    async fn a_rewind_to_empty_deletes_the_session_whoever_wrote_it(
-        written_here: bool,
-        emptied: bool,
-    ) {
-        let (_tmp, dir) = state_dir();
-        let (session, claim) = fresh(&dir);
-        let id = session.id;
-        let mut session = Arc::new(session);
-        let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-        if written_here {
-            keep(
-                &mut keeper,
-                &mut session,
-                &claim,
-                &HistorySnapshot::new(vec![user_message(0)]),
-            );
-        } else {
-            Arc::make_mut(&mut session).push_message(user_message(0));
-            claim.persist(&*session).unwrap();
-        }
-        writer.flush().await;
-
-        if emptied {
-            Arc::make_mut(&mut session).truncate_messages(0);
-        }
-        keeper.delete_if_emptied(&session, &claim);
-        writer.flush().await;
-
-        assert_eq!(
-            StoredSession::load(id, &dir).is_ok(),
-            !emptied,
-            "{EMPTIED_DELETES}"
-        );
-    }
-
-    /// The client left the session before it heard of a cut that emptied it. A
-    /// history that is empty for another reason still wipes nothing.
-    #[test_case(true ; "by_a_rewind")]
-    #[test_case(false ; "by_a_repair")]
-    #[tokio::test]
-    async fn a_session_left_as_it_was_emptied(rewound: bool) {
-        let (_tmp, dir) = state_dir();
-        let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let (session, claim) = fresh(&dir);
-        let id = session.id;
-        let facts = host_facts(id, Vec::new(), 0);
-        let mut keeper = SessionKeeper::new(Arc::clone(&writer));
-        keeper.attach(Arc::clone(&facts));
-
-        facts.withdraw_queue();
-        keeper.checkpoint(
-            &mut Arc::new(session),
-            &claim,
-            Some(&HistorySnapshot::new(vec![user_message(0)])),
-            SessionMeta::default(),
-            TokenUsage::default(),
-            Duration::ZERO,
-            Vec::new,
-        );
-        if rewound {
-            facts.observe(&Envelope {
-                event: AgentEvent::HistoryCut {
-                    keep_through: None,
-                    context_size: 0,
-                },
-                subagent: None,
-                run_id: RUNS_FROM,
-            });
-        }
-        facts.settle(&HistorySnapshot::default()).await;
-
-        let is_stored = StoredSession::load(id, &dir).is_ok();
-        assert_eq!(is_stored, !rewound, "{EMPTIED_DELETES}");
-    }
-
-    /// The tab's stream outlives the runtime, so a measure the old one still
-    /// reports must not land on the transcript the new one serves.
-    #[test_case(RUNS_FROM, CONTEXT_AFTER ; "its_own_run_measures")]
-    #[test_case(RUNS_FROM - 1, CONTEXT_RESUMED ; "an_older_runtime_does_not")]
-    fn the_host_measures_only_its_own_runs(run_id: u64, expected: u32) {
-        let facts = host_facts(MakiId::generate(), Vec::new(), CONTEXT_RESUMED);
-
-        facts.observe(&compacted(run_id, CONTEXT_AFTER));
-
-        assert_eq!(facts.context_size(), expected, "{STALE_MEASURE}");
     }
 }

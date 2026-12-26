@@ -2956,17 +2956,6 @@ where
         self.rewrite();
     }
 
-    /// A per-session override of the model's own context window; `None`
-    /// restores it. It rides the `meta` record, which appends carry, so the
-    /// log is not rewritten for it.
-    pub fn set_context_window(&mut self, window: Option<u32>) {
-        if self.meta.context_window == window {
-            return;
-        }
-        self.meta.context_window = window;
-        self.touch();
-    }
-
     pub fn add_model_usage(&mut self, model: &str, provider: &str, usage: StoredTokenUsage) {
         let key = if provider.is_empty() {
             model.to_owned()
@@ -4342,7 +4331,10 @@ mod tests {
         session.push_message(user_message("hi"));
         let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
 
-        session.set_context_window(Some(50_000));
+        session.set_meta(SessionMeta {
+            context_window: Some(50_000),
+            ..SessionMeta::default()
+        });
         log.append(&claim_for(dir, &session), &session)
             .expect("a meta change appends");
         assert_eq!(
@@ -4353,7 +4345,7 @@ mod tests {
             Some(50_000)
         );
 
-        session.set_context_window(None);
+        session.set_meta(SessionMeta::default());
         log.append(&claim_for(dir, &session), &session)
             .expect("lifting the cap appends too");
         assert_eq!(
@@ -6747,7 +6739,7 @@ mod tests {
         assert_same_session(&loaded, &session);
     }
 
-    /// Every frame checkpoints, so a checkpoint that only grew the message list
+    /// The host checkpoints after each step, so one that only grew the message list
     /// must stay a small append instead of rewriting the whole file.
     #[test]
     fn successive_checkpoints_from_one_run_stay_appendable() {
@@ -6783,7 +6775,7 @@ mod tests {
         assert_same_session(&loaded, &session);
     }
 
-    /// The writer keeps the previous snapshot alive, so the UI ends up mutating
+    /// The writer keeps the previous snapshot alive, so the host ends up mutating
     /// a deep copy from `Arc::make_mut`. The copy inherits the run token, so the
     /// cursors the writer holds still describe it.
     #[test]

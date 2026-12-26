@@ -2806,6 +2806,41 @@ mod tests {
         assert_eq!(sorted_outputs(&stored), outputs);
     }
 
+    /// The agent can be ahead as its session ends, with a cut nobody heard of. What still
+    /// works outlives all, and only a cut spares the task that ended beside the chat.
+    #[test_case(Cut::Summary, &[TASK_CALL], &[] ; "a_summary")]
+    #[test_case(Cut::Rewind, &[INNER_CALL, TASK_CALL], &[OTHER_TASK] ; "a_rewind")]
+    #[test_case(Cut::RewindAndGoOn, &[INNER_CALL, TASK_CALL], &[OTHER_TASK] ; "a_rewind_and_a_new_turn")]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ends_on_a_cut_nobody_heard_of(cut: Cut, outputs: &[&str], tasks: &[&str]) {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        let before = rig.last_id();
+        let beside = subagent(OTHER_TASK, None, Some(HELPER));
+        work_as(&mut rig, &beside, INNER_CALL);
+        rig.push(calling(TASK_CALL));
+        rig.say(moved_call(TASK_CALL));
+        rig.push(calling(CALL));
+        rig.say(tool_done(CALL));
+
+        match cut {
+            Cut::Summary => rig.history.replace(vec![Message::user(TITLE.into())]),
+            Cut::Rewind | Cut::RewindAndGoOn => {
+                let gauge = &mut ContextGauge::restored(CONTEXT);
+                assert!(rig.history.rewind(Some(&before), gauge));
+            }
+        }
+        if matches!(cut, Cut::RewindAndGoOn) {
+            rig.history.push(Message::user(SECOND_PROMPT.into()));
+        }
+        rig.recorder.finish(&rig.view, false);
+
+        let stored = rig.stored().await;
+        assert_eq!(stored.messages(), rig.history.as_slice());
+        assert_eq!(sorted_outputs(&stored), outputs);
+        assert_eq!(subagent_ids(&stored), tasks);
+    }
+
     /// A hard link keeps the inode of the first write, which a rewrite would
     /// leave behind.
     #[tokio::test(start_paused = true)]
@@ -3731,6 +3766,28 @@ mod tests {
         rig.answered();
         rig.end();
         assert_eq!(texts(&rig.stored().await)[0], SECOND_PROMPT);
+    }
+
+    /// No rewind emptied it, so this may be the only copy, like that of a transcript a
+    /// restore repaired down to nothing.
+    #[test_case(true ; "written_here")]
+    #[test_case(false ; "loaded")]
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_history_does_not_wipe_a_stored_transcript(written_here: bool) {
+        let mut rig = match written_here {
+            true => rig(Keep::Tab),
+            false => reopened(Keep::Tab, stored_as_a_tab()),
+        };
+        if written_here {
+            rig.prompt(PROMPT);
+        }
+        rig.settle().await;
+
+        rig.history.replace(Vec::new());
+        rig.hear();
+        rig.recorder.finish(&rig.view, false);
+
+        assert_eq!(texts(&rig.stored().await), [PROMPT]);
     }
 
     /// A reload can take the session back while its old driver still runs.
