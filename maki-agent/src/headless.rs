@@ -1204,10 +1204,9 @@ pub fn no_prompt_slots() -> PromptSlots {
     })
 }
 
-/// A session a host runs for a frontend that still keeps part of it: the
-/// frontend renders and saves the transcript and reads the mailbox, while
-/// the host connects its models, queues, dispatches and cancels its runs.
-/// The TUI, until WP15 moves the rest onto the host.
+/// A session a host runs for a frontend in its process, the TUI: the frontend
+/// reads the transcript and the mailbox, while the host stores the session,
+/// connects its models, queues, dispatches and cancels its runs.
 pub struct AttachedParams {
     pub session_id: SessionRef,
     /// What the session starts on. It connects the model itself, and takes
@@ -1704,9 +1703,7 @@ impl Keeper {
 
     /// See [`History::rewind`]. The model waits again for each answer the cut
     /// took from a receipt that stays, so `mailbox` gets those back. Nothing in
-    /// it may answer a call that went, or the next run would take that. A
-    /// frontend that saves the session itself forgets those as it cuts its own
-    /// copy, or its file could keep a receipt that nobody owes an answer.
+    /// it may answer a call that went, or the next run would take that.
     fn rewind(&mut self, through: Option<&str>, mailbox: &SessionMailbox) -> bool {
         let history = match self {
             Self::Tracked(track) => track.history(),
@@ -1717,12 +1714,10 @@ impl Keeper {
         };
         let before = Arc::clone(&history.snapshot().messages);
         let (kept, cut) = before.split_at(keep);
-        if matches!(self, Self::Tracked(_)) {
-            if kept.is_empty() {
-                mailbox.forget_every_call();
-            } else {
-                mailbox.forget_calls(cut);
-            }
+        if kept.is_empty() {
+            mailbox.forget_every_call();
+        } else {
+            mailbox.forget_calls(cut);
         }
         mailbox.put_back(kept, cut);
         match self {
@@ -3198,10 +3193,13 @@ mod tests {
 
     /// The model knows of a call from its summary for as long as that stays, and
     /// an empty chat waits for nothing.
-    #[test_case(Some(REWIND_THROUGH), &[TASK_ID] ; "to_the_summary")]
-    #[test_case(None, &[] ; "to_nothing")]
+    #[test_case(false, Some(REWIND_THROUGH), &[TASK_ID] ; "to_the_summary")]
+    #[test_case(false, None, &[] ; "to_nothing")]
+    #[test_case(true, Some(REWIND_THROUGH), &[TASK_ID] ; "to_the_summary_of_an_attached_session")]
+    #[test_case(true, None, &[] ; "to_nothing_in_an_attached_session")]
     #[tokio::test]
     async fn a_rewind_forgets_a_summarized_call_only_with_its_summary(
+        is_attached: bool,
         through: Option<&str>,
         owed: &[&str],
     ) {
@@ -3212,12 +3210,22 @@ mod tests {
             message_id: Some(REWIND_THROUGH.into()),
             ..Message::user(LAYER_SUMMARY.into())
         };
-        let resumed = Resumed {
-            history: vec![summary, Message::user(PROMPT.into())],
-            ..Resumed::fresh()
+        let messages = vec![summary, Message::user(PROMPT.into())];
+        let spend = SessionSpend::default();
+        let mut keeper = if is_attached {
+            Keeper::Mirrored(Box::new(MirroredTranscript {
+                history: History::new(messages),
+                gauge: ContextGauge::restored(0),
+                workflow: false,
+                runs: Arc::clone(&spend.runs),
+            }))
+        } else {
+            let resumed = Resumed {
+                history: messages,
+                ..Resumed::fresh()
+            };
+            Keeper::Tracked(Box::new(SessionTrack::open(resumed, spend, events, CWD)))
         };
-        let track = SessionTrack::open(resumed, SessionSpend::default(), events, CWD);
-        let mut keeper = Keeper::Tracked(Box::new(track));
         mailbox.track(TASK_ID);
 
         assert!(keeper.rewind(through, &mailbox));

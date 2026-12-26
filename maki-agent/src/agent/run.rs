@@ -359,7 +359,7 @@ impl<'h> Agent<'h> {
         let mut prompt = None;
         for (message, images, preamble, key) in burst {
             let kept = match self
-                .filter_user_message(&message, images.len(), source)
+                .filter_user_message(&message, images.len(), source, key.as_deref())
                 .await
             {
                 Err(AgentError::Cancelled) => return self.finish(Err(AgentError::Cancelled)),
@@ -945,10 +945,21 @@ impl<'h> Agent<'h> {
         message: &str,
         images: usize,
         source: InputSource,
+        item: Option<&str>,
     ) -> Result<Option<String>, AgentError> {
-        let blank = |text: &str| text.trim().is_empty();
-        if blank(message) && images == 0 {
-            return Ok(Some(String::new()));
+        let verdict = self.judge_user_message(message, images, source).await?;
+        self.heed_verdict(verdict, message, images, source, item)
+    }
+
+    /// Fails once the run is cut, and then the message is in no run.
+    async fn judge_user_message(
+        &self,
+        message: &str,
+        images: usize,
+        source: InputSource,
+    ) -> Result<Verdict, AgentError> {
+        if is_blank(message) && images == 0 {
+            return Ok(Verdict::Unchanged);
         }
         let hooks = self.hooks();
         let verdict = hooks
@@ -961,13 +972,30 @@ impl<'h> Agent<'h> {
         if self.cancel.is_cancelled() && hooks.wraps(AgentSlot::UserMessage) {
             return Err(AgentError::Cancelled);
         }
+        Ok(verdict)
+    }
+
+    /// See [`Self::filter_user_message`].
+    fn heed_verdict(
+        &self,
+        verdict: Verdict,
+        message: &str,
+        images: usize,
+        source: InputSource,
+        item: Option<&str>,
+    ) -> Result<Option<String>, AgentError> {
         let dropped = |reason: String| {
             info!(source = source.as_str(), %reason, "agent.user_message dropped the message");
-            self.steer(SteerKind::MessageDropped, reason).map(|()| None)
+            self.event_tx.send(AgentEvent::Steered {
+                kind: SteerKind::MessageDropped,
+                text: reason,
+                item: item.map(str::to_owned),
+            })?;
+            Ok(None)
         };
         let text = match verdict {
             Verdict::Replaced(value) => match value.get(FIELD_TEXT).and_then(Value::as_str) {
-                Some(text) if blank(text) && images == 0 => {
+                Some(text) if is_blank(text) && images == 0 => {
                     return dropped(EMPTIED_MESSAGE.into());
                 }
                 Some(text) if text != message => {
@@ -983,11 +1011,15 @@ impl<'h> Agent<'h> {
             Verdict::Denied(reason) => return dropped(reason),
             Verdict::Unchanged | Verdict::Ask { .. } => message.to_owned(),
         };
-        Ok(Some(if blank(&text) { String::new() } else { text }))
+        Ok(Some(if is_blank(&text) { String::new() } else { text }))
     }
 
     fn steer(&self, kind: SteerKind, text: String) -> Result<(), AgentError> {
-        self.event_tx.send(AgentEvent::Steered { kind, text })
+        self.event_tx.send(AgentEvent::Steered {
+            kind,
+            text,
+            item: None,
+        })
     }
 
     /// True when a layer kept the run going, with its message now last in
@@ -1395,13 +1427,16 @@ impl<'h> Agent<'h> {
                 let mut kept_any = false;
                 let last = inputs.len().saturating_sub(1);
                 for (index, InterruptInput { input, key }) in inputs.into_iter().enumerate() {
+                    let (text, images) = (&input.message, input.images.len());
+                    let verdict = self.judge_user_message(text, images, input.source).await?;
+                    // Only now does the run have it. A host keeps one queued that a cut
+                    // run never got to, so it must not hear of it before.
                     self.event_tx.send(AgentEvent::QueueItemConsumed {
-                        text: input.message.clone(),
+                        text: text.clone(),
                         images: input.images.clone(),
                     })?;
-                    let kept = self
-                        .filter_user_message(&input.message, input.images.len(), input.source)
-                        .await?;
+                    let kept =
+                        self.heed_verdict(verdict, text, images, input.source, key.as_deref())?;
                     let message = kept.map(|text| {
                         self.history.offer_title_source(&input.message, &text);
                         Message {
@@ -1425,6 +1460,10 @@ impl<'h> Agent<'h> {
             ExtractedCommand::Compact(trigger) => self.compact_now(trigger).await,
         }
     }
+}
+
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
 }
 
 fn no_frame() -> AgentError {
@@ -5793,7 +5832,7 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match &e.event {
-                AgentEvent::Steered { kind, text } => Some((*kind, text.clone())),
+                AgentEvent::Steered { kind, text, .. } => Some((*kind, text.clone())),
                 _ => None,
             })
             .collect()
@@ -6085,6 +6124,41 @@ mod tests {
 
         assert_eq!(reason, DoneReason::Cancelled);
         assert!(history.is_empty());
+    }
+
+    /// The run never had it, so whoever queued it must not hear that it was read.
+    #[tokio::test]
+    async fn cancel_as_a_layer_judges_a_queued_message_leaves_it_queued() {
+        let (trigger, cancel) = CancelToken::new();
+        let trigger = Mutex::new(Some(trigger));
+        let mut history = History::new(Vec::new());
+        let responses = vec![text_response(StopReason::EndTurn)];
+        let (agent, mut event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let queued = queued_interrupt(vec![AgentInput {
+            message: BLOCKED.into(),
+            ..default_input()
+        }]);
+        let mut agent = agent
+            .with_cancel(cancel)
+            .with_interrupt_source(MockInterruptSource::new(vec![queued]));
+        script(&agent.registry, move |slot, value| {
+            let is_queued = slot == AgentSlot::UserMessage && value[FIELD_TEXT] == BLOCKED;
+            if is_queued && let Some(trigger) = trigger.lock().unwrap().take() {
+                trigger.cancel();
+            }
+            Verdict::Unchanged
+        });
+
+        let reason = agent.run(default_input()).await.unwrap();
+        drop(agent);
+
+        assert_eq!(reason, DoneReason::Cancelled);
+        assert!(!has_event(&drain_events(&mut event_rx), |event| matches!(
+            event,
+            AgentEvent::QueueItemConsumed { .. }
+        )));
+        let mut said = history.as_slice().iter().filter_map(Message::user_text);
+        assert!(said.all(|text| !text.contains(BLOCKED)));
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@ use proptest::prelude::{Just, Strategy, prop_oneof};
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 const MAX_LINES: usize = 200;
 const MAX_LINE: usize = 400;
@@ -66,6 +66,9 @@ thread_local! {
     /// What each subagent at work bills to, by its call.
     static BILLED: RefCell<HashMap<String, Arc<RunLedger>>> = RefCell::default();
     static AS_PLUGINS: Cell<bool> = const { Cell::new(false) };
+    static IS_DEAF: Cell<bool> = const { Cell::new(false) };
+    /// Of the driver of each session, whether it may take its next step.
+    static GATES: RefCell<Vec<watch::Sender<bool>>> = const { RefCell::new(Vec::new()) };
     /// Names every message, call and bill of a case, each once.
     static NAMES: Cell<u64> = const { Cell::new(0) };
 }
@@ -132,6 +135,8 @@ pub fn restart(trace_var: &str) {
     HANDED.take();
     BILLED.take();
     AS_PLUGINS.set(false);
+    IS_DEAF.set(false);
+    GATES.take();
     NAMES.set(0);
 }
 
@@ -140,6 +145,48 @@ pub fn restart(trace_var: &str) {
 /// cases count on fewer events.
 pub fn work_as_plugins_do() {
     AS_PLUGINS.set(true);
+}
+
+/// Whether work that is told to stop goes on until a step ends it, as a tool does that
+/// looks at no cancel.
+pub fn work_ignores_stops(is_deaf: bool) {
+    IS_DEAF.set(is_deaf);
+}
+
+/// The drivers of the sessions that are open now take no step until [`hosts_go_on`], as if
+/// they waited for a disk. All else goes on.
+pub fn hosts_fall_behind() {
+    open_gates(false);
+}
+
+pub fn hosts_go_on() {
+    open_gates(true);
+}
+
+fn open_gates(is_open: bool) {
+    GATES.with_borrow(|gates| {
+        for gate in gates {
+            gate.send_replace(is_open);
+        }
+    });
+}
+
+/// What a driver waits for before each step.
+pub(crate) struct Gate(watch::Receiver<bool>);
+
+impl Gate {
+    pub(crate) fn new() -> Self {
+        let (gate, passes) = watch::channel(true);
+        GATES.with_borrow_mut(|gates| {
+            gates.retain(|gate| !gate.is_closed());
+            gates.push(gate);
+        });
+        Self(passes)
+    }
+
+    pub(crate) async fn pass(&mut self) {
+        let _ = self.0.wait_for(|is_open| *is_open).await;
+    }
 }
 
 /// Nobody ends the work in flight any more.
@@ -335,14 +382,20 @@ fn work(
     cancel: CancelToken,
     helper: Option<Helper>,
 ) -> BoxFuture<'static, ToolExecResult> {
-    let (done, ended) = oneshot::channel();
+    let (done, mut ended) = oneshot::channel();
     WORKING.with_borrow_mut(|working| working.push(done));
     Box::pin(async move {
-        let result = match cancel.race(ended).await {
-            Ok(_) => Ok(output_of(&id)),
-            Err(_) => Err(STOPPED.to_owned()),
+        let mut is_done = cancel.race(&mut ended).await.is_ok();
+        is_done = is_done || IS_DEAF.get() && ended.await.is_ok();
+        let result = match is_done {
+            true => Ok(output_of(&id)),
+            false => Err(STOPPED.to_owned()),
         };
         if let Some(helper) = helper {
+            if !is_done && AS_PLUGINS.get() {
+                // The turn a stop cuts is billed too.
+                helper.bill_turn(Message::default());
+            }
             helper.close();
         }
         ToolExecResult::from(result)
@@ -354,6 +407,7 @@ fn work(
 struct Helper {
     info: SubagentInfo,
     events: EventSender,
+    ledger: Arc<RunLedger>,
     transcript: Vec<Message>,
 }
 
@@ -384,24 +438,13 @@ impl Helper {
                 plugin: Some(Arc::from(WORK)),
             },
             events: ctx.event_tx.clone(),
+            ledger: RunLedger::child(&ctx.ledger),
             transcript,
         };
         helper.commit(0);
-        let usage = bill();
-        let ledger = RunLedger::child(&ctx.ledger);
-        ledger.add(usage, Some(COST), None);
+        let ledger = Arc::clone(&helper.ledger);
         BILLED.with_borrow_mut(|billed| billed.insert(id.to_owned(), ledger));
-        helper.say(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-            message: calling,
-            usage,
-            model: HELPER_MODEL.into(),
-            provider: Arc::from(WORK),
-            cost: Some(COST),
-            subsidised_list_cost: None,
-            context_size: None,
-            context_window: 0,
-            stop_reason: None,
-        })));
+        helper.bill_turn(calling);
         helper.commit(1);
         if AS_PLUGINS.get() {
             helper.say(AgentEvent::ToolPending {
@@ -420,6 +463,22 @@ impl Helper {
             backgrounded: false,
         })));
         helper
+    }
+
+    fn bill_turn(&self, message: Message) {
+        let usage = bill();
+        self.ledger.add(usage, Some(COST), None);
+        self.say(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message,
+            usage,
+            model: HELPER_MODEL.into(),
+            provider: Arc::from(WORK),
+            cost: Some(COST),
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+            stop_reason: None,
+        })));
     }
 
     /// The `nth` message is in its transcript.

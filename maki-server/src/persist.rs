@@ -21,14 +21,11 @@
 //! Other state files have no session to coalesce under, so they ride the
 //! wake itself as one-off jobs and land in the order they were queued.
 //!
-//! The [`Recorder`] is what writes a session its host owns. It can store all a
-//! tab does, but a TUI tab still writes its own (WP15 moves it onto the
-//! recorder): [`SessionKeeper`] folds the tab's proposal with what the host
-//! itself knows ([`HostFacts`]) and hands the writer only a real change.
-//!
-//! Once a session's loop stopped, its host finishes it: one last checkpoint
-//! with whatever the loop added while it stopped, then a flush, so what a
-//! stop cut short reaches disk before anyone is told the session ended.
+//! The [`Recorder`] is what writes the sessions of every host, those of a TUI's
+//! tabs too. As a session ends it stores what the loop added while it stopped,
+//! and the host waits for the disk before it lets go of the session. Nobody
+//! uses [`SessionKeeper`] and [`HostFacts`] any more, with which a tab wrote
+//! its own.
 
 mod recorder;
 
@@ -60,7 +57,8 @@ use crate::clock::until;
 
 #[cfg(any(test, feature = "testing"))]
 pub use recorder::GAP;
-pub use recorder::{Asked, Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
+pub(crate) use recorder::WeakRecorder;
+pub use recorder::{Asked, Draft, Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
@@ -331,9 +329,14 @@ impl StorageWriter {
         let _ = self.wake.send(Wake::Run(Box::new(job)));
     }
 
-    /// Whether a save of the session is still on its way to the disk.
+    /// The sessions with a save still on its way to the disk.
+    pub fn owed(&self) -> Vec<MakiId> {
+        lock(&self.queue).owed()
+    }
+
+    /// Whether this one has.
     pub fn owes(&self, id: MakiId) -> bool {
-        lock(&self.queue).owed().contains(&id)
+        self.owed().contains(&id)
     }
 
     /// Resolves once everything queued before the call was tried, and what
@@ -341,7 +344,7 @@ impl StorageWriter {
     /// disk. Not the last try, [`Self::shutdown`] is. The wait borrows nothing,
     /// so a caller can let go of the writer before it waits, and never holds up
     /// the owner's shutdown.
-    pub fn flush(&self) -> impl Future<Output = Vec<MakiId>> + Send + 'static {
+    pub fn flush(&self) -> impl Future<Output = Vec<MakiId>> + Send + 'static + use<> {
         let (done, flushed) = oneshot::channel();
         // Fails without a writer task, and then so does the wait.
         let _ = self.wake.send(Wake::Flush(done));

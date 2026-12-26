@@ -421,15 +421,13 @@ impl App {
             ..Default::default()
         });
         let (mode_label, mode_style) = self.mode_label();
+        let own_model = self.state.model.spec();
         let ctx = StatusBarContext {
             status: &self.status,
             motion: self.status_motion(),
             mode_label,
             mode_style,
-            model_id: chat
-                .model_id
-                .as_deref()
-                .unwrap_or(&self.state.session.model),
+            model_id: chat.model_id.as_deref().unwrap_or(&own_model),
             stats: UsageStats {
                 global_cost: self.state.cost,
                 context_size: chat.context_size,

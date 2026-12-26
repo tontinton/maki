@@ -12,7 +12,8 @@ use crossterm::event::KeyCode;
 use futures::{FutureExt, StreamExt};
 use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
-use maki_agent::{AgentEvent, CompactTrigger, SharedMessages};
+use maki_agent::{AgentEvent, CompactTrigger, Envelope, SharedMessages, SteerKind};
+use maki_config::{Effect, PermissionRule, ToolKey};
 use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
@@ -22,41 +23,47 @@ use maki_protocol::{
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::AttachingHost;
-use maki_server::persist::GAP;
+use maki_server::persist::rules_to_stored;
 use maki_server::testing::sessions::{
-    Checked, WORK, Work, end_work, ensure, next_name, pick, restart, trace, work_as_plugins_do,
+    Checked, WORK, Work, end_work, hosts_fall_behind, hosts_go_on, next_name, pick, restart, trace,
+    work_as_plugins_do, work_ignores_stops,
 };
 use maki_storage::id::MakiId;
+use maki_storage::sessions::StoredMode;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
 
 use super::Step::{
-    BlockDisk, Call, Cancel, Cd, Crash, Draft, EndWork, Fail, Finish, ForgetTask, Hear, HearAll,
-    Load, New, Overload, Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact,
-    PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Reload,
-    Remove, Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact,
-    TypeInPlanMode, UnblockDisk, Wait,
+    Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
+    Finish, ForgetTask, Hear, HearAll, HungReload, Load, New, Overload, Pass, PhoneCancelAll,
+    PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove,
+    PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest, Rewind, Run,
+    RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
 };
 use super::disk::Disk;
-use super::overheard::{Ids, Overheard};
-use super::process::open_tab;
-use super::script::Script;
-use super::shadow::{Accepted, check_bill, check_file, check_opened, check_recorded, compare};
+use super::overheard::Overheard;
+use super::process::{End, open_tab};
+use super::script::{Censor, Script};
+use super::stored::Wanted;
 use super::{Feed, Step, TRACE_VAR, outline};
+use crate::OpenSession;
 use crate::agent::shared_queue::mint_key;
 use crate::agent::{DRAFT_GAP, HostUpdate, tui_subscriber};
 use crate::app::{App, Mode, Msg, QueuedMessage, SubmitOutcome};
+use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::{Action, DisplayRole, key, test_model};
 use crate::event_loop::{SessionStatus, SessionTab};
-use crate::{AppSession, OpenSession};
 
 pub(super) const CWD: &str = "/tmp";
+/// How the text of each prompt of the user starts.
+pub(super) const OWN_PROMPT: char = 'p';
 const PHONE: &str = "phone";
 const COMPACT_COMMAND: &str = "/compact";
 const CD_COMMAND: &str = "/cd";
 pub(super) const DRAFT_KEY: char = 'd';
-const TITLE: &str = "title-";
+pub(super) const TITLE: &str = "title-";
+const RULE: &str = "rule";
 const PLAN: &str = "plan-";
 const LEVELS: [&str; 3] = ["off", "low", "high"];
 const PHONE_DRAFT: &str = "typed on the phone";
@@ -67,7 +74,6 @@ const NOT_JUST_TYPED: &str = "the phone sends the prompt it just typed";
 const DRAINED_WITH_PROMPTS: &str = "the tab heard the queue drained with prompts in it";
 const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
-const NOT_RECORDED: &str = "the host records nothing of the session";
 const NO_FOLDER: &str = "the test makes the folder it moves to";
 
 /// Longer than a frame, a retry's backoff and any wait of a session's end.
@@ -88,6 +94,8 @@ pub(super) struct Phone {
     /// A cancel of all or a rewind the host has yet to answer. It hits what is
     /// there once it lands.
     stopping: Vec<(Fate, JoinHandle<()>)>,
+    /// The same for a cancel of one run or item.
+    cancelling: Vec<JoinHandle<()>>,
 }
 
 fn phone_request(session: &SessionId, rebind: Option<SubscriptionId>) -> SubscribeRequest {
@@ -119,6 +127,7 @@ impl Phone {
             subscription,
             view: SessionView::default(),
             stopping: Vec::new(),
+            cancelling: Vec::new(),
         }
     }
 
@@ -161,6 +170,18 @@ impl Phone {
     fn stop(&mut self, command: Command, fate: Fate) {
         let (_, sent) = self.post(command);
         self.stopping.push((fate, sent));
+    }
+
+    fn cancel(&mut self, target: CancelTarget) {
+        let (_, sent) = self.post(Command::Cancel { target });
+        self.cancelling.push(sent);
+    }
+
+    /// Whether a run may yet be cut by what it sent.
+    fn is_cutting(&self) -> bool {
+        let stopping = self.stopping.iter().map(|(_, sent)| sent);
+        let mut sent = stopping.chain(&self.cancelling);
+        sent.any(|sent| !sent.is_finished())
     }
 
     /// What a client that attaches now is told of the session so far, from `resume` on.
@@ -212,6 +233,8 @@ pub(super) enum Fate {
     Rewound,
     /// Another client dropped it.
     Dropped,
+    /// A plugin did, as a run took it.
+    Censored,
 }
 
 pub(super) struct Prompt {
@@ -235,7 +258,8 @@ pub(super) type Words = Vec<String>;
 
 /// Whether it is a prompt, a word of a reply or a call.
 fn is_followed(word: &str) -> bool {
-    word.starts_with(['p', 'q', 'r', 'c']) && word[1..].starts_with(|it: char| it.is_ascii_digit())
+    word.starts_with([OWN_PROMPT, 'q', 'r', 'c'])
+        && word[1..].starts_with(|it: char| it.is_ascii_digit())
 }
 
 pub(super) fn words_of(text: &str) -> impl Iterator<Item = String> {
@@ -281,22 +305,31 @@ pub(super) fn open_run(view: &SessionView) -> Option<&RunRecord> {
     view.root.runs.last().filter(|it| it.ended.is_none())
 }
 
-/// A session `/new` left, or a load.
+/// A session the tab let go of, for `/new`, a load or the end of the process.
 pub(super) struct Left {
     pub(super) id: MakiId,
     /// What the user sent there and nobody took back.
     pub(super) prompts: Vec<String>,
+    /// What he removed or cut.
+    pub(super) taken_back: HashSet<String>,
     /// What was in its transcript until then.
     pub(super) said: HashSet<String>,
     /// Its transcript, which its host brings to an end.
     pub(super) history: SharedMessages,
-    /// The other client, which hears it to its end, and what it has to hear of the
-    /// plan file. `None` if its stream may drop.
-    pub(super) heard: Option<(Phone, Option<PlanFile>)>,
-    /// See [`Accepted::kept_queued`].
-    pub(super) kept_queued: HashSet<String>,
-    /// The file of the recorder as the tab opened it, if nothing happened until it left.
-    pub(super) untouched: Option<Vec<u8>>,
+    /// The other client, which hears it to its end. `None` if its stream may drop.
+    pub(super) heard: Option<Phone>,
+    pub(super) plan: Option<PlanFile>,
+    pub(super) wanted: Wanted,
+    pub(super) draft: String,
+    /// See [`World::rested`].
+    pub(super) rested: (usize, usize),
+    /// Its file as the tab opened it.
+    pub(super) opened: Option<Vec<u8>>,
+    /// Nothing happened until the tab left.
+    pub(super) is_untouched: bool,
+    pub(super) is_reordered: bool,
+    /// Its file as the process of the tab ended, with `None` for none.
+    pub(super) sealed: Option<Option<Vec<u8>>>,
 }
 
 pub(super) struct World {
@@ -307,6 +340,7 @@ pub(super) struct World {
     pub(super) graves: Vec<Disk>,
     pub(super) tab: SessionTab,
     pub(super) script: Script,
+    pub(super) censor: Censor,
     pub(super) phone: Phone,
     pub(super) plugins: RequestProbe,
     /// Whether plugins heard a turn start and not yet end.
@@ -348,20 +382,24 @@ pub(super) struct World {
     pub(super) summaries: HashSet<String>,
     pub(super) rewound: bool,
     /// The phone set the draft of a session, this one or one left.
-    phone_drafts: bool,
+    pub(super) phone_drafts: bool,
+    /// Another client changed the order of the queue.
+    pub(super) is_reordered: bool,
     pub(super) failed: Option<String>,
     pub(super) left: Vec<Left>,
     pub(super) overheard: Overheard,
-    /// The calls that moved, as the tab was told.
-    moved: HashSet<String>,
-    /// The prompts of other clients.
-    foreign: HashSet<String>,
-    /// Those the user took back from a session he left.
-    pub(super) taken_back: HashSet<String>,
-    /// The file of the recorder as the tab opened the session.
+    /// What the user said last of the session.
+    pub(super) wanted: Wanted,
+    /// Its file as the tab opened it.
     pub(super) opened: Option<Vec<u8>>,
-    /// Another client changed the order of the queue.
-    is_reordered: bool,
+    /// Somebody did something to it since, or what it waited for goes on by itself.
+    pub(super) is_touched: bool,
+    /// The session opens with more than its file has.
+    pub(super) is_ahead: bool,
+    /// How much it had said at the last rest, see [`Overheard::moments`].
+    pub(super) rested: (usize, usize),
+    /// The work of its calls ignores every stop.
+    pub(super) is_deaf: bool,
 }
 
 impl World {
@@ -376,20 +414,22 @@ impl World {
         let disk = Disk::new();
         let host = disk.host(feed, tail);
         let script = Script::default();
+        let censor = Censor::default();
+        ToolRegistry::global().set_agent_hook(censor.clone());
         let open = OpenSession::fresh(&test_model().spec(), CWD, &disk.storage);
         let id = open.session.id;
         let (tab, plugins) = open_tab(&disk, &host, &script, open);
         let phone = Phone::attach(&host, SessionId(id.to_string())).await;
         sleep(A_TICK).await;
-        let mut overheard = Overheard::default();
-        overheard.took(0, &tab.app.state.session, None, None);
-        Self {
+        let wanted = Wanted::of(&tab.app.state.session);
+        let mut world = Self {
             feed,
             tail,
             disk,
             graves: Vec::new(),
             tab,
             script,
+            censor,
             phone,
             plugins,
             in_turn: false,
@@ -415,29 +455,31 @@ impl World {
             summaries: HashSet::new(),
             rewound: false,
             phone_drafts: false,
+            is_reordered: false,
             failed: None,
             left: Vec::new(),
-            overheard,
-            moved: HashSet::new(),
-            foreign: HashSet::new(),
-            taken_back: HashSet::new(),
+            overheard: Overheard::default(),
+            wanted,
             opened: None,
-            is_reordered: false,
-        }
+            is_touched: false,
+            is_ahead: false,
+            rested: (1, 1),
+            is_deaf: false,
+        };
+        world.take_story();
+        world
     }
 
     fn next_prompt(&mut self, by_tab: bool) -> String {
         self.typed += 1;
-        let who = if by_tab { 'p' } else { 'q' };
+        let who = if by_tab { OWN_PROMPT } else { 'q' };
         let text = format!("{who}{}", self.typed);
-        if !by_tab {
-            self.foreign.insert(text.clone());
-        }
         self.prompts.push(Prompt::sent(text.clone(), by_tab));
         text
     }
 
     pub(super) fn type_prompt(&mut self) {
+        self.is_touched = true;
         let text = self.next_prompt(true);
         let typed = QueuedMessage {
             text,
@@ -467,15 +509,11 @@ impl World {
                 Action::SendMessage(input) => self.tab.send(*input),
                 Action::CancelAgent { run_id } => {
                     self.note_cancel();
-                    self.overheard.cut(run_id, self.tab.app.told());
                     self.tab.cancel(run_id);
                 }
                 Action::Rewind(cursor) => self.tab.app.send_rewind(cursor),
                 Action::Compact(extra) => self.tab.queue_compact(CompactTrigger::Manual(extra)),
-                Action::NewSession => {
-                    let history = self.tab.app.state.session.messages().to_vec();
-                    self.tab.attach(history);
-                }
+                Action::NewSession(claimed) => self.tab.attach(claimed),
                 // The plugin host stops the work of a moved call.
                 Action::CancelPluginTask { id, .. } => {
                     self.tab.session.mailbox().cancel_call(&id);
@@ -527,12 +565,20 @@ impl World {
     }
 
     pub(super) async fn take(&mut self, step: Step) -> Checked {
+        self.is_touched |= step.is_of_a_client();
+        if step.needs_a_host() {
+            hosts_go_on();
+        }
+        if step.needs_an_answer() {
+            self.censor.decide();
+        }
         match step {
             Type => self.type_prompt(),
             TypeInPlanMode => {
                 self.tab.app.set_mode(Mode::Plan);
                 self.type_prompt();
                 self.tab.app.set_mode(Mode::Build);
+                self.wanted.mode = Some(StoredMode::Build);
             }
             TypeCompact => self.type_command(COMPACT_COMMAND),
             Remove(nth) => {
@@ -576,16 +622,31 @@ impl World {
                 self.phone_items.push(self.phone.send(compact));
             }
             Load(nth) => self.load(nth).await?,
-            Reload => self.reload().await?,
+            Reload => self.reload(End::InTime).await?,
+            HungReload => self.reload(End::Hung).await?,
             Crash(cut) => self.crash(cut).await?,
             BlockDisk => self.disk.block(self.tab.app.state.session.id),
             UnblockDisk => self.disk.unblock(),
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
-            Rename => self.tab.app.set_title(format!("{TITLE}{}", next_name())),
+            Rename => {
+                let title = format!("{TITLE}{}", next_name());
+                self.wanted.title = Some(title.clone());
+                self.tab.app.set_title(title);
+            }
+            Allow(nth) => self.toggle_rule(nth),
+            Behind => hosts_fall_behind(),
+            Censors => self.censor.arm(),
+            Ponders if self.phone.is_cutting() => {}
+            Ponders => self.censor.slow_down(),
+            Deafen => {
+                self.is_deaf = true;
+                work_ignores_stops(true);
+            }
             Cd(nth) => {
                 let folder = self.disk.state.path().join(format!("folder-{nth}"));
                 fs::create_dir_all(&folder).expect(NO_FOLDER);
                 self.type_command(&format!("{CD_COMMAND} {}", folder.display()));
+                self.wanted.cwd = folder.to_string_lossy().into_owned();
             }
             ShowPlan => self.show_plan(),
             ForgetTask(nth) => {
@@ -594,14 +655,14 @@ impl World {
                 if let Some(at) = pick(nth, tasks.len()) {
                     // The tab refuses one that still runs.
                     if app.remove_task(&tasks[at]).is_ok() {
-                        self.overheard.deleted(&tasks[at]);
+                        self.overheard.deleted(app.state.session.id, &tasks[at]);
                     }
                 }
             }
             PickThinking(nth) => {
                 let level = LEVELS[usize::from(nth) % LEVELS.len()];
-                let picked = self.tab.app.set_thinking(level);
-                ensure(picked.is_ok(), || format!("{picked:?}"))?;
+                let picked = self.tab.app.set_thinking(level)?;
+                self.wanted.level = Some(picked.into());
             }
             PhoneDraft => {
                 self.phone_drafts = true;
@@ -614,9 +675,7 @@ impl World {
                 let open = open_run(self.phone.look().await).map(|open| open.run.clone());
                 if let Some(run) = open {
                     self.stopped_runs.insert(run.clone());
-                    self.phone.send(Command::Cancel {
-                        target: CancelTarget::Run { run },
-                    });
+                    self.phone.cancel(CancelTarget::Run { run });
                 }
             }
             PhoneCancelItem(nth) => {
@@ -625,9 +684,7 @@ impl World {
                 };
                 self.stopped_items.insert(item.clone());
                 self.doom(&item, Fate::Dropped);
-                self.phone.send(Command::Cancel {
-                    target: CancelTarget::Item { item },
-                });
+                self.phone.cancel(CancelTarget::Item { item });
             }
             PhoneCancelAll => {
                 // It also stops the run of a wake, which no item of a prompt
@@ -674,7 +731,7 @@ impl World {
                     message: prompts[at].clone(),
                     side: CursorSide::Before,
                 };
-                self.overheard.rewind_asked();
+                self.overheard.rewind_asked(self.tab.app.state.session.id);
                 self.phone.stop(Command::Rewind { to }, Fate::Rewound);
             }
             Say => {
@@ -741,6 +798,31 @@ impl World {
         }
         app.on_queue_drained();
         app.set_mode(Mode::Build);
+        self.wanted.mode = Some(StoredMode::Build);
+    }
+
+    /// The user allows a tool for the session, or takes that back in the picker.
+    fn toggle_rule(&mut self, nth: u8) {
+        let rule = PermissionRule {
+            tool: ToolKey::native(&format!("{RULE}{nth}")),
+            scope: None,
+            effect: Effect::Allow,
+        };
+        let app = &mut self.tab.app;
+        if app.permissions.session_rules_snapshot().contains(&rule) {
+            let entry = PermissionEntry::new(rule, RuleLayer::Session);
+            app.handle_permissions_action(PermissionsPickerAction::Delete(entry));
+        } else {
+            app.permissions.add_session_rule(rule);
+            // The answer to an ask reaches the host as a command.
+            self.phone.send(Command::Cancel {
+                target: CancelTarget::Item {
+                    item: QueueItemId(RULE.into()),
+                },
+            });
+        }
+        let rules = self.tab.app.permissions.session_rules_snapshot();
+        self.wanted.rules = rules_to_stored(&rules);
     }
 
     /// What of the queue, or of the run it went to, another client picks.
@@ -765,13 +847,11 @@ impl World {
         let Some(entry) = rewind_entry(app.state.session.messages(), nth) else {
             return;
         };
-        let through = app.queue_run();
         let actions = app.rewind_to(entry);
         if actions.is_empty() {
             return;
         }
-        self.overheard.rewind_asked();
-        self.overheard.cut(through, self.tab.app.told());
+        self.overheard.rewind_asked(self.tab.app.state.session.id);
         // What the tab knows to run, or is about to.
         self.stopped_items.extend(self.known.iter().cloned());
         self.stopped_items.extend(self.phone_items.iter().cloned());
@@ -783,7 +863,9 @@ impl World {
         let shown = chat_words(&mut self.tab.app);
         for prompt in &mut self.prompts {
             self.stopped_items.extend(prompt.items.iter().cloned());
-            if !prompt.by_tab || shown.contains(&prompt.text) {
+            // One a summary stands for goes with that, or stays with it.
+            let is_there = shown.contains(&prompt.text) || self.said.contains(&prompt.text);
+            if !prompt.by_tab || is_there {
                 self.removed.extend(prompt.items.iter().cloned());
                 prompt.doom(Fate::Rewound);
             } else {
@@ -792,8 +874,7 @@ impl World {
         }
     }
 
-    /// Runs on until nothing is left to do but what a step moves, and has both sides
-    /// keep the same.
+    /// Runs on until nothing is left to do but what a step moves.
     async fn rest(&mut self) -> Checked {
         let mut rested = 0;
         while rested < 2 {
@@ -802,7 +883,7 @@ impl World {
                 false => rested + 1,
             };
         }
-        self.compare()
+        self.check_stored()
     }
 
     /// Lets all behind the tab run for `time`, and the tab hear what comes of it.
@@ -821,104 +902,18 @@ impl World {
         Ok(moved)
     }
 
-    /// The tab asked for a rewind and has yet to hear what came of it.
-    fn is_rewinding(&self) -> bool {
-        self.tab.app.tracked().contains(&"pending_rewind")
-    }
-
-    /// The session as the tab has it and as its host does. Not while a rewind is on its
-    /// way, for which the tab holds its copy back.
-    pub(super) fn compare(&self) -> Checked {
-        let app = &self.tab.app;
-        if self.is_rewinding() {
-            return Ok(());
-        }
-        let session = &app.state.session;
-        let host = self.recorded(session.id)?;
-        compare(session, &host, &self.accepted(session.id))?;
-        self.check_host(&host)
-    }
-
-    /// What must hold for the document of the recorder by itself.
-    pub(super) fn check_host(&self, host: &AppSession) -> Checked {
-        check_recorded(host)?;
-        check_bill(host, self.overheard.bill(host.id))
-    }
-
-    pub(super) fn recorded(&self, id: MakiId) -> Result<Arc<AppSession>, String> {
-        self.disk.shadow.session(id).ok_or(NOT_RECORDED.into())
-    }
-
-    /// For a session the tab left, which had `kept_queued` waiting by then.
-    pub(super) fn accepted_left(&self, id: MakiId, kept_queued: HashSet<String>) -> Accepted {
-        Accepted {
-            kept_queued: &kept_queued | &self.overheard.started,
-            has_ended: true,
-            is_behind: self.feed != Feed::Kept,
-            is_reordered: self.is_reordered,
-            ..self.accepted(id)
-        }
-    }
-
-    pub(super) fn accepted(&self, id: MakiId) -> Accepted {
-        let app = &self.tab.app;
-        let view = app.told();
-        let mut accepted = Accepted {
-            moved: self.moved.clone(),
-            unlisted: self.foreign.clone(),
-            taken_back: self.taken_back.clone(),
-            is_resynced: self.resynced,
-            phone_draft: self.phone_drafts.then(|| PHONE_DRAFT.into()),
-            ..self.overheard.accepted(id)
-        };
-        for subagent in view.subagents.values() {
-            accepted.moved.remove(&subagent.origin.parent_tool_call.0);
-        }
-        let mailbox = self.tab.session.mailbox();
-        accepted
-            .delivering
-            .extend(mailbox.owed(app.state.session.messages()));
-        let in_flight = app.queue.in_flight();
-        accepted
-            .unlisted
-            .extend(in_flight.filter_map(|(_, text, _)| text.map(str::to_owned)));
-        accepted
-    }
-
-    /// Both files have what their writers were given, once the gap between two writes
-    /// passed.
-    pub(super) async fn check_files(&mut self) -> Checked {
-        sleep(GAP + A_TICK).await;
-        self.tab.app.checkpoint_now();
-        self.disk.flush().await;
-        let session = &self.tab.app.state.session;
-        let id = session.id;
-        let host = self.recorded(id)?;
-        check_file(&self.disk.storage, session).map_err(|why| format!("the tab: {why}"))?;
-        self.check_host_file(&host, self.untouched(id).as_ref())
-    }
-
-    /// See [`Left::untouched`].
-    pub(super) fn untouched(&self, id: MakiId) -> Option<Vec<u8>> {
-        let is_as_opened = self.overheard.transcripts(id).len() == 1;
-        self.opened.clone().filter(|_| is_as_opened)
-    }
-
-    pub(super) fn check_host_file(
-        &self,
-        host: &AppSession,
-        untouched: Option<&Vec<u8>>,
-    ) -> Checked {
-        let dir = self.disk.shadow.storage();
-        match untouched.is_some() && untouched == self.disk.recorded(host.id).as_ref() {
-            true => check_opened(dir, host),
-            false => check_file(dir, host),
-        }
-    }
-
     /// Whether a session has `draft` as the tab left it.
     pub(super) fn is_tabs_draft(&self, draft: &str, of_tab: &str) -> bool {
         draft == of_tab || (self.phone_drafts && draft == PHONE_DRAFT)
+    }
+
+    pub(super) fn overhear(&mut self, envelope: &Envelope) {
+        self.overheard.note(envelope);
+        if let AgentEvent::Steered { kind, text, .. } = &envelope.event
+            && *kind == SteerKind::MessageDropped
+        {
+            self.censor.is_heeded(text);
+        }
     }
 
     /// `false` once the agent has nothing more to tell the tab.
@@ -926,12 +921,7 @@ impl World {
         let Ok(envelope) = try_recv(&mut self.tab.session.agent_rx) else {
             return false;
         };
-        let open = open_run(self.tab.app.told());
-        let is_let_go = open.is_some_and(|open| self.left_runs.contains(&open.run));
-        let is_of_tab = envelope.run_id >= self.tab.app.runs_from;
-        let is_missed = is_let_go || self.is_rewinding();
-        self.overheard
-            .note(&envelope, &self.tab.app, is_of_tab, is_missed);
+        self.overhear(&envelope);
         match &envelope.event {
             AgentEvent::CompactionDone { summary, .. } => {
                 self.compacted = true;
@@ -948,25 +938,12 @@ impl World {
         true
     }
 
-    /// The tab may be about to take over a transcript that lost turns.
-    fn note_loss(&mut self) {
-        let SessionTab { app, session, .. } = &self.tab;
-        if app.state.session.loses_turns_to(&session.history.load()) {
-            self.overheard.lose_turns(app.told());
-        }
-    }
-
-    pub(super) fn told_transcripts(&self) -> &[Ids] {
-        self.overheard.transcripts(self.tab.app.state.session.id)
-    }
-
     /// `false` once the host has nothing more to tell the tab.
     pub(super) fn hear(&mut self) -> bool {
         let Ok(update) = try_recv(&mut self.tab.session.host_rx) else {
             return false;
         };
         trace(format!("  told {}", outline(&update)));
-        self.note_loss();
         let before = chat_words(&mut self.tab.app);
         let listed = self.tab.app.told().queue.iter();
         let listed: Vec<QueueItemId> = listed.map(|it| it.id.clone()).collect();
@@ -1040,9 +1017,6 @@ impl World {
             }
         }
         let view = self.tab.app.told();
-        let calls = view.root.calls.values().map(|state| &state.call);
-        let moved = calls.filter(|call| call.moved_at.is_some());
-        self.moved.extend(moved.map(|call| call.id.0.clone()));
         self.handed.extend(listed);
         self.handed
             .retain(|item| !view.queue.iter().any(|queued| queued.id == *item));
@@ -1070,9 +1044,6 @@ impl World {
                 self.said_in.entry(word).or_insert_with(|| open.run.clone());
             }
             let is_left = self.left_runs.contains(&open.run);
-            if is_left {
-                self.overheard.leaves(self.tab.app.told());
-            }
             let mut new = now.iter().filter(|word| !before.contains(word));
             if let Some(word) = new.find(|word| is_left && !redraws && word.starts_with(['r', 'c']))
             {
@@ -1093,7 +1064,6 @@ impl World {
 
     /// What the event loop does after it drained its channels.
     pub(super) fn pass(&mut self) {
-        self.note_loss();
         let due = mem::take(&mut self.tab.app.pending_actions);
         self.dispatch(due);
         if let Some(actions) = self.tab.wake() {
@@ -1101,12 +1071,18 @@ impl World {
         }
         let status = SessionStatus::of(&self.tab.app);
         let _ = self.tab.notifications.reconcile(&status);
-        self.tab.app.checkpoint();
+        self.tab.app.refresh();
         self.tab.app.sync_host();
     }
 
     /// The items the tab sent since the last look, by prompt.
     pub(super) fn note_sent(&mut self) {
+        let censored = self.censor.dropped();
+        for prompt in &mut self.prompts {
+            if prompt.fate.is_none() && censored.contains(&prompt.text) {
+                prompt.fate = Some(Fate::Censored);
+            }
+        }
         for (item, text, is_own) in self.tab.app.queue.in_flight() {
             if !is_own || !self.known.insert(item.clone()) {
                 continue;
@@ -1118,8 +1094,15 @@ impl World {
             self.waiting.insert(item.clone());
             let mut prompts = self.prompts.iter_mut();
             if let Some(prompt) = prompts.find(|it| it.by_tab && Some(it.text.as_str()) == text) {
+                // One that goes out again does so behind what was typed since.
+                self.is_reordered |= !prompt.items.is_empty();
                 prompt.items.push(item.clone());
                 prompt.awaits_cut = false;
+                if prompt.fate == Some(Fate::Censored) {
+                    // The run was cut that had it, so the tab takes it for lost.
+                    prompt.fate = None;
+                    self.censor.forgets(&prompt.text);
+                }
             }
         }
         for (fate, sent) in mem::take(&mut self.phone.stopping) {
@@ -1152,10 +1135,15 @@ impl Prompt {
         }
     }
 
+    /// The user sent it, nobody took it back and it was told of no other end.
+    pub(super) fn is_sent(&self) -> bool {
+        self.by_tab && self.fate.is_none() && !self.told
+    }
+
     /// Whoever sent it had it dropped, or cut the session.
     pub(super) fn is_known(&self) -> bool {
         match self.fate {
-            Some(Fate::Removed | Fate::Cut | Fate::Rewound) => true,
+            Some(Fate::Removed | Fate::Cut | Fate::Rewound | Fate::Censored) => true,
             Some(Fate::Dropped) => !self.by_tab,
             None => false,
         }

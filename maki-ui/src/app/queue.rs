@@ -2,6 +2,7 @@
 //! inbox a message typed in a subagent's chat goes to instead.
 
 use std::borrow::Cow;
+use std::mem;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use maki_protocol::{
     Cursor, DoneReason, Image, PromptInput, QueueItem as HostItem, QueueItemId, QueuedWork,
     RunCause, RunId, RunOutcome, RunRecord, SessionId, ToolCallId,
 };
+use maki_server::persist::{Leaving, Waiting};
 
 use super::{Action, App, Status};
 
@@ -24,6 +26,7 @@ pub(crate) use crate::agent::shared_queue::QueuedMessage;
 
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 pub(crate) const NO_QUEUE_ERR: &str = "session cannot queue messages";
+const MCP_PROMPT_KEPT_MSG: &str = "MCP prompt not sent, no server has it now";
 pub(crate) const SUBAGENT_REFUSED_PREFIX: &str = "Message not delivered, subagent ";
 
 pub(crate) enum SubmitOutcome {
@@ -396,6 +399,22 @@ impl MessageQueue {
         }
     }
 
+    /// See [`TabQueue::recover`].
+    pub(super) fn recover(&mut self) -> Vec<Waiting> {
+        let all: Vec<_> = self.in_flight.iter().map(|it| it.item.clone()).collect();
+        self.give_up(&all);
+        self.focus = None;
+        let shared = self.shared.as_ref();
+        shared.map(TabQueue::recover).unwrap_or_default()
+    }
+
+    /// See [`TabQueue::take_back`].
+    fn take_back(&self, prompts: Vec<Waiting>) {
+        if let Some(shared) = &self.shared {
+            shared.take_back(prompts.into_iter().map(|(item, _)| item));
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         let cleared = |shared: &TabQueue| shared.clear_through(u64::MAX);
         let removed = self.shared.as_ref().map(cleared);
@@ -488,6 +507,16 @@ impl MessageQueue {
         }
     }
 
+    /// What is queued stays that of the session the tab leaves, see [`TabQueue::close`]
+    /// and [`TabQueue::left`]. The next one brings a queue of its own.
+    pub(super) fn leave_session(&mut self) -> Leaving {
+        let Some(shared) = self.shared.take() else {
+            return Leaving::default();
+        };
+        shared.close();
+        shared.left()
+    }
+
     pub(super) fn forget_task(&self, call: ToolCallId, part: Option<String>) {
         if let Some(shared) = &self.shared {
             shared.forget_task(call, part);
@@ -519,6 +548,14 @@ impl MessageQueue {
             self.focus = Some(index);
         }
     }
+}
+
+/// Whether `name` is one an MCP server gives a prompt, `/server:prompt`. A path is none.
+fn is_mcp_prompt(name: &str) -> bool {
+    let named = name.strip_prefix('/').and_then(|name| name.split_once(':'));
+    named.is_some_and(|(server, prompt)| {
+        !server.is_empty() && !server.contains('/') && !prompt.is_empty()
+    })
 }
 
 impl App {
@@ -652,9 +689,19 @@ impl App {
     /// takes it, which draws it, see [`Self::run_takes`]. Returns
     /// false when there is no shared queue, meaning the message was dropped.
     pub(super) fn queue_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        self.sync_host();
         let queued = self.waiting_prompt(msg);
-        self.queue.send(queued)
+        self.send_prompt(queued)
+    }
+
+    /// The settings go ahead of the prompt that runs under them, and the box it was
+    /// typed in right behind. The other way around, a crash in between would lose it.
+    pub(crate) fn send_prompt(&mut self, prompt: QueuedInput) -> bool {
+        if let Some(shared) = self.attached_queue() {
+            shared.sync_config(self.session_config());
+        }
+        let is_sent = self.queue.send(prompt);
+        self.sync_host_now();
+        is_sent
     }
 
     fn waiting_prompt(&self, msg: QueuedMessage) -> QueuedInput {
@@ -681,34 +728,66 @@ impl App {
     }
 
     fn sync_host_within(&self, draft_gap: Duration) {
-        // Between a swap and its attach the queue still leads to the session before,
-        // which must hear nothing of this one.
-        let attached = self.live_mailbox().and(self.queue.shared.as_ref());
-        if let Some(shared) = attached {
+        if let Some(shared) = self.attached_queue() {
             shared.sync_config(self.session_config());
             shared.sync_kept(self.kept(), draft_gap);
         }
+    }
+
+    /// Between a swap and its attach the queue still leads to the session before,
+    /// which must hear nothing of this one.
+    fn attached_queue(&self) -> Option<&TabQueue> {
+        self.live_mailbox().and(self.queue.shared.as_ref())
     }
 
     /// Push restored queue items only here, never in `restore_display`: on
     /// load or `/new` the display is restored before `attach` swaps the shared
     /// queue, so pushing earlier would fill a queue that is about to die.
     pub(crate) fn flush_restored_queue(&mut self) {
-        // The live queue owns the text from here on, so the recovery
-        // snapshot must stop overriding it on save.
+        // The live queue owns the text from here on.
         self.recoverable_queue.clear();
+        let stored = self.state.session.meta.queued_messages.clone();
+        let mut waiting = Vec::new();
+        for text in &stored {
+            match self.restored_prompt(text) {
+                Some(prompt) => waiting.push(QueueItem::Message(prompt)),
+                None => self.give_back(text),
+            }
+        }
+        if waiting.is_empty() && !stored.is_empty() {
+            self.saved.queue_to_draft(self.kept().draft);
+        }
         self.sync_host();
-        // Read, not taken: the live queue is what the next checkpoint mirrors
-        // back into the session, so emptying it here changes nothing on disk.
-        let stored = self.state.session.meta.queued_messages.iter();
-        let waiting = stored.map(|text| {
-            QueueItem::Message(self.waiting_prompt(QueuedMessage {
-                text: text.clone(),
-                images: Vec::new(),
-            }))
-        });
-        let waiting = waiting.collect();
         self.queue.post_all(waiting);
+    }
+
+    /// A stored prompt goes the way a typed one goes, so one of an MCP server is resolved
+    /// again. `None` when its server or the prompt is not there. The file has only the text,
+    /// so what rode along, like the output of a `!cmd`, is gone.
+    pub(super) fn restored_prompt(&self, text: &str) -> Option<QueuedInput> {
+        let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let prompt = match self.command_palette.find_mcp_prompt(name) {
+            Some(prompt) => Some(Box::new(prompt.resolve(args).ok()?)),
+            None if is_mcp_prompt(name) => return None,
+            None => None,
+        };
+        let mut queued = self.waiting_prompt(QueuedMessage {
+            text: text.to_owned(),
+            images: Vec::new(),
+        });
+        queued.input.prompt = prompt;
+        Some(queued)
+    }
+
+    /// A restored prompt nobody can run goes to the end of the input, for the user to send.
+    fn give_back(&mut self, text: &str) {
+        let buffer = &mut self.input_box.buffer;
+        buffer.move_to_end();
+        if !buffer.is_empty() {
+            buffer.insert_text("\n");
+        }
+        buffer.insert_text(text);
+        self.flash(MCP_PROMPT_KEPT_MSG.into());
     }
 
     /// A queued compaction looks like running work to Esc and the status bar.
@@ -881,7 +960,8 @@ impl App {
         self.run_id = self.queue_run() + 1;
         self.clear_exit_request();
         // New work supersedes text held for recovery after an agent error.
-        self.recoverable_queue.clear();
+        let superseded = mem::take(&mut self.recoverable_queue);
+        self.queue.take_back(superseded);
         self.status = Status::Streaming;
         if !display.is_empty() || !input.images.is_empty() {
             self.main_chat()

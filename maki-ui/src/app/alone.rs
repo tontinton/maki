@@ -1,0 +1,258 @@
+//! A tab without a host, for tests that feed it nothing but agent events. The recorder
+//! of the host runs all the same, on what the tab hears and what the test puts into
+//! its session, so what a test reads back is what a host stores.
+
+use std::sync::Arc;
+
+use maki_agent::{AgentEvent, Envelope, HistorySnapshot, SessionMailbox, SessionSpend};
+use maki_agent::{SharedMessages, SubagentInfo};
+use maki_protocol::{
+    CommittedMessage, DraftWriters, MessageId, Mode, PromptInput, QueueItem, QueueItemId,
+    QueuedWork, Seq, Sequenced, SessionEvent, SessionView, ToolCallId,
+};
+use maki_providers::Message;
+use maki_server::persist::{Keep, Recorder, Recording};
+use maki_server::stored_message_id;
+use maki_storage::sessions::{SessionClaim, StoredWriters};
+
+use super::App;
+use crate::{AppSession, Claimed};
+
+/// What stands in for the host.
+#[derive(Default)]
+pub(crate) struct Alone {
+    /// The right to write the session, until its recorder opens.
+    pub(crate) claimed: Option<Claimed>,
+    /// What the agent published, as the recorder reads it.
+    transcript: SharedMessages,
+    /// A real host has the session.
+    pub(crate) is_hosted: bool,
+}
+
+impl App {
+    /// Opens the recorder of a session that has none, and again when the test changed
+    /// the session behind its back.
+    pub(super) fn keep_alone(&mut self) {
+        let is_touched = self.state.take_touched();
+        if self.alone.is_hosted {
+            return;
+        }
+        if is_touched || self.saved.session().is_none() {
+            self.record_alone();
+        }
+        if let Some(mirror) = &self.shared_history {
+            self.alone.transcript.store(mirror.load_full());
+        }
+    }
+
+    fn record_alone(&mut self) {
+        let session = &mut self.state.session;
+        if session.token_usage != self.state.token_usage {
+            Arc::make_mut(session).token_usage = self.state.token_usage;
+        }
+        let id = session.id;
+        name_messages(session);
+        let had = self.saved.session().filter(|had| had.id == id);
+        let had = had.and_then(|_| self.saved.take());
+        let had = had.map(|taken| Claimed {
+            claim: taken.claim,
+            is_on_disk: false,
+        });
+        let claimed = had.or_else(|| self.alone.claimed.take().filter(|it| it.claim.id() == id));
+        let claimed = claimed.or_else(|| {
+            Some(Claimed {
+                claim: SessionClaim::acquire(id, &self.storage).ok()?,
+                is_on_disk: false,
+            })
+        });
+        let Some(Claimed { claim, is_on_disk }) = claimed else {
+            return;
+        };
+        self.alone.transcript.store(Arc::new(HistorySnapshot {
+            messages: Arc::clone(session.shared_messages()),
+            frame: session.frame().cloned(),
+            ..HistorySnapshot::default()
+        }));
+        let (saved, _) = Recorder::open(Recording {
+            keep: Keep::Tab,
+            claim,
+            stored: Some(Arc::clone(session)),
+            is_on_disk,
+            cwd: session.cwd.clone().into(),
+            model: self.state.model.clone(),
+            transcript: Arc::clone(&self.alone.transcript),
+            mailbox: self
+                .mailbox
+                .clone()
+                .unwrap_or_else(|| SessionMailbox::register(id)),
+            permissions: Arc::clone(&self.permissions),
+            spend: SessionSpend::default(),
+            writer: Arc::downgrade(&self.storage_writer),
+        });
+        self.saved = saved;
+    }
+
+    /// The right to write the session, for a host that takes it over.
+    pub(crate) fn claim_alone(&mut self) -> Claimed {
+        let taken = self.saved.take().map(|taken| taken.claim);
+        let kept = self.alone.claimed.take().map(|claimed| claimed.claim);
+        let id = self.state.session.id;
+        let claim = taken.or(kept).filter(|claim| claim.id() == id);
+        Claimed {
+            claim: claim.unwrap_or_else(|| {
+                SessionClaim::acquire(id, &self.storage).expect("nobody else has the session")
+            }),
+            is_on_disk: false,
+        }
+    }
+
+    /// The step of a host after something happened: the session has all the tab says, and
+    /// goes to the writer.
+    pub(crate) fn checkpoint(&mut self) {
+        if self.alone.is_hosted {
+            return self.refresh();
+        }
+        self.keep_alone();
+        let is_cutting = self.pending_rewind.is_some();
+        self.store_subagents();
+        self.saved.ask_for(self.kept().asked);
+        self.saved.checkpoint(&self.told_alone(), is_cutting);
+        self.saved.save_now();
+        self.refresh();
+    }
+
+    /// What the host's fold would be.
+    fn told_alone(&self) -> SessionView {
+        let kept = self.kept();
+        let queued = match self.recoverable_queue.is_empty() {
+            true => self.queue.text_messages(),
+            false => {
+                let kept = self.recoverable_queue.iter();
+                kept.map(|(_, text)| text.clone()).collect()
+            }
+        };
+        let mut view = self.view.clone();
+        view.config = Some(self.session_config());
+        view.plan_file = kept.plan;
+        view.draft = kept.draft.text;
+        view.draft_writers = kept.draft.writers.map(|writers| match writers {
+            StoredWriters::Agent => DraftWriters::Agent,
+            StoredWriters::Unknown => DraftWriters::Unvouched,
+        });
+        view.queue = queued.into_iter().enumerate().map(queued_as).collect();
+        view
+    }
+
+    /// What the host stores of an event, ahead of telling it.
+    pub(super) fn store_alone(&mut self, event: &AgentEvent, subagent: Option<&SubagentInfo>) {
+        self.keep_alone();
+        if !self.alone.is_hosted {
+            self.saved.record(event, subagent, &self.view, &[]);
+        }
+    }
+
+    /// What the host did about the subagents it told of and the tasks the tab had it
+    /// forget.
+    pub(super) fn store_subagents(&mut self) {
+        if self.alone.is_hosted {
+            return;
+        }
+        let deleted = self.deleted_tasks.iter().map(|id| ToolCallId(id.clone()));
+        let is_waiting = |call: &ToolCallId| self.unforgotten.iter().any(|(it, _)| it == call);
+        let forgotten: Vec<_> = deleted.filter(|call| !is_waiting(call)).collect();
+        for call in forgotten {
+            self.saved.forget(&call.0);
+            let event = SessionEvent::TaskForgotten { call, part: None };
+            self.view.apply(&Sequenced {
+                seq: Seq(0),
+                origin: None,
+                by: None,
+                event,
+            });
+        }
+        for subagent in self.view.subagents.values() {
+            self.saved.keep_subagent(subagent, &self.view);
+        }
+    }
+
+    /// The agent and its host cut the session as the tab asked, and what is left
+    /// measures `context_size`. The tab has yet to hear that this was its rewind.
+    pub(crate) fn host_cuts(&mut self, context_size: u32) {
+        let asked = self
+            .pending_rewind
+            .as_ref()
+            .expect("the tab asks for a cut");
+        let at = asked.cursor.message.0.clone();
+        if name_messages(&mut self.state.session) {
+            self.state.session_mut();
+        }
+        self.keep_alone();
+        let session = Arc::clone(&self.state.session);
+        let committed: Vec<_> = session.messages().iter().map(committed).collect();
+        let names = committed.iter().map(|committed| &committed.id.0);
+        let keep = names.take_while(|name| **name != at).count();
+        if let Some(mailbox) = &self.mailbox {
+            let (kept, cut) = session.messages().split_at(keep);
+            match keep {
+                0 => mailbox.forget_every_call(),
+                _ => mailbox.forget_calls(cut),
+            }
+            mailbox.put_back(kept, cut);
+        }
+        let last = keep.checked_sub(1);
+        let kept = last.map(|last| committed[last].id.0.clone());
+        self.view.root.transcript = committed;
+        let event = AgentEvent::HistoryCut {
+            keep_through: kept,
+            context_size,
+        };
+        let run_id = self.run_id;
+        let envelope = Envelope {
+            event,
+            subagent: None,
+            run_id,
+        };
+        self.hear(envelope, |_| {});
+        self.saved.delete_emptied();
+    }
+}
+
+/// As the agent restores them, which names what an older build left unnamed. Says
+/// whether there was any.
+fn name_messages(session: &mut Arc<AppSession>) -> bool {
+    let messages = session.messages();
+    let named = messages.iter().enumerate().map(|(index, message)| Message {
+        message_id: stored_message_id(messages, session.id, index),
+        ..message.clone()
+    });
+    let named: Vec<Message> = named.collect();
+    let is_unnamed = session.messages().iter().any(|it| it.message_id.is_none());
+    if is_unnamed {
+        Arc::make_mut(session).replace_messages(named);
+    }
+    is_unnamed
+}
+
+fn committed(message: &Message) -> CommittedMessage {
+    CommittedMessage {
+        id: MessageId(message.message_id.clone().unwrap_or_default()),
+        message: message.clone(),
+    }
+}
+
+fn queued_as((index, text): (usize, String)) -> QueueItem {
+    QueueItem {
+        id: QueueItemId(index.to_string()),
+        by: None,
+        work: QueuedWork::Prompt {
+            input: PromptInput {
+                text,
+                images: Vec::new(),
+            },
+            mode: Mode::Build,
+            workflow: false,
+            command: None,
+        },
+        steer: false,
+    }
+}

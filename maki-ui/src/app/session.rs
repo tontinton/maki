@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use crate::agent::Kept;
 use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
@@ -18,22 +18,19 @@ use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size, 
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{Cursor, CursorSide, MessageId, PlanFile, SessionView};
-use maki_providers::{Message, Model, RequestOptions, TokenUsage};
-use maki_server::persist::{Asked, rules_to_stored, unnamed_tasks};
+use maki_providers::{Message, Model, RequestOptions};
+use maki_server::persist::{Asked, Draft, Recorder, unnamed_tasks};
 use maki_server::stored_message_id;
-use maki_storage::sessions::{SessionClaim, SessionMeta, StoredSubagent, StoredWriters};
+use maki_storage::sessions::{SessionClaim, SessionMeta, StoredWriters};
 
-use crate::{AppSession, OpenSession};
+use crate::{AppSession, Claimed, OpenSession};
 
 pub(crate) use maki_server::persist::session_has_content;
 
 #[cfg(test)]
 use super::agent_events;
-use super::session_state::{SessionState, Spend, stored_to_rules};
+use super::session_state::{SessionState, stored_to_rules};
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
-
-/// The shortest gap between two writes that carry only UI state.
-const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 
 pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
@@ -75,34 +72,12 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
     PluginReach::new(permissions)
 }
 
-/// The tasks at work with their [`task_ids`], see
-/// [`SessionKeeper::checkpoint`](maki_server::persist::SessionKeeper::checkpoint).
-pub(super) fn running_ids<'a>(chats: impl IntoIterator<Item = &'a Chat>) -> Vec<String> {
-    let running = chats.into_iter().filter(|chat| !chat.is_finished());
-    running.flat_map(task_ids).map(str::to_owned).collect()
-}
-
-/// A task with the calls it made and the one it runs under.
-fn task_ids(chat: &Chat) -> impl Iterator<Item = &str> {
-    chat.task_id().into_iter().flat_map(|task| {
-        let owned_by = chat.receipt().into_iter().chain([task]);
-        owned_by.map(|id| &**id).chain(chat.tool_ids())
-    })
-}
-
-/// Cuts the transcript right before `turn_index`, with the state only the
-/// cut turns held. Rewind and fork both go through here so they never
-/// disagree about what a cut leaves behind. `running` is what the cut leaves at
-/// work, see [`running_ids`], and `gone` what else it takes, see [`cut_calls`].
-fn truncate_to_turn(
-    session: &mut AppSession,
-    turn_index: usize,
-    running: Vec<String>,
-    gone: &HashSet<String>,
-) {
-    let unnamed = unnamed_tasks(session, gone);
+/// Cuts the transcript of a fork right before `turn_index`, with the state only
+/// the cut turns held. Nothing runs in a fork.
+fn truncate_to_turn(session: &mut AppSession, turn_index: usize) {
+    let unnamed = unnamed_tasks(session, &HashSet::new());
     session.truncate_messages(turn_index);
-    session.prune_orphans([running, unnamed].concat(), tool_use_ids);
+    session.prune_orphans(unnamed, tool_use_ids);
 }
 
 /// The calls that go when only the first `keep` of `messages` stay. With none of
@@ -165,88 +140,43 @@ impl App {
             && self.state.mode == Mode::Build
     }
 
-    /// The event loop runs this once per frame per session. The tab proposes
-    /// what it mirrors from live state and the host's keeper decides what of
-    /// it reaches disk, see [`SessionKeeper`](maki_server::persist::SessionKeeper).
-    pub(crate) fn checkpoint(&mut self) {
-        self.checkpoint_with(SOFT_SAVE_DELAY);
-    }
-
-    /// A checkpoint for the paths that get no later frame, so a draft typed a
-    /// keystroke ago still reaches disk: shutdown, and swapping the session out
-    /// from under the tab. On shutdown the loop still adds to the transcript
-    /// after this (a cut-off note), which the host writes once it stopped,
-    /// see [`HostFacts::settle`](maki_server::persist::HostFacts::settle).
-    pub(crate) fn checkpoint_now(&mut self) {
-        self.checkpoint_with(Duration::ZERO);
-    }
-
-    pub(super) fn checkpoint_with(&mut self, soft_delay: Duration) {
-        self.sync_subagents();
-        // The mirror may show a cut before the tab dropped the tool state
-        // and tasks of what it cut, so the tab's own copy stands until the
-        // host confirms.
-        let snapshot = self
-            .shared_history
-            .as_ref()
-            .filter(|_| self.pending_rewind.is_none())
-            .map(|h| h.load_full());
-        let meta = self.build_meta();
-        let outlived = match &snapshot {
-            Some(_) => mem::take(&mut self.outlived),
-            None => self.outlived.clone(),
-        };
-        let chats = &self.chats;
-        self.keeper.checkpoint(
-            &mut self.state.session,
-            &self.state.claim,
-            snapshot.as_deref(),
-            meta,
-            self.state.token_usage,
-            soft_delay,
-            || [running_ids(chats), outlived.clone()].concat(),
-        );
-    }
-
-    /// Everything the session mirrors from live state, built field by field so
-    /// a new `SessionMeta` field forces a decision here. Every frame calls it,
-    /// so it stays cheap: an idle UI has an empty draft, queue and rule list,
-    /// and an empty `Vec` does not allocate. The keeper overrides what the
-    /// host serving the session knows better: its measured context size, its
-    /// mailbox's receipts and the queue it withdrew when it stopped. The draft
-    /// rides along, held back by the keeper's soft delay.
-    fn build_meta(&self) -> SessionMeta {
-        let state = &self.state;
-        let Kept {
-            draft,
-            writers,
-            plan,
-            asked,
-        } = self.kept();
-        SessionMeta {
-            mode: Some(state.mode.into()),
-            plan_written: plan.as_ref().is_some_and(|plan| plan.shown),
-            plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
-            session_rules: rules_to_stored(&self.permissions.session_rules_snapshot()),
-            context_size: state.context_size,
-            context_window: state.context_window,
-            input_draft_writers: writers,
-            input_draft: Some(draft).filter(|draft| !draft.is_empty()),
-            queued_messages: if self.recoverable_queue.is_empty() {
-                self.queue.text_messages()
-            } else {
-                self.recoverable_queue.clone()
-            },
-            thinking: Some(asked.thinking),
-            thinking_explicit: asked.thinking_explicit,
-            fast: asked.fast,
-            workflow: state.workflow,
-            yolo: self.permissions.persisted_yolo(),
-            pending_background: self.live_mailbox().map_or_else(
-                || state.session.meta.pending_background.clone(),
-                SessionMailbox::unsettled,
-            ),
+    /// The host has the session from here on, and `saved` is how it stores it. It
+    /// settled what no build had priced yet.
+    pub(crate) fn show_saved(&mut self, saved: Recorder) {
+        self.saved = saved;
+        #[cfg(test)]
+        {
+            self.alone.is_hosted = true;
         }
+        self.refresh();
+        self.show_spend();
+    }
+
+    /// Takes over what the host stored since. It stores what an event says before it
+    /// tells of it, so a tab that hears of one finds it here.
+    pub(crate) fn refresh(&mut self) {
+        #[cfg(test)]
+        self.keep_alone();
+        if let Some(session) = self.saved.session() {
+            self.state.session = session;
+        }
+    }
+
+    /// Tells the host what only the tab knows, right before the tab lets go of the
+    /// session. The host stores it at once and may still work on it for a while.
+    pub(crate) fn leave(&mut self) {
+        self.sync_host_now();
+        let mut leaving = self.queue.leave_session();
+        let Kept { draft, asked, .. } = self.kept();
+        leaving.draft = Some(draft);
+        leaving.asked = Some(asked);
+        // Of a session whose agent died, whose queue the panel has no more.
+        leaving
+            .waiting
+            .extend(self.recoverable_queue.iter().cloned());
+        // The host may never get to some, or its agent died before.
+        leaving.forgotten = self.deleted_tasks.iter().cloned().collect();
+        self.saved.leave(leaving);
     }
 
     /// What of it the host cannot know unless the tab says so.
@@ -254,8 +184,10 @@ impl App {
         let state = &self.state;
         let (draft, writers) = self.main_draft();
         Kept {
-            writers: stored_writers(writers).filter(|_| !draft.is_empty()),
-            draft,
+            draft: Draft {
+                writers: stored_writers(writers).filter(|_| !draft.is_empty()),
+                text: draft,
+            },
             plan: state.plan.path().map(|path| PlanFile {
                 path: path.to_path_buf(),
                 shown: state.plan.is_ready(),
@@ -269,39 +201,19 @@ impl App {
         }
     }
 
-    /// The user names the session. The host has a copy of its own to name.
+    /// The user names the session, which every reader sees at once. The host then
+    /// tells it to all.
     pub(crate) fn set_title(&mut self, title: String) {
-        self.state.session_mut().set_title(title.clone());
+        self.saved.rename(title.clone());
+        self.refresh();
         self.queue.set_title(title);
     }
 
-    /// Mirrors every subagent tab into the session meta. Walks `chats`, not
-    /// `chat_index`: that one is a per-turn routing cache, and a finished
-    /// task dropped from it must still come back on reload. Called only
-    /// where the meta is read, every checkpoint and a rewind, so no
-    /// transition has to remember it.
-    fn sync_subagents(&mut self) {
-        let subagents = self
-            .chats
-            .iter()
-            // A part only mirrors its call, so it has nothing of its own to keep.
-            .filter(|chat| chat.part_of().is_none())
-            .filter_map(|chat| {
-                Some(StoredSubagent {
-                    tool_use_id: chat.task_id()?.to_string(),
-                    name: chat.name.clone(),
-                    model: chat.model_id.clone(),
-                    thinking: chat.opts.map(|o| o.thinking.into()),
-                    fast: chat.opts.is_some_and(|o| o.fast),
-                    plugin: chat.plugin.clone(),
-                    parent_call: chat.parent.as_ref().map(|parent| parent.call().to_string()),
-                    cost: chat.cost,
-                    started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
-                    ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
-                })
-            })
-            .collect();
-        self.state.session_mut().set_subagents(subagents);
+    /// The same for the folder.
+    pub(super) fn set_cwd(&mut self, cwd: PathBuf) {
+        self.saved.move_to(cwd.to_string_lossy().into_owned());
+        self.refresh();
+        self.queue.set_cwd(cwd);
     }
 
     pub(super) fn save_input_history(&self) {
@@ -351,9 +263,6 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
-        let restoring = Arc::new(AtomicBool::new(true));
-        self.restoring = restoring.clone();
-
         let display_msgs = history_to_display(
             self.state.session.messages(),
             self.state.session.tool_outputs(),
@@ -374,15 +283,12 @@ impl App {
 
         self.chats[MAIN_CHAT].request_restores();
 
-        // Read, not taken: the live chats below are the source `sync_subagents`
-        // mirrors back, so emptying the session here would only make the next
-        // checkpoint write the same list again.
         for sa in self.state.session.subagents().to_vec() {
             // A subagent reaches disk when it spawns but its transcript only
             // when it ends, so one without an entry here never got to finish:
             // leftovers from a kill mid-turn. It has nothing to show, and
             // restoring it would park a task no agent backs at the top of the
-            // picker, running forever. The next checkpoint drops it for good.
+            // picker, running forever.
             let Some(messages) = self.state.session.subagent_messages().get(&sa.tool_use_id) else {
                 continue;
             };
@@ -424,7 +330,13 @@ impl App {
             chat.defer_restores();
             self.chats.push(chat);
         }
+        self.await_restores();
+    }
 
+    /// The tab reads as busy until the plugins restored the rows it asked for.
+    fn await_restores(&mut self) {
+        let restoring = Arc::new(AtomicBool::new(true));
+        self.restoring = restoring.clone();
         let eh = &self.lua_event_handle;
         if eh.is_disconnected() {
             self.restoring
@@ -544,20 +456,16 @@ impl App {
 
     /// The one funnel for swapping a session in that the host does not serve
     /// yet (a load, a new session): the old one's mirror goes away in the
-    /// same breath, so no later checkpoint can bring its transcript back.
-    /// Only [`TabSession::attach`](crate::agent::TabSession::attach) hands a
-    /// live mirror in.
+    /// same breath. Only [`TabSession::attach`](crate::agent::TabSession::attach)
+    /// hands a live mirror in.
     fn drop_live_history(&mut self) {
         self.start_view();
         self.shared_history = None;
         self.pending_rewind = None;
-        self.outlived.clear();
         self.unforgotten.clear();
-        self.keeper.detach();
     }
 
-    /// The fold of the session just swapped in starts here, on top of what the
-    /// session spent before.
+    /// The fold of the session just swapped in starts here.
     pub(super) fn start_view(&mut self) {
         self.view = SessionView::default();
         #[cfg(test)]
@@ -565,7 +473,6 @@ impl App {
             self.projection = agent_events::projection();
         }
         self.root_cut = false;
-        self.stored_spend = Spend::of(&self.state);
         self.forget_tapped();
     }
 
@@ -607,16 +514,24 @@ impl App {
     /// `maki.session.new` lays its document over [`Self::blank_session`], so
     /// a plugin's session starts where `Ctrl-N` would.
     pub(crate) fn session_from(&self, transcript: Transcript) -> Result<OpenSession, String> {
-        let OpenSession { session, claim } = self.blank_session();
+        let OpenSession {
+            session,
+            claim,
+            is_on_disk,
+        } = self.blank_session();
         let session = transcript
             .into_session(session)
             .map_err(|e| e.to_string())?;
-        Ok(OpenSession { session, claim })
+        Ok(OpenSession {
+            session,
+            claim,
+            is_on_disk,
+        })
     }
 
     /// Settings come from live state rather than the session, because a
-    /// plugin can change one and export in the same drain, before the next
-    /// checkpoint syncs them. The agent's mirror runs ahead of what the tab
+    /// plugin can change one and export in the same drain, before the host
+    /// hears of it. The agent's mirror runs ahead of what the host
     /// last saved and is shared, not copied. A tab whose agent never started
     /// shares the session's own.
     pub(crate) fn export(&self) -> SessionExport {
@@ -641,11 +556,8 @@ impl App {
     }
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
-        self.sync_host_now();
-        self.keeper.leave();
-        self.checkpoint_now();
-        self.state.token_usage = TokenUsage::default();
-        self.state.cost = None;
+        self.leave();
+        self.saved = Recorder::default();
         self.state.context_size = 0;
         self.state.plan = PlanState::None;
         if self.state.mode == Mode::Plan {
@@ -657,19 +569,17 @@ impl App {
         self.fire_session_event(HostEvent::SessionReset {});
         self.lua_event_handle
             .end_session(self.state.session.id, SessionEndReason::Reset);
-        // Swapping the claim is what gives the old session back: the snapshot
-        // `checkpoint_now` just queued holds its own clone until it lands.
-        let OpenSession { session, claim } = self.blank_session();
+        let (session, claimed) = self.blank_session().split();
         self.take_permissions(&session.meta);
         self.state.session = Arc::new(session);
-        self.state.claim = claim;
+        self.show_spend();
         self.reset_ui_chrome();
         maki_otel::emit::session_started(
             maki_otel::emit::START_FRESH,
             Some(&self.state.session.id.to_string()),
         );
         self.drop_live_history();
-        vec![Action::NewSession]
+        vec![Action::NewSession(claimed)]
     }
 
     /// `/fork` copies the session under a fresh id. The event loop opens the
@@ -700,8 +610,7 @@ impl App {
                 entry.turn_index,
                 forked.meta.context_size,
             );
-            // The copy runs nothing.
-            truncate_to_turn(forked, entry.turn_index, Vec::new(), &HashSet::new());
+            truncate_to_turn(forked, entry.turn_index);
             forked.meta.context_size = context_size;
             forked.meta.input_draft_writers = turn_writers(&entry.prompt_text);
             forked.meta.input_draft = Some(entry.prompt_text);
@@ -709,11 +618,7 @@ impl App {
     }
 
     fn fork_session_with(&mut self, adjust: impl FnOnce(&mut AppSession)) -> Vec<Action> {
-        // The last frame's snapshot still has `/fork` in the input box, as the host
-        // has, and it can miss what the agent wrote since, so take a fresh one.
-        self.sync_host_now();
-        self.checkpoint_now();
-        let mut copy = AppSession::clone(&self.state.session);
+        let mut copy = self.copy_of_session();
         adjust(&mut copy);
         if !session_has_content(&copy) {
             self.status_bar.flash(FORK_EMPTY_MSG.into());
@@ -730,7 +635,37 @@ impl App {
         // Without this a young session forks into "fork of New session".
         session.update_title_if_default(None);
         session.set_title(format!("{FORK_TITLE_PREFIX}{}", session.title));
-        vec![Action::OpenFork(Box::new(OpenSession { session, claim }))]
+        vec![Action::OpenFork(Box::new(OpenSession {
+            session,
+            claim,
+            is_on_disk: false,
+        }))]
+    }
+
+    /// The session as it is right now, for a fork. The host may have yet to hear what
+    /// the tab shows, and still has the draft `/fork`.
+    fn copy_of_session(&mut self) -> AppSession {
+        self.refresh();
+        self.saved.save_now();
+        self.refresh();
+        let mut copy = AppSession::clone(&self.state.session);
+        let state = &self.state;
+        let Kept { draft, plan, asked } = self.kept();
+        let mut meta = SessionMeta {
+            mode: Some(state.mode.into()),
+            plan_written: plan.as_ref().is_some_and(|plan| plan.shown),
+            plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
+            context_window: state.context_window,
+            thinking: Some(asked.thinking),
+            thinking_explicit: asked.thinking_explicit,
+            fast: asked.fast,
+            workflow: state.workflow,
+            ..copy.meta.clone()
+        };
+        draft.store(&mut meta);
+        copy.set_meta(meta);
+        copy.set_model(state.model.spec());
+        copy
     }
 
     fn tasks_a_rewind_may_stop(&self) -> Vec<RunningTask> {
@@ -747,6 +682,7 @@ impl App {
     }
 
     pub(super) fn open_rewind_picker(&mut self) -> Vec<Action> {
+        self.refresh();
         let running = self.tasks_a_rewind_may_stop();
         match self
             .rewind_picker
@@ -802,20 +738,20 @@ impl App {
     }
 
     /// The host cut the session as [`Self::rewind_to`] asked, and every
-    /// client heard of it, so the tab cuts its own copy now. What is left
-    /// measures `context_size`, and a session it `emptied` leaves disk,
-    /// unless a prompt queued behind the rewind filled it again.
+    /// client heard of it, so the tab draws what is left, which measures
+    /// `context_size`.
     ///
-    /// A task whose receipt the rewind drops is stopped first: its result
-    /// would answer a call the model no longer made. The mailbox forgets
-    /// every such receipt before that, so neither the result of a stop nor a
-    /// notice still queued reaches the next run. Its late events find no tab
+    /// A task whose receipt the rewind drops is stopped: its result
+    /// would answer a call the model no longer made, and the agent waits for it no
+    /// more. Its late events find no tab
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge. A rewind
     /// that keeps nothing drops every call, see [`Self::every_call`].
     ///
-    /// A prompt sent since the tab asked runs after the cut, so it stays.
-    pub(crate) fn rewound(&mut self, context_size: u32, emptied: bool) -> Vec<Action> {
+    /// A prompt sent since the tab asked runs after the cut, so it stays. The host's
+    /// copy of the session may have its turn already, and the tab yet has to hear of
+    /// it, so the rows come from what the tab was told.
+    pub(crate) fn rewound(&mut self, context_size: u32) -> Vec<Action> {
         let Some(PendingRewind {
             entry,
             through,
@@ -825,18 +761,11 @@ impl App {
         else {
             // The tab settled it by a fold that another client had cut first.
             // What ran since went with this cut.
-            self.cut_elsewhere();
+            self.redraw();
             return vec![];
         };
-        if let Some(mailbox) = self.live_mailbox() {
-            for id in mailbox.unsettled().iter().filter(|id| cut.contains(*id)) {
-                mailbox.forget(id);
-            }
-        }
         let is_dropped = |chat: &&Chat| chat.receipt().is_some_and(|call| cut.contains(&**call));
         let dropped = self.chats.iter().filter(is_dropped);
-        let dropped_ids: HashSet<&str> = dropped.clone().flat_map(task_ids).collect();
-        self.outlived.retain(|id| !dropped_ids.contains(&**id));
         let dropped: HashSet<Arc<str>> = dropped.filter_map(Chat::task_id).cloned().collect();
         let actions: Vec<Action> = dropped
             .iter()
@@ -850,15 +779,6 @@ impl App {
             chat.task_id().is_some_and(|id| !dropped.contains(id))
                 && (chat.plugin.is_some() || chat.is_finished())
         };
-        let running = running_ids(self.chats.iter().filter(|chat| stays(chat)));
-        // The prune and the rebuild below read the meta.
-        self.sync_subagents();
-        let usage = self.state.token_usage;
-        self.keeper
-            .save_before_cut(&mut self.state.session, &self.state.claim, usage);
-        let session = self.state.session_mut();
-        truncate_to_turn(session, entry.turn_index, running, &cut);
-        session.update_title_if_default(None);
         self.leave_run(through);
         self.queue.leave(through);
 
@@ -870,19 +790,17 @@ impl App {
         if self.queue.awaits_run() {
             self.status = Status::Streaming;
         }
+        self.refresh();
         self.set_context_size(MAIN_CHAT, context_size);
-        self.restore_display();
-        self.show_untold_prompts();
+        self.main_chat().cost = self.state.cost;
+        self.redraw();
+        self.await_restores();
         for badge in badges {
             let id = badge.id.clone();
             self.chats[MAIN_CHAT].set_tool_background(&id, badge);
         }
 
         self.restore_input(&entry.prompt_text, turn_writers(&entry.prompt_text));
-
-        if emptied {
-            self.delete_if_emptied();
-        }
         actions
     }
 
@@ -904,21 +822,11 @@ impl App {
         calls
     }
 
-    /// Adopts the mirror first, which holds a prompt queued behind the rewind
-    /// once that ran, and then the file stays.
-    pub(super) fn delete_if_emptied(&mut self) {
-        self.checkpoint_now();
-        self.keeper
-            .delete_if_emptied(&self.state.session, &self.state.claim);
-    }
-
     /// The host refused the rewind, or the agent skipped it, so nothing was
-    /// cut and the tab stays as it was. Another client's cut may be why, and
-    /// the tab adopted none while it waited.
+    /// cut and the tab stays as it was.
     pub(crate) fn rewind_skipped(&mut self, message: String) {
         self.pending_rewind = None;
         self.queue.take_resend();
-        self.delete_if_emptied();
         self.flash(message);
     }
 
@@ -934,18 +842,16 @@ impl App {
     }
 
     /// The event loop owns the policy and the providers, so it resolves the
-    /// model and this only adopts it.
-    pub(crate) fn apply_loaded_session(
-        &mut self,
-        open: OpenSession,
-        model: &Model,
-    ) -> Vec<Message> {
+    /// model and this only adopts it. Returns what the host needs to take the
+    /// session over.
+    pub(crate) fn apply_loaded_session(&mut self, open: OpenSession, model: &Model) -> Claimed {
+        let (session, claimed) = open.split();
         let previous = self.state.session.id;
-        self.sync_host_now();
-        self.keeper.leave();
-        self.checkpoint_now();
-        self.take_permissions(&open.session.meta);
-        self.state = SessionState::from_session(open, model, &self.storage, self.session_defaults);
+        self.leave();
+        self.saved = Recorder::default();
+        self.take_permissions(&session.meta);
+        self.state =
+            SessionState::from_session(session, model, &self.storage, self.session_defaults);
         if previous != self.state.session.id {
             self.lua_event_handle
                 .end_session(previous, SessionEndReason::Load);
@@ -958,7 +864,7 @@ impl App {
         self.rebadge_moves();
 
         self.drop_live_history();
-        self.state.session.messages().to_vec()
+        claimed
     }
 }
 
@@ -989,7 +895,7 @@ mod tests {
         }
         assert!(!app.state.fast);
         assert_eq!(app.state.pending_fast, !cancel);
-        assert_eq!(app.build_meta().fast, !cancel);
+        assert_eq!(app.kept().asked.fast, !cancel);
         assert_eq!(app.blank_session().session.meta.fast, !cancel);
 
         let mut model = app.state.model.clone();
@@ -997,7 +903,7 @@ mod tests {
         app.state.update_model(&model);
         assert_eq!(app.state.fast, !cancel);
         assert!(!app.state.pending_fast);
-        assert_eq!(app.build_meta().fast, !cancel);
+        assert_eq!(app.kept().asked.fast, !cancel);
     }
 
     #[test]

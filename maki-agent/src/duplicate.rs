@@ -157,9 +157,10 @@ fn event(event: &AgentEvent) -> AgentEvent {
             markdown: *markdown,
             end: *end,
         },
-        AgentEvent::Steered { kind, text } => AgentEvent::Steered {
+        AgentEvent::Steered { kind, text, item } => AgentEvent::Steered {
             kind: *kind,
             text: text.clone(),
+            item: item.clone(),
         },
         AgentEvent::SubagentOpened => AgentEvent::SubagentOpened,
         AgentEvent::SubagentHistory {

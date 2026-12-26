@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::KeyCode;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::session::Resumed;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, InputSource, ModelSlot, RunOrigin,
@@ -347,8 +346,8 @@ pub(super) struct World {
     pub(super) handles: AgentHandles,
     pub(super) host: PluginHost,
     pub(super) ui: UnboundedReceiver<UiAction>,
-    /// The tab the loop serves. It hears every event, and its checkpoints are
-    /// all that reaches the session file. Its run id is the run it follows.
+    /// The tab the loop serves. It hears every event, and its host stores them. Its run
+    /// id is the run it follows.
     tab: App,
     model_slot: Arc<ArcSwap<ModelSlot>>,
     writer: Arc<StorageWriter>,
@@ -396,18 +395,21 @@ impl World {
         let storage = StateDir::from_path(state_dir.path().to_path_buf());
         let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
         let open = OpenSession::fresh(&model.spec(), CWD, &storage);
+        let session = open.session.clone();
+        let deps = test_deps();
+        deps.host.save_through(&writer);
         let handles = AgentHandles::spawn(
             &model_slot,
-            Resumed::empty(SessionRef::from(open.session.id)),
+            open,
             AgentConfig::default(),
             ToolOutputLines::default(),
             &permissions,
             host.event_handle(),
-            test_deps(),
+            deps,
         );
         let mut tab = App::new(
             &model,
-            open,
+            session,
             storage.clone(),
             Arc::new(ArcSwapOption::empty()),
             Arc::default(),
@@ -498,15 +500,15 @@ impl World {
     }
 
     /// What the event loop does when the user opens {session} in this tab:
-    /// the tab saves the session it had and adopts this one, and a fresh loop
+    /// the tab leaves the session it had and adopts this one, and a fresh loop
     /// takes over from the one serving the old session.
     pub(super) fn open_session(&mut self, session: AppSession) {
         let model = self.model_slot.load().model.clone();
-        let history = self
+        let claimed = self
             .tab
             .apply_loaded_session(OpenSession::claimed(session, &self.storage), &model);
         self.handles.respawn(
-            history,
+            claimed,
             &self.model_slot,
             AgentConfig::default(),
             ToolOutputLines::default(),
@@ -517,7 +519,7 @@ impl World {
     }
 
     /// Every event goes on to the tab, as the event loop hands it over, and
-    /// the tab checkpoints after each one, as it does every frame.
+    /// the tab looks at what its host stored after each one, as it does every frame.
     pub(super) fn wait_for(&mut self, is_wanted: impl Fn(&AgentEvent) -> bool) {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -631,9 +633,8 @@ impl World {
         }
     }
 
-    /// Quits the way the event loop does: end the loop, take the last
-    /// checkpoint, wait for the loop and the writer, then read the session
-    /// file back.
+    /// Quits the way the event loop does: say what is left to say, end the loop, wait
+    /// for the host and the writer, then read the session file back.
     #[track_caller]
     pub(super) fn quit(self) -> Quit {
         self.assert_abandoned_runs_stay_hidden();
@@ -652,8 +653,8 @@ impl World {
             requests,
             ..
         } = self;
+        tab.leave();
         handles.cancel_all();
-        tab.checkpoint_now();
         let id = tab.state.session.id;
         drop(tab);
         let agent_loop = handles.into_task();

@@ -1,10 +1,12 @@
-//! Sessions an in-process frontend still keeps in part: the TUI, until WP15
-//! moves the rest onto the host. The host builds what they run on from one
-//! stack, so the frontend changes models and settings with commands, and
-//! never builds a provider or starts a process itself.
+//! Sessions of a frontend in this process, the TUI. The host builds what they run
+//! on from one stack, so the frontend changes models and settings with commands,
+//! and never builds a provider or starts a process itself. The host writes their
+//! files too, through the writer of the frontend, which holds the [`Recorder`] of
+//! each session to read it and to take it back.
 
+use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
 use maki_agent::headless::{AttachedParams, Connector, PromptSlots};
@@ -23,10 +25,9 @@ use maki_protocol::{Mode, ProjectAnswers, SessionConfig, SessionId, Subscriber, 
 use maki_providers::model::Model;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::{Provider, provider_for_slug};
-use maki_providers::{ContextGauge, Message, Timeouts};
-use maki_storage::frame::StoredFrame;
+use maki_providers::{ContextGauge, Timeouts};
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::StoredThinking;
+use maki_storage::sessions::{SessionClaim, StoredThinking};
 use maki_storage::{StateDir, blocking};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -39,11 +40,11 @@ use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, usage_log, with_plan_file,
 };
-use crate::persist::{Recorder, StorageWriter};
+use crate::persist::{Asked, Keep, Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
-#[cfg(any(test, feature = "testing"))]
-use crate::testing::Shadow;
+
+const TWO_RECORDERS: &str = "a session has two open recorders";
 
 /// What every session a frontend attaches runs on, built once from the
 /// process's config.
@@ -60,34 +61,32 @@ pub struct AttachedStack {
     pub host_prompt: HostPrompt,
 }
 
-/// The frontend's ends of a session it attaches: what it renders from and
-/// saves, under the claim the tab holds.
+/// The frontend's ends of a session it attaches, and the session.
 pub struct AttachRequest {
-    pub session: SessionRef,
+    /// The right to write the session, which names it. The host has it from here
+    /// on, until [`Recorder::take`] gives it back.
+    pub claim: SessionClaim,
+    /// The session as it was loaded, or a new one, with the receipts the last process
+    /// left unanswered.
+    pub stored: Arc<StoredSession>,
+    /// See [`Recording::is_on_disk`].
+    pub is_on_disk: bool,
+    /// What its user wants of his model, see [`LocalSession::ask_for`].
+    pub asked: Asked,
     /// What the session starts on, as the frontend shows it.
     pub model: Model,
     /// The settings the frontend starts the session with. `model` names
     /// [`Self::model`].
     pub config: SessionConfig,
-    /// The session's own. The tab shows and changes them too, until WP15 moves the
-    /// session rules onto the host.
+    /// The session's own. The frontend shows and changes them too.
     pub permissions: Arc<PermissionManager>,
     /// What the session's models connect through, `None` for the providers
     /// the process registered.
     pub connector: Option<Arc<dyn Connector>>,
     pub mailbox: SessionMailbox,
-    /// The session `transcript` came out of, with the receipts the last process
-    /// left unanswered. `None` for one nothing was stored for.
-    pub stored: Option<Arc<StoredSession>>,
-    /// What the session starts from, and the prefix it was sent under.
-    pub transcript: Vec<Message>,
-    pub frame: Option<Arc<StoredFrame>>,
-    /// See [`CallIds::stored`].
-    pub call_ids: CallIds,
     /// Where the frontend reads the transcript, published before
     /// [`AttachingHost::attach`] returns.
     pub mirror: SharedMessages,
-    pub gauge: ContextGauge,
     /// See [`AttachedParams::events`].
     pub events: UnboundedSender<Envelope>,
     pub answer_tx: UnboundedSender<String>,
@@ -97,10 +96,6 @@ pub struct AttachRequest {
     pub runs_from: InputId,
     pub stop: CancelToken,
     pub cwd: PathBuf,
-    /// The project the session's rounds are billed in. The host changes it with
-    /// the session's folder, and so does the frontend as its user moves on.
-    pub usage_cwd: Arc<ArcSwap<String>>,
-    pub title: Option<String>,
     pub subscriber: Subscriber,
 }
 
@@ -109,6 +104,8 @@ pub struct AttachRequest {
 pub struct Attached {
     pub session: LocalSession,
     pub events: Subscription,
+    /// The session as the host stores it.
+    pub saved: Recorder,
     /// Where the frontend hands the host a copy of every event the session
     /// speaks on the frontend's stream, see [`Envelope::duplicate`]. Dropping
     /// it ends the session's events, so the frontend drops it once the
@@ -120,10 +117,10 @@ pub struct Attached {
 pub struct AttachingHost {
     host: LocalHost,
     stack: AttachedStack,
+    /// The recorder of each session attached here, by its id.
+    recorders: Mutex<Vec<(MakiId, WeakRecorder)>>,
     /// Signs in to the MCP servers that ask for it, once they are up.
     _mcp_logins: Option<AbortOnDrop>,
-    #[cfg(any(test, feature = "testing"))]
-    shadow: Option<Arc<Shadow>>,
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -144,9 +141,8 @@ impl AttachingHost {
         Self {
             host: LocalHost::new(params),
             stack,
+            recorders: Mutex::default(),
             _mcp_logins: mcp_logins,
-            #[cfg(any(test, feature = "testing"))]
-            shadow: None,
         }
     }
 
@@ -159,6 +155,9 @@ impl AttachingHost {
     /// The history names the messages stored before ids were kept as a
     /// reopen does, and tells the host every change, so the host's
     /// transcript is the agent's and a cursor into it holds.
+    ///
+    /// The host stores the session through the writer of
+    /// [`Self::save_through`], and nothing without one.
     pub fn attach(&self, request: AttachRequest) -> Attached {
         // Its frontend still starts the runs its results wake.
         self.attach_with(request, false)
@@ -166,18 +165,16 @@ impl AttachingHost {
 
     fn attach_with(&self, request: AttachRequest, wakes: bool) -> Attached {
         let AttachRequest {
-            session: session_ref,
+            claim,
+            stored,
+            is_on_disk,
+            asked,
             model,
             config,
             permissions,
             connector,
             mailbox,
-            stored,
-            transcript,
-            frame,
-            call_ids,
             mirror,
-            gauge,
             events,
             answer_tx,
             answers,
@@ -185,15 +182,11 @@ impl AttachingHost {
             runs_from,
             stop,
             cwd,
-            usage_cwd,
-            title,
             subscriber,
         } = request;
-        // Ahead of the first run, which reads them, and of whoever asks the mailbox
-        // what is owed.
-        if let Some(stored) = &stored {
-            mailbox.restore_lost(&stored.meta.pending_background, &transcript);
-        }
+        let id = claim.id();
+        let session_ref = SessionRef::from(id);
+        let usage_cwd = Arc::new(ArcSwap::from_pointee(stored.cwd.clone()));
         let host = &self.host;
         let stack = &self.stack;
         let session = SessionId(session_ref.to_string());
@@ -212,19 +205,16 @@ impl AttachingHost {
                 .and_then(|setting| StoredThinking::parse_setting(setting).ok()),
         };
         let context_window = model.context_window;
-        #[cfg(any(test, feature = "testing"))]
-        let started_on = model.clone();
-        let history = History::new(opened_history(transcript, session_ref.id()))
-            .with_call_ids(call_ids)
-            .with_frame(frame)
+        let history = History::new(opened_history(stored.messages().to_vec(), id))
+            .with_call_ids(CallIds::stored(&stored))
+            .with_frame(stored.frame().cloned())
             .with_mirror(Arc::clone(&mirror))
             .reporting_to(EventSender::new(events.clone(), runs_from));
         let prefix = history.as_slice().to_vec();
-        let (id, cell) = (session_ref.id(), Arc::clone(&usage_cwd));
-        let usage = usage_log(&host.params.storage, id, cell);
+        let usage = usage_log(&host.params.storage, id, Arc::clone(&usage_cwd));
         let (runtime, events, feed) = SessionRuntime::attach(AttachedParams {
             session_id: session_ref,
-            model,
+            model: model.clone(),
             connector,
             context_cap: config.context_window,
             config: stack.config.clone(),
@@ -237,7 +227,7 @@ impl AttachingHost {
             mailbox,
             history,
             transcript: mirror,
-            gauge,
+            gauge: ContextGauge::restored(stored.meta.context_size),
             events,
             answer_tx,
             answers,
@@ -247,13 +237,22 @@ impl AttachingHost {
             stop,
             usage: Some(usage),
         });
-        #[cfg(any(test, feature = "testing"))]
-        let recorder = match &self.shadow {
-            Some(shadow) => shadow.open(stored, started_on, cwd.clone(), &runtime),
-            None => Recorder::default(),
-        };
-        #[cfg(not(any(test, feature = "testing")))]
-        let recorder = Recorder::default();
+        // Ahead of the first run, which reads the receipts this restores.
+        let (saved, _) = Recorder::open(Recording {
+            keep: Keep::Tab,
+            claim,
+            stored: Some(stored),
+            is_on_disk,
+            cwd: cwd.clone(),
+            model,
+            transcript: Arc::clone(runtime.transcript()),
+            mailbox: runtime.mailbox().clone(),
+            permissions: Arc::clone(runtime.permissions()),
+            spend: runtime.spend().clone(),
+            writer: host.writer_slot().clone(),
+        });
+        saved.ask_for(asked);
+        self.note_recorder(id, &saved);
         let steering = runtime.steering();
         let start_plan = named_plan(&mode).map(Path::to_path_buf);
         let plans = Plans::new(host.params.storage.clone(), start_plan);
@@ -272,7 +271,7 @@ impl AttachingHost {
             storage: host.params.storage.clone(),
             usage_cwd: Some(usage_cwd),
             history: prefix,
-            title,
+            title: None,
             context_window,
             context_cap: config.context_window,
             carried: None,
@@ -282,7 +281,7 @@ impl AttachingHost {
             lua: None,
             plugin_ui: None,
             wakes,
-            recorder,
+            recorder: saved.clone(),
             writer: None,
         };
         // Its frontend answers questions on its own until asks are commands.
@@ -303,7 +302,7 @@ impl AttachingHost {
         let info = host.session_info(session.clone(), &hosted);
         host.registry.sessions().insert(session, hosted);
         let mut driver = Driver::new(opening, runtime, events, raised, inbox, registration);
-        let subscription = driver.subscribe(subscriber.clone(), None, None);
+        let subscription = driver.subscribe_frontend(subscriber.clone());
         tokio::spawn(driver.run());
         Attached {
             session: LocalSession {
@@ -316,7 +315,34 @@ impl AttachingHost {
                 plans,
             },
             events: subscription,
+            saved,
             feed,
+        }
+    }
+
+    fn recorders(&self) -> MutexGuard<'_, Vec<(MakiId, WeakRecorder)>> {
+        self.recorders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Two open recorders would each write over what the other stored.
+    fn note_recorder(&self, id: MakiId, saved: &Recorder) {
+        let mut recorders = self.recorders();
+        recorders.retain(|(_, recorder)| recorder.upgrade().is_some());
+        let is_open =
+            |(other, recorder): &(MakiId, WeakRecorder)| *other == id && recorder.is_open();
+        let has_another = recorders.iter().any(is_open);
+        debug_assert!(!has_another, "{TWO_RECORDERS}: {id}");
+        recorders.push((id, saved.downgrade()));
+    }
+
+    /// The frontend goes, and what still runs here has no say in the files any more.
+    /// Each session it did not take back is written once more and let go of, so the
+    /// next host can open it whatever hangs in this one.
+    pub fn seal_sessions(&self) {
+        for (_, recorder) in mem::take(&mut *self.recorders()) {
+            drop(recorder.upgrade().and_then(|recorder| recorder.take()));
         }
     }
 
@@ -326,13 +352,6 @@ impl AttachingHost {
     /// still shut it down.
     pub fn save_through(&self, writer: &Arc<StorageWriter>) {
         self.host.save_through(writer);
-    }
-
-    /// Each session attached from here on has its recorder run for real, beside the
-    /// frontend that still saves it. Only a test asks for that.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn shadow_in(&mut self, shadow: &Arc<Shadow>) {
-        self.shadow = Some(Arc::clone(shadow));
     }
 
     /// Where another client reaches the sessions attached here.
@@ -479,7 +498,7 @@ async fn authenticate_mcp(mcp: McpHandle) {
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
+    use std::fs;
     use std::time::Duration;
 
     use futures::StreamExt;
@@ -487,22 +506,26 @@ mod tests {
     use maki_agent::permissions::PermissionCheck;
     use maki_agent::{
         AgentEvent, AgentInput, CancelTrigger, HistorySnapshot, InputSource, PermissionsConfig,
+        event_stream,
     };
     use maki_config::ToolKey;
     use maki_config::project::{self, TrustMode};
     use maki_protocol::{
         ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PromptInput, QueueItemId, RejectCode, RunCause, SessionApi, SessionEvent,
-        SessionView, SubscribeRequest, UiSupport, feature,
+        ConfigChange, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq, SessionApi,
+        SessionEvent, SessionView, SubscribeRequest, UiSupport, feature,
     };
     use maki_providers::ThinkingConfig;
-    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::sessions::{Effort, SESSIONS_DIR};
     use maki_storage::usage::usage_scan;
     use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::task::yield_now;
     use tokio::time::sleep;
 
     use super::super::{LocalInput, LocalPost, LocalWork};
     use super::*;
+    use crate::persist::{Draft, Leaving, Taken};
     use crate::testing::{ScriptedProvider, Turn};
 
     const FIRST: &str = "k-1";
@@ -519,6 +542,11 @@ mod tests {
     const A_WHILE: Duration = Duration::from_secs(1);
     const ONCE: &str = "a round is billed once, where the session was by then";
     const TAKEN_BY_THE_OLD: &str = "a host that lets go of its session starts no more runs";
+    const HELD_ON: &str = "nobody but the frontend holds on to a session that is over";
+    const WROTE_LATE: &str = "a session taken back is nobody else's to write";
+    const PICKED: StoredThinking = StoredThinking::Effort {
+        level: Effort::High,
+    };
     const UNBILLED: &str = "the end must name what the runs spent";
 
     struct Rig {
@@ -527,9 +555,10 @@ mod tests {
         /// The frontend's stream, which it hands back to the host.
         spoken: UnboundedReceiver<Envelope>,
         permissions: Arc<PermissionManager>,
-        usage_cwd: Arc<ArcSwap<String>>,
         teardown: CancelTrigger,
         id: MakiId,
+        writer: Arc<StorageWriter>,
+        storage: StateDir,
         state: TempDir,
     }
 
@@ -553,17 +582,26 @@ mod tests {
     }
 
     fn request(
-        id: MakiId,
+        claim: SessionClaim,
+        stored: Arc<StoredSession>,
         script: Vec<Turn>,
         permissions: &Arc<PermissionManager>,
-        usage_cwd: &Arc<ArcSwap<String>>,
     ) -> (AttachRequest, Ends) {
         let (events, spoken) = unbounded_channel();
         let (answer_tx, answers) = unbounded_channel();
         let (teardown, stop) = CancelToken::new();
         let model = ScriptedProvider::model();
         let request = AttachRequest {
-            session: SessionRef::from(id),
+            mailbox: SessionMailbox::register(claim.id()),
+            claim,
+            cwd: PathBuf::from(&stored.cwd),
+            stored,
+            is_on_disk: false,
+            asked: Asked {
+                thinking: StoredThinking::Off,
+                thinking_explicit: false,
+                fast: false,
+            },
             config: SessionConfig {
                 model: model.spec(),
                 mode: Mode::Build,
@@ -576,22 +614,13 @@ mod tests {
             model,
             permissions: Arc::clone(permissions),
             connector: Some(Arc::new(ScriptedProvider::new(script))),
-            mailbox: SessionMailbox::register(id),
-            stored: None,
-            transcript: Vec::new(),
-            frame: None,
-            call_ids: CallIds::default(),
             mirror: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
-            gauge: ContextGauge::restored(0),
             events,
             answer_tx,
             answers,
             prompt_slots: no_prompt_slots(),
             runs_from: 1,
             stop,
-            cwd: PathBuf::from(&**usage_cwd.load()),
-            usage_cwd: Arc::clone(usage_cwd),
-            title: None,
             subscriber: subscriber(),
         };
         (request, Ends { spoken, teardown })
@@ -620,19 +649,26 @@ mod tests {
             host_prompt: HostPrompt::default(),
         };
         let storage = StateDir::from_path(cwd.clone());
-        let host = AttachingHost::new(HostParams::attached(storage), stack);
-        let id = MakiId::generate();
-        let usage_cwd = Arc::new(ArcSwap::from_pointee(cwd.to_string_lossy().into_owned()));
-        let (request, Ends { spoken, teardown }) = request(id, script, &permissions, &usage_cwd);
+        let host = AttachingHost::new(HostParams::attached(storage.clone()), stack);
+        let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
+        host.save_through(&writer);
+        let claim = SessionClaim::fresh(&storage);
+        let id = claim.id();
+        let model = ScriptedProvider::model().spec();
+        let mut session = StoredSession::new(&model, &cwd.to_string_lossy());
+        session.id = id;
+        let (request, Ends { spoken, teardown }) =
+            request(claim, Arc::new(session), script, &permissions);
         let attached = host.attach_with(request, wakes);
         Rig {
             host,
             attached,
             spoken,
             permissions,
-            usage_cwd,
             teardown,
             id,
+            writer,
+            storage,
             state,
         }
     }
@@ -680,6 +716,7 @@ mod tests {
             session,
             mut events,
             feed,
+            ..
         } = rig.attached;
         tokio::spawn(pass_on(rig.spoken, feed, None));
         let mut view = SessionView::default();
@@ -712,7 +749,8 @@ mod tests {
         notify(old.id);
         sleep(A_WHILE).await;
         let script = vec![Turn::Text(REPLY)];
-        let (request, ends) = request(old.id, script, &old.permissions, &old.usage_cwd);
+        let Taken { session, claim, .. } = old.attached.saved.take().unwrap();
+        let (request, ends) = request(claim, session, script, &old.permissions);
         let new = old.host.attach_with(request, true);
         let mut events = new.events;
         tokio::spawn(pass_on(ends.spoken, new.feed, None));
@@ -751,7 +789,6 @@ mod tests {
         assert_eq!(moved, Ok(CommandAck::Accepted));
         let elsewhere = elsewhere.path().canonicalize().unwrap();
         let billed_in = elsewhere.to_string_lossy();
-        assert_eq!(**rig.usage_cwd.load(), billed_in);
         let target = elsewhere.join(PLAN);
         let write = ToolKey::native(WRITE);
         let asked = rig
@@ -866,8 +903,7 @@ mod tests {
     async fn the_host_borrows_the_writer_of_its_frontend() {
         let rig = rig(Vec::new());
         let (told, mut warnings) = unbounded_channel();
-        let storage = StateDir::from_path(rig.state.path().to_path_buf());
-        let writer = Arc::new(StorageWriter::new(storage, told));
+        let writer = Arc::new(StorageWriter::new(rig.storage.clone(), told));
         rig.host.save_through(&writer);
 
         assert!(Arc::ptr_eq(&rig.host.host.writer(), &writer));
@@ -875,6 +911,219 @@ mod tests {
         assert!(rig.host.api().delete(missing).await.is_err());
         assert!(Arc::into_inner(writer).is_some(), "{ONLY_BORROWED}");
         assert!(warnings.try_recv().is_err());
+    }
+
+    impl Rig {
+        fn file(&self) -> String {
+            let path = self.state.path().join(SESSIONS_DIR);
+            fs::read_to_string(path.join(format!("{}.jsonl", self.id))).unwrap()
+        }
+
+        /// A prompt, until its run ended or else until the model began to answer.
+        async fn work(&mut self, script_ends: bool) {
+            let input = PromptInput {
+                text: FIRST.into(),
+                images: Vec::new(),
+            };
+            self.send(FIRST, Command::Prompt { input }).await.unwrap();
+            let mut view = SessionView::default();
+            if script_ends {
+                run_ended(&mut self.attached.events, &mut view).await;
+                return;
+            }
+            while view.root.streaming.is_empty() {
+                view.apply(&self.attached.events.events.next().await.unwrap());
+            }
+        }
+
+        fn relay(&mut self) {
+            let spoken = mem::replace(&mut self.spoken, unbounded_channel().1);
+            let other = event_stream().0;
+            let feed = mem::replace(&mut self.attached.feed, other);
+            tokio::spawn(pass_on(spoken, feed, None));
+        }
+
+        /// The frontend goes, and the session with it.
+        async fn end(&mut self) {
+            drop(mem::replace(&mut self.teardown, CancelToken::new().0));
+            while self.attached.events.events.next().await.is_some() {}
+        }
+    }
+
+    /// The agent of a session taken back may go on for as long as it likes. The next
+    /// host has the session to itself.
+    #[test_case(true ; "by_its_tab")]
+    #[test_case(false ; "with_all_the_tabs_left")]
+    #[tokio::test]
+    async fn a_sealed_recorder_ignores_a_late_agent(by_tab: bool) {
+        let mut rig = rig(vec![Turn::Stall(REPLY)]);
+        rig.relay();
+        rig.work(false).await;
+        if by_tab {
+            drop(rig.attached.saved.take().unwrap());
+        } else {
+            rig.host.seal_sessions();
+        }
+        rig.writer.flush().await;
+        let (stored, claim) = StoredSession::claim_and_load(rig.id, &rig.storage).expect(HELD_ON);
+        assert_eq!(stored.messages().len(), 1);
+        let left = rig.file();
+
+        rig.end().await;
+        rig.writer.flush().await;
+        assert_eq!(rig.file(), left, "{WROTE_LATE}");
+        drop(claim);
+    }
+
+    /// The host refuses it, and the tab that sent it may be gone by then.
+    #[tokio::test]
+    async fn a_prompt_sent_as_the_session_ends_stays_queued() {
+        let rig = rig(Vec::new());
+        let Attached {
+            session,
+            saved,
+            feed,
+            mut events,
+        } = rig.attached;
+        drop(feed);
+        yield_now().await;
+        let LocalPost {
+            key,
+            command,
+            local,
+        } = prompt(FIRST, 1);
+        let refused = session.post(key, command, local);
+        saved.leave(Leaving {
+            sent: vec![(QueueItemId(FIRST.into()), FIRST.into())],
+            ..Leaving::default()
+        });
+        assert!(matches!(refused.await, Err(ApiError::Ended { .. })));
+        drop(rig.teardown);
+        while events.events.next().await.is_some() {}
+        let queued = saved.take().unwrap().session.meta.queued_messages.clone();
+        assert_eq!(queued, [FIRST]);
+    }
+
+    /// Once nobody holds it any more it can open again, with all it ended with. One its
+    /// user only looked at keeps its file to the byte, the newer build's records in it.
+    #[tokio::test]
+    async fn a_session_only_looked_at_keeps_its_bytes() {
+        let mut rig = rig(vec![Turn::Text(REPLY)]);
+        rig.relay();
+        rig.work(true).await;
+        rig.attached.saved.leave(Leaving {
+            draft: Some(Draft {
+                text: SECOND.into(),
+                writers: None,
+            }),
+            ..Leaving::default()
+        });
+        rig.end().await;
+        rig.attached.saved = Recorder::default();
+
+        let (stored, claim) = StoredSession::claim_and_load(rig.id, &rig.storage).expect(HELD_ON);
+        assert_eq!(stored.messages().len(), 2);
+        assert_eq!(stored.meta.input_draft.as_deref(), Some(SECOND));
+        let left = rig.file();
+        let (looked_at, ends) = request(claim, Arc::new(stored), Vec::new(), &rig.permissions);
+        let asked = Asked {
+            thinking: StoredThinking::Adaptive,
+            ..looked_at.asked
+        };
+        let looked_at = AttachRequest {
+            is_on_disk: true,
+            asked,
+            ..looked_at
+        };
+        rig.attached = rig.host.attach(looked_at);
+        (rig.spoken, rig.teardown) = (ends.spoken, ends.teardown);
+        rig.relay();
+        rig.end().await;
+
+        assert_eq!(rig.file(), left);
+        let taken = rig.attached.saved.take().unwrap();
+        assert!(taken.is_on_disk);
+        assert_eq!(taken.session.meta.thinking, Some(asked.thinking));
+    }
+
+    /// Both would write one file.
+    #[tokio::test]
+    #[should_panic(expected = "two open recorders")]
+    async fn a_session_has_one_open_recorder() {
+        let rig = rig(Vec::new());
+        rig.host.note_recorder(rig.id, &rig.attached.saved);
+    }
+
+    /// The frontend goes before it hears of it, and still has the level it said last. One it
+    /// picked since is newer.
+    #[test_case(false, false, StoredThinking::Adaptive ; "of_another_client")]
+    #[test_case(true, false, PICKED ; "the_frontend_picked_one_since")]
+    #[test_case(false, true, StoredThinking::Adaptive ; "of_another_client_as_the_agent_died")]
+    #[tokio::test]
+    async fn the_level_set_last_is_stored(is_picked: bool, is_dead: bool, stored: StoredThinking) {
+        let mut rig = rig(vec![Turn::Text(REPLY)]);
+        rig.relay();
+        rig.work(true).await;
+        let other = SubscribeRequest {
+            session: rig.attached.session.info.id.clone(),
+            subscriber: subscriber(),
+            resume: None,
+            rebind: None,
+        };
+        let api = rig.host.api();
+        let other = api.subscribe(other).await.unwrap();
+        let change = ConfigChange::Thinking {
+            thinking: Some(StoredThinking::Adaptive.to_string()),
+        };
+        let sent = api.send(
+            &other.id,
+            CommandKey(SECOND.into()),
+            Command::Config { change },
+        );
+        assert_eq!(sent.await, Ok(CommandAck::Accepted));
+        if is_dead {
+            rig.attached.saved.close();
+        }
+
+        let said = if is_picked {
+            PICKED
+        } else {
+            StoredThinking::Off
+        };
+        rig.attached.saved.leave(Leaving {
+            asked: Some(Asked {
+                thinking: said,
+                thinking_explicit: is_picked,
+                fast: false,
+            }),
+            ..Leaving::default()
+        });
+        let meta = &rig.attached.saved.take().unwrap().session.meta;
+        assert_eq!(meta.thinking, Some(stored));
+        assert!(meta.thinking_explicit);
+    }
+
+    /// It comes back under another name. Its model runs another level than its user wants.
+    #[tokio::test]
+    async fn a_frontend_that_was_gone_for_long_is_no_other_client() {
+        let mut rig = rig(vec![Turn::Text(REPLY)]);
+        rig.relay();
+        rig.work(true).await;
+        let old = &rig.attached.events;
+        let resume = ResumePoint {
+            epoch: old.epoch.clone(),
+            seq: Seq(0),
+        };
+        rig.host.api().detach(&old.id).await.unwrap();
+        let new = rig.attached.session.resubscribe(resume).await.unwrap();
+        assert_ne!(new.id, old.id);
+        let change = ConfigChange::Thinking {
+            thinking: Some(StoredThinking::Adaptive.to_string()),
+        };
+        rig.send(SECOND, Command::Config { change }).await.unwrap();
+
+        let stored = rig.attached.saved.take().unwrap().session;
+        assert_eq!(stored.meta.thinking, Some(StoredThinking::Off));
     }
 
     /// The frontend is this process and may plan in any file. Another client

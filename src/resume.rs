@@ -73,14 +73,15 @@ impl Resolved {
     /// way it carries [`Self::id`], so a tab cannot open under one id while the
     /// run writes another.
     pub fn into_session(self, model_spec: &str, cwd: &str) -> OpenSession {
-        let session = self.session.unwrap_or_else(|| {
-            let mut fresh = StoredSession::new(model_spec, cwd);
-            fresh.id = self.id.id();
-            fresh
-        });
+        if let Some(session) = self.session {
+            return OpenSession::loaded(session, self.claim);
+        }
+        let mut session = StoredSession::new(model_spec, cwd);
+        session.id = self.id.id();
         OpenSession {
             session,
             claim: self.claim,
+            is_on_disk: false,
         }
     }
 }

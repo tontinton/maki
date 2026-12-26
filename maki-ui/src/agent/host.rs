@@ -7,7 +7,7 @@
 //!
 //! [`TabQueue`]: super::shared_queue::TabQueue
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::{pending, ready};
 use std::mem;
 #[cfg(test)]
@@ -16,18 +16,18 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use maki_agent::{AgentEvent, Envelope, EventStreamGuard, SharedMessages};
+use maki_agent::{AgentEvent, Envelope, EventStreamGuard};
 use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandKey, DropReason, LogEpoch, Mode,
     Origin, PermissionAsk, QueueItemId, RejectCode, ResumePoint, RunRecord, Seq, Sequenced,
     SessionConfig, SessionEvent, SessionView, Subscription, SubscriptionId, ToolBodyPatch,
     splice_lines,
 };
-use maki_server::LocalSession;
-use maki_server::persist::HostFacts;
+use maki_server::persist::Recorder;
+use maki_server::{LocalSession, WRITER_DRAIN};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use super::shared_queue::{Asked, Drain, Posted, QueueFeed};
 use crate::animation::SPINNER_FRAME;
@@ -91,9 +91,8 @@ pub(crate) enum HostUpdate {
     /// A side question of this tab, see [`super::TabQueue::btw`].
     Btw { id: BtwId, update: BtwUpdate },
     /// The host cut the session for the tab's rewind and every client
-    /// heard of it: what the rest measures, and whether nothing is left, so
-    /// its file may go.
-    Rewound { context_size: u32, emptied: bool },
+    /// heard of it. What the rest measures.
+    Rewound { context_size: u32 },
     /// The host took the tab's rewind. Its word of the cut follows, unless a
     /// catch-up swallowed it.
     RewindTaken(CommandKey),
@@ -151,8 +150,7 @@ struct Route {
     runs_from: u64,
     /// Dropped once the session's last word came through, which ends its
     /// events after every copy before.
-    feed: EventStreamGuard,
-    facts: Arc<HostFacts>,
+    feed: Option<EventStreamGuard>,
 }
 
 impl Default for TabStream {
@@ -180,11 +178,10 @@ impl TabStream {
 
     /// The session serving the runs from `runs_from` on. Each session the
     /// tab takes names a later first run, so the routes stay in order.
-    pub(super) fn route(&self, runs_from: u64, feed: EventStreamGuard, facts: Arc<HostFacts>) {
+    pub(super) fn route(&self, runs_from: u64, feed: EventStreamGuard) {
         self.routes().push(Route {
             runs_from,
-            feed,
-            facts,
+            feed: Some(feed),
         });
     }
 
@@ -204,25 +201,34 @@ impl TabStream {
         self.copies_deltas.store(false, Ordering::Relaxed);
     }
 
+    /// A call the session moved can still end. So its route goes on claiming its runs, or
+    /// the session before would get them, until no older one is open.
     fn unroute(&self, runs_from: u64) {
-        self.routes().retain(|route| route.runs_from != runs_from);
+        let mut routes = self.routes();
+        let closed = routes.iter_mut().filter(|it| it.runs_from == runs_from);
+        closed.for_each(|route| route.feed = None);
+        let open = routes.iter().position(|route| route.feed.is_some());
+        let over = open.unwrap_or(routes.len());
+        routes.drain(..over);
     }
 
-    /// The tab hears an event after the host's facts measured it, so no
-    /// checkpoint it prompts reads an older measure. The session's copy
-    /// follows the tab's, so the tab has it by the time the host tells what
-    /// it led to. Deltas come by the thousand and go to the session alone,
-    /// uncopied. So does a session's own last word, which ends its events.
+    /// The session's copy follows the tab's, so the tab has it by the time the
+    /// host tells what it led to. Deltas come by the thousand and go to the
+    /// session alone, uncopied. So does a session's own last word, which ends
+    /// its events.
     fn pass_on(&self, envelope: Envelope, tab: &UnboundedSender<Envelope>) {
         let run_id = envelope.run_id;
         if envelope.closes_stream() {
             self.unroute(run_id);
+            // The model of the tab has to know what came too late for the host.
+            #[cfg(test)]
+            if !self.copies_deltas() {
+                let _ = tab.send(envelope);
+            }
             return;
         }
-        let feed = route_of(&self.routes(), run_id).map(|route| {
-            route.facts.observe(&envelope);
-            route.feed.sender(run_id)
-        });
+        let feed = route_of(&self.routes(), run_id)
+            .and_then(|route| Some(route.feed.as_ref()?.sender(run_id)));
         let Some(feed) = feed else {
             let _ = tab.send(envelope);
             return;
@@ -394,11 +400,8 @@ fn route_of(routes: &[Route], run_id: u64) -> Option<&Route> {
 pub(super) struct TabHost {
     stream: TabStream,
     agent_tx: UnboundedSender<Envelope>,
-    /// What this host knows about the session better than the tab, kept
-    /// current from everything it passes on.
-    facts: Arc<HostFacts>,
-    /// The runtime's transcript, as the host finishes the session with it.
-    history: SharedMessages,
+    /// The session as its host stores it.
+    saved: Recorder,
     queue: QueueFeed,
     posted: UnboundedReceiver<Posted>,
     runs_from: u64,
@@ -424,7 +427,7 @@ pub(super) struct TabHost {
 impl TabHost {
     pub(super) fn new(
         (stream, agent_tx): (TabStream, UnboundedSender<Envelope>),
-        (facts, history): (Arc<HostFacts>, SharedMessages),
+        saved: Recorder,
         (queue, posted): (QueueFeed, UnboundedReceiver<Posted>),
         runs_from: u64,
         updates: UnboundedSender<HostUpdate>,
@@ -432,8 +435,7 @@ impl TabHost {
         Self {
             stream,
             agent_tx,
-            facts,
-            history,
+            saved,
             queue,
             posted,
             runs_from,
@@ -455,10 +457,8 @@ impl TabHost {
     /// The host drops a subscriber that falls behind, which ends no session:
     /// this one subscribes again from where it was.
     ///
-    /// Once the session ended, the host finishes it: what the runtime said
-    /// as it stopped is measured, and the tab's last checkpoint, which came
-    /// before, is written again with the transcript the runtime left, a
-    /// cancelled run's cut-off note in it, and the queue the host left.
+    /// The session is on disk once it ended. One whose host died without a word
+    /// is stored here instead.
     pub(super) async fn serve(mut self, session: Arc<LocalSession>, subscription: Subscription) {
         let Subscription {
             id,
@@ -527,15 +527,10 @@ impl TabHost {
             }
         }
         self.stream.unroute(self.runs_from);
-        let transcript = self.history.load_full();
-        let ids: HashSet<&str> = transcript
-            .messages
-            .iter()
-            .filter_map(|message| message.message_id.as_deref())
-            .collect();
-        self.queue.ended(|item| ids.contains(item.0.as_str()));
-        self.facts.retake_queue();
-        self.facts.settle(&transcript).await;
+        self.saved.close();
+        if let Some(flushed) = self.saved.flush().filter(|_| !ended) {
+            let _ = timeout(WRITER_DRAIN, flushed).await;
+        }
     }
 
     /// The stream goes on as subscription `id`, from `catch_up` on.
@@ -809,10 +804,15 @@ impl TabHost {
                 self.config = Some(config.clone());
                 Some(HostUpdate::Config { note })
             }
+            SessionEvent::PlanFile { path, shown, .. } => {
+                self.queue.heard_plan(path.as_deref(), *shown);
+                None
+            }
             event @ (SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. }) => {
                 let own = (self.own.as_slice(), self.replaying);
-                // The facts measured the cut as it passed on to the host.
-                rewind_outcome(own, by, event, || self.facts.context_size()).or_else(|| {
+                // The host measured the cut before it told of it.
+                let left = || self.saved.context_size().unwrap_or_default();
+                rewind_outcome(own, by, event, left).or_else(|| {
                     let cut = matches!(event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
                     (cut && !self.replaying).then_some(HostUpdate::CutElsewhere)
                 })
@@ -894,10 +894,13 @@ impl TabHost {
                 } => Some(HostUpdate::AnswerLost { id }),
                 _ => None,
             },
-            Asked::Cwd => match error {
-                ApiError::Ended { .. } => None,
-                _ => Some(HostUpdate::Refused { message }),
-            },
+            Asked::Cwd => {
+                self.saved.folder_refused();
+                match error {
+                    ApiError::Ended { .. } => None,
+                    _ => Some(HostUpdate::Refused { message }),
+                }
+            }
         };
         if let Some(update) = update {
             self.tell(update);
@@ -1025,13 +1028,11 @@ fn rewind_outcome(
     }
     match event {
         // Only a cut sends no messages.
-        SessionEvent::HistoryReset {
-            keep_through,
-            messages,
-        } if messages.is_empty() => Some(HostUpdate::Rewound {
-            context_size: context_size(),
-            emptied: keep_through.is_none(),
-        }),
+        SessionEvent::HistoryReset { messages, .. } if messages.is_empty() => {
+            Some(HostUpdate::Rewound {
+                context_size: context_size(),
+            })
+        }
         // The one notice a command of the tab causes: a rewind the agent
         // skipped, which no reset follows.
         SessionEvent::Notice { text } => Some(HostUpdate::RewindSkipped {
@@ -1093,8 +1094,7 @@ mod tests {
 
     use futures::FutureExt;
     use maki_agent::{
-        AgentInput, AgentMode, InputSource, SessionDefaults, SessionEvents, SessionMailbox,
-        TaskEnd, event_stream,
+        AgentInput, AgentMode, InputSource, SessionDefaults, SessionEvents, TaskEnd, event_stream,
     };
     use maki_protocol::{
         CommittedMessage, DoneReason, DropReason, MessageId, ProjectAnswers, PromptInput,
@@ -1103,7 +1103,6 @@ mod tests {
     };
     use maki_providers::Message;
     use maki_server::testing::{LiveBody, body_edit, body_runner};
-    use maki_storage::id::MakiId;
     use proptest::bool::weighted;
     use proptest::collection::vec;
     use proptest::prop_assert_eq;
@@ -1141,6 +1140,7 @@ mod tests {
     const CHILD: &str = "child-1";
     const ASKED_TOOL: &str = "bash";
     const NOT_RUNNING: &str = "subagent not running";
+    const FOREIGN: &str = "a session hears what another one said";
     const EPOCH: &str = "e-1";
     const NEW_EPOCH: &str = "e-2";
     const RESUMED_AT: u64 = 7;
@@ -1157,10 +1157,7 @@ mod tests {
 
     fn routed(stream: &TabStream, runs_from: u64) -> SessionEvents {
         let (feed, events) = event_stream();
-        let (_, queue, _) = shared_queue::queue(None);
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        let facts = HostFacts::new(mailbox, queue.steering(), 0, runs_from);
-        stream.route(runs_from, feed, facts);
+        stream.route(runs_from, feed);
         events
     }
 
@@ -1196,6 +1193,25 @@ mod tests {
 
         assert!(session.next().now_or_never().flatten().is_some());
         assert_eq!(tab_rx.try_recv().is_ok(), copied);
+    }
+
+    /// The tab left two sessions, and the older one still runs. A call the other one moved
+    /// ends after its session did, which is nothing the older one spent or stored.
+    #[test]
+    fn a_late_event_of_a_closed_session_is_not_of_the_one_before() {
+        let stream = TabStream::default();
+        let mut older = routed(&stream, OLD_RUNS_FROM);
+        let _closed = routed(&stream, NEW_RUNS_FROM);
+        let (tab, mut tab_rx) = unbounded_channel();
+        stream.pass_on(envelope(AgentEvent::StreamClosed, NEW_RUNS_FROM), &tab);
+        stream.pass_on(envelope(notice(TAIL), NEW_RUNS_FROM + 1), &tab);
+        assert!(older.next().now_or_never().is_none(), "{FOREIGN}");
+        assert!(tab_rx.try_recv().is_ok());
+
+        stream.pass_on(envelope(notice(TAIL), OLD_RUNS_FROM), &tab);
+        assert!(older.next().now_or_never().flatten().is_some());
+        stream.pass_on(envelope(AgentEvent::StreamClosed, OLD_RUNS_FROM), &tab);
+        assert!(stream.routes().is_empty());
     }
 
     /// Once the tab took another session, the old one's last word follows
@@ -1426,7 +1442,7 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Heard {
-        Cut { emptied: bool },
+        Cut,
         Skipped,
         Nothing,
     }
@@ -1456,8 +1472,8 @@ mod tests {
 
     /// The tab hears only of its own rewind as it happens: the cut and what
     /// the rest measures, or why it was skipped, which no reset follows.
-    #[test_case(Some(OWN), false, cut(Some(KEPT)), Heard::Cut { emptied: false } ; "its_cut")]
-    #[test_case(Some(OWN), false, cut(None), Heard::Cut { emptied: true } ; "its_cut_to_nothing")]
+    #[test_case(Some(OWN), false, cut(Some(KEPT)), Heard::Cut ; "its_cut")]
+    #[test_case(Some(OWN), false, cut(None), Heard::Cut ; "its_cut_to_nothing")]
     #[test_case(Some(OWN), false, skipped(), Heard::Skipped ; "its_skip")]
     #[test_case(Some(OTHER), false, cut(Some(KEPT)), Heard::Nothing ; "another_clients_cut")]
     #[test_case(Some(OWN), true, cut(Some(KEPT)), Heard::Nothing ; "a_replayed_cut")]
@@ -1480,12 +1496,9 @@ mod tests {
         );
 
         let heard = match heard {
-            Some(HostUpdate::Rewound {
-                context_size,
-                emptied,
-            }) => {
+            Some(HostUpdate::Rewound { context_size }) => {
                 assert_eq!(context_size, MEASURED);
-                Heard::Cut { emptied }
+                Heard::Cut
             }
             Some(HostUpdate::RewindSkipped { message }) => {
                 assert_eq!(message, SKIPPED);
@@ -1608,12 +1621,10 @@ mod tests {
     impl Hosted {
         fn new() -> Self {
             let (queue, feed, posted) = shared_queue::queue(None);
-            let mailbox = SessionMailbox::register(MakiId::generate());
-            let facts = HostFacts::new(mailbox, feed.steering(), 0, OLD_RUNS_FROM);
             let (tell, updates) = unbounded_channel();
             let mut host = TabHost::new(
                 (TabStream::default(), unbounded_channel().0),
-                (facts, SharedMessages::default()),
+                Recorder::default(),
                 (feed, posted),
                 OLD_RUNS_FROM,
                 tell,

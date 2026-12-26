@@ -962,6 +962,9 @@ pub enum AgentEvent {
     Steered {
         kind: SteerKind,
         text: String,
+        /// The queue item of a dropped message, for whoever keeps the queue.
+        #[serde(skip)]
+        item: Option<String>,
     },
     SubagentHistory {
         tool_use_id: String,

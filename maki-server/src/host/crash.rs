@@ -901,6 +901,9 @@ impl World {
             let told = self.view.root.calls.keys().map(|call| call.0.clone());
             past.cut
                 .extend(named.chain(told).chain(past.owed.iter().cloned()));
+            // Not even one an earlier process made, which only its tasks still name.
+            let owners = past.tasks.values().filter_map(|task| task.under.clone());
+            past.cut.extend(owners);
         }
         self.past.cut.extend(calls(gone));
         for id in gone.iter().filter_map(|gone| settles(&gone.message)) {
@@ -1922,6 +1925,7 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Tab, &[Prompt, Wait(4), Restart, Prompt, Prompt, Turns(3), Rewind(1), Hold(false), Draft(true), AskCompact, Save, Look] ; "a_prompt_behind_a_compaction_as_it_closes")]
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
 #[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
+#[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), Reload, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
 fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
     for tail in SOME_TAILS {
         for wakes in [false, true] {

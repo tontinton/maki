@@ -1415,7 +1415,7 @@ and without a UI the model's notice was the one trace of it, or nothing was when
   prompt. No run's bill holds what they spend, nor does the budget cap. They bill a ledger
   of their own, `SessionSpend::apart`, which the totals of `SessionEnded` and the stored
   usage both add once, as the root's `Usage` totals already have it. So a resume starts
-  from what the close said. A TUI tab bills and stores these turns itself.
+  from what the close said. The recorder of a TUI tab bills and stores these turns too.
 - **Nested sessions.** A nested session whose call moved reports through the session it was
   opened in, under that one's stamp, with a UI attached or not.
 - **ACP v1** ends a moved call twice: `completed` with the receipt, then an update with the
@@ -1828,7 +1828,7 @@ a tab.
 - **The transcript is copied**, by the agent and not by the recorder. `History::change` copies
   the list on a push while a reader holds the published one, and the recorder does. Messages
   behind an `Arc` each would end that.
-- **`Keep::Headless`** is every session a host opens today. It gets its file with the first
+- **`Keep::Headless`** is every session but those of a TUI's tabs. It gets its file with the first
   answer of a model. Its queue, draft, rules, yolo and plan stay as they were loaded, since a
   host that never loaded them would wipe them. Its mode, thinking and model are those the last
   run that got going ran under. A title a client sets is stored.
@@ -1836,15 +1836,28 @@ a tab.
   plan file, rules and yolo, the title and the folder. It goes out 16 ms after the last write at
   the earliest, or 1 s when only the session's meta moved. A prompt a run took counts as queued
   until the transcript has its `message_id`, so each write holds it once. One without a text,
-  which a tab sends to wake its session, is not stored. No session uses it yet, as the TUI still
-  writes its own.
+  which a tab sends to wake its session, is not stored. The TUI's tabs use it. They read the
+  session from their recorder and write nothing. So saving goes on while the TUI waits for an
+  editor or a slow terminal.
+- **A tab that leaves its session** tells the recorder what only it knows (`Leaving`): the draft in
+  the box, the prompts that wait behind a rewind or that the host may not have got to, those the
+  user took back, the tasks he deleted, and the settings and the plan file he changed that the host
+  has yet to show. What the host showed already is not in there, so a tab that is behind undoes
+  nothing another client set. A thinking level or fast mode another client set goes over the tab's
+  until its user picks again. Prompts keep the order they were typed in, and one a plugin dropped is
+  not stored. The agent names that one (`AgentEvent::Steered::item`). The host then stores what the
+  session still says until it ended, also after `/new`. A quit and a `/reload` wait 3 s for that.
+  Then they take each session as it is, and whatever its agent says later goes nowhere.
+- **A restored prompt of an MCP server** is resolved again, since the file has only its text. If the
+  server is not up yet, the text goes into the input box and nothing is sent.
 - **What the user asked his model for** is what a tab's file keeps of the thinking level and fast
   mode. `Config` says what the model runs, and one that cannot do the level yet runs another. So the
   TUI tells its host the wish with a request in process (`LocalSession::ask_for`), which no wire has:
   for any other client the host settles the level (decision 24).
 - **A session somebody only looks at** keeps its file byte by byte. What the open changed, like
   a repaired message, a price, or in a tab a model that is gone, stays in memory and goes out
-  with the first real change. That holds only if the file has the session, so whoever opens a
+  with the first real change. `maki -c` still goes on with it, since a TUI that opens it moves the
+  folder's entry in the index. That holds only if the file has the session, so whoever opens a
   `Recorder` says whether it does. One forked in memory, or taken back while its last write
   failed or was still on its way, is written as it opens.
 - **A stored subagent names its plugin** only once it left the turn: the call it runs under
@@ -1857,8 +1870,9 @@ a tab.
 - **One writer.** The recorder holds the session's claim. The driver closes it as the session
   ends and drops its clone, which frees the claim unless somebody else has one.
   `Recorder::take` hands session and claim back once, says whether the file has the session, and
-  seals it. `Recorder::delete` seals it too. A closed or sealed one never writes, however late it
-  is asked. A session whose frontend still saves it has one that is sealed from the start.
+  seals it. `Recorder::delete` seals it too. A sealed one never writes, however late it is asked. A
+  closed one still stores a title, a folder and a draft, as a tab whose agent died still has its
+  user. It keeps the prompts that never ran, also those only the host knew of.
 - **A driver that hangs** loses no turns, unless it hangs through a compaction or a rewind:
   `take`, `close` and `save_now` read the transcript the agent publishes. They leave one that lost
   turns alone, since only a driver knows what went with them, and then the turns after the cut are
@@ -1881,9 +1895,8 @@ a tab.
   for that write, so a crash in between can still take it. A file this process has only read
   so far goes to the archive as it is.
 
-  Three things never get to the archive: what a run says once a rewind was asked for, turns
-  that a plugin's summary replaces before the host read them, and what a TUI tab, which writes
-  its own file, did not see because both came within one frame.
+  Two things never get to the archive: what a run says once a rewind was asked for, and turns
+  that a plugin's summary replaces before the host read them.
 - **Records only a newer build can read** are in no rewrite. So the first write over a file that
   has some, cut or not, puts it in the archive as it was found, once. A whole record this build
   cannot read counts. A torn one does not, nor a tool output in a shape only old builds wrote,

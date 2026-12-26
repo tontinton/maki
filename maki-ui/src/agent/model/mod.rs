@@ -22,8 +22,7 @@
 //!   took a fold, which tells no single end.
 //!
 //! What must hold once all is settled:
-//! - The host has nothing queued or open. Its transcript, the tab's fold and the
-//!   session the tab saves are the same.
+//! - The host has nothing queued or open. Its transcript and the tab's fold are the same.
 //! - The tab is idle, lists and tracks nothing, and has notified of its last end.
 //! - Plugins heard a turn for every run but the compactions.
 //! - A cancel cut only what a client named, what was there as one stopped all
@@ -46,25 +45,48 @@
 //!   Gone are those cut, removed or dropped, those a summary stands for, and all
 //!   of a session that was empty, which has no file.
 //!
-//! The tab still writes its own sessions. The recorder of its host runs beside it, into
-//! a state directory of its own, and must store the same. At each [`Rest`], as a session
-//! is left and once all is settled:
-//! - Both have the same document, field by field, but for what [`shadow`] lists.
-//! - Each file has all its writer was given. One of a session that was only opened is
-//!   as it was.
-//! - The recorder owes or has every answer, runs no prompt twice and bills what the
-//!   models spent. File and archive have all that those of the tab have.
-//! - A reload keeps the draft and every prompt.
-//! - After a crash the next process finds a transcript the session once had. Without a
-//!   cut in the last append it is no older than the gap between two writes, and it has
-//!   every prompt.
+//! The host stores the sessions, and the tab writes nothing. What each must hold comes from
+//! what the world saw by itself: what the user did, what the agents said on the tab's
+//! stream, and what the model and the work of the calls billed.
+//!
+//! At each [`Rest`] and once all is settled, for the document of the session on screen:
+//! - Its messages are those the agent has and the clients were told of. Nothing in there or
+//!   in its queue is there twice, and the queue is the one the clients see.
+//! - A prompt the user sent and nobody took back is in there or queued, unless a summary
+//!   stands for it. So no prompt that ran waits.
+//! - Every receipt is answered or owed.
+//! - Each model is billed what it spent, once, subagents too.
+//! - Every call and task its messages name has what it left. Nothing is there of what a
+//!   rewind cut, of a deleted task, or of another session.
+//! - Title, folder, mode, level and rules are what the user said last, and so are the draft
+//!   and the plan file. The draft can also be that of another client.
+//! - The tab shows that document and its total.
+//!
+//! The same holds for a session the tab left, for one a reload hands over and for one a quit
+//! leaves on disk. Those have what the end cut too: the turn that no event told of is
+//! billed, and what the user took back does not wait. Also:
+//! - The file has all of the document. File and archive have all the session ever was, but
+//!   for what was taken back and for what a rewind to nothing took.
+//! - A session that was only opened keeps its file byte by byte.
+//! - What a process let go of is written by the one that takes it over and by nobody else,
+//!   however long an agent of the old one goes on.
+//! - A host that hangs costs no message, no prompt and nothing the user set. What its agent
+//!   did since, only the host could have told.
+//!
+//! After a crash the next process finds a document the session once had. Without a cut in the
+//! last append it is no older than the gap between two writes, nothing that was flushed by
+//! then is gone, and every prompt is there, but for one that a plugin dropped or that a
+//! rewind would have sent again. The same goes for the prompts of a session the tab left.
+//!
+//! What the user names, the level aside, is stored at once. A task whose transcript no
+//! process ever got stays listed in the file, and no tab opens it.
 
 mod checks;
 mod disk;
 mod overheard;
 mod process;
 mod script;
-mod shadow;
+mod stored;
 mod world;
 
 use std::ops::Range;
@@ -80,11 +102,11 @@ use test_case::test_case;
 use tokio::runtime::Builder;
 
 use self::Step::{
-    BlockDisk, Call, Cancel, Cd, Crash, Draft, EndWork, Fail, Finish, ForgetTask, Hear, HearAll,
-    Load, New, Overload, Pass, PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact,
-    PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Reload,
-    Remove, Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact,
-    TypeInPlanMode, UnblockDisk, Wait,
+    Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
+    Finish, ForgetTask, Hear, HearAll, HungReload, Load, New, Overload, Pass, PhoneCancelAll,
+    PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove,
+    PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest, Rewind, Run,
+    RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
 };
 use self::world::{CWD, DRAFT_KEY, World};
 use super::HostUpdate;
@@ -129,7 +151,9 @@ enum Step {
     Load(u8),
     /// The process starts over with what it had in memory.
     Reload,
-    /// The process dies and the next one opens what the recorder wrote, with its last
+    /// The same with hosts that are [`Behind`] until the next process is up, and then go on.
+    HungReload,
+    /// The process dies and the next one opens what its host wrote, with its last
     /// append cut there if it was not on disk.
     Crash(Option<u16>),
     /// Every rewrite of the session's files fails.
@@ -142,6 +166,8 @@ enum Step {
     ShowPlan,
     ForgetTask(u8),
     PickThinking(u8),
+    /// The user allows a tool for the session, or takes that back.
+    Allow(u8),
     PhonePrompt,
     PhoneSteer,
     PhoneCompact,
@@ -160,6 +186,17 @@ enum Step {
     Overload,
     /// The work of a call ends, in the background or not.
     EndWork(u8),
+    /// The hosts do nothing, as if they waited for a disk, until a step needs them. The tab
+    /// and the agents go on.
+    Behind,
+    /// A plugin drops the next prompt a run takes.
+    Censors,
+    /// A plugin thinks the next prompt over that a run takes, until the user cuts the run or
+    /// a step [needs](Step::needs_an_answer) the answer. Not while a cancel of another
+    /// client is on its way.
+    Ponders,
+    /// From here on the work of calls ignores each stop, until the process ends.
+    Deafen,
     /// The clock runs until nothing waits for it.
     Wait,
     /// So many tasks behind the tab get a turn.
@@ -173,8 +210,71 @@ enum Step {
     HearAll,
     /// What the event loop does between events.
     Pass,
-    /// All of it until nothing moves, and then the tab and its host keep the same.
+    /// All of it until nothing moves, and then the session is stored as it is.
     Rest,
+}
+
+impl Step {
+    /// Whether it waits for the host of the session on screen.
+    fn needs_a_host(self) -> bool {
+        matches!(
+            self,
+            Load(_)
+                | Reload
+                | Crash(_)
+                | PhonePrompt
+                | PhoneSteer
+                | PhoneCompact
+                | PhoneDraft
+                | PhoneCancelRun
+                | PhoneCancelItem(_)
+                | PhoneCancelAll
+                | PhoneRemove(_)
+                | PhoneMove(_)
+                | PhoneRewind(_)
+                | Allow(_)
+                | Wait
+                | Rest
+        )
+    }
+
+    /// Whether a plugin that [`Ponders`] has to answer first. A prompt whose own run another
+    /// client cuts before that is gone, as one of a run that failed is. One that was about to
+    /// join a run waits on.
+    fn needs_an_answer(self) -> bool {
+        matches!(
+            self,
+            Wait | Rest | PhoneCancelRun | PhoneCancelItem(_) | PhoneCancelAll | PhoneRewind(_)
+        )
+    }
+
+    /// Whether it can change the session. All others only let it go on.
+    fn is_of_a_client(self) -> bool {
+        !matches!(
+            self,
+            New | Load(_)
+                | Say
+                | Finish
+                | Call(_)
+                | Fail
+                | Overload
+                | EndWork(_)
+                | Behind
+                | Censors
+                | Ponders
+                | Deafen
+                | BlockDisk
+                | UnblockDisk
+                | Wait
+                | Run(_)
+                | RunAll
+                | Hear
+                | Tap
+                | HearAll
+                | Pass
+                | Rest
+        )
+    }
 }
 
 /// How far the tab's stream may fall behind, and what the log keeps for it.
@@ -225,7 +325,10 @@ fn outline(update: &HostUpdate) -> String {
 
 /// Plays `steps` and checks the world after each, and once all is settled.
 fn play(feed: Feed, tail: u32, steps: &[Step]) -> Checked {
-    play_until(feed, tail, steps, async |mut world| world.settle().await)
+    play_until(feed, tail, steps, async |mut world| {
+        world.settle().await?;
+        world.quit_for_good().await
+    })
 }
 
 /// The same with a check of its own in place of the last ones.
@@ -269,6 +372,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         3 => Just(New),
         4 => PICKS.prop_map(Load),
         1 => Just(Reload),
+        1 => Just(HungReload),
         1 => option::of(any::<u16>()).prop_map(Crash),
         1 => Just(BlockDisk),
         1 => Just(UnblockDisk),
@@ -278,6 +382,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => Just(ShowPlan),
         2 => PICKS.prop_map(ForgetTask),
         1 => PICKS.prop_map(PickThinking),
+        2 => PICKS.prop_map(Allow),
         1 => Just(PhoneDraft),
         3 => Just(PhonePrompt),
         2 => Just(PhoneSteer),
@@ -291,6 +396,10 @@ fn any_step() -> impl Strategy<Value = Step> {
         5 => Just(Say),
         8 => Just(Finish),
         8 => Kind::any().prop_map(Call),
+        1 => Just(Censors),
+        1 => Just(Ponders),
+        2 => Just(Behind),
+        1 => Just(Deafen),
         1 => Just(Fail),
         1 => Just(Overload),
         4 => PICKS.prop_map(EndWork),
@@ -405,19 +514,23 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Forgets, &[PhoneCancelAll, Type, TypeInPlanMode, HearAll, Run(3), TypeInPlanMode, HearAll, PhonePrompt, Run(5), Remove(1)] ; "a_prompt_dropped_unheard_and_removed_is_let_go")]
 #[test_case(Feed::Forgets, &[PhonePrompt, TypeCompact, Run(9), TypeInPlanMode, Type, Run(7), PhoneCancelRun, HearAll, Type, Wait, Cancel] ; "esc_spares_a_prompt_given_up_for_lost")]
 #[test_case(Feed::Forgets, &[Type, Wait, RunAll, PhonePrompt, PhoneRemove(0), Cancel, HearAll, Say, Run(8), PhoneRewind(0), Run(7), Rewind(0)] ; "a_cut_behind_a_settled_rewind_shows")]
+#[test_case(Feed::Kept, &[PhonePrompt, Reload, Behind, Type, Run(3), RunAll, Finish, Run(7)] ; "a_prompt_a_run_took_before_the_host_heard_of_the_run")]
+#[test_case(Feed::Kept, &[PhonePrompt, Run(7), Run(8), Finish, PhonePrompt, HearAll, Ponders, Run(4), Cancel, Run(10)] ; "esc_as_a_plugin_thinks_over_another_clients_prompt")]
 fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
 }
 
-/// The same for what the host's recorder stores. First what the test found wrong, then
-/// what the two may differ in, see [`shadow`].
+/// The same for what the host stores. Each was a bug once, or a moment in which the tab and
+/// its host know different things.
 #[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Rewind(0), PhoneCompact] ; "a_rewind_keeps_the_spend_of_a_subagent")]
 #[test_case(Feed::Kept, &[TypeInPlanMode, Type, Wait, Reload] ; "a_tab_says_that_its_plan_file_is_gone")]
 #[test_case(Feed::Blind, &[Type, Run(3), New, Load(0)] ; "a_session_left_as_a_run_took_a_prompt_runs_it_once")]
+#[test_case(Feed::Kept, &[Type, Type, RunAll, PhoneMove(0), Type, New, Load(0), New] ; "a_queue_another_client_reordered")]
 #[test_case(Feed::Kept, &[Type, Cancel, Rest, PickThinking(0)] ; "a_pick_of_the_level_in_use_is_stored")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Finish, Rest, EndWork(0), Rest] ; "a_wake_is_no_prompt_to_send_again")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, TypeInPlanMode, Type, New, Load(0), New, Load(1), Type, New] ; "a_session_loaded_twice_keeps_what_was_typed_last")]
 #[test_case(Feed::Forgets, &[Type, Wait, Wait, Call(MovedTask), HearAll, Run(2), Rewind(0), Run(6), EndWork(0)] ; "the_result_of_a_call_cut_unheard_is_let_go")]
+#[test_case(Feed::Forgets, &[Type, TypeCompact, Rest, Call(Moved), PhoneCancelRun, Rest, Finish, EndWork(0), Rest, Rewind(0)] ; "a_rewind_to_nothing_past_a_summary")]
 #[test_case(Feed::Kept, &[Type, Reload] ; "a_reload_keeps_a_prompt_no_run_took")]
 #[test_case(Feed::Kept, &[Draft, Reload] ; "a_reload_keeps_the_draft_of_a_blank_tab")]
 #[test_case(Feed::Forgets, &[PhonePrompt, Wait, Wait, PhoneRewind(0), Call(Moved)] ; "a_call_that_came_and_went_within_a_frame")]
@@ -433,12 +546,14 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, PhoneCompact, Call(Moved), Rest, Fail, Rest, Finish, EndWork(0)] ; "a_call_that_ends_just_before_a_compaction")]
 #[test_case(Feed::Kept, &[Type, RunAll, Wait, Call(Quick), PhoneCancelRun, TypeCompact, RunAll, Wait, Finish] ; "a_call_that_came_and_was_summed_up_within_a_frame")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(MovedTask), Wait, Cancel] ; "a_task_that_spent_before_the_tab_drew_it")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(MovedTask), Run(10), HearAll, Cancel] ; "a_task_the_tab_named_after_its_tool")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Batch), Run(10), HearAll, Cancel] ; "a_nested_task_not_drawn_as_esc_cut_its_run")]
 #[test_case(Feed::Kept, &[HearAll, PhonePrompt, Wait, Hear, Wait, Call(Task), Hear, Hear, Wait, Cancel, Say] ; "a_task_of_another_clients_run_that_esc_cut")]
 #[test_case(Feed::Kept, &[Type, RunAll, Wait, Call(Task), Rest, Cancel, ForgetTask(0)] ; "a_task_deleted_as_it_still_stops")]
 #[test_case(Feed::Kept, &[PhonePrompt, PhoneCompact, Rest, Call(Task), Rest, Cancel, Type] ; "a_task_esc_cut_whose_call_a_compaction_keeps")]
 #[test_case(Feed::Kept, &[Type, Rest, Type, Rewind(0), RunAll, Wait, Call(Batch), Rest, ForgetTask(0)] ; "a_deleted_task_only_an_archive_has")]
 #[test_case(Feed::Kept, &[TypeInPlanMode, Rest, Finish, PhoneRewind(0), Run(6), HearAll] ; "a_reply_that_lands_as_a_rewind_is_on_its_way")]
+#[test_case(Feed::Kept, &[TypeInPlanMode, Rest, PhoneRewind(0), Type, RunAll, Wait, PhoneRewind(0)] ; "two_rewinds_on_their_way")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Task), Run(3), PhoneCancelRun, Run(5), Run(9), HearAll, New, Type] ; "a_task_not_drawn_as_the_tab_left")]
 #[test_case(Feed::Kept, &[Type, Type, Type, Rest, PhonePrompt, Call(Task), Crash(None), Wait, Wait, PhoneRewind(1)] ; "a_rewind_behind_a_task_a_crash_cut_off")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Batch), TypeCompact, Type, Rest, Type, Type, PhoneCancelRun, Rest, Finish, Rest, EndWork(0), Call(Quick), Type, Rest, Rewind(0)] ; "a_moved_call_a_summary_and_a_rewind_took")]
@@ -455,17 +570,101 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Forgets, &[Type, Rest, Type, Call(Quick), PhonePrompt, PhoneCancelAll, PhoneRewind(0), Reload] ; "a_reload_before_a_client_cut_what_waited")]
 #[test_case(Feed::Blind, &[New, Rest, Type, Type, PhoneCancelItem(0), Rest, Cancel, New] ; "a_prompt_a_client_dropped_unheard_and_esc_cut")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Session), Rest, EndWork(0), PhoneRewind(0), Type, RunAll] ; "a_session_beside_the_chat_done_before_a_rewind")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Session), Rest, Crash(None), Rewind(0), Type, RunAll] ; "a_session_beside_the_chat_of_the_last_process_and_a_rewind_to_nothing")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Cancel, EndWork(0), Wait, HearAll, New] ; "an_answer_a_run_took_as_the_tab_left")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, New, Say, Load(0), New] ; "a_session_only_loaded_keeps_its_file")]
+#[test_case(Feed::Kept, &[PhonePrompt, PhoneDraft, Rest, Crash(None), New] ; "a_command_typed_over_the_stored_draft")]
 #[test_case(Feed::Kept, &[Type, Wait, TypeInPlanMode, Crash(None), New] ; "a_new_plan_file_is_no_reason_to_write")]
 #[test_case(Feed::Kept, &[PhoneSteer, Wait, RunAll, ShowPlan, BlockDisk, Say, Reload, Run(11), ShowPlan, New] ; "a_plan_shown_again_is_no_reason_to_write")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Task), Crash(None)] ; "a_task_a_crash_cut_off")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Task), Type, Crash(None), Crash(None)] ; "a_crash_before_a_restored_prompt_ran")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, Wait, Call(Held), Crash(None), Crash(None)] ; "a_crash_right_after_a_crash")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Held), Crash(None), ForgetTask(0), New] ; "a_repaired_session_nothing_came_of")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Held), Crash(None), PhoneCompact] ; "a_compaction_right_after_a_crash")]
 #[test_case(Feed::Kept, &[BlockDisk, PhonePrompt, Rest, New, UnblockDisk, Reload] ; "a_session_left_as_the_disk_failed")]
-fn the_host_keeps_what_the_tab_does(feed: Feed, steps: &[Step]) {
+fn a_session_is_stored_as_it_was(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
+}
+
+/// The hosts of a process do nothing any more, or a tool ignores its stop. The next process
+/// has all of it, and what goes on in the last one is in no file.
+#[test_case(Feed::Kept, &[Type, Rest, Type, Draft, Rename, HungReload, Rest, Finish, Rest] ; "a_reload_as_the_host_hangs")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, TypeInPlanMode, PickThinking(2), Allow(0), Cd(1), HungReload] ; "settings_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Rename, Rename, HungReload] ; "two_names_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[PickThinking(3), HearAll, PickThinking(1), HungReload] ; "two_levels_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Type, Type, New, TypeInPlanMode, Type, Run(1), HungReload] ; "two_modes_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Cancel, ForgetTask(0), HungReload] ; "a_task_deleted_as_the_host_hangs")]
+#[test_case(Feed::Kept, &[Type, Rest, Type, Rewind(0), HungReload, Rest] ; "a_rewind_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Held), Rest, Type, New, Type, Rest, HungReload, Rest, Load(0)] ; "a_session_left_as_the_host_hangs")]
+#[test_case(Feed::Kept, &[ShowPlan, Type, HungReload] ; "a_first_plan_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, TypeInPlanMode, RunAll, HungReload] ; "a_mode_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Behind, ShowPlan, HungReload] ; "a_plan_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Held), Rest, Deafen, New, Type, Rest, Call(MovedTask), Rest, Finish, Rest, New, RunAll, EndWork(1), Rest] ; "a_late_word_of_a_session_beside_one_that_never_stops")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Held), Rest, Deafen, Type, Reload, EndWork(0), Rest, Finish, Rest] ; "a_reload_as_a_tool_ignores_the_stop")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(MovedTask), Rest, Finish, Rest, Deafen, Reload, EndWork(0), Rest] ; "a_reload_as_a_moved_task_ignores_the_stop")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Held), Rest, Deafen, New, Type, Rest, Finish, Reload, EndWork(0), Load(0)] ; "a_reload_behind_a_session_that_never_stops")]
+#[test_case(Feed::Drops, &[Type, Rest, Deafen, Call(Held), PhoneRewind(0), Rest] ; "a_rewind_waits_for_a_tool_that_ignores_the_stop")]
+#[test_case(Feed::Kept, &[Type, Deafen, Rest, Call(Task), Rest, Cancel, ForgetTask(0), Rest] ; "a_deleted_task_that_ignores_the_stop")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Deafen, New, Load(0)] ; "a_load_waits_for_a_tool_that_ignores_the_stop")]
+#[test_case(Feed::Kept, &[Censors, Type, PhonePrompt, Reload, Remove(0), RunAll, Allow(0), Run(1), HungReload] ; "a_prompt_taken_back_as_the_host_hangs")]
+fn what_hangs_costs_nothing(feed: Feed, steps: &[Step]) {
+    replay(feed, steps);
+}
+
+/// The tab leaves a session and is back in it at once.
+#[test_case(&[Type, Rest, Call(Moved), Type, New, Load(0)] ; "at_work")]
+#[test_case(&[Type, New, Load(0), Type, New, Load(0)] ; "before_its_run")]
+#[test_case(&[Type, Rest, Finish, New, Type, Rest, New, Load(0), Load(0), Load(0)] ; "two_loads_in_a_row")]
+fn a_session_left_and_loaded_goes_on(steps: &[Step]) {
+    for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
+        replay(feed, steps);
+    }
+}
+
+/// A plugin dropped the prompt as a run took it, so it is in no transcript, and no process
+/// sends it again.
+#[test_case(&[Censors, Type, Rest, New, Load(0)] ; "the_prompt_of_the_run")]
+#[test_case(&[Type, Rest, Say, Censors, Type, Finish, New, Load(0)] ; "one_steered_in_as_the_run_ends")]
+#[test_case(&[Type, Rest, Censors, Type, Call(Quick), RunAll, New, Load(0)] ; "one_steered_in_between_two_turns")]
+#[test_case(&[Type, Rest, Censors, Type, Type, Call(Quick), RunAll, Crash(None)] ; "one_of_two_before_a_crash")]
+#[test_case(&[Type, Rest, Censors, Type, Finish, Run(6), Reload] ; "one_as_the_process_ends")]
+#[test_case(&[Type, Type, Rest, Finish, Wait, Censors, Call(Quick), Rewind(0)] ; "one_that_goes_out_again_behind_a_rewind")]
+#[test_case(&[Censors, Type, Type, Wait, RunAll, New, Crash(None)] ; "one_of_two_in_a_session_left_before_a_crash")]
+#[test_case(&[New, Type, RunAll, Censors, Type, RunAll, New, Crash(None)] ; "one_in_a_second_session_left_before_a_crash")]
+#[test_case(&[Censors, PhonePrompt, Type, Wait, Wait, New, Crash(None)] ; "one_beside_another_clients_in_a_session_left_before_a_crash")]
+#[test_case(&[Type, Type, Rest, Finish, Censors, Wait, New, Crash(None)] ; "a_steered_one_in_a_session_left_before_a_crash")]
+#[test_case(&[Censors, Type, Type, TypeInPlanMode, Wait, Wait, New, Crash(None)] ; "one_ahead_of_one_that_waits_in_a_session_left_before_a_crash")]
+fn a_prompt_a_plugin_dropped_stays_gone(steps: &[Step]) {
+    for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
+        replay(feed, steps);
+    }
+}
+
+/// A plugin still thinks the prompt over as the session ends, so it never ran.
+#[test_case(&[Ponders, Type, RunAll, New, RunAll, Load(0)] ; "the_first_one")]
+#[test_case(&[Type, Rest, Say, Ponders, Type, Finish, RunAll, New, RunAll, Load(0)] ; "one_steered_in")]
+#[test_case(&[Type, Rest, Behind, Say, RunAll, Ponders, Type, Finish, RunAll, PhoneDraft, RunAll, New, RunAll, Load(0)] ; "one_the_run_had_before_its_host")]
+#[test_case(&[Type, Rest, Behind, Say, RunAll, Ponders, Type, Finish, RunAll, Reload] ; "one_as_the_process_ends")]
+fn a_prompt_a_plugin_thinks_over_waits(steps: &[Step]) {
+    for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
+        replay(feed, steps);
+    }
+}
+
+/// The user changes something and is gone before his host took it up.
+#[test_case(&[Type, Cancel, Wait, Type, Type, Behind, New] ; "a_prompt_queued_and_one_refused")]
+#[test_case(&[Type, Rest, TypeInPlanMode, RunAll, Behind, New, Load(0)] ; "the_mode_behind_the_end")]
+#[test_case(&[Type, Rest, Finish, Rest, Behind, Rename, ShowPlan, New, Load(0)] ; "the_plan_behind_the_end")]
+#[test_case(&[Type, Rest, Behind, Type, Type, New, Load(0)] ; "prompts_behind_the_end")]
+#[test_case(&[Type, Rest, TypeInPlanMode, New, Load(0)] ; "the_mode_and_the_plan")]
+#[test_case(&[Type, Rest, Finish, Rest, Allow(0), Wait, Allow(0), Crash(None)] ; "a_rule_he_took_back")]
+#[test_case(&[Type, Rest, Allow(0), New, Allow(1), Type, Load(0)] ; "a_rule_he_gave")]
+#[test_case(&[Type, Rest, PickThinking(1), Rename, Draft, Cd(2), New, Load(0)] ; "all_he_can_name")]
+#[test_case(&[Type, Rest, Draft, Reload, Draft, Reload] ; "a_draft_between_two_reloads")]
+fn what_the_user_said_last_is_stored(steps: &[Step]) {
+    for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
+        replay(feed, steps);
+    }
 }
 
 /// The stored draft must be back in the input by the first pass over a session, or the

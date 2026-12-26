@@ -6,6 +6,8 @@
 //! rewind. Everything else only reads it.
 
 mod agent_events;
+#[cfg(test)]
+mod alone;
 mod btw;
 mod commands;
 mod image_paste;
@@ -32,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::OpenSession;
+use crate::AppSession;
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
@@ -64,7 +66,7 @@ use crate::components::{
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::MAIN_TASK_ID;
@@ -89,7 +91,7 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
 use maki_storage::sessions::StoredThinking;
 
-use crate::storage_writer::{SessionKeeper, StorageWriter};
+use crate::storage_writer::{Recorder, StorageWriter, Waiting};
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
@@ -109,7 +111,7 @@ use plan_form::PlanAction;
 use plan_form::PlanAnswers;
 pub(crate) use queue::{MessageQueue, SubmitOutcome};
 pub(crate) use session::session_has_content;
-use session_state::{SessionState, Spend};
+use session_state::SessionState;
 use shell::ShellPrefix;
 use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
@@ -600,11 +602,6 @@ pub struct App {
     /// The rewind the host has yet to confirm or refuse, see
     /// [`Self::rewind_to`].
     pub(super) pending_rewind: Option<PendingRewind>,
-    /// What ran as the agent last replaced its transcript, see `running_ids`, until
-    /// the tab adopts that. A blocked frame or a rewind on its way can hold it up,
-    /// and work that ends meanwhile was still at it when a compaction took its
-    /// call.
-    pub(super) outlived: Vec<String>,
     /// What the tab sends goes under no lower run id: a rewind asked for cuts
     /// those before it, and a cancel covers all the host gave out so far, the
     /// runs of other clients included. See [`Self::queue_run`].
@@ -632,7 +629,7 @@ pub struct App {
     /// exit and never reset, not even by [`Self::clear_exit_request`].
     background_deadline: Option<Instant>,
     pub(crate) queue: MessageQueue,
-    recoverable_queue: Vec<String>,
+    recoverable_queue: Vec<Waiting>,
     pub answer_tx: Option<UnboundedSender<String>>,
     /// Bumped whenever the host opens a prompt, see [`Self::open_prompt`].
     /// The plugin windows that need input count their own, see
@@ -666,10 +663,11 @@ pub struct App {
     first_live: u64,
     #[cfg(test)]
     pub(super) projection: TabProjection,
+    #[cfg(test)]
+    pub(crate) alone: alone::Alone,
     /// The first run of the session on screen. A session swap keeps the
     /// stream, on which the one before may go on speaking.
     pub(crate) runs_from: u64,
-    stored_spend: Spend,
     /// What the agent's own events say ahead of the host's stream.
     tapped: Tapped,
 
@@ -682,14 +680,13 @@ pub struct App {
     /// The side question the modal shows, and where its answer goes.
     pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
     pub(crate) shared_history: Option<SharedMessages>,
-    /// The session's live working directory, shared with its usage ledger so a
-    /// `/cd` re-stamps the rounds that follow. `None` when nothing records it.
-    pub(crate) usage_cwd: Option<Arc<ArcSwap<String>>>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
-    /// The host's half of every checkpoint, and the writer behind it. The tab
-    /// proposes, the keeper decides what reaches disk.
-    pub(crate) keeper: SessionKeeper,
+    /// The session as its host stores it, which the tab reads and never writes. Sealed
+    /// between a swap and its attach.
+    pub(crate) saved: Recorder,
+    /// For what is of no session.
+    storage_writer: Arc<StorageWriter>,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     /// What the config asks a new session to run with, which a tab keeps so a
@@ -738,7 +735,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: &Model,
-        session: OpenSession,
+        session: AppSession,
         storage: StateDir,
         available_models: Arc<ArcSwapOption<ModelList>>,
         picker_memory: Arc<PickerMemory>,
@@ -758,7 +755,6 @@ impl App {
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
         let state = SessionState::from_session(session, model, &storage, session_defaults);
-        let stored_spend = Spend::of(&state);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(
@@ -797,7 +793,6 @@ impl App {
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             rewind_picker: RewindPicker::new(),
             pending_rewind: None,
-            outlived: Vec::new(),
             least_run: 0,
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
@@ -838,19 +833,20 @@ impl App {
             root_cut: false,
             first_live: 0,
             #[cfg(test)]
+            alone: alone::Alone::default(),
+            #[cfg(test)]
             projection: agent_events::projection(),
             tapped: Tapped::default(),
             runs_from: 0,
-            stored_spend,
             storage,
             trust: TrustState::Inert,
             usage_slot: Arc::new(ArcSwapOption::empty()),
             btw: None,
             shared_history: None,
-            usage_cwd: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
-            keeper: SessionKeeper::new(storage_writer),
+            saved: Recorder::default(),
+            storage_writer,
             shell: shell::ShellState::default(),
             ui_config,
             session_defaults,
@@ -1074,8 +1070,7 @@ impl App {
         let level = ThinkingConfig::parse(input.trim(), current).map_err(str::to_owned)?;
         self.state.pick_thinking(level);
         let stored = StoredThinking::from(self.state.thinking);
-        self.keeper
-            .writer()
+        self.storage_writer
             .persist(move |dir| persist_thinking(dir, stored));
         Ok(self.state.thinking)
     }
@@ -1745,8 +1740,7 @@ impl App {
                 // only changes how the picker looks, and the writer lives here.
                 ModelPickerAction::Folded => {
                     let slugs = self.model_picker.expanded_providers();
-                    self.keeper
-                        .writer()
+                    self.storage_writer
                         .persist(move |dir| persist_expanded_providers(dir, &slugs));
                     vec![]
                 }

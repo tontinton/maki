@@ -406,6 +406,12 @@ impl SessionClaim {
         Ok(())
     }
 
+    /// Makes the session of this claim the one its folder goes on with, as writing it
+    /// would. For one a user opens, who may only look at it.
+    pub fn note_opened(&self, cwd: &str) -> Result<(), StorageError> {
+        update_cwd_index(&self.0.dir, cwd, self.0.id)
+    }
+
     /// For writes that bypass [`Self::persist`], which leave the cursor
     /// pointing at a file that is gone.
     fn forget_cursor(&self) {

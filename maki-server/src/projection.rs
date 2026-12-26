@@ -933,7 +933,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 markdown,
                 end: end.map(Into::into),
             }),
-            AgentEvent::Steered { kind, text } => out.push(SessionEvent::Steered {
+            AgentEvent::Steered { kind, text, .. } => out.push(SessionEvent::Steered {
                 kind: steer_kind(kind),
                 text,
                 item: None,
@@ -2254,7 +2254,7 @@ mod tests {
     #[test_case(AgentEvent::Nudge, &[NOTICE_KIND] ; "nudge")]
     #[test_case(AgentEvent::Notice { text: NOTICE.into() }, &[NOTICE_KIND] ; "notice")]
     #[test_case(AgentEvent::ObservationLine { text: OBSERVATION.into(), detail: None, markdown: false, end: Some(TaskEnd::Finished) }, &[OBSERVATION_KIND] ; "observation_line")]
-    #[test_case(AgentEvent::Steered { kind: AgentSteerKind::Continued, text: PROMPT.into() }, &[STEERED] ; "steered")]
+    #[test_case(AgentEvent::Steered { kind: AgentSteerKind::Continued, text: PROMPT.into(), item: None }, &[STEERED] ; "steered")]
     #[test_case(AgentEvent::SubagentHistory { tool_use_id: TASK_CALL.into(), messages: Vec::new() }, &[] ; "subagent_history")]
     #[test_case(AgentEvent::ToolSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(FILE_TEXT.into()), theme_gen: None }, &[TOOL_BODY] ; "tool_snapshot")]
     #[test_case(AgentEvent::ToolHeaderSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(SUMMARY.into()), theme_gen: None }, &[TOOL_CALL] ; "tool_header_snapshot")]

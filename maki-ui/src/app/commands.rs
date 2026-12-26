@@ -261,13 +261,7 @@ impl App {
                         &canonical,
                         max_entries,
                     ));
-                    self.state
-                        .session_mut()
-                        .set_cwd(canonical.to_string_lossy().into_owned());
-                    if let Some(cell) = &self.usage_cwd {
-                        cell.store(Arc::new(canonical.to_string_lossy().into_owned()));
-                    }
-                    self.queue.set_cwd(canonical.clone());
+                    self.set_cwd(canonical.clone());
                     self.fire_session_event(HostEvent::SessionCwdChanged {
                         cwd: &canonical.to_string_lossy(),
                     });
@@ -293,7 +287,7 @@ impl App {
         vec![]
     }
 
-    pub(super) fn handle_permissions_action(
+    pub(crate) fn handle_permissions_action(
         &mut self,
         action: PermissionsPickerAction,
     ) -> Vec<Action> {
@@ -307,7 +301,8 @@ impl App {
         match entry.layer {
             RuleLayer::Session => {
                 if self.permissions.remove_session_rule(&entry.rule) {
-                    self.checkpoint_now();
+                    // The host hears nothing of it, and an idle one saves nothing.
+                    self.saved.save_now();
                     self.refresh_permissions_picker();
                 } else {
                     self.flash(PERMISSION_RULE_GONE_MSG.into());

@@ -4,19 +4,16 @@ use std::sync::Arc;
 use maki_config::{Effect, SessionDefaults};
 use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
 use maki_storage::StateDir;
-use maki_storage::sessions::{SessionClaim, SessionMeta, StoredEffect, StoredMode, StoredRule};
+use maki_storage::sessions::{StoredEffect, StoredMode, StoredRule};
 
-use crate::{AppSession, OpenSession};
+use crate::AppSession;
 
 use super::mode::{Mode, PlanState};
 
 pub(crate) struct SessionState {
-    /// Shared with the writer thread, so a checkpoint is just a refcount bump.
+    /// The session as its host stores it, see [`App::refresh`](super::App::refresh).
+    /// Before a host has it, as it was opened.
     pub session: Arc<AppSession>,
-    /// The right to write [`Self::session`]. Every queued snapshot carries a
-    /// clone, so swapping this out frees the old session once its last
-    /// snapshot lands.
-    pub claim: SessionClaim,
     pub model: Model,
     pub token_usage: TokenUsage,
     /// What the session has billed so far: the restored total plus every turn
@@ -52,22 +49,8 @@ pub(crate) struct SessionState {
     /// model list is still loading is not thrown on the floor.
     pub pending_fast: bool,
     pub workflow: bool,
-}
-
-/// What a session had spent when the tab took it. Its host counts from zero.
-#[derive(Clone, Copy)]
-pub(super) struct Spend {
-    pub(super) usage: TokenUsage,
-    pub(super) cost: Option<f64>,
-}
-
-impl Spend {
-    pub(super) fn of(state: &SessionState) -> Self {
-        Self {
-            usage: state.token_usage,
-            cost: state.cost,
-        }
-    }
+    #[cfg(test)]
+    is_touched: bool,
 }
 
 const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
@@ -98,16 +81,14 @@ fn clamp(
 impl SessionState {
     /// The caller already resolved this model against the policy and the
     /// provider. Deciding again here is exactly how the app and the agent used
-    /// to drift apart, so this adopts what it is handed and stays the only
-    /// writer of `session.model`. Drawn, sent and stored then agree for free.
+    /// to drift apart, so this adopts what it is handed, and the host is told the
+    /// same.
     pub fn from_session(
-        open: OpenSession,
+        mut session: AppSession,
         model: &Model,
         storage: &StateDir,
         defaults: SessionDefaults,
     ) -> Self {
-        let OpenSession { mut session, claim } = open;
-        session.set_model(model.spec());
         let catalog_model = model.clone();
         let context_window = session.meta.context_window;
         let model = model
@@ -142,13 +123,18 @@ impl SessionState {
         if mode == Mode::Plan {
             plan.allocate_path(storage);
         }
+        // The host goes on from the plan file the session names, which can be gone.
+        session.meta.plan_path = plan.path().map(|path| path.to_string_lossy().into_owned());
+        session.meta.plan_written = plan.is_ready();
 
         // Saved model may differ from the live one (updated, removed, etc), so
         // reconcile before anyone reads the toggles or prices history with them.
         let (thinking, pending_thinking, fast, pending_fast) =
             clamp(session.meta.thinking.into(), session.meta.fast, &model);
         let token_usage = session.token_usage;
-        let cost = settle_session(&token_usage, session.usage_by_spec_mut(), &model, fast);
+        // The host settles the rows it stores.
+        let mut rows = session.usage_by_spec().clone();
+        let cost = settle_session(&token_usage, &mut rows, &model, fast);
         // Unlike `cost` there is nothing to settle: the list price was
         // recorded per turn and never moves, so resuming just adds the rows
         // back up. Without it a resumed subsidised session reads `$0.000`
@@ -169,7 +155,6 @@ impl SessionState {
             pending_fast,
             workflow: session.meta.workflow,
             session: Arc::new(session),
-            claim,
             model,
             context_window,
             catalog_model,
@@ -180,11 +165,21 @@ impl SessionState {
             mode,
             plan,
             warnings,
+            #[cfg(test)]
+            is_touched: false,
         }
     }
 
+    /// For a test that has no host. In production only that changes the session.
+    #[cfg(test)]
     pub fn session_mut(&mut self) -> &mut AppSession {
+        self.is_touched = true;
         Arc::make_mut(&mut self.session)
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_touched(&mut self) -> bool {
+        std::mem::take(&mut self.is_touched)
     }
 
     /// What the user asked for, whether or not the model can honour it yet.
@@ -220,14 +215,6 @@ impl SessionState {
         self.thinking = level.clamped(&self.model);
         self.pending_thinking = None;
         self.thinking_explicit = true;
-        // Seeding runs outside the app on tabs it does not own, and reads the
-        // meta, so the pick has to be there and not only in the state. Through the
-        // setter, or a pick that changes nothing else would not reach the file.
-        let meta = SessionMeta {
-            thinking_explicit: true,
-            ..self.session.meta.clone()
-        };
-        self.session_mut().set_meta(meta);
     }
 
     pub fn update_model(&mut self, model: &Model) {
@@ -259,7 +246,6 @@ impl SessionState {
             self.fast,
             self.pending_fast,
         ) = clamp(self.thinking_intent(), self.fast_intent(), model);
-        self.session_mut().set_model(model.spec());
         self.catalog_model = model.clone();
         self.model = model
             .capped_context(self.context_window)
@@ -271,7 +257,6 @@ impl SessionState {
     /// model.
     pub fn set_context_window(&mut self, window: Option<u32>) {
         self.context_window = window;
-        self.session_mut().set_context_window(window);
     }
 }
 
@@ -342,7 +327,7 @@ mod tests {
     use crate::components::{TEST_CONTEXT_WINDOW, test_model, test_pricing};
     use maki_providers::model::FastSupport;
     use maki_providers::{FastPricing, ModelPricing, ThinkingSupport};
-    use maki_storage::sessions::{Effort, SessionClaim, SessionError, SessionLog, StoredThinking};
+    use maki_storage::sessions::{Effort, StoredThinking};
     use test_case::test_case;
 
     const RECORDED_COST: f64 = 0.42;
@@ -366,10 +351,6 @@ mod tests {
         "a model that requires thinking must not show, or send, thinking off";
     const USAGE_REATTRIBUTED: &str =
         "usage earned under another model must stay keyed to it, not move onto the adopted one";
-    const CURSOR_VOIDED_FOR_NOTHING: &str =
-        "adopting the model the session already runs on changes no header, so the cursor must live";
-    const OLD_SPEC_STAYS_ON_DISK: &str = "the model lives in the header record, which only a rewrite touches, so adopting a new one must void the append cursor";
-    const APPEND_FAILED: &str = "append failed for an unrelated reason";
     const A_SWITCH_MOVES_NO_LEVEL_WITHOUT_AN_ENTRY: &str = "a switch must not move the level when no entry names one, or a session saved before provider.models loses what the user set";
     const A_SWITCH_WITHOUT_AN_ENTRY_FOLLS_BACK: &str = "a model with no entry of its own must fall back to the config level, not keep the level of the model it came from";
     const SWITCH_FOLLOWS_THE_ENTRY: &str =
@@ -386,12 +367,7 @@ mod tests {
     fn resumed_with(session: AppSession, model: &Model, defaults: SessionDefaults) -> SessionState {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
-        SessionState::from_session(
-            OpenSession::claimed(session, &storage),
-            model,
-            &storage,
-            defaults,
-        )
+        SessionState::from_session(session, model, &storage, defaults)
     }
 
     /// Every model resolution reads the installed settings, so a test that
@@ -674,7 +650,7 @@ mod tests {
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let session = make_plan_session(Some(StoredMode::Plan), None);
         let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
+            session,
             &test_model(),
             &storage,
             SessionDefaults::default(),
@@ -690,7 +666,7 @@ mod tests {
         let session =
             make_plan_session(Some(StoredMode::Plan), Some("/nonexistent/plan.md".into()));
         let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
+            session,
             &test_model(),
             &storage,
             SessionDefaults::default(),
@@ -713,7 +689,7 @@ mod tests {
             Some(plan_file.to_string_lossy().into_owned()),
         );
         let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
+            session,
             &test_model(),
             &storage,
             SessionDefaults::default(),
@@ -730,15 +706,10 @@ mod tests {
         let mut session = make_plan_session(Some(StoredMode::Build), None);
         session.model = "openai/gpt-5".into();
 
-        let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
-            &resolved,
-            &storage,
-            SessionDefaults::default(),
-        );
+        let state =
+            SessionState::from_session(session, &resolved, &storage, SessionDefaults::default());
 
         assert_eq!(state.model.spec(), resolved.spec());
-        assert_eq!(state.session.model, resolved.spec());
     }
 
     #[test]
@@ -747,7 +718,7 @@ mod tests {
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let session = make_plan_session(Some(StoredMode::Build), None);
         let state = SessionState::from_session(
-            OpenSession::claimed(session, &storage),
+            session,
             &test_model(),
             &storage,
             SessionDefaults::default(),
@@ -795,7 +766,7 @@ mod tests {
         state.set_context_window(None);
         state.update_model(&test_model());
         assert_eq!(state.model.context_window, TEST_CONTEXT_WINDOW);
-        assert_eq!(state.session.meta.context_window, None);
+        assert_eq!(state.context_window, None);
     }
 
     /// Resume no longer re-derives the model, so the stored toggle now meets
@@ -840,7 +811,7 @@ mod tests {
         assert_eq!(state.thinking, ThinkingConfig::from(stored));
     }
 
-    /// Adoption overwrites `session.model`, so the per-model breakdown is the
+    /// The host overwrites `session.model`, so the per-model breakdown is the
     /// only record left of who earned what. Resuming onto a different model
     /// leaves that history where it stands instead of re-keying it.
     #[test]
@@ -860,41 +831,5 @@ mod tests {
                 && by_model.contains_key(&format!("anthropic/{UNRESOLVABLE_MODEL}")),
             "{USAGE_REATTRIBUTED}"
         );
-    }
-
-    /// The writer only starts the file over when the log reports divergence, so
-    /// a quiet `set_model` would leave the old spec in the header and the next
-    /// `maki` would resume on it. The other direction costs as well, since
-    /// voiding the cursor for an unchanged spec buys a rewrite on every resume.
-    #[test_case(false ; "same_model_keeps_the_append_cursor")]
-    #[test_case(true ; "new_model_voids_the_append_cursor")]
-    fn adopting_a_model_rewrites_the_header_only_when_the_spec_moves(adopt_other: bool) {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let mut model = test_model();
-        let session = AppSession::new(&model.spec(), "/tmp");
-        let claim = SessionClaim::acquire_in(session.id, tmp.path()).unwrap();
-        let mut log = SessionLog::rewrite(tmp.path(), &claim, &session).unwrap();
-        if adopt_other {
-            model.id = UNRESOLVABLE_MODEL.into();
-        }
-
-        let state = SessionState::from_session(
-            OpenSession {
-                session,
-                claim: claim.clone(),
-            },
-            &model,
-            &storage,
-            SessionDefaults::default(),
-        );
-
-        match log.append(&claim, &state.session) {
-            Ok(()) => assert!(!adopt_other, "{OLD_SPEC_STAYS_ON_DISK}"),
-            Err(SessionError::LogDiverged { .. }) => {
-                assert!(adopt_other, "{CURSOR_VOIDED_FOR_NOTHING}")
-            }
-            Err(e) => panic!("{APPEND_FAILED}: {e}"),
-        }
     }
 }

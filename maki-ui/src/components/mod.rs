@@ -57,7 +57,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::OpenSession;
+use crate::{Claimed, OpenSession};
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
 
@@ -331,8 +331,8 @@ pub enum Action {
         ask: AskId,
         answer: PermissionAnswer,
     },
-    /// `/new` swapped a blank session in, which the host runs from here.
-    NewSession,
+    /// `/new` swapped a blank session in, which the host runs and stores from here.
+    NewSession(Claimed),
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
     ChangeModel(String),

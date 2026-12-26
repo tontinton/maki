@@ -44,6 +44,7 @@ mod present;
 mod terminal;
 mod terminal_image;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use color_eyre::Result;
@@ -52,6 +53,7 @@ use maki_agent::session::StoreError;
 use maki_lua::PackPlan;
 // The host's writer, under the name the tabs have always used for it.
 use maki_server::persist as storage_writer;
+use maki_server::persist::Taken;
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::MakiId;
@@ -61,12 +63,33 @@ use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
 /// persist, by construction rather than by coincidence.
 pub use maki_agent::session::StoredSession as AppSession;
 
-/// A session a tab has open, with the right to write it. Kept as one value so a
-/// tab never gets a session without its claim, and the claim follows the
-/// session across `/reload` and into every snapshot the storage writer queues.
+/// A session for a tab to open, with the right to write it. Kept as one value so a
+/// tab never gets a session without its claim. The host of the tab takes the claim,
+/// and a `/reload` gets it back with the session.
 pub struct OpenSession {
     pub session: AppSession,
     pub claim: SessionClaim,
+    /// Whether its file has the session as it is. If not, the host writes it as the tab
+    /// opens it.
+    pub is_on_disk: bool,
+}
+
+/// The generation before had it open.
+impl From<Taken> for OpenSession {
+    fn from(taken: Taken) -> Self {
+        Self {
+            session: Arc::unwrap_or_clone(taken.session),
+            claim: taken.claim,
+            is_on_disk: taken.is_on_disk,
+        }
+    }
+}
+
+/// An [`OpenSession`] without the session, for its host.
+#[derive(Debug)]
+pub struct Claimed {
+    pub(crate) claim: SessionClaim,
+    pub(crate) is_on_disk: bool,
 }
 
 impl OpenSession {
@@ -74,12 +97,38 @@ impl OpenSession {
         let claim = SessionClaim::fresh(storage);
         let mut session = AppSession::new(model_spec, cwd);
         session.id = claim.id();
-        Self { session, claim }
+        Self {
+            session,
+            claim,
+            is_on_disk: false,
+        }
     }
 
     pub fn load(id: MakiId, storage: &StateDir) -> Result<Self, SessionError> {
         let (session, claim) = AppSession::claim_and_load(id, storage)?;
-        Ok(Self { session, claim })
+        Ok(Self::loaded(session, claim))
+    }
+
+    /// One a user opens from its file. `maki -c` goes on with it even if he only looks
+    /// at it, and then nothing else of it is written.
+    pub fn loaded(session: AppSession, claim: SessionClaim) -> Self {
+        if let Err(error) = claim.note_opened(&session.cwd) {
+            tracing::warn!(%error, session_id = %session.id, "`-c` opens another session");
+        }
+        Self {
+            session,
+            claim,
+            is_on_disk: true,
+        }
+    }
+
+    pub(crate) fn split(self) -> (AppSession, Claimed) {
+        let Self {
+            session,
+            claim,
+            is_on_disk,
+        } = self;
+        (session, Claimed { claim, is_on_disk })
     }
 
     /// [`Self::load`] with a busy claim waited out on the tokio timer. The
@@ -88,7 +137,7 @@ impl OpenSession {
         let claim = SessionClaim::acquire_async(id, &storage).await?;
         blocking(move || {
             let session = AppSession::load_claimed(&claim, &storage)?;
-            Ok(Self { session, claim })
+            Ok(Self::loaded(session, claim))
         })
         .await
     }
@@ -107,7 +156,11 @@ impl OpenSession {
     /// reads, see [`Self::load`].
     pub(crate) fn claimed(session: AppSession, storage: &StateDir) -> Self {
         let claim = SessionClaim::acquire(session.id, storage).expect("a session no test holds");
-        Self { session, claim }
+        Self {
+            session,
+            claim,
+            is_on_disk: false,
+        }
     }
 }
 

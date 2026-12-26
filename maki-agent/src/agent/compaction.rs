@@ -407,6 +407,7 @@ impl Landed {
             event_tx.send(AgentEvent::Steered {
                 kind: SteerKind::CompactContinued,
                 text,
+                item: None,
             })?;
         }
         event_tx.send(self.done)
@@ -2845,7 +2846,7 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(
                 e,
-                AgentEvent::Steered { kind: SteerKind::CompactContinued, text } if text == KEEP_GOING
+                AgentEvent::Steered { kind: SteerKind::CompactContinued, text, .. } if text == KEEP_GOING
             )),
             "the TUI hears the layer's words: {events:?}"
         );

@@ -49,10 +49,10 @@ use maki_protocol::{CompactionStage, RunCause, RunOutcome, SessionEvent, Session
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::{Message, Model, ModelTier, Role};
-use maki_server::AttachingHost;
+use maki_server::{AttachingHost, stored_title};
 use maki_storage::id::{MakiId, MakiIdParseError};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::{SessionError, normalize_title};
+use maki_storage::sessions::SessionError;
 use maki_storage::{StateDir, blocking};
 use ratatui::layout::Rect;
 use serde_json::json;
@@ -65,7 +65,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
 use crate::agent::{
-    AgentDeps, HostUpdate, TabQueue, TabSession, TabStart, resumed, shared_queue::QueuedInput,
+    AgentDeps, HostUpdate, TabQueue, TabSession, TabStart, shared_queue::QueuedInput,
 };
 use crate::app::mode::Mode;
 use crate::app::tasks::TaskWatch;
@@ -85,7 +85,7 @@ use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{AppSession, OpenSession};
+use crate::{AppSession, Claimed, OpenSession};
 
 use crate::storage_writer::{self, StorageWriter};
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
@@ -535,8 +535,7 @@ impl SessionTab {
     pub(crate) fn send(&mut self, mut input: AgentInput) {
         self.reset_run_notifications();
         prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
-        self.app.sync_host();
-        self.app.queue.send(QueuedInput {
+        self.app.send_prompt(QueuedInput {
             text: input.message.clone(),
             input,
             run_id: self.app.run_id,
@@ -557,9 +556,9 @@ impl SessionTab {
     }
 
     /// The tab swapped another session in, which the host runs from here.
-    pub(crate) fn attach(&mut self, history: Vec<Message>) {
+    pub(crate) fn attach(&mut self, claimed: Claimed) {
         self.reset_run_notifications();
-        self.session.attach(history, &mut self.app);
+        self.session.attach(claimed, &mut self.app);
     }
 
     /// The compaction a plugin asked for, then the run of a pending wake.
@@ -600,7 +599,7 @@ pub(crate) fn follow_host(
                 app.on_queue_drained();
             }
         }
-        HostUpdate::CutElsewhere => app.cut_elsewhere(),
+        HostUpdate::CutElsewhere => app.redraw(),
         HostUpdate::ItemGone { item, note } => {
             app.queue.lose(&item);
             app.settle_status();
@@ -620,12 +619,9 @@ pub(crate) fn follow_host(
                 queue.cancel_btw(id);
             }
         }
-        HostUpdate::Rewound {
-            context_size,
-            emptied,
-        } => {
+        HostUpdate::Rewound { context_size } => {
             notifications.restart(app);
-            return app.rewound(context_size, emptied);
+            return app.rewound(context_size);
         }
         HostUpdate::RewindTaken(key) => app.settle_rewind(Some(&key)),
         HostUpdate::RewindSkipped { message } => app.rewind_skipped(message),
@@ -667,9 +663,10 @@ struct SpawnCtx {
 
 impl SpawnCtx {
     fn spawn_runtime(&self, open: OpenSession, model: &Model) -> SessionTab {
+        let (session, claimed) = open.split();
         let mut app = App::new(
             model,
-            open,
+            session,
             self.storage.clone(),
             Arc::clone(&self.available_models),
             Arc::clone(&self.picker_memory),
@@ -688,10 +685,8 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
         );
         app.trust = self.trust.clone();
-        let history = app.state.session.messages().to_vec();
         let session = TabSession::open(
-            TabStart::of(&app),
-            resumed(&app, history),
+            TabStart::of(&app, claimed),
             self.lua_event_handle.clone(),
             AgentDeps {
                 #[cfg(test)]
@@ -1200,7 +1195,6 @@ impl<'t> EventLoop<'t> {
                 }
                 Err(e) => break Err(e),
             }
-            self.checkpoint_all();
             for rt in &self.sessions {
                 rt.app.sync_host();
             }
@@ -1321,15 +1315,6 @@ impl<'t> EventLoop<'t> {
         Ok(())
     }
 
-    /// The one save trigger. A checkpoint writes only on a real change, so
-    /// every tool result reaches disk within a frame while an idle session
-    /// writes nothing.
-    fn checkpoint_all(&mut self) {
-        for rt in &mut self.sessions {
-            rt.app.checkpoint();
-        }
-    }
-
     /// One `getcwd` a frame, so a deleted directory is reported before it
     /// surfaces as an unrelated "no such file". The frame that flashes owes a
     /// paint, or an idle loop lets it expire unseen.
@@ -1404,6 +1389,7 @@ impl<'t> EventLoop<'t> {
         // Only an announcer for Lua, not a second authority. Diffing is the
         // sturdiest way to fire the autocmd however the model got changed.
         for rt in &mut self.sessions {
+            rt.app.refresh();
             rt.app.emit_model_change();
         }
 
@@ -1783,15 +1769,14 @@ impl<'t> EventLoop<'t> {
                     let _ = reply_tx.send(reply);
                 };
                 match open {
-                    // The tab's keeper deletes under the claim the tab holds.
+                    // Sealed first, so nothing its agent still says brings it back.
                     Some(i) => {
-                        let mut rt = self.remove_runtime(i);
+                        let rt = self.remove_runtime(i);
                         self.ctx
                             .lua_event_handle
                             .end_session(rt.id(), SessionEndReason::Delete);
                         rt.session.cancel_all();
-                        let claim = rt.app.state.claim.clone();
-                        rt.app.keeper.delete(claim, done);
+                        rt.app.saved.delete(done);
                         self.sessions[self.focused].session.take_leaving(rt.session);
                     }
                     None => {
@@ -1870,9 +1855,9 @@ impl<'t> EventLoop<'t> {
                 let _ = reply_tx.send(reply);
             }
             SessionRequest::SetTitle { id, title } => {
-                let title = normalize_title(&title);
-                let id = match parse_session_id(&id) {
-                    Ok(id) => id,
+                let title = stored_title(&title).map_err(str::to_owned);
+                let (id, title) = match parse_session_id(&id).and_then(|id| Ok((id, title?))) {
+                    Ok(named) => named,
                     Err(e) => {
                         let _ = reply_tx.send(Err(e));
                         return;
@@ -2008,8 +1993,7 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Without `prompt` or `focus` the session is only stored, and the reply
-    /// waits for the write. Otherwise it opens in a tab, which saves it on its
-    /// first checkpoint.
+    /// waits for the write. Otherwise it opens in a tab, whose host stores it.
     fn create_session(
         &mut self,
         transcript: Transcript,
@@ -2239,9 +2223,9 @@ impl<'t> EventLoop<'t> {
         {
             let idx = self.focused;
             let app = &mut self.sessions[idx].app;
-            let history = app.apply_loaded_session(open, model);
+            let claimed = app.apply_loaded_session(open, model);
             app.usage_slot.store(None);
-            self.sessions[idx].attach(history);
+            self.sessions[idx].attach(claimed);
         } else {
             let idx = self.push_runtime(self.ctx.spawn_runtime(open, model));
             self.set_focused(idx);
@@ -2482,10 +2466,7 @@ impl<'t> EventLoop<'t> {
             Action::AnswerAsk { ask, answer } => {
                 self.sessions[idx].session.queue.answer(ask, answer);
             }
-            Action::NewSession => {
-                let history = self.sessions[idx].app.state.session.messages().to_vec();
-                self.sessions[idx].attach(history);
-            }
+            Action::NewSession(claimed) => self.sessions[idx].attach(claimed),
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::ChangeModel(spec) => self.change_model(self.focused, spec, PickOrigin::Picker),
             Action::ReapplyModel => {
@@ -2773,27 +2754,32 @@ impl<'t> EventLoop<'t> {
             .end_sessions(self.sessions.iter().map(SessionTab::id), reason)
             .await;
         let session_end_ms = lap();
-        for rt in &self.sessions {
-            rt.app.sync_host_now();
+        for rt in &mut self.sessions {
+            rt.app.leave();
             rt.session.cancel_all();
         }
         let mut stopping = Vec::with_capacity(self.sessions.len());
         let mut mailboxes = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         for rt in self.sessions.drain(..) {
-            let SessionTab {
-                mut app, session, ..
-            } = rt;
-            app.checkpoint_now();
+            let SessionTab { app, session, .. } = rt;
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
-            stopping.push((app.state.session, app.state.claim, session.facts()));
+            stopping.push(app.saved.clone());
             mailboxes.push(session.mailbox().clone());
             agent_tasks.push(session.into_task());
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT).await;
         let join_agents_ms = lap();
+        // A session whose agent still runs is taken as it is. Whatever that says from
+        // here on has nowhere to go.
+        let tabs: Vec<OpenSession> = stopping
+            .into_iter()
+            .filter_map(|saved| saved.take())
+            .map(OpenSession::from)
+            .collect();
+        self.ctx.host.seal_sessions();
         // Ahead of the writer, which a delete that waited for a host just now
         // still goes to.
         self.stored_writes.close();
@@ -2805,28 +2791,12 @@ impl<'t> EventLoop<'t> {
         }
         let unsaved = match Arc::try_unwrap(self.ctx.storage_writer) {
             Ok(writer) => writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await,
-            Err(_) => {
-                warn!("storage writer has outstanding references, skipping graceful shutdown");
-                Vec::new()
+            Err(writer) => {
+                warn!("storage writer has outstanding references, flushing it instead");
+                let flushed = timeout(AGENT_SHUTDOWN_TIMEOUT, writer.flush()).await;
+                flushed.unwrap_or_else(|_| writer.owed())
             }
         };
-        // Each host wrote its session once more as its loop stopped, a
-        // cut-off note in it. A reload goes on from that copy, or its first
-        // write would drop what the host added. The writer is done with
-        // every copy by now, so none of them is cloned.
-        let tabs = stopping
-            .into_iter()
-            .map(|(session, claim, facts)| {
-                let session = facts
-                    .take_settled()
-                    .filter(|settled| settled.id == session.id)
-                    .unwrap_or(session);
-                OpenSession {
-                    session: Arc::unwrap_or_clone(session),
-                    claim,
-                }
-            })
-            .collect();
         let storage_drain_ms = lap();
         info!(
             session_end_ms,

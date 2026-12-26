@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maki_agent::SessionMailbox;
-use maki_agent::session::tool_use_ids;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
@@ -889,7 +888,6 @@ impl App {
         let named = (ToolCallId(call.to_owned()), part.map(str::to_owned));
         self.unforgotten.push(named);
         self.remove_chat_at(pos);
-        self.state.session_mut().remove_subagent(id, tool_use_ids);
         self.deleted_tasks.insert(id.to_owned());
         self.forget_ended_tasks();
         Ok(())
@@ -1711,15 +1709,6 @@ mod tests {
             .map(|task| (task.id.to_string(), task.status))
             .collect();
         assert_eq!(restored, vec![(OTHER_ID.to_owned(), TaskStatus::Done)]);
-        app.checkpoint();
-        let recorded: Vec<_> = app
-            .state
-            .session
-            .subagents()
-            .iter()
-            .map(|sa| sa.tool_use_id.clone())
-            .collect();
-        assert_eq!(recorded, vec![OTHER_ID.to_owned()], "and stays dropped");
     }
 
     /// The `task` tool closes the subagent session before it reports a failure,
@@ -1861,6 +1850,7 @@ mod tests {
         assert!(app.state.session.subagent_messages().contains_key(TASK_ID));
 
         app.remove_task(TASK_ID).unwrap();
+        finish_subagent(&mut app, TASK_ID, false);
         app.checkpoint();
 
         let listed: Vec<_> = app.task_states().map(|task| task.id.to_string()).collect();
@@ -1886,6 +1876,8 @@ mod tests {
         app.remove_task(TASK_ID).unwrap();
 
         late(&mut app);
+        close_subagent_transcript(&mut app, TASK_ID);
+        finish_subagent(&mut app, TASK_ID, true);
 
         assert_eq!(app.chats.len(), 1);
         assert!(app.state.session.subagents().is_empty());

@@ -18,7 +18,7 @@ pub use host::{
     AttachRequest, Attached, AttachedStack, AttachingHost, DEFAULT_RETAINED_EVENTS,
     ENDED_LOG_BYTES, HostParams, HostSettings, LocalHost, LocalInput, LocalPost, LocalSession,
     LocalWork, PluginUi, SessionFactory, SetupRequest, TrustAsk, TrustGate, UiEvents, UiHub,
-    WRITER_DRAIN, host_info, stored_message_id,
+    WRITER_DRAIN, host_info, stored_message_id, stored_title,
 };
 pub use lua::LuaHost;
 pub use runtime::background_after_input;

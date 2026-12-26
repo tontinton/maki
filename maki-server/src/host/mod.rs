@@ -58,8 +58,8 @@ use tokio::task;
 use tokio::time::sleep_until;
 
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
-pub use self::driver::WRITER_DRAIN;
 use self::driver::{Carried, Driver, Opening, PendingCost};
+pub use self::driver::{WRITER_DRAIN, stored_title};
 use self::lists::Lists;
 use self::log::{Ended, EndedLogs};
 use self::paths::{Found, Plans, named_plan};

@@ -2,16 +2,23 @@
 
 use std::collections::HashSet;
 use std::mem;
+use std::sync::Arc;
 
 use maki_protocol::{
-    DoneReason, MessageId, QueueItemId, RunCause, RunOutcome, RunRecord, SessionView,
+    DoneReason, MessageId, PlanFile, QueueItemId, QueuedWork, RunCause, RunOutcome, RunRecord,
+    SessionView,
 };
-use maki_server::testing::sessions::{Checked, Held, end_work, trace};
+use maki_server::persist::{Draft, GAP};
+use maki_server::testing::sessions::{Checked, Held, end_work, hosts_go_on, is_working, trace};
+use maki_storage::sessions::SessionMeta;
+use tokio::time::sleep;
 
-use super::shadow::{check_runs_once, compare};
+use super::overheard::ids_of;
+use super::process::End;
+use super::stored::{check_alone, check_kept};
 use super::world::{
-    A_WHILE, Fate, Left, MAX_ROUNDS, Prompt, Words, World, chat_words, message_words, open_run,
-    transcript_words,
+    A_TICK, A_WHILE, Fate, Left, MAX_ROUNDS, OWN_PROMPT, Prompt, Words, World, chat_words,
+    message_words, open_run, transcript_words,
 };
 use crate::AppSession;
 use crate::components::Status;
@@ -26,7 +33,7 @@ const NEVER_RESTS: &str = "it never comes to rest";
 const HOST_STILL_QUEUES: &str = "the host still has prompts queued";
 const HOST_STILL_RUNS: &str = "the host still has a run open";
 const OTHER_FOLD: &str = "the tab's fold has another transcript than its host";
-const OTHER_FILE: &str = "the session keeps another transcript";
+const OTHER_TRANSCRIPT: &str = "the session keeps another transcript than its clients saw";
 const OTHER_DRAFT: &str = "the host has another draft than the tab";
 const OTHER_PLAN: &str = "the host has another plan file than the tab";
 const NEVER_IDLE: &str = "the tab works for good";
@@ -40,8 +47,15 @@ const EMPTIED_ON_DISK: &str = "a session a rewind emptied is still on disk";
 const LEFT_NOT_AS_IT_ENDED: &str =
     "a session left has a file exactly when it ended with a transcript";
 const OUT_OF_ORDER: &str = "the rows are out of order";
-const LOST_DRAFT: &str = "a reload changed the draft";
-const ONE_FILE: &str = "of a session left, only one of the two writers has a file";
+const LOST_DRAFT: &str = "the draft changed";
+const LOOKED_AT: &str = "a session only looked at changed its file";
+const OLD_COPY: &str = "the tab shows an old copy of its session";
+const OUT_OF_TURN: &str = "the prompts wait in another order than they were typed";
+const SHORT_TOTAL: &str = "the tab shows another total than its session has";
+const NOT_RECORDED: &str = "the host stores nothing of the session";
+const OTHER_QUEUE: &str = "the session keeps another queue than its clients saw";
+const WROTE_LATE: &str = "a session of the last process was written since";
+const NOTHING_TO_SHOW: &str = "the tab lists a task that has nothing to show";
 
 macro_rules! check {
     ($holds:expr, $($why:tt)+) => {
@@ -67,28 +81,28 @@ fn message_ids(view: &SessionView) -> Vec<MessageId> {
     transcript.map(|told| told.id.clone()).collect()
 }
 
-/// Every one of `prompts` is in the transcript or in the queue, unless a summary stands
-/// for it.
-pub(super) fn check_kept(
-    saved: &AppSession,
-    prompts: &[String],
-    said: &HashSet<String>,
-) -> Checked {
-    let is_summed_up = saved.messages().iter().any(|it| it.compaction.is_some());
-    let transcript = saved.messages().iter().flat_map(message_words);
-    let queued = saved.meta.queued_messages.iter().cloned();
-    let words: Words = transcript.chain(queued).collect();
-    for text in prompts {
-        check!(
-            words.contains(text) || is_summed_up && said.contains(text),
-            "{text} is not in the session left: {words:?}"
-        );
-    }
+/// Whether the prompts of the user wait in the order he typed them.
+pub(super) fn is_in_turn(queued: &[String]) -> bool {
+    let own = queued
+        .iter()
+        .filter_map(|text| text.strip_prefix(OWN_PROMPT));
+    let typed: Vec<u32> = own.filter_map(|nth| nth.parse().ok()).collect();
+    typed.is_sorted()
+}
+
+pub(super) fn same_draft(before: &Draft, after: &Draft) -> Checked {
+    check!(before == after, "{LOST_DRAFT}: {before:?} is {after:?}");
     Ok(())
 }
 
-pub(super) fn same_draft(before: &str, after: &str) -> Checked {
-    check!(before == after, "{LOST_DRAFT}: {before:?} is {after:?}");
+fn check_plan(meta: &SessionMeta, plan: Option<&PlanFile>) -> Checked {
+    let path = plan.map(|plan| plan.path.to_string_lossy().into_owned());
+    let is_shown = plan.is_some_and(|plan| plan.shown);
+    check!(
+        meta.plan_path == path && meta.plan_written == is_shown,
+        "the session keeps the plan {:?}, not {plan:?}",
+        meta.plan_path
+    );
     Ok(())
 }
 
@@ -159,6 +173,8 @@ impl World {
     /// Lets everything end: the model answers, and all work is done.
     pub(super) async fn settle(&mut self) -> Checked {
         self.disk.unblock();
+        hosts_go_on();
+        self.censor.decide();
         let mut rested = 0;
         let mut wound_up = false;
         for _ in 0..MAX_ROUNDS {
@@ -189,10 +205,6 @@ impl World {
         check!(open_run(&view).is_none(), "{HOST_STILL_RUNS}");
         let ids = message_ids(&view);
         check!(ids == message_ids(app.told()), "{OTHER_FOLD}");
-        let saved = app.state.session.messages().iter();
-        let saved: Vec<_> = saved.filter_map(|it| it.message_id.clone()).collect();
-        let told: Vec<_> = ids.into_iter().map(|id| id.0).collect();
-        check!(saved == told, "{OTHER_FILE}: {saved:?}, not {told:?}");
 
         check!(
             matches!(app.status, Status::Idle | Status::Error { .. }),
@@ -203,10 +215,10 @@ impl World {
         check!(app.queue.panel_len() == 0, "{PANEL_NOT_EMPTY}");
         let kept = app.kept();
         check!(
-            self.is_tabs_draft(&view.draft, &kept.draft),
+            self.is_tabs_draft(&view.draft, &kept.draft.text),
             "{OTHER_DRAFT}: {:?}, not {:?}",
             view.draft,
-            kept.draft
+            kept.draft.text
         );
         check!(view.plan_file == kept.plan, "{OTHER_PLAN}");
         check!(!self.undrained, "{NEVER_DRAINED}");
@@ -244,9 +256,86 @@ impl World {
             self.check_left(left).await?;
         }
         self.check_emptied(&view).await?;
-        self.compare()?;
-        self.check_files().await?;
-        self.check_archives()
+        self.check_stored()?;
+        sleep(GAP + A_TICK).await;
+        self.disk.writer.flush().await;
+        self.tab.app.refresh();
+        let stored = Arc::clone(&self.tab.app.state.session);
+        self.check_on_disk(&stored)?;
+        self.check_held(&stored)
+    }
+
+    /// What must hold of the document the host stores once nothing moves. The tab shows
+    /// that document.
+    pub(super) fn check_stored(&mut self) -> Checked {
+        let app = &self.tab.app;
+        let stored = app.saved.session().ok_or(NOT_RECORDED)?;
+        let is_forgetting = app.tracked().contains(&"unforgotten");
+        let waits = is_forgetting || self.overheard.is_rewinding(stored.id);
+        if self.is_deaf && is_working() && waits {
+            // Work that ignores its stop holds up the cut and the end of its task, and until
+            // then the document stays as it was.
+            return Ok(());
+        }
+        check!(
+            app.state.session.revision() == stored.revision(),
+            "{OLD_COPY}"
+        );
+        check!(
+            app.state.token_usage == stored.token_usage,
+            "{SHORT_TOTAL}: {:?}, not {:?}",
+            app.state.token_usage,
+            stored.token_usage
+        );
+        let told = message_ids(app.told());
+        let told: Vec<_> = told.into_iter().map(|id| id.0).collect();
+        let ids = ids_of(stored.messages());
+        check!(ids == told, "{OTHER_TRANSCRIPT}: {ids:?}, not {told:?}");
+        let queue = app.told().queue.iter().filter_map(|item| match &item.work {
+            QueuedWork::Prompt { input, .. } => Some(&input.text),
+            _ => None,
+        });
+        let queue: Vec<_> = queue.filter(|text| !text.is_empty()).collect();
+        let meta = &stored.meta;
+        let queued: Vec<_> = meta.queued_messages.iter().collect();
+        check!(queued == queue, "{OTHER_QUEUE}: {queued:?}, not {queue:?}");
+
+        self.overheard.check(&stored)?;
+        check_alone(&stored)?;
+        let refused = self.censor.dropped();
+        check_kept(&stored, &self.unsaid_so_far(), &refused, &self.said)?;
+        self.wanted.check(&stored)?;
+        let kept = app.kept();
+        self.check_draft(meta, &kept.draft.text)?;
+        check_plan(meta, kept.plan.as_ref())?;
+        self.rested = self.overheard.moments(stored.id);
+        Ok(())
+    }
+
+    fn check_draft(&self, meta: &SessionMeta, of_tab: &str) -> Checked {
+        let draft = meta.input_draft.as_deref().unwrap_or_default();
+        check!(
+            self.is_tabs_draft(draft, of_tab),
+            "{OTHER_DRAFT}: {draft:?}, not {of_tab:?}"
+        );
+        Ok(())
+    }
+
+    fn check_held(&self, stored: &AppSession) -> Checked {
+        if stored.messages().is_empty() {
+            return Ok(());
+        }
+        Held::of(stored, &self.disk.storage)?.check(&self.overheard.held(stored.id))
+    }
+
+    /// A restore opens no task whose transcript no process ever got.
+    pub(super) fn check_restored(&self) -> Checked {
+        let app = &self.tab.app;
+        let transcripts = app.state.session.subagent_messages();
+        let mut tasks = app.task_states();
+        let empty = tasks.find(|task| !transcripts.contains_key(&**task.id));
+        check!(empty.is_none(), "{NOTHING_TO_SHOW}");
+        Ok(())
     }
 
     /// A session a rewind emptied leaves disk, whoever asked for it.
@@ -263,56 +352,96 @@ impl World {
         Ok(())
     }
 
-    /// `/new` leaves every prompt in the file of the session it was for, and both
-    /// writers keep the same of it.
+    /// `/new` leaves every prompt in the file of the session it was for.
     pub(super) async fn check_left(&mut self, mut left: Left) -> Checked {
-        self.disk.flush().await;
-        if let Some((mut phone, plan)) = left.heard.take() {
-            let view = phone.look().await;
-            check!(
-                self.is_tabs_draft(&view.draft, ""),
-                "{OTHER_DRAFT}: {:?} in a session left",
-                view.draft
-            );
-            check!(view.plan_file == plan, "{OTHER_PLAN} in a session left");
+        self.check_end_on_disk(&mut left, End::InTime).await
+    }
+
+    /// Nobody writes what a process let go of but the one that takes it over.
+    pub(super) fn check_sealed(&self, left: &Left) -> Checked {
+        let is_as_sealed = left.sealed == Some(self.disk.file(left.id));
+        check!(is_as_sealed, "{WROTE_LATE}");
+        Ok(())
+    }
+
+    pub(super) async fn check_end_on_disk(&mut self, left: &mut Left, end: End) -> Checked {
+        self.disk.writer.flush().await;
+        if left.sealed.is_some() {
+            return self.check_sealed(left);
         }
-        let saved = AppSession::load(left.id, &self.disk.storage);
+        let is_as_opened = left.opened.is_some() && left.opened == self.disk.file(left.id);
+        if left.is_untouched && left.opened.is_some() {
+            check!(is_as_opened, "{LOOKED_AT}");
+            return Ok(());
+        }
+        let stored = AppSession::load(left.id, &self.disk.storage);
         let is_empty = left.history.load().messages.is_empty();
-        check!(saved.is_err() == is_empty, "{LEFT_NOT_AS_IT_ENDED}");
-        let Ok(saved) = saved else {
-            check!(self.disk.recorded(left.id).is_none(), "{ONE_FILE}");
+        check!(
+            stored.is_err() == is_empty || end == End::Hung,
+            "{LEFT_NOT_AS_IT_ENDED}"
+        );
+        let Ok(stored) = stored else {
             return Ok(());
         };
-        check_kept(&saved, &left.prompts, &left.said)?;
-        let host = self.recorded(left.id)?;
-        let accepted = self.accepted_left(left.id, left.kept_queued);
-        compare(&saved, &host, &accepted)
-            .and_then(|()| self.check_host_file(&host, left.untouched.as_ref()))
-            .and_then(|()| self.check_host(&host))
-            .and_then(|()| check_runs_once(&saved))
+        if is_as_opened && !self.overheard.is_changed(left.id) {
+            // Nothing that was done to it came to anything.
+            return self.check_wanted(left, &stored, end);
+        }
+        if let Some(mut phone) = left.heard.take() {
+            let view = phone.look().await;
+            let told = message_ids(view).into_iter().map(|id| id.0);
+            let (ids, told) = (ids_of(stored.messages()), told.collect::<Vec<_>>());
+            check!(ids == told, "{OTHER_TRANSCRIPT}: {ids:?}, not {told:?}");
+        }
+        self.check_end(left, &stored, end)
+            .and_then(|()| match end {
+                End::InTime => self.check_held(&stored),
+                End::Hung => Ok(()),
+            })
             .map_err(|why| format!("in a session left: {why}"))
     }
 
-    /// The recorder has all the tab does between file and archive. It can have more: a
-    /// frame can hide from the tab what came and was cut within it (D12).
-    fn check_archives(&self) -> Checked {
-        let id = self.tab.app.state.session.id;
-        let held = |dir| {
-            let stored = AppSession::read_only(id, dir).ok();
-            stored.map(|stored| Held::of(&stored, dir)).transpose()
-        };
-        let Some(mut tab) = held(&self.disk.storage)? else {
-            return Ok(());
-        };
-        // A task with nothing to show is in the tab's alone, see D2.
-        tab.subagents.retain(|id| tab.transcripts.contains(id));
-        for held in tab.state() {
-            held.retain(|id| !self.overheard.may_lack(id));
+    /// A session the tab let go of `stored` all of it, and what the user said last.
+    pub(super) fn check_end(&mut self, left: &Left, stored: &AppSession, end: End) -> Checked {
+        check_alone(stored)?;
+        self.check_wanted(left, stored, end)?;
+        check_plan(&stored.meta, left.plan.as_ref())?;
+        if end == End::Hung {
+            let agent = &left.history.load().messages;
+            return self.overheard.check_hung(stored, left.rested, agent);
         }
-        tab.messages.retain(|id| !self.overheard.may_lack(id));
-        let host = held(self.disk.shadow.storage())?.unwrap_or_default();
-        host.check(&tab)
-            .map_err(|why| format!("on the recorder's disk {why}"))
+        let untold = self.script.billed(left.id);
+        self.overheard.check_ended(stored, untold)
+    }
+
+    /// Whatever its host got to.
+    fn check_wanted(&self, left: &Left, stored: &AppSession, end: End) -> Checked {
+        let meta = &stored.meta;
+        let censored = self.censor.dropped();
+        check_kept(stored, &left.prompts, &censored, &left.said)?;
+        let mut queued = meta.queued_messages.iter();
+        // A hung host heard of no drop.
+        let is_back = |text: &String| {
+            left.taken_back.contains(text) || end == End::InTime && censored.contains(text)
+        };
+        let back = queued.find(|text| is_back(text));
+        check!(
+            back.is_none(),
+            "{back:?} would run, and the user took it back"
+        );
+        let queued = &meta.queued_messages;
+        check!(
+            left.is_reordered || is_in_turn(queued),
+            "{OUT_OF_TURN}: {queued:?}"
+        );
+        left.wanted.check(stored)?;
+        let draft = meta.input_draft.as_deref().unwrap_or_default();
+        check!(
+            draft == left.draft,
+            "{LOST_DRAFT}: {:?} is {draft:?}",
+            left.draft
+        );
+        Ok(())
     }
 
     /// A cancel hits only what the user saw, or another client named.
@@ -370,9 +499,11 @@ impl World {
             "{OUT_OF_ORDER}: {seen}"
         );
         let void: HashSet<String> = self.script.voided();
+        // One dropped as it went out again keeps its bubble.
+        let censored = self.censor.dropped();
         for word in shown.iter().filter(|word| !told.contains(word)) {
             check!(
-                self.compacted || !self.committed.contains(word),
+                self.compacted || censored.contains(word) || !self.committed.contains(word),
                 "{word} still shows after a rewind: {seen}"
             );
             check!(

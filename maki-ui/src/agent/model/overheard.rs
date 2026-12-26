@@ -1,349 +1,502 @@
-//! What the agents of the tab's sessions said, by the envelopes the tab's stream has. It
-//! tells which transcripts a session had, and what of it the tab cannot store as its
-//! host does, see [`Accepted`].
+//! What the agents of the tab's sessions said, by the envelopes the tab's stream has. So
+//! the world knows by itself what a session must have in its file and what not.
 
 use std::collections::{HashMap, HashSet};
 use std::slice;
 
-use maki_agent::{AgentEvent, Envelope, RunOrigin, SessionMailbox};
-use maki_protocol::{SessionView, ToolCallId};
-use maki_providers::Message;
+use maki_agent::session::tool_use_ids;
+use maki_agent::{AgentEvent, Envelope, SubagentInfo};
+use maki_providers::{Message, TokenUsage};
+use maki_server::testing::sessions::{Checked, Held, ensure, handed, settles};
 use maki_storage::id::MakiId;
+use maki_storage::sessions::{StoredSubagent, StoredTokenUsage};
+use serde_json::{Value, to_value};
 
-use super::shadow::Accepted;
-use super::world::{Words, message_words, words_of};
+use super::world::{Words, message_words};
 use crate::AppSession;
-use crate::app::App;
-
-const NO_BILL: &str = "every session gets a bill as the tab takes it";
 
 pub(super) type Ids = Vec<String>;
+
+/// By model. No two turns have as many input tokens, so a sum tells what is in it.
+type Spent = HashMap<String, StoredTokenUsage>;
 
 pub(super) fn ids_of(messages: &[Message]) -> Ids {
     let ids = messages.iter().filter_map(|it| it.message_id.clone());
     ids.collect()
 }
 
+struct Task {
+    name: String,
+    under: Option<String>,
+    is_over: bool,
+}
+
+/// A session since the tab took it.
 #[derive(Default)]
-pub(super) struct Overheard {
-    /// All of it so far but what is of one session alone.
-    may: Accepted,
-    /// The sessions of this process, each by the first run it has.
-    sessions: Vec<(u64, MakiId)>,
-    /// Every transcript a session had since the tab took it.
-    transcripts: HashMap<MakiId, Vec<Ids>>,
-    /// The runs through this one the user cut, by the number the tab gives them.
-    cut_through: Option<u64>,
-    /// What each run that started was about.
-    pub(super) started: HashSet<String>,
-    /// What each session spent by model, before the tab took it and since.
-    bills: HashMap<MakiId, AppSession>,
-    /// The sessions the tab left at work, which spent more than it heard of.
-    spent_apart: HashSet<MakiId>,
-    /// Every task that spoke, and those that ended.
-    tasks: HashSet<String>,
-    over: HashSet<String>,
-    /// A client asked for a rewind that has yet to cut. What a run says until then is in no
-    /// archive, see decision 36.
-    is_rewinding: bool,
-    /// The transcript lost turns to a rewind last, and not to a compaction.
-    is_rewound: bool,
+struct Story {
+    /// Every transcript it had, the first one as it opened.
+    transcripts: Vec<Ids>,
+    /// What it had spent as it opened and after each turn.
+    spent: Vec<Spent>,
+    /// What each call answered first. One that moved keeps its receipt.
+    outputs: HashMap<String, Value>,
+    tasks: HashMap<String, Task>,
+    /// What its file and its archive must have between them.
+    held: Held,
+    /// Every call and task it had or heard of. It has no others.
+    known: HashSet<String>,
     /// The words of each message, and the task or the call each call ran under.
     words: HashMap<String, Words>,
     owners: HashMap<String, String>,
-    /// All a rewind to nothing took, file and archive too: the messages, what they said,
-    /// the calls and the tasks.
-    erased: HashSet<String>,
-    /// What a cut call said since and what a deleted task did, which the host drops.
-    dropped: HashSet<String>,
+    /// The rewinds a client asked for that have yet to cut. What a run says until then is in
+    /// no archive, see decision 36.
+    rewinds: usize,
+    /// It said its last word. What a call it moved says since reaches nobody but the tab.
+    is_closed: bool,
+    /// The turns it told of since. The ledger may still have had them as the host closed it.
+    late: Vec<TokenUsage>,
 }
 
-/// What the event leaves in a session file besides the transcript, by the calls.
-fn kept_of(envelope: &Envelope) -> Ids {
-    let owner = envelope.subagent.iter();
-    let owner = owner.map(|info| info.parent_tool_use_id.clone());
-    let said = match &envelope.event {
-        AgentEvent::ToolDone(done) => Some(done.id.clone()),
-        AgentEvent::SubagentHistory { tool_use_id, .. } => Some(tool_use_id.clone()),
-        _ => None,
-    };
-    owner.chain(said).collect()
+/// What is never in a session again.
+#[derive(Default)]
+struct Gone {
+    /// The calls and the tasks a rewind cut, with all that ran under those, and the calls
+    /// of a deleted task.
+    cut: HashSet<String>,
+    /// The tasks the user deleted. The call that opened one stays in the chat.
+    deleted: HashSet<String>,
 }
 
-/// Whether the tab heard that the task or the call `id` is over.
-fn has_heard_end(view: &SessionView, id: &str) -> bool {
-    let mut tasks = view.subagents.values();
-    let call = view.root.calls.get(&ToolCallId(id.to_owned()));
-    call.is_some_and(|state| state.call.ended_at.is_some())
-        || tasks.any(|it| it.origin.parent_tool_call.0 == id && it.ended.is_some())
-}
+impl Gone {
+    fn has_task(&self, id: &str) -> bool {
+        self.cut.contains(id) || self.deleted.contains(id)
+    }
 
-/// Adds the tasks and the calls that ran under `calls`.
-fn add_what_ran_under(calls: &mut HashSet<String>, owners: &HashMap<String, String>) {
-    let mut before = 0;
-    while calls.len() > before {
-        before = calls.len();
-        let under = owners.iter().filter(|(_, owner)| calls.contains(*owner));
-        let under: Ids = under.map(|(id, _)| id.clone()).collect();
-        calls.extend(under);
+    /// Nothing of it came back.
+    fn check(&self, stored: &AppSession) -> Checked {
+        let calls = stored.tool_outputs().keys();
+        let calls = calls.chain(&stored.meta.pending_background);
+        let answers = stored.messages().iter().filter_map(settles);
+        let calls = calls.chain(answers).filter(|id| self.cut.contains(*id));
+        let tasks = tasks_in(stored).filter(|id| self.has_task(id));
+        let back: Vec<_> = calls.chain(tasks).collect();
+        ensure(back.is_empty(), || {
+            format!("{back:?} was cut or deleted, and is back")
+        })
     }
 }
 
-impl Overheard {
-    /// The tab goes on with `session`, whose first run is `runs_from`. The recorder has
-    /// it as `host`, and its file as `stored`.
-    pub(super) fn took(
-        &mut self,
-        runs_from: u64,
-        session: &AppSession,
-        host: Option<&AppSession>,
-        stored: Option<&AppSession>,
-    ) {
-        self.sessions.push((runs_from, session.id));
-        self.note_words(session.messages());
-        let ids = ids_of(session.messages());
-        if let Some(stored) = stored {
-            // What only the open put there is in no file yet, and an archive has a file as
-            // it was found (D11).
-            let stored = ids_of(stored.messages());
-            let repaired = ids.iter().filter(|id| !stored.contains(id));
-            self.erased.extend(repaired.cloned());
+/// All that a document keeps by calls and tasks.
+fn kept_in(session: &AppSession) -> impl Iterator<Item = &String> {
+    tasks_in(session).chain(session.tool_outputs().keys())
+}
+
+fn tasks_in(session: &AppSession) -> impl Iterator<Item = &String> {
+    let listed = session.subagents().iter().map(|listed| &listed.tool_use_id);
+    listed.chain(session.subagent_messages().keys())
+}
+
+#[derive(Default)]
+pub(super) struct Overheard {
+    /// The sessions of this process, each by the first run it has. `None` once another host
+    /// took one over.
+    sessions: Vec<(u64, Option<MakiId>)>,
+    stories: HashMap<MakiId, Story>,
+    gone: Gone,
+    /// The turns somebody told of or that are in a file already.
+    billed: HashSet<u64>,
+}
+
+impl Story {
+    /// Adds the tasks and the calls that ran under `calls`.
+    fn add_what_ran_under(&self, calls: &mut HashSet<String>) {
+        let mut before = 0;
+        while calls.len() > before {
+            before = calls.len();
+            let under = self.owners.iter();
+            let under = under.filter(|(_, owner)| calls.contains(*owner));
+            let under: Ids = under.map(|(id, _)| id.clone()).collect();
+            calls.extend(under);
         }
-        if let Some(host) = host {
-            let listed = host.subagents().iter().map(|listed| &listed.tool_use_id);
-            let unfinished = listed.filter(|id| !host.subagent_messages().contains_key(*id));
-            let unfinished: HashSet<String> = unfinished.cloned().collect();
-            let made = self.made_by(&unfinished);
-            self.may.cut.extend(made);
-            self.may.unfinished.extend(unfinished);
-        }
-        self.transcripts.insert(session.id, vec![ids]);
-        let mut bill = AppSession::new(&session.model, &session.cwd);
-        let spent = host.unwrap_or(session).usage_by_spec();
-        bill.usage_by_spec_mut().clone_from(spent);
-        self.bills.insert(session.id, bill);
-    }
-
-    /// Another process numbers its runs anew.
-    pub(super) fn start_over(&mut self) {
-        self.cut_through = None;
-        self.sessions.clear();
-        self.transcripts.clear();
-    }
-
-    /// Every transcript `session` had since the tab took it, the first one as it opened.
-    pub(super) fn transcripts(&self, session: MakiId) -> &[Ids] {
-        &self.transcripts[&session]
-    }
-
-    /// A session without a message to its name, only with what `session` spent by model.
-    pub(super) fn bill(&self, session: MakiId) -> &AppSession {
-        &self.bills[&session]
-    }
-
-    pub(super) fn accepted(&self, session: MakiId) -> Accepted {
-        Accepted {
-            is_left: self.spent_apart.contains(&session),
-            ..self.may.clone()
-        }
-    }
-
-    /// Whether neither the file of the recorder nor its archive has to have `id`.
-    pub(super) fn may_lack(&self, id: &str) -> bool {
-        self.erased.contains(id) || self.dropped.contains(id)
-    }
-
-    pub(super) fn rewind_asked(&mut self) {
-        self.is_rewinding = true;
-    }
-
-    /// The tab left its session, or hears of a run the user cut, and draws nothing more of
-    /// it.
-    pub(super) fn leaves(&mut self, view: &SessionView) {
-        self.miss_undrawn(view);
-    }
-
-    /// `session` had something still to come as the tab left.
-    pub(super) fn left_at_work(&mut self, session: MakiId) {
-        self.spent_apart.insert(session);
-    }
-
-    /// The user cut the runs through this one, or asked for a rewind.
-    pub(super) fn cut(&mut self, through: u64, view: &SessionView) {
-        self.cut_through = self.cut_through.max(Some(through));
-        self.miss_undrawn(view);
-    }
-
-    /// The tab is about to take over a transcript that lost turns. If a prompt landed
-    /// since a rewind took them, that looks like a compaction to the tab, which takes what
-    /// a plugin finished beside the chat.
-    pub(super) fn lose_turns(&mut self, view: &SessionView) {
-        self.miss_undrawn(view);
-        if self.is_rewound {
-            let mut over = self.over.clone();
-            add_what_ran_under(&mut over, &self.owners);
-            self.may.unfollowed.extend(over);
-        }
-    }
-
-    /// The tab lets go of what it has not drawn yet of the tasks: of a run that is cut, or
-    /// since the transcript lost turns and nothing the tab knows names them.
-    fn miss_undrawn(&mut self, view: &SessionView) {
-        let tasks = view.subagents.values();
-        let tasks = tasks.map(|it| &it.origin.parent_tool_call.0);
-        let threads = view.children.values();
-        let calls = threads.flat_map(|thread| thread.calls.keys().map(|call| &call.0));
-        let drawn: HashSet<&String> = tasks.chain(calls).collect();
-        let known = self.tasks.iter().chain(self.owners.keys());
-        let undrawn = known.filter(|id| !drawn.contains(id));
-        self.may.unfollowed.extend(undrawn.cloned());
-    }
-
-    /// The calls of `tasks`, and all that ran under those.
-    fn made_by(&self, tasks: &HashSet<String>) -> HashSet<String> {
-        let mut made = tasks.clone();
-        add_what_ran_under(&mut made, &self.owners);
-        &made - tasks
-    }
-
-    /// The user deleted `task`. The host drops it once it heard its transcript.
-    pub(super) fn deleted(&mut self, task: &str) {
-        let made = self.made_by(&HashSet::from([task.to_owned()]));
-        self.dropped.insert(task.to_owned());
-        self.dropped.extend(made.iter().cloned());
-        self.may.cut.extend(made);
-    }
-
-    /// One event of an agent. `is_missed` if the tab does not store what it leaves.
-    /// `is_of_tab` unless it is of a session the tab left. `tab` is as it was until then.
-    pub(super) fn note(
-        &mut self,
-        envelope: &Envelope,
-        tab: &App,
-        is_of_tab: bool,
-        is_missed: bool,
-    ) {
-        let mut newest_first = self.sessions.iter().rev();
-        let session = newest_first.find(|(from, _)| *from <= envelope.run_id);
-        let Some((_, session)) = session.copied() else {
-            return;
-        };
-        if !is_of_tab {
-            self.left_at_work(session);
-        }
-        if let AgentEvent::TurnComplete(turn) = &envelope.event {
-            let cost = (turn.cost, turn.subsidised_list_cost);
-            let billed = turn.usage.billed_with_subsidised_list_cost(cost.0, cost.1);
-            let bill = self.bills.get_mut(&session);
-            bill.expect(NO_BILL)
-                .add_model_usage(&turn.model, &turn.provider, billed);
-        }
-        let kept = kept_of(envelope);
-        if !is_of_tab || is_missed || Some(envelope.run_id) <= self.cut_through {
-            self.may.unfollowed.extend(kept.iter().cloned());
-        }
-        if let Some(info) = &envelope.subagent {
-            let task = &info.parent_tool_use_id;
-            self.tasks.insert(task.clone());
-            let made = kept.iter().filter(|id| *id != task);
-            self.owners
-                .extend(made.map(|id| (id.clone(), task.clone())));
-            let under = info.parent_call.clone();
-            self.owners.extend(under.map(|call| (task.clone(), call)));
-        }
-        if kept.iter().any(|id| self.may.cut.contains(id)) {
-            self.dropped.extend(kept);
-        }
-        if let AgentEvent::MovedCallEnded { id, .. }
-        | AgentEvent::SubagentHistory {
-            tool_use_id: id, ..
-        } = &envelope.event
-        {
-            self.over.insert(id.clone());
-        }
-        if envelope.subagent.is_none() {
-            self.note_transcript(session, &envelope.event, tab);
-        }
-    }
-
-    fn note_transcript(&mut self, session: MakiId, event: &AgentEvent, tab: &App) {
-        let told = self.transcripts.get(&session).and_then(|told| told.last());
-        let mut now = told.cloned().unwrap_or_default();
-        match event {
-            AgentEvent::HistoryAppended { message } => {
-                self.note_words(slice::from_ref(message));
-                if self.is_rewinding {
-                    self.dropped.extend(message.message_id.clone());
-                }
-                now.extend(message.message_id.clone());
-            }
-            AgentEvent::HistoryReplaced { messages } => {
-                self.note_words(messages);
-                self.is_rewound = false;
-                let held = ids_of(tab.state.session.messages());
-                let unseen = now.iter().filter(|id| !held.contains(id));
-                let unseen = unseen.filter_map(|id| self.words.get(id)).flatten();
-                self.may.ended_first.extend(unseen.cloned());
-                now = ids_of(messages);
-                let Accepted {
-                    summed_up,
-                    ended_first,
-                    ..
-                } = &mut self.may;
-                summed_up.extend(self.tasks.iter().cloned());
-                let unheard = self.over.iter().filter(|id| !has_heard_end(tab.told(), id));
-                ended_first.extend(unheard.cloned());
-                add_what_ran_under(ended_first, &self.owners);
-            }
-            AgentEvent::HistoryCut { keep_through, .. } => {
-                self.is_rewound = true;
-                self.is_rewinding = false;
-                let last = keep_through.as_ref();
-                let kept = last.and_then(|last| now.iter().position(|id| id == last));
-                let gone = now.split_off(kept.map_or(0, |at| at + 1));
-                let cut = &mut self.may.cut;
-                let words = gone.iter().filter_map(|id| self.words.get(id));
-                cut.extend(words.flatten().cloned());
-                if now.is_empty() {
-                    let ever: HashSet<&String> =
-                        self.transcripts[&session].iter().flatten().collect();
-                    let words = ever.iter().filter_map(|id| self.words.get(*id));
-                    let mut gone: HashSet<String> = words.flatten().cloned().collect();
-                    // A call of the process before can be known by its receipt alone.
-                    let mailbox = tab.mailbox.iter().filter(|it| it.session_id() == session);
-                    gone.extend(mailbox.flat_map(SessionMailbox::unsettled));
-                    add_what_ran_under(&mut gone, &self.owners);
-                    cut.extend(gone.iter().cloned());
-                    self.erased.extend(gone);
-                    self.erased.extend(ever.into_iter().cloned());
-                }
-                add_what_ran_under(cut, &self.owners);
-            }
-            AgentEvent::RunStarted {
-                origin: RunOrigin::Prompt { text, .. },
-            } => {
-                self.started.extend(words_of(text));
-                return;
-            }
-            AgentEvent::RewindMissed => {
-                self.is_rewinding = false;
-                return;
-            }
-            _ => return,
-        }
-        if !matches!(event, AgentEvent::HistoryAppended { .. }) {
-            // The tab prunes, and nothing leads it to the calls of a task whose transcript
-            // it dropped, even if the call that opened the task stays.
-            add_what_ran_under(&mut self.may.unfollowed, &self.owners);
-        }
-        self.transcripts.entry(session).or_default().push(now);
     }
 
     fn note_words(&mut self, messages: &[Message]) {
         for message in messages {
             let id = message.message_id.clone();
-            let words = message_words(message);
-            self.words.extend(id.map(|id| (id, words)));
+            self.words.extend(id.map(|id| (id, message_words(message))));
         }
+    }
+
+    /// The event leaves something in the file besides the transcript, unless it is of what
+    /// is `gone`.
+    fn note_work(&mut self, envelope: &Envelope, gone: &mut Gone) {
+        let owner = envelope.subagent.as_ref();
+        if let Some(info) = owner {
+            self.note_task(info, gone);
+        }
+        match &envelope.event {
+            AgentEvent::ToolDone(done) => {
+                self.known.insert(done.id.clone());
+                if let Some(info) = owner {
+                    let task = info.parent_tool_use_id.clone();
+                    self.owners.insert(done.id.clone(), task.clone());
+                    if gone.has_task(&task) {
+                        gone.cut.insert(done.id.clone());
+                    }
+                }
+                if !gone.cut.contains(&done.id) {
+                    self.held.outputs.insert(done.id.clone());
+                    let output = to_value(&done.output).unwrap_or_default();
+                    self.outputs.entry(done.id.clone()).or_insert(output);
+                }
+            }
+            AgentEvent::SubagentHistory { tool_use_id, .. } if !gone.has_task(tool_use_id) => {
+                self.held.transcripts.insert(tool_use_id.clone());
+                if let Some(task) = self.tasks.get_mut(tool_use_id) {
+                    task.is_over = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn note_task(&mut self, info: &SubagentInfo, gone: &mut Gone) {
+        let id = &info.parent_tool_use_id;
+        self.known.insert(id.clone());
+        let owner = info.parent_call.clone();
+        self.owners.extend(owner.map(|call| (id.clone(), call)));
+        if self
+            .owners
+            .get(id)
+            .is_some_and(|call| gone.cut.contains(call))
+        {
+            gone.cut.insert(id.clone());
+        }
+        if !gone.has_task(id) {
+            self.held.subagents.insert(id.clone());
+            self.tasks.entry(id.clone()).or_insert_with(|| Task {
+                name: info.name.clone(),
+                under: info.parent_call.clone(),
+                is_over: false,
+            });
+        }
+    }
+
+    fn note_transcript(&mut self, event: &AgentEvent, gone: &mut Gone) {
+        let mut now = self.transcripts.last().cloned().unwrap_or_default();
+        match event {
+            AgentEvent::HistoryAppended { message } => {
+                self.note_words(slice::from_ref(message));
+                now.extend(message.message_id.clone());
+            }
+            AgentEvent::HistoryReplaced { messages } => {
+                self.note_words(messages);
+                now = ids_of(messages);
+            }
+            AgentEvent::HistoryCut { keep_through, .. } => {
+                self.rewinds = self.rewinds.saturating_sub(1);
+                let last = keep_through.as_ref();
+                let kept = last.and_then(|last| now.iter().position(|id| id == last));
+                let cut = now.split_off(kept.map_or(0, |at| at + 1));
+                let words = cut.iter().filter_map(|id| self.words.get(id));
+                let mut calls: HashSet<String> = words.flatten().cloned().collect();
+                if now.is_empty() {
+                    // No summary is left that knew of a call.
+                    calls.extend(self.words.values().flatten().cloned());
+                }
+                self.add_what_ran_under(&mut calls);
+                self.tasks.retain(|id, _| !calls.contains(id));
+                if now.is_empty() {
+                    self.held = self.beside_the_chat();
+                }
+                gone.cut.extend(calls);
+            }
+            AgentEvent::RewindMissed => {
+                self.rewinds = self.rewinds.saturating_sub(1);
+                return;
+            }
+            _ => return,
+        }
+        if self.rewinds == 0 {
+            self.held.messages.extend(now.iter().cloned());
+        }
+        self.transcripts.push(now);
+    }
+
+    /// What is left once a rewind took the file and its archive: the sessions plugins opened
+    /// in this process. Only the file had those of an earlier one.
+    fn beside_the_chat(&self) -> Held {
+        let over = self.tasks.iter().filter(|(_, task)| task.is_over);
+        let is_of_a_task = |call: &&String| {
+            let owner = self.owners.get(*call);
+            owner.is_some_and(|owner| self.tasks.contains_key(owner))
+        };
+        Held {
+            messages: HashSet::new(),
+            outputs: self.outputs.keys().filter(is_of_a_task).cloned().collect(),
+            transcripts: over.map(|(id, _)| id.clone()).collect(),
+            subagents: self.tasks.keys().cloned().collect(),
+        }
+    }
+
+    /// The document has what the session said, and all that hangs off its calls.
+    fn check(&self, stored: &AppSession, gone: &Gone) -> Checked {
+        let (ids, told) = (ids_of(stored.messages()), self.transcripts.last());
+        ensure(Some(&ids) == told, || {
+            format!("the document has the messages {ids:?}, and the agent said {told:?}")
+        })?;
+        let named: HashSet<String> = stored.messages().iter().flat_map(tool_use_ids).collect();
+        for call in &named {
+            let Some(output) = self.outputs.get(call) else {
+                continue;
+            };
+            let kept = stored.tool_outputs().get(call).map(to_value);
+            let is_kept = kept.is_some_and(|kept| kept.is_ok_and(|kept| kept == *output));
+            ensure(is_kept, || format!("the output of {call} is not stored"))?;
+        }
+        for (id, task) in &self.tasks {
+            let mut listed = stored.subagents().iter();
+            let listed = listed.find(|listed| listed.tool_use_id == *id);
+            let is_named = named.contains(task.under.as_ref().unwrap_or(id));
+            ensure(listed.is_some() || !is_named, || {
+                format!("the task {id} is not listed")
+            })?;
+            if let Some(listed) = listed {
+                task.check(listed, stored)?;
+            }
+        }
+        let foreign = kept_in(stored).find(|id| !self.known.contains(*id));
+        ensure(foreign.is_none(), || {
+            format!("{foreign:?} is of another session")
+        })?;
+        gone.check(stored)
+    }
+}
+
+impl Task {
+    fn check(&self, listed: &StoredSubagent, stored: &AppSession) -> Checked {
+        let id = &listed.tool_use_id;
+        let is_told = listed.name == self.name && listed.parent_call == self.under;
+        ensure(is_told, || format!("the task {id} is stored as {listed:?}"))?;
+        if !self.is_over {
+            return Ok(());
+        }
+        ensure(listed.ended_at.is_some(), || {
+            format!("the task {id} is over and stored as at work")
+        })?;
+        let transcript = stored.subagent_messages().get(id).map(|kept| kept.to_vec());
+        ensure(transcript == handed(id), || {
+            format!("the transcript of the task {id} is not stored")
+        })
+    }
+}
+
+impl Overheard {
+    /// The tab goes on with `session`, whose first run is `runs_from`. `held` is what its
+    /// file and its archive have.
+    pub(super) fn took(&mut self, runs_from: u64, session: &AppSession, held: Held) {
+        for (_, known) in &mut self.sessions {
+            known.take_if(|known| *known == session.id);
+        }
+        self.sessions.push((runs_from, Some(session.id)));
+        let mut story = Story {
+            transcripts: vec![ids_of(session.messages())],
+            spent: vec![session.usage_by_spec().clone()],
+            held,
+            known: kept_in(session).cloned().collect(),
+            ..Story::default()
+        };
+        story.note_words(session.messages());
+        for listed in session.subagents() {
+            let id = &listed.tool_use_id;
+            let owner = listed.parent_call.clone();
+            story.owners.extend(owner.map(|call| (id.clone(), call)));
+            let said = session.subagent_messages().get(id);
+            let calls = said.iter().flat_map(|said| said.iter());
+            let calls = calls.flat_map(tool_use_ids);
+            story.owners.extend(calls.map(|call| (call, id.clone())));
+        }
+        self.stories.insert(session.id, story);
+    }
+
+    /// Another process numbers its runs anew.
+    pub(super) fn start_over(&mut self) {
+        self.sessions.clear();
+        self.stories.clear();
+    }
+
+    /// The process died and its last writes with it, so `session` may have again what was
+    /// gone.
+    pub(super) fn is_back(&mut self, session: &AppSession) {
+        let kept = kept_in(session).chain(&session.meta.pending_background);
+        let kept: HashSet<&String> = kept.collect();
+        self.gone.cut.retain(|id| !kept.contains(id));
+        self.gone.deleted.retain(|id| !kept.contains(id));
+    }
+
+    /// How many transcripts and bills `session` had since the tab took it, the first ones as
+    /// it opened.
+    pub(super) fn moments(&self, session: MakiId) -> (usize, usize) {
+        let story = &self.stories[&session];
+        (story.transcripts.len(), story.spent.len())
+    }
+
+    /// Whether something happened that is no setting of the user.
+    pub(super) fn is_changed(&self, session: MakiId) -> bool {
+        self.moments(session) != (1, 1) || !self.stories[&session].tasks.is_empty()
+    }
+
+    /// A rewind may wait for the run it cuts to stop. A refused one does so for good.
+    pub(super) fn is_rewinding(&self, session: MakiId) -> bool {
+        self.stories[&session].rewinds > 0
+    }
+
+    pub(super) fn rewind_asked(&mut self, session: MakiId) {
+        if let Some(story) = self.stories.get_mut(&session) {
+            story.rewinds += 1;
+        }
+    }
+
+    /// The user deleted `task`.
+    pub(super) fn deleted(&mut self, session: MakiId, task: &str) {
+        self.gone.deleted.insert(task.to_owned());
+        if let Some(story) = self.stories.get_mut(&session) {
+            story.tasks.remove(task);
+            let made = story.owners.iter().filter(|(_, owner)| *owner == task);
+            let made = made.filter(|(id, _)| !story.tasks.contains_key(*id));
+            self.gone.cut.extend(made.map(|(id, _)| id.clone()));
+        }
+    }
+
+    /// One event of an agent.
+    pub(super) fn note(&mut self, envelope: &Envelope) {
+        let mut newest_first = self.sessions.iter().rev();
+        let session = newest_first.find(|(from, _)| *from <= envelope.run_id);
+        let story = session.and_then(|(_, id)| self.stories.get_mut(id.as_ref()?));
+        let Some(story) = story else {
+            return;
+        };
+        if story.is_closed {
+            if let AgentEvent::TurnComplete(turn) = &envelope.event {
+                story.late.push(turn.usage);
+            }
+            return;
+        }
+        story.is_closed = envelope.closes_stream();
+        if let AgentEvent::TurnComplete(turn) = &envelope.event {
+            let mut spent = story.spent.last().cloned().unwrap_or_default();
+            let model = format!("{}/{}", turn.provider, turn.model);
+            let cost = (turn.cost, turn.subsidised_list_cost);
+            *spent.entry(model).or_default() +=
+                turn.usage.billed_with_subsidised_list_cost(cost.0, cost.1);
+            story.spent.push(spent);
+            self.billed.insert(turn.usage.input);
+        }
+        story.note_work(envelope, &mut self.gone);
+        if envelope.subagent.is_none() {
+            story.note_transcript(&envelope.event, &mut self.gone);
+        }
+    }
+
+    /// `stored` is what its agent told so far, and nothing it took back.
+    pub(super) fn check(&self, stored: &AppSession) -> Checked {
+        let story = &self.stories[&stored.id];
+        story.check(stored, &self.gone)?;
+        let (spent, told) = (stored.usage_by_spec(), story.spent.last());
+        ensure(Some(spent) == told, || {
+            format!("billed {spent:?}, and the agent told {told:?}")
+        })
+    }
+
+    /// The same for one that ended. Its last turns can be `untold`, as the end cut them.
+    pub(super) fn check_ended(&mut self, stored: &AppSession, untold: Vec<TokenUsage>) -> Checked {
+        let story = &self.stories[&stored.id];
+        story.check(stored, &self.gone)?;
+        let mut told = story.spent.last().cloned().unwrap_or_default();
+        for turn in untold {
+            if self.billed.insert(turn.input) {
+                *told.entry(stored.model.clone()).or_default() += turn.billed(turn.cost);
+            }
+        }
+        let spent = stored.usage_by_spec();
+        let late = story.late.iter().scan(told.clone(), |told, turn| {
+            *told.entry(stored.model.clone()).or_default() += turn.billed(turn.cost);
+            Some(told.clone())
+        });
+        let is_told = *spent == told || late.into_iter().any(|told| *spent == told);
+        ensure(is_told, || {
+            format!("billed {spent:?}, and its models spent {told:?}")
+        })
+    }
+
+    /// One whose host did nothing any more. Its agent said and spent things nobody heard
+    /// of, like that it now has the messages `agent`. What a cut took only the host can
+    /// tell.
+    pub(super) fn check_hung(
+        &self,
+        stored: &AppSession,
+        least: (usize, usize),
+        agent: &[Message],
+    ) -> Checked {
+        let story = &self.stories[&stored.id];
+        let (ids, had) = (ids_of(stored.messages()), &story.transcripts[least.0 - 1..]);
+        ensure(had.contains(&ids) || ids == ids_of(agent), || {
+            format!("the document has {ids:?}, and since then the session had {had:?}")
+        })?;
+        let deleted = tasks_in(stored).find(|id| self.gone.deleted.contains(*id));
+        ensure(deleted.is_none(), || format!("{deleted:?} was deleted"))?;
+        let told = story
+            .spent
+            .last()
+            .map_or(0, |spent| spent.values().map(|row| row.input).sum());
+        let billed = stored.token_usage.input;
+        ensure(told <= billed, || {
+            format!("billed {billed}, and its models spent {told}")
+        })
+    }
+
+    /// What the file and the archive of a session have between them once all is written:
+    /// all it was, but for what was taken back.
+    pub(super) fn held(&self, id: MakiId) -> Held {
+        let held = &self.stories[&id].held;
+        let is_kept = |id: &&String| !self.gone.cut.contains(*id);
+        let is_kept_task = |id: &&String| !self.gone.has_task(id);
+        Held {
+            messages: held.messages.clone(),
+            outputs: held.outputs.iter().filter(is_kept).cloned().collect(),
+            transcripts: held
+                .transcripts
+                .iter()
+                .filter(is_kept_task)
+                .cloned()
+                .collect(),
+            subagents: held
+                .subagents
+                .iter()
+                .filter(is_kept_task)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// `stored` is what the session was at one time since, the transcript no older than
+    /// `least` of [`Self::moments`].
+    pub(super) fn check_was(&self, stored: &AppSession, least: (usize, usize)) -> Checked {
+        let story = &self.stories[&stored.id];
+        let (ids, spent) = (ids_of(stored.messages()), stored.usage_by_spec());
+        let had = &story.transcripts[least.0 - 1..];
+        ensure(had.contains(&ids), || {
+            format!("the file has {ids:?}, and since then the session had {had:?}")
+        })?;
+        let had = &story.spent[least.1 - 1..];
+        ensure(had.contains(spent), || {
+            format!("the file is billed {spent:?}, and since then it was {had:?}")
+        })
+    }
+
+    /// Whether the session had no message at some time since the transcript `least`.
+    pub(super) fn was_empty(&self, id: MakiId, least: usize) -> bool {
+        let story = &self.stories[&id];
+        story.transcripts[least - 1..].iter().any(Vec::is_empty)
     }
 }

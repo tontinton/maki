@@ -4,6 +4,7 @@ use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
+use crate::OpenSession;
 use crate::agent::{Resync, Told, shared_queue};
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
@@ -30,7 +31,6 @@ use crate::highlight::TAB_SPACES;
 use crate::markdown::TRUNCATION_PREFIX;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{RowPos, SelectableZone, SelectionState, SelectionZone};
-use crate::storage_writer::Sent;
 use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark};
 use crate::theme;
 use arc_swap::ArcSwap;
@@ -67,8 +67,8 @@ use maki_lua::{
 };
 use maki_protocol::{
     AskId, CommandKey, CommittedMessage, Cursor, CursorSide, MessageId, PermissionAsk,
-    ProjectAnswers as HostProjectAnswers, Seq, Sequenced, SessionConfig, SessionEvent, SessionId,
-    SessionView, ToolCallId,
+    ProjectAnswers as HostProjectAnswers, QueueItemId, Seq, Sequenced, SessionConfig, SessionEvent,
+    SessionId, SessionView, ToolCallId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -254,10 +254,11 @@ fn build_app_with_session(
 ) -> App {
     // Mirrors the event loop, where the session's own spec decides and the
     // startup model catches one that will not resolve.
-    let model = Model::from_spec(&tab.session.model).unwrap_or_else(|_| test_model());
-    App::new(
+    let (session, claimed) = tab.split();
+    let model = Model::from_spec(&session.model).unwrap_or_else(|_| test_model());
+    let mut app = App::new(
         &model,
-        tab,
+        session,
         dir,
         Arc::new(ArcSwapOption::empty()),
         Arc::default(),
@@ -274,7 +275,10 @@ fn build_app_with_session(
         permissions,
         Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),
-    )
+    );
+    app.alone.claimed = Some(claimed);
+    app.refresh();
+    app
 }
 
 fn test_writer(dir: StateDir) -> StorageWriter {
@@ -653,6 +657,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
             LiveStep::Steered => AgentEvent::Steered {
                 kind: SteerKind::MessageRewritten,
                 text: STEERED_TEXT.into(),
+                item: None,
             },
             LiveStep::Accepted(text) => AgentEvent::ObservationLine {
                 text: text.into(),
@@ -1175,7 +1180,7 @@ fn enter_executes_new_command() {
     type_slash(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('n'))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[0], Action::NewSession));
+    assert!(matches!(&actions[0], Action::NewSession(_)));
     assert!(!palette_open(&mut app));
 }
 
@@ -1242,6 +1247,7 @@ fn session_reset_names_the_session_that_ended() {
 fn reset_session_clears_plan() {
     let mut app = test_app();
     app.state.token_usage.input = 500;
+    app.state.subsidised_list_cost = Some(STORED_COST);
     app.chats[0].context_size = 1000;
     app.state.mode = Mode::Build;
     app.state.plan = restored_plan("plan.md");
@@ -1251,9 +1257,10 @@ fn reset_session_clears_plan() {
     let (_tx, rx) = unbounded_channel::<BtwEvent>();
     app.btw_modal.open("q", rx);
     let actions = app.reset_session();
-    assert!(matches!(&actions[0], Action::NewSession));
+    assert!(matches!(&actions[0], Action::NewSession(_)));
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.state.token_usage.input, 0);
+    assert_eq!(app.state.subsidised_list_cost, None);
     assert_eq!(app.chats[0].context_size, 0);
     assert_eq!(app.state.mode, Mode::Build);
     assert_eq!(app.state.plan, PlanState::None);
@@ -2074,12 +2081,10 @@ fn load_session_clears_plan() {
     app.state
         .session_mut()
         .push_message(Message::user("test".into()));
-    let claim = app.state.claim.clone();
-    app.state.session_mut().save(&claim, &app.storage).unwrap();
-    let session = AppSession::load(app.state.session.id, &app.storage).unwrap();
     app.state.mode = Mode::Build;
     app.state.plan = restored_plan("old-plan.md");
-    app.apply_loaded_session(OpenSession { session, claim }, &test_model());
+    let other = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    app.apply_loaded_session(OpenSession::claimed(other, &app.storage), &test_model());
     assert_eq!(app.state.mode, Mode::Build);
     assert_eq!(app.state.plan.path(), None);
 }
@@ -5126,7 +5131,7 @@ pub(crate) fn hold_mailbox(app: &mut App) -> SessionMailbox {
 
 /// The app holds its agent's mailbox, so a receipt outlives every other
 /// clone of it. Before any agent hands one over, the stored receipts stay.
-#[test_case(true, &[LOST_ID] ; "held_mailbox_outlives_its_other_clones")]
+#[test_case(true, &[LOST_ID, STORED_RECEIPT_ID] ; "held_mailbox_outlives_its_other_clones")]
 #[test_case(false, &[STORED_RECEIPT_ID] ; "no_mailbox_keeps_the_stored_receipts")]
 fn checkpoint_keeps_pending_background(held: bool, expected: &[&str]) {
     let mut app = test_app();
@@ -5279,9 +5284,10 @@ fn a_rewind_takes_a_summarized_call_only_with_its_summary(turn_index: usize, kep
     adopt_history(&mut app, summary.to_vec());
 
     app.rewind_to(entry_at(turn_index));
+    app.host_cuts(SMALL_HISTORY);
     // A prompt typed behind the rewind ran before the tab heard of the cut.
     mailbox.track(CUT_TURN_ID);
-    let actions = app.rewound(SMALL_HISTORY, !kept);
+    let actions = app.rewound(SMALL_HISTORY);
 
     let stops = |action: &Action| matches!(action, Action::CancelPluginTask { .. });
     assert_eq!(actions.iter().any(stops), !kept);
@@ -5330,7 +5336,6 @@ enum CutHeard {
 #[test_case(CutHeard::InAGap ; "in_a_gap")]
 fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     let mut app = test_app();
-    let mailbox = hold_mailbox(&mut app);
     let named = |id: &str, message: Message| CommittedMessage {
         id: MessageId(id.into()),
         message: Message {
@@ -5355,12 +5360,15 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     app.pending_rewind.as_mut().unwrap().key = Some(key.clone());
     let call = named(CUT_TURN_ID, tool_use_msg(CUT_TURN_ID));
     tell(&mut app, SessionEvent::MessageCommitted(call));
-    mailbox.track(CUT_TURN_ID);
-    mailbox.track(RECEIPT_TURN_ID);
+    app.run_id = 1;
+    for event in [tool_start(CUT_TURN_ID, SLOW_TOOL), moved_done(CUT_TURN_ID)] {
+        app.update(agent_msg(event));
+    }
+    assert!(app.chat_of_task(CUT_TURN_ID).is_ok());
     match cut {
         CutHeard::Told => {
             tell(&mut app, reset(&[], Some(FIRST_PROMPT_ID)));
-            app.rewound(SMALL_HISTORY, false);
+            app.rewound(SMALL_HISTORY);
         }
         CutHeard::InAGap => {
             let mut view = Box::<SessionView>::default();
@@ -5377,8 +5385,7 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     }
 
     assert!(app.pending_rewind.is_none());
-    assert_eq!(app.state.session.messages().len(), 1);
-    assert_eq!(mailbox.unsettled(), [RECEIPT_TURN_ID]);
+    assert!(app.chat_of_task(CUT_TURN_ID).is_err());
 }
 
 fn told_alone(event: SessionEvent) -> Told {
@@ -5460,13 +5467,21 @@ fn a_compaction_spares_a_moved_call_at_work(subagent: bool) {
 
 /// What a task leaves as it ends, off the turn it moved out of.
 fn end_moved_task(app: &mut App) {
-    let transcript = vec![tool_use_msg(NESTED_TOOL)];
-    let session = app.state.session_mut();
-    session.set_subagent_messages(RECEIPT_TURN_ID.into(), transcript, tool_use_ids);
-    session.insert_tool_output(
-        NESTED_TOOL.into(),
-        Arc::new(ToolOutput::Plain("out".into())),
-    );
+    let of_task = |event| subagent_msg(event, RECEIPT_TURN_ID, None);
+    app.update(of_task(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        call: None,
+        id: NESTED_TOOL.into(),
+        tool: "read".into(),
+        output: Arc::new(ToolOutput::Plain("out".into())),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        backgrounded: false,
+    }))));
+    app.update(agent_msg(AgentEvent::SubagentHistory {
+        tool_use_id: RECEIPT_TURN_ID.into(),
+        messages: vec![tool_use_msg(NESTED_TOOL)],
+    }));
     end_moved_call(app, RECEIPT_TURN_ID, TaskEnd::Finished, Some("done"));
     app.update(subagent_msg(
         AgentEvent::StreamClosed,
@@ -5506,7 +5521,8 @@ fn a_compaction_spares_what_ran_as_the_agent_wrote_it(asked: Asked) {
         Asked::Nothing => {}
         Asked::Skipped => app.rewind_skipped(SKIPPED_REWIND.into()),
         Asked::Confirmed => {
-            app.rewound(SMALL_HISTORY, false);
+            app.host_cuts(SMALL_HISTORY);
+            app.rewound(SMALL_HISTORY);
         }
     }
     adopt_history(&mut app, summary("summary"));
@@ -5530,7 +5546,8 @@ fn a_rewind_takes_a_task_a_compaction_would_spare() {
     }));
     end_moved_task(&mut app);
 
-    app.rewound(0, false);
+    app.host_cuts(0);
+    app.rewound(0);
     adopt_history(&mut app, vec![Message::user("summary".into())]);
 
     let session = &app.state.session;
@@ -5656,7 +5673,7 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
 /// which runs on its own and takes the notices with it.
 #[test_case(|_| {}, true, true ; "wake_starts_a_run")]
 #[test_case(|app| app.queue_compact(CompactTrigger::Manual(None)), true, false ; "queued_input_runs_first")]
-#[test_case(|app| app.recoverable_queue = vec![RECOVERED_PROMPT.into()], false, false ; "recovery_text_holds_the_wake")]
+#[test_case(|app| app.recoverable_queue = vec![recovered_prompt()], false, false ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
 #[test_case(|app| app.chats[MAIN_CHAT].auth_parked = true, false, false ; "prompt_holds_the_wake")]
 #[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
@@ -5676,8 +5693,8 @@ fn a_pending_wake_is_work_only_while_it_may_run(
 }
 
 /// Receipts the stored session left unanswered come back as lost notices,
-/// once however often it is attached, and the meta keeps them until a run
-/// takes them.
+/// once however often it is attached, and the meta keeps them until the transcript
+/// has them.
 #[test]
 fn the_meta_keeps_lost_notices_until_drained() {
     let mut app = test_app();
@@ -5692,7 +5709,17 @@ fn the_meta_keeps_lost_notices_until_drained() {
     app.checkpoint();
     assert_eq!(app.state.session.meta.pending_background, [LOST_ID]);
 
-    assert_eq!(mailbox.drain().len(), 1);
+    let Ok([notice]) = <[Message; 1]>::try_from(mailbox.drain()) else {
+        panic!("one notice for one receipt");
+    };
+    app.checkpoint();
+    assert_eq!(app.state.session.meta.pending_background, [LOST_ID]);
+    app.update(agent_msg_with_run_id(
+        AgentEvent::HistoryAppended {
+            message: Box::new(notice),
+        },
+        app.run_id,
+    ));
     app.checkpoint();
     assert!(app.state.session.meta.pending_background.is_empty());
 }
@@ -5961,7 +5988,7 @@ fn run_cmdline_executes_builtin(cmdline: &str) {
         .run_cmdline(cmdline, 0, &only(Permission::SessionWrite))
         .unwrap();
 
-    assert!(matches!(&actions[..], [Action::NewSession]));
+    assert!(matches!(&actions[..], [Action::NewSession(_)]));
 }
 
 #[test]
@@ -6216,10 +6243,10 @@ fn cursor_before(app: &App, index: usize) -> Cursor {
 
 /// A rewind the host made: asked, then confirmed with what it left.
 pub(super) fn rewind_confirmed(app: &mut App, entry: RewindEntry) -> Vec<Action> {
-    let emptied = entry.turn_index == 0;
     let mut actions = app.rewind_to(entry);
     let measured = app.state.context_size;
-    actions.extend(app.rewound(measured, emptied));
+    app.host_cuts(measured);
+    actions.extend(app.rewound(measured));
     actions
 }
 
@@ -6254,7 +6281,8 @@ fn rewind_to_middle_truncates_and_populates_input() {
     );
     assert_eq!(app.run_id, old_run_id, "{CUT_BEFORE_THE_HOST}");
 
-    app.rewound(SMALL_HISTORY, false);
+    app.host_cuts(SMALL_HISTORY);
+    app.rewound(SMALL_HISTORY);
 
     assert_eq!(app.state.session.messages().len(), 2);
     assert!(app.state.session.tool_outputs().contains_key("tool-1"));
@@ -6275,7 +6303,7 @@ fn a_skipped_rewind_leaves_the_tab_as_it_was() {
 
     app.rewind_to(rewind_to_second_turn());
     app.rewind_skipped(SKIPPED_REWIND.into());
-    assert!(app.rewound(SMALL_HISTORY, false).is_empty());
+    assert!(app.rewound(SMALL_HISTORY).is_empty());
 
     assert_eq!(app.state.session.messages().len(), 5, "{LATE_CUT_APPLIED}");
     assert!(
@@ -7331,7 +7359,7 @@ fn plan_form_menu_options(
     assert_eq!(app.state.mode, expected_mode);
     assert_eq!(app.state.plan, PlanState::None);
     assert_eq!(
-        actions.iter().any(|a| matches!(a, Action::NewSession)),
+        actions.iter().any(|a| matches!(a, Action::NewSession(_))),
         has_new_session
     );
     assert_eq!(
@@ -8892,6 +8920,7 @@ fn deleting_a_session_rule_persists_without_it() {
         .push_message(Message::user("hello".into()));
     let rule = session_rule();
     app.permissions.load_session_rules(vec![rule.clone()]);
+    app.checkpoint();
 
     app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
         rule,
@@ -10781,7 +10810,7 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(
-        matches!(&actions[0], Action::NewSession),
+        matches!(&actions[0], Action::NewSession(_)),
         "Enter ran the command the user was typing"
     );
     assert!(!took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
@@ -11295,12 +11324,7 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     let session = AppSession::load(id, &dir).unwrap();
     assert_eq!(session.meta.thinking, Some(stored));
     model.thinking_override = Some(ThinkingSupport::Yes);
-    let state = SessionState::from_session(
-        OpenSession::claimed(session, &dir),
-        &model,
-        &dir,
-        SessionDefaults::default(),
-    );
+    let state = SessionState::from_session(session, &model, &dir, SessionDefaults::default());
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
 }
 
@@ -12409,18 +12433,14 @@ fn ctrl_c_in_subagent_chat_discards_draft_before_cancelling() {
     assert!(matches!(&actions[0], Action::CancelAgent { .. }));
 }
 
-// -- Every frame checkpoints: one way in for a history, one trigger to save --
+// -- What a host stores of a tab --
 
-/// Long enough that a waiting change is still waiting when the assert runs, on
-/// any machine, so none of these tests depend on the wall clock.
-const SOFT_DELAY_HELD: Duration = Duration::from_secs(3600);
 const MID_BATCH_RESULT: &str = "file contents";
 const TYPED_DRAFT: &str = "hi";
 const UNSENT_DRAFT: &str = "half typed thought";
 const LIVE_AGENT_TEXT: &str = "live agent turn";
 const STORED_SESSION_TEXT: &str = "other session talk";
 const SWITCHED_DRAFT: &str = "draft typed after switching";
-const BUMP_TITLE: &str = "title bump ";
 const TOOL_IDS: [&str; 2] = ["tool-a", "tool-b"];
 const FINISHED_TASK_ID: &str = "task-finished";
 const UNFINISHED_TASK_ID: &str = "task-unfinished";
@@ -12592,27 +12612,6 @@ fn attach_live_history(app: &mut App, messages: Vec<Message>) -> maki_agent::His
     history
 }
 
-/// Saves a session with one message, then types [`TYPED_DRAFT`] one key per
-/// frame. The soft delay never runs out, so every key is still waiting when
-/// the caller looks. Hands back the stamp of the save.
-fn type_draft_into_saved_session(app: &mut App) -> Sent {
-    app.state
-        .session_mut()
-        .push_message(Message::user(LIVE_AGENT_TEXT.into()));
-    app.checkpoint();
-    let saved = app
-        .keeper
-        .sent()
-        .cloned()
-        .expect("a message puts it on disk");
-
-    for c in TYPED_DRAFT.chars() {
-        app.update(Msg::Key(key(KeyCode::Char(c))));
-        app.checkpoint_with(SOFT_DELAY_HELD);
-    }
-    saved
-}
-
 /// Checkpointing mid-batch used to freeze the tools as failed forever. The
 /// synthetic closing message made the snapshot as long as the real results that
 /// followed, so the append cursor never saw them.
@@ -12724,7 +12723,8 @@ fn the_hosts_cut_reaches_disk_through_the_mirror() {
         2,
         "{CUT_BEFORE_THE_HOST}"
     );
-    app.rewound(app.state.context_size, false);
+    app.host_cuts(app.state.context_size);
+    app.rewound(app.state.context_size);
     app.checkpoint();
 
     let id = app.state.session.id;
@@ -12753,7 +12753,58 @@ fn reset_session_never_writes_the_old_conversation_under_the_new_id() {
 }
 
 const ONE_FORK: &str = "a fork must hand the loop exactly one copy to open";
+fn with_a_stored_queue(app: &mut App, queue: &[&str], draft: Option<&str>) {
+    let session = app.state.session_mut();
+    session.push_message(Message::user("hello".into()));
+    session.meta.queued_messages = queue.iter().map(|text| (*text).to_owned()).collect();
+    session.meta.input_draft = draft.map(str::to_owned);
+    app.refresh();
+    app.restore_resumed_session();
+}
+
+/// The model would get the literal text otherwise. A path or a plain line is nothing
+/// a server has.
+#[test_case(true, &[MCP_PROMPT_TURN], None, &[MCP_PROMPT_TURN], "" ; "its_server_is_up")]
+#[test_case(false, &[MCP_PROMPT_TURN], None, &[], MCP_PROMPT_TURN ; "its_server_is_not_up")]
+#[test_case(false, &[PLAIN_LINE, MCP_PROMPT_TURN], Some(UNSENT_DRAFT), &[PLAIN_LINE], "half typed thought\n/srv:review x" ; "behind_a_draft")]
+#[test_case(false, &["/tmp/a:3 fails"], None, &["/tmp/a:3 fails"], "" ; "a_path")]
+fn a_restored_mcp_prompt_is_resolved_again_or_given_back(
+    is_up: bool,
+    stored: &[&str],
+    draft: Option<&str>,
+    queued: &[&str],
+    input: &str,
+) {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    if is_up {
+        with_mcp_prompt(&mut app);
+    }
+    let id = app.state.session.id;
+    let (shared, _feed, _posted) = shared_queue::queue(None);
+    app.queue.set_shared(shared);
+    let restored = app.restored_prompt(MCP_PROMPT_TURN);
+    let resolved = restored.and_then(|prompt| prompt.input.prompt);
+    assert_eq!(resolved.is_some(), is_up);
+
+    with_a_stored_queue(&mut app, stored, draft);
+
+    assert_eq!(app.queue.text_messages(), queued);
+    assert_eq!(app.main_draft().0, input);
+    app.checkpoint();
+    drain_writer(app, writer);
+    let meta = AppSession::load(id, &dir).unwrap().meta;
+    assert_eq!(meta.queued_messages, queued);
+    assert_eq!(meta.input_draft.unwrap_or_default(), input);
+}
+
 const RECOVERED_PROMPT: &str = "prompt queued before the agent failed";
+
+fn recovered_prompt() -> Waiting {
+    (
+        QueueItemId(RECOVERED_PROMPT.into()),
+        RECOVERED_PROMPT.into(),
+    )
+}
 
 fn opened_fork(actions: Vec<Action>) -> AppSession {
     let Ok([Action::OpenFork(open)]) = <[Action; 1]>::try_from(actions) else {
@@ -12766,7 +12817,7 @@ fn opened_fork(actions: Vec<Action>) -> AppSession {
 fn fork_opens_a_copy_and_leaves_the_original_alone() {
     let mut app = test_app();
     let _live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
-    app.recoverable_queue = vec![RECOVERED_PROMPT.into()];
+    app.recoverable_queue = vec![recovered_prompt()];
     let original = app.state.session.id;
 
     let fork = opened_fork(type_and_submit(&mut app, "/fork"));
@@ -12913,16 +12964,20 @@ fn live_conversation(app: &mut App) -> maki_agent::History {
 }
 
 fn reset_gesture(app: &mut App) -> Vec<Message> {
-    let Ok([Action::NewSession]) = <[Action; 1]>::try_from(app.reset_session()) else {
+    let Ok([Action::NewSession(claimed)]) = <[Action; 1]>::try_from(app.reset_session()) else {
         panic!("{ONE_NEW_SESSION}");
     };
+    assert_eq!(claimed.claim.id(), app.state.session.id);
     app.state.session.messages().to_vec()
 }
 
 fn load_gesture(app: &mut App) -> Vec<Message> {
     let mut stored = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
     stored.push_message(Message::user(STORED_SESSION_TEXT.into()));
-    app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model())
+    let claimed =
+        app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
+    assert_eq!(claimed.claim.id(), app.state.session.id);
+    app.state.session.messages().to_vec()
 }
 
 /// The two gestures that swap in a session the host does not serve yet.
@@ -12993,13 +13048,9 @@ fn loading_ends_the_previous_session_only_when_the_id_changes(same: bool) {
     let mut app = test_app();
     let previous = app.state.session.id;
     let probe = probe_events(&mut app);
-    // Reopening the session a tab holds shares its claim, as every holder in
-    // one process must.
     let tab = if same {
-        OpenSession {
-            session: (*app.state.session).clone(),
-            claim: app.state.claim.clone(),
-        }
+        app.refresh();
+        OpenSession::from(app.saved.take().unwrap())
     } else {
         OpenSession::claimed(AppSession::new(TEST_MODEL_SPEC, TEST_CWD), &app.storage)
     };
@@ -13063,11 +13114,8 @@ fn a_loaded_session_goes_on_from_its_stored_spend() {
     assert_eq!(app.state.cost, Some(STORED_COST + NEXT_TURN_COST));
 }
 
-/// Two traps in one switch. `drop_live_history` has to drop the mirror
-/// handle, or the old agent's messages land under the freshly loaded id. And
-/// `revision` is `#[serde(skip)]`, so the loaded session starts back at zero and
-/// can collide with the revision already sent for the one it replaced, which
-/// only keying the keeper's stamp by id survives.
+/// `drop_live_history` has to drop the mirror handle, or the old agent's messages land
+/// under the freshly loaded id. The draft of the session left goes into its file.
 #[test]
 fn load_session_persists_the_new_session_and_leaks_no_history_into_it() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
@@ -13080,26 +13128,15 @@ fn load_session_persists_the_new_session_and_leaks_no_history_into_it() {
     let _live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
     app.input_box.set_input(UNSENT_DRAFT);
     app.checkpoint();
-    let (live_id, sent_revision) = (app.state.session.id, app.state.session.revision());
+    let live_id = app.state.session.id;
 
     let resolved = Model::from_spec(OPUS_SPEC).unwrap();
     load_session(&mut app, stored.id, &resolved);
     assert_eq!(app.state.session.id, stored.id);
     assert_eq!(app.state.model.spec(), OPUS_SPEC, "{LOADED_MODEL_IGNORED}");
-    assert_eq!(app.state.session.model, OPUS_SPEC, "{LOADED_MODEL_IGNORED}");
-    // Walk the loaded session up to the revision already sent for the live one,
-    // so the checkpoint below lands on the exact collision.
-    let session = app.state.session_mut();
-    while session.revision() + 1 < sent_revision {
-        session.set_title(format!("{BUMP_TITLE}{}", session.revision()));
-    }
     app.input_box.set_input(SWITCHED_DRAFT);
     app.checkpoint();
-    assert_eq!(
-        app.state.session.revision(),
-        sent_revision,
-        "both sessions must sit at the same revision for this to test anything"
-    );
+    assert_eq!(app.state.session.model, OPUS_SPEC, "{LOADED_MODEL_IGNORED}");
 
     drain_writer(app, writer);
     let loaded = AppSession::load(stored.id, &dir).unwrap();
@@ -13108,6 +13145,7 @@ fn load_session_persists_the_new_session_and_leaks_no_history_into_it() {
     assert_eq!(loaded.messages()[0].user_text(), Some(STORED_SESSION_TEXT));
     let previous = AppSession::load(live_id, &dir).unwrap();
     assert_eq!(previous.messages()[0].user_text(), Some(LIVE_AGENT_TEXT));
+    assert_eq!(previous.meta.input_draft.as_deref(), Some(UNSENT_DRAFT));
 }
 
 #[test]
@@ -13126,62 +13164,6 @@ fn idle_checkpoint_changes_nothing() {
     assert_eq!(app.state.session.updated_at, updated_at);
 }
 
-/// Issue #675: a crash between a keystroke and submit threw the draft away,
-/// because nothing was written until the turn ended. Now the keys land once
-/// the soft delay is up, all in one write rather than one `fsync` each.
-#[test]
-fn draft_keystrokes_wait_and_land_in_one_write() {
-    let (_tmp, dir, writer, mut app) = tempdir_app();
-    let saved_stamp = type_draft_into_saved_session(&mut app);
-    assert_eq!(
-        app.keeper.sent(),
-        Some(&saved_stamp),
-        "a keystroke on its own waits instead of costing a write",
-    );
-
-    app.checkpoint_with(Duration::ZERO);
-    assert_ne!(
-        app.keeper.sent(),
-        Some(&saved_stamp),
-        "and lands once the delay is up"
-    );
-
-    let id = app.state.session.id;
-    drain_writer(app, writer);
-    let saved = AppSession::load(id, &dir).unwrap();
-    assert_eq!(saved.meta.input_draft.as_deref(), Some(TYPED_DRAFT));
-}
-
-#[test]
-fn a_content_change_writes_the_waiting_draft_with_it() {
-    let (_tmp, dir, writer, mut app) = tempdir_app();
-    type_draft_into_saved_session(&mut app);
-
-    app.state
-        .session_mut()
-        .push_message(Message::user(LIVE_AGENT_TEXT.into()));
-    app.checkpoint_with(SOFT_DELAY_HELD);
-
-    let id = app.state.session.id;
-    drain_writer(app, writer);
-    let saved = AppSession::load(id, &dir).unwrap();
-    assert_eq!(saved.messages().len(), 2, "content never waits");
-    assert_eq!(saved.meta.input_draft.as_deref(), Some(TYPED_DRAFT));
-}
-
-#[test]
-fn shutdown_writes_a_draft_that_is_still_waiting() {
-    let (_tmp, dir, writer, mut app) = tempdir_app();
-    type_draft_into_saved_session(&mut app);
-
-    app.checkpoint_now();
-
-    let id = app.state.session.id;
-    drain_writer(app, writer);
-    let saved = AppSession::load(id, &dir).unwrap();
-    assert_eq!(saved.meta.input_draft.as_deref(), Some(TYPED_DRAFT));
-}
-
 #[test]
 fn a_draft_in_plan_mode_is_not_saved_without_a_message() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
@@ -13189,7 +13171,7 @@ fn a_draft_in_plan_mode_is_not_saved_without_a_message() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     app.update(Msg::Key(key(KeyCode::Tab)));
-    app.checkpoint_now();
+    app.checkpoint();
 
     drain_writer(app, writer);
     assert!(AppSession::list_all(&dir).unwrap().is_empty());
@@ -13210,7 +13192,8 @@ fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
         prompt_text: LIVE_AGENT_TEXT.into(),
     });
     assert!(live.rewind(None, &mut ContextGauge::default()));
-    app.rewound(0, true);
+    app.host_cuts(0);
+    app.rewound(0);
 
     drain_writer(app, writer);
     assert!(AppSession::load(id, &dir).is_err());
@@ -13777,7 +13760,8 @@ fn a_rewind_starts_no_run_by_itself() {
     mailbox.settle(CUT_TURN_ID, Some(result));
     mailbox.put_back(kept, cut);
     assert!(app.start_woken_run().is_empty(), "{REWIND_IS_QUIET}");
-    app.rewound(SMALL_HISTORY, false);
+    app.host_cuts(SMALL_HISTORY);
+    app.rewound(SMALL_HISTORY);
 
     assert!(app.start_woken_run().is_empty(), "{REWIND_IS_QUIET}");
     assert_eq!(mailbox.unsettled(), [RECEIPT_TURN_ID]);

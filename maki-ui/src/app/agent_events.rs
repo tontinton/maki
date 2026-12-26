@@ -1,6 +1,6 @@
 //! What the agent says that no `SessionEvent` carries yet, kept from the
-//! tab's own copy of its events: stored outputs with their plugin state,
-//! subagent transcripts, usage by model, autocmds, a subagent's live handles
+//! tab's own copy of its events: the final results of moved calls with their
+//! plugin state, autocmds, a subagent's live handles
 //! and lapsed logins. [`App::follow`] draws all the rest from the host's
 //! stream. The two run apart, either ahead of the other, so what is drawn
 //! here waits under its call or thread until the stream got there.
@@ -9,11 +9,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::sync::Arc;
 
-use maki_agent::session::tool_use_ids;
 use maki_agent::tools::MAIN_TASK_ID;
-use maki_agent::{
-    AgentEvent, Envelope, RunOrigin, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
-};
+use maki_agent::{AgentEvent, Envelope, RunOrigin, SharedBuf, SubagentInfo, ToolOutput};
 use maki_config::ToolKey;
 use maki_lua::agent_autocmd::{self, host_event_for};
 use maki_protocol::{AskId, PermissionAsk, SessionId};
@@ -28,7 +25,6 @@ use maki_server::clock::{epoch_ms, now_ms};
 use maki_server::projection::{Child, Input, Projected, Projection};
 use maki_storage::id::MakiId;
 
-use super::session::running_ids;
 use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, RESTORE_RUN_ID};
 #[cfg(test)]
 use crate::agent::Told;
@@ -260,6 +256,9 @@ impl App {
     pub(crate) fn hear(&mut self, envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
         // Nothing here reorders runs, so all before the tab's own are left.
         self.first_live = self.first_live.max(self.run_id);
+        if envelope.run_id != RESTORE_RUN_ID && envelope.run_id >= self.runs_from {
+            self.store_alone(&envelope.event, envelope.subagent.as_ref());
+        }
         self.record(envelope.duplicate());
         // The host tells a missed rewind to the client that asked alone.
         if envelope.run_id == RESTORE_RUN_ID
@@ -296,6 +295,8 @@ impl App {
         for told in told {
             self.follow(told, &mut heard);
         }
+        self.store_subagents();
+        self.refresh();
     }
 
     /// What the live tool bufs gained since the last look.
@@ -322,52 +323,18 @@ impl App {
         if envelope.run_id < self.runs_from {
             return;
         }
-        if let AgentEvent::TurnComplete(turn) = &envelope.event {
-            // A run the tab stopped following still bills.
-            let billed = turn
-                .usage
-                .billed_with_subsidised_list_cost(turn.cost, turn.subsidised_list_cost);
-            self.state
-                .session_mut()
-                .add_model_usage(&turn.model, &turn.provider, billed);
-        }
         let mut end = None;
         let is_root = envelope.subagent.is_none();
         if is_root {
             self.least_run = self.least_run.max(envelope.run_id);
             end = self.tapped.end_of_run(&envelope.event);
-            if matches!(envelope.event, AgentEvent::HistoryReplaced { .. }) {
-                self.outlived.extend(running_ids(&self.chats));
-            }
         }
         let is_followed = self.records(&envelope);
-        if is_followed {
-            self.store(&envelope);
-        }
         self.keep(&envelope);
         // Plugins hear every turn start and end, one Esc cut too.
         let starts = is_root && matches!(envelope.event, AgentEvent::RunStarted { .. });
         if is_followed || starts || end.is_some() {
             self.announce(envelope, end);
-        }
-    }
-
-    /// Keeps what the session file needs.
-    fn store(&mut self, envelope: &Envelope) {
-        match &envelope.event {
-            AgentEvent::SubagentHistory {
-                tool_use_id,
-                messages,
-            } => self.state.session_mut().set_subagent_messages(
-                tool_use_id.clone(),
-                messages.clone(),
-                tool_use_ids,
-            ),
-            AgentEvent::ToolDone(done) => self
-                .state
-                .session_mut()
-                .insert_tool_output(done.id.clone(), Arc::clone(&done.output)),
-            _ => {}
         }
     }
 
@@ -500,7 +467,6 @@ impl App {
             }
         }
         match event {
-            AgentEvent::ToolDone(done) => self.bring_stored(thread, done),
             AgentEvent::LiveToolBuf { id, body } => match self.chat_of_thread(thread) {
                 Some(idx) => self.chats[idx].watch_buf(id.clone(), Arc::clone(body)),
                 None => self.tap(thread).bufs.push((id.clone(), Arc::clone(body))),
@@ -594,24 +560,6 @@ impl App {
     /// The subagent `id` opened said its last word.
     pub(super) fn forget_subagent(&mut self, id: &str) {
         self.tapped.threads.remove(id);
-    }
-
-    /// Draws `call` again if the stream drew it before its output was stored,
-    /// so its row shares that output and has the plugin state in it. The row of
-    /// a moved call converts its output anyway, so only state is news to it.
-    fn bring_stored(&mut self, thread: &str, done: &ToolDoneEvent) {
-        let child = self.child_of(thread);
-        let has_state = done.output.state().is_some();
-        let drawn = self
-            .call_in(child.as_ref(), &done.id)
-            .filter(|state| state.call.output.is_some())
-            .filter(|state| state.call.moved_at.is_none() || has_state)
-            .map(|state| state.call.clone());
-        if let Some(call) = drawn
-            && let Some(idx) = self.chat_of_thread(thread)
-        {
-            self.draw_call(idx, child.as_ref(), &call);
-        }
     }
 
     /// The final result of a moved call, for the plugin state in it.

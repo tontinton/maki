@@ -18,7 +18,7 @@ use maki_storage::StateDir;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::OpenSession;
+use crate::AppSession;
 use crate::app::App;
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
@@ -54,11 +54,10 @@ const INSTANT_REVEAL: u64 = 0;
 
 /// No Lua, no MCP and no agent, so the numbers are the UI's own work. The
 /// model is a tier default rather than a named one, so the bench keeps
-/// building after the catalogue drops a model. {storage} should be a scratch
-/// dir, because the fresh session takes a claim in it.
+/// building after the catalogue drops a model. No host stores the session.
 pub fn app(storage: StateDir) -> App {
     let model = Model::from_tier(PROVIDER, ModelTier::Medium).expect("provider has a default");
-    let tab = OpenSession::fresh(&model.spec(), CWD, &storage);
+    let session = AppSession::new(&model.spec(), CWD);
     let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
     let permissions = Arc::new(PermissionManager::new(
         PermissionsConfig::default(),
@@ -68,7 +67,7 @@ pub fn app(storage: StateDir) -> App {
     ));
     App::new(
         &model,
-        tab,
+        session,
         storage,
         Arc::default(),
         Arc::default(),

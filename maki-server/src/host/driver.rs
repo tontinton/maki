@@ -60,12 +60,14 @@ use crate::asks::{
 };
 use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
-use crate::persist::{Leaving, Recorder, StorageWriter};
+use crate::persist::{Recorder, StorageWriter};
 use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
 use crate::services::trust::FolderAnswer;
+#[cfg(any(test, feature = "testing"))]
+use crate::testing::sessions::Gate;
 
 mod wake;
 
@@ -140,10 +142,12 @@ pub(super) struct Opening {
     ///
     /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
     pub(super) wakes: bool,
-    /// Sealed for an attached session, whose frontend still saves it.
     pub(super) recorder: Recorder,
     /// The process's one writer, which lives as long as a session of the host
-    /// stores through it. `None` with a sealed recorder.
+    /// stores through it. `None` when that is the one of its frontend, see
+    /// [`AttachingHost::save_through`].
+    ///
+    /// [`AttachingHost::save_through`]: super::AttachingHost::save_through
     pub(super) writer: Option<Arc<StorageWriter>>,
 }
 
@@ -213,6 +217,8 @@ struct Dispatch {
     cause: RunCause,
     /// The sender of its item.
     by: Option<SubscriptionId>,
+    /// How many of its prompts the run itself draws, see [`Driver::batched`].
+    unshown: usize,
 }
 
 /// What the root run, handed over or open, takes off the queue at a turn
@@ -268,6 +274,9 @@ pub(super) struct Driver {
     /// See [`Opening::configured`].
     configured: Option<SessionDefaults>,
     is_thinking_picked: bool,
+    /// The subscriptions of the frontend in this process, whose user
+    /// [asks](Request::Asked) for a level. It gets another when it was gone for long.
+    frontend: Vec<SubscriptionId>,
     commands: SessionCommands,
     /// Taken once its servers are up, when their prompts join `commands`.
     mcp_pending: Option<McpHandle>,
@@ -308,6 +317,9 @@ pub(super) struct Driver {
     /// run started carries for good. So an ask of work that outlived its run
     /// still finds whose work it is.
     root_runs: HashMap<u64, RunId>,
+    /// The prompts the open run has yet to draw. It draws its own before it takes any
+    /// other, and by then it may have taken one the host has yet to hear of.
+    unshown: usize,
     /// See [`Opening::wakes`].
     wakes: bool,
     /// What an in-process frontend built for the items it queued, kept
@@ -512,6 +524,7 @@ impl Driver {
             defaults,
             configured,
             is_thinking_picked,
+            frontend: Vec::new(),
             commands,
             mcp_pending: mcp.clone(),
             mcp,
@@ -535,6 +548,7 @@ impl Driver {
             inboxes: HashMap::new(),
             messaged_by: HashMap::new(),
             root_runs: HashMap::new(),
+            unshown: 0,
             wakes,
             local: HashMap::new(),
             joining: Joining::Closed,
@@ -568,7 +582,11 @@ impl Driver {
     /// goes on, and nobody is told that the session ended well.
     pub(super) async fn run(mut self) {
         let mut panicked = None;
+        #[cfg(any(test, feature = "testing"))]
+        let mut gate = Gate::new();
         while !matches!(self.lifecycle, Lifecycle::Saved) {
+            #[cfg(any(test, feature = "testing"))]
+            gate.pass().await;
             let deadline = self.next_deadline();
             let mailbox = self.waking_mailbox();
             tokio::select! {
@@ -647,17 +665,22 @@ impl Driver {
     /// ended. The host's last live session shuts the writer down too, with its
     /// last try at every write still owed. A session that ends without its last
     /// write is named on stderr, since a host draws no screen and its process may
-    /// exit right after.
+    /// exit right after. The writer of a frontend is not the host's to shut down,
+    /// and what it could not write is told in the frontend.
     fn save_last(&mut self) -> Finish {
         let recorder = mem::take(&mut self.recorder);
-        recorder.finish(&self.log.view, self.root_running(), Leaving::default());
+        recorder.finish(&self.log.view, self.root_running());
         let id = recorder.session().map(|session| session.id);
         let writer = self.writer.take();
+        let flushed = writer.is_none().then(|| recorder.flush()).flatten();
         Box::pin(async move {
             if let Some(writer) = writer {
                 for unsaved in writer.part(id, WRITER_DRAIN).await {
                     eprintln!("{SAVE_FAILED}{unsaved}");
                 }
+            }
+            if let Some(flushed) = flushed {
+                let _ = time::timeout(WRITER_DRAIN, flushed).await;
             }
             Ok(())
         })
@@ -732,7 +755,10 @@ impl Driver {
                 }
             }
             if let AgentEvent::QueueItemConsumed { text, .. } = &event {
-                self.steered(text);
+                match self.unshown.checked_sub(1) {
+                    Some(left) => self.unshown = left,
+                    None => self.steered(text),
+                }
             }
         }
         if let Some(info) = &subagent {
@@ -860,6 +886,7 @@ impl Driver {
 
     /// Opens the run of dispatched work, as its sender's.
     fn start(&mut self, dispatch: Dispatch) {
+        self.unshown = dispatch.unshown;
         let projected = self.projection.project(Input::Started {
             cause: dispatch.cause,
         });
@@ -880,7 +907,10 @@ impl Driver {
         };
         let queued = self.log.view.queue.iter().find(|queued| queued.id == item);
         let by = queued.and_then(|queued| queued.by.clone()).or(posted_by);
-        self.recorder.hand_over(queued.cloned());
+        match queued {
+            Some(queued) => self.recorder.hand_over([queued]),
+            None => self.recorder.hand_over_unheard(item.clone(), text),
+        }
         let steered = SessionEvent::Steered {
             kind: SteerKind::Interrupted,
             text: text.to_owned(),
@@ -1216,6 +1246,9 @@ impl Driver {
     /// The item's one terminal fact when it never runs.
     fn drop_item(&mut self, item: QueueItemId, reason: DropReason, by: Option<&SubscriptionId>) {
         self.local.remove(&item);
+        if reason != DropReason::SessionEnded {
+            self.recorder.drop_waiting(&item);
+        }
         self.log.publish(
             None,
             by.cloned(),
@@ -1289,6 +1322,7 @@ impl Driver {
                 }
             };
             // `session_input` reads an item as a prompt or a compaction.
+            let mut unshown = 0;
             let (input, cause, joining) = match input {
                 SessionInput::Prompt(first) => {
                     let key = batch_key(&first).map(|key| (by.clone(), key));
@@ -1303,7 +1337,9 @@ impl Driver {
                     };
                     // Never empty: it holds the front item.
                     let queued = prompts.into_iter().map(|prompt| self.batched(prompt));
-                    let Some(batch) = Batch::of(queued.collect()) else {
+                    let queued: Vec<_> = queued.collect();
+                    unshown = queued.iter().filter(|prompt| !prompt.shown).count();
+                    let Some(batch) = Batch::of(queued) else {
                         return;
                     };
                     (SessionInput::Batch(batch), cause, Joining::Open(key))
@@ -1325,12 +1361,13 @@ impl Driver {
             };
             let queue = &self.log.view.queue;
             let handed = queue.len() - items.len();
-            self.recorder.hand_over(queue[..handed].iter().cloned());
+            self.recorder.hand_over(&queue[..handed]);
             self.log.publish(None, None, SessionEvent::Queue { items });
             self.dispatched = Some(Dispatch {
                 input: sent,
                 cause,
                 by,
+                unshown,
             });
         }
     }
@@ -1476,7 +1513,12 @@ impl Driver {
                 reply,
             } => {
                 let rebinding = rebind.clone();
-                if let Err(unclaimed) = reply.send(self.subscribe(subscriber, resume, rebind))
+                let subscription = self.subscribe(subscriber, resume, rebind);
+                let is_frontend = |id| self.frontend.contains(id);
+                if rebinding.as_ref().is_some_and(is_frontend) && !is_frontend(&subscription.id) {
+                    self.frontend.push(subscription.id.clone());
+                }
+                if let Err(unclaimed) = reply.send(subscription)
                     && rebinding.as_ref() != Some(&unclaimed.id)
                 {
                     // Nobody got this new subscription, so it must not
@@ -1563,6 +1605,13 @@ impl Driver {
             }
             Request::PluginLists => self.publish_plugin_lists(),
         }
+    }
+
+    /// The first subscriber of a session whose frontend is in this process.
+    pub(super) fn subscribe_frontend(&mut self, subscriber: Subscriber) -> Subscription {
+        let subscription = self.subscribe(subscriber, None, None);
+        self.frontend.push(subscription.id.clone());
+        subscription
     }
 
     /// Streams dropped since the select last looked start their grace
@@ -1901,13 +1950,20 @@ impl Driver {
         Queuing { local, held }: Queuing,
     ) -> Result<CommandAck, ApiError> {
         let id = QueueItemId(key.0.clone());
-        if !held {
-            if self.knows_item(&id) {
-                return Ok(CommandAck::Queued { item: id });
+        if !held && self.knows_item(&id) {
+            return Ok(CommandAck::Queued { item: id });
+        }
+        let item = QueueItem {
+            id: id.clone(),
+            by: Some(by.clone()),
+            work,
+            steer,
+        };
+        if !held && (self.input_ended || self.runtime().is_none()) {
+            if local.is_some() {
+                self.recorder.refuse(&item);
             }
-            if self.input_ended || self.runtime().is_none() {
-                return Err(ended(&self.session));
-            }
+            return Err(ended(&self.session));
         }
         if let Some(local) = local {
             if let Lifecycle::Running(runtime) = &mut self.lifecycle {
@@ -1920,12 +1976,6 @@ impl Driver {
             items.iter().take_while(|queued| queued.steer).count()
         } else {
             items.len()
-        };
-        let item = QueueItem {
-            id: id.clone(),
-            by: Some(by.clone()),
-            work,
-            steer,
         };
         items.insert(at, item);
         self.log
@@ -2129,10 +2179,7 @@ impl Driver {
 
     fn set_title(&mut self, title: &str, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
         self.takes_changes()?;
-        let title = cut_to_row(&normalize_title(title));
-        if title.is_empty() {
-            return Err(rejected(RejectCode::InvalidValue, BLANK_TITLE));
-        }
+        let title = stored_title(title).map_err(|why| rejected(RejectCode::InvalidValue, why))?;
         self.recorder.set_title(title.clone());
         if let Ok(session) = session_ref(&self.session) {
             retitle_live(session.id(), title.clone());
@@ -2223,6 +2270,10 @@ impl Driver {
             })?;
         let mut defaults = self.defaults;
         let mut is_picked = self.is_thinking_picked;
+        let is_wish = matches!(
+            change,
+            ConfigChange::Thinking { .. } | ConfigChange::Fast { .. }
+        );
         match change {
             ConfigChange::Model { model: spec } => {
                 let switched = model.ok_or_else(|| internal(&UNRESOLVED_MODEL))?;
@@ -2268,6 +2319,9 @@ impl Driver {
         runtime.set_chat_opts(chat_options(&defaults));
         self.defaults = defaults;
         self.is_thinking_picked = is_picked;
+        if is_wish && !self.frontend.contains(by) {
+            self.recorder.outdate_wish();
+        }
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Config { config });
         Ok(CommandAck::Accepted)
@@ -2665,6 +2719,15 @@ fn cut_to_row(title: &str) -> String {
     normalize_title(&title[..end.unwrap_or_default()])
 }
 
+/// A title somebody gives a session, as every session stores and shows it.
+pub fn stored_title(title: &str) -> Result<String, &'static str> {
+    let title = cut_to_row(&normalize_title(title));
+    match title.is_empty() {
+        true => Err(BLANK_TITLE),
+        false => Ok(title),
+    }
+}
+
 /// Whether the fold has the task, or the `part` of it.
 fn has_task(view: &SessionView, call: &ToolCallId, part: Option<&str>) -> bool {
     let state = view.root.calls.get(call);
@@ -2782,6 +2845,7 @@ mod tests {
             input: INPUT,
             cause: RunCause::Prompt { items: Vec::new() },
             by: None,
+            unshown: 0,
         };
         assert_eq!(dispatch.opened_by(&event, root_running), opens);
     }

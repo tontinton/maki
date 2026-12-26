@@ -114,6 +114,18 @@ fn note_cut(asked: &mut Option<PendingRewind>, transcript: &[CommittedMessage], 
     }
 }
 
+/// Whether drawing `event` reads what the host stored with it.
+fn reads_saved(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::ToolCall { .. }
+            | SessionEvent::Subagent { .. }
+            | SessionEvent::HistoryReset { .. }
+            | SessionEvent::Title { .. }
+            | SessionEvent::Usage { .. }
+    )
+}
+
 /// Whether the run got past the failure it was about to retry.
 fn ends_retry(event: &SessionEvent) -> bool {
     match event {
@@ -154,6 +166,9 @@ impl App {
             heard(&told.event);
         }
         let left = self.about_to_replace(&told);
+        if reads_saved(&told.event) {
+            self.refresh();
+        }
         self.view.apply(&told);
         self.forget_ended_tasks();
         let Sequenced {
@@ -261,12 +276,21 @@ impl App {
         None
     }
 
-    /// What the session file held, and all this process spent since.
-    fn show_spend(&mut self, totals: &SessionTotals) {
-        self.state.token_usage = self.stored_spend.usage;
-        self.state.token_usage += counters(totals);
-        self.state.cost = self.stored_spend.cost;
-        add_cost(&mut self.state.cost, totals.cost);
+    /// As the document has it. The totals the host tells lack what subagents spent since
+    /// the last turn of the session itself.
+    pub(super) fn show_spend(&mut self) {
+        let rows = self.state.session.usage_by_spec().values();
+        self.state.token_usage = TokenUsage::default();
+        self.state.cost = None;
+        self.state.subsidised_list_cost = None;
+        for row in rows {
+            self.state.token_usage += (*row).into();
+            add_cost(&mut self.state.cost, row.cost);
+            add_cost(
+                &mut self.state.subsidised_list_cost,
+                row.subsidised_list_cost,
+            );
+        }
     }
 
     fn follow_root(
@@ -281,13 +305,9 @@ impl App {
         }
         match event {
             SessionEvent::Usage {
-                turn,
-                totals,
-                context_size,
-                ..
+                turn, context_size, ..
             } => {
-                self.show_spend(&totals);
-                add_cost(&mut self.state.subsidised_list_cost, subsidised(&turn));
+                self.show_spend();
                 self.bill_chat(MAIN_CHAT, &turn);
                 if !cut {
                     self.measure_turn(MAIN_CHAT, &turn, context_size);
@@ -359,11 +379,8 @@ impl App {
     /// Never `cut`: a subagent goes with its turn, which took its chat off
     /// [`App::chat_index`], or is off the turn and has a run of its own.
     fn follow_child(&mut self, origin: &Origin, event: SessionEvent, left: Option<EndOutput>) {
-        if let SessionEvent::Usage { turn, .. } = &event {
-            // The session's own next `Usage` counts it too.
-            self.state.token_usage += counters(turn);
-            add_cost(&mut self.state.cost, turn.cost);
-            add_cost(&mut self.state.subsidised_list_cost, subsidised(turn));
+        if matches!(event, SessionEvent::Usage { .. }) {
+            self.show_spend();
         }
         let Some(idx) = self.chat_of_subagent(origin) else {
             return;
@@ -705,6 +722,7 @@ impl App {
         if attached {
             return;
         }
+        self.refresh();
         self.forget_ended_tasks();
         let at_work = self.view.background.iter().map(|task| task.call.0.clone());
         let known = self.view.root.calls.keys().map(|call| call.0.clone());
@@ -752,8 +770,7 @@ impl App {
         let running = self.open_run().map(|record| record.cause.items().to_vec());
         let running = running.unwrap_or_default();
         self.queue.lose_unnamed(&running, &self.view.queue);
-        let totals = self.view.root.totals.clone();
-        self.show_spend(&totals);
+        self.show_spend();
         let context = self.view.context.as_ref();
         let size = context.and_then(|context| context.size);
         if let Some(asked) = &mut self.pending_rewind {
@@ -794,10 +811,6 @@ impl App {
         }
         self.announce_told();
         self.park_lapsed();
-        // A client emptied it while the tab was behind.
-        if !before.root.transcript.is_empty() && self.view.root.transcript.is_empty() {
-            self.delete_if_emptied();
-        }
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and
@@ -813,12 +826,11 @@ impl App {
             .iter()
             .any(|told| told.id == asked.cursor.message)
         {
-            let emptied = transcript.is_empty();
             let context = self.view.context.as_ref();
             let context_size = context.and_then(|context| context.size);
             // The host cuts between runs, so one that is open came after.
             let open = self.open_run().map(|record| record.cause.items().to_vec());
-            let actions = self.rewound(context_size.unwrap_or_default(), emptied);
+            let actions = self.rewound(context_size.unwrap_or_default());
             self.pending_actions.extend(actions);
             if let Some(items) = open {
                 self.enter_run(self.queue.run_of(&items));
@@ -830,17 +842,8 @@ impl App {
         }
     }
 
-    /// Another client cut the session. One it emptied leaves disk, as for a
-    /// rewind of the tab, unless a prompt filled it again.
-    pub(crate) fn cut_elsewhere(&mut self) {
-        self.redraw();
-        if self.view.root.transcript.is_empty() {
-            self.delete_if_emptied();
-        }
-    }
-
-    /// The main chat from the fold: another client cut the session, or the tab
-    /// missed what changed.
+    /// The main chat from the fold: a client cut the session, or the tab missed what
+    /// changed.
     pub(crate) fn redraw(&mut self) {
         self.draw_thread(MAIN_CHAT, None);
         self.show_untold_prompts();
@@ -1084,8 +1087,7 @@ impl App {
                 ));
                 self.terminalize_turn(&message);
                 if is_over {
-                    self.recoverable_queue = self.queue.text_messages();
-                    self.queue.clear();
+                    self.recoverable_queue = self.queue.recover();
                 }
                 if self.exits_on_done() {
                     self.exit_request = ExitRequest::Error;
@@ -1152,6 +1154,7 @@ mod tests {
     const PART: &str = "1";
     const IMAGE_DATA: &str = "dGVzdA==";
     const TURN_COST: f64 = 0.25;
+    const LIST_COST: f64 = 0.75;
     const STORED_COST: f64 = 1.5;
     const TURN: TokenUsage = TokenUsage {
         input: 100,
@@ -1326,14 +1329,14 @@ mod tests {
         assert_eq!(app.state.context_size, 0);
     }
 
-    /// The fold counts from zero, on top of what the session file says. The
-    /// session's own total counts a subagent's turn too, which must not count
+    /// The session's own total counts a subagent's turn too, which must not count
     /// twice.
     #[test]
     fn a_resumed_session_goes_on_from_what_it_spent() {
         let mut app = streaming_app();
-        app.state.token_usage = STORED;
-        app.state.cost = Some(STORED_COST);
+        let stored = STORED.billed(Some(STORED_COST));
+        let session = app.state.session_mut();
+        session.add_model_usage(MODEL, "", stored);
         app.start_view();
         from_run(&mut app, 1, tool_start(CALL, SLOW_TOOL));
 
@@ -1347,6 +1350,25 @@ mod tests {
             app.state.token_usage.output,
             STORED.output + 2 * TURN.output
         );
+    }
+
+    #[test]
+    fn a_tab_that_missed_turns_shows_all_they_cost() {
+        let mut app = streaming_app();
+        let missed = TURN.billed_with_subsidised_list_cost(Some(TURN_COST), Some(LIST_COST));
+        app.state.session_mut().add_model_usage(MODEL, "", missed);
+
+        app.resync(Resync {
+            view: Box::default(),
+            run: None,
+            attached: false,
+            missed_end: false,
+            rewind_taken: None,
+        });
+
+        assert_eq!(app.state.token_usage, TURN);
+        assert_eq!(app.state.cost, Some(TURN_COST));
+        assert_eq!(app.state.subsidised_list_cost, Some(LIST_COST));
     }
 
     /// The stream outlives a session swap, and so does what the session before
@@ -1603,6 +1625,7 @@ mod tests {
         let mut projection = projection();
         let mut view = Box::<SessionView>::default();
         for envelope in envelopes.map(of_run) {
+            app.store_alone(&envelope.event, None);
             app.record(envelope.duplicate());
             for told in project(&mut projection, envelope) {
                 view.apply(&told.event);
@@ -1970,6 +1993,7 @@ mod tests {
             }
         }
         for (envelope, told) in envelopes.iter().zip(told) {
+            app.store_alone(&envelope.event, envelope.subagent.as_ref());
             for told in told {
                 app.follow(told, |_| {});
             }
@@ -1977,6 +2001,7 @@ mod tests {
                 app.record(envelope.duplicate());
             }
         }
+        app.refresh();
     }
 
     fn of_run(event: AgentEvent) -> Envelope {
@@ -2461,7 +2486,8 @@ mod tests {
         });
 
         assert!(app.pending_rewind.is_none());
-        assert_eq!(app.state.session.messages().len(), 2);
+        let shown = rows(&app.chats[MAIN_CHAT]);
+        assert!(!shown.iter().any(|row| row == "second prompt"), "{shown:?}");
         assert!(!app.input_box.is_empty());
     }
 }
