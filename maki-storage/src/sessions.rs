@@ -2448,25 +2448,37 @@ where
     ) where
         M: PartialEq,
     {
-        let grew = match self.subagent_messages.get(&id) {
+        let stale = match self.subagent_messages.get(&id) {
             Some(old) if msgs.starts_with(old) => {
                 if msgs.len() == old.len() {
                     return;
                 }
-                true
+                None
             }
-            Some(old) => {
-                // A subagent that compacted leaves its internal tool ids
-                // behind, and nothing else ever reads a replaced transcript,
-                // so their outputs go now and not into every later archive.
-                let stale = Self::lost_ids(old, &msgs, &tool_ids);
-                self.tool_outputs.retain(|id, _| !stale.contains(id));
-                false
-            }
-            None => true,
+            // A subagent that compacted leaves its internal tool ids
+            // behind, and nothing else ever reads a replaced transcript,
+            // so their outputs go now and not into every later archive.
+            Some(old) => Some(Self::lost_ids(old, &msgs, &tool_ids)),
+            None => None,
         };
         self.subagent_messages.insert(id, Arc::new(msgs));
-        if grew { self.touch() } else { self.rewrite() }
+        match stale {
+            Some(stale) => {
+                self.drop_outputs(stale, tool_ids);
+                self.rewrite();
+            }
+            None => self.touch(),
+        }
+    }
+
+    /// What a transcript that went had as outputs. A subagent forked from the
+    /// chat starts with the chat's messages, so what is named elsewhere stays.
+    fn drop_outputs(&mut self, mut stale: HashSet<String>, tool_ids: impl Fn(&M) -> Vec<String>) {
+        let beside = self.subagent_messages.values().flat_map(|msgs| msgs.iter());
+        for id in self.messages.iter().chain(beside).flat_map(tool_ids) {
+            stale.remove(&id);
+        }
+        self.tool_outputs.retain(|id, _| !stale.contains(id));
     }
 
     fn set_token_usage(&mut self, usage: U)
@@ -2506,9 +2518,8 @@ where
     pub fn remove_subagent(&mut self, id: &str, tool_ids: impl Fn(&M) -> Vec<String>) {
         let removed = self.subagent_messages.remove(id);
         if let Some(msgs) = &removed {
-            let stale: HashSet<String> = msgs.iter().flat_map(&tool_ids).collect();
-            self.tool_outputs
-                .retain(|tool_id, _| !stale.contains(tool_id));
+            let stale = msgs.iter().flat_map(&tool_ids).collect();
+            self.drop_outputs(stale, tool_ids);
         }
         let len = self.subagents.len();
         self.subagents.retain(|sa| sa.tool_use_id != id);
@@ -3052,6 +3063,29 @@ mod tests {
         assert!(session.subagent_messages.contains_key("live-task"));
         assert!(session.tool_outputs().contains_key("live-task"));
         assert!(session.tool_outputs().contains_key("live-tool"));
+    }
+
+    fn said_ids(message: &Value) -> Vec<String> {
+        message.as_str().into_iter().map(str::to_owned).collect()
+    }
+
+    /// A fork of the chat starts with the chat's messages, and when it goes the
+    /// chat keeps its outputs.
+    #[test_case(|session| session.remove_subagent("fork", said_ids) ; "forgotten")]
+    #[test_case(|session| session.set_subagent_messages("fork".into(), Vec::new(), said_ids) ; "compacted")]
+    fn a_fork_that_goes_leaves_the_outputs_of_its_chat(lose: fn(&mut TestSession)) {
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message("of-the-chat".into());
+        let forked = vec!["of-the-chat".into(), "of-the-fork".into()];
+        session.set_subagent_messages("fork".into(), forked, said_ids);
+        for call in ["of-the-chat", "of-the-fork"] {
+            session.insert_tool_output(call.into(), Arc::new(Value::Null));
+        }
+
+        lose(&mut session);
+
+        let left: Vec<&String> = session.tool_outputs().keys().collect();
+        assert_eq!(left, ["of-the-chat"]);
     }
 
     /// A subagent that compacts on its own replaces its transcript, and
