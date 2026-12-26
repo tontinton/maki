@@ -30,7 +30,7 @@ use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::EventHandle;
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_providers::model::Model;
-use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
+use maki_providers::{ContentBlock, ImageSource, StopReason, Timeouts, TokenUsage};
 use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
@@ -690,7 +690,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         subagent_synths: HashMap::new(),
         tool_inputs: HashMap::new(),
         tasks: SubagentTasks::new(maki_to_claude_tool_name),
-        result_text: String::new(),
+        answer: Answer::default(),
         reported: RunTotals::default(),
         carried: RunTotals::default(),
         runs: RunTracker::default(),
@@ -1000,6 +1000,58 @@ fn decode_permission_response(data: &Value) -> PermissionAnswer {
     }
 }
 
+/// What the next result reports: the chat's last reply, with all its parts
+/// when the output limit cut it.
+#[derive(Default)]
+struct Answer {
+    text: String,
+    /// The model got something new to answer. The old text stays until the new
+    /// reply is in, because the run may end before that.
+    outdated: bool,
+    /// The summary comes as a turn too, but it answers nobody.
+    compacting: bool,
+}
+
+impl Answer {
+    /// Everything new the model gets to answer has its own event. The prompt
+    /// to go on with a cut reply has none, and a nudge only asks again after
+    /// an empty turn. So a turn with nothing new before it is the rest of the
+    /// same reply.
+    fn observe(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::TurnComplete(turn) if !self.compacting => {
+                if mem::take(&mut self.outdated) {
+                    self.text.clear();
+                }
+                let texts: Vec<&str> = turn
+                    .message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                self.text.push_str(&texts.join("\n"));
+            }
+            AgentEvent::CompactionStarted => self.compacting = true,
+            AgentEvent::CompactionDone { .. } => self.compacting = false,
+            AgentEvent::ToolResultsSubmitted { .. } | AgentEvent::QueueItemConsumed { .. } => {
+                self.outdated = true;
+            }
+            AgentEvent::Steered { kind, text } => {
+                self.outdated = true;
+                // The reply to a later kept message replaces this, so the
+                // reason is the result only when every message was dropped.
+                if matches!(kind, SteerKind::MessageDropped) {
+                    self.text.clone_from(text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct EventPump {
     writer: SdkWriter,
     shared: Arc<Mutex<Shared>>,
@@ -1010,7 +1062,7 @@ struct EventPump {
     subagent_synths: HashMap<String, StreamSynth>,
     tool_inputs: HashMap<String, (String, Value)>,
     tasks: SubagentTasks,
-    result_text: String,
+    answer: Answer,
     /// What every result so far reported.
     reported: RunTotals,
     /// What plugins' compactions spent since the last result. They answer no
@@ -1069,7 +1121,7 @@ impl EventPump {
     fn reset_turn(&mut self) {
         self.synth.reset();
         self.tool_inputs.clear();
-        self.result_text.clear();
+        self.answer = Answer::default();
     }
 
     fn emit_turn_result(
@@ -1162,6 +1214,9 @@ impl EventPump {
             .subagent
             .as_ref()
             .map(|s| s.parent_tool_use_id.clone());
+        if parent_tool_use_id.is_none() {
+            self.answer.observe(&envelope.event);
+        }
 
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
@@ -1226,6 +1281,7 @@ impl EventPump {
             | AgentEvent::LiveToolBuf { .. }
             | AgentEvent::Nudge
             | AgentEvent::Notice { .. }
+            | AgentEvent::Steered { .. }
             | AgentEvent::PromptProgress { .. }
             | AgentEvent::StreamClosed => {}
             // A subagent that failed or was cancelled mid-message never
@@ -1236,13 +1292,6 @@ impl EventPump {
                     self.emit_stream(&Some(tool_use_id.clone()), events)?;
                 }
             }
-            // A later kept message overwrites this with its own answer, so the
-            // reason is the result only when every message was dropped.
-            AgentEvent::Steered {
-                kind: SteerKind::MessageDropped,
-                text,
-            } if parent_tool_use_id.is_none() => self.result_text.clone_from(text),
-            AgentEvent::Steered { .. } => {}
             AgentEvent::ObservationLine { text, .. } if parent_tool_use_id.is_none() => {
                 self.writer
                     .emit_system(NOTICE_SUBTYPE, serde_json::json!({ "text": text }))?;
@@ -1271,9 +1320,6 @@ impl EventPump {
                 }
 
                 let content_value = serde_json::to_value(&tc.message.content)?;
-                if parent_tool_use_id.is_none() {
-                    self.result_text = content_text(&content_value).unwrap_or_default();
-                }
                 self.writer.emit(WireInner::Assistant(AssistantPayload {
                     message: AssistantMessage {
                         id: wire_uuid(),
@@ -1366,7 +1412,7 @@ impl EventPump {
                     | DoneReason::MaxTurns
                     | DoneReason::Compact => RESULT_SUCCESS,
                 };
-                let result = mem::take(&mut self.result_text);
+                let result = mem::take(&mut self.answer.text);
                 let totals = RunTotals {
                     usage: *usage,
                     cost: *cost,
@@ -1839,6 +1885,7 @@ mod tests {
     const COMPACTION_BILLED_ONCE: &str =
         "a compaction a result carried must not be reported again at exit";
     const PROMPT_TEXT: &str = "fix the build";
+    const WHOLE_ANSWER: &str = "The bug is in auth.rs, line 7.";
     const ANSWERED_INPUT: InputId = 3;
 
     /// Every answer in these tests belongs to the one ask `permission_request`
@@ -1869,7 +1916,7 @@ mod tests {
             subagent_synths: HashMap::new(),
             tool_inputs: HashMap::new(),
             tasks: SubagentTasks::new(maki_to_claude_tool_name),
-            result_text: String::new(),
+            answer: Answer::default(),
             reported: RunTotals::default(),
             carried: RunTotals::default(),
             runs: RunTracker::default(),
@@ -1927,6 +1974,21 @@ mod tests {
         }
     }
 
+    fn turn_complete(text: &str) -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message::user(text.into()),
+            usage: TokenUsage::default(),
+            model: TEST_MODEL_SPEC.into(),
+            provider: Default::default(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+            duration_ms: 0,
+            ttft_ms: None,
+        }))
+    }
+
     fn input_tokens(input: u64) -> TokenUsage {
         TokenUsage {
             input,
@@ -1981,18 +2043,7 @@ mod tests {
                 origin: RunOrigin::Requested,
             },
             AgentEvent::CompactionStarted,
-            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-                message: Message::user(COMPACTION_SUMMARY.into()),
-                usage: TokenUsage::default(),
-                model: TEST_MODEL_SPEC.into(),
-                provider: Default::default(),
-                cost: None,
-                subsidised_list_cost: None,
-                context_size: None,
-                context_window: 0,
-                duration_ms: 0,
-                ttft_ms: None,
-            })),
+            turn_complete(COMPACTION_SUMMARY),
             ending,
         ] {
             pump.handle(run_of(COMPACTION_RUN, event)).unwrap();
@@ -2283,6 +2334,55 @@ mod tests {
         assert_eq!(wire["is_error"], is_error);
     }
 
+    /// Text before a tool call is not part of the answer, and neither is the
+    /// summary of a compaction that lands before the last part.
+    #[test_case(&["The bug is in ", "auth.rs, ", "line 7."], false ; "cut_twice")]
+    #[test_case(&["The bug is in ", "auth.rs, line 7."], true ; "compacted_before_the_rest")]
+    #[test_case(&["The bug is in ", "", "auth.rs, line 7."], false ; "nudged_before_the_rest")]
+    fn a_cut_answer_is_reported_whole(parts: &[&str], compacts: bool) {
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        let mut events = vec![
+            turn_complete("Let me look."),
+            AgentEvent::ToolResultsSubmitted {
+                message: Box::default(),
+            },
+        ];
+        for part in parts {
+            events.push(turn_complete(part));
+            if part.is_empty() {
+                events.push(AgentEvent::Nudge);
+            }
+        }
+        if compacts {
+            let last_part = events.len() - 1;
+            events.splice(
+                last_part..last_part,
+                [
+                    AgentEvent::CompactionStarted,
+                    turn_complete(COMPACTION_SUMMARY),
+                    AgentEvent::CompactionDone {
+                        context_size_before: 0,
+                        context_size_after: 0,
+                        context_window: 0,
+                        summary: COMPACTION_SUMMARY.into(),
+                        duration_ms: 0,
+                        plugin: None,
+                    },
+                ],
+            );
+        }
+        events.push(run_done(RunTotals::default()));
+
+        for event in events {
+            pump.handle(top_level(event)).unwrap();
+        }
+
+        let last_line = iter::from_fn(|| out_rx.try_recv().ok()).last().unwrap();
+        let result: Value = serde_json::from_str(&last_line).unwrap();
+        assert_eq!(result["type"], RESULT_TYPE);
+        assert_eq!(result["result"], WHOLE_ANSWER);
+    }
+
     /// The SDK has no history replay, so the line goes out live as a system
     /// message. A host notice and a child's line stay out.
     #[test]
@@ -2476,22 +2576,8 @@ mod tests {
 
         pump.handle(top_level(text("chat"))).unwrap();
         pump.handle(from_subagent(TASK_A, text("task"))).unwrap();
-        pump.handle(from_subagent(
-            TASK_A,
-            AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-                message: Message::user("task".into()),
-                usage: TokenUsage::default(),
-                model: String::new(),
-                provider: Default::default(),
-                cost: None,
-                subsidised_list_cost: None,
-                context_size: None,
-                context_window: 0,
-                duration_ms: 0,
-                ttft_ms: None,
-            })),
-        ))
-        .unwrap();
+        pump.handle(from_subagent(TASK_A, turn_complete("task")))
+            .unwrap();
         pump.handle(top_level(text("more"))).unwrap();
         pump.handle(from_subagent(TASK_A, text("cut short")))
             .unwrap();
