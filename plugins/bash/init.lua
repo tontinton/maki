@@ -469,6 +469,15 @@ local WALK_THROUGH_TYPES = {
   redirected_statement = true,
 }
 
+-- What counts as a command inside a block or a substitution. The words and
+-- quotes around it do not.
+local COMMAND_TYPES = {
+  command = true,
+  declaration_command = true,
+  test_command = true,
+  unset_command = true,
+}
+
 local function node_text(node, source)
   return maki.treesitter.get_node_text(node, source):match("^%s*(.-)%s*$")
 end
@@ -618,12 +627,29 @@ local function file_tool_note(command, ctx)
   return #items > 0 and FILE_TOOL_NOTE:format(table.concat(items, ", ")) or nil
 end
 
+local collect_commands
+
+local function collect_nested(node, source, nested)
+  for child in node:iter_children() do
+    local kind = child:type()
+    if COMMAND_TYPES[kind] or WALK_THROUGH_TYPES[kind] then
+      for _, cmd in ipairs(collect_commands(child, source, nested)) do
+        nested[#nested + 1] = cmd
+      end
+    else
+      collect_nested(child, source, nested)
+    end
+  end
+end
+
 -- Anything we don't walk through becomes one scope, its own text. That covers
 -- plain commands and the block forms (`if`, `while`, subshells) we deliberately
 -- keep whole, plus any node type we never thought of, which is what we want:
--- an unknown node has to end up in front of the user, not get dropped.
-local function collect_commands(node, source)
+-- an unknown node has to end up in front of the user, not get dropped. The
+-- commands inside such a scope go to `nested`, for the deny rules.
+function collect_commands(node, source, nested)
   if not WALK_THROUGH_TYPES[node:type()] then
+    collect_nested(node, source, nested)
     local text = node_text(node, source)
     return text ~= "" and { text } or {}
   end
@@ -633,9 +659,10 @@ local function collect_commands(node, source)
     local kind = child:type()
     if child:named() and kind ~= "comment" then
       if REDIRECT_TYPES[kind] then
+        collect_nested(child, source, nested)
         redirects[#redirects + 1] = node_text(child, source)
       else
-        for _, cmd in ipairs(collect_commands(child, source)) do
+        for _, cmd in ipairs(collect_commands(child, source, nested)) do
           out[#out + 1] = cmd
         end
       end
@@ -725,21 +752,21 @@ maki.api.register_tool({
     end
 
     local root = parser:parse()[1]:root()
-    if root:has_error() then
-      return { scopes = { command }, force_prompt = true }
-    end
-
-    local segments = collect_commands(root, command)
+    local nested = {}
+    local segments = collect_commands(root, command, nested)
     -- The tree may miss a command here, so only the user can allow the line, and
     -- we ask about all of it. But yolo skips that question, so the commands we did
     -- find go along for the deny rules.
-    if contains_any(command, MISREAD_LINE_BREAKS) or is_complex(root, command) then
-      return { scopes = { command }, force_prompt = true, deny_scopes = segments }
+    if root:has_error() or contains_any(command, MISREAD_LINE_BREAKS) or is_complex(root, command) then
+      table.move(segments, 1, #segments, #nested + 1, nested)
+      return { scopes = { command }, force_prompt = true, deny_scopes = nested }
     end
     if #segments == 0 then
       segments = { command }
     end
-    return { scopes = segments, force_prompt = false }
+    -- A deny rule only looks at how a scope starts, so it needs the `rm` inside a
+    -- loop on its own.
+    return { scopes = segments, force_prompt = false, deny_scopes = nested }
   end,
 
   header = function(input)

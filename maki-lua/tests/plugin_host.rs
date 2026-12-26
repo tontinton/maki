@@ -6449,12 +6449,46 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
 }
 
 /// A deny rule like `rm *` has to find its command in a line that is prompted
-/// for as a whole.
-#[test]
-fn bash_permission_scopes_whole_line_keeps_deny_scopes() {
+/// for as a whole. A plain command is already its own scope, so it adds none.
+#[test_case::test_case("rm -rf y", false, &[] ; "plain_command")]
+#[test_case::test_case("echo \"a; rm -rf y\"", false, &[] ; "quoted_text")]
+#[test_case::test_case(
+    "for d in a b; do rm -rf \"$d\" 2>&1; done",
+    false,
+    &["rm -rf \"$d\" 2>&1"]
+    ; "for_loop"
+)]
+#[test_case::test_case(
+    "(cd x && rm -rf y)",
+    true,
+    &["cd x", "rm -rf y", "(cd x && rm -rf y)"]
+    ; "subshell"
+)]
+#[test_case::test_case(
+    "echo $(rm -rf y)",
+    true,
+    &["rm -rf y", "echo $(rm -rf y)"]
+    ; "substitution"
+)]
+#[test_case::test_case(
+    "cd x && rm -rf y && echo \"${A:-'z'}\"",
+    true,
+    &["cd x", "rm -rf y", "echo \"${A:-'z'}\""]
+    ; "quotes_read_differently"
+)]
+#[test_case::test_case(
+    "if x; then rm -rf y",
+    true,
+    &["x", "rm -rf y", "if x; then rm -rf y"]
+    ; "broken_tree"
+)]
+fn bash_permission_scopes_whole_line_keeps_deny_scopes(
+    command: &str,
+    force_prompt: bool,
+    deny_scopes: &[&str],
+) {
     let (reg, _host) = builtins_host();
 
-    let command = "cd x && rm -rf y && echo \"${A:-'z'}\"";
     let input = serde_json::json!({ "command": command });
     let entry = reg.get("bash").expect("bash registered");
     let inv = entry.tool.parse(&input).expect("parse failed");
@@ -6462,13 +6496,9 @@ fn bash_permission_scopes_whole_line_keeps_deny_scopes() {
         .block_on(inv.permission_scopes())
         .expect("permission_scopes returned None");
 
-    assert!(scopes.force_prompt);
+    assert_eq!(scopes.force_prompt, force_prompt);
     assert_eq!(scopes.scopes, [command]);
-    assert!(
-        scopes.deny_scopes.iter().any(|s| s == "rm -rf y"),
-        "deny scopes: {:?}",
-        scopes.deny_scopes
-    );
+    assert_eq!(scopes.deny_scopes, deny_scopes);
 }
 
 /// A command the tree hides must still force a prompt, or an allow rule like

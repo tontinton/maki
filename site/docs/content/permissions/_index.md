@@ -242,7 +242,9 @@ Some constructs are too complex to analyze statically, so they always trigger a 
 - A pipe, `&&` or `||` on the first line of a heredoc: `cat <<EOF | sh`
 - Quotes the parser may read differently than Bash: `"${x:-'...'}"`, `$'it\'s'`
 
-Brace groups `{ ... }` and control flow (`if`, `for`, …) are segmented when possible; they do not by themselves force a prompt the way substitutions do.
+Brace groups `{ ... }` and control flow (`if`, `for`, …) are checked as one scope, and they do not by themselves force a prompt the way substitutions do.
+
+Deny rules also look at the commands inside all of these, so `deny = ["rm *"]` blocks `for f in *; do rm "$f"; done` and `echo $(rm x)`, with YOLO on too. In a line the parser cannot fully read, they see only the commands it did find. A pattern matches from the start of a command, so `sudo rm x`, `FOO=1 rm x` and `bash -c "rm x"` need rules of their own.
 
 ## Plugin Permissions
 
