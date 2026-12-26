@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
+use maki_config::providers::all_builtins;
 use maki_config::{ModelPolicy, ProviderConfig, SessionDefaults};
 use maki_providers::model::{Model, ModelError, ModelTier};
 use maki_providers::provider::provider_for_slug;
@@ -40,6 +41,15 @@ const PROVIDER_PRIORITY: &[&str] = &[
     "regolo",
 ];
 const STARTUP_TIERS: [ModelTier; 2] = [ModelTier::Strong, ModelTier::Medium];
+
+/// Nobody logged in to a provider yet, the one failure here that a login fixes.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "no provider available - set an API key (e.g. ANTHROPIC_API_KEY), run `maki auth login`, or use -m to specify a model{policy_note}\n\nSee https://maki.sh/docs/providers/ for setup instructions"
+)]
+pub struct NoProvider {
+    policy_note: &'static str,
+}
 
 /// The model to start on, plus a warning when the saved one had to be skipped.
 /// A saved model the policy excludes is skipped quietly, as the user chose that.
@@ -96,21 +106,24 @@ async fn fallback_model(provider_config: &ProviderConfig) -> Result<Model> {
             .context("invalid default_model in config");
     }
     auto_detect_model(policy).ok_or_else(|| {
+        if excludes_every_candidate(policy) {
+            return eyre!(
+                "no model to start on - the allowed_models/excluded_models policy excludes every candidate, check it for a typo or use -m to specify an allowed model"
+            );
+        }
         let policy_note = if policy.is_restrictive() {
             "\nnote: an allowed_models/excluded_models policy is active and may exclude every candidate"
         } else {
             ""
         };
-        eyre!(
-            "no provider available - set an API key (e.g. ANTHROPIC_API_KEY), run `maki auth login`, or use -m to specify a model{policy_note}\n\nSee https://maki.sh/docs/providers/ for setup instructions"
-        )
+        NoProvider { policy_note }.into()
     })
 }
 
 /// A plugin provider that gets credentials from a hook resolves them on its
 /// first request, so being registered is enough here: broken credentials fail
 /// that request instead of quietly switching providers.
-fn provider_ready(slug: &str) -> Result<(), AgentError> {
+pub fn provider_ready(slug: &str) -> Result<(), AgentError> {
     provider_for_slug(slug, Timeouts::default()).map(drop)
 }
 
@@ -134,22 +147,40 @@ async fn from_spec_or_warm_catalog(spec: &str) -> Result<Model> {
 }
 
 fn auto_detect_model(policy: &ModelPolicy) -> Option<Model> {
-    for tier in STARTUP_TIERS {
-        for &slug in PROVIDER_PRIORITY {
-            if provider_ready(slug).is_ok()
-                && let Ok(model) = Model::from_tier(slug, tier)
-                && policy.allows(&model.spec())
-            {
-                return Some(model);
-            }
-        }
-    }
     let mut checked = HashSet::new();
-    user_provider_models()
+    startup_models()
         .filter(|model| policy.allows(&model.spec()))
         .find(|model| {
             checked.insert(Arc::clone(&model.provider)) && provider_ready(&model.provider).is_ok()
         })
+}
+
+/// A login saves the default model of its provider or plan, or makes one of
+/// [`startup_models`] ready. A typo in `allowed_models` can exclude them all,
+/// and then no login helps.
+fn excludes_every_candidate(policy: &ModelPolicy) -> bool {
+    let mut saved_by_login = all_builtins().into_iter().flat_map(|builtin| {
+        let plans = builtin.plans.unwrap_or_default().iter();
+        plans
+            .filter_map(|(_, plan)| plan.default_model)
+            .chain(builtin.default_model)
+    });
+    // Aperture's default is empty, and `*/*` does not exclude that.
+    !saved_by_login.any(|spec| !spec.is_empty() && policy.allows(spec))
+        && !startup_models().any(|model| policy.allows(&model.spec()))
+}
+
+/// What maki picks from when nobody chose a model, best first.
+fn startup_models() -> impl Iterator<Item = Model> {
+    STARTUP_TIERS
+        .into_iter()
+        .flat_map(|tier| {
+            PROVIDER_PRIORITY
+                .iter()
+                .map(move |slug| Model::from_tier(slug, tier))
+        })
+        .filter_map(Result::ok)
+        .chain(user_provider_models())
 }
 
 /// Lua plugin providers, then `providers.toml` entries. They come after the
@@ -354,7 +385,7 @@ mod tests {
     use serde_json::Value;
     use test_case::test_case;
 
-    use super::{DEFAULT_LOG_LEVEL, ProjectJson, build_log_filter, resolve_model};
+    use super::{DEFAULT_LOG_LEVEL, NoProvider, ProjectJson, build_log_filter, resolve_model};
 
     const FOREIGN: &str = "other_crate=debug";
     const FOREIGN_EMPTY_PIECES: &str = ",other_crate=debug,,";
@@ -383,6 +414,33 @@ mod tests {
 
         assert_eq!(model.spec(), ALLOWED_MODEL);
         assert_eq!(warning, None);
+    }
+
+    #[test_case("anthropic/*", "", true ; "a_provider_maki_picks_by_itself")]
+    #[test_case("google/*", "", true ; "a_provider_only_its_login_picks")]
+    #[test_case("zai/glm-5.4", "", true ; "a_model_only_the_login_to_a_plan_picks")]
+    #[test_case("anthropc/*", "", false ; "a_typo")]
+    #[test_case("*", "*/*", false ; "everything_excluded")]
+    #[tokio::test]
+    async fn a_login_is_missing_only_if_the_policy_leaves_a_candidate(
+        allowed: &str,
+        excluded: &str,
+        helps: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let config = ProviderConfig {
+            model_policy: ModelPolicy::new(&[allowed.into()], &[excluded.into()]).unwrap(),
+            ..ProviderConfig::default()
+        };
+
+        // Whoever runs this may have a key, and then there is a model.
+        let login_helps = match resolve_model(None, &config, &storage).await {
+            Ok(_) => true,
+            Err(error) => error.is::<NoProvider>(),
+        };
+
+        assert_eq!(login_helps, helps);
     }
 
     #[test]

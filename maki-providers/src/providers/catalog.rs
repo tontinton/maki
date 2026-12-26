@@ -252,9 +252,11 @@ impl ProviderData {
         }
         let Some(tier) = self.quirks.free_tier else {
             let slug = &self.slug;
-            return Err(config_error(format!(
-                "no API key configured for provider '{slug}'; run `maki auth login {slug}`"
-            )));
+            return Err(AgentError::NotConfigured {
+                message: format!(
+                    "no API key configured for provider '{slug}'; run `maki auth login {slug}`"
+                ),
+            });
         };
         let auth = self.auth_for(tier.public_key)?;
         Ok(if allow_free_fallback {
@@ -1226,7 +1228,7 @@ mod tests {
             quirks: ProviderQuirks::default(),
         }));
         let result = super::CatalogProvider::new(data, &state_dir, Timeouts::default(), true);
-        assert!(matches!(result, Err(AgentError::Config { .. })));
+        assert!(matches!(result, Err(AgentError::NotConfigured { .. })));
     }
 
     #[test_case("opencode",    true,  true  ; "zen_with_session")]

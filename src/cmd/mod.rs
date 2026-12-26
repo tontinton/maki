@@ -212,6 +212,12 @@ async fn cli_stack(
 pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
     cli.check_run_path_flags()?;
+    // An editor can only add flags to the `maki acp` it already runs.
+    if let Some(Command::Acp { login: true, .. }) = cli.command {
+        cli.command = Some(Command::Auth {
+            action: AuthAction::Login { provider: None },
+        });
+    }
     // First, so anything moved out of `~/.maki` lands before this start writes
     // a file of its own. `migrate xdg` is the same move asked for by hand.
     let legacy_notice = match cli.command {
@@ -317,7 +323,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Rollback) => {
             update::rollback().map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
         }
-        Some(Command::Acp { model, yolo }) => {
+        Some(Command::Acp { model, yolo, .. }) => {
             acp::run(&cli, model, yolo, trust_mode, legacy_notice).await?;
         }
         Some(Command::Migrate { action }) => match action {

@@ -266,11 +266,12 @@ MAKI_DISABLE_UPDATE=1 cargo build --release
 maki acp
 maki acp -m anthropic/claude-sonnet-4-6
 maki acp --yolo
+maki acp --login            # maki auth login, for the login button of an editor
 maki --no-jit acp
 maki --append-system-prompt "..." acp
 ```
 
-Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model` and `--yolo`. Global flags like `--no-jit` must come before the subcommand.
+Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model`, `--yolo` and `--login`. Global flags like `--no-jit` must come before the subcommand.
 
 ### `maki index`
 
