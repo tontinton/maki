@@ -6482,6 +6482,18 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
     &["x", "rm -rf y", "if x; then rm -rf y"]
     ; "broken_tree"
 )]
+#[test_case::test_case(
+    "git status\n\\\nrm -rf y > f\n\\\nrm z",
+    true,
+    &["rm -rf y", "rm z", "git status\n\\\nrm -rf y > f\n\\\nrm z"]
+    ; "lines_glued_by_a_backslash"
+)]
+#[test_case::test_case(
+    "rm -rf y\ngit status 2>&1 >",
+    true,
+    &["rm -rf y", "git status 2>&1 >"]
+    ; "redirect_without_a_target"
+)]
 fn bash_permission_scopes_whole_line_keeps_deny_scopes(
     command: &str,
     force_prompt: bool,
@@ -6547,6 +6559,10 @@ fn bash_permission_scopes_whole_line_keeps_deny_scopes(
 #[test_case::test_case("[[ x =~ a'\\'[[ ]]; touch m #' ]]" ; "test_regex_with_quote")]
 #[test_case::test_case("[[ x == ab' ]] && echo ' ]]; echo $(touch m) #'" ; "test_pattern_with_quote")]
 #[test_case::test_case("echo == a; touch m #}" ; "regex_outside_test")]
+#[test_case::test_case("git status\n\\touch m" ; "line_starts_with_backslash")]
+#[test_case::test_case("export x > f\n\\touch m" ; "line_glued_to_redirect")]
+#[test_case::test_case("git status\n\\\n> m" ; "redirect_glued_to_command")]
+#[test_case::test_case("git status > $\ntouch m" ; "line_glued_to_dollar")]
 fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
     let (reg, _host) = builtins_host();
 
@@ -6578,6 +6594,9 @@ fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
 #[test_case::test_case("cat <<'E' > out\n `x`\nE\necho hi" ; "quoted_heredoc_into_file")]
 #[test_case::test_case("cat <<-E\n\thi\n\tE" ; "heredoc_dash_tab_indented_end")]
 #[test_case::test_case("echo ${x%.*}" ; "expansion_pattern")]
+#[test_case::test_case("git log \\\n  --oneline \\\n  \\a" ; "joined_lines")]
+#[test_case::test_case("cat <<E > out\n\\`\\`\\`sh\nE" ; "heredoc_into_file_starts_with_backslash")]
+#[test_case::test_case("rg \"^a$\nb\"" ; "dollar_before_line_break_in_string")]
 #[test_case::test_case("rg \"Vec<(String, u32)>\" src" ; "input_process_substitution_in_string")]
 #[test_case::test_case("node -e \"xs.map(x=>(x*2))\"" ; "output_process_substitution_in_string")]
 #[test_case::test_case("cat <<E\nx=>({a:x}) $HOME\nE" ; "process_substitution_in_heredoc")]
