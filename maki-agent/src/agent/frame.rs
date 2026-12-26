@@ -44,8 +44,9 @@ pub(crate) const FRAME_REBUILT: &str =
 pub struct RunContext {
     pub system: String,
     pub tools: RequestTools,
-    /// What `system` states. `None` when the host wrote it: we don't know
-    /// which facts it mentions, so we never send updates about any.
+    /// What is true now. `system` states the same, except in a fork. `None`
+    /// when the host wrote it: we don't know which facts it mentions, so we
+    /// never send updates about any.
     pub facts: Option<PromptFacts>,
     /// Prompt text the host wrote itself. We can't describe a change to it in
     /// an update, so a frame is only reused while it stays the same.
@@ -342,12 +343,12 @@ pub(crate) fn fit_frame(
             FrameFit::Kept
         }
         stored => {
-            let inherited = history
-                .frame()
-                .map(|frame| inherited_facts(&frame.facts_at_start(), context.facts.as_ref()))
-                .unwrap_or_default();
             let mut frame = build_frame(context, fingerprint, mcp, model);
-            frame.stored.inherited = inherited;
+            if let Some(replaced) = history.frame() {
+                frame.keep_stated_facts(replaced);
+                frame.stored.inherited =
+                    inherited_facts(&replaced.facts_at_start(), frame.stored.facts.as_ref());
+            }
             history.unbind_thinking();
             history.set_frame(frame);
             if stored.is_some() {
@@ -367,9 +368,20 @@ pub(crate) struct NewFrame {
     pub live: LiveFrame,
 }
 
+impl NewFrame {
+    /// The same text states the same facts, whatever is true by now. A fork
+    /// always reuses the text of its origin, so without this its new frame
+    /// would claim today's facts and no update would correct the old ones.
+    pub(crate) fn keep_stated_facts(&mut self, replaced: &StoredFrame) {
+        if self.stored.prefix() == replaced.prefix() {
+            self.stored.facts.clone_from(&replaced.facts);
+        }
+    }
+}
+
 /// What [`fit_frame`] builds when it replaces a frame, without touching
-/// history. It inherits no facts: the transcript it goes with was rewritten,
-/// and the new prompt states every fact in full.
+/// history. It inherits no facts, because the transcript it goes with was
+/// rewritten.
 pub(crate) fn new_frame(context: RunContext, mcp: Option<&McpSession>, model: &Model) -> NewFrame {
     let fingerprint = fingerprint(&context, mcp, model);
     build_frame(context, fingerprint, mcp, model)
@@ -701,6 +713,33 @@ mod tests {
             assert_eq!(fork.request_prefix(), origin.request_prefix());
             assert_eq!(fork.as_slice(), origin.as_slice());
         }
+    }
+
+    /// A compaction drops the updates that corrected the origin's prompt, so
+    /// the model is back to what that text says until the next update.
+    #[test_case("a", FrameFit::Kept ; "tools_of_its_origin")]
+    #[test_case("b", FrameFit::Rebuilt ; "tools_of_its_own")]
+    fn a_compacted_fork_holds_what_its_old_prompt_states(tools: &str, fit: FrameFit) {
+        let native = model(NATIVE_MODEL);
+        let stated = facts();
+        let mut origin = History::new(vec![Message::user(REPLY.into())]);
+        let started = RunContext {
+            facts: stated.prompt.clone(),
+            ..context("a", REPLACE)
+        };
+        fit_frame(&mut origin, started, None, &native);
+        let mut moved = stated.clone();
+        prompt(&mut moved).cwd = "/worktree".into();
+        prompt(&mut moved).instructions.clear();
+        origin.push(context_update(&stated, &moved, &ResolvedPrompts::default()).unwrap());
+
+        let forked = RunContext::forked(origin.snapshot(), context(tools, "").tools, &native);
+        let mut fork = History::new(origin.as_slice().to_vec()).with_frame(origin.frame().cloned());
+        assert_eq!(fit_frame(&mut fork, forked.clone(), None, &native), fit);
+        assert_eq!(fork.told().unwrap(), moved);
+
+        fork.restart(Vec::new(), new_frame(forked, None, &native), 0);
+        assert_eq!(fork.told().unwrap(), stated);
     }
 
     #[test]

@@ -347,17 +347,21 @@ impl History {
 
     /// For compaction: installs the rewritten transcript and its new `frame`
     /// in one step and publishes once, so no reader, and no failure after it,
-    /// ever sees a transcript without a frame. Context updates go: they were
-    /// changes against the old prompt, which the new one states in full.
+    /// ever sees a transcript without a frame. Context updates go: a fresh
+    /// prompt states those changes itself, and under the old text of a fork
+    /// the next update tells them again.
     /// Thinking is unbound, as signatures belong to the old prefix, and the
     /// epoch moves, so nothing sent before counts as cached. The last request
     /// goes too, so the old frame and wire it holds are released now.
     pub(crate) fn restart(
         &mut self,
         mut messages: Vec<Message>,
-        frame: NewFrame,
+        mut frame: NewFrame,
         prompt_start: usize,
     ) {
+        if let Some(replaced) = self.frame() {
+            frame.keep_stated_facts(replaced);
+        }
         messages.retain(|m| !m.is_context_update());
         unbind_thinking(&mut messages);
         self.prompt_start = prompt_start;
