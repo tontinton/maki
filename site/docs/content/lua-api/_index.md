@@ -1296,7 +1296,9 @@ permissions look at the call, and `tool.<name>.output` on the text it
 produced. Both take `function(prev, value, ctx)` and answer with a
 table to replace the value, nothing to leave it alone, or
 `nil, reason` to stop the call. An input layer can also answer
-`value, { ask = reason }` to make the user approve the call. Name the
+`value, { ask = reason }` to make the user approve the call. An output
+layer can also set `value.display`, markdown that the user sees below the
+tool row and the model does not. Name the
 tool `*` (`tool.*.input`) to wrap every tool. What a layer costs is in
 the [Hooks price table](/docs/hooks/#rules).
 

@@ -21,7 +21,8 @@ use crate::mcp::{
 };
 use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
 use crate::tools::hook::{
-    Authority, ChainCut, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict, bounded,
+    Authority, ChainCut, HookCall, HookStage, OUTPUT_DISPLAY, OUTPUT_IS_ERROR, OUTPUT_TEXT,
+    Verdict, bounded,
 };
 use crate::tools::registry::{BoxFuture, InstalledHook, RegisteredTool, Tool, ToolInvocation};
 use crate::tools::{
@@ -489,14 +490,14 @@ impl<'a> Hook<'a> {
             "a tool output hook ran on an already-published output: whoever \
              published it before this point turned every hook into a deep copy"
         );
-        let Some(text) = Arc::make_mut(&mut done.output).filterable_text_mut() else {
+        let Some(output) = Arc::make_mut(&mut done.output).filterable_mut() else {
             debug!(
                 tool = %self.tool,
                 "output hook skipped: this output renders from fields, not prose"
             );
             return;
         };
-        let value = json!({ OUTPUT_TEXT: &*text, OUTPUT_IS_ERROR: was_error });
+        let value = json!({ OUTPUT_TEXT: &output.text, OUTPUT_IS_ERROR: was_error });
         let call = HookCall {
             receipt,
             ..self.call(HookStage::Output, &done.id, Some(input))
@@ -505,10 +506,10 @@ impl<'a> Hook<'a> {
             .fire(HookStage::Output, call, value, Verdict::Unchanged)
             .await;
         let denied = matches!(verdict, Verdict::Denied(_));
-        let (rewritten, is_error) = match verdict {
+        let (rewritten, is_error, display) = match verdict {
             Verdict::Unchanged | Verdict::Ask { .. } => return,
             // Nothing left to stop, so the reason becomes what the model reads.
-            Verdict::Denied(reason) => (reason, true),
+            Verdict::Denied(reason) => (reason, true, None),
             Verdict::Replaced(value) => match value.get(OUTPUT_TEXT).and_then(Value::as_str) {
                 Some(replaced) => (
                     replaced.to_owned(),
@@ -516,6 +517,11 @@ impl<'a> Hook<'a> {
                         .get(OUTPUT_IS_ERROR)
                         .and_then(Value::as_bool)
                         .unwrap_or(was_error),
+                    value
+                        .get(OUTPUT_DISPLAY)
+                        .and_then(Value::as_str)
+                        .filter(|display| !display.is_empty())
+                        .map(str::to_owned),
                 ),
                 None => {
                     warn!(
@@ -527,7 +533,8 @@ impl<'a> Hook<'a> {
                 }
             },
         };
-        *text = rewritten;
+        output.text = rewritten;
+        output.display = display;
         done.is_error = is_error;
         if denied {
             Arc::make_mut(&mut done.output).drop_images();
@@ -1604,6 +1611,7 @@ mod tests {
     const HOOK_DENIED: &str = "sudo rm -rf /";
     const HOOK_DENY_REASON: &str = "not on my watch";
     const HOOK_OUTPUT_TEXT: &str = "trimmed";
+    const HOOK_DISPLAY: &str = "for the user";
     const HOOK_PERMISSION: Permission = Permission::Run;
     const HOOK_REACH: ToolReach = ToolReach::Capability {
         permission: HOOK_PERMISSION,
@@ -2285,6 +2293,28 @@ mod tests {
         }
     }
 
+    fn show_the_user(stage: HookStage, value: &Value) -> Verdict {
+        match stage {
+            HookStage::Input => Verdict::Unchanged,
+            HookStage::Output => {
+                let mut value = value.clone();
+                value[OUTPUT_DISPLAY] = HOOK_DISPLAY.into();
+                Verdict::Replaced(value)
+            }
+        }
+    }
+
+    fn show_the_user_nothing(stage: HookStage, value: &Value) -> Verdict {
+        match stage {
+            HookStage::Input => Verdict::Unchanged,
+            HookStage::Output => {
+                let mut value = value.clone();
+                value[OUTPUT_DISPLAY] = "".into();
+                Verdict::Replaced(value)
+            }
+        }
+    }
+
     fn replace_the_output_without_text(stage: HookStage, _value: &Value) -> Verdict {
         match stage {
             HookStage::Input => Verdict::Unchanged,
@@ -2329,6 +2359,21 @@ mod tests {
 
         assert!(hook.at(HookStage::Output).is_some());
         assert_eq!(done.output.images().len(), images);
+    }
+
+    #[test_case(show_the_user,         Some(HOOK_DISPLAY) ; "display_is_kept")]
+    #[test_case(show_the_user_nothing, None               ; "empty_display_is_none")]
+    #[test_case(replace_the_output,    None               ; "no_display")]
+    #[tokio::test]
+    async fn the_output_stage_can_show_text_to_the_user_alone(
+        answer: fn(HookStage, &Value) -> Verdict,
+        expected: Option<&str>,
+    ) {
+        let (ctx, _hook) = plain_hooked_ctx(RecordingHook::answering(answer));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
+
+        assert_eq!(done.output.display(), expected);
+        assert!(!done.output.as_text().contains(HOOK_DISPLAY));
     }
 
     /// An output the UI renders from fields carries no prose to lend, and
