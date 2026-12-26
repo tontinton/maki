@@ -641,10 +641,12 @@ fn clipboard_may_be_remote(get: impl Fn(&str) -> Option<String>) -> bool {
 /// ssh forwards `LC_TERMINAL` and `TERM` but not `TMUX` or `STY`, so for an ssh
 /// started inside tmux or screen only `TERM` tells that iTerm2 is not the
 /// terminal Maki writes to. mosh logs in over ssh, so it gets `LC_TERMINAL` too,
-/// but then it draws the screen itself and drops OSC 9 and images.
+/// but then it draws the screen itself and drops OSC 9 and images. Zellij before
+/// 0.45 drops OSC 9 too and keeps `TERM` as it was, but it does pass the bell on.
 fn lc_terminal_is_iterm2(get: impl Fn(&str) -> Option<String>) -> bool {
     get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
         && get(MOSH_CHILD_VAR).is_none()
+        && TerminalMux::from_env(&get) != TerminalMux::Zellij
         && get("TERM").is_none_or(|term| {
             !MUX_TERM_PREFIXES
                 .iter()
@@ -1228,6 +1230,7 @@ mod tests {
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "tmux-256color")], false ; "ssh_from_tmux")]
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "screen.xterm-256color")], false ; "ssh_from_screen")]
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color"), (MOSH_CHILD_VAR, "1")], false ; "mosh")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color"), ("ZELLIJ", "0")], false ; "zellij_over_ssh")]
     #[test_case(&[("LC_TERMINAL", "OtherTerm"), ("TERM", "xterm-256color")], false ; "other_terminal")]
     fn lc_terminal_names_iterm2_only_outside_a_mux(env: &[(&str, &str)], expected: bool) {
         assert_eq!(lc_terminal_is_iterm2(env_lookup(env)), expected);
