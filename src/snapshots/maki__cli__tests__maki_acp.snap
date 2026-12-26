@@ -13,5 +13,8 @@ Options:
       --yolo
           Skip all permission prompts
 
+      --login
+          Run `maki auth login` and exit, for the login button of an editor
+
   -h, --help
           Print help

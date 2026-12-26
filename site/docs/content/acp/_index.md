@@ -41,7 +41,7 @@ maki acp --yolo
 maki --no-jit acp
 ```
 
-`maki acp` takes only `-m` / `--model` and `--yolo`. Global flags go before the subcommand: `maki --no-jit acp`, not `maki acp --no-jit`. `--allowed-tools` and `--disallowed-tools` apply to every session: `maki --allowed-tools read,grep acp`.
+`maki acp` takes only `-m` / `--model`, `--yolo` and [`--login`](#login). Global flags go before the subcommand: `maki --no-jit acp`, not `maki acp --no-jit`. `--allowed-tools` and `--disallowed-tools` apply to every session: `maki --allowed-tools read,grep acp`.
 
 ## What works
 
@@ -54,12 +54,16 @@ maki --no-jit acp
 - **Live tool calls.** Tool progress streams as it happens, including subagents and batched calls.
 - **Images and context.** Prompts can include images and editor-attached files.
 
-Authentication, providers, and permissions come from your normal Maki config, so set up [providers](/docs/providers/) first.
+Authentication, providers, and permissions come from your normal Maki config.
 
 The editor picks each session's working directory, and that folder's own
 [trust](/docs/folder-trust/) decides whether its `.maki` config loads. ACP never
 asks, so trust a project with `maki trust add` in it, match it with a
 `trust.paths` pattern, or start the server with `maki --trust acp`.
+
+## Login
+
+With no [provider](/docs/providers/) set up, or when one rejects your key, the editor asks you to log in. An editor that can open a terminal, like Zed, has a button for it. The button runs `maki acp --login`, which is `maki auth login`. Without a button, run `maki auth login` yourself. The next session starts on the new provider, with no restart.
 
 ## Sessions
 

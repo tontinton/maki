@@ -1,9 +1,10 @@
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
-    AgentCapabilities, Implementation, InitializeResponse, LoadSessionResponse, McpCapabilities,
-    NewSessionResponse, PromptCapabilities, SessionCapabilities, SessionCloseCapabilities,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
+    AgentCapabilities, AuthMethod, AuthMethodTerminal, ClientCapabilities, Implementation,
+    InitializeResponse, LoadSessionResponse, McpCapabilities, NewSessionResponse,
+    PromptCapabilities, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionListCapabilities, SessionMode,
+    SessionModeId, SessionModeState,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -13,7 +14,10 @@ const MODE_PLAN: &str = "plan";
 
 pub const MODEL_CONFIG_ID: &str = "model";
 
-pub fn initialize_response() -> InitializeResponse {
+const LOGIN_METHOD_ID: &str = "maki-login";
+const LOGIN_FLAG: &str = "--login";
+
+pub fn initialize_response(client: &ClientCapabilities) -> InitializeResponse {
     InitializeResponse::new(ProtocolVersion::V1)
         .agent_capabilities(
             AgentCapabilities::new()
@@ -26,8 +30,20 @@ pub fn initialize_response() -> InitializeResponse {
                         .close(SessionCloseCapabilities::new()),
                 ),
         )
-        .auth_methods(vec![])
+        .auth_methods(auth_methods(client))
         .agent_info(Implementation::new("maki", VERSION))
+}
+
+/// The client adds the flag to the command it started us with and runs that in
+/// a terminal. The spec lets us offer it only to a client that said it can.
+fn auth_methods(client: &ClientCapabilities) -> Vec<AuthMethod> {
+    if !client.auth.terminal {
+        return Vec::new();
+    }
+    let login = AuthMethodTerminal::new(LOGIN_METHOD_ID, "Log in to a provider")
+        .description("Run `maki auth login` in the terminal".to_owned())
+        .args(vec![LOGIN_FLAG.to_owned()]);
+    vec![AuthMethod::Terminal(login)]
 }
 
 pub fn mode_state(current: &str) -> SessionModeState {
@@ -72,5 +88,21 @@ pub fn mode_id_to_agent_mode(mode_id: &str) -> Option<maki_agent::AgentMode> {
             Some(maki_agent::AgentMode::Plan(plan_path))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_client_protocol_schema::v1::AuthCapabilities;
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case(true ; "a_client_with_a_terminal")]
+    #[test_case(false ; "a_client_without_one")]
+    fn the_login_is_offered_only_to(terminal: bool) {
+        let client = ClientCapabilities::new().auth(AuthCapabilities::new().terminal(terminal));
+
+        assert_eq!(auth_methods(&client).is_empty(), !terminal);
     }
 }

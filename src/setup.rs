@@ -41,6 +41,15 @@ const PROVIDER_PRIORITY: &[&str] = &[
 ];
 const STARTUP_TIERS: [ModelTier; 2] = [ModelTier::Strong, ModelTier::Medium];
 
+/// Nobody logged in to a provider yet, the one failure here that a login fixes.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "no provider available - set an API key (e.g. ANTHROPIC_API_KEY), run `maki auth login`, or use -m to specify a model{policy_note}\n\nSee https://maki.sh/docs/providers/ for setup instructions"
+)]
+pub struct NoProvider {
+    policy_note: &'static str,
+}
+
 /// The model to start on, plus a warning when the saved one had to be skipped.
 /// A saved model the policy excludes is skipped quietly, as the user chose that.
 /// Logging is not up this early, so the caller has to show the warning.
@@ -101,9 +110,7 @@ async fn fallback_model(provider_config: &ProviderConfig) -> Result<Model> {
         } else {
             ""
         };
-        eyre!(
-            "no provider available - set an API key (e.g. ANTHROPIC_API_KEY), run `maki auth login`, or use -m to specify a model{policy_note}\n\nSee https://maki.sh/docs/providers/ for setup instructions"
-        )
+        NoProvider { policy_note }.into()
     })
 }
 

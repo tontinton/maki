@@ -121,6 +121,9 @@ struct SessionState {
 }
 
 struct Server {
+    /// For the discovery after a login. Weak, so one in flight cannot keep the
+    /// loop alive once stdin closes.
+    in_tx: WeakUnboundedSender<Incoming>,
     out_tx: UnboundedSender<Value>,
     model_specs: Vec<String>,
     client_elicits_form: bool,
@@ -215,6 +218,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     discover_models(Arc::clone(&stack.model_policy), in_tx.downgrade());
     let relay = Relay::new(child_env, out_tx.clone(), relay_sink(in_tx.downgrade()));
     let mut server = Server {
+        in_tx: in_tx.downgrade(),
         out_tx,
         model_specs: available_model_specs(&stack.model_policy),
         client_elicits_form: false,
@@ -356,18 +360,21 @@ async fn handle_request(
 ) {
     let result = match method {
         "initialize" => {
-            srv.client_elicits_form = parse_params::<InitializeRequest>(raw)
-                .is_ok_and(|req| elicitation::supports_form(&req.client_capabilities));
+            let client = parse_params::<InitializeRequest>(raw)
+                .map(|req| req.client_capabilities)
+                .unwrap_or_default();
+            srv.client_elicits_form = elicitation::supports_form(&client);
             srv.relay.remember_initialize(raw);
             Ok(AgentResponse::InitializeResponse(
-                methods::initialize_response(),
+                methods::initialize_response(&client),
             ))
         }
         "session/new" | "session/load" => match route_open(srv, raw, settings) {
             Ok(Route::Here) => {
-                let opened = match method {
-                    "session/new" => new_session(srv, raw, settings).await,
-                    _ => load_session(srv, raw, settings).await,
+                let opened = match (start_model(srv).await, method) {
+                    (Ok(model), "session/new") => new_session(srv, raw, settings, model).await,
+                    (Ok(model), _) => load_session(srv, raw, settings, model).await,
+                    (Err(e), _) => Err(e),
                 };
                 return answer_open(srv, id, opened);
             }
@@ -493,18 +500,35 @@ async fn discover_custom_commands(enabled: bool, cwd: PathBuf) -> Arc<[CustomCom
     }
 }
 
+/// `auth_required` is what makes a client offer the login. After one, the model
+/// list from before it misses the new provider.
+async fn start_model(srv: &mut Server) -> Result<Model, AcpError> {
+    let model = (srv.stack.find_model)()
+        .await
+        .map_err(|missing| AcpError::auth_required().data(Value::String(missing)))?;
+    let known = srv.model_specs.len();
+    refresh_models(srv, available_model_specs(&srv.stack.model_policy));
+    if srv.model_specs.len() > known {
+        discover_models(Arc::clone(&srv.stack.model_policy), srv.in_tx.clone());
+    }
+    Ok(model)
+}
+
 async fn new_session(
     srv: &mut Server,
     raw: &Value,
     settings: &Settings,
+    model: Model,
 ) -> Result<Opened, AcpError> {
     let req: NewSessionRequest = parse_params(raw)?;
     let project_config = session_project_config(srv, settings, &req.cwd);
     let mcp = start_mcp(&req.cwd, &req.mcp_servers, project_config.clone()).await;
     let claim = SessionClaim::fresh(&settings.storage);
+    let spec = model.spec();
     let sid = start_session(
         srv,
         settings,
+        model,
         req.cwd,
         Resumed::empty(SessionRef::from(claim.id())),
         claim,
@@ -515,7 +539,6 @@ async fn new_session(
     )
     .await;
     maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(sid.0.as_ref()));
-    let spec = srv.stack.model.spec();
     let resp = methods::new_session_response(&sid.0)
         .config_options(vec![methods::model_config_option(&spec, &srv.model_specs)]);
     Ok(Opened {
@@ -528,6 +551,7 @@ async fn load_session(
     srv: &mut Server,
     raw: &Value,
     settings: &Settings,
+    model: Model,
 ) -> Result<Opened, AcpError> {
     let req: LoadSessionRequest = parse_params(raw)?;
     let session_ref: SessionRef = req
@@ -551,7 +575,7 @@ async fn load_session(
     // (which may cost 10x more or less). Later turns add their own exact cost.
     let recorded_model = Model::from_spec_or_warm_catalog(&restored.model)
         .await
-        .unwrap_or_else(|_| srv.stack.model.clone());
+        .unwrap_or_else(|_| model.clone());
     // Settling writes today's estimate into entries that never recorded a cost.
     // The run saves this session back, so we settle a copy and keep that
     // estimate off disk.
@@ -562,9 +586,11 @@ async fn load_session(
         &recorded_model,
         RESTORED_FAST,
     );
+    let spec = model.spec();
     let sid = start_session(
         srv,
         settings,
+        model,
         req.cwd,
         Resumed::stored(session_ref, restored),
         claim,
@@ -575,7 +601,6 @@ async fn load_session(
     )
     .await;
     maki_otel::emit::session_started(maki_otel::emit::START_RESUME, Some(sid.0.as_ref()));
-    let spec = srv.stack.model.spec();
     let resp = methods::load_session_response()
         .config_options(vec![methods::model_config_option(&spec, &srv.model_specs)]);
     Ok(Opened {
@@ -668,6 +693,7 @@ fn iso_from_epoch(secs: u64) -> Option<String> {
 async fn start_session(
     srv: &mut Server,
     settings: &Settings,
+    model: Model,
     cwd: PathBuf,
     resumed: Resumed,
     claim: SessionClaim,
@@ -692,8 +718,9 @@ async fn start_session(
     let permissions_config = maki_config::load_permissions(&project_config);
     let (session_stop, stop) = SessionStop::new(resumed.id.id());
     let stack = &srv.stack;
+    let current_model = model.spec();
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
-        model: stack.model.clone(),
+        model,
         registry: Arc::clone(ToolRegistry::global_arc()),
         config: stack.config.clone(),
         permissions_config,
@@ -750,7 +777,7 @@ async fn start_session(
         commands,
         commands_watch: None,
         current_mode: AgentMode::Build,
-        current_model: srv.stack.model.spec(),
+        current_model,
         pending,
         claim,
     };
@@ -1821,7 +1848,10 @@ mod tests {
 
     fn test_stack() -> ProjectStack {
         ProjectStack {
-            model: Model::from_spec(SELECTED_SPEC).expect("a shipped model"),
+            find_model: Box::new(|| {
+                let model = Model::from_spec(SELECTED_SPEC).expect("a shipped model");
+                Box::pin(future::ready(Ok(model)))
+            }),
             config: AgentConfig::default(),
             timeouts: Timeouts::default(),
             prompt_slots: Arc::default(),
@@ -1849,6 +1879,7 @@ mod tests {
             let (spawner, spawned_rx) = fake_spawner();
             let srv = Server {
                 relay: Relay::with_spawner(spawner, out_tx.clone(), sink),
+                in_tx: unbounded_channel().0.downgrade(),
                 out_tx,
                 model_specs: Vec::new(),
                 client_elicits_form: false,
@@ -1980,8 +2011,10 @@ mod tests {
         };
         let (mut srv, _answer_rx, _out_rx) = test_server();
         let running = only_sid(&srv);
+        let model = Model::from_spec(SELECTED_SPEC).unwrap();
 
-        let result = load_session(&mut srv, &load_request(target), &settings(storage)).await;
+        let request = load_request(target);
+        let result = load_session(&mut srv, &request, &settings(storage), model).await;
 
         let Err(error) = result else {
             panic!("{FAILED_LOAD_KEEPS_SESSION}");
