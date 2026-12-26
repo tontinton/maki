@@ -3340,6 +3340,14 @@ fn scrollbar_drag_does_not_start_a_selection() {
 }
 
 #[test]
+fn a_thumb_press_after_a_lost_release_ends_the_selection() {
+    let mut app = app_on_scrollbar(8..=10);
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5));
+    press_scrollbar(&mut app, 9);
+    assert!(app.selection_state.is_none());
+}
+
+#[test]
 fn a_press_after_a_lost_scrollbar_release_selects_text() {
     let mut app = app_on_scrollbar(8..=10);
     press_scrollbar(&mut app, 9);

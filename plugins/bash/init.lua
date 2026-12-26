@@ -326,6 +326,21 @@ local QUOTED_TYPES = { string = true, string_content = true, heredoc_body = true
 -- does neither.
 local MISREAD_LINE_BREAKS = { "$\\\n", "\\\r\n" }
 
+-- Bash ends these at a line break. The tree goes on when the next line starts
+-- with a backslash, or right after a lone `$`.
+local ONE_LINE_TYPES = {
+  command = true,
+  declaration_command = true,
+  unset_command = true,
+  redirected_statement = true,
+  file_redirect = true,
+  simple_expansion = true,
+}
+
+-- Here the next line is only text. The tree reads the start of a heredoc body as
+-- more words of the `> file` before it.
+local TEXT_PARENTS = { heredoc_redirect = true, string = true }
+
 -- Not all of their text has a child node.
 local PARTIAL_TEXT_TYPES = { string = true, heredoc_body = true, expansion = true }
 
@@ -426,9 +441,31 @@ local function is_text_misread(node, kind, source)
   return contains_any(text, QUOTED_TYPES[kind] and QUOTED_MARKERS or SUBSTITUTION_MARKERS)
 end
 
+-- The commands that the tree hides as arguments of the line above them.
+local function swallowed_lines(node, source)
+  local lines = {}
+  if not ONE_LINE_TYPES[node:type()] or TEXT_PARENTS[node:parent():type()] then
+    return lines
+  end
+  local _, _, node_end = node:end_()
+  local previous_end
+  for child in node:iter_children() do
+    if previous_end then
+      local _, _, start_byte = child:start()
+      -- The line break can be part of the word itself.
+      local text_start = source:match("^%s*()", start_byte + 1)
+      if strip_escapes(source:sub(previous_end + 1, text_start - 1)):find("\n", 1, true) then
+        lines[#lines + 1] = source:sub(text_start, node_end)
+      end
+    end
+    _, _, previous_end = child:end_()
+  end
+  return lines
+end
+
 local function is_complex(node, source)
   local kind = node:type()
-  if COMPLEX_TYPES[kind] then
+  if COMPLEX_TYPES[kind] or #swallowed_lines(node, source) > 0 then
     return true
   end
   if kind == "raw_string" or is_quoted_heredoc_body(node, source) then
@@ -630,6 +667,9 @@ end
 local collect_commands
 
 local function collect_nested(node, source, nested)
+  for _, line in ipairs(swallowed_lines(node, source)) do
+    nested[#nested + 1] = line
+  end
   for child in node:iter_children() do
     local kind = child:type()
     if COMMAND_TYPES[kind] or WALK_THROUGH_TYPES[kind] then
@@ -651,6 +691,11 @@ function collect_commands(node, source, nested)
   if not WALK_THROUGH_TYPES[node:type()] then
     collect_nested(node, source, nested)
     local text = node_text(node, source)
+    -- `git () { rm x; }` starts like a `git` command, so a `git *` rule would
+    -- allow it.
+    if node:type() == "function_definition" and not text:find("^function%s") then
+      text = "function " .. text
+    end
     return text ~= "" and { text } or {}
   end
 

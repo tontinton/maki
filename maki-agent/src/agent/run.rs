@@ -312,6 +312,19 @@ impl<'h> Agent<'h> {
         self
     }
 
+    pub fn with_mode(mut self, mode: AgentMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// A subagent keeps the mode it was opened in. Whoever writes to it, a tab
+    /// or a plugin, does not know that mode and always sends build.
+    fn follow_mode(&mut self, mode: AgentMode) {
+        if self.task_id.is_none() {
+            self.mode = mode;
+        }
+    }
+
     pub fn with_loaded_instructions(
         mut self,
         loaded: LoadedInstructions,
@@ -342,7 +355,7 @@ impl<'h> Agent<'h> {
             fast,
             ..Default::default()
         });
-        self.mode = mode;
+        self.follow_mode(mode);
         self.workflow = workflow;
         // Each message of a burst is judged on its own, and one kept message is
         // enough for the run to go on.
@@ -1382,7 +1395,7 @@ impl<'h> Agent<'h> {
                         interrupt_message(text, input.images, input.source)
                     });
                     if message.is_some() {
-                        self.mode = input.mode;
+                        self.follow_mode(input.mode);
                         // The user spoke, so `agent.stop` gets its full
                         // allowance back.
                         self.stop_continuations = 0;
