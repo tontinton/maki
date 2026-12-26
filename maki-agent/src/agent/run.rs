@@ -363,6 +363,9 @@ impl<'h> Agent<'h> {
             .chain([(message, images, preamble, self.prompt_key.take())]);
         let mut prompt = None;
         for (message, images, preamble, key) in burst {
+            if self.says_nothing(&message, &images, &preamble) {
+                continue;
+            }
             let kept = match self
                 .filter_user_message(&message, images.len(), source, key.as_deref())
                 .await
@@ -540,6 +543,17 @@ impl<'h> Agent<'h> {
             self.land_observation(message)?;
         }
         Ok(())
+    }
+
+    /// The run of a wake brings no words, and finds the results it is for in the
+    /// mailbox. By now another run can have read them, or a rewind cut their calls,
+    /// and then the model has nothing to answer.
+    fn says_nothing(&self, text: &str, images: &[ImageSource], preamble: &[Message]) -> bool {
+        let mut mailbox = self.mailbox.iter();
+        is_blank(text)
+            && images.is_empty()
+            && preamble.is_empty()
+            && !mailbox.any(SessionMailbox::has_notices)
     }
 
     /// The line follows the observation into history, so frontends draw it
@@ -1454,6 +1468,10 @@ impl<'h> Agent<'h> {
                         text: text.clone(),
                         images: input.images.clone(),
                     })?;
+                    if self.says_nothing(text, &input.images, &input.preamble) {
+                        continue;
+                    }
+                    let is_wake = is_blank(text) && images == 0;
                     let kept =
                         self.heed_verdict(verdict, text, images, input.source, key.as_deref())?;
                     let message = kept.map(|text| {
@@ -1471,8 +1489,9 @@ impl<'h> Agent<'h> {
                         kept_any = true;
                     }
                     // Each prompt is drawn as it is consumed, so a note
-                    // drained earlier would show up between them.
-                    self.land_input(input.preamble, message, index == last)?;
+                    // drained earlier would show up between them. A wake is only
+                    // there for the notes.
+                    self.land_input(input.preamble, message, index == last || is_wake)?;
                 }
                 Ok(kept_any)
             }
@@ -2299,10 +2318,38 @@ mod tests {
         assert!(matches!(history.as_slice()[1].role, Role::Assistant));
     }
 
+    /// The results it was for are gone, so the model must not get its own answer
+    /// back as the last message.
+    #[test_case(false ; "a_run_of_its_own")]
+    #[test_case(true ; "steered_in")]
+    #[tokio::test]
+    async fn a_wake_with_nothing_left_to_tell_asks_the_model_nothing(is_steered: bool) {
+        let answer = text_response(StopReason::EndTurn).message;
+        let mock = MockProvider::new(Vec::new());
+        let requests = Arc::clone(&mock.requests);
+        let mut history = History::new(vec![Message::user(PENDING_PROMPT.into()), answer]);
+        let (mut agent, _events) = make_agent(mock, &mut history);
+        agent.mailbox = Some(SessionMailbox::register(MakiId::generate()));
+        let mut wake = default_input();
+        wake.message.clear();
+
+        if is_steered {
+            let source = MockInterruptSource::new(vec![queued_interrupt(vec![wake])]);
+            let mut agent = agent.with_interrupt_source(source);
+            assert!(!agent.handle_queued_command().await.unwrap());
+        } else {
+            assert_eq!(agent.run(wake).await.unwrap(), DoneReason::Dropped);
+            drop(agent);
+        }
+
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(history.len(), 2);
+    }
+
     /// Where an accepted notice enters the loop.
     #[derive(Clone, Copy)]
     enum NoticePath {
-        WakePreamble,
+        Wake,
         WakeBatchedWithPrompt,
         PromptPreamble,
         NextPrompt,
@@ -2329,7 +2376,7 @@ mod tests {
             .collect()
     }
 
-    #[test_case(NoticePath::WakePreamble ; "wake_preamble")]
+    #[test_case(NoticePath::Wake ; "wake")]
     #[test_case(NoticePath::WakeBatchedWithPrompt ; "wake_batched_with_prompt")]
     #[test_case(NoticePath::PromptPreamble ; "prompt_preamble")]
     #[test_case(NoticePath::NextPrompt ; "next_prompt")]
@@ -2341,15 +2388,16 @@ mod tests {
         SessionMailbox::notify(id, NOTICE_BODY.into(), Some(NOTICE_LINE), true).unwrap();
         let mut input = default_input();
         match path {
-            NoticePath::WakePreamble => {
+            NoticePath::Wake => {
                 input.message.clear();
-                input.preamble = mailbox.claim_wake();
+                assert!(mailbox.claim_wake());
             }
             NoticePath::WakeBatchedWithPrompt => {
+                assert!(mailbox.claim_wake());
                 input.earlier = vec![EarlierInput {
                     message: String::new(),
                     images: Vec::new(),
-                    preamble: mailbox.claim_wake(),
+                    preamble: Vec::new(),
                     key: None,
                 }];
             }
@@ -2545,7 +2593,8 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1);
         assert!(observations(&history).is_empty());
         assert!(notice_lines(&drain_events(&mut event_rx)).is_empty());
-        let woken = mailbox.claim_wake();
+        assert!(mailbox.claim_wake());
+        let woken = mailbox.drain();
         assert_eq!(woken.len(), 1);
         assert_eq!(woken[0].first_text_content(), Some(NOTICE_BODY));
     }

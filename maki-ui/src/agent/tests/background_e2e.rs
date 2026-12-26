@@ -226,7 +226,7 @@ impl World {
 
     #[track_caller]
     fn assert_no_wake_left(&self) {
-        assert!(self.handles.mailbox().claim_wake().is_empty());
+        assert!(!self.handles.mailbox().claim_wake());
     }
 }
 
@@ -343,7 +343,8 @@ fn esc_leaves_moved_work_running() {
 
     world.finish_moved_call();
     assert_eq!(world.task_done().output.as_text(), FINAL_REPLY);
-    let wake = world.handles.mailbox().claim_wake();
+    assert!(world.handles.mailbox().claim_wake());
+    let wake = world.handles.mailbox().drain();
     let [notice] = &wake[..] else {
         panic!("{NO_NOTICE}: {wake:?}");
     };

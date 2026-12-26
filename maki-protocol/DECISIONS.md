@@ -1775,8 +1775,10 @@ waiting for the next prompt.
   queued, an ask waits (but for a login, which only parks the subagent that needs it), the
   folder's trust is open, a rewind is on its way or a client holds wakes. A compaction a plugin
   asked for waits for the same, and runs before the wake. A result wakes a session once. It leaves
-  the mailbox as its run is handed over, and stays owed in the file until the transcript has it
-  (decision 36). A run that fails or is stopped has told it, so it starts no second one. One the
+  the mailbox only as its run reads it, and stays owed in the file until the transcript has it
+  (decision 36). So a wake that never runs loses no result, the next run reads it, and one whose
+  call a rewind cut on the way goes with that. A wake that finds nothing any more ends without
+  asking the model. A run that fails or is stopped starts no second one. A result the
   user stopped, or whose call a rewind cut, wakes nobody. Once the input ended nothing wakes,
   and the session ends with a compaction that is still queued, held or not. A
   session that closes hands no run over, so after a reload the new host takes what is left.

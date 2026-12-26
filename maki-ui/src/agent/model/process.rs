@@ -343,6 +343,7 @@ impl World {
         let draft = self.tab.app.kept().draft;
         let (taken, shown) = self.quit(end).await?;
         if end == End::Hung {
+            self.was_hung = true;
             // It cut and dropped things the host never heard of.
             self.overheard.is_back(&taken.session);
         }

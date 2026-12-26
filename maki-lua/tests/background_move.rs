@@ -607,7 +607,8 @@ fn a_moved_calls_receipt_is_unsettled_until_its_notice_is_drained() {
     host.task_done();
 
     assert_eq!(chat.mailbox.unsettled(), [CALL_ID]);
-    assert_eq!(chat.mailbox.claim_wake().len(), 1);
+    assert!(chat.mailbox.claim_wake());
+    assert_eq!(chat.mailbox.drain().len(), 1);
     assert!(chat.mailbox.unsettled().is_empty());
 }
 
@@ -630,7 +631,8 @@ fn the_user_moves_a_subagents_call_and_it_reports_to_the_subagent() {
         done_text(&host.task_done()),
         (FINAL_REPLY.to_owned(), false)
     );
-    assert_eq!(subagent.claim_wake().len(), 1);
+    assert!(subagent.claim_wake());
+    assert_eq!(subagent.drain().len(), 1);
     assert!(chat.mailbox.unsettled().is_empty());
     assert!(chat.mailbox.drain().is_empty());
 }

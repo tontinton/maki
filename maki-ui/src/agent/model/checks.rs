@@ -55,6 +55,7 @@ const SHORT_TOTAL: &str = "the tab shows another total than its session has";
 const NOT_RECORDED: &str = "the host stores nothing of the session";
 const OTHER_QUEUE: &str = "the session keeps another queue than its clients saw";
 const WROTE_LATE: &str = "a session of the last process was written since";
+const RESULT_LOST: &str = "no run will read the result of";
 const NOTHING_TO_SHOW: &str = "the tab lists a task that has nothing to show";
 
 macro_rules! check {
@@ -262,7 +263,19 @@ impl World {
         self.tab.app.refresh();
         let stored = Arc::clone(&self.tab.app.state.session);
         self.check_on_disk(&stored)?;
+        self.check_results_wait(&stored)?;
         self.check_held(&stored)
+    }
+
+    /// What the chat still waits for is with its mailbox. A result a wake took and never
+    /// told would be owed for good. An agent that outlived its host reads the same mailbox,
+    /// and only that host could have told what it took.
+    fn check_results_wait(&self, stored: &AppSession) -> Checked {
+        let waiting = self.tab.session.mailbox().unsettled();
+        let mut owed = stored.meta.pending_background.iter();
+        let lost = owed.find(|call| !waiting.contains(call));
+        check!(self.was_hung || lost.is_none(), "{RESULT_LOST} {lost:?}");
+        Ok(())
     }
 
     /// What must hold of the document the host stores once nothing moves. The tab shows

@@ -29,9 +29,9 @@ impl Driver {
         is_free.then(|| runtime.mailbox().clone())
     }
 
-    /// Starts the compaction a plugin asked for, or else the run of a wake. Each
-    /// leaves the mailbox only as it is handed over, so a session that closes
-    /// meanwhile takes nothing.
+    /// Starts the compaction a plugin asked for, or else the run of a wake. Each is
+    /// claimed only as it is handed over, so a session that closes meanwhile claims
+    /// nothing.
     pub(super) fn start_wake(&mut self) {
         let workflow = self.defaults.workflow;
         let compaction = self.hand_from_mailbox(None, |mailbox| {
@@ -59,8 +59,7 @@ impl Driver {
             AgentInput::from_defaults(String::new(), mode, Vec::new(), self.defaults, source);
         let key = batch_key(&input).map(|key| (user, key));
         let woken = self.hand_from_mailbox(key.clone(), |mailbox| {
-            let preamble = mailbox.claim_wake();
-            (!preamble.is_empty()).then(|| SessionInput::Woken(AgentInput { preamble, ..input }))
+            mailbox.claim_wake().then(|| SessionInput::Woken(input))
         });
         if let Some(input) = woken {
             self.started_alone(input, RunCause::Wake, Joining::Open(key));

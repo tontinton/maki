@@ -400,6 +400,8 @@ pub(super) struct World {
     pub(super) rested: (usize, usize),
     /// The work of its calls ignores every stop.
     pub(super) is_deaf: bool,
+    /// An agent of a process before had a host that hung, and went on.
+    pub(super) was_hung: bool,
 }
 
 impl World {
@@ -465,6 +467,7 @@ impl World {
             is_ahead: false,
             rested: (1, 1),
             is_deaf: false,
+            was_hung: false,
         };
         world.take_story();
         world

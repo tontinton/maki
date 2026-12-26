@@ -178,6 +178,14 @@ impl Mailbox {
         self.pending.iter().any(|queued| queued.wake)
     }
 
+    fn claim_wake(&mut self) -> bool {
+        let wakes = self.wakes();
+        for queued in &mut self.pending {
+            queued.wake = false;
+        }
+        wakes
+    }
+
     fn take(&mut self) -> Vec<Message> {
         let taken: Vec<Message> = self.pending.drain(..).map(|queued| queued.notice).collect();
         let settled = taken.iter().filter_map(Message::settles);
@@ -616,12 +624,15 @@ impl SessionMailbox {
         lock(&self.live.mailbox).take()
     }
 
-    pub fn claim_wake(&self) -> Vec<Message> {
-        let mut mailbox = lock(&self.live.mailbox);
-        if !mailbox.wakes() {
-            return Vec::new();
-        }
-        mailbox.take()
+    /// Whether a notice waits to start a run, asked by who then sends that run. Each
+    /// one wakes once. They stay in here until the run lands them, so a rewind on the
+    /// way there still takes out those it cuts, and a run that never starts loses none.
+    pub fn claim_wake(&self) -> bool {
+        lock(&self.live.mailbox).claim_wake()
+    }
+
+    pub fn has_notices(&self) -> bool {
+        !lock(&self.live.mailbox).pending.is_empty()
     }
 
     /// The model holds a receipt for `id` and waits for its result. `false`
@@ -1136,7 +1147,7 @@ mod tests {
             ["first", "second"]
         );
         assert!(messages.iter().all(Message::is_observation));
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
     }
 
     #[test]
@@ -1145,7 +1156,7 @@ mod tests {
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "built".into(), None, false).unwrap();
 
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
         assert_eq!(mailbox.drain().len(), 1);
     }
 
@@ -1156,7 +1167,9 @@ mod tests {
         SessionMailbox::notify(id, "quiet".into(), None, false).unwrap();
         SessionMailbox::notify(id, "wake".into(), None, true).unwrap();
 
-        let messages = mailbox.claim_wake();
+        assert!(mailbox.claim_wake());
+        assert!(!mailbox.claim_wake());
+        let messages = mailbox.drain();
         assert_eq!(
             messages.iter().map(text).collect::<Vec<_>>(),
             ["quiet", "wake"]
@@ -1283,7 +1296,9 @@ mod tests {
         );
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
 
-        assert_eq!(text(&mailbox.claim_wake()[0]), NOTICE_BODY);
+        assert!(mailbox.claim_wake());
+        assert_eq!(mailbox.unsettled(), [TASK_ID]);
+        assert_eq!(text(&mailbox.drain()[0]), NOTICE_BODY);
         assert!(mailbox.unsettled().is_empty());
     }
 
@@ -1402,7 +1417,7 @@ mod tests {
 
         mailbox.forget(TASK_ID);
 
-        assert!(mailbox.claim_wake().is_empty(), "{WAKE_LEFT}");
+        assert!(!mailbox.claim_wake(), "{WAKE_LEFT}");
         assert_eq!(mailbox.unsettled(), [KEPT_TASK_ID]);
     }
 
@@ -1457,7 +1472,7 @@ mod tests {
 
         assert!(mailbox.report_part(TASK_ID, result(true).unwrap()));
 
-        let part = mailbox.claim_wake().remove(0);
+        let part = mailbox.drain().remove(0);
         assert_eq!(
             part.answers,
             Some(TaskAnswer::Part(settled(TASK_ID, TaskEnd::Finished)))
@@ -1482,7 +1497,7 @@ mod tests {
 
         mailbox.forget(TASK_ID);
 
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
         assert!(mailbox.next_wake().await.is_none());
     }
 
@@ -1531,7 +1546,7 @@ mod tests {
         mailbox.forget_every_call();
         mailbox.settle(TASK_ID, result(true));
 
-        assert!(mailbox.claim_wake().is_empty(), "{WAKE_LEFT}");
+        assert!(!mailbox.claim_wake(), "{WAKE_LEFT}");
         assert!(mailbox.owed(&[]).is_empty());
         let left = mailbox.drain();
         assert_eq!(left.iter().map(text).collect::<Vec<_>>(), [QUIET_NOTICE]);
@@ -1562,7 +1577,7 @@ mod tests {
         mailbox.restore_lost(&stored, &[]);
 
         assert_eq!(mailbox.unsettled(), [TASK_ID, OTHER_TASK_ID]);
-        assert!(mailbox.claim_wake().is_empty(), "{LOST_IS_QUIET}");
+        assert!(!mailbox.claim_wake(), "{LOST_IS_QUIET}");
         let lost = mailbox.drain();
         assert_eq!(lost.len(), 1);
         assert!(text(&lost[0]).contains(OTHER_TASK_ID));
@@ -1582,7 +1597,7 @@ mod tests {
 
         assert_eq!(mailbox.outstanding(), 0);
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
-        assert!(mailbox.claim_wake().is_empty(), "{LOST_IS_QUIET}");
+        assert!(!mailbox.claim_wake(), "{LOST_IS_QUIET}");
         let lost = mailbox.drain();
         assert_eq!(lost.len(), 1);
         assert!(text(&lost[0]).ends_with(LOST_NOTICE_BODY));
@@ -1823,7 +1838,7 @@ mod tests {
         drop(owned);
         assert!(AgentSeed::live(id).is_none());
         SessionMailbox::notify(id, "built".into(), None, true).unwrap();
-        assert_eq!(mailbox.claim_wake().len(), 1);
+        assert!(mailbox.claim_wake());
     }
 
     #[test]

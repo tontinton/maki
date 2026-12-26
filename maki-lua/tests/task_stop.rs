@@ -158,11 +158,8 @@ fn park_and_move(
 /// before the task tab's final reply, so that reply is the signal to look.
 fn next_notice(chat: &Chat, ui: &mut UnboundedReceiver<UiAction>) -> (String, bool) {
     next_task_done(ui);
-    let mut woken = chat.mailbox.claim_wake();
-    let woke = !woken.is_empty();
-    if !woke {
-        woken = chat.mailbox.drain();
-    }
+    let woke = chat.mailbox.claim_wake();
+    let woken = chat.mailbox.drain();
     let notice = woken.first().expect("the notice precedes the final reply");
     (notice.first_text_content().unwrap().to_owned(), woke)
 }

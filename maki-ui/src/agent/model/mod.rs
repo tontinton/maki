@@ -37,6 +37,8 @@
 //!   while the tab was behind.
 //! - A prompt that ran has its bubble, unless it was cut, removed or dropped, or
 //!   a compaction summed it up.
+//! - A result the chat still waits for is in its mailbox, where the next run reads it,
+//!   unless an agent whose host hung took it.
 //! - The host has the draft and the plan file of the tab, unless another client set
 //!   the draft since. The tab leaves that alone, or the two would go on for good. A
 //!   session `/new` left has them as they were by then.
@@ -572,6 +574,10 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Rest, Call(Session), Rest, EndWork(0), PhoneRewind(0), Type, RunAll] ; "a_session_beside_the_chat_done_before_a_rewind")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Session), Rest, Crash(None), Rewind(0), Type, RunAll] ; "a_session_beside_the_chat_of_the_last_process_and_a_rewind_to_nothing")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Cancel, EndWork(0), Wait, HearAll, New] ; "an_answer_a_run_took_as_the_tab_left")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, EndWork(0), Rest, Cancel, HearAll, PhoneRewind(0)] ; "a_queued_wake_whose_call_a_rewind_cut")]
+#[test_case(Feed::Drops, &[PhonePrompt, Wait, Wait, Call(Moved), RunAll, EndWork(0), PhoneRewind(0), Pass] ; "a_wake_claimed_as_another_client_rewinds")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Finish, Rest, Type, Rest, EndWork(0), Rest, Cancel, HearAll, Rewind(1)] ; "a_queued_wake_a_rewind_took_whose_call_stays")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, EndWork(0), Rest, Cancel, HearAll, Cancel] ; "a_queued_wake_esc_cut")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, New, Say, Load(0), New] ; "a_session_only_loaded_keeps_its_file")]
 #[test_case(Feed::Kept, &[PhonePrompt, PhoneDraft, Rest, Crash(None), New] ; "a_command_typed_over_the_stored_draft")]
 #[test_case(Feed::Kept, &[Type, Wait, TypeInPlanMode, Crash(None), New] ; "a_new_plan_file_is_no_reason_to_write")]

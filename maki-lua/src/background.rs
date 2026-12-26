@@ -1087,13 +1087,8 @@ pub(crate) mod tests {
 
         registry.deliver(CALL_ID, done(OUTPUT, is_error), None);
 
-        let woken = mailbox.claim_wake();
-        let notices = if wakes {
-            woken
-        } else {
-            assert!(woken.is_empty());
-            mailbox.drain()
-        };
+        assert_eq!(mailbox.claim_wake(), wakes);
+        let notices = mailbox.drain();
         assert_eq!(notices.len(), 1);
         assert_eq!(
             notices[0].first_text_content(),
@@ -1125,7 +1120,7 @@ pub(crate) mod tests {
         };
         registry.deliver(CALL_ID, done, None);
 
-        assert_eq!(mailbox.claim_wake()[0].markdown, markdown);
+        assert_eq!(mailbox.drain()[0].markdown, markdown);
     }
 
     #[test]
@@ -1210,7 +1205,7 @@ pub(crate) mod tests {
 
         registry.deliver(CALL_ID, done(OUTPUT, true), None);
 
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
         let notices = mailbox.drain();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].first_text_content().unwrap().ends_with(OUTPUT));
@@ -1536,7 +1531,7 @@ pub(crate) mod tests {
         registry.deliver(CALL_ID, done(OUTPUT, true), Some(tx));
 
         assert!(!registry.contains(CALL_ID));
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
         assert_eq!(mailbox.drain().len(), 1);
         let tab_events = iter::from_fn(|| rx.try_recv().ok())
             .filter(|action| matches!(action, UiAction::PluginTaskEvent { .. }))
@@ -1719,7 +1714,7 @@ pub(crate) mod tests {
             host_ends(&mut events),
             [(TaskEnd::Cancelled, Some(OUTPUT.to_owned()))]
         );
-        assert!(mailbox.claim_wake().is_empty());
+        assert!(!mailbox.claim_wake());
         let settled = mailbox.drain();
         assert_eq!(settled[0].settles().unwrap().end, TaskEnd::Cancelled);
     }
@@ -1741,7 +1736,7 @@ pub(crate) mod tests {
             host_ends(&mut events),
             [(TaskEnd::Finished, Some(OUTPUT.to_owned()))]
         );
-        assert_eq!(mailbox.claim_wake().len(), 1);
+        assert!(mailbox.claim_wake());
     }
 
     /// A child of a moved `batch` whose model took long to look up. The end of

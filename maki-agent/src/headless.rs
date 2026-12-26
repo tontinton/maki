@@ -314,8 +314,8 @@ impl Next {
 
     /// Whether the turn still runs, on the model it had, once a switch
     /// failed. A prompt's or compaction's caller has its answer in the
-    /// error. Woken notices are already out of the mailbox, so skipping the
-    /// turn loses them.
+    /// error. A wake has no caller and comes only once, so skipping the turn
+    /// leaves its results unread.
     fn survives_failed_switch(&self) -> bool {
         matches!(self, Self::Woken(..))
     }
@@ -732,7 +732,7 @@ pub enum SessionInput {
     /// Prompts a host took off its own queue together, so one run and one
     /// request answer them all, or one prompt a host queued under a key.
     Batch(Batch),
-    /// Results of background work, as the preamble of a run nobody prompted.
+    /// A run nobody prompted, for the results of background work in the mailbox.
     Woken(AgentInput),
     /// A compaction a host queued, a plugin's request included, with the
     /// workflow the session was in when it was asked for: the frame it
@@ -3232,7 +3232,7 @@ mod tests {
 
         assert_eq!(mailbox.unsettled(), owed);
         settle_waking(&mailbox);
-        assert_eq!(mailbox.claim_wake().len(), owed.len());
+        assert_eq!(mailbox.drain().len(), owed.len());
     }
 
     /// Each prompt leaves its message in the transcript, so each compaction

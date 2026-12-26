@@ -551,14 +551,12 @@ fn typing_and_submit() {
 #[test]
 fn mailbox_wake_starts_without_an_empty_user_bubble() {
     let mut app = test_app();
-    let actions = app.start_mailbox_run(vec![Message::observation("failed".into())]);
+    let actions = app.start_mailbox_run();
 
     assert!(matches!(
         &actions[..],
         [Action::SendMessage(input)]
             if input.message.is_empty()
-                && input.preamble.len() == 1
-                && input.preamble[0].is_observation()
     ));
     assert_eq!(app.status, Status::Streaming);
     assert!(app.main_chat().segment_search_texts().is_empty());
@@ -573,7 +571,7 @@ fn labelled_notice(line: &str) -> Message {
 #[test]
 fn a_notice_line_appears_when_the_loop_accepts_it() {
     let mut app = test_app();
-    app.start_mailbox_run(vec![labelled_notice(NOTICE_LINE)]);
+    app.start_mailbox_run();
     assert!(
         app.main_chat().segment_search_texts().is_empty(),
         "the line waits for the loop to accept the notice"
@@ -651,7 +649,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
                 continue;
             }
             LiveStep::Wake => {
-                app.start_mailbox_run(Vec::new());
+                app.start_mailbox_run();
                 continue;
             }
             LiveStep::Consumed(text) => AgentEvent::QueueItemConsumed {
@@ -13731,7 +13729,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
         ..labelled_notice(NOTICE_LINE)
     };
     let mut app = test_app();
-    app.start_mailbox_run(vec![notice.clone()]);
+    app.start_mailbox_run();
     app.update(agent_msg_with_run_id(
         AgentEvent::ObservationLine {
             text: NOTICE_LINE.into(),
