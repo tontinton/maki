@@ -51,6 +51,8 @@ static PROCESS_TAG: LazyLock<String> = LazyLock::new(|| {
 /// one would pay for the refusal again. Nothing is saved to disk, so a gateway
 /// that learns the fields gets them back after a restart.
 static THINKING_REFUSED: Mutex<BTreeSet<ThinkingOffer>> = Mutex::new(BTreeSet::new());
+/// Every name we have seen for a thinking field has one of these in it.
+const THINKING_WORDS: [&str; 3] = ["think", "reasoning", "effort"];
 
 /// One thinking field as it went out. A gateway that refuses the `thinking`
 /// block can still take `reasoning_effort`, and one that refuses `high` can
@@ -69,6 +71,18 @@ fn remove_offers(body: &mut Value, offers: &[ThinkingOffer]) {
             object.remove(&offer.field);
         }
     }
+}
+
+/// Servers like to echo the model id, and `kimi-k2-thinking` says nothing about
+/// our fields. Ids have hyphens and field names do not, so such words are
+/// skipped.
+fn blames_thinking(error: &AgentError) -> bool {
+    error
+        .to_string()
+        .to_lowercase()
+        .split_whitespace()
+        .filter(|word| !word.contains('-'))
+        .any(|word| THINKING_WORDS.iter().any(|name| word.contains(name)))
 }
 
 #[derive(Clone)]
@@ -224,6 +238,10 @@ impl OpenAiCompatProvider {
     /// We only remember the refusal once the replay works. If it fails too,
     /// with a 503 or with a 400 about something else, the fields were not the
     /// problem and the next request offers them again.
+    ///
+    /// An error inside the stream that maki does not know reads as a 400 too,
+    /// even when it is an overload that was gone by the time of the replay. So
+    /// that one is only remembered when its text is about thinking.
     pub(crate) async fn stream_with_thinking_retry(
         &self,
         model: &Model,
@@ -233,9 +251,6 @@ impl OpenAiCompatProvider {
         event_tx: &UnboundedSender<ProviderEvent>,
         auth: &ResolvedAuth,
     ) -> Result<StreamResponse, AgentError> {
-        if thinking_keys.is_empty() {
-            return self.do_stream(model, headers, &body, event_tx, auth).await;
-        }
         let base_url = self.base_url(auth);
         let (refused, offered): (Vec<ThinkingOffer>, Vec<ThinkingOffer>) = {
             let remembered = THINKING_REFUSED
@@ -255,38 +270,42 @@ impl OpenAiCompatProvider {
                 .partition(|offer| remembered.contains(offer))
         };
         remove_offers(&mut body, &refused);
-        if !offered.is_empty() {
-            // A stream that breaks halfway can read as a 400 too, and a replay
-            // would repeat text the user already sees. So the events pass
-            // through here, to know if any went out.
-            let (tx, mut rx) = unbounded_channel();
-            let sent = &body;
-            let stream = async move { self.do_stream(model, headers, sent, &tx, auth).await };
-            let forward = async move {
-                let mut streamed = false;
-                while let Some(event) = rx.recv().await
-                    && event_tx.send(event).is_ok()
-                {
-                    streamed = true;
-                }
-                streamed
-            };
-            match join(stream, forward).await {
-                (Err(error), false) if error.is_body_refused() => {
-                    warn!(
-                        base_url = %base_url,
-                        model = %model.id,
-                        %error,
-                        "gateway refused the request, retrying without the thinking fields. \
-                         Declare thinking_fields for this model to choose what is sent"
-                    )
-                }
-                (result, _) => return result,
-            }
+        if offered.is_empty() {
+            return self.do_stream(model, headers, &body, event_tx, auth).await;
         }
+        // A stream that breaks halfway can read as a 400 too, and a replay
+        // would repeat text the user already sees. So the events pass
+        // through here, to know if any went out.
+        let (tx, mut rx) = unbounded_channel();
+        let sent = &body;
+        let stream = async move { self.open_stream(model, headers, sent, &tx, auth).await };
+        let forward = async move {
+            let mut streamed = false;
+            while let Some(event) = rx.recv().await
+                && event_tx.send(event).is_ok()
+            {
+                streamed = true;
+            }
+            streamed
+        };
+        let (opened, streamed) = join(stream, forward).await;
+        let refused_over_http = opened.is_err();
+        let fields_blamed = match opened.flatten() {
+            Err(error) if !streamed && error.is_body_refused() => {
+                warn!(
+                    base_url = %base_url,
+                    model = %model.id,
+                    %error,
+                    "gateway refused the request, retrying without the thinking fields. \
+                     Declare thinking_fields for this model to choose what is sent"
+                );
+                refused_over_http || blames_thinking(&error)
+            }
+            result => return result,
+        };
         remove_offers(&mut body, &offered);
         let result = self.do_stream(model, headers, &body, event_tx, auth).await;
-        if result.is_ok() {
+        if fields_blamed && result.is_ok() {
             THINKING_REFUSED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -300,11 +319,6 @@ impl OpenAiCompatProvider {
         self.client.request(method, format!("{base}{path}"))
     }
 
-    /// Where a declaration's static headers meet maki's and the credentials.
-    /// They go over maki's own and under the credentials: no denylist could
-    /// say which headers carry a credential (`x-api-key`, `api-key`,
-    /// `x-goog-api-key`, ...), so whatever the auth layer wrote stays, key
-    /// rotation included.
     pub async fn do_stream(
         &self,
         model: &Model,
@@ -313,6 +327,27 @@ impl OpenAiCompatProvider {
         event_tx: &UnboundedSender<ProviderEvent>,
         auth: &ResolvedAuth,
     ) -> Result<StreamResponse, AgentError> {
+        self.open_stream(model, declared_headers, body, event_tx, auth)
+            .await?
+    }
+
+    /// The outer error means no stream ever started, so a status in it is the
+    /// real HTTP one. The inner error came inside the stream, where the status
+    /// can be a guess.
+    ///
+    /// Where a declaration's static headers meet maki's and the credentials.
+    /// They go over maki's own and under the credentials: no denylist could
+    /// say which headers carry a credential (`x-api-key`, `api-key`,
+    /// `x-goog-api-key`, ...), so whatever the auth layer wrote stays, key
+    /// rotation included.
+    async fn open_stream(
+        &self,
+        model: &Model,
+        declared_headers: &HeaderMap,
+        body: &Value,
+        event_tx: &UnboundedSender<ProviderEvent>,
+        auth: &ResolvedAuth,
+    ) -> Result<Result<StreamResponse, AgentError>, AgentError> {
         let json_body = serde_json::to_vec(body)?;
         let request = auth.finish(
             self.build_request(Method::POST, "/chat/completions", auth)
@@ -327,9 +362,12 @@ impl OpenAiCompatProvider {
             "sending API request"
         );
 
-        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
-            parse_sse(body, event_tx, self.config.usage_cost)
-        })
+        super::ok_sse(
+            &self.client,
+            request,
+            self.stream_timeout,
+            |body| async move { Ok(parse_sse(body, event_tx, self.config.usage_cost).await) },
+        )
         .await
     }
 
