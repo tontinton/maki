@@ -2255,7 +2255,7 @@ mod tests {
             models: models.collect(),
             ..ProviderDef::default()
         };
-        let mut config = ProvidersConfig::load_or_default();
+        let mut config = Arc::unwrap_or_clone(ProvidersConfig::load_or_default());
         config.upsert(slug.to_string(), def);
         config.save().expect("save providers.toml");
     }
