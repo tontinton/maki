@@ -4,17 +4,17 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
-use maki_acp::ProjectStack;
+use maki_acp::{FindModel, ProjectStack};
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{Config, install_model_settings, load_env_files};
+use maki_config::{Config, ProviderConfig, install_model_settings, load_env_files};
 use maki_lua::{InitFiles, Interaction, PluginHost};
 use maki_storage::StateDir;
 
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::provider_scripts;
-use crate::setup;
+use crate::setup::{self, NoProvider};
 
 async fn load_stack(
     cli: &Cli,
@@ -56,6 +56,29 @@ async fn load_stack(
     Ok((plugin_host, config, warnings))
 }
 
+/// A missing login is not a reason to quit: the editor would be left with a dead
+/// process and nothing to click. A wrong `--model` or config still is.
+async fn find_model(
+    explicit: Option<String>,
+    config: ProviderConfig,
+    storage: StateDir,
+) -> Result<FindModel> {
+    match setup::resolve_model(explicit.as_deref(), &config, &storage).await {
+        Ok((_, warning)) => super::report_warnings(Vec::from_iter(warning)),
+        Err(e) if e.is::<NoProvider>() => {}
+        Err(e) => return Err(e),
+    }
+    let args = Arc::new((explicit, config, storage));
+    Ok(Box::new(move || {
+        let args = Arc::clone(&args);
+        Box::pin(async move {
+            let (explicit, config, storage) = &*args;
+            let found = setup::resolve_model(explicit.as_deref(), config, storage).await;
+            found.map(|(model, _)| model).map_err(|e| format!("{e:#}"))
+        })
+    }))
+}
+
 pub async fn run(
     cli: &Cli,
     model_arg: Option<String>,
@@ -94,9 +117,7 @@ pub async fn run(
 
     let timeouts = maki_providers::Timeouts::from(&config.provider);
 
-    let (model, warning) =
-        setup::resolve_model(model_arg.as_deref(), &config.provider, &storage).await?;
-    super::report_warnings(Vec::from_iter(warning));
+    let find_model = find_model(model_arg, config.provider.clone(), storage.clone()).await?;
     setup::remember_thinking(&mut config.session_defaults, &storage);
 
     setup::init_logging(&config.storage, trust.project_config.config_root());
@@ -110,7 +131,7 @@ pub async fn run(
     let interrupt = Interrupt::install();
     maki_acp::run(maki_acp::AcpParams {
         stack: ProjectStack {
-            model,
+            find_model,
             config: config.agent,
             timeouts,
             prompt_slots: Arc::new(prompt_slots),

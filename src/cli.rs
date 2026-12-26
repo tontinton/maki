@@ -481,6 +481,9 @@ pub enum Command {
         /// Skip all permission prompts
         #[arg(long)]
         yolo: bool,
+        /// Run `maki auth login` and exit, for the login button of an editor
+        #[arg(long)]
+        login: bool,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt(PromptArgs),
