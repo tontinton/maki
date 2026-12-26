@@ -121,6 +121,8 @@ fn research(id: &str, events: &EventSender, ledger: &Arc<RunLedger>) {
         context_size: None,
         context_window: 0,
         stop_reason: None,
+        duration_ms: 0,
+        ttft_ms: None,
     })));
     let _ = events.send(AgentEvent::SubagentHistory {
         tool_use_id: id.into(),

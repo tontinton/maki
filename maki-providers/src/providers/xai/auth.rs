@@ -11,6 +11,7 @@ use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
 use crate::AgentError;
+use crate::browser::login_start_url;
 use crate::providers::managed_auth::OAuthFlow;
 use crate::providers::oauth_loopback::{
     self, LoginMethod, LoginPage, LoginSite, LoginUi, Loopback, TerminalUi,
@@ -298,6 +299,7 @@ async fn device_login(ui: &dyn LoginUi) -> Result<OAuthTokens, AgentError> {
     let device = request_device_code().await?;
     ui.show(LoginPage {
         url: device.verification_uri.clone(),
+        start: None,
         code: Some(device.user_code.clone()),
         paste: false,
     });
@@ -479,7 +481,8 @@ async fn browser_login(ui: &dyn LoginUi) -> Result<OAuthTokens, AgentError> {
     );
 
     ui.show(LoginPage {
-        url: authorize_url,
+        url: authorize_url.clone(),
+        start: Some(login_start_url(&redirect_uri, &state, &authorize_url)),
         code: None,
         paste: true,
     });
@@ -487,7 +490,7 @@ async fn browser_login(ui: &dyn LoginUi) -> Result<OAuthTokens, AgentError> {
         "Waiting for xAI OAuth callback on {redirect_uri}..."
     ));
 
-    let callback = server.wait(&state, ui).await?;
+    let callback = server.wait(&state, &authorize_url, ui).await?;
     if let Some(error) = callback.error {
         return Err(AgentError::Config {
             message: format!("xAI authorization failed: {error}"),

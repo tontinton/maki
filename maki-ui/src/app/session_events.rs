@@ -14,24 +14,22 @@ use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
     BackgroundTask, CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin,
     PromptInput, QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
-    Subagent, SubagentEnd, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+    Subagent, SubagentEnd, SubagentStatus, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId,
+    ToolStatus,
 };
 use maki_providers::{Message, TokenUsage, add_cost};
 
 use super::queue::Bubble;
 use super::session::cut_calls;
 use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
-use super::{
-    App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind,
-};
+use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
 use crate::agent::{Resync, Told};
-use crate::chat::{ChatEventResult, DONE_TEXT, ERROR_TEXT, history_to_display};
+use crate::chat::{ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display};
 use crate::components::messages::CallFacts;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
     ToolStatus as RowStatus,
 };
-use crate::markdown::TRUNCATION_PREFIX;
 
 /// What a moved call has as its output once it ended.
 pub(super) enum EndOutput {
@@ -57,13 +55,6 @@ impl EndOutput {
         } else {
             Self::Result(stored)
         })
-    }
-}
-
-fn cap_error_text(message: &str) -> String {
-    match message.char_indices().nth(ERROR_BUBBLE_MAX_CHARS) {
-        Some((end, _)) => format!("{}{TRUNCATION_PREFIX}", &message[..end]),
-        None => message.to_owned(),
     }
 }
 
@@ -506,10 +497,6 @@ impl App {
         let subagent = subagent_of(&self.view, child, id);
         let facts = CallFacts {
             subagent,
-            // Only a model other than the session's is worth naming.
-            model: subagent
-                .and_then(|subagent| subagent.model.as_deref())
-                .and_then(|model| self.state.model.subagent_label(model)),
             stored: self.state.session.tool_outputs().get(&id.0),
         };
         self.chats[idx].tool_call(call, facts);
@@ -683,14 +670,14 @@ impl App {
         }
     }
 
-    /// Its session closed, which carries no verdict: the result of the call it
-    /// ran under can still refine it. If Esc already ended the task, its
-    /// `Cancelled` stays. A close mid-prompt leaves tools without a result,
-    /// and nothing after this would settle them.
+    /// Its session closed, which carries no verdict unless its plugin reported
+    /// an error: the result of the call it ran under can still refine it. If Esc
+    /// already ended the task, its `Cancelled` stays. A close mid-prompt leaves
+    /// tools without a result, and nothing after this would settle them.
     pub(super) fn end_subagent(&mut self, idx: usize, ended: Option<&SubagentEnd>) {
-        if ended.is_none() {
+        let Some(ended) = ended else {
             return;
-        }
+        };
         let chat = &mut self.chats[idx];
         let is_off_the_turn = chat.plugin.is_some();
         if is_off_the_turn {
@@ -699,9 +686,16 @@ impl App {
         if chat.is_finished() {
             return;
         }
-        chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT);
+        match (&ended.status, &ended.summary) {
+            (SubagentStatus::Error, Some(error)) => chat.mark_finished(TaskOutcome::Error, error),
+            _ => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
+        }
+        let badge = match chat.finish_outcome() {
+            Some(TaskOutcome::Error) => BackgroundOutcome::Error,
+            _ => BackgroundOutcome::Done,
+        };
         if is_off_the_turn {
-            self.set_badge_outcome(idx, BackgroundOutcome::Done);
+            self.set_badge_outcome(idx, badge);
         }
     }
 
@@ -1209,6 +1203,8 @@ mod tests {
             context_size: None,
             context_window: 0,
             stop_reason: None,
+            duration_ms: 0,
+            ttft_ms: None,
         }))
     }
 

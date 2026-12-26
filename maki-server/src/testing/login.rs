@@ -36,6 +36,7 @@ impl Logins for ScriptedLogins {
         }
         ui.show(LoginPage {
             url: LOGIN_URL.into(),
+            start: None,
             code: (ui.site() == LoginSite::Remote).then(|| LOGIN_CODE.into()),
             paste: true,
         });

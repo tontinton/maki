@@ -279,6 +279,8 @@ mod tests {
             context_size: Some(context_size),
             context_window: WINDOW,
             stop_reason: None,
+            duration_ms: 0,
+            ttft_ms: None,
         })))
     }
 
@@ -414,6 +416,8 @@ mod tests {
                 context_size: Some(SUB_SIZE),
                 context_window: SUB_WINDOW,
                 stop_reason: None,
+                duration_ms: 0,
+                ttft_ms: None,
             },
         ))));
 

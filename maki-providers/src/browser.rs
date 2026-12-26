@@ -1,5 +1,10 @@
 //! Opening a URL in the browser on the machine maki runs on.
 
+use url::Url;
+
+pub const LOGIN_START_PATH: &str = "/maki/login";
+const STATE_PARAM: &str = "state";
+
 // webbrowser runs these in the foreground on maki's terminal. Its list is
 // private, so keep the same names here.
 const TEXT_BROWSERS: [&str; 9] = [
@@ -12,6 +17,25 @@ const TEXT_BROWSERS: [&str; 9] = [
 /// down when [`browser_env_uses_tty`] is true.
 pub fn open_url(url: &str) -> Result<(), String> {
     webbrowser::open(url).map_err(|e| e.to_string())
+}
+
+/// The loopback page to open instead of `authorize_url`. It redirects there, so a forward that only carries
+/// localhost links (`rex open`, `ssh -L`) also carries the callback port.
+pub fn login_start_url(redirect_uri: &str, state: &str, authorize_url: &str) -> String {
+    let Ok(mut url) = Url::parse(redirect_uri) else {
+        return authorize_url.to_owned();
+    };
+    url.set_path(LOGIN_START_PATH);
+    url.query_pairs_mut()
+        .clear()
+        .append_pair(STATE_PARAM, state);
+    url.into()
+}
+
+pub fn login_redirect_response(authorize_url: &str) -> String {
+    format!(
+        "HTTP/1.1 302 Found\r\nlocation: {authorize_url}\r\ncache-control: no-store\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    )
 }
 
 /// Whether `$BROWSER` picks a browser that draws on the terminal. Like
@@ -48,8 +72,21 @@ fn program_on_path(program: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::tty_browser_with;
+    use super::{login_start_url, tty_browser_with};
     use test_case::test_case;
+
+    const AUTHORIZE_URL: &str = "https://auth.example.com/authorize?state=s%2F1";
+    const STATE: &str = "s/1";
+
+    #[test_case("http://127.0.0.1:19876/mcp/oauth/callback", "http://127.0.0.1:19876/maki/login?state=s%2F1" ; "ipv4")]
+    #[test_case("https://localhost:1455/cb?x=1",             "https://localhost:1455/maki/login?state=s%2F1" ; "replaces_query")]
+    #[test_case("not a url",                                 AUTHORIZE_URL                                     ; "unparsable_falls_back")]
+    fn login_start_url_keeps_the_redirect_origin(redirect_uri: &str, expected: &str) {
+        assert_eq!(
+            login_start_url(redirect_uri, STATE, AUTHORIZE_URL),
+            expected
+        );
+    }
 
     #[test_case("lynx", true ; "plain")]
     #[test_case("/usr/bin/w3m -child", true ; "path_with_args")]

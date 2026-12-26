@@ -1340,6 +1340,8 @@ fn finish_compact(
     let Answered {
         mut response,
         squeezed,
+        duration_ms,
+        ttft_ms,
         ..
     } = answered;
     if response.stop_reason == Some(StopReason::Refusal) {
@@ -1389,6 +1391,8 @@ fn finish_compact(
         context_size: Some(context_size),
         context_window: hooks.model.context_window,
         stop_reason: response.stop_reason,
+        duration_ms,
+        ttft_ms,
     })));
     // Swapping the history for a summary the model never finished would
     // throw the session away for nothing.
@@ -1735,7 +1739,7 @@ mod tests {
         RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
     use maki_storage::id::{MakiId, SessionRef};
-    use maki_storage::sessions::has_same_head;
+    use maki_storage::sessions::{SealedBy, SessionClaim, has_same_head};
     use maki_storage::usage::{UsageLog, usage_scan};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1750,6 +1754,7 @@ mod tests {
     use crate::agent::hook::testing::{script, script_compact};
     use crate::agent::testing::{default_model, text_response};
     use crate::cancel::CancelToken;
+    use crate::session::StoredSession;
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
     use maki_config::CompactionBuffer;
@@ -2263,6 +2268,7 @@ mod tests {
     enum Reply {
         Overflow,
         Empty,
+        RefusedMidway,
         Summary,
         ToolCall,
     }
@@ -2282,6 +2288,10 @@ mod tests {
                 usage,
                 stop_reason: Some(StopReason::MaxTokens),
                 ..Default::default()
+            }),
+            Reply::RefusedMidway => Ok(StreamResponse {
+                usage,
+                ..text_response(StopReason::Refusal)
             }),
             Reply::Summary => Ok(StreamResponse {
                 usage,
@@ -2314,6 +2324,8 @@ mod tests {
     #[test_case(&[Reply::Empty, Reply::Summary], true ; "empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Empty, Reply::Summary], true ; "overflow_then_empty_then_summary")]
     #[test_case(&[Reply::Overflow, Reply::Overflow, Reply::Empty], false ; "no_retry_past_the_attempt_budget")]
+    #[test_case(&[Reply::RefusedMidway, Reply::Summary], true ; "refused_midway_then_summary")]
+    #[test_case(&[Reply::RefusedMidway, Reply::RefusedMidway], false ; "refused_midway_twice_fails")]
     #[test_case(&[Reply::ToolCall, Reply::Summary], true ; "tool_call_then_summary")]
     #[test_case(&[Reply::ToolCall, Reply::ToolCall], false ; "tool_call_twice_fails")]
     #[tokio::test]
@@ -4476,6 +4488,7 @@ mod tests {
     }
 
     const TAIL_TEXT: &str = "the tail question";
+    const NEXT_SUMMARY: &str = "We fixed the flaky test and then its neighbour";
     const TAIL_UNSENT_MSG: &str = "the kept tail is not the summariser's to read";
     const TAIL_KEPT_MSG: &str = "the kept tail must outlive the summary verbatim";
 
@@ -4643,6 +4656,67 @@ mod tests {
         assert_eq!(msgs.len(), 3);
         assert!(matches!(msgs[0].role, Role::User));
         assert!(matches!(msgs[1].role, Role::Assistant));
+    }
+
+    /// Two compactions over the same first kept message write the same
+    /// question with the same stamp, so only the summary tells them apart.
+    #[test_case(5, 0 ; "kept_tail")]
+    #[test_case(0, 1 ; "unanswered_prompt")]
+    #[tokio::test]
+    async fn a_summary_replaced_over_the_same_tail_is_archived(keep: u32, carry_len: usize) {
+        let summary = |text: &str| {
+            Ok(StreamResponse {
+                message: thinking_reply(text),
+                ..text_response(StopReason::EndTurn)
+            })
+        };
+        let provider = MockProvider::new(vec![summary(SUMMARY), summary(NEXT_SUMMARY)]);
+        let stamped = (1..)
+            .zip(sized_tail_history())
+            .map(|(at, message)| Message {
+                created_at: Some(at),
+                ..message
+            });
+        let mut history = History::new(stamped.collect());
+        let config = AgentConfig {
+            compaction_keep_recent: keep,
+            ..AgentConfig::default()
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut session = Arc::new(StoredSession::new("model", "/p"));
+        let claim = SessionClaim::acquire_in(session.id, tmp.path()).unwrap();
+        let mut save = |history: &History| {
+            let meta = session.meta.clone();
+            StoredSession::checkpoint(
+                &mut session,
+                Some(history.snapshot()),
+                meta,
+                TokenUsage::default(),
+                |_| Vec::new(),
+                Vec::new,
+            );
+            claim.persist(&session).unwrap();
+        };
+
+        save(&history);
+        summarize_history(&provider, &mut history, carry_len, None, &config).await;
+        save(&history);
+        let summarized_once = history.as_slice().to_vec();
+        summarize_history(&provider, &mut history, carry_len, None, &config).await;
+        save(&history);
+        save(&history);
+
+        assert_eq!(history.as_slice()[0], summarized_once[0]);
+        assert!(contains_text(history.as_slice(), NEXT_SUMMARY));
+        let windows = StoredSession::archive_windows_in(claim.id(), tmp.path());
+        let [_, last] = windows[..] else {
+            panic!("{windows:?}");
+        };
+        assert_eq!(last.sealed_by, SealedBy::Compaction);
+        let archived = StoredSession::archive_in(claim.id(), last.seq, tmp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived.messages(), summarized_once);
     }
 
     #[tokio::test]

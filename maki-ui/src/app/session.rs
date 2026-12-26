@@ -319,9 +319,12 @@ impl App {
                 ..Default::default()
             });
             chat.load_messages(display);
-            // The session file keeps the transcript but never how it ended,
-            // so a reload admits that instead of guessing.
-            chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT);
+            // The session file says how a task ended only when it failed. For
+            // the rest a reload admits it does not know instead of guessing.
+            match &sa.error {
+                Some(error) => chat.mark_finished(TaskOutcome::Error, error),
+                None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
+            }
             // After mark_finished, which would stop a still-running clock at
             // the reload instead of the task's end.
             chat.clock = TaskClock::from_unix(sa.started_at, sa.ended_at);

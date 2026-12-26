@@ -64,6 +64,9 @@ tokio = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true }
 fastrand = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+tui-test-rs = { workspace = true }
+
 [[bench]]
 name = "splash"
 harness = false

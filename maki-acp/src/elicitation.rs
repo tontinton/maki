@@ -1,6 +1,8 @@
 //! Maps `Ask::Question` onto ACP form elicitation (`elicitation/create`), so
 //! Zed and friends render native forms.
 
+use std::collections::BTreeMap;
+
 use agent_client_protocol_schema::v1::{
     ClientCapabilities, CreateElicitationRequest, ElicitationContentValue, ElicitationFormMode,
     ElicitationPropertySchema, ElicitationSchema, ElicitationSessionScope, EnumOption,
@@ -10,6 +12,12 @@ use maki_protocol::{AskAnswer, Question, QuestionOption};
 use serde_json::Value;
 
 const ACCEPT_ACTION: &str = "accept";
+/// A choice question gets a free-text companion field so clients that support
+/// an "other" answer (mcode, etc.) can fold it into the form. The `_other`
+/// suffix is the pairing convention those clients parse by key. The
+/// description carries the same prompt for clients that match by text.
+const OTHER_SUFFIX: &str = "_other";
+const OTHER_TITLE: &str = "Other";
 
 pub fn supports_form(caps: &ClientCapabilities) -> bool {
     caps.elicitation.as_ref().is_some_and(|e| e.form.is_some())
@@ -52,17 +60,34 @@ fn key(index: usize) -> String {
     format!("q{}", index + 1)
 }
 
+fn other_key(index: usize) -> String {
+    format!("{}{OTHER_SUFFIX}", key(index))
+}
+
+fn other_property(q: &Question) -> ElicitationPropertySchema {
+    ElicitationPropertySchema::String(
+        StringPropertySchema::new()
+            .title(OTHER_TITLE)
+            .description(format!("Optional free-form answer to: {}", q.question)),
+    )
+}
+
 pub fn form_request(
     session_id: &str,
     tool_call_id: Option<String>,
     questions: &[Question],
 ) -> CreateElicitationRequest {
+    let mut properties = BTreeMap::new();
+    for (i, q) in questions.iter().enumerate() {
+        properties.insert(key(i), property(q));
+        // A question without options is already a free-text field on every
+        // client, and a companion there would surface as a second question.
+        if !q.options.is_empty() {
+            properties.insert(other_key(i), other_property(q));
+        }
+    }
     let mut schema = ElicitationSchema::new();
-    schema.properties = questions
-        .iter()
-        .enumerate()
-        .map(|(i, q)| (key(i), property(q)))
-        .collect();
+    schema.properties = properties;
 
     let scope = ElicitationSessionScope::new(SessionId::from(session_id.to_owned()))
         .tool_call_id(tool_call_id.map(ToolCallId::from));
@@ -82,7 +107,9 @@ pub fn accepted(result: Option<Value>) -> bool {
 
 fn answer_values(value: Option<ElicitationContentValue>) -> Vec<String> {
     match value {
-        Some(ElicitationContentValue::String(s)) if !s.is_empty() => vec![s],
+        Some(ElicitationContentValue::String(s)) if !s.trim().is_empty() => {
+            vec![s.trim().to_owned()]
+        }
         Some(ElicitationContentValue::StringArray(items)) => items,
         Some(ElicitationContentValue::Integer(n)) => vec![n.to_string()],
         Some(ElicitationContentValue::Number(n)) => vec![n.to_string()],
@@ -104,10 +131,12 @@ pub fn answer(result: Option<Value>, count: usize) -> AskAnswer {
     let content = &response["content"];
     let answers = (0..count)
         .map(|i| {
-            let value = content
-                .get(key(i))
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            answer_values(value)
+            // Both fields stay filled in on the client's form, so both are sent.
+            let fields = [key(i), other_key(i)].map(|key| {
+                let value = content.get(key)?;
+                serde_json::from_value(value.clone()).ok()
+            });
+            fields.into_iter().flat_map(answer_values).collect()
         })
         .collect();
     AskAnswer::Question { answers }
@@ -177,6 +206,15 @@ mod tests {
         assert_eq!(props["q2"]["type"], "array");
         assert_eq!(props["q3"]["type"], "string");
         assert!(props["q3"].get("oneOf").is_none());
+        assert_eq!(props["q1_other"]["type"], "string");
+        assert_eq!(props["q1_other"]["title"], OTHER_TITLE);
+        assert!(props["q1_other"].get("oneOf").is_none());
+        assert_eq!(
+            props["q1_other"]["description"],
+            "Optional free-form answer to: Pick a framework"
+        );
+        assert!(props["q2_other"].is_object());
+        assert!(props.get("q3_other").is_none());
     }
 
     #[test]
@@ -199,6 +237,15 @@ mod tests {
     #[test_case(None ; "error_response")]
     fn non_accept_is_dismissed(result: Option<Value>) {
         assert_eq!(answer(result, QUESTION_COUNT), AskAnswer::Dismissed);
+    }
+
+    #[test_case(serde_json::json!({ "q1": "actix", "q1_other": "keep tower" }), picked(&[&["actix", "keep tower"], &[], &[]]) ; "pick_plus_text")]
+    #[test_case(serde_json::json!({ "q1_other": " svelte " }), picked(&[&["svelte"], &[], &[]]) ; "text_only")]
+    #[test_case(serde_json::json!({ "q1": "actix", "q1_other": "  " }), picked(&[&["actix"], &[], &[]]) ; "pick_plus_spaces_only")]
+    #[test_case(serde_json::json!({ "q2": ["auth", "uploads"], "q2_other": "search" }), picked(&[&[], &["auth", "uploads", "search"], &[]]) ; "multi_plus_text")]
+    fn typed_text_is_sent_along_with_the_pick(content: Value, expected: AskAnswer) {
+        let result = serde_json::json!({ "action": "accept", "content": content });
+        assert_eq!(answer(Some(result), QUESTION_COUNT), expected);
     }
 
     #[test_case(Some(serde_json::json!({ "action": "accept" })), true ; "went_to_the_page")]

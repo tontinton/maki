@@ -576,6 +576,7 @@ fn add_user_io(lua: &Lua, ctx: &Table, ui: Arc<dyn LoginUi>) -> LuaResult<()> {
         lua.create_function(move |_, url: String| -> LuaResult<Pair<bool>> {
             shows.show(LoginPage {
                 url,
+                start: None,
                 code: None,
                 paste: true,
             });

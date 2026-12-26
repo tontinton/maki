@@ -467,9 +467,16 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
     Ok(compact_duration(secs))
 }
 
-/// The terminal of the process the plugins run in.
-fn terminal_cells() -> (u16, u16) {
-    terminal::size().unwrap_or(FALLBACK_TERMINAL)
+/// The terminal of the process the plugins run in. Without one `terminal::size`
+/// spawns `tput`, and a live card asks on every repaint. Windows never spawns
+/// it, and has no `window_size`.
+pub(crate) fn terminal_cells() -> (u16, u16) {
+    let size = if cfg!(windows) {
+        terminal::size()
+    } else {
+        terminal::window_size().map(|size| (size.columns, size.rows))
+    };
+    size.unwrap_or(FALLBACK_TERMINAL)
 }
 
 /// Returns the current terminal size. Handy for sizing floating windows

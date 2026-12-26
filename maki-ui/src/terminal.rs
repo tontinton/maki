@@ -17,7 +17,7 @@ use crossterm::ExecutableCommand;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 #[cfg(not(windows))]
@@ -34,7 +34,6 @@ use tokio::process::Command as ProcessCommand;
 use tokio::time::timeout;
 
 use crate::backend::{Tui, Vs16SafeBackend};
-use crate::tty_probe::{self, find};
 
 const FALLBACK_NOTIFICATION_MESSAGE: &str = "Maki needs attention";
 const NOTIFICATION_TITLE: &str = "Maki";
@@ -62,9 +61,9 @@ const ITERM2_LC_TERMINAL: &str = "iTerm2";
 /// is the first iTerm2 that takes it from the image. Older ones draw nothing.
 const ITERM2_KITTY_MIN_VERSION: (u32, u32, u32) = (3, 7, 10);
 const MUX_TERM_PREFIXES: [&str; 2] = ["tmux", "screen"];
-const KITTY_KEYS_QUERY: &[u8] = b"\x1b[?u";
-/// Reports the one flag [`push_keyboard_enhancement`] sets.
-const KITTY_KEYS_ACTIVE: &[u8] = b"\x1b[?1u";
+/// mosh gives its shell no variable with its own name. But mosh-server always
+/// sets this one, and ssh does not forward it, so it tells mosh from plain ssh.
+const MOSH_CHILD_VAR: &str = "NCURSES_NO_UTF8_ACS";
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
@@ -535,9 +534,11 @@ fn clipboard_may_be_remote(get: impl Fn(&str) -> Option<String>) -> bool {
 
 /// ssh forwards `LC_TERMINAL` and `TERM` but not `TMUX` or `STY`, so for an ssh
 /// started inside tmux or screen only `TERM` tells that iTerm2 is not the
-/// terminal Maki writes to.
+/// terminal Maki writes to. mosh logs in over ssh, so it gets `LC_TERMINAL` too,
+/// but then it draws the screen itself and drops OSC 9 and images.
 fn lc_terminal_is_iterm2(get: impl Fn(&str) -> Option<String>) -> bool {
     get("LC_TERMINAL").as_deref() == Some(ITERM2_LC_TERMINAL)
+        && get(MOSH_CHILD_VAR).is_none()
         && get("TERM").is_none_or(|term| {
             !MUX_TERM_PREFIXES
                 .iter()
@@ -890,12 +891,18 @@ static CTRL_H_IS_BACKSPACE: OnceLock<bool> = OnceLock::new();
 /// Kitty protocol tells the two apart, so without it both are Backspace, like
 /// in readline. Windows reports real keys.
 ///
-/// Same rules as `tty_probe::query`, and like `appearance::init` only the
+/// `tty_probe::query` would throw away what you type while maki starts, so we
+/// ask through crossterm, which keeps it for the input reader. The price: a
+/// terminal that knows the protocol but keeps it off counts as on. Like
+/// `appearance::init`, call this before the input reader starts, and only the
 /// first call decides.
 pub(crate) fn detect_ctrl_h() {
     CTRL_H_IS_BACKSPACE.get_or_init(|| {
-        let kitty_keys =
-            tty_probe::query(KITTY_KEYS_QUERY).is_some_and(|reply| kitty_keys_active(&reply));
+        // Where crossterm cannot watch the terminal, such as a piped stdin on
+        // macOS, the query would retry forever. The poll fails there instead.
+        let kitty_keys = event::poll(Duration::ZERO)
+            .and_then(|_| terminal::supports_keyboard_enhancement())
+            .unwrap_or(false);
         tracing::info!(kitty_keys, "terminal keyboard protocol");
         cfg!(unix) && !kitty_keys
     });
@@ -903,10 +910,6 @@ pub(crate) fn detect_ctrl_h() {
 
 pub(crate) fn ctrl_h_is_backspace() -> bool {
     CTRL_H_IS_BACKSPACE.get().copied().unwrap_or(false)
-}
-
-fn kitty_keys_active(reply: &[u8]) -> bool {
-    find(reply, KITTY_KEYS_ACTIVE).is_some()
 }
 
 pub(crate) fn edit_temp_content(content: &str, terminal: &mut Tui) -> Result<String, String> {
@@ -977,13 +980,6 @@ mod tests {
             term_program,
             ..TerminalEnvironment::default()
         }
-    }
-
-    #[test_case(b"\x1b[?1u\x1b[?62;1;4c", true ; "flag_set")]
-    #[test_case(b"\x1b[?0u\x1b[?62;1;4c", false ; "supported_but_off")]
-    #[test_case(b"\x1b[?1;2c", false ; "only_da1")]
-    fn kitty_keys(reply: &[u8], expected: bool) {
-        assert_eq!(kitty_keys_active(reply), expected);
     }
 
     // Simulates DCS-passthrough parsing: `ESC ESC` becomes one ESC,
@@ -1125,6 +1121,7 @@ mod tests {
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color")], true ; "direct_ssh")]
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "tmux-256color")], false ; "ssh_from_tmux")]
     #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "screen.xterm-256color")], false ; "ssh_from_screen")]
+    #[test_case(&[("LC_TERMINAL", "iTerm2"), ("TERM", "xterm-256color"), (MOSH_CHILD_VAR, "1")], false ; "mosh")]
     #[test_case(&[("LC_TERMINAL", "OtherTerm"), ("TERM", "xterm-256color")], false ; "other_terminal")]
     fn lc_terminal_names_iterm2_only_outside_a_mux(env: &[(&str, &str)], expected: bool) {
         assert_eq!(lc_terminal_is_iterm2(env_lookup(env)), expected);
@@ -1396,5 +1393,93 @@ mod tests {
             .expect("crossterm write_ansi");
         let wrapped = TerminalMux::Tmux.wrap_for_mux(sequence.clone());
         assert_eq!(parse_dcs_passthrough(&wrapped, "\u{1b}Ptmux;"), sequence);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pty_tests {
+    use std::env;
+    use std::io::{Read, stdin};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use maki_providers::test_support::isolated_home;
+    use tui_test::logger::Logger;
+    use tui_test::terminal::emu::{KeyboardMode, TerminalMode};
+    use tui_test::{Backend, Engine, Operation, OperationResult, RunOptions, State};
+
+    use super::TerminalGuard;
+
+    const PANIC_MESSAGE: &str = "panicked with the ui up";
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The child side of `a_panic_restores_the_terminal`, which runs it in a pty.
+    #[test]
+    #[ignore = "needs a terminal of its own"]
+    fn panics_with_the_ui_up() {
+        let (_guard, _terminal) = TerminalGuard::init(0).unwrap();
+        stdin().read_exact(&mut [0]).unwrap();
+        panic!("{PANIC_MESSAGE}");
+    }
+
+    fn state(tui: &Engine) -> Box<State> {
+        match tui.execute(Operation::State) {
+            Ok(OperationResult::State(state)) => state,
+            other => panic!("no terminal state: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_panic_restores_the_terminal() {
+        let home = isolated_home();
+        let tui = Engine::new(
+            "panic".into(),
+            Arc::new(Logger::disabled()),
+            home.path().join("panic.cast"),
+        );
+        tui.execute(Operation::Run(RunOptions {
+            backend: Backend::default(),
+            program: env::current_exe().unwrap().to_string_lossy().into_owned(),
+            args: [
+                "--exact",
+                "terminal::pty_tests::panics_with_the_ui_up",
+                "--ignored",
+                "--nocapture",
+            ]
+            .map(Into::into)
+            .into(),
+            profile: Default::default(),
+            cols: 100,
+            rows: 30,
+            cwd: None,
+            env: Vec::new(),
+            wait_ready: None,
+            restart: false,
+            timeouts: Default::default(),
+            recording: Default::default(),
+            style: Default::default(),
+        }))
+        .unwrap();
+        // The keyboard flags go out last, so by then everything else is on.
+        let deadline = Instant::now() + TIMEOUT;
+        while tui.frame().unwrap().keyboard_mode.is_empty() {
+            assert!(Instant::now() < deadline, "{}", state(&tui).text);
+            thread::yield_now();
+        }
+
+        tui.execute(Operation::Write { data: "x".into() }).unwrap();
+        tui.execute(Operation::WaitExit {
+            timeout_ms: Some(TIMEOUT.as_millis() as u64),
+        })
+        .unwrap();
+
+        let state = state(&tui);
+        for mode in TerminalMode::ALL {
+            assert_eq!(state.modes[mode.name()], mode.default_enabled(), "{mode:?}");
+        }
+        assert_eq!(state.mouse_mode, "none");
+        assert_eq!(tui.frame().unwrap().keyboard_mode, KeyboardMode::empty());
+        assert!(state.text.contains(PANIC_MESSAGE), "{}", state.text);
     }
 }

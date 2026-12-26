@@ -4133,6 +4133,7 @@ maki.api.register_tool({
             cost: None,
             started_at: None,
             ended_at: None,
+            error: None,
         });
         stored.set_subagents(subagents.to_vec());
         let source_claim = SessionClaim::acquire(stored.id, &storage).unwrap();

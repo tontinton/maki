@@ -302,6 +302,15 @@ jobs:
     if: always()
     needs: [fmt, fmt-lua, check-lua, lint, test, machete, deny, languages-wasm, build, windows]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
+      # Not `needs.*.result`: when no macOS runner came, `test` passed there even though Linux had failed.
+      - name: Every job passed or was skipped
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          not_passed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name != "CI" and .conclusion != "success" and .conclusion != "skipped") | "\(.name): \(.conclusion)"')
+          echo "$not_passed"
+          [ -z "$not_passed" ]

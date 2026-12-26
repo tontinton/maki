@@ -12,6 +12,8 @@
 # Every file of every used unit gets the same mtime: cargo marks a unit dirty
 # when a dependency's output is newer than its own.
 #
+# Runs on macOS too, so no GNU-only flags (`xargs -d`, `touch -d @epoch`).
+#
 # Usage: cargo <same command as the build> --message-format=json | stamp-used-artifacts.sh
 set -euo pipefail
 
@@ -24,9 +26,8 @@ units=$(jq -r 'select(.reason == "compiler-artifact" or .reason == "build-script
     | sed -nE "s|.*/build/([^/]+/[0-9a-f]{16})/.*|$build_dir/\1|p" | sort -u)
 [ -n "$units" ] || { echo "no units under $build_dir in cargo's output" >&2; exit 1; }
 
-stamp=@$(date +%s)
+stamp=$(date +%Y%m%d%H%M.%S)
 # shellcheck disable=SC2016
-xargs -d '\n' sh -c 'find "$@" -exec touch -h -d "$0" {} +' "$stamp" <<< "$units"
-xargs -d '\n' dirname <<< "$units" | sort -u | xargs -d '\n' touch -h -d "$stamp"
+xargs bash -c 'find "$@" -exec touch -h -t "$0" {} + && touch -h -t "$0" "${@%/*}"' "$stamp" <<< "$units"
 
 find "$build_dir" -mindepth 2 -maxdepth 2 -type d -mmin +"$STALE_AFTER_MINUTES" -exec rm -rf {} +

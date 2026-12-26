@@ -16,7 +16,7 @@ use crate::components::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, NoticeDetail, ToolRole,
     ToolStatus,
 };
-use crate::markdown::truncate_output;
+use crate::markdown::{TRUNCATION_PREFIX, truncate_output};
 
 use crate::selection::{DocPos, RowPos, Selection};
 use jiff::Timestamp;
@@ -72,6 +72,18 @@ pub(crate) fn is_of_a_run(event: &AgentEvent) -> bool {
             | AgentEvent::ToolHeaderSnapshot { .. }
             | AgentEvent::LiveToolBuf { .. }
     )
+}
+
+/// An API error carries the provider's raw response body, sometimes a whole
+/// HTML page from a broken proxy, and the bubble stays for the rest of the
+/// session. Well above any real error message, small enough to not drown chat.
+pub(crate) const ERROR_BUBBLE_MAX_CHARS: usize = 2_000;
+
+pub(crate) fn cap_error_text(message: &str) -> String {
+    match message.char_indices().nth(ERROR_BUBBLE_MAX_CHARS) {
+        Some((end, _)) => format!("{}{TRUNCATION_PREFIX}", &message[..end]),
+        None => message.to_owned(),
+    }
 }
 
 pub enum ChatEventResult {
@@ -695,6 +707,10 @@ impl Chat {
     /// Ends the transcript with the bubble [`TaskOutcome::role`] picks. A chat
     /// only ever grows one ending, but a caller who knows more than the one who
     /// got here first rewrites it in place. See [`TaskOutcome::refines`].
+    ///
+    /// The plugin that ran the task knows best why it failed, so its word beats
+    /// any other ending but a stop. A failed prompt may have left that same
+    /// error as the last bubble, which then becomes the ending.
     pub(crate) fn mark_finished(&mut self, outcome: TaskOutcome, text: &str) {
         if let Some((previous, bubble)) = self.finish {
             if outcome.refines(previous) {
@@ -710,16 +726,35 @@ impl Chat {
         if let Some(clock) = &mut self.clock {
             clock.stop();
         }
-        let undelivered = self.control.take().map_or(0, |control| control.len());
+        let control = self.control.take();
+        let undelivered = control.as_ref().map_or(0, |control| control.len());
         if undelivered > 0 {
             self.messages_panel.push(DisplayMessage::new(
                 DisplayRole::Error,
                 format!("{undelivered}{INBOX_DROPPED_SUFFIX}"),
             ));
         }
-        let bubble = self
-            .messages_panel
-            .push(DisplayMessage::new(outcome.role(), text.into()));
+        let reported = control
+            .filter(|_| outcome != TaskOutcome::Cancelled)
+            .and_then(|control| control.failure());
+        let (outcome, text) = match &reported {
+            Some(error) => (TaskOutcome::Error, error.as_str()),
+            None => (outcome, text),
+        };
+        let ending = DisplayMessage::new(outcome.role(), cap_error_text(text));
+        let panel = &mut self.messages_panel;
+        let shown = panel.last_message_text();
+        let shown = shown.strip_suffix(TRUNCATION_PREFIX).unwrap_or(shown);
+        let is_shown = outcome == TaskOutcome::Error
+            && panel.last_message_role() == Some(&DisplayRole::Error)
+            && text.contains(shown);
+        let bubble = if is_shown {
+            let last = panel.message_count() - 1;
+            panel.replace(last, ending);
+            last
+        } else {
+            panel.push(ending)
+        };
         self.finish = Some((outcome, bubble));
     }
 
@@ -2354,6 +2389,8 @@ mod tests {
             context_size: None,
             context_window: 0,
             stop_reason: None,
+            duration_ms: 0,
+            ttft_ms: None,
         };
         [
             AgentEvent::TurnComplete(Box::new(turn)),
@@ -2832,7 +2869,6 @@ mod tests {
         };
         let facts = CallFacts {
             subagent: Some(&subagent),
-            model: subagent.model.as_deref(),
             stored: None,
         };
         let noted = |annotation: &str| ToolCall {

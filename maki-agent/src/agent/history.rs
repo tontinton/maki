@@ -16,10 +16,10 @@ use strum::Display;
 use tracing::warn;
 
 use super::call_ids::CallIds;
-use super::frame::{LiveFrame, NewFrame};
+use super::frame::{LiveFrame, NewFrame, RunContext, fingerprint};
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::session::SessionHeader;
-use crate::{AgentEvent, EventSender, InputSource};
+use crate::{AgentEvent, AgentMode, EventSender, InputSource};
 
 /// Older sessions carry this one for every cut, whoever made it.
 pub const USER_CANCEL_MARKER: &str = "[Cancelled by user]";
@@ -265,6 +265,31 @@ impl History {
     /// Call before [`Self::with_mirror`], which publishes.
     pub fn with_frame(mut self, frame: Option<Arc<StoredFrame>>) -> Self {
         self.snapshot.frame = frame;
+        self
+    }
+
+    /// For a fork: starts under what a live session sends right now, its
+    /// `frame` and its whole tool array, `wire`. The fingerprint comes from
+    /// `context`, this session's own, so its runs keep the frame like one
+    /// they built.
+    pub fn with_live_frame(
+        mut self,
+        frame: &StoredFrame,
+        wire: Arc<Value>,
+        context: &RunContext,
+        mcp: Option<&McpSession>,
+        model: &Model,
+    ) -> Self {
+        let mut stored = frame.clone();
+        stored.fingerprint = fingerprint(context, mcp, model);
+        self.set_frame(NewFrame {
+            stored,
+            live: LiveFrame {
+                tools: context.tools.clone(),
+                wire,
+                model: model.spec(),
+            },
+        });
         self
     }
 
@@ -631,6 +656,16 @@ pub(super) fn facts_told(frame: &StoredFrame, messages: &[Message]) -> LiveFacts
         facts.apply(update);
     }
     facts
+}
+
+/// The mode the model of this chat was last told about. A fork stays in it, or
+/// it would hear that plan mode ended and that it may edit files.
+pub fn told_mode(snapshot: &HistorySnapshot) -> AgentMode {
+    snapshot
+        .frame
+        .as_deref()
+        .and_then(|frame| facts_told(frame, &snapshot.messages).plan)
+        .map_or(AgentMode::Build, AgentMode::Plan)
 }
 
 pub(super) fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {

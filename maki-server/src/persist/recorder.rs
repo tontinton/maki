@@ -13,7 +13,7 @@
 
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::mem;
 use std::path::PathBuf;
@@ -28,8 +28,8 @@ use maki_agent::{
 };
 use maki_protocol::{
     CommittedMessage, ConfigChange, DraftWriters, Mode, PlanFile, QueueItem, QueueItemId,
-    QueuedWork, SessionConfig, SessionEvent, SessionId, SessionView, Subagent, ToolCallId,
-    ToolStatus,
+    QueuedWork, SessionConfig, SessionEvent, SessionId, SessionView, Subagent, SubagentStatus,
+    ToolCallId, ToolStatus,
 };
 use maki_providers::{Message, Model, Role, TokenUsage, add_cost, model_cost};
 use maki_storage::id::MakiId;
@@ -52,6 +52,11 @@ pub const GAP: Duration = Duration::from_secs(1);
 /// The same for what the agent does in a tab, about a frame.
 const TAB_CONTENT_GAP: Duration = Duration::from_millis(16);
 const MS_PER_SECOND: u64 = 1000;
+/// What is stored of why a subagent failed. That can be the whole HTML page of
+/// a broken proxy, and each change of the session's meta writes it again. It is
+/// as much as a tab shows.
+const MAX_FAILURE_CHARS: usize = 2_000;
+const CUT_MARK: &str = "...";
 
 /// What a session keeps, by whose it is. A title and a folder a client set are
 /// stored for both.
@@ -412,6 +417,8 @@ struct Record {
     /// It waits for a rewind on its way, and work that ends meanwhile was still
     /// at it when a compaction took its call.
     outlived: Vec<String>,
+    /// Why the subagents of this process failed, by the call that opened them.
+    failures: HashMap<String, String>,
     /// The host's queue at the last checkpoint.
     queued: Vec<Waiting>,
     /// The items a run took off the queue, until the transcript has them.
@@ -560,6 +567,7 @@ impl Recorder {
             unborn,
             cut: HashSet::new(),
             outlived: Vec::new(),
+            failures: HashMap::new(),
             queued: Vec::new(),
             handed: Vec::new(),
             left: Vec::new(),
@@ -963,6 +971,15 @@ impl Record {
                     tool_use_ids,
                 );
             }
+            // The fold only has the whole report, which can go on with the partial
+            // answer that is in the transcript already.
+            AgentEvent::StreamClosed if !from_gone => {
+                let failure = subagent.and_then(|info| Some((info, info.control.failure()?)));
+                if let Some((info, why)) = failure {
+                    let id = info.parent_tool_use_id.clone();
+                    self.failures.insert(id, capped(&why));
+                }
+            }
             _ => {}
         }
         if subagent.is_none() {
@@ -1123,6 +1140,8 @@ impl Record {
             return;
         }
         let options = subagent.options.as_ref();
+        let ended = subagent.ended.as_ref();
+        let has_failed = ended.is_some_and(|end| end.status == SubagentStatus::Error);
         let mut subagents = self.session.subagents().to_vec();
         let kept = subagents.iter_mut().find(|kept| kept.tool_use_id == *id);
         let known = kept.as_ref().and_then(|kept| kept.plugin.clone());
@@ -1142,11 +1161,10 @@ impl Record {
                 .get(&subagent.origin.child)
                 .and_then(|thread| thread.totals.cost),
             started_at: Some(subagent.started_at / MS_PER_SECOND),
-            ended_at: subagent
-                .ended
-                .as_ref()
+            ended_at: ended
                 .and_then(|end| end.ended_at)
                 .map(|at| at / MS_PER_SECOND),
+            error: has_failed.then(|| self.failures.get(id).cloned()).flatten(),
         };
         match kept {
             Some(kept) => *kept = stored,
@@ -1500,6 +1518,13 @@ fn is_forgotten(told: &SessionView, call: &str) -> bool {
     !told.forgotten.is_empty() && told.is_forgotten(&ToolCallId(call.to_owned()), None)
 }
 
+fn capped(error: &str) -> String {
+    match error.char_indices().nth(MAX_FAILURE_CHARS) {
+        Some((end, _)) => format!("{}{CUT_MARK}", &error[..end]),
+        None => error.to_owned(),
+    }
+}
+
 /// Whether the subagent answers to its plugin and to no turn: a call it runs
 /// under moved to the background, or none opened it. A tab stores the plugin of
 /// only these.
@@ -1563,8 +1588,8 @@ mod tests {
     use std::path::Path;
 
     use maki_agent::{
-        BackgroundNotice, DoneReason, Envelope, EventSender, History, RunLedger, RunOrigin,
-        SteerKind, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, TurnCompleteEvent,
+        BackgroundNotice, DoneReason, EndReason, Envelope, EventSender, History, RunLedger,
+        RunOrigin, SteerKind, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, TurnCompleteEvent,
     };
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
@@ -1600,6 +1625,7 @@ mod tests {
     const WRAPPED_PROMPT: &str = "Memories: the login uses OAuth.\n\nfix the login bug";
     const SECOND_PROMPT: &str = "now the tests";
     const REPLY: &str = "Fixed.";
+    const FAILURE: &str = "sub-agent error: API error (400)";
     const OBSERVATION: &str = "build failed";
     const TITLE: &str = "a title the user set";
     const PLAN: &str = "/plans/plan.md";
@@ -2174,6 +2200,8 @@ mod tests {
             context_size: Some(CONTEXT),
             context_window: WINDOW,
             stop_reason: None,
+            duration_ms: 0,
+            ttft_ms: None,
         }))
     }
 
@@ -2788,6 +2816,7 @@ mod tests {
             cost: None,
             started_at: None,
             ended_at: None,
+            error: None,
         });
         stored.set_subagents(subagents.to_vec());
         let mut rig = reopened(Keep::Headless, stored);
@@ -3637,6 +3666,7 @@ mod tests {
             cost: None,
             started_at: None,
             ended_at: None,
+            error: None,
         });
         stored.set_subagents(tasks.to_vec());
         stored.meta.pending_background = vec![TASK_CALL.into()];
@@ -4423,6 +4453,39 @@ mod tests {
         };
         assert_eq!(kept.plugin.as_deref(), expected);
         assert!(kept.ended_at.is_some());
+    }
+
+    /// The report goes on with the partial answer, which the stored transcript has
+    /// already. A stop is no failure.
+    #[test_case(None, Some(FAILURE.into()) ; "failed")]
+    #[test_case(Some(EndReason::Cancelled), None ; "stopped")]
+    #[tokio::test(start_paused = true)]
+    async fn why_a_task_failed_is_stored(stop: Option<EndReason>, expected: Option<String>) {
+        let mut rig = rig(Keep::Tab);
+        rig.push(Message::user(PROMPT.into()));
+        let task = subagent(TASK_CALL, None, None);
+        rig.tell(AgentEvent::SubagentOpened, Some(&task));
+        let report = format!("{FAILURE}: {REPLY}");
+        task.control.report(Err(report), Some(FAILURE.into()));
+        if let Some(stop) = stop {
+            task.control.end(stop);
+        }
+        rig.tell(AgentEvent::StreamClosed, Some(&task));
+
+        let stored = rig.stored().await;
+        let [kept] = stored.subagents() else {
+            panic!("{:?}", stored.subagents());
+        };
+        assert_eq!(kept.error, expected);
+    }
+
+    #[test]
+    fn a_stored_failure_is_cut_to_what_a_tab_shows() {
+        let page = "é".repeat(MAX_FAILURE_CHARS + 1);
+        let cut = capped(&page);
+        assert_eq!(cut.chars().count(), MAX_FAILURE_CHARS + CUT_MARK.len());
+        assert!(cut.ends_with(CUT_MARK));
+        assert_eq!(capped(FAILURE), FAILURE);
     }
 
     #[derive(Clone, Copy)]

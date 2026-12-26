@@ -216,6 +216,8 @@ fn turn_complete(turn: &TurnCompleteEvent) -> TurnCompleteEvent {
         context_size,
         context_window,
         stop_reason,
+        duration_ms,
+        ttft_ms,
     } = turn;
     TurnCompleteEvent {
         message: message.clone(),
@@ -227,5 +229,7 @@ fn turn_complete(turn: &TurnCompleteEvent) -> TurnCompleteEvent {
         context_size: *context_size,
         context_window: *context_window,
         stop_reason: *stop_reason,
+        duration_ms: *duration_ms,
+        ttft_ms: *ttft_ms,
     }
 }

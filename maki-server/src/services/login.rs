@@ -268,8 +268,11 @@ impl LoginUi for ClientUi {
             debug!(provider = %self.provider, "a login showed a second page, which nobody sees");
             return;
         };
+        // With no paste the loopback is the only way back, so a forward that
+        // only carries localhost links must carry it.
+        let start = page.start.filter(|_| !page.paste);
         let _ = shown.send(LoginPage {
-            url: page.url,
+            url: start.unwrap_or(page.url),
             code: page.code,
             paste: page.paste,
         });
@@ -316,6 +319,7 @@ mod tests {
     };
 
     const OTHER: &str = "other";
+    const LOGIN_START_URL: &str = "http://localhost:1455/maki/login?state=s";
 
     fn logins() -> HostLogins {
         HostLogins::new(Arc::new(ScriptedLogins))
@@ -348,6 +352,25 @@ mod tests {
         assert_eq!(flow.page, Some(page));
         flow.paste.unbounded_send(pasted.into()).unwrap();
         assert_eq!(flow.done.await, expected);
+    }
+
+    #[test_case(false, LOGIN_START_URL ; "the_callback_is_the_only_way_back")]
+    #[test_case(true, LOGIN_URL ; "a_paste_works_from_any_browser")]
+    fn a_client_opens_the_page_its_browser_can_come_back_from(paste: bool, expected: &str) {
+        let (shown, mut page) = oneshot::channel();
+        let ui = ClientUi {
+            provider: LOGIN_PROVIDER.into(),
+            site: ProviderSite::Local,
+            shown: Mutex::new(Some(shown)),
+            pasted: AsyncMutex::new(unbounded().1),
+        };
+        ui.show(ProviderPage {
+            url: LOGIN_URL.into(),
+            start: Some(LOGIN_START_URL.into()),
+            code: None,
+            paste,
+        });
+        assert_eq!(page.try_recv().unwrap().url, expected);
     }
 
     #[tokio::test]

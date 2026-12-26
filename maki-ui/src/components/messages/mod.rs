@@ -788,7 +788,6 @@ impl MessagesPanel {
             .count()
     }
 
-    #[cfg(test)]
     pub fn message_count(&self) -> usize {
         self.messages.len()
     }
@@ -833,7 +832,6 @@ impl MessagesPanel {
         self.messages.last().is_some_and(|m| m.plan_path.is_some())
     }
 
-    #[cfg(test)]
     pub fn last_message_role(&self) -> Option<&DisplayRole> {
         self.messages.last().map(|m| &m.role)
     }

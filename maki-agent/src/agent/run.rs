@@ -50,6 +50,8 @@ const MAX_REAUTH_ATTEMPTS: u32 = 2;
 /// overflow in a row means it did not help and retrying only burns a summary.
 const MAX_OVERFLOW_RECOVERIES: u32 = 1;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
+const CONTINUE_PROMPT: &str =
+    "Your previous response was cut off at the output limit. Continue from where you left off.";
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
@@ -173,6 +175,8 @@ pub struct Agent<'h> {
     cancel: CancelToken,
     ledger: Arc<RunLedger>,
     num_turns: u32,
+    /// Turns in a row that ended at the output cap.
+    cut_turns: u32,
     recent_calls: RecentCalls,
     auto_compact: bool,
     loaded_instructions: LoadedInstructions,
@@ -234,6 +238,7 @@ impl<'h> Agent<'h> {
             cancel: CancelToken::none(),
             ledger: params.ledger,
             num_turns: 0,
+            cut_turns: 0,
             recent_calls: RecentCalls::new(),
             auto_compact: compaction::auto_compact_enabled(),
             loaded_instructions: LoadedInstructions::new(),
@@ -726,7 +731,7 @@ impl<'h> Agent<'h> {
             .history
             .as_slice()
             .last()
-            .is_some_and(|m| matches!(m.role, Role::Assistant));
+            .is_some_and(|m| matches!(m.role, Role::Assistant) || is_continue_prompt(m));
         if !continues_answer {
             self.tell_changes();
         }
@@ -741,7 +746,7 @@ impl<'h> Agent<'h> {
         let Some((system, tools)) = self.history.request_prefix() else {
             return Err(no_frame());
         };
-        let mut response = match stream_with_retry(
+        let (mut response, duration_ms, ttft_ms) = match stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
@@ -764,9 +769,12 @@ impl<'h> Agent<'h> {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
                 accept_sent_images(&self.model, self.history.as_slice());
-                self.history
-                    .note_sent(self.opts, answered.output_budget, answered.sent_at);
-                answered.response
+                self.history.note_sent(
+                    self.opts,
+                    answered.output_budget,
+                    answered.sent_at.into_std(),
+                );
+                (answered.response, answered.duration_ms, answered.ttft_ms)
             }
             Err(StreamError::Cancelled { cut }) => {
                 if let Some(cut) = cut {
@@ -776,9 +784,10 @@ impl<'h> Agent<'h> {
                     // The note takes the id the reply streamed under, so
                     // clients see it replace the chunks, and its `Usage`
                     // names the same message.
+                    let (duration_ms, ttft_ms) = (cut.duration_ms, cut.ttft_ms);
                     let (message, usage) = cut.into_turn();
                     let message_id = message.message_id.clone();
-                    self.emit_turn_complete(message, usage, None)?;
+                    self.emit_turn_complete(message, usage, None, duration_ms, ttft_ms)?;
                     if !text.is_empty() {
                         let note = self.cutter().cut_reply_note();
                         self.history.push(Message {
@@ -814,6 +823,8 @@ impl<'h> Agent<'h> {
         self.note_input_transformations(&response.input_transformations);
 
         let stop_reason = response.stop_reason;
+        let cut = stop_reason == Some(StopReason::MaxTokens);
+        self.cut_turns = if cut { self.cut_turns + 1 } else { 0 };
         let refused = stop_reason == Some(StopReason::Refusal);
         if refused {
             // What came before the refusal is void, and a tool call in it
@@ -838,6 +849,8 @@ impl<'h> Agent<'h> {
             response.message.clone(),
             response.usage,
             response.stop_reason,
+            duration_ms,
+            ttft_ms,
         )?;
 
         if has_tools {
@@ -863,13 +876,15 @@ impl<'h> Agent<'h> {
                 return Ok(TurnOutcome::Continue);
             }
 
-            if stop_reason == Some(StopReason::MaxTokens)
-                && self.num_turns <= self.config.max_continuation_turns
-            {
+            if cut && self.cut_turns <= self.config.max_continuation_turns {
                 warn!(
                     self.num_turns,
-                    "response truncated (max_tokens), re-prompting"
+                    self.cut_turns, "response truncated (max_tokens), re-prompting"
                 );
+                if !self.turns_exhausted() && !self.ledger.exhausted() {
+                    self.history
+                        .push(Message::synthetic(CONTINUE_PROMPT.into()));
+                }
                 return Ok(TurnOutcome::Continue);
             }
         }
@@ -1170,6 +1185,8 @@ impl<'h> Agent<'h> {
         message: Message,
         usage: TokenUsage,
         stop_reason: Option<StopReason>,
+        duration_ms: u64,
+        ttft_ms: Option<u64>,
     ) -> Result<(), AgentError> {
         let cost = self.model.billed_cost(&usage, self.opts.fast);
         let subsidised_list_cost = self.model.subsidised_list_cost(&usage, self.opts.fast);
@@ -1193,6 +1210,8 @@ impl<'h> Agent<'h> {
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
                 stop_reason,
+                duration_ms,
+                ttft_ms,
             })))
     }
 
@@ -1466,6 +1485,13 @@ fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
+/// True for the message that asks the model to go on with a cut answer, so
+/// the replies on both sides of it are one answer.
+pub fn is_continue_prompt(message: &Message) -> bool {
+    message.display_text.as_deref() == Some("")
+        && message.first_text_content() == Some(CONTINUE_PROMPT)
+}
+
 fn no_frame() -> AgentError {
     AgentError::Config {
         message: NO_FRAME.into(),
@@ -1610,9 +1636,11 @@ mod tests {
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::join;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::sleep;
 
     use super::compaction::{CompactReason, FIELD_CONTINUE};
     use super::testing::{
@@ -1670,6 +1698,10 @@ mod tests {
     const REPLACED_MSG: &str = "a compaction must tell the whole history it leaves";
     const STORED_AS_IT_WAS: &str = "stored messages must go out as they were sent before";
     const OVERLOADED: u16 = 529;
+    const PREFILL_MS: u64 = 200;
+    const GENERATION_MS: u64 = 20;
+    /// While [`StreamingTurn`] generates.
+    const CUT_MS: u64 = PREFILL_MS + GENERATION_MS / 2;
 
     struct MockInterruptSource {
         commands: Mutex<VecDeque<ExtractedCommand>>,
@@ -2804,6 +2836,41 @@ mod tests {
         assert_eq!(reason, expected_reason);
     }
 
+    /// The continuation limit counts cut turns in a row, so a long run is not
+    /// out of continuations by its fourth turn, and a full turn resets it.
+    /// Each retry ends with a synthetic user message so providers that reject
+    /// assistant prefill accept the request.
+    #[tokio::test]
+    async fn a_full_turn_resets_the_continuation_limit() {
+        let cut = || text_response(StopReason::MaxTokens);
+        let provider = MockProvider::new(vec![
+            cut(),
+            cut(),
+            cut(),
+            tool_call_response("glob", "t1"),
+            cut(),
+            cut(),
+            cut(),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        assert_eq!(run_agent(provider, None).await, (8, DoneReason::EndTurn));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        for retry in [1, 2, 3, 5, 6, 7] {
+            let last = requests[retry]
+                .messages
+                .last()
+                .expect("retry request should have messages");
+            assert_eq!(
+                last["role"], "user",
+                "retry turn {retry} must end with a user message"
+            );
+            assert_eq!(last["content"][0]["text"], CONTINUE_PROMPT);
+        }
+    }
+
     #[tokio::test]
     async fn requests_carry_the_configured_thinking_display() {
         let provider = Arc::new(MockProvider::new(vec![text_response(StopReason::EndTurn)]));
@@ -3906,8 +3973,51 @@ mod tests {
         assert_eq!(requests.last().unwrap().model, SWITCHED_MODEL);
     }
 
-    /// A cut-off answer is continued by sending it back last. An update after
-    /// it would get a reply instead, so the change waits for a user turn.
+    /// The switch lands between a cut answer and the rest of it. An update
+    /// after the continue prompt would get the reply instead, so the model
+    /// hears of the switch once its tool call is answered.
+    #[tokio::test]
+    async fn model_switch_is_told_after_a_cut_answer_is_continued() {
+        let mock = MockProvider::new(vec![
+            text_response(StopReason::MaxTokens),
+            tool_call_response("glob", "t1"),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&mock.requests);
+        let provider: Arc<dyn Provider> = Arc::new(mock);
+        let mut h = Harness::new(vec![Message::user(PENDING_PROMPT.into())]);
+        let switched = ModelSlot {
+            model: Model {
+                id: SWITCHED_MODEL.into(),
+                ..h.model.clone()
+            },
+            provider: Arc::clone(&provider),
+        };
+        let (mut agent, _event_rx) = make_agent_with(provider, h.model.clone(), &mut h.history);
+        agent.context = h.world.builder();
+
+        agent.turn().await.unwrap();
+        agent.model_sync = Some(Arc::new(ArcSwap::from_pointee(switched)));
+        agent.sync_model().await;
+        agent.turn().await.unwrap();
+        agent.turn().await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let last = |request: &CapturedRequest| -> Message {
+            serde_json::from_value(request.messages.last().unwrap().clone()).unwrap()
+        };
+        assert_eq!(requests[1].model, SWITCHED_MODEL);
+        assert_eq!(
+            last(&requests[1]).first_text_content(),
+            Some(CONTINUE_PROMPT)
+        );
+        let told = last(&requests[2]);
+        assert!(told.is_context_update());
+        assert!(told.first_text_content().unwrap().contains(SWITCHED_MODEL));
+    }
+
+    /// A request that ends on an answer continues it. An update after it
+    /// would get a reply instead, so the change waits for a user turn.
     #[tokio::test]
     async fn change_waits_while_an_answer_is_continued() {
         let mut h = Harness::new(Vec::new());
@@ -4264,6 +4374,67 @@ mod tests {
         drop(agent);
 
         assert!(history.sent_prefix(&model).unwrap().opts.fast);
+    }
+
+    /// Waits, streams its reply, and waits again before it answers.
+    struct StreamingTurn;
+
+    impl Provider for StreamingTurn {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            ptx: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                sleep(Duration::from_millis(PREFILL_MS)).await;
+                let _ = ptx.send(ProviderEvent::TextDelta {
+                    text: RESPONSE_TEXT.into(),
+                });
+                sleep(Duration::from_millis(GENERATION_MS)).await;
+                Ok(text_response(StopReason::EndTurn))
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    /// A reply cut mid-stream is billed as a turn too, and is timed until the cut.
+    #[test_case(None, PREFILL_MS + GENERATION_MS ; "whole_reply")]
+    #[test_case(Some(CUT_MS), CUT_MS ; "cut_reply")]
+    #[tokio::test(start_paused = true)]
+    async fn turn_complete_carries_the_response_timing(cut_at: Option<u64>, duration_ms: u64) {
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (agent, mut event_rx) = make_agent(StreamingTurn, &mut history);
+        let (trigger, cancel) = CancelToken::new();
+        let mut agent = agent.with_cancel(cancel);
+        if let Some(cut_at) = cut_at {
+            let cut = async {
+                sleep(Duration::from_millis(cut_at)).await;
+                trigger.cancel();
+            };
+            let (ended, ()) = join!(agent.run(default_input()), cut);
+            assert_eq!(ended.unwrap(), DoneReason::Cancelled);
+        } else {
+            agent.run(default_input()).await.unwrap();
+        }
+        drop(agent);
+
+        let events = drain_events(&mut event_rx);
+        let timing = events
+            .iter()
+            .find_map(|e| match &e.event {
+                AgentEvent::TurnComplete(tc) => Some((tc.duration_ms, tc.ttft_ms)),
+                _ => None,
+            })
+            .expect("TurnComplete fires");
+        assert_eq!(timing, (duration_ms, Some(PREFILL_MS)));
     }
 
     /// `TurnComplete`, `Done` and the auto-compaction trigger all report the

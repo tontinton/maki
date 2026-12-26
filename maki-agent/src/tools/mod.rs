@@ -185,6 +185,7 @@ impl ToolFilter {
 /// produced it. A run context carries the pair, never a loose array, so the
 /// names dispatch offers in-process (`tool_dispatch::callable`, and through it
 /// the `code_execution` sandbox) cannot drift from what the model was shown.
+/// Only a fork lists more than it may run, see [`Self::with_callable`].
 #[derive(Clone)]
 pub struct RequestTools {
     definitions: Value,
@@ -272,6 +273,15 @@ impl RequestTools {
         Self {
             definitions,
             filter: Arc::new(filter),
+        }
+    }
+
+    /// For a fork, which sends its origin's whole array to share the prompt
+    /// cache. Only `callable` runs, and dispatch refuses the other names.
+    pub fn with_callable(definitions: Value, callable: Vec<String>) -> Self {
+        Self {
+            definitions,
+            filter: Arc::new(ToolFilter::Only(callable)),
         }
     }
 

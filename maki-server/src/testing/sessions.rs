@@ -478,6 +478,8 @@ impl Helper {
             context_size: None,
             context_window: 0,
             stop_reason: None,
+            duration_ms: 0,
+            ttft_ms: None,
         })));
     }
 

@@ -1,5 +1,5 @@
 use std::slice::from_ref;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use maki_providers::provider::Provider;
 use maki_providers::retry::{RetryPolicy, RetryState};
@@ -11,7 +11,7 @@ use maki_storage::id::{MakiId, SessionRef};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tracing::warn;
 
 use super::call_ids::{CallIds, ReplyIds};
@@ -54,6 +54,8 @@ pub(crate) struct Streamed {
     pub thinking: String,
     /// The prompt's counts, when the server reported them as it began.
     pub prompt_usage: Option<TokenUsage>,
+    /// When its first output came. What the server says of the prompt is none.
+    pub first_output: Option<Instant>,
 }
 
 impl Streamed {
@@ -82,6 +84,10 @@ pub(crate) struct CutReply {
     pub streamed: Streamed,
     /// What it streamed under, see [`AgentEvent::ReplyStarted`].
     message_id: String,
+    /// Until the cut, see [`Answered::duration_ms`].
+    pub duration_ms: u64,
+    /// See [`Answered::ttft_ms`].
+    pub ttft_ms: Option<u64>,
 }
 
 impl CutReply {
@@ -128,6 +134,12 @@ async fn forward_provider_events(
             break;
         }
         let reply = streamed.get_or_insert_default();
+        if !matches!(
+            pe,
+            ProviderEvent::PromptProgress { .. } | ProviderEvent::PromptUsage { .. }
+        ) {
+            reply.first_output.get_or_insert_with(Instant::now);
+        }
         let ae = match pe {
             ProviderEvent::TextDelta { text } => {
                 reply.text.push_str(&text);
@@ -303,6 +315,10 @@ pub(crate) struct Answered {
     /// When the answered attempt went out, which is when its prompt cache
     /// entry was last read or written.
     pub sent_at: Instant,
+    /// How long the answered attempt took, without the ones before it.
+    pub duration_ms: u64,
+    /// From `sent_at` to the first output, `None` when nothing was streamed.
+    pub ttft_ms: Option<u64>,
 }
 
 /// One request, with everything that describes it. A struct and not a dozen
@@ -393,6 +409,10 @@ pub(crate) async fn stream_with_retry(
         drop(ptx);
         let (streamed, returned) = forwarder.await.expect("provider event forwarder panicked");
         ids = returned;
+        let took = started.elapsed();
+        let duration_ms = took.as_millis() as u64;
+        let first_output = streamed.as_ref().and_then(|reply| reply.first_output);
+        let ttft_ms = first_output.map(|at| (at - started).as_millis() as u64);
         match result {
             Ok(mut r) => {
                 canonicalize_tool_names(&mut r.message);
@@ -407,7 +427,7 @@ pub(crate) async fn stream_with_retry(
                     })?;
                 }
                 r.message.message_id = Some(message_id);
-                emit_api_request(model, &r, opts, started.elapsed());
+                emit_api_request(model, &r, opts, took);
                 if let Some(gauge) = gauge.as_deref_mut() {
                     gauge.record(r.usage.total_input().min(u32::MAX as u64) as u32);
                 }
@@ -416,6 +436,8 @@ pub(crate) async fn stream_with_retry(
                     output_budget: budget,
                     squeezed: budget < roomy,
                     sent_at: started,
+                    duration_ms,
+                    ttft_ms,
                 });
             }
             Err(AgentError::Cancelled) => {
@@ -425,6 +447,8 @@ pub(crate) async fn stream_with_retry(
                             estimated_prompt: prompt,
                             streamed,
                             message_id,
+                            duration_ms,
+                            ttft_ms,
                         })
                     }),
                 });
@@ -578,7 +602,9 @@ fn error_description(error: &AgentError) -> String {
 mod tests {
     use std::iter;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use maki_providers::provider::BoxFuture;
     use maki_providers::{
         Effort, KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Role, ThinkingConfig,
     };
@@ -847,6 +873,80 @@ mod tests {
         > {
             Box::pin(async { unimplemented!() })
         }
+    }
+
+    const PREFILL_MS: u64 = 200;
+    const GENERATION_MS: u64 = 20;
+    const OVERLOADED: u16 = 503;
+
+    /// Turns the first attempt away after its prefill, then answers the next
+    /// one, streaming `event` between prefill and generation.
+    struct SlowServer {
+        event: Option<ProviderEvent>,
+        overloaded: AtomicBool,
+    }
+
+    impl Provider for SlowServer {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            ptx: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                let _ = ptx.send(ProviderEvent::PromptProgress {
+                    processed: 1,
+                    total: 2,
+                    cache: 0,
+                });
+                sleep(Duration::from_millis(PREFILL_MS)).await;
+                if self.overloaded.swap(false, Ordering::Relaxed) {
+                    return Err(AgentError::api(OVERLOADED, REJECTED_BODY));
+                }
+                if let Some(event) = &self.event {
+                    let _ = ptx.send(event.clone());
+                }
+                sleep(Duration::from_millis(GENERATION_MS)).await;
+                Ok(StreamResponse::default())
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<maki_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    #[test_case(Some(ProviderEvent::TextDelta { text: "hi".into() }), Some(PREFILL_MS) ; "text")]
+    #[test_case(Some(ProviderEvent::ToolUseStart { id: "t1".into(), name: "bash".into() }), Some(PREFILL_MS) ; "tool_call")]
+    #[test_case(Some(ProviderEvent::PromptUsage { input: 1, cache_creation: 0, cache_read: 0 }), None ; "only_the_prompts_counts")]
+    #[test_case(None, None ; "only_prompt_progress")]
+    #[tokio::test(start_paused = true)]
+    async fn only_the_answered_attempt_is_timed(
+        event: Option<ProviderEvent>,
+        ttft_ms: Option<u64>,
+    ) {
+        let server = SlowServer {
+            event,
+            overloaded: AtomicBool::new(true),
+        };
+
+        let (result, events) = send(
+            &server,
+            &strict_model(STRICT_WINDOW),
+            None,
+            RetryPolicy::default(),
+            OutputBudget::Planned(TURN_BUDGET),
+        )
+        .await;
+
+        let answered = result.expect("the second attempt is answered");
+        assert_eq!(retries_of(&events).len(), 1);
+        assert_eq!(answered.duration_ms, PREFILL_MS + GENERATION_MS);
+        assert_eq!(answered.ttft_ms, ttft_ms);
     }
 
     const UNDERCOUNT_FACTOR: f32 = 1.25;

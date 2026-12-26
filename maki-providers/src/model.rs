@@ -1111,39 +1111,32 @@ impl Model {
         format!("{}/{}", self.provider, self.id)
     }
 
-    /// How a subagent running `spec` is named beside this, its parent's model:
-    /// nothing when it is the same model, the bare id under the same provider,
-    /// the full spec otherwise.
-    pub fn subagent_label<'a>(&self, spec: &'a str) -> Option<&'a str> {
-        match spec.split_once('/') {
-            Some((provider, id)) if provider == &*self.provider => (id != self.id).then_some(id),
-            _ => Some(spec),
-        }
-    }
-
-    /// A `provider.models` entry for this spec replaces the resolved window,
-    /// then a `providers.toml` model row, then the entry for the provider, which
-    /// only lowers, then the provider's ceiling or the global one. A session cap
-    /// is applied later and only lowers further. A local endpoint ignores its
-    /// model row, because the server's number is the window, but a
-    /// `provider.models` entry is a statement you wrote and still applies.
+    /// The most specific limit wins: a `provider.models` entry for this spec, a
+    /// `providers.toml` model row, the entry for the provider, the provider's
+    /// ceiling, then the global one. The first two replace the window, the rest
+    /// only lower it. A session cap is applied later and only lowers further. A
+    /// local endpoint ignores its model row, because the server's number is the
+    /// window, but a `provider.models` entry is a statement you wrote and still
+    /// applies.
     ///
     /// The entry for the provider is a guess about every model it names, so it
     /// only ever lowers. A window written for one large model must not hand a
     /// smaller one a limit it cannot serve, which would let compaction start too
     /// late and fail the request. Name the model instead to raise it.
     pub fn apply_configured_context(&mut self) {
-        let current = self.context_window;
         let spec = self.spec();
         let stated = maki_config::model_entry(&spec)
             .and_then(|entry| entry.context_window)
             .or_else(|| stated_model_window(&self.provider, &self.id))
             .or_else(|| {
+                // A model comes through here more than once. The second time, the
+                // window already equals the entry, so filtering the entry alone
+                // would drop it and let a lower ceiling win.
                 maki_config::provider_entry(&self.provider)
                     .and_then(|entry| entry.context_window)
-                    .filter(|window| *window < current)
-            })
-            .or_else(|| context_ceiling_for(&self.provider).filter(|ceiling| *ceiling < current));
+                    .or_else(|| context_ceiling_for(&self.provider))
+                    .filter(|window| *window < self.context_window)
+            });
         if let Some(window) = stated {
             self.context_window = window;
             self.sources.context_window = FactSource::Config;
@@ -1528,8 +1521,6 @@ mod tests {
 
     const NATIVE_LADDER: [&str; 5] = ["off", "adaptive", "low", "medium", "xhigh"];
     const TOGGLE_LADDER: [&str; 2] = ["off", "adaptive"];
-    const PARENT_PROVIDER: &str = "anthropic";
-    const PARENT_ID: &str = "claude-opus-4-8";
 
     fn policy(allowed: &[&str], excluded: &[&str]) -> ModelPolicy {
         ModelPolicy::new(
@@ -1939,19 +1930,6 @@ mod tests {
         }
     }
 
-    #[test_case("anthropic/claude-opus-4-8", None ; "same_model_is_hidden")]
-    #[test_case("anthropic/claude-haiku-4-5", Some("claude-haiku-4-5") ; "same_provider_names_only_the_id")]
-    #[test_case("openai/gpt-5.4-nano", Some("openai/gpt-5.4-nano") ; "other_provider_keeps_the_spec")]
-    #[test_case("anthropic-oauth/claude-opus-4-8", Some("anthropic-oauth/claude-opus-4-8") ; "same_id_under_other_provider_keeps_the_spec")]
-    fn subagent_label_names_only_what_differs(spec: &str, expected: Option<&str>) {
-        let parent = Model::from_base(
-            ProviderRegistry::get(PARENT_PROVIDER).unwrap(),
-            PARENT_PROVIDER,
-            PARENT_ID,
-        );
-        assert_eq!(parent.subagent_label(spec), expected);
-    }
-
     #[test_case("opencode/nvidia/openai/gpt-oss-120b", "nvidia/openai/gpt-oss-120b" ; "four_levels")]
     #[test_case("opencode/opencode/big-pickle", "opencode/big-pickle"               ; "three_levels")]
     fn opencode_from_spec_keeps_the_nested_id(spec: &str, id: &str) {
@@ -2356,7 +2334,9 @@ mod tests {
             Some(before / 2),
             BTreeMap::from([("anthropic".to_string(), model_window(Some(before - 1)))]),
         );
-        let model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        let mut model = Model::from_spec(CONTEXT_SPEC).unwrap();
+        // `from_spec` applied it once, and creating the provider applies it again.
+        model.apply_configured_context();
         assert_eq!(
             model.context_window,
             before - 1,

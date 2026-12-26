@@ -215,6 +215,10 @@ impl Future for HeaderFuture {
 pub struct PermissionScopes {
     pub scopes: Vec<String>,
     pub force_prompt: bool,
+    /// The commands inside a line that is prompted for as one scope, so a rule
+    /// like `rm *` still finds the `rm` in `cd x && rm y`. They can only deny.
+    /// The prompt does not show them and an always answer does not save them.
+    pub deny_scopes: Vec<String>,
 }
 
 impl PermissionScopes {
@@ -222,13 +226,14 @@ impl PermissionScopes {
         Self {
             scopes: vec![scope],
             force_prompt: false,
+            deny_scopes: Vec::new(),
         }
     }
 
     pub fn force_prompt(scope: String) -> Self {
         Self {
-            scopes: vec![scope],
             force_prompt: true,
+            ..Self::single(scope)
         }
     }
 }

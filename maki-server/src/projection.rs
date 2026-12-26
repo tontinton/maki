@@ -1281,6 +1281,9 @@ impl<M: FnMut() -> String> Projection<M> {
             context_size,
             context_window,
             stop_reason,
+            // Plugins read the timing, off the agent's own event.
+            duration_ms: _,
+            ttft_ms: _,
         } = turn;
         let spent = SessionTotals {
             usage: usage.into(),
@@ -1817,7 +1820,7 @@ mod tests {
                     },
                 },
                 Self::ChildEnded => {
-                    explorer.control.report(Ok(SUBAGENT_ANSWER.into()));
+                    explorer.control.report(Ok(SUBAGENT_ANSWER.into()), None);
                     Input::Agent {
                         event: AgentEvent::StreamClosed,
                         subagent: Some(Child {
@@ -1943,6 +1946,8 @@ mod tests {
             context_size: Some(CONTEXT_SIZE),
             context_window: CONTEXT_WINDOW,
             stop_reason: None,
+            duration_ms: 0,
+            ttft_ms: None,
         }
     }
 
@@ -3120,7 +3125,7 @@ mod tests {
         match report {
             Some(report) => {
                 let report = report.map(str::to_owned).map_err(str::to_owned);
-                explorer.control.report(report);
+                explorer.control.report(report, None);
             }
             None => {
                 explorer.control.end(ControlEnd::Cancelled);

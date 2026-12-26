@@ -869,8 +869,8 @@ pub(crate) struct TaskCell {
     /// without it, since they can run long after the keypress. So do commands
     /// run through `maki.api.run_command`, which any plugin code can call.
     user_action: bool,
-    /// Set under a `maki.async.spawn` task and passed down to the runs it
-    /// queues. [`TaskLifetime::Detached`] says why.
+    /// Set when [`drain_barrier`] does not wait for this task, and passed down
+    /// to the runs it queues. [`TaskLifetime::Detached`] says why.
     detached: bool,
     /// Session restores run in the background lane, so the screen they are
     /// rebuilding never waits behind them.
@@ -3265,7 +3265,7 @@ impl DrainHold {
 struct GateGuard {
     gate: Rc<InflightGate>,
     _slot: Option<OwnedSemaphorePermit>,
-    _hold: Option<DrainHold>,
+    hold: Option<DrainHold>,
 }
 
 impl GateGuard {
@@ -3278,7 +3278,7 @@ impl GateGuard {
         Self {
             gate: Rc::clone(gate),
             _slot: slot,
-            _hold: hold,
+            hold,
         }
     }
 
@@ -3338,9 +3338,10 @@ pub(crate) struct PendingAsyncTask {
 pub(crate) enum TaskLifetime {
     /// A `maki.async.run`.
     Held,
-    /// A `maki.async.run` queued under a spawn. It still counts against the
-    /// cap, but the barrier does not wait for it. A spawned loop that queues
-    /// a run every tick would otherwise block every load forever.
+    /// A `maki.async.run` queued under a spawn, or under a timer that fired
+    /// without a [`DrainHold`]. It still counts against the cap, but the
+    /// barrier does not wait for it either. A spawned loop that queues a run
+    /// every tick would otherwise block every load forever.
     Detached,
     /// A `maki.async.spawn`.
     Spawned(SpawnedTask),
@@ -3446,7 +3447,9 @@ pub(crate) struct DeferQueue {
     /// [`GateGuard`], so [`drain_barrier`] walks straight past it and a reload
     /// would leave the callback to wake up against a torn down env. Cancelling
     /// the doomed plugin's token in [`LuaRuntime::clear_plugin`] closes that
-    /// window: whatever is left is either cancelled or already gated.
+    /// window: whatever is left is either cancelled or already gated. Only a
+    /// callback that fired without a [`DrainHold`] may still finish after its
+    /// plugin is gone.
     plugins: RefCell<HashMap<Arc<str>, CancellationToken>>,
 }
 
@@ -3591,32 +3594,33 @@ async fn run_work_fn(
 /// `for i=1,10000 do maki.defer_fn(f, 0) end` can't run 10k coroutines at
 /// once. Errors are logged and dropped, nobody is awaiting a result.
 ///
-/// It also comes after `ui_claimed`. The event loop starts only once every
-/// plugin loaded, so a callback asking the UI before that would hold the
-/// drain barrier for good, and the next load with it.
+/// `holds` is read when the timer fires and says whether the drain barrier
+/// waits for the callback. The UI comes up only after the last plugin loaded,
+/// so a callback that asks it something earlier must not hold. The next load
+/// would wait for the callback, and the callback for a UI that never comes.
 fn spawn_deferred_callback(
     lua: &Lua,
     gate: &Rc<InflightGate>,
-    ui_claimed: &watch::Receiver<bool>,
+    holds: &Arc<AtomicBool>,
     cb: DeferredCallback,
 ) -> LocalJoinHandle<()> {
     let lua = lua.clone();
     let gate = Rc::clone(gate);
-    let mut ui_claimed = ui_claimed.clone();
+    let holds = Arc::clone(holds);
     spawn_local(async move {
         // Biased, so a stop that lands as the gate opens still wins. Once the
-        // guard is held the drain barrier waits for it, and a `clear_plugin`
-        // cannot reach the callback any more.
+        // guard is taken, neither a stop nor a `clear_plugin` reaches the
+        // callback any more.
         let fired = tokio::select! {
             biased;
             () = cb.cancel.cancelled() => None,
             guard = async {
                 sleep(cb.delay).await;
-                let _ = ui_claimed.wait_for(|claimed| *claimed).await;
-                gate.acquire().await
+                let hold = holds.load(Ordering::Relaxed).then(|| DrainHold::new(&gate));
+                gate.admit(hold).await
             } => Some(guard),
         };
-        let Some(_guard) = fired else {
+        let Some(guard) = fired else {
             let _ = lua.remove_registry_value(cb.func);
             return;
         };
@@ -3625,7 +3629,9 @@ fn spawn_deferred_callback(
             func.call_async::<()>(()).await
         };
         let run = Narrowed::under(&lua, cb.ceiling.clone(), run);
-        if let Err(e) = run_detached(&lua, run).await {
+        let scope = TaskScope::detached(&lua);
+        lock_cell(scope.handle()).detached = guard.hold.is_none();
+        if let Err(e) = run_scoped(&lua, scope, run).await {
             tracing::warn!(plugin = %cb.plugin, error = %strip_traceback(&e), "defer_fn callback failed");
         }
         let _ = lua.remove_registry_value(cb.func);
@@ -3869,13 +3875,28 @@ fn spawn_plugin_task(lua: &Lua, spawned: SpawnedTask, task: PendingAsyncTask) {
 ///
 /// Detached and spawned work is started but neither waited for nor a reason
 /// to loop again, see [`TaskLifetime::Detached`].
+///
+/// Held work may itself wait for a timer, so timers set meanwhile start here
+/// too. Their callbacks never hold, or a few that keep setting themselves
+/// again could block the barrier forever.
 async fn drain_barrier(
     lua: &Lua,
     gate: &Rc<InflightGate>,
     spawn_rx: &mut UnboundedReceiver<PendingAsyncTask>,
+    defer_rx: &mut UnboundedReceiver<DeferredCallback>,
 ) {
+    let never_holds = Arc::new(AtomicBool::new(false));
     loop {
-        gate.drain().await;
+        let mut drained = pin!(gate.drain());
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut drained => break,
+                Some(cb) = defer_rx.recv() => {
+                    spawn_deferred_callback(lua, gate, &never_holds, cb);
+                }
+            }
+        }
         let mut held = false;
         while let Ok(task) = try_recv(spawn_rx) {
             held |= matches!(task.lifetime, TaskLifetime::Held);
@@ -4700,9 +4721,11 @@ impl LuaRuntime {
             return None;
         }
         let force_prompt: bool = table.opt_bool("force_prompt").unwrap_or(false);
+        let deny_scopes: Option<Vec<String>> = table.opt("deny_scopes").ok()?;
         Some(PermissionScopes {
             scopes,
             force_prompt,
+            deny_scopes: deny_scopes.unwrap_or_default(),
         })
     }
 
@@ -5959,7 +5982,7 @@ pub(crate) struct LuaThread {
     pub ui_action_rx: Option<UnboundedReceiver<UiAction>>,
     /// Whether an event loop took `ui_action_rx`. True from the start on a
     /// host without a UI, where nothing ever will.
-    pub ui_claimed: watch::Sender<bool>,
+    pub ui_claimed: Arc<AtomicBool>,
     pub ui_waker: UiWaker,
     /// What [`load_user_source`] found on the Lua thread, for the host to
     /// report.
@@ -5987,7 +6010,8 @@ pub fn spawn(
     let shutdown_thread = Arc::clone(&shutdown);
     let (init_tx, init_rx) = sync_channel::<Result<(), PluginError>>(1);
     let (ui_action_tx, ui_action_rx) = unbounded_channel::<UiAction>();
-    let (ui_claimed, ui_claimed_thread) = watch::channel(interaction != Interaction::Tty);
+    let ui_claimed = Arc::new(AtomicBool::new(interaction != Interaction::Tty));
+    let ui_claimed_thread = Arc::clone(&ui_claimed);
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
     let floats = match interaction {
@@ -6164,7 +6188,7 @@ pub fn spawn(
                             context,
                             reply,
                         } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             let res = rt
                                 .load_source(
                                     Arc::clone(&name),
@@ -6265,7 +6289,7 @@ pub fn spawn(
                             let _ = reply.send(ops);
                         }
                         Request::ClearPlugin { plugin, reply } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             rt.clear_plugin(&plugin);
                             // The explicit unload: the one place a package's
                             // grant is released.
@@ -6408,7 +6432,7 @@ pub fn spawn(
                             plugin_dir,
                             reply,
                         } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             let res = rt.run_init_lua(&source, scope, plugin_dir).await;
                             let _ = reply.send(res);
                         }
@@ -6434,7 +6458,7 @@ pub fn spawn(
                             context,
                             reply,
                         } => {
-                            drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
+                            drain_barrier(&rt.lua, &gate, &mut spawn_rx, &mut defer_rx).await;
                             let result = rt.run_pack_loader(declared, context).await;
                             let _ = reply.send(result);
                         }
@@ -7124,13 +7148,10 @@ mod tests {
 
     /// The clock is paused, so a timer still waiting lets the shorter timeout
     /// fire at once.
-    #[test_case(Duration::from_secs(3600), true ; "waiting_out_its_delay")]
-    #[test_case(Duration::ZERO, false ; "waiting_for_the_ui")]
     #[tokio::test(start_paused = true)]
-    async fn a_stopped_timer_ends_at_once(delay: Duration, ui_claimed: bool) {
+    async fn a_stopped_timer_ends_at_once() {
         const STILL_WAITING: &str = "the stopped timer still holds its task";
         const FIRED_EARLY: &str = "the timer did not wait";
-        let (_ui, ui_claimed) = watch::channel(ui_claimed);
         LocalSet::new()
             .run_until(async {
                 let lua = Lua::new();
@@ -7138,10 +7159,10 @@ mod tests {
                 let timer = spawn_deferred_callback(
                     &lua,
                     &Rc::new(gate()),
-                    &ui_claimed,
+                    &Arc::default(),
                     DeferredCallback {
                         func: lua.create_registry_value(true).unwrap(),
-                        delay,
+                        delay: Duration::from_secs(3600),
                         plugin: Arc::from("memory"),
                         cancel: cancel.clone(),
                         ceiling: None,

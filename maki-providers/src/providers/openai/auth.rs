@@ -10,6 +10,7 @@ use tokio::time::sleep;
 use tracing::{debug, error};
 
 use crate::AgentError;
+use crate::browser::login_start_url;
 use crate::providers::managed_auth::OAuthFlow;
 use crate::providers::oauth_loopback::{
     self, LoginMethod, LoginPage, LoginUi, Loopback, TerminalUi,
@@ -332,6 +333,7 @@ async fn device_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
     let device = request_device_code().await?;
     ui.show(LoginPage {
         url: DEVICE_AUTH_URL.into(),
+        start: None,
         code: Some(device.user_code.clone()),
         paste: false,
     });
@@ -361,8 +363,10 @@ async fn browser_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
     .bind()?;
 
     let redirect_uri = redirect_uri();
+    let authorize_url = authorization_url(&redirect_uri, &challenge, &state);
     ui.show(LoginPage {
-        url: authorization_url(&redirect_uri, &challenge, &state),
+        url: authorize_url.clone(),
+        start: Some(login_start_url(&redirect_uri, &state, &authorize_url)),
         code: None,
         paste: false,
     });
@@ -370,7 +374,8 @@ async fn browser_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
         "Waiting for OpenAI OAuth callback on {redirect_uri}..."
     ));
 
-    let callback = server.wait(&state, ui).await.map_err(|e| {
+    let waited = server.wait(&state, &authorize_url, ui).await;
+    let callback = waited.map_err(|e| {
         error!(error = %e, "OpenAI browser authorization failed");
         e
     })?;

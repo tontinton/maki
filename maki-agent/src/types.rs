@@ -1423,6 +1423,12 @@ pub struct TurnCompleteEvent {
     /// never arrived, or a provider that did not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
+    /// The whole attempt that answered, without retries or backoff.
+    pub duration_ms: u64,
+    /// From the same start to the first event that is not prompt progress,
+    /// `None` when nothing was streamed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
 }
 
 /// What one run spent, itself and everything it spawned.

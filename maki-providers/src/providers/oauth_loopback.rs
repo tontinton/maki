@@ -18,6 +18,7 @@ use tracing::warn;
 
 use super::client_builder;
 use crate::AgentError;
+use crate::browser::{LOGIN_START_PATH, browser_env_uses_tty, login_redirect_response, open_url};
 
 /// The budget for the whole head, so a peer trickling a byte at a time cannot
 /// hold up the login.
@@ -111,6 +112,10 @@ pub enum LoginSite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginPage {
     pub url: String,
+    /// The page of the loopback server that redirects to `url`, see
+    /// [`login_start_url`](crate::browser::login_start_url). The one to open when the redirect has to reach
+    /// this machine.
+    pub start: Option<String>,
     /// The code a device flow has the user enter on the page.
     pub code: Option<String>,
     /// The login also takes the redirect URL pasted, for a redirect that
@@ -141,8 +146,11 @@ impl LoginUi for TerminalUi {
         println!("Open this URL in your browser:\n\n  {}\n", page.url);
         match &page.code {
             Some(code) => println!("Enter code: {code}\n"),
+            // A text browser blocks until it exits, while the start page is only
+            // served afterwards.
+            None if page.start.is_some() && browser_env_uses_tty() => {}
             None => {
-                if let Err(e) = crate::open_url(&page.url) {
+                if let Err(e) = open_url(page.start.as_ref().unwrap_or(&page.url)) {
                     warn!(error = %e, "failed to open browser");
                 }
             }
@@ -212,10 +220,12 @@ impl Server {
     }
 
     /// A pasted redirect URL wins over a connection that arrives in the same
-    /// moment, since the user typed it on purpose.
+    /// moment, since the user typed it on purpose. Also serves
+    /// [`LOGIN_START_PATH`], which redirects to `authorize_url`.
     pub(crate) async fn wait(
         &self,
         expected_state: &str,
+        authorize_url: &str,
         ui: &dyn LoginUi,
     ) -> Result<CallbackResult, AgentError> {
         let callback = async {
@@ -229,7 +239,7 @@ impl Server {
                         let stream = accepted.map_err(|e| AgentError::Config {
                             message: format!("OAuth callback: {e}"),
                         })?;
-                        if let Some(result) = self.serve(stream, expected_state).await {
+                        if let Some(result) = self.serve(stream, expected_state, authorize_url).await {
                             return Ok(result);
                         }
                     }
@@ -246,14 +256,31 @@ impl Server {
     }
 
     /// `None` keeps waiting: a stale tab or a stray request must not end the login.
-    async fn serve(&self, mut stream: TcpStream, expected_state: &str) -> Option<CallbackResult> {
+    async fn serve(
+        &self,
+        mut stream: TcpStream,
+        expected_state: &str,
+        authorize_url: &str,
+    ) -> Option<CallbackResult> {
         let head = read_request_head(&mut stream, Instant::now() + REQUEST_HEAD_TIMEOUT)
             .await
             .ok()?;
         let head = String::from_utf8_lossy(&head);
         let target = head.split_whitespace().nth(1)?;
 
-        if request_path(target) != self.config.path {
+        let path = request_path(target);
+        if path == LOGIN_START_PATH {
+            let _ = match parse_callback_target(target, expected_state) {
+                Ok(_) => {
+                    let response = login_redirect_response(authorize_url);
+                    stream.write_all(response.as_bytes()).await
+                }
+                Err(_) => write_http(&mut stream, Status::Forbidden, FAILURE_HTML).await,
+            };
+            return None;
+        }
+
+        if path != self.config.path {
             let _ = write_http(&mut stream, Status::NotFound, NOT_FOUND_HTML).await;
             return None;
         }
@@ -529,10 +556,10 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CallbackResult, Duration, Instant, LoginMethod, LoginSite, Loopback, RAW_CODE_MSG,
-        SLOW_REQUEST_MSG, STATE_MISMATCH, TerminalUi, bind_localhost, parse_callback_input,
-        parse_callback_query, parse_callback_target, pkce_pair, read_request_head, request_path,
-        unasked_method,
+        CallbackResult, Duration, Instant, LOGIN_START_PATH, LoginMethod, LoginSite, Loopback,
+        RAW_CODE_MSG, SLOW_REQUEST_MSG, STATE_MISMATCH, TerminalUi, bind_localhost,
+        parse_callback_input, parse_callback_query, parse_callback_target, pkce_pair,
+        read_request_head, request_path, unasked_method,
     };
 
     #[test_case(LoginSite::Remote, false, Some(LoginMethod::Device) ; "remote_never_gets_a_loopback")]
@@ -658,6 +685,64 @@ mod tests {
     const TEST_PATH: &str = "/callback";
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
     const TEST_CODE: &str = "authorization-code";
+    const TEST_AUTHORIZE_URL: &str = "https://auth.example.com/authorize?state=expected";
+    const OTHER_STATE: &str = "other";
+    const REDIRECT_STATUS: &str = "HTTP/1.1 302";
+    const FORBIDDEN_STATUS: &str = "HTTP/1.1 403";
+    const LOCATION_HEADER: &str = "location";
+
+    fn get(port: u16, target: &str) -> std::io::Result<String> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+        write!(stream, "GET {target} HTTP/1.1\r\nhost: localhost\r\n\r\n")?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    }
+
+    fn header<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+        response
+            .lines()
+            .find_map(|line| line.split_once(": ").filter(|(key, _)| *key == name))
+            .map(|(_, value)| value)
+    }
+
+    #[test_case(EXPECTED_STATE, REDIRECT_STATUS,  Some(TEST_AUTHORIZE_URL) ; "matching_state")]
+    #[test_case(OTHER_STATE,    FORBIDDEN_STATUS, None                      ; "other_state")]
+    #[tokio::test]
+    async fn login_start_redirects_then_the_callback_still_lands(
+        state: &'static str,
+        status: &str,
+        location: Option<&str>,
+    ) {
+        let server = Loopback {
+            port: 0,
+            fallback_to_ephemeral: false,
+            path: TEST_PATH,
+            timeout: TEST_TIMEOUT,
+            paste_fallback: false,
+        }
+        .bind()
+        .unwrap();
+        let port = server.port();
+
+        let browser = thread::spawn(move || {
+            let start = get(port, &format!("{LOGIN_START_PATH}?state={state}"))?;
+            get(
+                port,
+                &format!("{TEST_PATH}?code={TEST_CODE}&state={EXPECTED_STATE}"),
+            )?;
+            std::io::Result::Ok(start)
+        });
+
+        let result = server
+            .wait(EXPECTED_STATE, TEST_AUTHORIZE_URL, &TerminalUi)
+            .await
+            .unwrap();
+        let start = browser.join().unwrap().unwrap();
+        assert!(start.starts_with(status));
+        assert_eq!(header(&start, LOCATION_HEADER), location);
+        assert_eq!(result.code.as_deref(), Some(TEST_CODE));
+    }
 
     /// `None` when the host has no listener, which is a valid setup for ipv6.
     async fn callback_over(host: IpAddr) -> Option<CallbackResult> {
@@ -687,7 +772,10 @@ mod tests {
             std::io::Result::Ok(response)
         });
 
-        let result = server.wait(EXPECTED_STATE, &TerminalUi).await.unwrap();
+        let result = server
+            .wait(EXPECTED_STATE, TEST_AUTHORIZE_URL, &TerminalUi)
+            .await
+            .unwrap();
         assert!(
             redirect
                 .join()

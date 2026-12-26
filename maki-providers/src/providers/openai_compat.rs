@@ -5,12 +5,13 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::TryStreamExt;
+use futures::future::join;
 use maki_storage::id::MakiId;
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, RequestBuilder};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::{debug, warn};
 
 use super::copilot::copilot_usd;
@@ -216,11 +217,13 @@ impl OpenAiCompatProvider {
 
     /// Sends `body`, whose top-level `thinking_keys` are fields maki added on
     /// its own. There is no way to tell up front which gateways refuse them, so
-    /// they go out and a refusal costs one replay without them.
+    /// they go out and a refusal costs one replay without them. Every server
+    /// words the refusal its own way and some never name the field, so any
+    /// refused body counts.
     ///
     /// We only remember the refusal once the replay works. If it fails too,
-    /// with a 503 or with a 400 that just happened to name the field, the
-    /// fields were not the problem and the next request offers them again.
+    /// with a 503 or with a 400 about something else, the fields were not the
+    /// problem and the next request offers them again.
     pub(crate) async fn stream_with_thinking_retry(
         &self,
         model: &Model,
@@ -253,21 +256,32 @@ impl OpenAiCompatProvider {
         };
         remove_offers(&mut body, &refused);
         if !offered.is_empty() {
-            match self.do_stream(model, headers, &body, event_tx, auth).await {
-                Err(error)
-                    if offered
-                        .iter()
-                        .any(|offer| error.rejects_param(&offer.field)) =>
+            // A stream that breaks halfway can read as a 400 too, and a replay
+            // would repeat text the user already sees. So the events pass
+            // through here, to know if any went out.
+            let (tx, mut rx) = unbounded_channel();
+            let sent = &body;
+            let stream = async move { self.do_stream(model, headers, sent, &tx, auth).await };
+            let forward = async move {
+                let mut streamed = false;
+                while let Some(event) = rx.recv().await
+                    && event_tx.send(event).is_ok()
                 {
+                    streamed = true;
+                }
+                streamed
+            };
+            match join(stream, forward).await {
+                (Err(error), false) if error.is_body_refused() => {
                     warn!(
                         base_url = %base_url,
                         model = %model.id,
                         %error,
-                        "gateway refused the thinking fields, retrying without them. \
+                        "gateway refused the request, retrying without the thinking fields. \
                          Declare thinking_fields for this model to choose what is sent"
                     )
                 }
-                result => return result,
+                (result, _) => return result,
             }
         }
         remove_offers(&mut body, &offered);
@@ -904,7 +918,6 @@ mod tests {
     use std::iter;
     use std::sync::Arc;
     use test_case::test_case;
-    use tokio::sync::mpsc::unbounded_channel;
 
     use crate::headers::parse_headers;
     use crate::model::{FactSources, Model, ModelPricing, ModelTier};

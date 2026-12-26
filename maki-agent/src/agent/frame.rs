@@ -24,11 +24,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strum::IntoEnumIterator;
 
-use super::history::History;
+use super::history::{History, HistorySnapshot, facts_told};
 use super::instructions::build_system_prompt;
 use crate::mcp::{McpSession, ToolDeferral};
 use crate::prompt::{PromptId, ResolvedPrompts, Slot, SlotKind};
-use crate::template::Vars;
+use crate::template::{Vars, env_vars};
 use crate::tools::{BoxFuture, RequestTools, ToolRegistry};
 
 const UPDATE_OPEN: &str = "<context-update>\nThis changed since the conversation started and replaces what the system prompt says about it.\n\n";
@@ -40,6 +40,7 @@ pub(crate) const FRAME_REBUILT: &str =
     "The tools or the system prompt changed, so the prompt was rebuilt and its cache starts over.";
 
 /// What a session would start with if it started now, for one model.
+#[derive(Clone)]
 pub struct RunContext {
     pub system: String,
     pub tools: RequestTools,
@@ -87,6 +88,25 @@ impl RunContext {
             system,
             tools,
             facts: None,
+        }
+    }
+
+    /// For a fork of a live session. The prompt is the origin's, and it may
+    /// state an old date, cwd or model. The facts hold this session's, so the
+    /// run tells what differs in an update after the transcript.
+    pub fn forked(origin: &HistorySnapshot, tools: RequestTools, model: &Model) -> Self {
+        let frame = origin.frame.as_deref();
+        let system = frame.and_then(StoredFrame::prefix).unwrap_or_default();
+        let told = frame.and_then(|frame| facts_told(frame, &origin.messages).prompt);
+        let vars = env_vars();
+        Self {
+            facts: told.map(|told| PromptFacts {
+                date: vars.apply("{date}").into_owned(),
+                cwd: vars.apply("{cwd}").into_owned(),
+                model: model.spec(),
+                ..told
+            }),
+            ..Self::fixed(system.to_owned(), tools)
         }
     }
 
@@ -262,6 +282,14 @@ impl LiveFrame {
         }
         self.wire.as_array().map_or(&[][..], |wire| &wire[before..])
     }
+}
+
+/// The base part of a live session's `wire`. Its MCP part is the tail, which
+/// the session's `frame` holds too.
+pub fn base_tools(wire: &Value, frame: &StoredFrame) -> Value {
+    let tools = wire.as_array().map_or(&[][..], Vec::as_slice);
+    let base = tools.len().saturating_sub(frame.mcp_tools.len());
+    Value::Array(tools[..base].to_vec())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -444,7 +472,7 @@ mod tests {
     use maki_providers::test_support::isolated_home;
     use maki_providers::{ContentBlock, RequestOptions, Role};
 
-    use super::super::history::{HistorySnapshot, SharedMessages};
+    use super::super::history::SharedMessages;
     use super::*;
     use crate::AgentConfig;
     use crate::mcp::test_support::stub_session;
@@ -628,6 +656,51 @@ mod tests {
         let now = change(&mut history);
 
         assert_eq!(history.sent_prefix(&model(now)).is_some(), still_sent);
+    }
+
+    /// A fork sends exactly what its origin sends next, and its own
+    /// fingerprint keeps that frame, with or without MCP of its own.
+    #[test_case(|_: &mut History| NATIVE_MODEL ; "untouched")]
+    #[test_case(late_tools ; "late_mcp_server")]
+    #[test_case(restart ; "compacted")]
+    fn a_fork_keeps_the_prefix_of_its_origin(change: fn(&mut History) -> &'static str) {
+        let native = model(NATIVE_MODEL);
+        let mirror: SharedMessages =
+            Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(Vec::new())));
+        let mut origin = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
+        fit_frame(
+            &mut origin,
+            context("a", ""),
+            Some(&stub_session(&[("stub.early", "early tool")])),
+            &native,
+        );
+        origin.push(Message::user(REPLY.into()));
+        origin.push(thinking_reply());
+        change(&mut origin);
+
+        let snapshot = mirror.load_full();
+        let frame = snapshot.frame.as_ref().unwrap();
+        let wire = &snapshot.tools.as_ref().unwrap().wire;
+        let base = base_tools(wire, frame);
+        assert_eq!(base, *context("a", "").tools.definitions());
+        let forked = RunContext::forked(
+            &snapshot,
+            RequestTools::with_callable(base, Vec::new()),
+            &native,
+        );
+        for mcp in [None, Some(stub_session(&[]))] {
+            let mut fork = History::new(snapshot.messages.to_vec()).with_live_frame(
+                frame,
+                Arc::clone(wire),
+                &forked,
+                mcp.as_ref(),
+                &native,
+            );
+            let fit = fit_frame(&mut fork, forked.clone(), mcp.as_ref(), &native);
+            assert_eq!(fit, FrameFit::Kept);
+            assert_eq!(fork.request_prefix(), origin.request_prefix());
+            assert_eq!(fork.as_slice(), origin.as_slice());
+        }
     }
 
     #[test]
