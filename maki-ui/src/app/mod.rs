@@ -1317,6 +1317,10 @@ impl App {
         self.chats[self.active_chat].win_view()
     }
 
+    pub(crate) fn transcript_positions(&self) -> serde_json::Value {
+        self.chats[self.active_chat].transcript_positions()
+    }
+
     pub(crate) fn scroll_to_row(&mut self, doc_row: u32) {
         self.active_chat().scroll_to_row(doc_row);
     }

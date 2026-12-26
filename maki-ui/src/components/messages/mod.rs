@@ -54,6 +54,7 @@ use ratatui::layout::Rect;
 use crate::repaint::{Cadence, Dirty};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use serde_json::{Value, json};
 use tracing::warn;
 
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
@@ -135,6 +136,7 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    live_text_segment: Option<usize>,
 }
 
 impl MessagesPanel {
@@ -186,6 +188,7 @@ impl MessagesPanel {
             session_id: None,
             task_id: None,
             live_start: 0,
+            live_text_segment: None,
         }
     }
 
@@ -784,6 +787,25 @@ impl MessagesPanel {
         self.auto_scroll = true;
     }
 
+    pub(crate) fn transcript_positions(&self) -> Value {
+        let mut positions = Vec::new();
+        let mut line = 1_u64;
+        for (index, segment) in self.cache.segments().iter().enumerate() {
+            let message = segment.msg_index.and_then(|i| self.messages.get(i));
+            let role = match message.map(|m| &m.role) {
+                Some(DisplayRole::User) => Some("user"),
+                Some(DisplayRole::Assistant) => Some("assistant"),
+                None if Some(index) == self.live_text_segment => Some("assistant"),
+                _ => None,
+            };
+            if let Some(role) = role {
+                positions.push(json!({ "role": role, "line": line }));
+            }
+            line += u64::from(segment.height(self.viewport_width));
+        }
+        Value::Array(positions)
+    }
+
     pub fn scroll_to_segment(&mut self, segment_index: usize) {
         self.scroll_to(ScrollPos {
             seg: segment_index,
@@ -1183,6 +1205,7 @@ impl MessagesPanel {
     /// so a [`ScrollPos`] still points at the same text after the flush.
     fn rebuild_live_segments(&mut self, width: u16) {
         self.live_start = self.cache.len();
+        self.live_text_segment = None;
         if !self.streaming_thinking.is_empty() {
             let collapsed = thinking::collapsed_view(
                 thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
@@ -1202,6 +1225,7 @@ impl MessagesPanel {
         if !self.streaming_text.is_empty() {
             let lines = self.streaming_text.render_lines(width).to_vec();
             self.push_live_segment(lines, false);
+            self.live_text_segment = Some(self.cache.len() - 1);
         }
     }
 

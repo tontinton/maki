@@ -395,6 +395,10 @@ impl Chat {
         self.messages_panel.scroll(delta);
     }
 
+    pub fn transcript_positions(&self) -> serde_json::Value {
+        self.messages_panel.transcript_positions()
+    }
+
     pub fn scroll_to_row(&mut self, doc_row: u32) {
         self.messages_panel.scroll_to_row(doc_row);
     }

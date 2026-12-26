@@ -2867,6 +2867,39 @@ fn winsaveview_round_trips_through_winrestview() {
     assert_eq!(panel.scroll_pos(), pos);
 }
 
+#[test_case(false ; "cached")]
+#[test_case(true ; "streaming")]
+fn transcript_positions_follow_the_last_paint(streaming: bool) {
+    const NEW_PROMPT: &str = "message received between frames";
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    assert_eq!(panel.transcript_positions(), json!([]));
+    panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Thinking,
+        "thinking".into(),
+    ));
+    panel
+        .streaming_text
+        .set_buffer(&"response\n".repeat(usize::from(VIEW_HEIGHT)));
+    if !streaming {
+        panel.flush();
+    }
+    rebuild(&mut panel);
+    let positions = panel.transcript_positions();
+    assert_eq!(positions.as_array().unwrap().len(), 2);
+    assert_eq!(positions[0], json!({ "role": "user", "line": 1 }));
+    assert_eq!(positions[1]["role"], "assistant");
+    let row = positions[1]["line"].as_u64().unwrap() as u32 - 1;
+    panel.scroll_to_row(row);
+    assert_eq!(panel.win_view().scroll_top, row);
+    panel.enable_auto_scroll();
+    panel.flush();
+    panel.push(DisplayMessage::new(DisplayRole::User, NEW_PROMPT.into()));
+    assert_eq!(panel.transcript_positions(), positions);
+    assert!(view_text(&mut panel).contains(NEW_PROMPT));
+    assert_eq!(panel.transcript_positions().as_array().unwrap().len(), 3);
+}
+
 const THEME_CODE: &str = "fn main() { let x = 1; }";
 const THEME_CODE_KEYWORDS: [&str; 3] = ["fn", "main", "let"];
 
