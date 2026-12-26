@@ -2735,7 +2735,7 @@ maki.env.logs_dir()
 ```
 
 Return the directory where maki writes its log files (`maki.log`).
-Typically something like `~/.local/logs/maki`.
+Typically something like `~/.local/state/maki/logs`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
