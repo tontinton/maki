@@ -506,10 +506,14 @@ impl PermissionManager {
     /// plan file write, and last the defaults. Moving one moves the rules.
     /// Every approval among them goes through [`ApprovalGate`], which is what
     /// keeps plan mode's hold from depending on which one happens to run first.
+    ///
+    /// `deny_scopes` only meet the deny rules. An allow, a prompt or a default is
+    /// about the whole line, so they never get that far.
     fn check_inner(
         &self,
         tool: &ToolKey,
         scopes: &[&str],
+        deny_scopes: &[&str],
         force_prompt: bool,
         plan_path: Option<&Path>,
         session_id: Option<&SessionRef>,
@@ -529,7 +533,9 @@ impl PermissionManager {
             Vec::with_capacity(scopes.len())
         };
 
-        for scope in scopes {
+        let deny_only = deny_scopes.iter().map(|scope| (scope, true));
+        let asked = scopes.iter().map(|scope| (scope, false));
+        for (scope, only_denies) in deny_only.chain(asked) {
             let mut has_allow = false;
             for (origin, r) in session
                 .iter()
@@ -566,7 +572,7 @@ impl PermissionManager {
             }
 
             // force_prompt: all scopes will be prompted anyway
-            if !has_allow && !force_prompt {
+            if !has_allow && !force_prompt && !only_denies {
                 unclaimed_scopes.push(scope);
             }
         }
@@ -635,7 +641,7 @@ impl PermissionManager {
     }
 
     pub fn check(&self, tool: &ToolKey, scope: &str, plan_path: Option<&Path>) -> PermissionCheck {
-        self.check_inner(tool, &[scope], false, plan_path, None)
+        self.check_inner(tool, &[scope], &[], false, plan_path, None)
     }
 
     pub fn check_multi(
@@ -645,7 +651,7 @@ impl PermissionManager {
         force_prompt: bool,
         plan_path: Option<&Path>,
     ) -> PermissionCheck {
-        self.check_inner(tool, scopes, force_prompt, plan_path, None)
+        self.check_inner(tool, scopes, &[], force_prompt, plan_path, None)
     }
 
     pub fn add_session_rule(&self, rule: PermissionRule) {
@@ -824,9 +830,10 @@ impl PermissionManager {
         &self,
         tool: &ToolKey,
         scopes: &[&str],
+        deny_scopes: &[&str],
         plan_path: Option<&Path>,
     ) -> PermissionCheck {
-        match self.check_inner(tool, scopes, true, plan_path, None) {
+        match self.check_inner(tool, scopes, deny_scopes, true, plan_path, None) {
             PermissionCheck::Denied(reason) => PermissionCheck::Denied(reason),
             PermissionCheck::Allowed | PermissionCheck::NeedsPrompt { .. } => {
                 PermissionCheck::NeedsPrompt {
@@ -860,18 +867,9 @@ impl PermissionManager {
         layers: Option<&dyn PromptLayers>,
     ) -> Result<Option<Arc<str>>, PermissionError> {
         let deny_refs: Vec<&str> = scopes.deny_scopes.iter().map(|s| s.as_str()).collect();
-        let check = |tool: &ToolKey, scopes: &[&str], force_prompt: bool| {
-            // Only a deny counts here. An allow or a prompt is about one command,
-            // and the answer has to cover the whole line.
-            if let denied @ PermissionCheck::Denied(_) =
-                self.check_inner(tool, &deny_refs, true, plan_path, session)
-            {
-                return denied;
-            }
-            match ask {
-                Some(_) => self.check_escalated(tool, scopes, plan_path),
-                None => self.check_inner(tool, scopes, force_prompt, plan_path, session),
-            }
+        let check = |tool: &ToolKey, scopes: &[&str], force_prompt: bool| match ask {
+            Some(_) => self.check_escalated(tool, scopes, &deny_refs, plan_path),
+            None => self.check_inner(tool, scopes, &deny_refs, force_prompt, plan_path, session),
         };
         let scope_refs: Vec<&str> = scopes.scopes.iter().map(|s| s.as_str()).collect();
         let tool_string = tool.to_string();
@@ -2464,6 +2462,28 @@ mod tests {
             mgr.check(&ToolKey::native("bash"), "rm -rf /", None),
             PermissionCheck::Denied(_)
         ));
+    }
+
+    /// A loop the user allowed runs under `default = "deny"` too, so a command
+    /// inside it must not meet that default.
+    #[test]
+    fn a_deny_scope_no_rule_names_changes_nothing() {
+        const LOOP: &str = "for f in *; do rm $f; done";
+        let config = PermissionsConfig {
+            default: DefaultEffect::Deny,
+            ..make_config(vec![allow_rule("for *")])
+        };
+        let mgr = mgr_with(config, PathBuf::from("/tmp"));
+
+        let check = mgr.check_inner(
+            &ToolKey::native(BASH_TOOL),
+            &[LOOP],
+            &["rm $f"],
+            false,
+            None,
+            None,
+        );
+        assert!(matches!(check, PermissionCheck::Allowed));
     }
 
     #[tokio::test]
