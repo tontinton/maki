@@ -20,6 +20,6 @@ pub use host::{
     LocalSession, LocalWork, PluginUi, SessionFactory, SetupRequest, TrustAsk, TrustGate, UiEvents,
     UiHub, WRITER_DRAIN, host_info, stored_message_id, stored_title,
 };
-pub use lua::LuaHost;
+pub use lua::{LuaHost, PluginFeed};
 pub use runtime::background_after_input;
 pub use stack::StackFactory;

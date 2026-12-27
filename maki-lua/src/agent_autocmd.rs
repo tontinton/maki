@@ -1,8 +1,7 @@
 //! Every event the host fires, and the one place that classifies its fields.
-//! Agent events are turned into host events here too, shared by the UI app
-//! loop, `maki -p` and sdk mode, so a plugin sees the same events whichever
-//! way maki was started. `maki-acp` drives the agent from its own loop and
-//! does not call this yet, so plugins loaded under ACP get no turn events.
+//! Agent events are turned into host events here too, for the session host
+//! under every frontend, so a plugin sees the same events whichever way maki
+//! was started.
 //! Turn events follow the origin each run opens with, never its `Done`
 //! reason: a compaction run is no turn, cancelled or not.
 

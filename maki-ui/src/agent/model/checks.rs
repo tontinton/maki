@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
+use std::time::Instant;
 
 use maki_protocol::{
     DoneReason, MessageId, PlanFile, QueueItemId, QueuedWork, RunCause, RunOutcome, RunRecord,
@@ -17,17 +18,22 @@ use super::overheard::ids_of;
 use super::process::End;
 use super::stored::{check_alone, check_kept};
 use super::world::{
-    A_TICK, A_WHILE, Fate, Left, MAX_ROUNDS, OWN_PROMPT, Prompt, Words, World, chat_words,
+    A_TICK, A_WHILE, Fate, Goad, Left, MAX_ROUNDS, OWN_PROMPT, Prompt, Words, World, chat_words,
     message_words, open_run, transcript_words,
 };
 use crate::AppSession;
 use crate::components::Status;
 
 const TURN_START: &str = "TurnStart";
+/// How the autocmds start that come from the agent. The tab fires the others.
+const OF_THE_AGENT: [&str; 4] = ["Turn", "Tool", "AutoCompacting", "CompactionDone"];
 const TURN_ENDS: [&str; 2] = ["TurnEnd", "TurnError"];
 
 const HOST_TASK_ENDED: &str = "the tab's host task ended";
 const NOT_OPENED_AND_CLOSED: &str = "plugins heard two turns start or end in a row, with";
+const NOT_AS_SPOKEN: &str = "plugins heard something else than the agent said";
+const UNHEARD: &str = "plugins and the tab did not hear the same of the agent";
+const HELD_UP: &str = "what plugins ask for waits for good";
 const IDLE_IN_A_RUN: &str = "the user knows of an open run, and the tab reads";
 const NEVER_RESTS: &str = "it never comes to rest";
 const HOST_STILL_QUEUES: &str = "the host still has prompts queued";
@@ -145,15 +151,30 @@ impl World {
     }
 
     pub(super) fn hear_plugins(&mut self) -> Checked {
-        while let Some((event, _)) = self.plugins.try_recv_autocmd() {
+        while let Some((event, data)) = self.plugins.try_recv_autocmd() {
             trace(format!("  plugins hear {event}"));
-            let starts = event == TURN_START;
-            if !starts && !TURN_ENDS.contains(&event.as_str()) {
+            if !OF_THE_AGENT.iter().any(|kind| event.starts_with(kind)) {
                 continue;
             }
-            check!(self.in_turn != starts, "{NOT_OPENED_AND_CLOSED} {event}");
-            self.in_turn = starts;
-            self.turns += usize::from(!starts);
+            let starts = event == TURN_START;
+            if starts || TURN_ENDS.contains(&event.as_str()) {
+                check!(self.in_turn != starts, "{NOT_OPENED_AND_CLOSED} {event}");
+                self.in_turn = starts;
+                self.turns += usize::from(!starts);
+                if !starts && self.goad == Goad::Armed {
+                    self.goad = Goad::Sent;
+                }
+            }
+            self.heard.push_back((event, data));
+        }
+        // Either can be ahead of the other.
+        while let (Some(heard), Some(spoken)) = (self.heard.front(), self.spoken.front()) {
+            check!(
+                heard == spoken,
+                "{NOT_AS_SPOKEN}: {heard:?}, not {spoken:?}"
+            );
+            self.heard.pop_front();
+            self.spoken.pop_front();
         }
         Ok(())
     }
@@ -235,6 +256,15 @@ impl World {
             "plugins heard {} turns of {turns}",
             self.turns
         );
+        check!(
+            self.heard.is_empty() && self.spoken.is_empty(),
+            "{UNHEARD}: {:?}, {:?}",
+            self.heard,
+            self.spoken
+        );
+        let is_held_up = self.tab.holds_plugins_up(Instant::now()) || self.goad == Goad::Sent;
+        check!(!is_held_up, "{HELD_UP}");
+        let app = &self.tab.app;
         let left: Vec<_> = self
             .tab
             .session()

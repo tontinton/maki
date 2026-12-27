@@ -1052,6 +1052,19 @@ events. In the main session, `"TurnEnd"` fires once per turn, and
 `"TurnStart"` fires as each turn starts, after the `"TurnEnd"` of the turn
 before. A turn woken by background work has an empty `data.text`.
 
+A turn cut by Esc, a rewind or another client fires all its events until
+it has stopped. Each call it was running ends with a `"ToolDone"` whose
+`data.is_error` is true, and the turn with a `"TurnEnd"` whose
+`data.reason` is `"cancelled"`. The TUI cuts a turn without these when it
+leaves the session (`/new`, opening another session, closing the tab,
+`/reload` or a quit). Then `"SessionEnd"` follows at once.
+
+Turn and tool events fire while the TUI waits for your `$EDITOR`, too.
+Whatever a handler asks the TUI for then waits until the editor closes.
+After `"TurnEnd"`, the TUI answers once it has seen the end itself, so
+`maki.session.prompt` starts a turn and `maki.session.read` has the
+finished one.
+
 A compaction started by `/compact` or `maki.session.request_compact` is
 not a turn. It fires no `"TurnStart"`, `"TurnEnd"` or `"TurnError"`, and
 `"CompactionDone"` reports it when it finishes.

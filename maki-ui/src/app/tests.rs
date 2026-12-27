@@ -45,10 +45,10 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, CompactTrigger, Cutter, DoneReason,
     EndReason, HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg,
-    McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin,
-    RunTotals, SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind,
-    SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript,
-    TurnCompleteEvent, result_notice,
+    McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -1206,32 +1206,6 @@ fn ctrl_c_closes_palette() {
     assert!(!palette_open(&mut app));
 }
 
-/// Plugins that only watch read the prompt here, instead of wrapping
-/// `agent.user_message` just to see it go by. It fires when the agent says
-/// the run started, so a turn queued behind another starts after it.
-#[test]
-fn turn_start_carries_what_the_user_typed() {
-    const TYPED: &str = "fix the parser";
-    let mut app = test_app();
-    let probe = probe_events(&mut app);
-
-    app.start_from_queue(&queued_msg(TYPED));
-    let run_id = app.run_id;
-    app.update(agent_msg_with_run_id(
-        AgentEvent::RunStarted {
-            origin: RunOrigin::Prompt {
-                input: run_id,
-                text: TYPED.into(),
-            },
-        },
-        run_id,
-    ));
-
-    let (event, data) = probe.try_recv_autocmd().expect("TurnStart fired");
-    assert_eq!(event, "TurnStart");
-    assert_eq!(data["text"], TYPED);
-}
-
 /// The event exists so plugins can drop what belonged to the session that
 /// ended. Naming its replacement makes every such handler a no-op.
 #[test]
@@ -2099,42 +2073,6 @@ fn load_session_clears_plan() {
     app.apply_loaded_session(OpenSession::claimed(other, &app.storage), &test_model());
     assert_eq!(app.state.mode, Mode::Build);
     assert_eq!(app.state.plan.path(), None);
-}
-
-#[test]
-fn tool_lifecycle_events_name_the_session_and_tool() {
-    let mut app = streaming_app();
-    let probe = probe_events(&mut app);
-    let session_id = app.state.session.id.to_string();
-
-    app.update(agent_msg(tool_start("tool-1", "bash")));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolStart fired");
-    assert_eq!(event, "ToolStart");
-    assert_eq!(data["session_id"], serde_json::json!(session_id));
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        call: None,
-        id: "tool-1".into(),
-        tool: "bash".into(),
-        output: Arc::new(ToolOutput::Plain("done".into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    }))));
-
-    let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
-    assert_eq!(event, "ToolDone");
-    assert_eq!(data["session_id"], serde_json::json!(session_id));
-    assert_eq!(data["tool_id"], "tool-1");
-    assert_eq!(data["tool"], "bash");
-
-    app.run_id += 1;
-    app.update(agent_msg_with_run_id(tool_start("stale", "read"), 1));
-    assert!(probe.try_recv_autocmd().is_none());
 }
 
 #[test]

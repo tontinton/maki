@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
-use maki_agent::headless::{AttachedParams, Connector, PromptSlots};
+use maki_agent::headless::{AttachedParams, Connector};
 use maki_agent::mcp;
 use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::PermissionManager;
@@ -21,6 +21,7 @@ use maki_agent::{
     SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
 };
 use maki_config::ModelPolicy;
+use maki_lua::EventHandle;
 use maki_protocol::{Mode, ProjectAnswers, SessionConfig, SessionId, Subscriber, Subscription};
 use maki_providers::model::Model;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
@@ -41,6 +42,7 @@ use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, usage_log, with_plan_file,
 };
+use crate::lua::{LuaSession, PluginFeed};
 use crate::persist::{Asked, Keep, Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
@@ -93,7 +95,9 @@ pub struct AttachRequest {
     pub events: UnboundedSender<Envelope>,
     pub answer_tx: UnboundedSender<String>,
     pub answers: UnboundedReceiver<String>,
-    pub prompt_slots: PromptSlots,
+    /// The plugin host, which hears of the session until [`PluginFeed::silence`] and
+    /// answers for its prompt slots. The frontend answers what plugins read of it.
+    pub plugins: EventHandle,
     /// See [`AttachedParams::runs_from`].
     pub runs_from: InputId,
     pub stop: CancelToken,
@@ -108,6 +112,8 @@ pub struct Attached {
     pub events: Subscription,
     /// The session as the host stores it.
     pub saved: Recorder,
+    /// How plugins hear of the session.
+    pub plugins: PluginFeed,
     /// Where the frontend hands the host a copy of every event the session
     /// speaks on the frontend's stream, see [`Envelope::duplicate`]. Dropping
     /// it ends the session's events, so the frontend drops it once the
@@ -180,7 +186,7 @@ impl AttachingHost {
             events,
             answer_tx,
             answers,
-            prompt_slots,
+            plugins,
             runs_from,
             stop,
             cwd,
@@ -214,7 +220,10 @@ impl AttachingHost {
             .reporting_to(EventSender::new(events.clone(), runs_from));
         let prefix = history.as_slice().to_vec();
         let usage = usage_log(&host.params.storage, id, Arc::clone(&usage_cwd));
-        let (runtime, events, feed) = SessionRuntime::attach(AttachedParams {
+        let lua = LuaSession::of_a_frontend(plugins, session_ref.clone());
+        let prompt_slots = lua.prompt_slots();
+        let plugins = PluginFeed::to(Some(lua));
+        let params = AttachedParams {
             session_id: session_ref,
             model: model.clone(),
             connector,
@@ -238,7 +247,8 @@ impl AttachingHost {
             runs_from,
             stop,
             usage: Some(usage),
-        });
+        };
+        let (runtime, events, feed) = SessionRuntime::attach(params, plugins.clone());
         // Ahead of the first run, which reads the receipts this restores.
         let (saved, _) = Recorder::open(Recording {
             keep: Keep::Tab,
@@ -323,6 +333,7 @@ impl AttachingHost {
             },
             events: subscription,
             saved,
+            plugins,
             feed,
         }
     }
@@ -500,10 +511,9 @@ async fn authenticate_mcp(mcp: McpHandle) {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use std::{fs, mem};
+    use std::{fs, iter, mem};
 
     use futures::{FutureExt, StreamExt};
-    use maki_agent::headless::no_prompt_slots;
     use maki_agent::permissions::PermissionCheck;
     use maki_agent::{
         AgentEvent, AgentInput, CancelTrigger, HistorySnapshot, InputSource, PermissionsConfig,
@@ -511,6 +521,7 @@ mod tests {
     };
     use maki_config::ToolKey;
     use maki_config::project::{self, TrustMode};
+    use maki_lua::test_support::{RequestProbe, probed_event_handle};
     use maki_protocol::{
         ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
         ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
@@ -619,7 +630,7 @@ mod tests {
             events,
             answer_tx,
             answers,
-            prompt_slots: no_prompt_slots(),
+            plugins: EventHandle::disconnected_for_test(),
             runs_from: 1,
             stop,
             subscriber: subscriber(),
@@ -632,6 +643,10 @@ mod tests {
     }
 
     fn rig_that(script: Vec<Turn>, wakes: bool) -> Rig {
+        rig_heard_by(EventHandle::disconnected_for_test(), script, wakes)
+    }
+
+    fn rig_heard_by(plugins: EventHandle, script: Vec<Turn>, wakes: bool) -> Rig {
         let state = TempDir::new().unwrap();
         let cwd = state.path().to_path_buf();
         let permissions = Arc::new(PermissionManager::new(
@@ -660,6 +675,7 @@ mod tests {
         session.id = id;
         let (request, Ends { spoken, teardown }) =
             request(claim, Arc::new(session), script, &permissions);
+        let request = AttachRequest { plugins, ..request };
         let attached = host.attach_with(request, wakes);
         Rig {
             host,
@@ -951,6 +967,52 @@ mod tests {
         }
     }
 
+    impl Rig {
+        /// What plugins hear of a prompt, each checked to be of the session.
+        async fn heard(&mut self, probe: &RequestProbe, key: &str) -> Vec<String> {
+            let input = PromptInput {
+                text: key.into(),
+                images: Vec::new(),
+            };
+            self.send(key, Command::Prompt { input }).await.unwrap();
+            let id = self.id.to_string();
+            let mut view = SessionView::default();
+            let mut heard = Vec::new();
+            let mut is_over = false;
+            while !is_over {
+                // Also answers the run, which asks plugins for its prompt slots.
+                is_over = tokio::select! {
+                    biased;
+                    () = run_ended(&mut self.attached.events, &mut view) => true,
+                    () = sleep(A_WHILE) => false,
+                };
+                for (event, data) in iter::from_fn(|| probe.try_recv_autocmd()) {
+                    assert_eq!(data["session_id"], id);
+                    heard.push(event);
+                }
+            }
+            heard
+        }
+    }
+
+    /// The runs go on meanwhile, and count all the same.
+    #[tokio::test(start_paused = true)]
+    async fn plugins_hear_a_tab_until_it_ends_for_them() {
+        let (plugins, probe) = probed_event_handle();
+        let script = vec![Turn::Text(REPLY), Turn::Text(REPLY)];
+        let mut rig = rig_heard_by(plugins, script, false);
+        rig.relay();
+        let feed = rig.attached.plugins.clone();
+
+        let heard = rig.heard(&probe, FIRST).await;
+        assert_eq!(heard, ["TurnStart", "TurnComplete", "TurnEnd"]);
+        assert_eq!(feed.runs_ended(), 1);
+
+        feed.silence();
+        assert!(rig.heard(&probe, SECOND).await.is_empty());
+        assert_eq!(feed.runs_ended(), 2);
+    }
+
     /// The agent of a session taken back may go on for as long as it likes. The next
     /// host has the session to itself.
     #[test_case(true ; "by_its_tab")]
@@ -985,6 +1047,7 @@ mod tests {
             saved,
             feed,
             mut events,
+            ..
         } = rig.attached;
         drop(feed);
         yield_now().await;

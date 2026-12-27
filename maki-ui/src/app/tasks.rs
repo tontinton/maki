@@ -691,14 +691,6 @@ impl App {
         self.resume_chat(idx, &id);
     }
 
-    /// A subagent still on the turn is in `chat_index`, which spares the walk.
-    pub(super) fn is_off_the_turn(&self, id: &str) -> bool {
-        !self.chat_index.contains_key(id)
-            && self
-                .chat_of_task(id)
-                .is_ok_and(|idx| self.chats[idx].plugin.is_some())
-    }
-
     /// The tasks quitting, `/new` or a rewind would end, as opposed to the
     /// tool tasks a turn owns. Counted the way `/tasks` lists them.
     pub(crate) fn running_background_tasks(&self) -> impl Iterator<Item = &Chat> {

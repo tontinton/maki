@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use maki_agent::channel::try_recv;
-use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox};
+use maki_agent::{McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox};
 use maki_config::{SessionDefaults, UiConfig};
 use maki_lua::test_support::{RequestProbe, probed_event_handle};
 use maki_lua::{HintReader, InputRulesReader, KeymapReader, LuaCommandReader};
@@ -27,7 +27,8 @@ use super::disk::Disk;
 use super::script::Script;
 use super::stored::{Wanted, check_alone, check_file, check_kept, check_opened};
 use super::world::{
-    A_TICK, CWD, Fate, Left, MAX_ROUNDS, Phone, Prompt, Words, World, chat_words, message_words,
+    A_TICK, CWD, Fate, Goad, Left, MAX_ROUNDS, Phone, Prompt, Words, World, chat_words,
+    message_words,
 };
 use crate::agent::{AgentDeps, TabSession, TabStart};
 use crate::app::App;
@@ -166,6 +167,10 @@ impl World {
         while self.plugins.try_recv_autocmd().is_some() {}
         self.in_turn = false;
         self.turns = 0;
+        self.heard.clear();
+        self.spoken.clear();
+        self.runs = RunTracker::default();
+        self.goad = Goad::Off;
         self.stale
             .extend(self.said_in.drain().map(|(word, _)| word));
         self.stale
@@ -282,6 +287,7 @@ impl World {
         if end == End::Hung {
             hosts_fall_behind();
         }
+        self.tab.app.silence_plugins();
         self.tab.app.leave();
         self.tab.session().cancel_all();
         stop_moved(self.tab.session().mailbox());

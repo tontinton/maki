@@ -1,18 +1,16 @@
 //! What the agent says that no `SessionEvent` carries yet, kept from the
 //! tab's own copy of its events: the final results of moved calls with their
-//! plugin state, autocmds, a subagent's live handles
-//! and lapsed logins. [`App::follow`] draws all the rest from the host's
-//! stream. The two run apart, either ahead of the other, so what is drawn
-//! here waits under its call or thread until the stream got there.
+//! plugin state, a subagent's live handles and lapsed logins. [`App::follow`]
+//! draws all the rest from the host's stream. The two run apart, either ahead
+//! of the other, so what is drawn here waits under its call or thread until
+//! the stream got there.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::mem;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use maki_agent::tools::MAIN_TASK_ID;
-use maki_agent::{AgentEvent, Envelope, RunOrigin, SharedBuf, SubagentInfo, ToolOutput};
+use maki_agent::{AgentEvent, Envelope, SharedBuf, SubagentInfo, ToolOutput};
 use maki_config::ToolKey;
-use maki_lua::agent_autocmd::{self, host_event_for};
 use maki_protocol::{Ask, AskId, PermissionAsk, ProjectAnswers as ToldAnswers, SessionId};
 #[cfg(test)]
 use maki_protocol::{
@@ -23,6 +21,7 @@ use maki_protocol::{
 use maki_server::clock::{epoch_ms, now_ms};
 #[cfg(test)]
 use maki_server::projection::{Child, Input, Projected, Projection};
+#[cfg(test)]
 use maki_storage::id::MakiId;
 
 use super::elsewhere::project_answers;
@@ -45,38 +44,9 @@ pub(super) struct Tapped {
     threads: HashMap<String, Thread>,
     /// Final results with a plugin state, by thread and call.
     results: HashMap<(String, String), Arc<ToolOutput>>,
-    /// The calls that moved to the background, and what runs under them or
-    /// was opened off any turn.
-    off_the_turn: HashSet<String>,
-    /// The agent is in a run of the session.
-    in_run: bool,
-    /// How many of the session's runs its agent said ended. The stream tells
-    /// each of them once too, and several can share a run id. A failure outside
-    /// any run counts as none, since the stream may skip it in a gap.
-    ends_heard: usize,
-    /// What plugins have yet to hear: the end of a run the stream has yet to
-    /// tell, then all that came after it.
-    unannounced: VecDeque<Announcement>,
 }
 
 impl Tapped {
-    /// Which run of the session ends with `event`, `None` for no end of one.
-    fn end_of_run(&mut self, event: &AgentEvent) -> Option<usize> {
-        match event {
-            AgentEvent::RunStarted { .. } => {
-                self.in_run = true;
-                None
-            }
-            AgentEvent::Done { .. } | AgentEvent::Error { .. } => {
-                mem::take(&mut self.in_run).then(|| {
-                    self.ends_heard += 1;
-                    self.ends_heard
-                })
-            }
-            _ => None,
-        }
-    }
-
     /// The run of `thread` went on or is over, so it waits on no login.
     pub(super) fn forget_login(&mut self, thread: &str) {
         if let Some(thread) = self.threads.get_mut(thread) {
@@ -108,16 +78,6 @@ struct Thread {
     lapsed: Option<LapsedLogin>,
 }
 
-/// An event for the plugins.
-struct Announcement {
-    /// Which end of a run it is, see [`Tapped::end_of_run`]. `None` for any
-    /// other event, which only waits for those before it.
-    end: Option<usize>,
-    session: MakiId,
-    envelope: Envelope,
-    origin: Option<RunOrigin>,
-}
-
 /// A run that waits on expired credentials.
 struct LapsedLogin {
     /// How to retry it once its chat is taken back.
@@ -125,18 +85,6 @@ struct LapsedLogin {
     /// What its thread committed last, so the row goes below that.
     after: Option<String>,
     parked: bool,
-}
-
-/// The task an event belongs to: a transcript names it itself, every other
-/// event through its subagent stamp.
-fn task_id_of(envelope: &Envelope) -> Option<&str> {
-    match &envelope.event {
-        AgentEvent::SubagentHistory { tool_use_id, .. } => Some(tool_use_id.as_str()),
-        _ => envelope
-            .subagent
-            .as_ref()
-            .map(|s| s.parent_tool_use_id.as_str()),
-    }
 }
 
 /// The message a history ends with after `event` changed it.
@@ -242,7 +190,6 @@ impl App {
     pub(crate) fn tracked(&self) -> Vec<&'static str> {
         [
             ("results", !self.tapped.results.is_empty()),
-            ("unannounced", !self.tapped.unannounced.is_empty()),
             ("pending_rewind", self.pending_rewind.is_some()),
             ("unforgotten", !self.unforgotten.is_empty()),
             ("retry_info", self.retry_info.is_some()),
@@ -324,111 +271,10 @@ impl App {
         if envelope.run_id < self.runs_from {
             return;
         }
-        let mut end = None;
-        let is_root = envelope.subagent.is_none();
-        if is_root {
+        if envelope.subagent.is_none() {
             self.least_run = self.least_run.max(envelope.run_id);
-            end = self.tapped.end_of_run(&envelope.event);
         }
-        let is_followed = self.records(&envelope);
         self.keep(&envelope);
-        // Plugins hear every turn start and end, one Esc cut too.
-        let starts = is_root && matches!(envelope.event, AgentEvent::RunStarted { .. });
-        if is_followed || starts || end.is_some() {
-            self.announce(envelope, end);
-        }
-    }
-
-    /// The autocmds of `envelope`, which is the `end` of that many runs. An end
-    /// waits until the stream told it, or a handler that submits a prompt meets
-    /// a tab that still reads as streaming. What comes after waits behind it, so
-    /// plugins hear all in order.
-    fn announce(&mut self, envelope: Envelope, end: Option<usize>) {
-        let is_due =
-            self.tapped.unannounced.is_empty() && end.is_none_or(|end| end <= self.ends_told());
-        let origin = self.runs.observe(&envelope);
-        let session = self.state.session.id;
-        if is_due {
-            agent_autocmd::dispatch(&self.lua_event_handle, &session, &envelope, origin);
-        } else if host_event_for(&envelope.event, task_id_of(&envelope), origin).is_some() {
-            let origin = origin.cloned();
-            self.tapped.unannounced.push_back(Announcement {
-                end,
-                session,
-                envelope,
-                origin,
-            });
-        }
-    }
-
-    /// How many of the session's runs the stream told the end of so far. A
-    /// rebuilt catch-up tells every run again, so none is ever missed.
-    fn ends_told(&self) -> usize {
-        let runs = self.view.root.runs.iter();
-        runs.filter(|record| record.ended.is_some()).count()
-    }
-
-    /// The autocmds that waited on an end the stream told since.
-    pub(super) fn announce_told(&mut self) {
-        if self.tapped.unannounced.is_empty() {
-            return;
-        }
-        let told = self.ends_told();
-        let waiting = &mut self.tapped.unannounced;
-        let is_due = |waiting: &&Announcement| waiting.end.is_none_or(|end| end <= told);
-        let due = waiting.iter().take_while(is_due).count();
-        let due: Vec<Announcement> = waiting.drain(..due).collect();
-        self.dispatch_announcements(due);
-    }
-
-    fn dispatch_announcements(&self, due: impl IntoIterator<Item = Announcement>) {
-        for announcement in due {
-            agent_autocmd::dispatch(
-                &self.lua_event_handle,
-                &announcement.session,
-                &announcement.envelope,
-                announcement.origin.as_ref(),
-            );
-        }
-    }
-
-    /// Another session takes the tab, so what still waits on the stream of the
-    /// one before waits for nothing.
-    pub(super) fn forget_tapped(&mut self) {
-        let tapped = mem::take(&mut self.tapped);
-        self.dispatch_announcements(tapped.unannounced);
-    }
-
-    /// Whether an event is of the run the tab follows, or of a task that is
-    /// off the turn. The receipt of a move racing Esc lands after the run it
-    /// moved out of, and its task lives on.
-    fn records(&mut self, envelope: &Envelope) -> bool {
-        let is_followed = envelope.run_id >= self.first_live;
-        let Some(task) = task_id_of(envelope) else {
-            let AgentEvent::ToolDone(done) = &envelope.event else {
-                return is_followed;
-            };
-            let is_moved =
-                done.backgrounded && (is_followed || self.chats[MAIN_CHAT].has_tool(&done.id));
-            if is_moved {
-                self.tapped.off_the_turn.insert(done.id.clone());
-            }
-            return is_followed || is_moved;
-        };
-        if self.deleted_tasks.contains(task) {
-            return false;
-        }
-        let off_the_turn = &mut self.tapped.off_the_turn;
-        let started_by = envelope
-            .subagent
-            .as_ref()
-            .and_then(|info| info.parent_call.as_ref());
-        let opened_there = matches!(envelope.event, AgentEvent::SubagentOpened)
-            || started_by.is_some_and(|call| off_the_turn.contains(call));
-        if opened_there && !off_the_turn.contains(task) {
-            off_the_turn.insert(task.to_owned());
-        }
-        is_followed || off_the_turn.contains(task) || self.is_off_the_turn(task)
     }
 
     /// Keeps what the chats need and no `SessionEvent` has, and gives it to

@@ -21,6 +21,7 @@ use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, Session
 use maki_providers::{Message, Model, RequestOptions};
 use maki_server::persist::{Asked, Draft, Recorder, unnamed_tasks};
 use maki_server::stored_message_id;
+use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, SessionMeta, StoredWriters};
 
 use crate::{AppSession, Claimed, OpenSession};
@@ -29,6 +30,7 @@ pub(crate) use maki_server::persist::session_has_content;
 
 #[cfg(test)]
 use super::agent_events;
+use super::agent_events::Tapped;
 use super::session_state::{SessionState, stored_to_rules};
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
 
@@ -489,6 +491,24 @@ impl App {
         self.live_mailbox()?.take_compact()
     }
 
+    /// The session ends for plugins, ahead of its agent, which goes on until the host
+    /// stopped it. For before a swap, since a handler that cleans up after the session
+    /// needs its id.
+    pub(crate) fn end_for_plugins(&mut self, reason: SessionEndReason) {
+        let ended = self.silence_plugins();
+        if reason == SessionEndReason::Reset {
+            self.fire_session_event(HostEvent::SessionReset {});
+        }
+        self.lua_event_handle.end_session(ended, reason);
+    }
+
+    /// Nothing fires for the session any more. Returns it, for its `SessionEnd`, which has
+    /// to be the last that plugins hear.
+    pub(crate) fn silence_plugins(&mut self) -> MakiId {
+        mem::take(&mut self.plugins).silence();
+        self.state.session.id
+    }
+
     /// The one funnel for swapping a session in that the host does not serve
     /// yet (a load, a new session): the old one's mirror goes away in the
     /// same breath. Only [`TabSession::attach`](crate::agent::TabSession::attach)
@@ -508,7 +528,7 @@ impl App {
             self.projection = agent_events::projection();
         }
         self.root_cut = false;
-        self.forget_tapped();
+        self.tapped = Tapped::default();
     }
 
     /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab
@@ -598,12 +618,7 @@ impl App {
         if self.state.mode == Mode::Plan {
             self.enter_plan();
         }
-        // Fire before the swap. A handler cleaning up after the session
-        // that just ended needs its id, and the stamp always reads
-        // whichever session is current.
-        self.fire_session_event(HostEvent::SessionReset {});
-        self.lua_event_handle
-            .end_session(self.state.session.id, SessionEndReason::Reset);
+        self.end_for_plugins(SessionEndReason::Reset);
         let (session, claimed) = self.blank_session().split();
         self.take_permissions(&session.meta);
         self.state.session = Arc::new(session);
@@ -893,16 +908,14 @@ impl App {
     /// session over.
     pub(crate) fn apply_loaded_session(&mut self, open: OpenSession, model: &Model) -> Claimed {
         let (session, claimed) = open.split();
-        let previous = self.state.session.id;
         self.leave();
         self.saved = Recorder::default();
+        if session.id != self.state.session.id {
+            self.end_for_plugins(SessionEndReason::Load);
+        }
         self.take_permissions(&session.meta);
         self.state =
             SessionState::from_session(session, model, &self.storage, self.session_defaults);
-        if previous != self.state.session.id {
-            self.lua_event_handle
-                .end_session(previous, SessionEndReason::Load);
-        }
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
         }

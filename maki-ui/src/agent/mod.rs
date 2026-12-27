@@ -14,9 +14,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use maki_agent::agent::publish_live_history;
-use maki_agent::headless::{Connector, PromptSlots};
+use maki_agent::headless::Connector;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::{
     CancelToken, CancelTrigger, Envelope, EventSender, HistorySnapshot, SessionMailbox,
     SharedMessages,
@@ -29,10 +28,9 @@ use maki_protocol::{
     UiSupport,
 };
 use maki_providers::Model;
-use maki_providers::provider::BoxFuture;
 use maki_server::persist::{Asked, Recorder};
-use maki_server::{AttachRequest, Attached, AttachingHost};
-use maki_storage::id::{MakiId, SessionRef};
+use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
+use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
@@ -136,6 +134,7 @@ pub(crate) struct TabSession {
     mailbox: SessionMailbox,
     /// The session as the host stores it.
     saved: Recorder,
+    plugins: PluginFeed,
     task: AbortOnDropHandle<()>,
     /// Fires as `task` ends, however it does.
     let_go: CancelToken,
@@ -165,6 +164,7 @@ impl TabSession {
         app.mailbox = Some(self.mailbox.clone());
         app.shared_history = Some(Arc::clone(&self.history));
         app.show_saved(self.saved.clone());
+        app.plugins = self.plugins.clone();
         app.queue.set_shared(self.queue.clone());
         let restore_tx = EventSender::new(self.agent_tx.clone(), RESTORE_RUN_ID);
         app.restore_event_tx = Some(restore_tx.clone());
@@ -333,18 +333,19 @@ fn attach_session(
         asked,
         permissions,
     } = start;
-    let id = SessionRef::from(claim.id());
+    let id = claim.id();
     // Seeded empty, as the host publishes the real snapshot before any handle
     // escapes.
     let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
-    publish_live_history(id.id(), &mirror);
-    let mailbox = SessionMailbox::register(id.id());
+    publish_live_history(id, &mirror);
+    let mailbox = SessionMailbox::register(id);
     let (teardown, stop) = CancelToken::new();
     let (answer_tx, answers) = unbounded_channel();
     let Attached {
         session,
         events,
         saved,
+        plugins,
         feed,
     } = deps.host.attach(AttachRequest {
         claim,
@@ -360,7 +361,7 @@ fn attach_session(
         events: stream.sender(),
         answer_tx: answer_tx.clone(),
         answers,
-        prompt_slots: lua_prompt_slots(lua_handle, id),
+        plugins: lua_handle,
         runs_from,
         stop,
         cwd: env::current_dir().unwrap_or_default(),
@@ -399,6 +400,7 @@ fn attach_session(
         teardown,
         mailbox,
         saved,
+        plugins,
         task,
         let_go,
         leaving: Vec::new(),
@@ -424,14 +426,6 @@ fn tui_subscriber() -> Subscriber {
     }
 }
 
-/// Plugins answer for the session's prompt slots before every run.
-fn lua_prompt_slots(lua: EventHandle, session: SessionRef) -> PromptSlots {
-    Arc::new(move || -> BoxFuture<'static, ResolvedPrompts> {
-        let (lua, session) = (lua.clone(), session.clone());
-        Box::pin(async move { lua.collect_prompt_slots(Some(session.as_str())).await })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     mod background_e2e;
@@ -443,7 +437,6 @@ mod tests {
 
     use std::cell::Cell;
     use std::collections::VecDeque;
-    use std::iter;
     use std::panic::panic_any;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -455,7 +448,7 @@ mod tests {
     use crossterm::event::KeyCode;
     use futures::StreamExt;
     use maki_agent::channel::try_recv;
-    use maki_agent::headless::{Connector, no_prompt_slots};
+    use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
     use maki_agent::permissions::{PermissionAnswer, PermissionCheck, TaggedAnswer};
     use maki_agent::{
@@ -464,10 +457,11 @@ mod tests {
     };
     use maki_config::project::{self, TrustMode};
     use maki_config::{PermissionsConfig, ToolKey};
-    use maki_lua::MoveOutcome;
+    use maki_lua::agent_autocmd::HostEvent;
     use maki_lua::test_support::{
-        BundledLoad, load_source_as_bundled, probed_event_handle, runtime, wait_next, wait_reply,
+        BundledLoad, load_source_as_bundled, runtime, wait_next, wait_reply,
     };
+    use maki_lua::{MoveOutcome, UiAction};
     use maki_protocol::{
         CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
         PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
@@ -481,6 +475,7 @@ mod tests {
     use maki_server::persist::StorageWriter;
     use maki_server::{AttachedStack, HostParams, LocalHost};
     use maki_storage::StateDir;
+    use maki_storage::id::SessionRef;
     use maki_storage::sessions::{SESSIONS_DIR, StoredEffect, StoredThinking};
     use maki_storage::usage::usage_scan;
     use serde_json::json;
@@ -510,7 +505,7 @@ mod tests {
     use crate::chat::Chat;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, DisplayRole, ExitRequest, Status, key, test_model};
-    use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
+    use crate::event_loop::{RunNotificationState, SessionStatus, SessionTab, follow_host};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -553,6 +548,32 @@ maki.api.register_tool({
     return reply.text
   end,
 })
+"#;
+    const STUCK_TOOL: &str = "stuck_probe";
+    const STUCK_CALL: &str = "toolu_stuck";
+    const LISTENER_SOURCE: &str = r#"
+maki.api.register_tool({
+  name = "stuck_probe",
+  description = "Never answers",
+  schema = { type = "object", properties = {} },
+  handler = function()
+    maki.async.sleep(1000 * 60 * 60)
+  end,
+})
+local events = {
+  "TurnStart", "TurnComplete", "TurnEnd", "TurnError", "ToolStart", "ToolDone", "SessionReset",
+}
+maki.api.create_autocmd(events, { callback = function(ev)
+  local data = ev.data
+  local said = { data.session_id, ev.event }
+  for _, key in ipairs({ "text", "reason", "tool_id", "tool" }) do
+    said[#said + 1] = data[key]
+  end
+  if data.is_error then
+    said[#said + 1] = "is_error"
+  end
+  maki.ui.flash(table.concat(said, " "))
+end })
 "#;
     const GUARDED_TOOL: &str = "guarded_probe";
     const GUARDED_CALL: &str = "toolu_guarded";
@@ -647,8 +668,7 @@ maki.api.register_tool({
     const READS_IDLE: &str = "the tab reads as idle while the session works";
     const NO_OUTPUT: &str = "the call ended with an output";
     const NOTHING_TO_STOP: &str = "no host update here ends a task";
-    const TURN_EVENTS: &str = "Turn";
-    const TOOL_EVENTS: &str = "Tool";
+    const NOT_HEARD: &str = "plugins never heard what the test waits for";
     const NEVER_FELL_BEHIND: &str = "the test needs a tab the host's log left behind";
     const NOT_ASKED_TO_CUT: &str = "the tab asks the host for one cut";
     const PARKED_EARLY: &str = "the login row must wait for what the agent said before it";
@@ -2162,45 +2182,113 @@ maki.api.register_tool({
         assert!(!app.is_working());
     }
 
+    /// A world whose plugin flashes all it hears of the session.
+    fn listened_to(steps: impl IntoIterator<Item = Step>) -> World {
+        let source = format!("{ECHO_SOURCE}{LISTENER_SOURCE}");
+        World::start(ECHO_PLUGIN, &source, steps.into_iter().collect())
+    }
+
+    /// What plugins heard until `last`, each checked to be of the session `id`.
+    fn heard_until(world: &mut World, id: MakiId, last: &str) -> Vec<String> {
+        let id = id.to_string();
+        let mut heard = Vec::new();
+        while heard.last().is_none_or(|event| event != last) {
+            let action = wait_next(&mut world.ui, LONG_TIMEOUT).expect(NOT_HEARD);
+            let UiAction::Flash(flash) = action else {
+                continue;
+            };
+            let (session, event) = flash.split_once(' ').expect(NOT_HEARD);
+            assert_eq!(session, id);
+            heard.push(event.to_owned());
+        }
+        heard
+    }
+
     /// Plugins hear of two turns queued up in the order they went, however far
-    /// ahead of the screen the agent is.
-    #[test_case(Order::TapFirst ; "the_tap_ahead")]
-    #[test_case(Order::HostFirst ; "the_host_ahead")]
-    #[test_case(Order::InTurn ; "in_turn")]
-    fn plugins_hear_the_turns_in_order(order: Order) {
+    /// behind the agent the screen is.
+    #[test]
+    fn plugins_hear_the_turns_in_order() {
         let (release, hold) = unbounded_channel();
         let steps = [
             echo().held(hold),
             Step::new(answer(FIRST_ANSWER)),
             Step::new(answer(LAST_ANSWER)),
         ];
-        let mut world = world(steps);
+        let mut world = listened_to(steps);
         let mut app = tab_of(&world);
-        let (handle, probe) = probed_event_handle();
-        app.lua_event_handle = handle;
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let _ = world.next_request();
         queue_behind(&world, &mut app);
         release.send(()).expect(GATE_CLOSED);
-        let said = said_until(&mut world.handles, is_drained(app.run_id));
-        let _ = take(&mut app, &world.handles, said, order);
+        let _ = said_until(&mut world.handles, is_nth_end(2));
+        world.host.event_handle().fire(
+            Some(&world.handles.mailbox.session_id()),
+            HostEvent::SessionReset {},
+        );
 
-        let heard: Vec<String> = iter::from_fn(|| probe.try_recv_autocmd())
-            .map(|(event, _)| event)
-            .filter(|event| event.starts_with(TURN_EVENTS) || event.starts_with(TOOL_EVENTS))
-            .collect();
+        let id = world.handles.mailbox.session_id();
+        let heard = heard_until(&mut world, id, "SessionReset");
         let expected = [
-            "TurnStart",
+            "TurnStart first-turn",
             "TurnComplete",
-            "ToolStart",
-            "ToolDone",
+            "ToolStart toolu_echo echo_probe",
+            "ToolDone toolu_echo echo_probe",
             "TurnComplete",
-            "TurnEnd",
-            "TurnStart",
+            "TurnEnd finished",
+            "TurnStart second-turn",
             "TurnComplete",
-            "TurnEnd",
+            "TurnEnd finished",
+            "SessionReset",
         ];
         assert_eq!(heard, expected);
+    }
+
+    /// As on every other host: whoever saw a call start sees it end.
+    #[test]
+    fn plugins_hear_the_end_of_a_call_esc_cut() {
+        let mut world = listened_to([Step::new(call(STUCK_CALL, STUCK_TOOL, json!({})))]);
+        let mut app = tab_of(&world);
+        let id = world.handles.mailbox.session_id();
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let started = format!("ToolStart {STUCK_CALL} {STUCK_TOOL}");
+        let _ = heard_until(&mut world, id, &started);
+
+        esc(&mut app, &world.handles);
+        let cancelled = "TurnEnd cancelled";
+        let heard = heard_until(&mut world, id, cancelled);
+        assert_eq!(
+            heard,
+            [
+                &format!("ToolDone {STUCK_CALL} {STUCK_TOOL} is_error"),
+                cancelled
+            ]
+        );
+    }
+
+    /// A `TurnEnd` handler that submits a prompt starts a run with it, as the prompt
+    /// waits until the tab heard of the end too. A host that hangs holds no plugin up
+    /// for good.
+    #[test]
+    fn what_plugins_ask_for_waits_for_the_end_they_heard() {
+        let mut world = world([Step::new(answer(FIRST_ANSWER))]);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let said = said_until(&mut world.handles, is_drained(app.run_id));
+        let mut tab = SessionTab::new(app, world.handles);
+        let now = Instant::now();
+
+        assert!(tab.holds_plugins_up(now));
+        assert!(!tab.holds_plugins_up(now + LONG_TIMEOUT));
+        for update in said.told {
+            tab.follow(update);
+        }
+        assert!(!tab.holds_plugins_up(now));
+        let typed = QueuedMessage {
+            text: SECOND_PROMPT.into(),
+            images: Vec::new(),
+        };
+        let sent = tab.app.submit_prompt(typed);
+        assert!(matches!(sent, SubmitOutcome::Started(_)));
     }
 
     /// The restored prompt starts a run by itself, and shows once it does. What
@@ -2600,6 +2688,7 @@ maki.api.register_tool({
             events,
             saved,
             feed: _feed,
+            ..
         } = deps.host.attach(AttachRequest {
             claim,
             stored: Arc::clone(&app.state.session),
@@ -2614,7 +2703,7 @@ maki.api.register_tool({
             events: unbounded_channel().0,
             answer_tx,
             answers,
-            prompt_slots: no_prompt_slots(),
+            plugins: EventHandle::disconnected_for_test(),
             runs_from: 1,
             stop,
             cwd: PathBuf::from(HOST_CWD),

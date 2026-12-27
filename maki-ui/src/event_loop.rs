@@ -113,6 +113,9 @@ const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
 const PACK_PANIC_ERR: &str = "the package command stopped unexpectedly";
+/// How long what plugins ask for waits for a tab that is behind what they heard. That
+/// takes a moment, but a host that hangs must not hold up the plugins of every tab.
+const PLUGINS_WAIT: Duration = Duration::from_secs(1);
 const LEAVING_MSG: &str = "That session is still ending, waiting for it...";
 /// Short enough that the flash stays up until the wait is over.
 const LEAVING_MSG_EVERY: Duration = Duration::from_secs(1);
@@ -575,6 +578,8 @@ pub(crate) struct SessionTab {
     last_title: String,
     last_tasks: TaskWatch,
     pub(crate) notifications: RunNotificationState,
+    /// Since when it is behind what plugins heard, see [`Self::holds_plugins_up`].
+    behind_since: Option<Instant>,
 }
 
 impl SessionTab {
@@ -595,7 +600,20 @@ impl SessionTab {
             last_title,
             last_tasks: TaskWatch::default(),
             notifications: RunNotificationState::default(),
+            behind_since: None,
         }
+    }
+
+    /// Plugins hear of a run end before the tab does. Whatever their handlers ask for waits
+    /// until then, so a `TurnEnd` handler that submits a prompt meets an idle tab, and one
+    /// that reads the session finds the turn in it.
+    pub(crate) fn holds_plugins_up(&mut self, now: Instant) -> bool {
+        if self.end.is_over() || self.app.knows_what_plugins_heard() {
+            self.behind_since = None;
+            return false;
+        }
+        let behind_since = *self.behind_since.get_or_insert(now);
+        now.duration_since(behind_since) < PLUGINS_WAIT
     }
 
     fn id(&self) -> MakiId {
@@ -1668,10 +1686,14 @@ impl<'t> EventLoop<'t> {
     /// Terminal input first, then plugin UI actions, then the rest, so a
     /// keypress is never queued behind a burst of agent events.
     async fn wake(&mut self) -> Wake {
+        let now = Instant::now();
+        let tabs = self.sessions.iter_mut();
+        let behind = tabs.map(|tab| tab.holds_plugins_up(now));
+        let hears_plugins = behind.filter(|&holds_up| holds_up).count() == 0;
         tokio::select! {
             biased;
             event = self.input.next() => event.map_or(Wake::InputGone, Wake::Input),
-            action = next_or_pending(&mut self.ui_action_rx) => Wake::Ui(action),
+            action = next_or_pending(&mut self.ui_action_rx), if hears_plugins => Wake::Ui(action),
             () = self.ui_waker.woken() => Wake::PluginWindow,
             () = decor_worker::wakes().woken() => Wake::Decor,
             Some(warning) = self.warn_rx.recv() => Wake::Warn(warning),
@@ -2186,10 +2208,8 @@ impl<'t> EventLoop<'t> {
                 match open {
                     // Sealed first, so nothing its agent still says brings it back.
                     Some(i) => {
-                        let rt = self.remove_runtime(i);
-                        self.ctx
-                            .lua_event_handle
-                            .end_session(rt.id(), SessionEndReason::Delete);
+                        let mut rt = self.remove_runtime(i);
+                        rt.app.end_for_plugins(SessionEndReason::Delete);
                         let TabEnd::Here(session) = rt.end else {
                             return;
                         };
@@ -3215,9 +3235,10 @@ impl<'t> EventLoop<'t> {
             ExitRequest::Reload => SessionEndReason::Reload,
             _ => SessionEndReason::Shutdown,
         };
+        let tabs = self.sessions.iter_mut();
         self.ctx
             .lua_event_handle
-            .end_sessions(self.sessions.iter().map(SessionTab::id), reason)
+            .end_sessions(tabs.map(|rt| rt.app.silence_plugins()), reason)
             .await;
         let session_end_ms = lap();
         for rt in &mut self.sessions {

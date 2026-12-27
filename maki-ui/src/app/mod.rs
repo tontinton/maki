@@ -75,7 +75,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::MAIN_TASK_ID;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
-use maki_agent::{McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox, SharedMessages};
+use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedMessages};
 use maki_config::PermissionRule;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_config::{SessionDefaults, UiConfig};
@@ -89,6 +89,7 @@ use maki_lua::{
 use maki_protocol::{AskId, BtwId, CommandKey, Cursor, SessionView, ToolCallId};
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
+use maki_server::PluginFeed;
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
@@ -646,9 +647,6 @@ pub struct App {
     /// [`Self::prompts`].
     prompts_opened: u64,
     pub(crate) run_id: u64,
-    /// The origin of the run the agent says it is in, which decides the turn
-    /// events plugins hear.
-    pub(super) runs: RunTracker,
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
@@ -711,6 +709,9 @@ pub struct App {
     /// before a reload hands the sessions over.
     pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
+    /// How plugins hear of the session from its host. Silent for one the tab has yet to
+    /// attach, and for one on another host.
+    pub(crate) plugins: PluginFeed,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
     /// model, and the event loop swaps the live one in on the first tick.
@@ -831,7 +832,6 @@ impl App {
             answer_tx: None,
             prompts_opened: 0,
             run_id: 0,
-            runs: RunTracker::default(),
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
@@ -868,6 +868,7 @@ impl App {
             permissions,
             saved_rule_removals: Vec::new(),
             lua_event_handle,
+            plugins: PluginFeed::default(),
             announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
             input_writer: InputWriter::Untouched,

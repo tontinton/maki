@@ -9,7 +9,11 @@
 //!
 //! What must hold after each step, whatever the order:
 //! - The tab's host task lives.
-//! - Plugins hear a turn end before the next one starts. `/new` ends any.
+//! - Plugins hear all that the agent of the session on screen says to them, each once, in
+//!   its order and under the id of that session. So they hear a turn end before the next
+//!   one starts, and `/new` ends any. The tab and its host may be behind that.
+//! - What a plugin asks for as a turn ends waits until the tab knows of that end. A prompt
+//!   it sends then starts a run, unless something else is at work or the tab took a fold.
 //! - The tab reads as streaming while it knows of an open run, unless the user
 //!   cut that run.
 //! - It reads as working while something it sent is not over, unless the user
@@ -24,7 +28,8 @@
 //! What must hold once all is settled:
 //! - The host has nothing queued or open. Its transcript and the tab's fold are the same.
 //! - The tab is idle, lists and tracks nothing, and has notified of its last end.
-//! - Plugins heard a turn for every run but the compactions.
+//! - Plugins heard a turn for every run but the compactions, and nothing they ask for has
+//!   to wait.
 //! - A cancel cut only what a client named, what was there as one stopped all
 //!   or rewound, and with Esc the run on screen, all the user sent and what the
 //!   host was handing to a run. A prompt typed after Esc never goes with it.
@@ -107,10 +112,11 @@ use tokio::runtime::Builder;
 
 use self::Step::{
     Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
-    Finish, ForgetTask, Hear, HearAll, HungReload, Load, New, Overload, Pass, PhoneCancelAll,
-    PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove,
-    PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest, Rewind, Run,
-    RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
+    Finish, ForgetTask, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
+    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
+    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove,
+    Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode,
+    UnblockDisk, Wait,
 };
 use self::world::{CWD, DRAFT_KEY, World};
 use super::HostUpdate;
@@ -199,6 +205,8 @@ enum Step {
     /// a step [needs](Step::needs_an_answer) the answer. Not while a cancel of another
     /// client is on its way.
     Ponders,
+    /// A plugin sends a prompt as the next turn ends.
+    Goads,
     /// From here on the work of calls ignores each stop, until the process ends.
     Deafen,
     /// The clock runs until nothing waits for it.
@@ -266,6 +274,7 @@ impl Step {
                 | Behind
                 | Censors
                 | Ponders
+                | Goads
                 | Deafen
                 | BlockDisk
                 | UnblockDisk
@@ -402,6 +411,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         8 => Kind::any().prop_map(Call),
         1 => Just(Censors),
         1 => Just(Ponders),
+        2 => Just(Goads),
         2 => Just(Behind),
         1 => Just(Deafen),
         1 => Just(Fail),
@@ -617,6 +627,25 @@ fn a_session_is_stored_as_it_was(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[Censors, Type, PhonePrompt, Reload, Remove(0), RunAll, Allow(0), Run(1), HungReload] ; "a_prompt_taken_back_as_the_host_hangs")]
 fn what_hangs_costs_nothing(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
+}
+
+/// Plugins are ahead of the tab and its host, whose requests wait for both.
+#[test_case(&[Type, Rest, Goads, Finish, RunAll, Pass, Rest] ; "a_prompt_as_a_turn_ends")]
+#[test_case(&[Type, Rest, Goads, Behind, Finish, RunAll, Pass, HearAll, Rest] ; "a_prompt_as_the_host_hangs")]
+#[test_case(&[Type, Rest, Goads, Cancel, RunAll, Pass, Rest] ; "a_prompt_as_esc_cut_a_turn")]
+#[test_case(&[Type, Rest, Call(Held), Rest, Goads, Rewind(0), RunAll, Pass, Rest] ; "a_prompt_as_a_rewind_cut_a_turn")]
+#[test_case(&[Type, Rest, Goads, TypeInPlanMode, Finish, RunAll, Pass, Rest] ; "a_prompt_behind_one_the_user_typed")]
+#[test_case(&[Goads, TypeInPlanMode, Cancel, TypeCompact, Remove(0)] ; "a_prompt_behind_a_compaction_the_user_removed")]
+#[test_case(&[Type, Rest, Call(Held), Rest, Cancel] ; "a_call_esc_cut")]
+#[test_case(&[Type, Rest, Call(MovedTask), Rest, Cancel, ForgetTask(0), EndWork(0), Rest] ; "a_task_the_user_deleted")]
+#[test_case(&[Type, Rest, Call(Moved), Rest, Say, New, RunAll, EndWork(0), Type, Rest] ; "a_session_left_at_work")]
+#[test_case(&[Type, Rest, Say, New, Load(0), Type, Rest] ; "a_session_left_and_loaded")]
+#[test_case(&[Type, Rest, Behind, Finish, RunAll, New, RunAll, Type, Rest] ; "a_session_left_as_its_host_hangs")]
+#[test_case(&[Type, Rest, Say, HungReload, RunAll, Type, Rest] ; "a_reload_as_the_host_hangs")]
+fn plugins_hear_the_session_on_screen(steps: &[Step]) {
+    for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
+        replay(feed, steps);
+    }
 }
 
 /// The tab leaves a session and is back in it at once.

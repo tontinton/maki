@@ -1,24 +1,25 @@
 //! The tab, its host and a second client, and what each step does to them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::future::ready;
 use std::mem;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 use futures::{FutureExt, StreamExt};
 use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
-use maki_agent::{AgentEvent, CompactTrigger, Envelope, SharedMessages, SteerKind};
+use maki_agent::{AgentEvent, CompactTrigger, Envelope, RunTracker, SharedMessages, SteerKind};
 use maki_config::{Effect, PermissionRule, ToolKey};
+use maki_lua::agent_autocmd::host_event_for;
 use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
-    PlanFile, PromptInput, QueueItemId, ResumePoint, RunId, RunRecord, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, Subscription,
+    PlanFile, PromptInput, QueueItemId, ResumePoint, RunCause, RunId, RunRecord, Seq, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, Subscription,
     SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
@@ -30,15 +31,17 @@ use maki_server::testing::sessions::{
 use maki_server::{AttachingHost, LocalHost};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::StoredMode;
+use serde_json::Value;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
 
 use super::Step::{
     Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
-    Finish, ForgetTask, Hear, HearAll, HungReload, Load, New, Overload, Pass, PhoneCancelAll,
-    PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove, PhonePrompt, PhoneRemove,
-    PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest, Rewind, Run,
-    RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
+    Finish, ForgetTask, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
+    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
+    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove,
+    Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode,
+    UnblockDisk, Wait,
 };
 use super::disk::Disk;
 use super::overheard::Overheard;
@@ -75,6 +78,8 @@ const NOT_JUST_TYPED: &str = "the phone sends the prompt it just typed";
 const DRAINED_WITH_PROMPTS: &str = "the tab heard the queue drained with prompts in it";
 const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
+const GOADED_LATE: &str = "a plugin asks for a run, and the tab is behind the turn end it heard";
+const NOT_STARTED: &str = "nothing is at work, and the prompt of a plugin starts no run";
 const NO_FOLDER: &str = "the test makes the folder it moves to";
 
 /// Longer than a frame, a retry's backoff and any wait of a session's end.
@@ -84,6 +89,19 @@ pub(super) const A_TICK: Duration = Duration::from_millis(1);
 
 /// How often the world may come to rest and find more to do.
 pub(super) const MAX_ROUNDS: usize = 200;
+
+/// An autocmd by its name and data.
+pub(super) type Fired = (String, Value);
+
+/// A plugin that sends a prompt as a turn ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Goad {
+    Off,
+    /// It waits for the end of a turn.
+    Armed,
+    /// It heard one, and its prompt is on its way.
+    Sent,
+}
 
 /// A host the phone reaches in this process.
 pub(super) trait Reachable: Send + Sync + 'static {
@@ -371,6 +389,11 @@ pub(super) struct World {
     pub(super) in_turn: bool,
     /// How many turns of the session they heard end.
     pub(super) turns: usize,
+    /// What they heard and what the agent said to them, short of what both have.
+    pub(super) heard: VecDeque<Fired>,
+    pub(super) spoken: VecDeque<Fired>,
+    pub(super) runs: RunTracker,
+    pub(super) goad: Goad,
     pub(super) prompts: Vec<Prompt>,
     pub(super) typed: usize,
     /// What the tab sent whose end it has not heard.
@@ -460,6 +483,10 @@ impl World {
             plugins,
             in_turn: false,
             turns: 0,
+            heard: VecDeque::new(),
+            spoken: VecDeque::new(),
+            runs: RunTracker::default(),
+            goad: Goad::Off,
             prompts: Vec::new(),
             typed: 0,
             waiting: HashSet::new(),
@@ -505,16 +532,19 @@ impl World {
         text
     }
 
-    pub(super) fn type_prompt(&mut self) {
+    /// Whether that started a run.
+    pub(super) fn type_prompt(&mut self) -> bool {
         self.is_touched = true;
         let text = self.next_prompt(true);
         let typed = QueuedMessage {
             text,
             images: Vec::new(),
         };
-        if let SubmitOutcome::Started(actions) = self.tab.app.submit_prompt(typed) {
-            self.dispatch(actions);
-        }
+        let SubmitOutcome::Started(actions) = self.tab.app.submit_prompt(typed) else {
+            return false;
+        };
+        self.dispatch(actions);
+        true
     }
 
     pub(super) fn type_command(&mut self, command: &str) {
@@ -600,7 +630,9 @@ impl World {
             self.censor.decide();
         }
         match step {
-            Type => self.type_prompt(),
+            Type => {
+                self.type_prompt();
+            }
             TypeInPlanMode => {
                 self.tab.app.set_mode(Mode::Plan);
                 self.type_prompt();
@@ -664,6 +696,8 @@ impl World {
             Censors => self.censor.arm(),
             Ponders if self.phone.is_cutting() => {}
             Ponders => self.censor.slow_down(),
+            Goads if self.goad == Goad::Off => self.goad = Goad::Armed,
+            Goads => {}
             Deafen => {
                 self.is_deaf = true;
                 work_ignores_stops(true);
@@ -960,8 +994,46 @@ impl World {
             "  tapped of run {}: {:?}",
             envelope.run_id, envelope.event
         ));
+        self.note_spoken(&envelope);
         self.tab.app.record(envelope);
         true
+    }
+
+    /// What plugins must hear for `envelope`, unless it is of a session before.
+    fn note_spoken(&mut self, envelope: &Envelope) {
+        if envelope.run_id < self.tab.app.runs_from {
+            return;
+        }
+        let origin = self.runs.observe(envelope);
+        let task = envelope.subagent.as_ref();
+        let task = task.map(|info| info.parent_tool_use_id.as_str());
+        if let Some(event) = host_event_for(&envelope.event, task, origin) {
+            let session = self.tab.app.state.session.id;
+            let data = event.payload(Some(&session));
+            self.spoken.push_back((event.name().to_owned(), data));
+        }
+    }
+
+    /// The event loop takes what a plugin asked for once no tab holds it up.
+    fn goad(&mut self) {
+        if self.goad != Goad::Sent || self.tab.holds_plugins_up(Instant::now()) {
+            return;
+        }
+        self.goad = Goad::Off;
+        let app = &self.tab.app;
+        let is_turn = |record: &&RunRecord| !matches!(record.cause, RunCause::Compact { .. });
+        let turns = app.told().root.runs.iter().filter(is_turn);
+        let is_late = turns.filter(|it| it.ended.is_some()).count() < self.turns;
+        let is_at_work = open_run(app.told()).is_some()
+            || !self.waiting.is_empty()
+            || app.queue.in_flight().next().is_some();
+        if is_late {
+            self.fail(GOADED_LATE.into());
+        }
+        // What dropped in a gap keeps the tab working until the next run starts.
+        if !self.type_prompt() && !is_at_work && !self.resynced {
+            self.fail(NOT_STARTED.into());
+        }
     }
 
     /// `false` once the host has nothing more to tell the tab.
@@ -1095,6 +1167,7 @@ impl World {
         if let Some(actions) = self.tab.wake() {
             self.dispatch(actions);
         }
+        self.goad();
         let status = SessionStatus::of(&self.tab.app);
         let _ = self.tab.notifications.reconcile(&status);
         self.tab.app.refresh();

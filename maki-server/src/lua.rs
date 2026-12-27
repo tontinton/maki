@@ -1,14 +1,15 @@
 //! What plugins see of a session, under every frontend. `maki.session.read`
 //! answers from the runtime's own fold, each event fires its autocmds on
 //! behalf of the session, and an ended session runs its `SessionEnd`
-//! handlers.
+//! handlers. A frontend that runs its sessions in this process ends them for
+//! plugins itself and answers their reads, see [`PluginFeed`].
 //!
 //! The plugin host forgets a session once its `SessionEnd` handlers ran, so
 //! nothing here unregisters on drop. The read provider holds only `Arc`s of
 //! plain data, so dropping it never touches the VM.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use maki_agent::headless::PromptSlots;
 use maki_agent::prompt::ResolvedPrompts;
@@ -121,17 +122,18 @@ impl LuaHost {
         model: String,
         mode: &AgentMode,
     ) -> LuaSession {
+        let snapshot = HeadlessSnapshot::default();
+        let planning = Arc::new(AtomicBool::new(plans(mode)));
         let session = LuaSession {
             handle: self.handle.clone(),
-            id,
-            snapshot: HeadlessSnapshot::default(),
-            planning: Arc::new(AtomicBool::new(plans(mode))),
+            id: id.clone(),
+            snapshot: Some(snapshot.clone()),
+            planning: Arc::clone(&planning),
         };
-        let planning = Arc::clone(&session.planning);
-        session.snapshot.install(
+        snapshot.install(
             &self.handle,
             HeadlessMeta {
-                id: session.id.clone(),
+                id,
                 cwd,
                 model,
                 focused: self.sole,
@@ -165,15 +167,28 @@ fn plans(mode: &AgentMode) -> bool {
 pub(crate) struct LuaSession {
     handle: EventHandle,
     id: SessionRef,
-    snapshot: HeadlessSnapshot,
+    /// `None` when a frontend answers `maki.session.read` for the session.
+    snapshot: Option<HeadlessSnapshot>,
     planning: Arc<AtomicBool>,
 }
 
 impl LuaSession {
+    /// A session whose frontend answers what plugins read of it.
+    pub(crate) fn of_a_frontend(handle: EventHandle, id: SessionRef) -> Self {
+        Self {
+            handle,
+            id,
+            snapshot: None,
+            planning: Arc::default(),
+        }
+    }
+
     /// Folded in before the dispatch, so a plugin handling `TurnEnd` finds
     /// the finished totals when it calls `maki.session.read()`.
     pub(crate) fn observe(&self, envelope: &Envelope, origin: Option<&RunOrigin>) {
-        self.snapshot.observe(envelope);
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.observe(envelope);
+        }
         agent_autocmd::dispatch(&self.handle, &self.id, envelope, origin);
     }
 
@@ -199,5 +214,52 @@ impl LuaSession {
     /// reaped, or the teardown deadline passed.
     pub(crate) async fn end(&self, reason: SessionEndReason) {
         self.handle.end_sessions([self.id.id()], reason).await;
+    }
+}
+
+/// How plugins hear of a session: the one reader of its events tells them of each.
+/// A frontend in this process holds on to it, since plugins are ahead of what it was
+/// told, and it ends the session for them.
+#[derive(Clone, Default)]
+pub struct PluginFeed(Arc<Feed>);
+
+#[derive(Default)]
+struct Feed {
+    listening: Mutex<Option<LuaSession>>,
+    runs_ended: AtomicUsize,
+}
+
+impl PluginFeed {
+    pub(crate) fn to(session: Option<LuaSession>) -> Self {
+        Self(Arc::new(Feed {
+            listening: Mutex::new(session),
+            runs_ended: AtomicUsize::new(0),
+        }))
+    }
+
+    /// `ends_run` says that a root run of the session ends with `envelope`. That counts
+    /// ahead of the fire, so whoever answers a handler knows of the end.
+    pub(crate) fn hear(&self, envelope: &Envelope, origin: Option<&RunOrigin>, ends_run: bool) {
+        if ends_run {
+            self.0.runs_ended.fetch_add(1, Ordering::Relaxed);
+        }
+        let listening = self.0.listening.lock();
+        let listening = listening.unwrap_or_else(PoisonError::into_inner);
+        if let Some(session) = &*listening {
+            session.observe(envelope, origin);
+        }
+    }
+
+    /// How many root runs ended by what plugins heard. A failure outside any run
+    /// counts as none, since the session's log need not tell of it.
+    pub fn runs_ended(&self) -> usize {
+        self.0.runs_ended.load(Ordering::Relaxed)
+    }
+
+    /// Nothing of the session fires once this returns. For right before its
+    /// `SessionEnd`, as its agent takes a while to stop.
+    pub fn silence(&self) {
+        let listening = self.0.listening.lock();
+        *listening.unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

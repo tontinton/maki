@@ -195,11 +195,19 @@ impl App {
                     _ => {}
                 }
                 self.follow_root(event, by.as_ref(), left, cut);
-                self.announce_told();
             }
             Some(origin) => self.follow_child(&origin, event, left),
         }
         self.park_lapsed();
+    }
+
+    /// Whether the tab was told of every run end that plugins heard of, which is ahead
+    /// of the stream. A handler that submits a prompt meets a tab that still reads as
+    /// streaming until then. A catch-up from the fold tells every run again, so none is
+    /// ever missed.
+    pub(crate) fn knows_what_plugins_heard(&self) -> bool {
+        let open = usize::from(self.open_run().is_some());
+        self.view.root.runs.len() - open >= self.plugins.runs_ended()
     }
 
     /// Reads what an event does not say itself before the fold replaces it: the
@@ -830,7 +838,6 @@ impl App {
         for call in &calls {
             self.finish_turn_subagent(call);
         }
-        self.announce_told();
         self.park_lapsed();
     }
 
@@ -1133,16 +1140,12 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::iter;
-
     use maki_agent::types::ANNOTATION_SEP;
     use maki_agent::{
-        AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, RunOrigin, RunTotals,
-        SharedBuf, SnapshotLine, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput,
-        ToolPart, TurnCompleteEvent,
+        AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, SharedBuf, SnapshotLine,
+        SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, ToolPart, TurnCompleteEvent,
     };
     use maki_lua::snapshot_line;
-    use maki_lua::test_support::probed_event_handle;
     use maki_protocol::{AskId, CommittedMessage, MessageId, Seq};
     use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
@@ -1179,7 +1182,6 @@ mod tests {
     const CALL: &str = "call_0";
     const NESTED_ID: &str = "toolu_nested";
     const TASK: &str = "toolu_task";
-    const TURN_END: &str = "TurnEnd";
     const ASK: &str = "ask-1";
     const RECEIPT_STATE: &str = "still running";
     const FINAL_STATE: &str = "usage and notes";
@@ -2256,79 +2258,6 @@ mod tests {
         }
 
         assert_eq!(app.chats.len(), 1);
-    }
-
-    /// A handler that submits a prompt as a turn ends has to meet an idle tab.
-    /// Prompts typed behind a run share its id, so the ends go by their order.
-    #[test_case(Ahead::Tap ; "the_tap_ahead")]
-    #[test_case(Ahead::Host ; "the_host_ahead")]
-    fn a_turn_ends_for_plugins_once_it_did_on_screen(ahead: Ahead) {
-        let mut app = streaming_app();
-        let (handle, probe) = probed_event_handle();
-        app.lua_event_handle = handle;
-        let started = || AgentEvent::RunStarted {
-            origin: RunOrigin::Prompt {
-                input: 1,
-                text: PROMPT.into(),
-            },
-        };
-        let envelopes = [started(), done(), started(), done()].map(of_run);
-        let mut projection = projection();
-        let ends = || {
-            iter::from_fn(|| probe.try_recv_autocmd())
-                .filter(|(event, _)| event == TURN_END)
-                .count()
-        };
-        if matches!(ahead, Ahead::Tap) {
-            for envelope in &envelopes {
-                app.record(envelope.duplicate());
-            }
-            assert_eq!(ends(), 0);
-        }
-        for envelope in &envelopes {
-            let is_end = matches!(envelope.event, AgentEvent::Done { .. });
-            for told in project(&mut projection, envelope.duplicate()) {
-                app.follow(told, |_| {});
-            }
-            if matches!(ahead, Ahead::Host) {
-                app.record(envelope.duplicate());
-            }
-            assert_eq!(ends(), usize::from(is_end));
-            assert!(!is_end || app.status == Status::Idle);
-        }
-    }
-
-    /// The tab was behind as the agent failed between two runs, and no catch-up
-    /// tells of that.
-    #[test]
-    fn a_failure_the_stream_skipped_holds_no_turn_end_up() {
-        let mut app = streaming_app();
-        let (handle, probe) = probed_event_handle();
-        app.lua_event_handle = handle;
-        let started = || AgentEvent::RunStarted {
-            origin: RunOrigin::Prompt {
-                input: 1,
-                text: PROMPT.into(),
-            },
-        };
-        let failed = AgentEvent::Error {
-            message: OVERLOADED.into(),
-            auth: false,
-            totals: RunTotals::default(),
-        };
-        for event in [started(), done(), failed, started(), done()] {
-            app.record(of_run(event));
-        }
-        let mut projection = projection();
-        for event in [started(), done(), started(), done()] {
-            for told in project(&mut projection, of_run(event)) {
-                app.follow(told, |_| {});
-            }
-        }
-
-        let ends =
-            iter::from_fn(|| probe.try_recv_autocmd()).filter(|(event, _)| event == TURN_END);
-        assert_eq!(ends.count(), 2);
     }
 
     fn committed(role: Role, content: Vec<ContentBlock>) -> AgentEvent {

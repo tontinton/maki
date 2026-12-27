@@ -20,9 +20,9 @@ use maki_agent::headless::{
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand, InputId, InterruptInput,
-    InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox,
-    SessionSpend, SharedMessages,
+    AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand, InputId,
+    InterruptInput, InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents,
+    SessionMailbox, SessionSpend, SharedMessages,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
@@ -36,7 +36,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::lua::{LuaHost, LuaSession};
+use crate::lua::{LuaHost, LuaSession, PluginFeed};
 
 /// How long a closed session's run may take to wind down before it is
 /// aborted. Some awaits ignore the stop, see [`headless::await_stopped`].
@@ -389,7 +389,7 @@ impl SessionRuntime {
             usage,
         })
         .await;
-        let (reader, answered, events) = Reader::spawn(events, lua.clone());
+        let (reader, answered, events) = Reader::spawn(events, PluginFeed::to(lua.clone()));
         (
             Self {
                 handle,
@@ -405,11 +405,14 @@ impl SessionRuntime {
     }
 
     /// The session its frontend runs in process, see [`AttachedParams`].
-    /// Plugins hear of it through the frontend, and it speaks on the
-    /// frontend's stream: the frontend hands every event back through the
-    /// returned guard, which is all the reader reads, see
-    /// [`headless::spawn_attached`].
-    pub(crate) fn attach(params: AttachedParams) -> (Self, RuntimeEvents, EventStreamGuard) {
+    /// It speaks on the frontend's stream: the frontend hands every event back
+    /// through the returned guard, which is all the reader reads, see
+    /// [`headless::spawn_attached`]. The frontend also ends it for plugins, so
+    /// all the runtime does for them is to tell `plugins` of each event.
+    pub(crate) fn attach(
+        params: AttachedParams,
+        plugins: PluginFeed,
+    ) -> (Self, RuntimeEvents, EventStreamGuard) {
         let named = params.runs_from;
         let (stop, token) = SessionStop::sharing_mailbox(&params.stop);
         let steering = Arc::<Steering>::default();
@@ -420,7 +423,7 @@ impl SessionRuntime {
             },
             Arc::clone(&steering) as Arc<dyn InterruptSource>,
         );
-        let (reader, answered, events) = Reader::spawn(events, None);
+        let (reader, answered, events) = Reader::spawn(events, plugins);
         (
             Self {
                 handle,
@@ -657,7 +660,9 @@ async fn hear_out(reader: JoinHandle<()>, lua: Option<LuaSession>, reason: Sessi
 struct Reader {
     events: SessionEvents,
     runs: RunTracker,
-    lua: Option<LuaSession>,
+    /// The session is in a root run.
+    in_run: bool,
+    plugins: PluginFeed,
     answered: watch::Sender<InputId>,
     out: UnboundedSender<Envelope>,
 }
@@ -665,14 +670,15 @@ struct Reader {
 impl Reader {
     fn spawn(
         events: SessionEvents,
-        lua: Option<LuaSession>,
+        plugins: PluginFeed,
     ) -> (JoinHandle<()>, watch::Receiver<InputId>, RuntimeEvents) {
         let (answered, answered_rx) = watch::channel(0);
         let (out, out_rx) = unbounded_channel();
         let reader = Self {
             events,
             runs: RunTracker::default(),
-            lua,
+            in_run: false,
+            plugins,
             answered,
             out,
         };
@@ -691,11 +697,23 @@ impl Reader {
         }
     }
 
-    fn observe(&mut self, envelope: &Envelope) {
-        let origin = self.runs.observe(envelope);
-        if let Some(lua) = &self.lua {
-            lua.observe(envelope, origin);
+    /// Whether a root run ends with `envelope`.
+    fn ends_run(&mut self, envelope: &Envelope) -> bool {
+        match envelope.event {
+            _ if envelope.subagent.is_some() => false,
+            AgentEvent::RunStarted { .. } => {
+                self.in_run = true;
+                false
+            }
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } => mem::take(&mut self.in_run),
+            _ => false,
         }
+    }
+
+    fn observe(&mut self, envelope: &Envelope) {
+        let ends_run = self.ends_run(envelope);
+        let origin = self.runs.observe(envelope);
+        self.plugins.hear(envelope, origin, ends_run);
         if let Some(input) = envelope.answered_input(origin) {
             self.answered
                 .send_modify(|answered| *answered = (*answered).max(input));
@@ -749,9 +767,9 @@ mod tests {
     use maki_agent::tools::test_support::stub_ctx;
     use maki_agent::tools::{LocalTools, ToolRegistry};
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
-        InputSource, PermissionsConfig, RunOrigin, SessionMailbox, TaskEnd, ToolOutput,
-        event_stream,
+        AgentConfig, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
+        InputSource, PermissionsConfig, RunOrigin, RunTotals, SessionMailbox, SubagentInfo,
+        TaskEnd, ToolOutput, event_stream,
     };
     use maki_config::SessionDefaults;
     use maki_config::project::{self, TrustMode};
@@ -1248,7 +1266,8 @@ maki.api.register_tool({
         let mut reader = Reader {
             events,
             runs: RunTracker::default(),
-            lua: None,
+            in_run: false,
+            plugins: PluginFeed::default(),
             answered,
             out: unbounded_channel().0,
         };
@@ -1271,6 +1290,59 @@ maki.api.register_tool({
             reason: DoneReason::EndTurn,
         }));
         assert_eq!(*answered_rx.borrow(), expected);
+    }
+
+    /// The log need not tell of a failure between two runs, so a tab that waited for
+    /// that would wait for good. Nor of a subagent's end.
+    #[test]
+    fn only_the_end_of_a_root_run_counts() {
+        let plugins = PluginFeed::default();
+        let mut reader = Reader {
+            events: event_stream().1,
+            runs: RunTracker::default(),
+            in_run: false,
+            plugins: plugins.clone(),
+            answered: watch::channel(0).0,
+            out: unbounded_channel().0,
+        };
+        let failed = || AgentEvent::Error {
+            message: NOTICE_BODY.into(),
+            auth: false,
+            totals: RunTotals::default(),
+        };
+        let origin = RunOrigin::Compact {
+            input: ANSWERED_INPUT,
+        };
+        let subagent = |event| Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                parent_tool_use_id: TASK_ID.into(),
+                name: TASK_ID.into(),
+                prompt: None,
+                model: None,
+                opts: None,
+                answer_tx: None,
+                control: Arc::default(),
+                parent_call: None,
+                plugin: None,
+            }),
+            run_id: RUN_ID,
+        };
+        let root = |event| Envelope {
+            event,
+            subagent: None,
+            run_id: RUN_ID,
+        };
+        for (envelope, ended) in [
+            (root(failed()), 0),
+            (root(AgentEvent::RunStarted { origin }), 0),
+            (subagent(failed()), 0),
+            (root(failed()), 1),
+            (root(failed()), 1),
+        ] {
+            reader.observe(&envelope);
+            assert_eq!(plugins.runs_ended(), ended);
+        }
     }
 
     fn offered(items: &[&str]) -> Vec<(QueueItemId, AgentInput)> {
