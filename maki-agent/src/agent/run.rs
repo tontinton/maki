@@ -1258,12 +1258,18 @@ impl<'h> Agent<'h> {
             return Ok(());
         }
         let context_size = self.gauge.size();
+        // A deferred compaction is owed here even when the gauge, an estimate,
+        // reads back under the threshold. It is honored only while the window
+        // is no bigger than the budget the defer was spent under.
+        let usable = compaction::usable(&self.model, &self.config);
+        let owed = self.gauge.defer_owed(usable);
         if !self.auto_compact
-            || !compaction::is_overflow(u64::from(context_size), &self.model, &self.config)
+            || (!owed
+                && !compaction::is_overflow(u64::from(context_size), &self.model, &self.config))
         {
             return Ok(());
         }
-        info!(context_size, "auto-compacting");
+        info!(context_size, owed, "auto-compacting");
         self.compact_now(CompactTrigger::Auto).await?;
         Ok(())
     }
@@ -1287,7 +1293,8 @@ impl<'h> Agent<'h> {
                 let nudge = Message::synthetic(text.clone());
                 self.gauge.append(from_ref(&nudge));
                 self.history.push(nudge);
-                trigger.defer(self.gauge, requeue);
+                let usable = compaction::usable(&self.model, &self.config);
+                trigger.defer(self.gauge, requeue, usable);
                 self.steer(SteerKind::CompactDeferred, text)?;
             }
             CompactionPlan::Proceed(steer) => {
@@ -4438,6 +4445,11 @@ mod tests {
     const DEFER_CONTEXT_WINDOW: u32 = 200_000;
     const DEFER_MAX_OUTPUT: u32 = 8_192;
     const DEFER_GAUGE: u32 = 170_000;
+    /// Reads under the defer model's threshold, so a gate sees no overflow
+    /// while a defer is still owed.
+    const DEFER_UNDER_THRESHOLD: u32 = 100_000;
+    /// A window big enough that the deferred session reads as having room to spare.
+    const GROWN_CONTEXT_WINDOW: u32 = 1_000_000;
     const PENDING_PROMPT: &str = "fix the flaky test in run.rs";
     const NEXT_PROMPT: &str = "now do the next thing";
     const COMPACT_FIRST_MSG: &str =
@@ -5944,6 +5956,71 @@ mod tests {
                 AgentEvent::CompactionDone { .. }
             )),
             "the next request compacts first"
+        );
+    }
+
+    /// The gauge is an estimate, so it can read back under the threshold right
+    /// after a defer. The owed compaction must still land, or the save turn it
+    /// bought was wasted and the transcript is left over the provider's limit.
+    #[tokio::test]
+    async fn an_owed_defer_compacts_when_the_gauge_is_under_the_threshold() {
+        let prior = (0..OVERFLOW_CHUNKS)
+            .map(|i| Message::user(format!("{OVERFLOW_CHUNK}{i}")))
+            .collect();
+        let mut history = History::new(prior);
+        let (mut agent, mut event_rx) =
+            make_agent(MockProvider::new(vec![summary_response()]), &mut history);
+        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+        // Under the threshold, but a defer is still owed from a previous gate.
+        *agent.gauge = ContextGauge::restored(DEFER_UNDER_THRESHOLD);
+        agent
+            .gauge
+            .mark_deferred(compaction::usable(&agent.model, &agent.config));
+        agent.auto_compact = true;
+        script(
+            &agent.registry,
+            answer_only(
+                AgentSlot::CompactBefore,
+                json!({ compaction::FIELD_DEFER: DEFER_NUDGE }),
+            ),
+        );
+
+        agent.try_auto_compact().await.unwrap();
+
+        let events = drain_events(&mut event_rx);
+        assert!(
+            has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
+            "the owed compaction lands even though the gauge reads under the threshold"
+        );
+        assert!(
+            !agent.gauge.defer_used(),
+            "the compaction renews the one defer"
+        );
+    }
+
+    /// The owed compaction is a promise made under the window the defer was
+    /// spent under. Once the session moves to a bigger window, that window has
+    /// the room the promise protected, so the gate leaves it alone.
+    #[tokio::test]
+    async fn an_owed_defer_is_dropped_when_the_window_grows() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
+        agent.auto_compact = true;
+        // The defer is spent under the 200k model, whose usable is 160k.
+        agent.model = Arc::new(small_context_model(DEFER_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+        *agent.gauge = ContextGauge::restored(DEFER_GAUGE);
+        agent
+            .gauge
+            .mark_deferred(compaction::usable(&agent.model, &agent.config));
+        // The same session now runs on a 1M window: 170k is plenty of room.
+        agent.model = Arc::new(small_context_model(GROWN_CONTEXT_WINDOW, DEFER_MAX_OUTPUT));
+
+        agent.try_auto_compact().await.unwrap();
+
+        let events = drain_events(&mut event_rx);
+        assert!(
+            !has_event(&events, |e| matches!(e, AgentEvent::CompactionDone { .. })),
+            "the owed compaction is dropped once the window grew"
         );
     }
 
