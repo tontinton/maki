@@ -1669,6 +1669,8 @@ pub(crate) fn create_ui_table(
 ) -> LuaResult<Table> {
     let t = lua.create_table()?;
     add_ui_fns(&t, lua)?;
+    // nominal: how the plugins write the control key
+    t.set("ctrl", if cfg!(target_os = "macos") { "⌃" } else { "Ctrl+" })?;
 
     flash__register(&t, lua, ui_action_tx.clone(), Arc::clone(&plugin))?;
     set_window_title__register(&t, lua, ui_action_tx.clone())?;

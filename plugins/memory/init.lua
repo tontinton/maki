@@ -405,8 +405,8 @@ maki.api.register_command({
         },
         footer = {
           { "Enter", "open" },
-          { "Ctrl+O", "edit" },
-          { "Ctrl+D", "delete" },
+          { maki.ui.ctrl .. "O", "edit" },
+          { maki.ui.ctrl .. "D", "delete" },
           { "Tab", "switch view" },
         },
       })

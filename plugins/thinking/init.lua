@@ -18,9 +18,15 @@ maki.api.register_command({
 })
 
 maki.keymap.set({ "n", "i" }, "<M-t>", Window.open, { desc = "Thinking effort" })
-maki.keymap.set({ "n", "i" }, "<M-,>", function()
-  Window.step(-1)
-end, { desc = "Less thinking" })
-maki.keymap.set({ "n", "i" }, "<M-.>", function()
-  Window.step(1)
-end, { desc = "More thinking" })
+local function step(delta)
+  return function()
+    Window.step(delta)
+  end
+end
+maki.keymap.set({ "n", "i" }, "<M-,>", step(-1), { desc = "Less thinking" })
+maki.keymap.set({ "n", "i" }, "<M-.>", step(1), { desc = "More thinking" })
+-- nominal: on a Mac Option types a character, so the typed one is bound too (US layout: ⌥, is ≤, ⌥. is ≥)
+if maki.fn.executable("sw_vers") == 1 then
+  maki.keymap.set({ "n", "i" }, "≤", step(-1), { desc = "Less thinking" })
+  maki.keymap.set({ "n", "i" }, "≥", step(1), { desc = "More thinking" })
+end

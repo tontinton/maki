@@ -1027,12 +1027,12 @@ lua_table! {
     /// | Enter | `<CR>` | `<Enter>`, `<Return>` |
     /// | Escape | `<Esc>` | `<Escape>` |
     /// | Backspace | `<BS>` | `<Backspace>` |
-    /// | Delete | `<Del>` | `<Delete>` |
+    /// | Delete | `<Del>` | `<Delete>`; on a Mac fn+delete, the key itself says "delete" |
     /// | Tab | `<Tab>` | |
     /// | Shift+Tab | `<S-Tab>` | |
     /// | Space | `<Space>` | |
     /// | Arrows | `<Up>`, `<Down>`, `<Left>`, `<Right>` | |
-    /// | Navigation | `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<Insert>` | |
+    /// | Navigation | `<Home>`, `<End>`, `<PageUp>`, `<PageDown>`, `<Insert>`; on a Mac fn+arrows, and there is no Insert |
     /// | Function keys | `<F1>` through `<F24>` | |
     /// | Bracketed paste | `<Paste>` | |
     ///

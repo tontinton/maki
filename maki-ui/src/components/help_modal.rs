@@ -1,7 +1,7 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
 use crate::components::keybindings::{
-    ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
+    ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key, plugin_key,
 };
 use crate::components::modal::{BORDER, Modal};
 use crate::components::scrollbar::render_vertical_scrollbar;
@@ -144,7 +144,7 @@ fn plugin_lines(keymaps: &KeymapReader) -> Vec<Line<'static>> {
                 .unwrap_or(NO_DESC);
             let owner = &key.entry.plugin;
             (
-                key.entry.key.notation(),
+                plugin_key(&key.entry.key.notation()),
                 format!("{:<MODES_WIDTH$} {desc} ({owner})", key.modes()),
             )
         })

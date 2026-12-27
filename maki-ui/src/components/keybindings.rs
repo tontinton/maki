@@ -4,10 +4,91 @@ use unicode_width::UnicodeWidthStr;
 
 use self::KeybindContext as Ctx;
 
+// nominal: the signs that are on the keys of a Mac
+#[cfg(target_os = "macos")]
+macro_rules! mod_key {
+    ($suffix:expr) => {
+        concat!("⌃", $suffix)
+    };
+}
+#[cfg(not(target_os = "macos"))]
 macro_rules! mod_key {
     ($suffix:expr) => {
         concat!("Ctrl+", $suffix)
     };
+}
+#[cfg(target_os = "macos")]
+macro_rules! alt_key {
+    ($suffix:expr) => {
+        concat!("⌥", $suffix)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! alt_key {
+    ($suffix:expr) => {
+        concat!("Alt+", $suffix)
+    };
+}
+
+// nominal: on a Mac these keys sit behind fn; the key labelled "delete" is backspace,
+// forward delete is fn+delete
+const fn page_up_label() -> &'static str {
+    if cfg!(target_os = "macos") { "fn ↑" } else { "PageUp" }
+}
+const fn page_down_label() -> &'static str {
+    if cfg!(target_os = "macos") { "fn ↓" } else { "PageDown" }
+}
+const fn home_label() -> &'static str {
+    if cfg!(target_os = "macos") { "fn ←" } else { "Home" }
+}
+const fn end_label() -> &'static str {
+    if cfg!(target_os = "macos") { "fn →" } else { "End" }
+}
+const fn del_ctrl_label() -> &'static str {
+    if cfg!(target_os = "macos") { "⌃fn ⌫" } else { "Ctrl+Del" }
+}
+const fn alt_del_label() -> &'static str {
+    if cfg!(target_os = "macos") { "⌥fn ⌫" } else { "Alt+Del" }
+}
+
+/// A text with keys, like the hint "Ctrl+N" of a plugin, with the same signs
+pub fn hint(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        key.replace("Ctrl+", "⌃").replace("Alt+", "⌥")
+    } else {
+        key.to_owned()
+    }
+}
+
+/// A plugin's key notation as it is shown in help, with the signs of this computer:
+/// `<C-x>` is `⌃X` and `<F1>` is `fn F1` on a Mac
+pub fn plugin_key(notation: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return notation.to_owned();
+    }
+    let inner = notation
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(notation);
+    let mut mods = String::new();
+    let mut name = inner;
+    for (prefix, sign) in [("C-", "⌃"), ("M-", "⌥"), ("S-", "⇧")] {
+        while let Some(rest) = name.strip_prefix(prefix) {
+            mods.push_str(sign);
+            name = rest;
+        }
+    }
+    if let Some(f) = name.strip_prefix('F').and_then(|n| n.parse::<u8>().ok())
+        && (1..=12).contains(&f)
+    {
+        return format!("fn F{f}");
+    }
+    let name = match name {
+        "CR" => "↵".to_owned(),
+        n if n.chars().count() == 1 && !mods.is_empty() => n.to_uppercase(),
+        n => n.to_owned(),
+    };
+    if mods.is_empty() { name } else { format!("{mods}{name}") }
 }
 
 macro_rules! ctrl_bind {
@@ -44,7 +125,7 @@ impl Bind {
 }
 
 pub mod key {
-    use super::Bind;
+    use super::{Bind, page_down_label, page_up_label};
     use crossterm::event::{KeyCode, KeyModifiers};
 
     pub const QUIT: Bind = ctrl_bind!("C");
@@ -58,20 +139,24 @@ pub mod key {
     pub const SCROLL_PAGE_UP: Bind = Bind {
         code: KeyCode::PageUp,
         modifiers: KeyModifiers::NONE,
-        label: "PageUp",
+        label: page_up_label(),
     };
     pub const SCROLL_PAGE_DOWN: Bind = Bind {
         code: KeyCode::PageDown,
         modifiers: KeyModifiers::NONE,
-        label: "PageDown",
+        label: page_down_label(),
     };
     pub const SCROLL_LINE_UP: Bind = ctrl_bind!("Y");
     pub const SCROLL_LINE_DOWN: Bind = ctrl_bind!("E");
     pub const SCROLL_TOP: Bind = ctrl_bind!("G");
+    // nominal: in a Mac terminal Ctrl+Alt+G arrives as plain Ctrl+G, which is scroll top
+    #[cfg(target_os = "macos")]
+    pub const SCROLL_BOTTOM: Bind = ctrl_bind!("N");
+    #[cfg(not(target_os = "macos"))]
     pub const SCROLL_BOTTOM: Bind = Bind {
         code: KeyCode::Char('g'),
         modifiers: KeyModifiers::CONTROL.union(KeyModifiers::ALT),
-        label: mod_key!("Alt+G"),
+        label: mod_key!(alt_key!("G")),
     };
     pub const POP_QUEUE: Bind = ctrl_bind!("Q");
     pub const DELETE_WORD: Bind = ctrl_bind!("W");
@@ -90,12 +175,12 @@ pub mod key {
     pub const EDIT_INPUT: Bind = Bind {
         code: KeyCode::Char('o'),
         modifiers: KeyModifiers::ALT,
-        label: "Alt+O",
+        label: alt_key!("O"),
     };
     pub const UNDO: Bind = Bind {
         code: KeyCode::Char('z'),
         modifiers: KeyModifiers::ALT,
-        label: "Alt+Z",
+        label: alt_key!("Z"),
     };
 }
 
@@ -277,7 +362,8 @@ pub const KEYBINDS: &[Keybind] = &[
     kb(
         KeyLabel::MacMulti(
             &["Shift+Enter", "Ctrl+Enter", "Ctrl+J", "Alt+Enter"],
-            &["⇧↵", "⌃↵", "⌃J", "⌥↵"],
+            // only Ctrl+J arrives as itself in a Mac terminal; the others need the kitty protocol
+            &["⌃J"],
         ),
         "Newline",
         Ctx::Editing,
@@ -296,7 +382,7 @@ pub const KEYBINDS: &[Keybind] = &[
     ),
     single("Shift+motion", "Select text", Ctx::Editing),
     kb(
-        KeyLabel::Alt(mod_key!("Del"), "⌥Del"),
+        KeyLabel::Alt(del_ctrl_label(), alt_del_label()),
         "Delete word forward",
         Ctx::Editing,
     )
@@ -304,7 +390,7 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::KILL_LINE.label, "Delete to end of line", Ctx::Editing).on(Platform::MacOnly),
     single(key::LINE_START.label, "Jump to start of line", Ctx::Editing),
     kb(
-        KeyLabel::Alt("Home", "End"),
+        KeyLabel::Alt(home_label(), end_label()),
         "Jump to start/end of line",
         Ctx::Editing,
     ),
@@ -353,7 +439,7 @@ pub const KEYBINDS: &[Keybind] = &[
     single("Esc", "Close", Ctx::Picker),
     single("Type", "Filter", Ctx::Picker),
     kb(
-        KeyLabel::Alt("PageUp", "PageDown"),
+        KeyLabel::Alt(page_up_label(), page_down_label()),
         "Scroll page up / down",
         Ctx::Picker,
     ),

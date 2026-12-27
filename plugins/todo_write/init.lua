@@ -1,3 +1,4 @@
+local BESIDE_CHAT = maki.uv.os_getenv("NOMINAL_KEYS") ~= nil
 local ToolView = require("maki.tool_view")
 
 local MAIN_TASK = "main"
@@ -104,7 +105,7 @@ local function open_panel(sid)
     visible = false,
     session = sid,
     footer = {
-      { "Ctrl+T", "to hide" },
+      { maki.ui.ctrl .. "T", "to hide" },
     },
   })
   return buf, win
@@ -113,7 +114,7 @@ end
 local function collapsed_hint(items)
   return {
     { string.format(" %d/%d ", count_done(items), #items), "foreground" },
-    { "Ctrl+T", "keybind_key" },
+    { maki.ui.ctrl .. "T", "keybind_key" },
     { " ", "" },
   }
 end
@@ -124,6 +125,10 @@ end
 -- right when you switch back. A hidden window still counts as open, so an
 -- "open it unless it is" shortcut would keep the panel hidden for good.
 local function sync(sid)
+  -- nominal shows the plan beside the chat
+  if BESIDE_CHAT then
+    return
+  end
   local s = state_of(sid)
   local items = shown_items(s)
   local opts = { session = sid }

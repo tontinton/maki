@@ -30,12 +30,13 @@ local DONE = { FINISHED_ICON, "tool_success" }
 local FAILED = { FINISHED_ICON, "tool_error" }
 local CANCELLED = { FINISHED_ICON, "tool_cancelled" }
 local NO_MATCHES_HINT = "  No matches"
-local CONFIRM_HINT = "  Ctrl+D again to delete"
-local STOP_PARENT_HINT_FMT = "  Ctrl+S again to stop all of %s"
+local CTRL = maki.ui.ctrl -- nominal: "Ctrl+", or the sign on a Mac
+local CONFIRM_HINT = "  " .. CTRL .. "D again to delete"
+local STOP_PARENT_HINT_FMT = "  " .. CTRL .. "S again to stop all of %s"
 local MAIN_TASK_ID = "main"
 local FOOTER_KEYS =
-  { { "Enter", "open" }, { "Ctrl+S", "stop" }, { "Ctrl+D", "delete" }, { "Ctrl+R", "jobs" }, { "Esc", "cancel" } }
-local HINT_KEY = "Ctrl+X"
+  { { "Enter", "open" }, { CTRL .. "S", "stop" }, { CTRL .. "D", "delete" }, { CTRL .. "R", "jobs" }, { "Esc", "cancel" } }
+local HINT_KEY = CTRL .. "X"
 -- One level in, for a subagent listed under the task that started it.
 local NESTED_INDENT = "  "
 -- The main chat has no status, so it falls through to MAIN.
@@ -102,7 +103,7 @@ local function update_footer(counts)
   end
   for _, key in ipairs(FOOTER_KEYS) do
     local desc = key[2]
-    if key[1] == "Ctrl+R" then
+    if key[1] == CTRL .. "R" then
       desc = board.running_only and "all jobs" or "running only"
     end
     footer[#footer + 1] = { key[1], desc }

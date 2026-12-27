@@ -537,7 +537,8 @@ local function render_selecting(state, width)
 
   local footer
   if state.mode == MODE.EDITING_CUSTOM then
-    footer = { { "Enter", "submit" }, { "Shift+Enter", "newline" }, { "Esc", "cancel" } }
+    -- Ctrl+J is the only newline key every terminal sends as itself; Shift+Enter needs the kitty protocol
+    footer = { { "Enter", "submit" }, { maki.ui.ctrl .. "J", "newline" }, { "Esc", "cancel" } }
   elseif q.multiple then
     footer = { { "Enter", "toggle" }, { "Tab", "next" }, { "Esc", "dismiss" } }
   else

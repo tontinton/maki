@@ -9,9 +9,10 @@ local ListNav = require("maki.list_nav")
 
 local FILTER_PREFIX = "❯ "
 local RENAME_PREFIX = "Rename: "
-local CONFIRM_HINT = "  Ctrl+D again to delete"
+local CTRL = maki.ui.ctrl -- nominal: "Ctrl+", or the sign on a Mac
+local CONFIRM_HINT = "  " .. CTRL .. "D again to delete"
 local RENAME_USAGE = "Usage: /rename <title>"
-local EMPTY_HINT = "  No sessions yet. Press Ctrl+N to start one."
+local EMPTY_HINT = "  No sessions yet. Press " .. CTRL .. "N to start one."
 local NO_MATCHES_HINT = "  No matches"
 local LOADING_HINT = "  Loading sessions…"
 local CURRENT_LABEL = "current"
@@ -30,13 +31,13 @@ local AGE_UNITS = {
 }
 local FILTER_KEYS = {
   { "Enter", "open" },
-  { "Ctrl+N", "new" },
-  { "Ctrl+R", "rename" },
-  { "Ctrl+D", "delete" },
+  { CTRL .. "N", "new" },
+  { CTRL .. "R", "rename" },
+  { CTRL .. "D", "delete" },
 }
 local RENAME_KEYS = {
   { "Enter", "save" },
-  { "Esc", "cancel" },
+  { "Esc", "cancel" }, -- the rest are hinted above with CTRL
 }
 
 local board = nil
