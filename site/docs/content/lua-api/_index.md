@@ -492,6 +492,13 @@ as in `start` and restore, it returns `(nil, err)`.
   - `name` (`string`) Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
   - `description` (`string`) Required. Non-empty description shown to the model.
   - `schema` (`table`) Required. JSON Schema object describing the tool's input parameters.
+    `properties` can be a map (`{ path = { ... } }`) or a list
+    (`{ { name = "path", ... } }`). The list form is recommended:
+    Lua tables with string keys do not preserve insertion order,
+    but the list form does, and constrained decoding engines
+    can produce malformed tool calls when properties appear in
+    unexpected orders. Both forms are converted to an ordered
+    map at registration time.
     A property can also carry keys the model never sees:
     - `alias` (`string|string[]`) Other names the model may send for this property, with the real name winning when both arrive.
     - `hint` (`string`) Appended to the error when this required property is missing or its enum value does not match.

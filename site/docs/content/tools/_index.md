@@ -22,11 +22,11 @@ Commands run in the session's working directory (see Environment) by default.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need. |
-| `command` | string | yes |  | The bash command to execute |
-| `description` | string | no |  | What the command does in 3-5 words, not the command itself |
-| `timeout` | integer | no | 120 | Timeout in seconds |
 | `workdir` | string | no | cwd | Working directory |
+| `timeout` | integer | no | 120 | Timeout in seconds |
+| `command` | string | yes |  | The bash command to execute |
+| `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need. |
+| `description` | string | no |  | What the command does in 3-5 words, not the command itself |
 
 ### `list` {#list}
 
@@ -46,9 +46,9 @@ Read a file. Returns contents with line numbers (1-indexed).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
 | `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end. |
 | `path` | string | yes | Absolute path to the file |
+| `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
 
 ### `write` {#write}
 
@@ -59,8 +59,8 @@ Write content to a file, replacing existing content.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `append` | boolean | no | Add content to the end of the file instead of replacing it |
-| `content` | string | yes | The complete file content to write |
 | `path` | string | yes | Absolute path to the file |
+| `content` | string | yes | The complete file content to write |
 
 ### `edit` {#edit}
 
@@ -70,10 +70,10 @@ Replace an exact string match in a file.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `new_string` | string | yes |  | Replacement string |
-| `old_string` | string | yes |  | Exact string to find (must match uniquely unless replace_all is true) |
-| `path` | string | yes |  | Absolute path to the file |
 | `replace_all` | boolean | no | false | Replace all occurrences |
+| `path` | string | yes |  | Absolute path to the file |
+| `old_string` | string | yes |  | Exact string to find (must match uniquely unless replace_all is true) |
+| `new_string` | string | yes |  | Replacement string |
 
 ### `multiedit` {#multiedit}
 
@@ -95,11 +95,11 @@ Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `end` | integer | yes | Last line, inclusive |
-| `expect` | string | yes | Current text of line `start`, indentation optional |
-| `new_string` | string | yes | Replacement text |
 | `path` | string | yes | Absolute path to the file |
+| `end` | integer | yes | Last line, inclusive |
 | `start` | integer | yes | First line (1-indexed) |
+| `new_string` | string | yes | Replacement text |
+| `expect` | string | yes | Current text of line `start`, indentation optional |
 
 ### `insert_lines` <span class="badge badge-optin">opt-in</span> {#insert_lines}
 
@@ -109,9 +109,9 @@ Insert `new_string` after line `line`, or at the top with 0. Only include new li
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
+| `path` | string | yes | Absolute path to the file |
 | `line` | integer | yes | Line number to insert after (1-indexed). Use 0 to insert at the top. |
 | `new_string` | string | yes | Text to insert |
-| `path` | string | yes | Absolute path to the file |
 
 ### `glob` {#glob}
 
@@ -121,8 +121,8 @@ Find files by glob pattern.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Glob pattern (e.g. **/*.rs, src/**/*.ts) |
+| `path` | string | no | cwd | Directory to search in |
 
 ### `grep` {#grep}
 
@@ -132,14 +132,14 @@ Search file contents using regex.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `context_after` | integer | no |  | Context lines after match |
-| `context_before` | integer | no |  | Context lines before match |
-| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
-| `exclude` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
 | `include` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
-| `limit` | integer | no |  | Max match groups to return |
 | `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Regex pattern |
+| `exclude` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
+| `context_after` | integer | no |  | Context lines after match |
+| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
+| `limit` | integer | no |  | Max match groups to return |
+| `context_before` | integer | no |  | Context lines before match |
 
 ### `index` {#index}
 
@@ -181,8 +181,8 @@ Execute Python in a sandbox where every tool is an async function.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `code` | string | yes |  | Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`. |
 | `timeout` | integer | no | 30 | Script execution timeout in seconds |
+| `code` | string | yes |  | Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`. |
 
 ### `question` {#question}
 
@@ -208,14 +208,14 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `background` | boolean | no | Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle. |
 | `description` | string | yes | Short description (3-5 words). Ignored on resume. |
-| `model_tier` | string | no | Model tier (optional, omit to use current model, capped at current tier):<br>- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.<br>- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.<br>- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits. |
-| `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent, or new instructions on resume. |
 | `resume` | string | no | Failed, interrupted or lost task id. Reuses the original input and tool results. |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
 | `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+| `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
+| `model_tier` | string | no | Model tier (optional, omit to use current model, capped at current tier):<br>- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.<br>- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.<br>- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits. |
+| `background` | boolean | no | Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle. |
 
 ### `task_stop` {#task_stop}
 
@@ -237,8 +237,8 @@ The call needs both id and message. Set interrupt only when it must act now: it 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
-| `interrupt` | boolean | no | Cut the current step short |
 | `message` | string | yes | What the subagent should know or do |
+| `interrupt` | boolean | no | Cut the current step short |
 
 ### `todo_write` {#todo_write}
 
@@ -258,11 +258,11 @@ Persistent, project-scoped scratchpad for learnings, patterns, decisions, and go
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write` using `force = true`.<br>- `delete`: `path`. |
-| `content` | string | no | Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter. |
-| `force` | boolean | no | Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
 | `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
+| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write` using `force = true`.<br>- `delete`: `path`. |
+| `force` | boolean | no | Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites. |
+| `content` | string | no | Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter. |
 
 ### `skill` {#skill}
 
@@ -284,9 +284,9 @@ Fetch a URL and return its contents.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `format` | string | no |  | Output format: markdown (default), text, or html |
-| `timeout` | integer | no | 30, max 120 | Timeout in seconds |
 | `url` | string | yes |  | URL to fetch (http:// or https://) |
+| `timeout` | integer | no | 30, max 120 | Timeout in seconds |
+| `format` | string | no |  | Output format: markdown (default), text, or html |
 
 ### `websearch` {#websearch}
 
