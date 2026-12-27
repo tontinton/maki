@@ -29,8 +29,8 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      pattern = { type = "string", description = "Glob pattern (e.g. **/*.rs, src/**/*.ts)", required = true },
-      path = { type = "string", description = "Directory to search in (default: cwd)" },
+      { name = "pattern", type = "string", description = "Glob pattern (e.g. **/*.rs, src/**/*.ts)", required = true },
+      { name = "path", type = "string", description = "Directory to search in (default: cwd)" },
     },
   },
 

@@ -241,21 +241,27 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      pattern = { type = "string", description = "Regex pattern", required = true },
-      path = { type = "string", description = "Directory to search in (default: cwd)" },
-      include = {
+      { name = "pattern", type = "string", description = "Regex pattern", required = true },
+      { name = "path", type = "string", description = "Directory to search in (default: cwd)" },
+      {
+        name = "include",
         type = "string",
         description = "File glob filter (e.g. *.c, or !**/tests/** to leave files out)",
         alias = "glob",
       },
-      exclude = {
+      {
+        name = "exclude",
         type = "string",
         description = "Regex; skip matching lines that also match it (e.g. ^\\s*//)",
       },
-      context_before = { type = "integer", description = "Context lines before match" },
-      context_after = { type = "integer", description = "Context lines after match" },
-      limit = { type = "integer", description = "Max match groups to return" },
-      count = { type = "boolean", description = "Return how many lines match in each file instead of the lines" },
+      { name = "context_before", type = "integer", description = "Context lines before match" },
+      { name = "context_after", type = "integer", description = "Context lines after match" },
+      { name = "limit", type = "integer", description = "Max match groups to return" },
+      {
+        name = "count",
+        type = "boolean",
+        description = "Return how many lines match in each file instead of the lines",
+      },
     },
   },
 

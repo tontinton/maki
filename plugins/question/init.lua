@@ -40,7 +40,8 @@ maki.api.register_tool({
     type = "object",
     required = { "questions" },
     properties = {
-      questions = {
+      {
+        name = "questions",
         type = "array",
         description = "List of questions to ask the user",
         accept_single = true,
@@ -48,21 +49,23 @@ maki.api.register_tool({
           type = "object",
           required = { "question" },
           properties = {
-            question = { type = "string", description = "The question text" },
-            header = { type = "string", description = "Short tab header for the question" },
-            options = {
+            { name = "question", type = "string", description = "The question text" },
+            { name = "header", type = "string", description = "Short tab header for the question" },
+            {
+              name = "options",
               type = "array",
               description = "List of predefined options",
               items = {
                 type = "object",
                 required = { "label" },
                 properties = {
-                  label = { type = "string", description = "Option label" },
-                  description = { type = "string", description = "Option description" },
+                  { name = "label", type = "string", description = "Option label" },
+                  { name = "description", type = "string", description = "Option description" },
                 },
               },
             },
-            multiSelect = {
+            {
+              name = "multiSelect",
               type = "boolean",
               description = "Whether multiple options can be selected",
               alias = "multiple",
