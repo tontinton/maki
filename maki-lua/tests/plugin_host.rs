@@ -4930,6 +4930,26 @@ fn a_taken_key_stops_showing_on_its_command() {
     assert_eq!(reader.key_of_command("/hello"), None);
 }
 
+#[test]
+fn keymap_set_with_a_command_runs_it_and_shows_its_key() {
+    let mut host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source("cmd_key", r#"
+        maki.api.register_command({ name = "/hello", handler = function(opts) maki.ui.flash(opts.args) end })
+        maki.keymap.set({ "n", "i" }, "<C-x>", "/hello", { desc = "hello" })
+        "#).unwrap();
+    let reader = host.keymap_reader();
+    assert_eq!(reader.key_of_command("/hello"), Some(maki_lua::Key::parse("<C-x>").unwrap()));
+    let handle = host.event_handle();
+    assert!(reader.dispatch(maki_lua::Key::parse("<C-x>").unwrap(), InputMode::Normal, None, |t| handle.run_keybind_callback(t)));
+    let mut rx = host.take_ui_action_rx().unwrap();
+    let UiAction::Flash(flash) = wait_next(&mut rx, Duration::from_secs(5)).expect("key did not run command") else { panic!("key ran nothing") };
+    assert_eq!(flash, "");
+    // live: a newer binding for the key takes the hint
+    host.load_source("rebind", r#"maki.keymap.set({ "n", "i" }, "<C-x>", "/other", {})"#).unwrap();
+    assert_eq!(reader.key_of_command("/hello"), None);
+    assert_eq!(reader.key_of_command("/other"), Some(maki_lua::Key::parse("<C-x>").unwrap()));
+}
+
 /// A command that unbinds its own key has no key left to show.
 #[test]
 fn a_deleted_command_key_shows_nothing() {

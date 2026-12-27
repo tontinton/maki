@@ -4309,7 +4309,7 @@ bar shows a summary, so a typo shows up at startup.
 maki.keymap.set({mode}, {lhs}, {rhs}, {opts?})
 ```
 
-Bind a key to a Lua function, like `vim.keymap.set`.
+Bind a key to a Lua function, like `vim.keymap.set`. `{rhs}` may also be a command name string, e.g. `"/sessions"` (leading slash optional). It runs that command with no arguments, resolved when the key is pressed, and marks the binding as the command's key, so the command palette shows the key live. A newer binding for the same key takes the hint.
 
 The binding fires only in the [modes](/docs/lua-api/#modes) you list. A
 key bound in `"i"` no longer types, so bind keys like `<Tab>` or `<C-x>`

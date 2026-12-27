@@ -535,6 +535,6 @@ maki.api.create_autocmd({ "TaskStatusChanged", "SessionFocusChanged", "SessionRe
 maki.api.register_command({
   name = "/tasks",
   description = "Browse and search tasks",
-  key = "<C-x>",
   handler = open,
 })
+maki.keymap.set({ "n", "i" }, "<C-x>", "/tasks", { desc = "Open tasks" })

@@ -7,7 +7,6 @@ local Window = require("thinking_window")
 maki.api.register_command({
   name = "/thinking",
   description = "Extended thinking: pick an effort level, or set one directly",
-  key = "<M-t>",
   nargs = "?",
   handler = function(opts)
     if opts.args == "" then
@@ -17,6 +16,7 @@ maki.api.register_command({
     end
   end,
 })
+maki.keymap.set({ "n", "i" }, "<M-t>", "/thinking", { desc = "Thinking effort" })
 
 maki.keymap.set({ "n", "i" }, "<M-,>", function()
   Window.step(-1)

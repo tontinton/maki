@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::api::action::ActionInfo;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
+use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::pair::{Pair, pair};
 use crate::key::Key;
 use crate::plugin_permissions::{PluginPermissions, PluginReach, require};
@@ -817,7 +818,7 @@ fn parse_buffer(opts: Option<&Table>) -> LuaResult<Scope> {
 ///
 /// @param mode string|string[] `"n"`, `"i"`, or a list of them.
 /// @param lhs string Key in Vim notation, e.g. `"<C-t>"`, `"a"`, or `"<Paste>"` for bracketed paste.
-/// @param rhs function Called with an event table `ev`. The return value is ignored. `ev` has:
+/// @param rhs function|string Called with an event table `ev`. A string naming a slash command (e.g. "/sessions", leading slash optional) runs that command with no arguments, resolved when the key is pressed, and marks the binding as that command key, so the command palette shows {lhs} for it and a newer binding for the same key takes the hint too.
 ///   `key` (string) the key, in canonical notation.
 ///   `input` (table?) the chat input at the press, as `maki.ui.input` returns it. Pass its `version` and `session_id` to `maki.ui.input_edit`. Only with `session_read`, else nil.
 ///   `text` (string?) `<Paste>` only: the pasted text, with `\n` line endings. maki does not insert it. It is cleaned the way `maki.ui.input_edit` cleans text, so `#ev.text` is what inserting it adds. Only with `session_read`, else nil.
@@ -858,12 +859,22 @@ fn set(
     #[ctx] grants: PluginPermissions,
     mode: Value,
     lhs: String,
-    rhs: mlua::Function,
+    rhs: Value,
     opts: Option<Table>,
 ) -> LuaResult<()> {
     let modes = parse_modes(mode)?;
     let key = accept_key(&lhs)?;
     let buffer = parse_buffer(opts.as_ref())?;
+    let (rhs, command) = match rhs {
+        Value::Function(f) => (f, None),
+        Value::String(s) => {
+            let mut name = s.to_string_lossy().to_owned();
+            if !name.starts_with('/') { name.insert(0, '/'); }
+            let command = Arc::from(name.as_str());
+            (command_callback(lua, Arc::clone(&command))?, Some(command))
+        }
+        _ => return Err(mlua::Error::runtime("keymap.set: rhs must be a function or a command name")),
+    };
     let opts = SetOpts {
         desc: opts
             .as_ref()
@@ -874,9 +885,30 @@ fn set(
             .and_then(|o| o.opt_bool("unique"))
             .unwrap_or(false),
         buffer,
-        command: None,
+        command,
     };
     bind(lua, &plugin, grants, key, &modes, opts, rhs)
+}
+
+/// Runs {command} with no arguments, looking it up when the key is pressed.
+fn command_callback(lua: &Lua, command: Arc<str>) -> LuaResult<mlua::Function> {
+    lua.create_async_function(move |lua, ()| {
+        let command = command.clone();
+        async move {
+            let func = lua.app_data_ref::<CommandHandlerMap>().and_then(|m| {
+                m.values().find_map(|cmds| cmds.get(&command)).and_then(|e| lua.registry_value::<mlua::Function>(&e.handler).ok())
+            });
+            match func {
+                Some(func) => {
+                    let opts = lua.create_table()?;
+                    opts.set("args", "")?;
+                    opts.set("fargs", lua.create_sequence_from(Vec::<String>::new())?)?;
+                    func.call_async::<()>(opts).await
+                }
+                None => Ok(()),
+            }
+        }
+    })
 }
 
 /// Stores the binding and republishes the snapshot every reader sees, which is
