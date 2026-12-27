@@ -69,6 +69,8 @@ Output, exit codes and SDK messages are the same as a local run. See [Headless M
 
 The host runs the session on its own config. The prompt, `--image`, `-m`, `--yolo`, `--permission-mode`, `--background-timeout` and the session flags `-c`, `-r`, `--session-id` and `--fork-session` go with the run. `-c` picks the newest session the host keeps for the folder.
 
+A session you resume there goes on with the model, thinking level and fast mode it had, unless you pass `-m`. If the host can no longer use its model, the session goes on with the default model of the host, and stderr says so. A run on this machine is different: it [starts on your current model](/docs/headless/#sessions).
+
 Flags that only shape this machine's stack are refused before the run starts: `--system-prompt`, `--append-system-prompt`, `--max-turns`, `--max-budget-usd`, `--allowed-tools`, `--disallowed-tools`, `--no-commands`, `--trust` and `--no-plugins`. Put those settings in the host's config instead.
 
 ### When the link drops
@@ -105,6 +107,8 @@ maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
 `--remote` without `-p` opens the TUI on a session of the host. It takes the [targets](#run-headless-on-a-host) of a headless run, `-c`, `-r`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
 
 Quitting leaves the session as it is, and a run goes on. Maki then prints the command that opens the session again, and any prompt that never got there. The draft in the input comes back with the session.
+
+`-c` and `-r` open a session with the model, thinking level, fast mode, mode and plan file it had. `-m` picks another model. If the host can no longer use the model, the chat says so and the session goes on with the default model of the host. `--yolo` never comes back by itself, so pass it again.
 
 A second terminal can open the same session. A permission prompt or a question shows in both until one of them answers. A folder the host has no trust decision for asks about that first. The trust question takes no key until you have stopped typing for half a second, so the end of a sentence never answers it.
 

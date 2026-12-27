@@ -112,6 +112,7 @@ Moves are on by default. `maki --background-timeout 0 acp` turns them off, and o
 A v2 client also gets:
 
 - **Queued prompts.** A prompt sent while the session is busy is queued and answered at once with its `messageId`. If it comes from the same client in the same mode, it joins the running prompt after the current turn. Otherwise it waits its turn. A retry with the same `idempotencyKey` gets the same answer, and `$/cancel_request` takes a waiting prompt off the queue.
+- **Settings of a loaded session.** `session/load`, `session/resume` and `session/fork` go on with the model, thinking level, fast mode, mode and plan file the session had. The answer names the model and the mode, so the controls of the editor show them. A model that cannot be used any more gives way to the default one.
 - **Resume and fork.** `session/resume` sends the current state of a session. With `replayFrom` it replays the session from the start, and a Maki client can instead replay from the `seq` it last saw. `session/fork` copies a session up to the cursor the client names, or up to its latest point when it names none. A fork never splits a tool call from its result, so a cursor between the two is refused, and a fork without one leaves out a call still waiting for its result.
 - **Finer cancel.** `tool_call/cancel` and `terminal/cancel` stop one call, and `session/cancel` on a subagent's session stops that subagent.
 - **Session state.** The editor sees when a session runs and when it is idle, with the `stopReason` and token usage of each turn.

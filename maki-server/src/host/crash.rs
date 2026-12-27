@@ -13,9 +13,8 @@
 //! - Its spend by model is one the session really had, no older than that, and
 //!   adds up to its bill.
 //! - Every output, subagent transcript and title is what the host told.
-//! - The title and the folder a client set are ones the session had at one time,
-//!   no older than the last flush, and in a tab so are its draft and its plan
-//!   file.
+//! - The title, the folder and the plan file a client set are ones the session had
+//!   at one time, no older than the last flush, and in a tab so is its draft.
 //! - None of that is missing that was flushed, unless a compaction or a rewind
 //!   since then left nothing that reaches it: no call of the transcript, no work
 //!   still going on, and for a rewind no task beside the chat. A nested task is
@@ -358,23 +357,23 @@ impl Settings {
         let title = view.title.clone().filter(|title| is_set_title(title));
         let cwd = view.cwd.as_ref();
         let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+        let plan = view.plan_file.as_ref();
         let settings = Self {
             title: title.or(self.title),
             cwd: cwd.unwrap_or(self.cwd),
+            plan: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
+            shown: plan.is_some_and(|plan| plan.shown),
             ..self
         };
         if keep == Keep::Headless {
             return settings;
         }
-        let plan = view.plan_file.as_ref();
         Self {
             draft: Some(view.draft.clone()).filter(|draft| !draft.is_empty()),
             writers: view.draft_writers.as_ref().map(|writers| match writers {
                 DraftWriters::Agent => StoredWriters::Agent,
                 _ => StoredWriters::Unknown,
             }),
-            plan: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
-            shown: plan.is_some_and(|plan| plan.shown),
             ..settings
         }
     }

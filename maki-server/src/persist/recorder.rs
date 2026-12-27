@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -590,12 +590,20 @@ impl Recorder {
         (recorder, unpriced)
     }
 
-    /// What a tab's fold has to start from, since the recorder stores its draft
-    /// and its plan file as the fold has them.
-    pub fn told_at_open(&self) -> Vec<SessionEvent> {
-        self.with(|record| match record.keep {
-            Keep::Tab => told_of(&record.session.meta),
-            Keep::Headless => Vec::new(),
+    /// What the fold has to start from, since the recorder stores the draft of a tab
+    /// and any plan file as the fold has them. A session that opens in `mode` on
+    /// another plan file has left the stored one.
+    pub fn told_at_open(&self, mode: &Mode) -> Vec<SessionEvent> {
+        self.with(|record| {
+            let meta = &record.session.meta;
+            let is_left = |plan: &String| {
+                matches!(mode, Mode::Plan { path: Some(named) } if named.as_path() != Path::new(plan))
+            };
+            match record.keep {
+                Keep::Tab => told_of(meta),
+                Keep::Headless if meta.plan_path.as_ref().is_some_and(is_left) => Vec::new(),
+                Keep::Headless => plan_of(meta).into_iter().collect(),
+            }
         })
         .unwrap_or_default()
     }
@@ -1205,7 +1213,10 @@ impl Record {
                     is_thinking_picked: self.is_thinking_picked,
                 })
             }
-            Keep::Headless => self.ran.take(),
+            Keep::Headless => {
+                store_plan(&mut meta, told.plan_file.as_ref());
+                self.ran.take()
+            }
         };
         if let Some(ran) = ran {
             let config = &ran.config;
@@ -1546,12 +1557,15 @@ fn told_of(meta: &SessionMeta) -> Vec<SessionEvent> {
             StoredWriters::Unknown => DraftWriters::Unvouched,
         }),
     });
-    let plan = meta.plan_path.clone().map(|path| SessionEvent::PlanFile {
-        path: Some(path.into()),
+    draft.into_iter().chain(plan_of(meta)).collect()
+}
+
+fn plan_of(meta: &SessionMeta) -> Option<SessionEvent> {
+    Some(SessionEvent::PlanFile {
+        path: Some(meta.plan_path.clone()?.into()),
         shown: meta.plan_written,
         content: None,
-    });
-    draft.into_iter().chain(plan).collect()
+    })
 }
 
 /// What a resume takes from the config a prompt ran under.
@@ -1895,7 +1909,7 @@ mod tests {
                 .collect(),
         });
         rig.configure(config(MODEL, Mode::Build));
-        for event in rig.recorder.told_at_open() {
+        for event in rig.recorder.told_at_open(&Mode::Build) {
             rig.publish(event);
         }
         rig.recorder.opened(&rig.view);
@@ -3262,11 +3276,6 @@ mod tests {
         rig.recorder.set_title(OBSERVATION.into());
         rig.recorder.set_cwd(OTHER_CWD.into());
         rig.draft(OBSERVATION, None);
-        rig.publish(SessionEvent::PlanFile {
-            path: None,
-            shown: false,
-            content: None,
-        });
         rig.recorder.checkpoint(&rig.view, false);
 
         let stored = rig.stored().await;
@@ -3352,11 +3361,31 @@ mod tests {
         assert_eq!((meta.plan_path, meta.plan_written), (None, false));
     }
 
-    /// The mode says it alone, and a build keeps the plan it was given.
+    /// It tells the plan file as it opens, so one that is taken back stays away.
     #[tokio::test(start_paused = true)]
-    async fn a_tab_stores_the_plan_file_its_mode_names() {
-        let mut rig = rig(Keep::Tab);
+    async fn a_headless_host_forgets_a_plan_file_taken_back() {
+        let mut rig = reopened(Keep::Headless, stored_as_a_tab());
+        assert_eq!(rig.view.plan_file.as_ref().unwrap().path, Path::new(PLAN));
+        rig.prompt(OTHER_TASK);
+        rig.answered();
+        rig.publish(SessionEvent::PlanFile {
+            path: None,
+            shown: false,
+            content: None,
+        });
+        rig.recorder.checkpoint(&rig.view, false);
+        let meta = rig.stored().await.meta;
+        assert_eq!((meta.plan_path, meta.plan_written), (None, false));
+    }
+
+    /// The mode says it alone, and a build keeps the plan it was given.
+    #[test_case(Keep::Tab ; "of_a_tab")]
+    #[test_case(Keep::Headless ; "of_a_headless_host")]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stores_the_plan_file_its_mode_names(keep: Keep) {
+        let mut rig = rig(keep);
         rig.prompt(PROMPT);
+        rig.answered();
         rig.configure(config(MODEL, plan()));
         rig.recorder.checkpoint(&rig.view, false);
         assert_eq!(rig.stored().await.meta.plan_path.as_deref(), Some(PLAN));

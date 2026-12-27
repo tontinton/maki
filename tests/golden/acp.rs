@@ -41,11 +41,11 @@ const OPTIONS_FIELD: &str = "options";
 const MODEL_SPECS_PLACEHOLDER: &str = "[MODEL_SPECS]";
 const NOTES_FAILED: &str = "cannot access notes.txt";
 
-fn request(id: u64, method: &str, params: Value) -> Value {
+pub fn request(id: u64, method: &str, params: Value) -> Value {
     json!({"jsonrpc": JSONRPC, "id": id, "method": method, "params": params})
 }
 
-fn prompt(id: u64, session_id: &Value, text: &str) -> Value {
+pub fn prompt(id: u64, session_id: &Value, text: &str) -> Value {
     request(
         id,
         "session/prompt",
@@ -55,7 +55,7 @@ fn prompt(id: u64, session_id: &Value, text: &str) -> Value {
 
 /// A client that can neither read nor write files nor run a terminal, so
 /// every tool runs inside maki.
-fn spawn(sandbox: &Sandbox, provider: &ScriptedProvider) -> Peer {
+pub fn spawn(sandbox: &Sandbox, provider: &ScriptedProvider) -> Peer {
     let mut command = sandbox.command(provider);
     command.args(ACP_ARGS);
     let mut acp = Peer::spawn_filtered(command, without_model_discovery);
@@ -76,7 +76,7 @@ fn spawn(sandbox: &Sandbox, provider: &ScriptedProvider) -> Peer {
 
 /// A response to our request, not a request of the agent's own that happens
 /// to carry the same id.
-fn answers(id: u64) -> impl Fn(&Value) -> bool {
+pub fn answers(id: u64) -> impl Fn(&Value) -> bool {
     move |message| message["id"] == id && message.get("method").is_none()
 }
 

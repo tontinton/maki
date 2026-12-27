@@ -118,6 +118,8 @@ pub(super) struct Opening {
     /// until somebody picks one. `None` for an attached session, whose frontend
     /// settles it.
     pub(super) configured: Option<SessionDefaults>,
+    /// What the user has to hear about how the session opened.
+    pub(super) notice: Option<String>,
     pub(super) is_thinking_picked: bool,
     /// Read once at open, like the TUI does at launch.
     pub(super) commands: SessionCommands,
@@ -282,6 +284,9 @@ pub(super) struct Driver {
     pricing: Option<Pricing>,
     defaults: SessionDefaults,
     /// See [`Opening::configured`].
+    /// See [`Opening::notice`]. The first client with a user gets it, since no catch-up
+    /// tells of one.
+    notice: Option<String>,
     configured: Option<SessionDefaults>,
     is_thinking_picked: bool,
     /// The subscriptions of the frontend in this process, whose user
@@ -429,6 +434,7 @@ impl Driver {
             mode,
             defaults,
             configured,
+            notice,
             is_thinking_picked,
             commands,
             mcp,
@@ -459,6 +465,7 @@ impl Driver {
             .map(|name| ToolInfo { name: name.clone() })
             .collect();
         log.publish(None, None, SessionEvent::Tools { tools });
+        let told_at_open = recorder.told_at_open(&mode);
         let config = SessionConfig {
             model,
             mode,
@@ -491,7 +498,7 @@ impl Driver {
         if let Some(title) = title {
             log.publish(None, None, SessionEvent::Title { title });
         }
-        for event in recorder.told_at_open() {
+        for event in told_at_open {
             log.publish(None, None, event);
         }
         let (settled, pricing) = match carried {
@@ -544,6 +551,7 @@ impl Driver {
             defaults,
             plan: PlanText::new(configured.is_some()),
             configured,
+            notice,
             is_thinking_picked,
             frontend: Vec::new(),
             commands,
@@ -1712,10 +1720,15 @@ impl Driver {
         while let Ok(gone) = self.gone.try_recv() {
             self.log.gone(&gone);
         }
+        // One that answers none, like the daemon as it looks at a session, has no user.
+        let has_user = subscriber.asks != AskKinds::default();
         let subscription = self.log.attach(subscriber, resume, rebind);
         self.registration
             .subscribed(&self.session, &subscription.id);
         self.follow_attendance(&subscription.id);
+        if let Some(text) = self.notice.take_if(|_| has_user) {
+            self.log.publish(None, None, SessionEvent::Notice { text });
+        }
         subscription
     }
 

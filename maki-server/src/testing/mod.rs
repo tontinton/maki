@@ -111,6 +111,15 @@ impl ScriptedStack {
             ask_trust: None,
         }
     }
+
+    /// Its policy refuses `model`, and no other.
+    pub fn refusing(self, model: &str) -> Self {
+        let policy = ModelPolicy::new(&[], &[model.into()]).expect(INVALID_POLICY);
+        Self {
+            model_policy: Arc::new(policy),
+            ..self
+        }
+    }
 }
 
 #[async_trait]

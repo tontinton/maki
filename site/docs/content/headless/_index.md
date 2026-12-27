@@ -77,6 +77,8 @@ failures, so check stderr before a script resumes with `-c`.
 A thinking level picked with `/thinking` stays with its session, so a resume with
 `--print`, the SDK or ACP uses it too. No flag overrides it.
 
+The model does not come along: `-p` and the SDK resume a session on your current model, or on the one `-m` names. With `--remote` it [keeps its own](/docs/remote/#what-reaches-the-host).
+
 `--session-id <ID>` picks the id up front. It fails if a session already exists
 under that id. To build on a session that exists:
 

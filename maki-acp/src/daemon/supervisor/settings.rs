@@ -1,5 +1,6 @@
 //! What each session runs with, kept so that the worker that takes it over
-//! starts it the same. A host reads none of it back from storage at a `Resume`.
+//! starts it the same. A host reads some of it back from storage at a `Resume`, but
+//! only as the last run had it, and never `yolo`.
 
 use maki_protocol::{
     ApiError, Command, CommandKey, ConfigChange, OpenSession, RejectCode, SessionApi, SessionId,
@@ -61,7 +62,8 @@ impl Inner {
 }
 
 /// Opens what `request` makes of `config`. The worker may have read a config that
-/// has the model no more, and a session on another one beats none at all.
+/// has the model no more, and a session on another one beats none at all. A `Resume`
+/// then tries the model of the last run, and tells the user if that is gone too.
 pub(super) async fn open(
     worker: &Worker,
     config: &StartConfig,

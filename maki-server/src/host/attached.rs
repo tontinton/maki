@@ -265,6 +265,7 @@ impl AttachingHost {
             mode,
             defaults,
             configured: None,
+            notice: None,
             is_thinking_picked: false,
             commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
             mcp: stack.mcp.clone(),

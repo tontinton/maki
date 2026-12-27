@@ -880,6 +880,14 @@ starts before its config lands runs with the wrong one.
   earlier tool inputs resolve against.
 - A `Resume` of a session live in the host returns it as it runs and ignores the rest
   (decision 6).
+- **A `Resume` or `Fork` goes on as the stored session was** with each value its
+  `StartConfig` leaves out: the model, fast, the mode and the plan file. The thinking
+  level has a rule of its own below. `yolo` never comes back, since whoever opens a
+  session has to say anew that nobody is asked. A stored model that is gone gives way to
+  the one the host gives a new session, and a `Notice` tells the first subscriber that
+  answers asks, since no catch-up tells of one. A model the `StartConfig` names is
+  refused all the same. `-p` and the SDK on a host of their own process name the model and
+  fast of their startup, as they always resumed on those. `-p` names build mode too.
 - `Mode::Plan { path: None }` asks the host for a fresh plan file. A client never names a
   host path it cannot know. What the host reports always names the file.
 - **The thinking level follows the host's config** until somebody names one: the level

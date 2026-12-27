@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use super::{add, since};
-use crate::bootstrap::Bootstrap;
+use crate::bootstrap::{Bootstrap, Stack, report_warnings};
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::resume::{self, Opened};
@@ -120,11 +120,15 @@ pub struct HeadlessSession {
 
 impl HeadlessSession {
     /// Opens the session the run's flags name on the run's host. A remote
-    /// one starts with `-m` and `--yolo`, which a local one gets from the
-    /// startup stack.
+    /// one starts with `-m` and `--yolo`, and one it resumes else goes on
+    /// with its own settings. A local run always starts on the model of its
+    /// startup stack, also in a session that ran on another.
     pub async fn start(run: &Headless<'_>, mut frontend: Frontend) -> Result<Self> {
         let (host, remote_stop) = match &run.host {
             Host::Local(boot) => {
+                let Stack { model, config, .. } = &boot.stack;
+                frontend.config.model = Some(model.spec());
+                frontend.config.fast = Some(config.session_defaults.fast);
                 let host = local_host(boot, frontend.unattended_asks, run.stop.clone());
                 (host, None)
             }
@@ -408,6 +412,12 @@ impl Feed {
     /// Cancel safe: state changes only once an event arrived.
     async fn next(&mut self) -> Option<Sequenced> {
         let event = self.events.next().await?;
+        if let SessionEvent::Notice { text } = &event.event
+            && self.view.root.runs.is_empty()
+        {
+            // How the session opened, like on another model than it ran on.
+            report_warnings([text.clone()]);
+        }
         self.fold(&event);
         Some(event)
     }

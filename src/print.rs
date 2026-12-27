@@ -13,7 +13,7 @@ use color_eyre::eyre::{Context, eyre};
 use maki_agent::CancelToken;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
-    Ask, AskAnswer, AskId, Attendance, ClientKind, Command, DoneReason, Encoder, Image,
+    Ask, AskAnswer, AskId, Attendance, ClientKind, Command, DoneReason, Encoder, Image, Mode,
     PermissionAnswer, PromptInput, SessionEvent, SessionId, SessionTotals, SessionView,
     StartConfig,
 };
@@ -123,7 +123,11 @@ pub async fn run(run: &Headless<'_>) -> Result<bool> {
             true => Attendance::Interactive,
             false => Attendance::Unattended,
         },
-        config: StartConfig::default(),
+        // It sends its one prompt in build mode, whatever mode the session was in.
+        config: StartConfig {
+            mode: Some(Mode::Build),
+            ..StartConfig::default()
+        },
         // Nothing can attach to this process to answer one later.
         unattended_asks: Some(UnattendedAsks::DenyAfter(Duration::ZERO)),
     };

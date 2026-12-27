@@ -19,6 +19,7 @@ mod rules;
 mod shell;
 #[cfg(test)]
 mod steers;
+mod stored;
 mod ui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -786,7 +787,7 @@ struct Start {
     model_policy: Arc<ModelPolicy>,
     model: Option<Model>,
     thinking: Option<StoredThinking>,
-    mode: Mode,
+    mode: Option<Mode>,
     fast: Option<bool>,
     yolo: Option<bool>,
     plans: Arc<Plans>,
@@ -1007,16 +1008,16 @@ impl LocalHost {
             None => None,
         };
         let plans = Plans::new(self.params.storage.clone(), planned);
-        let mode = config.mode.unwrap_or(Mode::Build);
-        let path = match named_plan(&mode) {
+        let path = match config.mode.as_ref().and_then(named_plan) {
             Some(plan) => Some(plans.check(plan).await),
             None => None,
         };
+        let mode = config.mode.map(|mode| runnable_mode(mode, path));
         Ok(Start {
             model_policy,
             model,
             thinking,
-            mode: runnable_mode(mode, path)?,
+            mode: mode.transpose()?,
             fast: config.fast,
             yolo: config.yolo,
             plans,
@@ -1070,15 +1071,22 @@ impl LocalHost {
             })
             .await?;
         setup.model_policy = Arc::clone(&model_policy);
-        if let Some(model) = model {
-            setup.model = model;
+        let mut notice = None;
+        match (model, &stored) {
+            (Some(model), _) => setup.model = model,
+            (None, Some(stored)) => {
+                notice = stored::keep_model(&mut setup.model, stored, &model_policy).await;
+            }
+            (None, None) => {}
         }
         let configured = setup.defaults;
         setup.defaults.thinking =
             picked.or_else(|| setup.defaults.thinking_for(&setup.model.spec()));
-        if let Some(fast) = fast {
+        let meta = stored.as_ref().map(|stored| &stored.meta);
+        if let Some(fast) = fast.or_else(|| meta.map(|meta| meta.fast)) {
             setup.defaults.fast = fast;
         }
+        let mode = mode.unwrap_or_else(|| meta.map_or(Mode::Build, stored::mode));
         let mode = with_plan_file(mode, &self.params.storage)?;
         let start_mode = agent_mode(&mode)?;
         let project_answers = {
@@ -1147,6 +1155,7 @@ impl LocalHost {
             mode,
             defaults,
             configured: Some(configured),
+            notice,
             is_thinking_picked: picked.is_some(),
             commands,
             mcp,
@@ -3354,7 +3363,6 @@ maki.api.register_tool({
 
         let resumed = resume_id(&host, session).await;
         let mut subscription = attach(&host, &resumed, interactive()).await;
-        // A resume starts on the model of the host.
         switch(&host, &mut subscription, LEVELED).await;
         assert_eq!(run_on(&host, &mut subscription, &model, SECOND).await, LOW);
         host.close(resumed).await.unwrap();
@@ -4415,7 +4423,9 @@ maki.api.register_tool({
         let claim = SessionClaim::acquire(stored.id, &storage).unwrap();
         stored.save(&claim, &storage).unwrap();
         drop(claim);
-        let host = scripted_host(vec![Turn::Text(REPLY)], &state);
+        let provider = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
+        let stack = ScriptedStack::new(provider).refusing(CURATED_MODEL);
+        let host = LocalHost::new(HostParams::new(Arc::new(stack), storage));
 
         let session = resume(&host, &stored).await;
         let mut subscription = attach(&host, &session, interactive()).await;

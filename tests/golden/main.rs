@@ -13,5 +13,6 @@ mod print;
 mod remote;
 #[cfg(target_os = "linux")]
 mod remote_tui;
+mod resume;
 mod scripted_provider;
 mod sdk;
