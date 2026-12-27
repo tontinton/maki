@@ -23,6 +23,7 @@ use maki_protocol::{
     Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, ShellRun, ShellUpdate,
     Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiRequest,
 };
+use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tokio::time::Instant;
 
@@ -42,6 +43,8 @@ pub(super) struct EventLog {
     tail_bytes: usize,
     retained_events: usize,
     retained_bytes: usize,
+    /// See [`Self::opening`].
+    is_opening: bool,
     pub(super) view: SessionView,
     clients: Vec<Client>,
     /// Numbers each stream handed out, so the drop of a stream a rebind
@@ -97,6 +100,7 @@ impl EventLog {
             tail_bytes: 0,
             retained_events: settings.retained_events,
             retained_bytes: settings.retained_bytes,
+            is_opening: false,
             view: SessionView::default(),
             clients: Vec::new(),
             streams: 0,
@@ -105,6 +109,20 @@ impl EventLog {
             gone,
             updated_at: now_ms(),
         }
+    }
+
+    /// A log that only folds what it is told until [`Self::opened`]. No client can
+    /// resume from before that, so none ever reads those events again: each gets the
+    /// prefix. A long history would only push out the live events behind it.
+    pub(super) fn opening(settings: &HostSettings, gone: UnboundedSender<Gone>) -> Self {
+        Self {
+            is_opening: true,
+            ..Self::new(settings, gone)
+        }
+    }
+
+    pub(super) fn opened(&mut self) {
+        self.is_opening = false;
     }
 
     pub(super) fn updated_at(&self) -> u64 {
@@ -199,7 +217,10 @@ impl EventLog {
 
     /// Drops the oldest events past either budget.
     fn retain(&mut self, event: Arc<Sequenced>) {
-        let bytes = wire_bytes(&event);
+        if self.is_opening {
+            return;
+        }
+        let bytes = wire_bytes(&*event);
         self.tail.push_back(Logged { event, bytes });
         self.tail_bytes += bytes;
         while self.tail.len() > self.retained_events || self.tail_bytes > self.retained_bytes {
@@ -547,10 +568,10 @@ fn grace_end(grace: Duration) -> Option<Instant> {
 }
 
 /// Serialized length, counted without building the bytes.
-fn wire_bytes(event: &Sequenced) -> usize {
+pub(super) fn wire_bytes(told: &impl Serialize) -> usize {
     let mut counter = ByteCounter(0);
-    // Writing to a counter cannot fail, and every event serializes.
-    let _ = serde_json::to_writer(&mut counter, event);
+    // Writing to a counter cannot fail, and all that is told serializes.
+    let _ = serde_json::to_writer(&mut counter, told);
     counter.0
 }
 
@@ -1016,6 +1037,28 @@ mod tests {
 
         let expected: Vec<Seq> = (after + 1..=TITLES).map(Seq).collect();
         assert_eq!(catch_up(&mut subscription).await, expected);
+    }
+
+    /// What a session opens with is in the prefix alone, and the log starts behind it.
+    #[tokio::test]
+    async fn an_opening_takes_no_room_from_the_events_behind_it() {
+        let mut log = EventLog::opening(&settings(), unbounded_channel().0);
+        titled(&mut log, EVICTED);
+        log.opened();
+        titled(&mut log, RETAINED as u64);
+        let resume = |seq| ResumePoint {
+            epoch: log.epoch.clone(),
+            seq: Seq(seq),
+        };
+        let (from_the_opening, before) = (resume(EVICTED), resume(EVICTED - 1));
+
+        let mut kept = log.attach(subscriber(), Some(from_the_opening), None);
+        let mut whole = log.attach(subscriber(), Some(before), None);
+
+        let live: Vec<Seq> = (EVICTED + 1..=TITLES).map(Seq).collect();
+        assert_eq!(catch_up(&mut kept).await, live);
+        let prefix = catch_up(&mut whole).await;
+        assert!(prefix.iter().all(|seq| *seq > Seq(TITLES)), "{prefix:?}");
     }
 
     /// An output can be megabytes, so nobody gets a copy of their own: not the

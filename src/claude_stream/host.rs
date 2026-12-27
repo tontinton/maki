@@ -353,6 +353,8 @@ fn local_host(
         settings: HostSettings {
             unattended_asks: unattended_asks.unwrap_or(stack.config.unattended_asks),
             custom_commands: !launch.cli.no_commands,
+            // It prints what happens from here on.
+            earlier_bytes: 0,
             ..HostSettings::default()
         },
         ..HostParams::new(Arc::new(factory), launch.storage.clone())

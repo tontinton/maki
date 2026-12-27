@@ -29,6 +29,8 @@
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
 //!   a rewind cut, and one to nothing cuts them all, also those of a summary.
 //! - A tab's prompt is in the transcript or in the queue, once.
+//! - Who opens it is told each call of the transcript with the output the file has,
+//!   and each subagent with its chat, all of them over.
 //!
 //! Half the sessions wake. There a run nobody sent starts only for a result that
 //! came in this process, that nothing cut and nobody stopped, and that no run told
@@ -63,7 +65,7 @@ use maki_protocol::{
     CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters,
     ExcludedTools, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, RunCause,
     Sequenced, SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent,
-    SubscribeRequest, Subscriber, Subscription, ToolCallId, ToolStatus, UiSupport,
+    SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus, UiSupport,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
 use maki_providers::{
@@ -409,6 +411,8 @@ struct Past {
     owed: Vec<String>,
     /// Every subagent by its call or its session.
     tasks: HashMap<String, Told>,
+    /// Those of a process before, which a client only hears of as they ended.
+    earlier: HashSet<String>,
     /// What nothing reached at some compaction or rewind since the open, so the
     /// file may be without it.
     unreached: HashSet<String>,
@@ -1154,7 +1158,9 @@ impl World {
         for kept in stored.flat_map(|session| session.subagents()) {
             let mut told = self.view.subagents.values();
             let id = &kept.tool_use_id;
-            if !told.any(|told| told.origin.parent_tool_call.0 == *id) {
+            if !told.any(|told| told.origin.parent_tool_call.0 == *id)
+                || self.past.earlier.contains(id)
+            {
                 continue;
             }
             let has_moved = self
@@ -1437,7 +1443,9 @@ impl World {
             if let Some(kept) = kept {
                 let cost = self.view.children.get(&subagent.origin.child);
                 let cost = cost.and_then(|thread| thread.totals.cost);
-                let ended = subagent.ended.is_some();
+                // The end of one its process did not outlive has no time.
+                let ended = subagent.ended.as_ref();
+                let ended = ended.is_some_and(|ended| ended.ended_at.is_some());
                 ensure(
                     kept.name == subagent.name
                         && kept.cost == cost
@@ -1702,15 +1710,55 @@ impl World {
         };
         self.prompts.clear();
         self.look();
+        self.wrong = self.wrong.take().or(self.check_rows().err());
         // Nothing of the restore is written before something happens.
         self.past.opened = self.past.transcripts.len() - 1;
         self.past.answered.clear();
         self.past.forgotten.clear();
         self.past.unreached.clear();
+        self.past.earlier = tasks.keys().cloned().collect();
         self.past.tasks = tasks;
         self.past.marks.clear();
         self.was_blocked = false;
         queued
+    }
+
+    /// A client that just attached has all the file knows of the earlier turns.
+    fn check_rows(&self) -> Checked {
+        let Some(loaded) = &self.floor.session else {
+            return Ok(());
+        };
+        let check = |thread: &ThreadView, said: &[Message]| -> Checked {
+            for id in said.iter().flat_map(tool_use_ids) {
+                let told = thread.calls.get(&ToolCallId(id.clone()));
+                let told = told.map(|state| &state.call);
+                let is_over = told.is_some_and(|call| {
+                    let is_open = matches!(call.status, ToolStatus::Pending | ToolStatus::Running);
+                    call.output.is_some() && !is_open && !call.backgrounded
+                });
+                ensure(is_over || !loaded.tool_outputs().contains_key(&id), || {
+                    format!("the stored {id} was told as {told:?}")
+                })?;
+            }
+            Ok(())
+        };
+        check(&self.view.root, loaded.messages())?;
+        for kept in loaded.subagents() {
+            let id = &kept.tool_use_id;
+            let Some(chat) = loaded.subagent_messages().get(id) else {
+                continue;
+            };
+            let mut told = self.view.subagents.values();
+            let told = told.find(|told| told.origin.parent_tool_call.0 == *id);
+            let thread = told.filter(|told| told.ended.is_some());
+            let thread = thread.and_then(|told| self.view.children.get(&told.origin.child));
+            let thread = thread.ok_or_else(|| format!("{id} was told as {told:?}"))?;
+            ensure(thread.transcript.len() == chat.len(), || {
+                format!("the chat of {id} was told as {:?}", thread.transcript)
+            })?;
+            check(thread, chat)?;
+        }
+        Ok(())
     }
 
     /// Raises the floor to what the disk must have by now.

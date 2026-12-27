@@ -135,6 +135,10 @@ pub(super) struct Opening {
     /// folder. `None` for a session that stays in the folder it opened in.
     pub(super) usage_cwd: Option<Arc<ArcSwap<String>>>,
     pub(super) history: Vec<Message>,
+    /// What the turns in `history` did, see [`earlier::told`].
+    ///
+    /// [`earlier::told`]: super::earlier::told
+    pub(super) earlier: Vec<Projected>,
     pub(super) title: Option<String>,
     /// The window it runs with.
     pub(super) context_window: u32,
@@ -444,6 +448,7 @@ impl Driver {
             storage,
             usage_cwd,
             history,
+            earlier,
             title,
             context_window,
             context_cap,
@@ -458,7 +463,7 @@ impl Driver {
             writer,
         } = opening;
         let (gone_tx, gone) = unbounded_channel();
-        let mut log = EventLog::new(&settings, gone_tx);
+        let mut log = EventLog::opening(&settings, gone_tx);
         let tools = runtime
             .tool_names()
             .iter()
@@ -494,6 +499,9 @@ impl Driver {
                 messages,
             };
             log.publish(None, None, reset);
+        }
+        for Projected { origin, event } in earlier {
+            log.publish(origin, None, event);
         }
         if let Some(title) = title {
             log.publish(None, None, SessionEvent::Title { title });
@@ -596,6 +604,7 @@ impl Driver {
             driver.raise(ask, None, None, admitted);
         }
         driver.recorder.opened(&driver.log.view);
+        driver.log.opened();
         driver
     }
 

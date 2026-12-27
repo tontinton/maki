@@ -2191,3 +2191,46 @@ session is the wrong machine.
 - **On ACP v2** a maki client gets the events as `_sh.maki/shell`, `_sh.maki/quota`,
   `_sh.maki/permission_rules` and `_sh.maki/mcp`. `_sh.maki/shell` takes `hideFromModel` and
   `_sh.maki/reload` takes `force`. The other commands have no extension method.
+
+## 39. A stored session tells what its earlier turns did
+
+**Decision.** As a host opens a stored session it says what the turns before did, with the events
+of a live one: a `ToolCall` with its output for each call of the transcript, and for each subagent
+its `Subagent`, its chat as a `HistoryReset`, its calls and a `Usage` with what it cost. They come
+behind the transcript and ahead of the first client, the newest first, up to
+`HostSettings::earlier_bytes` on the wire (2 MiB).
+
+This extends decisions 11, 21 and 31. Nothing on the wire is new.
+
+**Why.** The transcript has the text the model read of a call and nothing else. So a client that
+opened a session in a new process saw no diff, no name of a call, no end of one that had moved, and
+no subagent at all. The TUI reads those from the file, which no remote client can.
+
+**Consequences.**
+- **They are settled.** Each call is over and each subagent has an `ended`, so a reset drops them as
+  any other (decision 31), and nobody can cancel them or write to them. A call that moved has its
+  `moved_at` and `ended_at`. The one that answered it says how it ended, and its text is the output.
+  One the session still owed an answer was lost with its process, which is `Error`. One that nobody
+  answered and nobody waits for was stopped by the model, which is `Cancelled`.
+- **They are no work of this process.** They only go to the log. The recorder, the projection and
+  the plugins hear nothing of them, so no file changes, no autocmd fires, nothing is billed and no
+  run starts.
+- **The log starts behind the opening.** No client can resume from before it, so a host keeps none of
+  what it says at an open in its log, the transcript included. Each client gets it in its prefix, and
+  a long session pushes no live event out.
+- **Over the budget** the oldest have no `ToolCall`. A client shows the result the transcript has, as
+  for a call whose output was never stored. One output that is too large by itself is left out and
+  the ones before it still go. A subagent goes with its whole chat or not at all.
+- **What the file does not have** is left out: how long a call ran, who allowed it, the parts of a
+  moved call and its body as a plugin drew it. A subagent that failed says why, and of any other the
+  file knows only that it ended. One whose process went first is `Cancelled` and has no `ended_at`.
+- **Names.** The host asks the plugins for the headers of the newest 200 calls, as a live call does,
+  for half a second in all. Any other call goes by its tool, and a client has its input.
+- **Images.** A call whose image its message names has none itself, or each client would get it twice.
+- **Ids.** A subagent gets a new `child` in each process, since the file keeps none. Its
+  `parent_tool_call` is the same.
+- **Spend.** The root's `Usage` at open has the totals of the session, with the list price of what a
+  subscription paid, and that of a subagent has its cost. The file has no tokens of one. No event has
+  the split by model, which `/usage` shows.
+- **Who does not.** `-p` and the SDK print what happens from there on, and a TUI draws its tab from
+  the file. Both tell none of it.

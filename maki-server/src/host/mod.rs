@@ -11,6 +11,7 @@ mod attached;
 #[cfg(test)]
 mod crash;
 mod driver;
+mod earlier;
 mod lists;
 mod log;
 mod moves;
@@ -54,7 +55,9 @@ use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
-use maki_storage::sessions::{SESSIONS_DIR, SessionClaim, SessionError, StoredThinking};
+use maki_storage::sessions::{
+    SESSIONS_DIR, SessionClaim, SessionError, StoredThinking, StoredTokenUsage,
+};
 use maki_storage::usage::UsageLog;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
@@ -148,6 +151,9 @@ const DEFAULT_FEED_CAPACITY: usize = 4096;
 pub const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
 /// What one session's log may hold on to, measured on the wire.
 const DEFAULT_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+/// Hundreds of usual outputs, and little to send to a client that attaches over a slow
+/// link.
+const DEFAULT_EARLIER_BYTES: usize = 2 * 1024 * 1024;
 /// What a host whose clients rebind over a wire sets for
 /// [`HostSettings::ended_log_bytes`]: room for two logs as large as one may
 /// grow, and for many usual ones.
@@ -520,6 +526,10 @@ pub struct HostSettings {
     /// before them gets the prefix instead (decision 21).
     pub retained_events: usize,
     pub retained_bytes: usize,
+    /// What a session told of the calls and subagents of its earlier turns may take as
+    /// it opens, the newest first (decision 39). A host whose clients show none of them
+    /// sets 0.
+    pub earlier_bytes: usize,
     /// `false` (`--no-commands`) offers only `/compact` and MCP prompts, no
     /// custom commands from disk.
     pub custom_commands: bool,
@@ -535,6 +545,7 @@ impl Default for HostSettings {
             feed_capacity: DEFAULT_FEED_CAPACITY,
             retained_events: DEFAULT_RETAINED_EVENTS,
             retained_bytes: DEFAULT_RETAINED_BYTES,
+            earlier_bytes: DEFAULT_EARLIER_BYTES,
         }
     }
 }
@@ -796,8 +807,10 @@ struct Start {
 /// What `stored`, as its [`Recorder`] settled it, spent before this open. The
 /// `unpriced` rows wait for the catalog, which the open does not.
 fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
-    let rows = stored.usage_by_spec().values();
-    let cost = rows.filter_map(|row| row.cost).reduce(|a, b| a + b);
+    let sum = |price: fn(&StoredTokenUsage) -> Option<f64>| {
+        let rows = stored.usage_by_spec().values();
+        rows.filter_map(price).reduce(|a, b| a + b)
+    };
     let fast = stored.meta.fast;
     let pricing = (!unpriced.is_empty()).then(|| -> PendingCost {
         Box::pin(async move {
@@ -815,8 +828,8 @@ fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
     Carried {
         totals: SessionTotals {
             usage: stored.token_usage.into(),
-            cost,
-            list_cost: cost,
+            cost: sum(|row| row.cost),
+            list_cost: sum(|row| row.subsidised_list_cost.or(row.cost)),
         },
         model: stored.model.clone(),
         // A session that never measured its context stores 0.
@@ -1121,6 +1134,7 @@ impl LocalHost {
         let window = setup.model.context_window;
         let context_window = context_cap.map_or(window, |cap| cap.min(window));
         let wakes = matches!(policy.background, BackgroundMode::Wake);
+        let registry = Arc::clone(&setup.registry);
         let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
             setup,
             policy,
@@ -1147,6 +1161,12 @@ impl LocalHost {
         });
         recorder.pick_thinking(picked.is_some());
         let settled = recorder.session().filter(|_| is_stored);
+        let earlier = match &settled {
+            Some(settled) => {
+                earlier::told(settled, &history, &registry, settings.earlier_bytes).await
+            }
+            None => Vec::new(),
+        };
         let carried = settled.map(|settled| carried(&settled, unpriced));
         let opening = Opening {
             session: session.clone(),
@@ -1165,6 +1185,7 @@ impl LocalHost {
             storage: self.params.storage.clone(),
             usage_cwd: (self.params.keep == Keep::Tab).then_some(cell),
             history,
+            earlier,
             title,
             context_window,
             context_cap,
@@ -1889,7 +1910,7 @@ mod tests {
         StreamResponse, TaskAnswer, TaskSettled, Timeouts,
     };
     use maki_storage::plans::plans_dir;
-    use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent, StoredTokenUsage};
+    use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent};
     use maki_storage::usage::usage_scan;
     use serde_json::json;
     use tempfile::TempDir;
@@ -3895,6 +3916,28 @@ maki.api.register_tool({
         assert_eq!(carried.pricing.is_none(), is_priced);
         assert_eq!(carried.totals.usage.input, RESTORED_INPUT);
         assert_eq!(carried.totals.cost, cost);
+    }
+
+    /// A flat subscription bills nothing, and a client shows what it saved.
+    #[test]
+    fn carried_spend_keeps_the_list_price_of_a_subscription() {
+        let mut stored = StoredSession::new(OTHER_MODEL, REPLY);
+        for (model, cost, list) in [
+            (OTHER_MODEL, 0.0, Some(RESTORED_COST)),
+            (CURATED_MODEL, RESTORED_COST, None),
+        ] {
+            let row = StoredTokenUsage {
+                cost: Some(cost),
+                subsidised_list_cost: list,
+                ..StoredTokenUsage::default()
+            };
+            stored.usage_by_spec_mut().insert(model.into(), row);
+        }
+
+        let totals = carried(&stored, Vec::new()).totals;
+
+        assert_eq!(totals.cost, Some(RESTORED_COST));
+        assert_eq!(totals.list_cost, Some(2.0 * RESTORED_COST));
     }
 
     /// Counts its setups, so a test sees an open that set nothing up.

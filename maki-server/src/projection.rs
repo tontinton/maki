@@ -33,7 +33,7 @@ use maki_providers::{Message, RequestOptions, Role};
 
 /// Events of a nested subagent come up stamped with the top-level subagent
 /// above it, so every child the projection sees is one of the root's.
-const TOP_LEVEL_DEPTH: u8 = 1;
+pub(crate) const TOP_LEVEL_DEPTH: u8 = 1;
 const MODEL_SPEC_SEPARATOR: &str = "/";
 const LINE_SEPARATOR: char = '\n';
 const REWIND_MISSED: &str =
@@ -261,10 +261,29 @@ struct Call {
 }
 
 /// How a moved call ended, see [`AgentEvent::MovedCallEnded`].
-struct MovedEnd {
-    end: TaskEnd,
-    done: Option<Box<ToolDoneEvent>>,
-    at: u64,
+pub(crate) struct MovedEnd {
+    pub(crate) end: TaskEnd,
+    pub(crate) done: Option<Box<ToolDoneEvent>>,
+    pub(crate) at: u64,
+}
+
+/// A call that ran and ended before this process, as its events would have left it.
+/// `moved` is when it left its turn, and how it ended then.
+pub(crate) fn settled_call(
+    start: ToolStartEvent,
+    done: ToolDoneEvent,
+    moved: Option<(u64, MovedEnd)>,
+) -> ToolCall {
+    let mut call = Call::new(start.id.clone(), start.tool.to_string());
+    call.start(start);
+    if let Some((at, _)) = &moved {
+        call.leave_turn(*at);
+    }
+    call.take_result(done, Vec::new());
+    if let Some((_, end)) = moved {
+        call.end_moved(end);
+    }
+    call.told
 }
 
 impl Call {
@@ -297,6 +316,35 @@ impl Call {
         SessionEvent::ToolCall {
             call: self.told.clone(),
         }
+    }
+
+    fn start(&mut self, start: ToolStartEvent) {
+        // `input` is `raw_input` typed, and only the card drawn beside the agent
+        // reads `compact_header`.
+        let ToolStartEvent {
+            id: _,
+            tool,
+            summary,
+            annotation,
+            raw_input,
+            render_header,
+            input: _,
+            compact_header: _,
+        } = start;
+        self.start_note.clone_from(&annotation);
+        let told = &mut self.told;
+        told.tool = tool.to_string();
+        told.status = ToolStatus::Running;
+        told.summary = Some(summary);
+        told.header = render_header.as_ref().and_then(header_line);
+        told.annotation = annotation;
+        told.raw_input = raw_input;
+    }
+
+    /// The call left its turn, which lifted its deadline.
+    fn leave_turn(&mut self, at: u64) {
+        self.told.moved_at = Some(at);
+        self.start_note.take_if(|note| is_timeout_annotation(note));
     }
 
     /// Whether it ever moved, which its final result does not undo.
@@ -744,31 +792,12 @@ impl<M: FnMut() -> String> Projection<M> {
                 self.stream(session).0.calls.insert(id, call);
             }
             AgentEvent::ToolStart(start) => {
-                // `input` is `raw_input` typed, and only the card drawn beside
-                // the agent reads `compact_header`.
-                let ToolStartEvent {
-                    id,
-                    tool,
-                    summary,
-                    annotation,
-                    raw_input,
-                    render_header,
-                    input: _,
-                    compact_header: _,
-                } = *start;
                 let (stream, _) = self.stream(session);
                 let call = stream
                     .calls
-                    .entry(id)
-                    .or_insert_with_key(|id| Call::new(id.clone(), tool.to_string()));
-                call.start_note.clone_from(&annotation);
-                let told = &mut call.told;
-                told.tool = tool.to_string();
-                told.status = ToolStatus::Running;
-                told.summary = Some(summary);
-                told.header = render_header.as_ref().and_then(header_line);
-                told.annotation = annotation;
-                told.raw_input = raw_input;
+                    .entry(start.id.clone())
+                    .or_insert_with_key(|id| Call::new(id.clone(), start.tool.to_string()));
+                call.start(*start);
                 out.push(call.event());
             }
             // The whole output so far, unstyled.
@@ -1207,15 +1236,7 @@ impl<M: FnMut() -> String> Projection<M> {
             .entry(id.clone())
             .or_insert_with_key(|id| Call::new(id.clone(), done.tool.to_string()));
         if backgrounded {
-            call.told.moved_at = Some(at);
-            // The move lifted its deadline.
-            if call
-                .start_note
-                .as_deref()
-                .is_some_and(is_timeout_annotation)
-            {
-                call.start_note = None;
-            }
+            call.leave_turn(at);
         }
         call.take_result(done, Vec::new());
         call.told.backgrounded = backgrounded;
@@ -1420,7 +1441,7 @@ fn tool_body(id: &str, body: ToolBodyPatch) -> SessionEvent {
 }
 
 /// A row shows only the first line of a header.
-fn header_line(header: &BufferSnapshot) -> Option<StyledLine> {
+pub(crate) fn header_line(header: &BufferSnapshot) -> Option<StyledLine> {
     header.lines.first().map(styled_line)
 }
 
