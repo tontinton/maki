@@ -125,12 +125,7 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      path = {
-        type = "string",
-        description = "Path to the image file",
-        required = true,
-        alias = "file_path",
-      },
+      { name = "path", type = "string", description = "Path to the image file", required = true, alias = "file_path" },
     },
   },
 

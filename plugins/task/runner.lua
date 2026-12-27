@@ -83,11 +83,30 @@ local schema = {
   additionalProperties = false,
   properties = {
     { name = "description", type = "string", description = "Short description (3-5 words). Ignored on resume." },
-    { name = "prompt", type = "string", description = "Detailed task prompt for the agent, or new instructions on resume." },
-    { name = "resume", type = "string", description = "Failed, interrupted or lost task id. Reuses the original input and tool results." },
-    { name = "subagent_type", type = "string", description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)' },
-    { name = "thinking", description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent." },
-    { name = "output_schema", type = "object", description = "JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string." },
+    {
+      name = "prompt",
+      type = "string",
+      description = "Detailed task prompt for the agent, or new instructions on resume.",
+    },
+    {
+      name = "resume",
+      type = "string",
+      description = "Failed, interrupted or lost task id. Reuses the original input and tool results.",
+    },
+    {
+      name = "subagent_type",
+      type = "string",
+      description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
+    },
+    {
+      name = "thinking",
+      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
+    },
+    {
+      name = "output_schema",
+      type = "object",
+      description = "JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string.",
+    },
   },
 }
 

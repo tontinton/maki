@@ -203,14 +203,12 @@ local schema = {
   required = { "code" },
   additionalProperties = false,
   properties = {
-    code = {
+    {
+      name = "code",
       type = "string",
       description = "Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`.",
     },
-    timeout = {
-      type = "integer",
-      description = "Script execution timeout in seconds (default 30)",
-    },
+    { name = "timeout", type = "integer", description = "Script execution timeout in seconds (default 30)" },
   },
 }
 

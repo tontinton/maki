@@ -22,11 +22,11 @@ Commands run in the session's working directory (see Environment) by default.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `workdir` | string | no | cwd | Working directory |
-| `timeout` | integer | no | 120 | Timeout in seconds |
 | `command` | string | yes |  | The bash command to execute |
-| `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need. |
 | `description` | string | no |  | What the command does in 3-5 words, not the command itself |
+| `timeout` | integer | no | 120 | Timeout in seconds |
+| `workdir` | string | no | cwd | Working directory |
+| `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need. |
 
 ### `list` {#list}
 
@@ -46,8 +46,8 @@ Read a file. Returns contents with line numbers (1-indexed).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end. |
 | `path` | string | yes | Absolute path to the file |
+| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end. |
 | `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
 
 ### `write` {#write}
@@ -58,9 +58,9 @@ Write content to a file, replacing existing content.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `append` | boolean | no | Add content to the end of the file instead of replacing it |
 | `path` | string | yes | Absolute path to the file |
 | `content` | string | yes | The complete file content to write |
+| `append` | boolean | no | Add content to the end of the file instead of replacing it |
 
 ### `edit` {#edit}
 
@@ -70,10 +70,10 @@ Replace an exact string match in a file.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `replace_all` | boolean | no | false | Replace all occurrences |
 | `path` | string | yes |  | Absolute path to the file |
 | `old_string` | string | yes |  | Exact string to find (must match uniquely unless replace_all is true) |
 | `new_string` | string | yes |  | Replacement string |
+| `replace_all` | boolean | no | false | Replace all occurrences |
 
 ### `multiedit` {#multiedit}
 
@@ -84,8 +84,8 @@ Prefer this over edit when making multiple changes to the same file.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `edits` | array | yes | Array of edit operations to apply sequentially |
 | `path` | string | yes | Absolute path to the file |
+| `edits` | array | yes | Array of edit operations to apply sequentially |
 
 ### `edit_lines` {#edit_lines}
 
@@ -96,10 +96,10 @@ Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `path` | string | yes | Absolute path to the file |
-| `end` | integer | yes | Last line, inclusive |
 | `start` | integer | yes | First line (1-indexed) |
-| `new_string` | string | yes | Replacement text |
+| `end` | integer | yes | Last line, inclusive |
 | `expect` | string | yes | Current text of line `start`, indentation optional |
+| `new_string` | string | yes | Replacement text |
 
 ### `insert_lines` <span class="badge badge-optin">opt-in</span> {#insert_lines}
 
@@ -132,14 +132,14 @@ Search file contents using regex.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `include` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
-| `path` | string | no | cwd | Directory to search in |
 | `pattern` | string | yes |  | Regex pattern |
+| `path` | string | no | cwd | Directory to search in |
+| `include` | string | no |  | File glob filter (e.g. *.c, or !**/tests/** to leave files out) |
 | `exclude` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
-| `context_after` | integer | no |  | Context lines after match |
-| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
-| `limit` | integer | no |  | Max match groups to return |
 | `context_before` | integer | no |  | Context lines before match |
+| `context_after` | integer | no |  | Context lines after match |
+| `limit` | integer | no |  | Max match groups to return |
+| `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
 
 ### `index` {#index}
 
@@ -181,8 +181,8 @@ Execute Python in a sandbox where every tool is an async function.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `timeout` | integer | no | 30 | Script execution timeout in seconds |
 | `code` | string | yes |  | Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`. |
+| `timeout` | integer | no | 30 | Script execution timeout in seconds |
 
 ### `question` {#question}
 
@@ -258,11 +258,11 @@ Persistent, project-scoped scratchpad for learnings, patterns, decisions, and go
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `path` | string | no | Relative path, e.g. 'architecture.md'. |
-| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
 | `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write` using `force = true`.<br>- `delete`: `path`. |
-| `force` | boolean | no | Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites. |
+| `path` | string | no | Relative path, e.g. 'architecture.md'. |
 | `content` | string | no | Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter. |
+| `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
+| `force` | boolean | no | Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites. |
 
 ### `skill` {#skill}
 
@@ -285,8 +285,8 @@ Fetch a URL and return its contents.
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `url` | string | yes |  | URL to fetch (http:// or https://) |
-| `timeout` | integer | no | 30, max 120 | Timeout in seconds |
 | `format` | string | no |  | Output format: markdown (default), text, or html |
+| `timeout` | integer | no | 30, max 120 | Timeout in seconds |
 
 ### `websearch` {#websearch}
 
@@ -296,5 +296,5 @@ Search the web for real-time information using Exa AI.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `num_results` | integer | no | 8 | Number of results to return |
 | `query` | string | yes |  | Search query |
+| `num_results` | integer | no | 8 | Number of results to return |
