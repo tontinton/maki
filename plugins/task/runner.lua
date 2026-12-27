@@ -82,57 +82,43 @@ local schema = {
   required = { "description", "prompt" },
   additionalProperties = false,
   properties = {
-    description = {
-      type = "string",
-      description = "Short description (3-5 words). Ignored on resume.",
-    },
-    prompt = {
-      type = "string",
-      description = "Detailed task prompt for the agent, or new instructions on resume.",
-    },
-    resume = {
-      type = "string",
-      description = "Failed, interrupted or lost task id. Reuses the original input and tool results.",
-    },
-    subagent_type = {
-      type = "string",
-      description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
-    },
-    thinking = {
-      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
-    },
-    output_schema = {
-      type = "object",
-      description = "JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string.",
-    },
+    { name = "description", type = "string", description = "Short description (3-5 words). Ignored on resume." },
+    { name = "prompt", type = "string", description = "Detailed task prompt for the agent, or new instructions on resume." },
+    { name = "resume", type = "string", description = "Failed, interrupted or lost task id. Reuses the original input and tool results." },
+    { name = "subagent_type", type = "string", description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)' },
+    { name = "thinking", description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent." },
+    { name = "output_schema", type = "object", description = "JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string." },
   },
 }
 
 if opts.allow_model_tier then
-  schema.properties.model_tier = {
+  table.insert(schema.properties, {
+    name = "model_tier",
     type = "string",
     description = "Model tier (optional, omit to use "
       .. tier_when_omitted
       .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
-  }
+  })
 end
 
 -- Only advertise `model` when the plugin opts in: it costs tokens in every
 -- task schema, and an off-by-default flag keeps the common path lean.
 if opts.allow_model then
   local tier_note = opts.allow_model_tier and " Overrides model_tier." or ""
-  schema.properties.model = {
+  table.insert(schema.properties, {
+    name = "model",
     type = "string",
     description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess.' .. tier_note,
-  }
+  })
 end
 
 if opts.allow_background then
-  schema.properties.background = {
+  table.insert(schema.properties, {
+    name = "background",
     type = "boolean",
     description = "Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
     needs_background = true,
-  }
+  })
 end
 
 Runner.allow_background = opts.allow_background

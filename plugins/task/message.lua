@@ -20,9 +20,9 @@ maki.api.register_tool({
     required = { "id", "message" },
     additionalProperties = false,
     properties = {
-      id = { type = "string", description = ID_DESCRIPTION },
-      message = { type = "string", description = MESSAGE_DESCRIPTION },
-      interrupt = { type = "boolean", description = INTERRUPT_DESCRIPTION },
+      { name = "id", type = "string", description = ID_DESCRIPTION },
+      { name = "message", type = "string", description = MESSAGE_DESCRIPTION },
+      { name = "interrupt", type = "boolean", description = INTERRUPT_DESCRIPTION },
     },
   },
   header = function(input)
