@@ -156,16 +156,49 @@ local function dispw(s)
   return utf8.len(s) or #s
 end
 
--- Previews the highlighted row behind the float, so the background shows the
--- session the cursor is on. Guarded on the row changing, so a redraw or an age
--- tick never re-loads the row the cursor has not moved off.
+-- Second window, next to the list: the last 20 messages of the selected
+-- session, rendered as markdown. Guarded on the row changing, so a redraw
+-- or an age tick never re-loads the row the cursor has not moved off.
 local function preview_selected()
   local idx = sel_index()
   local s = idx and board.items[idx]
-  if s and board.last_preview ~= s.id then
-    board.last_preview = s.id
-    maki.session.preview(s.id)
+  if not s or board.preview_id == s.id then
+    return
   end
+  board.preview_id = s.id
+  local messages, err = maki.session.messages({ session = s.id, last = 20 })
+  local lines = {}
+  if err or not messages then
+    lines[#lines + 1] = { { "  " .. (err or "No messages"), "dim" } }
+  else
+    local width = math.max((board.preview_width or 40) - 4, 10)
+    for _, msg in ipairs(messages) do
+      local parts = {}
+      for _, block in ipairs(msg.content or {}) do
+        if block.type == "text" and type(block.text) == "string" then
+          parts[#parts + 1] = block.text
+        end
+      end
+      local text = msg.display_text or table.concat(parts, "\n")
+      if text ~= "" then
+        lines[#lines + 1] = { { "  " .. (msg.role or "") .. ": ", "dim" } }
+        local ok, md = pcall(maki.ui.markdown, text, width)
+        if ok then
+          for _, spans in ipairs(md) do
+            lines[#lines + 1] = spans
+          end
+        else
+          for _, line in ipairs(maki.split(text, "\n")) do
+            lines[#lines + 1] = { { "  " .. line, "item" } }
+          end
+        end
+      end
+    end
+    if #lines == 0 then
+      lines[#lines + 1] = { { "  No messages", "dim" } }
+    end
+  end
+  board.preview_buf:set_lines(lines)
 end
 
 local function render()
@@ -279,16 +312,13 @@ local function refresh()
   render()
 end
 
-local function close(restore)
+local function close()
   if board then
-    local origin = board.origin
     board.win:close()
-    board = nil
-    -- Cancelling puts the session the picker opened from back in front, so a
-    -- preview that moved focus onto a live row does not strand the user there.
-    if restore and origin then
-      maki.session.preview(origin)
+    if board.preview_win then
+      board.preview_win:close()
     end
+    board = nil
   end
 end
 
@@ -441,7 +471,7 @@ end
 
 local function handle_key(key)
   if key == "<C-c>" then
-    close(true)
+    close()
   elseif board.rename then
     handle_rename_key(key)
   elseif key == "<Esc>" then
@@ -453,7 +483,7 @@ local function handle_key(key)
       filter_changed()
       render()
     else
-      close(true)
+      close()
     end
   elseif key == "<CR>" then
     open_selected()
@@ -483,16 +513,26 @@ local function open_picker(filter)
   local buf = maki.ui.buf()
   local win = maki.ui.open_win(buf, {
     title = " Sessions ",
-    width = "70%",
+    width = "45%",
     height = "70%",
+    row = 2,
+    col = 2,
+    anchor = "NW",
     border = "rounded",
     focus = true,
     footer = FILTER_KEYS,
-    -- The host runs this float on the event loop, so previewing switches the
-    -- session behind it without destroying the list.
-    sticky = true,
   })
-  local _, origin = maki.session.current()
+  local preview_buf = maki.ui.buf()
+  local preview_win = maki.ui.open_win(preview_buf, {
+    title = " Preview ",
+    width = "45%",
+    height = "70%",
+    row = 2,
+    col = -2,
+    anchor = "NE",
+    border = "rounded",
+    focus = false,
+  })
   board = {
     win = win,
     buf = buf,
@@ -509,8 +549,10 @@ local function open_picker(filter)
     sel_id = nil,
     frame = 0,
     loading = true,
-    origin = origin,
-    last_preview = nil,
+    preview_win = preview_win,
+    preview_buf = preview_buf,
+    preview_width = preview_win.width,
+    preview_id = nil,
   }
   if filter then
     board.input:insert_text(filter)
@@ -567,6 +609,7 @@ local function open_picker(filter)
     elseif ev.type == "resize" then
       board.width = ev.width
       board.height = ev.height
+      board.preview_width = ev.width
       render()
     end
   end
