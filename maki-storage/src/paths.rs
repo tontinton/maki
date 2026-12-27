@@ -12,6 +12,7 @@ const FALLBACK_DIR: &str = ".maki";
 const APP_NAME: &str = "maki";
 const PROJECTS_DIR: &str = "projects";
 const TASK_LOGS_DIR: &str = "tasks";
+const LOGS_DIR: &str = "logs";
 pub(crate) const GIT_MARKER: &str = ".git";
 const UNNAMED_PROJECT: &str = "root";
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -231,8 +232,13 @@ fn state_logs(s: &impl BaseStrategy, fallback: &Path) -> (PathBuf, PathBuf) {
         .state_dir()
         .map(|d| d.join(APP_NAME))
         .unwrap_or_else(|| fallback.to_path_buf());
-    let logs = state.join("logs");
+    let logs = state.join(LOGS_DIR);
     (state, logs)
+}
+
+fn sibling_logs(state: &Path) -> Option<PathBuf> {
+    let state_base = state.parent()?;
+    Some(state_base.parent()?.join(LOGS_DIR).join(APP_NAME))
 }
 
 fn resolve() -> Option<Paths> {
@@ -303,6 +309,12 @@ pub fn logs_dir() -> Result<PathBuf, std::io::Error> {
     ensure(&p.logs)
 }
 
+/// Where logs lived beside the state base (`~/.local/logs/maki`), if that
+/// directory still exists.
+pub fn legacy_logs_dir() -> Option<PathBuf> {
+    sibling_logs(&STRATEGY.as_ref()?.state).filter(|d| d.is_dir())
+}
+
 pub fn cache_dir() -> Result<PathBuf, std::io::Error> {
     let p = STRATEGY.as_ref().ok_or_else(err)?;
     ensure(&p.cache)
@@ -360,6 +372,12 @@ mod tests {
     #[test_case("/", "root-af63a24c860189fe" ; "filesystem_root")]
     fn project_id_matches_memory_plugin(root: &str, expected: &str) {
         assert_eq!(project_id(Path::new(root)), expected);
+    }
+
+    #[test_case("/home/user/.local/state/maki", "/home/user/.local/logs/maki" ; "default_state_base")]
+    #[test_case("/xdg/state/maki", "/xdg/logs/maki" ; "custom_state_base")]
+    fn sibling_logs_sit_beside_the_state_base(state: &str, expected: &str) {
+        assert_eq!(sibling_logs(Path::new(state)), Some(expected.into()));
     }
 
     #[test]
