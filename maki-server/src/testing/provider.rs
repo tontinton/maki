@@ -36,6 +36,8 @@ const OVERLOADED_MESSAGE: &str = "overloaded";
 /// for its result.
 pub enum Turn {
     Text(&'static str),
+    /// Streams the text, then hits the output limit.
+    Cut(&'static str),
     Tool {
         id: &'static str,
         name: &'static str,
@@ -169,6 +171,13 @@ impl Provider for ScriptedProvider {
                     Ok(response(
                         ContentBlock::Text { text: text.into() },
                         StopReason::EndTurn,
+                    ))
+                }
+                Some(Turn::Cut(text)) => {
+                    let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
+                    Ok(response(
+                        ContentBlock::Text { text: text.into() },
+                        StopReason::MaxTokens,
                     ))
                 }
                 Some(Turn::Decline(text)) => {

@@ -939,6 +939,9 @@ mod tests {
     const STREAMED_REFUSAL: Canned = Canned::sse(
         "data: {\"error\":{\"message\":\"unsupported parameter: reasoning_effort\"}}\n\n",
     );
+    const STREAMED_OVERLOAD: Canned = Canned::sse(
+        "data: {\"error\":{\"code\":\"1305\",\"message\":\"kimi-k2-thinking is overloaded\"}}\n\n",
+    );
     const BROKEN_STREAM: Canned = Canned::sse(
         "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream broke\"}}\n\n",
     );
@@ -1067,6 +1070,18 @@ mod tests {
         assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
         assert!(gateway.ask_with(ThinkingConfig::Effort(Low)).await.is_ok());
         assert_eq!(gateway.sent(EFFORT_FIELD), [true, false, false]);
+    }
+
+    /// The replay works because the overload passed, so the user's setting has to
+    /// go out again.
+    #[tokio::test]
+    async fn an_unrelated_error_in_the_stream_is_not_remembered() {
+        const SCRIPT: &[Canned] = &[STREAMED_OVERLOAD, ANSWER, ANSWER];
+        let gateway = Gateway::serve(Value::Null, SCRIPT);
+
+        assert!(gateway.ask().await.is_ok());
+        assert!(gateway.ask().await.is_ok());
+        assert_eq!(gateway.sent_thinking(), [true, false, true]);
     }
 
     /// The user already sees the first half, so a replay would show it twice.

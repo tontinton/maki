@@ -76,12 +76,16 @@ impl ThemePicker {
 
     pub fn scroll(&mut self, delta: i32) {
         self.picker.scroll(delta);
-        self.apply_preview();
     }
 
+    /// Setting a theme redraws every tool row in the chat, even when that theme
+    /// is already on, so only a drag that reaches another one may do it.
     pub fn scroll_to(&mut self, offset: u32) {
+        let before = self.picker.selected_index();
         self.picker.scroll_to(offset);
-        self.apply_preview();
+        if self.picker.selected_index() != before {
+            self.apply_preview();
+        }
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
@@ -137,7 +141,7 @@ mod tests {
     use test_case::test_case;
 
     const THEME_FILTER: &str = "ayu_light";
-    const NOT_PREVIEWED: &str = "narrowing the list has to preview a theme";
+    const NOT_PREVIEWED: &str = "landing on another theme has to preview it";
 
     #[test_case(|p: &mut ThemePicker| {
         for c in THEME_FILTER.chars() {
@@ -145,14 +149,28 @@ mod tests {
         }
     } ; "typed")]
     #[test_case(|p: &mut ThemePicker| p.handle_paste(THEME_FILTER) ; "pasted")]
-    fn narrowing_the_list_previews_a_theme(filter: fn(&mut ThemePicker)) {
+    #[test_case(|p: &mut ThemePicker| p.scroll_to(u32::MAX) ; "dragged")]
+    fn landing_on_another_theme_previews_it(move_to: fn(&mut ThemePicker)) {
         let mut p = ThemePicker::new();
         p.open();
         let generation_before = theme::generation();
 
-        filter(&mut p);
+        move_to(&mut p);
 
         assert!(theme::generation() > generation_before, "{NOT_PREVIEWED}");
+    }
+
+    #[test]
+    fn scrolling_on_the_same_theme_does_not_set_it_again() {
+        let mut p = ThemePicker::new();
+        p.open();
+        p.scroll_to(0);
+        let generation_before = theme::generation();
+
+        p.scroll(-1);
+        p.scroll_to(0);
+
+        assert_eq!(theme::generation(), generation_before);
     }
 
     #[test]

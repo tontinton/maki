@@ -1,0 +1,66 @@
+{
+  "call": {
+    "endpoint": "usage"
+  },
+  "script": [
+    {
+      "body": "{\"data\":{\"label\":\"sk-or-v1-replay\",\"usage\":5.0,\"usage_daily\":1.0,\"usage_weekly\":2.0,\"usage_monthly\":5.0,\"limit\":null,\"limit_remaining\":null,\"limit_reset\":null,\"is_free_tier\":false,\"free_model_daily_requests\":{\"used\":5,\"limit\":10,\"remaining\":5}}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/key",
+      "status": 200
+    },
+    {
+      "body": "{\"error\":{\"message\":\"Only management keys can perform this operation\",\"code\":403}}",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "path": "/v1/credits",
+      "status": 403
+    }
+  ],
+  "expected": {
+    "outcome": {
+      "usage": {
+        "limits": [
+          {
+            "detail": "total: $5.00, today: $1.00, week: $2.00, month: $5.00",
+            "label": "Spend"
+          },
+          {
+            "detail": "5 of 10 left",
+            "label": "Free models today",
+            "percentage": 50
+          }
+        ]
+      }
+    },
+    "requests": [
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/credits"
+      },
+      {
+        "body": "",
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "deflate, gzip",
+          "authorization": "Bearer sk-replay",
+          "host": "<volatile>",
+          "user-agent": "<volatile>"
+        },
+        "method": "GET",
+        "path": "/v1/key"
+      }
+    ]
+  }
+}

@@ -79,6 +79,7 @@ const MESSAGES_NPM: &str = "@ai-sdk/anthropic";
 pub(crate) const ALLOWED_NPM: &[&str] = &["@ai-sdk/openai-compatible", MESSAGES_NPM];
 
 const IMAGE_MODALITY: &str = "image";
+const IMAGE_MODALITY_PREFIX: &str = "image/";
 
 /// Used only where the catalog is the whole story. A builtin has its spec
 /// fallbacks to reach for instead, which are per provider and so beat a guess.
@@ -326,7 +327,7 @@ impl CatalogMeta {
         self.output.unwrap_or(DEFAULT_OUTPUT)
     }
 
-    fn model_info(&self, model_id: &str) -> ModelInfo {
+    pub(crate) fn model_info(&self, model_id: &str) -> ModelInfo {
         ModelInfo {
             id: model_id.to_string(),
             context_window: Some(self.context_window()),
@@ -710,8 +711,14 @@ fn parse_models(models: &HashMap<String, schema::CatalogModel>) -> HashMap<Strin
 /// `"max_tokens": 0` on the wire and leaves a context window of zero, which
 /// reads as an overflow on every turn, so it is dropped here at the boundary
 /// and the usual fallbacks answer instead.
-fn published_limit(limit: Option<u32>) -> Option<u32> {
+pub(crate) fn published_limit(limit: Option<u32>) -> Option<u32> {
     limit.filter(|tokens| *tokens > 0)
+}
+
+pub(crate) fn has_image_modality(modalities: &[String]) -> bool {
+    modalities
+        .iter()
+        .any(|modality| modality == IMAGE_MODALITY || modality.starts_with(IMAGE_MODALITY_PREFIX))
 }
 
 fn parse_model(model: &schema::CatalogModel) -> CatalogMeta {
@@ -719,7 +726,7 @@ fn parse_model(model: &schema::CatalogModel) -> CatalogMeta {
     // A published `modalities` answers the vision question on its own; only a
     // row that lists none falls back to the coarser `attachment` flag.
     let supports_vision = match model.modalities.as_ref() {
-        Some(modalities) => Some(modalities.input.iter().any(|input| input == IMAGE_MODALITY)),
+        Some(modalities) => Some(has_image_modality(&modalities.input)),
         None => model.attachment,
     };
     CatalogMeta {
@@ -777,6 +784,14 @@ impl CatalogTransport {
         Self {
             chat_compat: OpenAiCompatProvider::new(&CATALOG_PROVIDER_CONFIG, timeouts),
         }
+    }
+
+    pub(crate) async fn get_text(
+        &self,
+        auth: &ResolvedAuth,
+        url: &str,
+    ) -> Result<String, AgentError> {
+        self.chat_compat.get_text(auth, url).await
     }
 
     /// The ids the provider says it serves. Only the ids: the catalog stays the

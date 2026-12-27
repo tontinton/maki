@@ -217,6 +217,9 @@ pub struct History {
     /// Next to the messages, since it has to live as long as the conversation
     /// and not one run. See [`Self::with_call_ids`].
     call_ids: CallIds,
+    /// Where the current prompt starts. An index held outside would go stale
+    /// when a compaction in the middle of the prompt shrinks the transcript.
+    prompt_start: usize,
 }
 
 impl History {
@@ -230,6 +233,7 @@ impl History {
             sent: None,
             reports: None,
             call_ids,
+            prompt_start: 0,
         }
     }
 
@@ -412,14 +416,24 @@ impl History {
 
     /// For compaction: installs the rewritten transcript and its new `frame`
     /// in one step and publishes once, so no reader, and no failure after it,
-    /// ever sees a transcript without a frame. Context updates go: they were
-    /// changes against the old prompt, which the new one states in full.
+    /// ever sees a transcript without a frame. Context updates go: a fresh
+    /// prompt states those changes itself, and under the old text of a fork
+    /// the next update tells them again.
     /// Thinking is unbound, as signatures belong to the old prefix, and the
     /// epoch moves, so nothing sent before counts as cached. The last request
     /// goes too, so the old frame and wire it holds are released now.
-    pub(crate) fn restart(&mut self, mut messages: Vec<Message>, frame: NewFrame) {
+    pub(crate) fn restart(
+        &mut self,
+        mut messages: Vec<Message>,
+        mut frame: NewFrame,
+        prompt_start: usize,
+    ) {
+        if let Some(replaced) = self.frame() {
+            frame.keep_stated_facts(replaced);
+        }
         messages.retain(|m| !m.is_context_update());
         unbind_thinking(&mut messages);
+        self.prompt_start = prompt_start;
         self.sent = None;
         self.live = Some(frame.live);
         self.snapshot.frame = Some(Arc::new(frame.stored));
@@ -439,6 +453,18 @@ impl History {
 
     pub fn as_slice(&self) -> &[Message] {
         &self.snapshot.messages
+    }
+
+    /// Whatever lands from here on belongs to a new prompt.
+    pub fn start_prompt(&mut self) {
+        self.prompt_start = self.len();
+    }
+
+    /// What landed since [`Self::start_prompt`] and is still in the
+    /// transcript. [`Self::truncate`] and [`Self::replace`] can cut below the
+    /// start, so it is clamped.
+    pub fn since_prompt(&self) -> &[Message] {
+        &self.as_slice()[self.prompt_start.min(self.len())..]
     }
 
     pub(crate) fn snapshot(&self) -> &HistorySnapshot {

@@ -741,11 +741,10 @@ impl<'h> Agent<'h> {
         }
         // After a cut-off answer the request continues it, and an update
         // there would get a reply instead. The next request tells it.
-        let continues_answer = self
-            .history
-            .as_slice()
-            .last()
-            .is_some_and(|m| matches!(m.role, Role::Assistant) || is_continue_prompt(m));
+        let continues_answer =
+            self.history.as_slice().last().is_some_and(|m| {
+                matches!(m.role, Role::Assistant) || is_synthetic(m, CONTINUE_PROMPT)
+            });
         if !continues_answer {
             self.tell_changes();
         }
@@ -1504,11 +1503,14 @@ fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-/// True for the message that asks the model to go on with a cut answer, so
-/// the replies on both sides of it are one answer.
-pub fn is_continue_prompt(message: &Message) -> bool {
-    message.display_text.as_deref() == Some("")
-        && message.first_text_content() == Some(CONTINUE_PROMPT)
+/// True for the message that asks the model to go on after a reply was cut or
+/// came back empty, so the replies on both sides of it are one answer.
+pub fn asks_to_go_on(message: &Message) -> bool {
+    is_synthetic(message, CONTINUE_PROMPT) || is_synthetic(message, NUDGE_PROMPT)
+}
+
+fn is_synthetic(message: &Message, text: &str) -> bool {
+    message.display_text.as_deref() == Some("") && message.first_text_content() == Some(text)
 }
 
 fn no_frame() -> AgentError {
@@ -5882,7 +5884,8 @@ mod tests {
         let before = agent.history.as_slice();
         let from = before.iter().rposition(Message::has_tool_calls).unwrap();
         let tail = before[from..].to_vec();
-        agent.config.compaction_keep_recent = estimate_message_tokens(&tail);
+        // The cut rounds each message on its own.
+        agent.config.compaction_keep_recent = tail.chunks(1).map(estimate_message_tokens).sum();
         while told.try_recv().is_ok() {}
         agent
             .compact_now(CompactTrigger::Manual(None))
@@ -6031,7 +6034,8 @@ mod tests {
         const USED: u32 = 12_345;
         let mut history = History::new(Vec::new());
         let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        agent.gauge.record(USED);
+        // No prompt bytes, so the record sizes the gauge without teaching a ratio.
+        agent.gauge.record(USED, 0, 0);
         assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
 

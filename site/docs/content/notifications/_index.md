@@ -118,6 +118,8 @@ focus events to Maki, so Maki does not suppress notifications there. A notificat
 can appear while the GNU screen window has focus.
 
 Maki sends OSC 777, OSC 9 and OSC 7501 directly through Zellij.
+Zellij before 0.45 drops OSC 9, so `auto` uses BEL when you reach Zellij from
+iTerm2 over SSH.
 
 ## Herdr
 

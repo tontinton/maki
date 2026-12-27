@@ -374,6 +374,11 @@ impl AttachingHost {
         &self.stack.model_policy
     }
 
+    /// What the process runs every session here with.
+    pub fn config(&self) -> &AgentConfig {
+        &self.stack.config
+    }
+
     /// The catalog a model picker lists, under the host's model policy: the
     /// cached one first, then each time a provider answers, with a warning
     /// for one that could not list its models.

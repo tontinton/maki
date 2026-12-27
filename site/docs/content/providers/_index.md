@@ -338,7 +338,7 @@ Defaults: mistral-5-flash (strong), mistral-5-nano (medium), zai-glm-5-3-flash (
 
 - **Env var**: `OPENROUTER_API_KEY`
 - **API**: `https://openrouter.ai/api/v1`
-- **Features**: 300+ models behind one key, prompt caching, provider routing
+- **Features**: 300+ models behind one key, prompt caching, provider routing; `/usage` shows the balance, the key's spend, spending limits and free-model allowance
 
 Use any model id from [openrouter.ai/models](https://openrouter.ai/models), e.g. `openrouter/anthropic/claude-sonnet-4`.
 

@@ -15,6 +15,8 @@ local EMPTY_HINT = "  No sessions yet. Press Ctrl+N to start one."
 local NO_MATCHES_HINT = "  No matches"
 local LOADING_HINT = "  Loading sessions…"
 local CURRENT_LABEL = "current"
+-- The argument maki passes for a bare `maki -r`.
+local ON_LATEST = "latest"
 local TICK_MS = 100
 local AGE_TICKS = 10
 -- Placeholder only: the host swaps "spinner:*"-styled spans for the live
@@ -282,6 +284,21 @@ local function set_sel(i)
   render()
 end
 
+-- For `maki -r`: Enter on its blank session resumes nothing, so start on the
+-- latest stored one, unless the user already moved.
+local function skip_blank()
+  local current = selected()
+  if not current or not current.focused or current.resumable then
+    return
+  end
+  for i, s in ipairs(board.items) do
+    if not s.focused and find_stored(s.id) then
+      set_sel(i)
+      return
+    end
+  end
+end
+
 local function page_size()
   return math.max(board.height - board.reserved - 1, 1)
 end
@@ -444,7 +461,7 @@ local function handle_key(key)
   end
 end
 
-local function open_picker(filter)
+local function open_picker(filter, on_latest)
   if board then
     return
   end
@@ -502,6 +519,9 @@ local function open_picker(filter)
     board.stored = kept
     board.loading = false
     refresh()
+    if on_latest and board == this_board then
+      skip_blank()
+    end
   end)
   while board do
     local ev = board.win:recv(TICK_MS)
@@ -536,11 +556,14 @@ end
 
 -- Deleting the current session destroys this window, so relaunch with the
 -- staged filter instead of making the user reopen the picker by hand.
-local function open()
+local function open(opts)
   local filter = nil
+  -- Only on the first round. After a delete, the next Ctrl+D must not land on
+  -- a session the user never picked.
+  local on_latest = opts and opts.args == ON_LATEST
   repeat
-    open_picker(filter)
-    filter, reopen_filter = reopen_filter, nil
+    open_picker(filter, on_latest)
+    filter, reopen_filter, on_latest = reopen_filter, nil, false
   until filter == nil
 end
 

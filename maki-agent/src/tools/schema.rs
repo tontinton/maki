@@ -707,7 +707,16 @@ fn validate_object(
         match map.remove(*name) {
             Some(v) if v.is_null() && !required => {}
             Some(v) => {
-                let validated = path.with_field(name, |p| walk(sub_schema, v, p))?;
+                let is_null = v.is_null();
+                let validated =
+                    path.with_field(name, |p| walk(sub_schema, v, p))
+                        .map_err(|mut err| {
+                            // To a model, null is how you leave a field out.
+                            if is_null && err.hint.is_empty() {
+                                err.hint = *hint;
+                            }
+                            err
+                        })?;
                 out.insert((*name).into(), validated);
             }
             None if *required => {
@@ -867,7 +876,34 @@ fn parse_bool_like(s: &str) -> Option<bool> {
 fn coerce_str_to(s: &str, expected: ParamKind) -> Option<Value> {
     serde_json::from_str::<Value>(s)
         .ok()
+        .or_else(|| serde_json::from_str(&escape_raw_controls(s)?).ok())
         .filter(|parsed| ParamKind::of(parsed) == expected)
+}
+
+/// Escapes the line breaks and tabs a model left raw inside a string literal.
+/// None when the string also holds escapes other than `\"`: the model may have
+/// skipped one level of escaping, and then a `\n` meant for the code it writes
+/// would silently turn into a line break.
+fn escape_raw_controls(json: &str) -> Option<String> {
+    let mut out = String::with_capacity(json.len());
+    let mut in_string = false;
+    let mut chars = json.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if chars.next() != Some('"') {
+                    return None;
+                }
+                out.push_str("\\\"");
+            }
+            _ if in_string && ch < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
+            _ => {
+                in_string ^= ch == '"';
+                out.push(ch);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn log_coercion(
@@ -1653,6 +1689,14 @@ mod tests {
         assert_eq!(out["edits"][0]["old_string"], "a");
     }
 
+    #[test_case("[{\"old_string\": \"a\n\tb\", \"new_string\": \"c\"}]",        "a\n\tb"   ; "line_break_and_tab")]
+    #[test_case("[\n\t{\"old_string\": \"a\r\nb\", \"new_string\": \"c\"}\n]",   "a\r\nb"   ; "whitespace_between_tokens_is_kept")]
+    #[test_case("[{\"old_string\": \"\\\"a\nb\\\"\", \"new_string\": \"c\"}]", "\"a\nb\"" ; "next_to_escaped_quotes")]
+    fn raw_control_characters_in_stringified_json_are_kept(edits: &str, old_string: &str) {
+        let out = validate(&MULTIEDIT_LIKE, json!({"path": "/x", "edits": edits})).unwrap();
+        assert_eq!(out["edits"][0]["old_string"], old_string);
+    }
+
     #[test]
     fn prose_string_where_array_expected_still_errors() {
         let input = json!({"path": "/x", "edits": "please edit the file"});
@@ -1670,6 +1714,8 @@ mod tests {
     #[test_case(&EDITS_ARRAY, r#"[{"tool": "bash">"#,                         ParamKind::Array  ; "truncated_array")]
     #[test_case(&EDIT_ENTRY,  r#"{"a": "b"c" >"#,                             ParamKind::Object ; "stray_quote_then_punctuation")]
     #[test_case(&EDIT_ENTRY,  r#"{"old_string": "a", "new_string": "\d+"}"#,  ParamKind::Object ; "invalid_escape")]
+    #[test_case(&EDIT_ENTRY,  "{\"old_string\": \"a\\\n\", \"new_string\": \"b\"}", ParamKind::Object ; "backslash_before_a_raw_line_break")]
+    #[test_case(&EDIT_ENTRY,  "{\"old_string\": \"a\", \"new_string\": \"'\\n'\nb\"}", ParamKind::Object ; "raw_line_break_next_to_an_ambiguous_escape")]
     fn malformed_stringified_json_is_a_type_error(
         schema: &ParamSchema,
         malformed: &str,

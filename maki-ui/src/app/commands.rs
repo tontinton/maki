@@ -52,7 +52,7 @@ impl App {
 
     /// {depth} is the `maki.api.run_command` hop count, forwarded to a Lua
     /// handler so an alias cycle keeps counting. 0 when the user typed it.
-    pub(super) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
+    pub(crate) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
         if let Some(actions) = self.execute_elsewhere(&cmd) {
             return actions;
         }

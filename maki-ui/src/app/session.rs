@@ -36,6 +36,7 @@ pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
 const REWIND_PENDING_MSG: &str = "A rewind is still on its way";
+const HELD_PROMPT_GAP: &str = "\n\n";
 
 /// Every user turn was sent by the user or by a plugin that could send a
 /// prompt, and we do not keep which. So a turn that Enter would run rather
@@ -128,6 +129,34 @@ fn moved_outcomes(
         .collect()
 }
 
+impl OpenSession {
+    /// For a session opened at process start. The terminal may have started
+    /// this process with nobody watching, so the prompts still queued wait in
+    /// the input box, after the draft, for someone to press Enter.
+    pub fn hold_queued_prompts(&mut self) {
+        let meta = &mut self.session.meta;
+        if meta.queued_messages.is_empty() {
+            return;
+        }
+        let queued = mem::take(&mut meta.queued_messages);
+        let held: Vec<String> = meta
+            .input_draft
+            .take()
+            .into_iter()
+            .chain(queued)
+            // An image sent alone has no text, and the queue stores only text.
+            .filter(|text| !text.is_empty())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        // The gap at the end keeps what was typed while maki starts apart.
+        let text = held.join(HELD_PROMPT_GAP) + HELD_PROMPT_GAP;
+        meta.input_draft_writers = meta.input_draft_writers.or_else(|| turn_writers(&text));
+        meta.input_draft = Some(text);
+    }
+}
+
 impl App {
     /// Stricter than `session_has_content`. A draft or plan mode is not worth a
     /// file, but it is still worth keeping when the picker wants this tab for
@@ -138,6 +167,7 @@ impl App {
             && self.queue.text_messages().is_empty()
             && self.recoverable_queue.is_empty()
             && self.state.mode == Mode::Build
+            && self.shell.is_idle()
     }
 
     /// The host has the session from here on, and `saved` is how it stores it. It
@@ -231,6 +261,7 @@ impl App {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
         self.queue.clear();
+        self.shell.forget();
     }
 
     /// [`Self::reset_ui_chrome`] that keeps the queue and every task tab

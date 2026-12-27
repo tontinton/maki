@@ -6449,12 +6449,46 @@ fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
 }
 
 /// A deny rule like `rm *` has to find its command in a line that is prompted
-/// for as a whole.
-#[test]
-fn bash_permission_scopes_whole_line_keeps_deny_scopes() {
+/// for as a whole. A plain command is already its own scope, so it adds none.
+#[test_case::test_case("rm -rf y", false, &[] ; "plain_command")]
+#[test_case::test_case("echo \"a; rm -rf y\"", false, &[] ; "quoted_text")]
+#[test_case::test_case(
+    "for d in a b; do rm -rf \"$d\" 2>&1; done",
+    false,
+    &["rm -rf \"$d\" 2>&1"]
+    ; "for_loop"
+)]
+#[test_case::test_case(
+    "(cd x && rm -rf y)",
+    true,
+    &["cd x", "rm -rf y", "(cd x && rm -rf y)"]
+    ; "subshell"
+)]
+#[test_case::test_case(
+    "echo $(rm -rf y)",
+    true,
+    &["rm -rf y", "echo $(rm -rf y)"]
+    ; "substitution"
+)]
+#[test_case::test_case(
+    "cd x && rm -rf y && echo \"${A:-'z'}\"",
+    true,
+    &["cd x", "rm -rf y", "echo \"${A:-'z'}\""]
+    ; "quotes_read_differently"
+)]
+#[test_case::test_case(
+    "if x; then rm -rf y",
+    true,
+    &["x", "rm -rf y", "if x; then rm -rf y"]
+    ; "broken_tree"
+)]
+fn bash_permission_scopes_whole_line_keeps_deny_scopes(
+    command: &str,
+    force_prompt: bool,
+    deny_scopes: &[&str],
+) {
     let (reg, _host) = builtins_host();
 
-    let command = "cd x && rm -rf y && echo \"${A:-'z'}\"";
     let input = serde_json::json!({ "command": command });
     let entry = reg.get("bash").expect("bash registered");
     let inv = entry.tool.parse(&input).expect("parse failed");
@@ -6462,13 +6496,9 @@ fn bash_permission_scopes_whole_line_keeps_deny_scopes() {
         .block_on(inv.permission_scopes())
         .expect("permission_scopes returned None");
 
-    assert!(scopes.force_prompt);
+    assert_eq!(scopes.force_prompt, force_prompt);
     assert_eq!(scopes.scopes, [command]);
-    assert!(
-        scopes.deny_scopes.iter().any(|s| s == "rm -rf y"),
-        "deny scopes: {:?}",
-        scopes.deny_scopes
-    );
+    assert_eq!(scopes.deny_scopes, deny_scopes);
 }
 
 /// A command the tree hides must still force a prompt, or an allow rule like
@@ -6504,6 +6534,7 @@ fn bash_permission_scopes_whole_line_keeps_deny_scopes() {
 #[test_case::test_case("echo \"$\\\n{x:-\"'\"}\"; touch m #'" ; "string_expansion_split_by_line_break")]
 #[test_case::test_case("echo \"\\\\`touch m`\"" ; "string_backtick_after_escaped_backslash")]
 #[test_case::test_case("echo \\\\`touch m`" ; "word_backtick_after_escaped_backslash")]
+#[test_case::test_case("cat <<E <(touch m)\nhi\nE" ; "process_substitution_after_heredoc_start")]
 #[test_case::test_case("echo hi \\\r\ntouch m" ; "escaped_crlf")]
 #[test_case::test_case("echo \"${x:-'`touch m`'}\"" ; "quoted_expansion_single_quoted_backtick")]
 #[test_case::test_case("echo \"${x:-'$(touch m)'}\"" ; "quoted_expansion_single_quoted_dollar_paren")]
@@ -6531,7 +6562,8 @@ fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
 
 /// Bash never expands single-quoted strings, `$'...'`, comments, a heredoc with
 /// a quoted delimiter or anything after a backslash, so `$(` or a backtick there
-/// is just text and an allowed command stays allowed.
+/// is just text and an allowed command stays allowed. The same goes for `<(` and
+/// `>(` in double quotes and in any heredoc.
 #[test_case::test_case("cat <<'E'\n $(touch m) `x`\nE" ; "single_quoted_delimiter")]
 #[test_case::test_case("cat <<\"E\"\n $(touch m)\nE" ; "double_quoted_delimiter")]
 #[test_case::test_case("cat <<\\E\n `touch m`\nE" ; "escaped_delimiter")]
@@ -6546,6 +6578,9 @@ fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
 #[test_case::test_case("cat <<'E' > out\n `x`\nE\necho hi" ; "quoted_heredoc_into_file")]
 #[test_case::test_case("cat <<-E\n\thi\n\tE" ; "heredoc_dash_tab_indented_end")]
 #[test_case::test_case("echo ${x%.*}" ; "expansion_pattern")]
+#[test_case::test_case("rg \"Vec<(String, u32)>\" src" ; "input_process_substitution_in_string")]
+#[test_case::test_case("node -e \"xs.map(x=>(x*2))\"" ; "output_process_substitution_in_string")]
+#[test_case::test_case("cat <<E\nx=>({a:x}) $HOME\nE" ; "process_substitution_in_heredoc")]
 fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
     let (reg, _host) = builtins_host();
 
@@ -7676,15 +7711,30 @@ fn job_callbacks_fire_while_command_handler_parked() {
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
 
-/// The read tool requires limit. offset defaults to the first line.
+/// The read tool requires offset and limit, so that the model states where
+/// to start: with offset optional, it read from line 1 again and again.
 mod read_tool_params {
     use super::*;
 
     const MISSING_LIMIT_ERR: &str = "invalid parameter 'limit': required";
+    const OFFSET_HINT: &str = "Use offset=1 for the top of the file";
     const MAX_OUTPUT_LINES: i32 = 2000;
 
+    #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "limit": 2 }) ; "left_out")]
+    #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "offset": null, "limit": 2 }) ; "null")]
+    fn missing_offset_says_how_to_read_from_the_top(input: Value) {
+        let (reg, _host) = builtins_host();
+        let entry = reg.get("read").expect("read registered");
+        let err = entry
+            .tool
+            .parse(&input)
+            .err()
+            .expect("missing offset should fail");
+        assert!(err.to_string().contains(OFFSET_HINT), "got: {err}");
+    }
+
     #[test]
-    fn missing_offset_reads_from_the_first_line() {
+    fn offset_one_reads_from_the_first_line() {
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.txt");
@@ -7693,7 +7743,7 @@ mod read_tool_params {
         let out = exec_tool(
             &reg,
             "read",
-            serde_json::json!({ "path": path.to_str().unwrap(), "limit": 2 }),
+            serde_json::json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": 2 }),
         );
         assert_eq!(out.as_deref(), Ok("1: line 1\n2: line 2"));
     }

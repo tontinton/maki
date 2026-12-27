@@ -19,46 +19,11 @@ return function(U)
     VARIABLE_BODIES[i] = ("(declaration type: %s)"):format(body)
   end
 
-  -- A file-scope variable, such as `static ops_t ops = { .read = read_v2 }`.
-  -- A type with a body shows only its keyword and tag: its fields are members.
-  local PREFIX = "[(storage_class_specifier) (type_qualifier)]* @context"
-  local TYPES = {
-    "type: [(primitive_type) (sized_type_specifier) (type_identifier) (macro_type_specifier)"
-      .. " (struct_specifier !body) (union_specifier !body) (enum_specifier !body)] @context",
-    'type: [(struct_specifier "struct" @context name: (_)? @context body: (_))'
-      .. ' (union_specifier "union" @context name: (_)? @context body: (_))'
-      .. ' (enum_specifier "enum" @context name: (_)? @context body: (_))]',
-  }
-  local DECLARATORS = {
-    -- A table of designated members lists them, so the model sees which
-    -- function does which job. Its own line leaves the value out.
-    "declarator: (init_declarator declarator: (_) @name value: (initializer_list (initializer_pair)))",
-    -- Every declarator and the commas between them, so a declaration that
-    -- initializes only some of its variables keeps the rest. The kinds
-    -- without an initializer get one branch each, because the matcher drops
-    -- them when they sit in a group inside the alternation. A function
-    -- prototype matches one branch too, and the function pattern above wins.
-    '[declarator: (init_declarator declarator: (_) @name "=" @context value: (_) @context.short)'
-      .. " declarator: (attributed_declarator) @name"
-      .. " declarator: (pointer_declarator) @name"
-      .. " declarator: (function_declarator) @name"
-      .. " declarator: (array_declarator) @name"
-      .. " declarator: (parenthesized_declarator) @name"
-      .. " declarator: (identifier) @name"
-      .. ' "," @context]',
-  }
-  local VARIABLES = {}
-  for _, declarator in ipairs(DECLARATORS) do
-    for _, type in ipairs(TYPES) do
-      VARIABLES[#VARIABLES + 1] = ('(declaration %s %s %s (#set! short "40")) @definition.variable'):format(
-        PREFIX,
-        type,
-        declarator
-      )
-    end
-  end
-  local MEMBERS = "(declaration declarator: (init_declarator value: (initializer_list"
-    .. " (initializer_pair) @context.short @definition.field)))"
+  -- What the line of a file-scope variable starts with. A type with a body
+  -- shows only its keyword and tag: its fields are members.
+  local VARIABLE_START = "(declaration [(storage_class_specifier) (type_qualifier)] @context type: (_) %s)"
+    .. ' (declaration type: [(_ !body) @context (_ ["struct" "union" "enum" name: (_)] @context body: (_))] %s)'
+  local TABLE = "declarator: (init_declarator declarator: (_) @name value: (initializer_list (initializer_pair)))"
 
   -- A function-like macro often holds the bit layout or the formula that the
   -- model needs, so its body shows, up to this many bytes.
@@ -98,8 +63,34 @@ return function(U)
 
       (function_definition %s) @definition.function
       (declaration %s) @definition.function
-      %s
-      %s
+
+      ; A file-scope variable, such as `static ops_t ops = { .read = read_v2 }`.
+      ; Each branch captures one part of the line, and the index puts them
+      ; together. A single branch for the whole line makes tree-sitter check
+      ; every mix of the parts, and the query then compiles much slower.
+
+      ; A table of designated members lists them, so the model sees which
+      ; function does which job. Its own line leaves the value out.
+      [%s] @definition.variable
+      (declaration declarator: (init_declarator value: (initializer_list
+        (initializer_pair) @context.short @definition.field)))
+
+      ; Every declarator and the commas between them, so a declaration that
+      ; initializes only some of its variables keeps the rest. A function
+      ; prototype matches the first branches too, but the function pattern above
+      ; wins.
+      ([
+        %s
+        (declaration declarator: (init_declarator declarator: (_) @name "=" @context value: (_) @context.short))
+        (declaration declarator: [
+          (attributed_declarator)
+          (pointer_declarator)
+          (array_declarator)
+          (parenthesized_declarator)
+          (identifier)
+        ] @name)
+        (declaration "," @context)
+      ] @definition.variable (#set! short "40"))
 
       (struct_specifier "struct" @context name: (_)? @name) @definition.type
       (union_specifier "union" @context name: (_)? @name) @definition.type
@@ -125,8 +116,8 @@ return function(U)
     ]]):format(
       SIGNATURE,
       SIGNATURE,
-      table.concat(VARIABLES, "\n"),
-      MEMBERS,
+      VARIABLE_START:format(TABLE, TABLE),
+      VARIABLE_START:format("", ""),
       table.concat(BODIES, "\n"),
       table.concat(TYPEDEF_BODIES, "\n") .. "\n" .. table.concat(VARIABLE_BODIES, "\n")
     ),

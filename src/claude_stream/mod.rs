@@ -12,7 +12,7 @@ mod tasks;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 
-use maki_agent::Cutter;
+use maki_agent::{Cutter, asks_to_go_on};
 use maki_protocol::{
     ApiError, ChunkKind, CommandAck, CommittedMessage, DoneReason, DropReason, Encoder, Failure,
     MessageId, Origin, QueueItemId, RunCause, RunOutcome, Sequenced, SessionEvent, SessionId,
@@ -271,8 +271,12 @@ struct Run {
     items: Vec<QueueItemId>,
     /// A plugin's compaction, which answers no prompt.
     plugin_compaction: bool,
-    /// The text of its last turn, or why its prompt was dropped.
+    /// The text of its last reply, with all its parts when the output limit
+    /// cut it, or why its prompt was dropped.
     answer: String,
+    /// The model got something new to answer. The old text stays until the new
+    /// reply is in, because the run may end before that.
+    outdated: bool,
 }
 
 #[derive(Default)]
@@ -455,7 +459,7 @@ impl ClaudeStream {
                 RunCause::Wake | RunCause::Unknown(_) => Vec::new(),
             },
             plugin_compaction: matches!(cause, RunCause::Compact { item } if !self.is_owed(item)),
-            answer: String::new(),
+            ..Run::default()
         };
     }
 
@@ -468,6 +472,7 @@ impl ClaudeStream {
             items,
             plugin_compaction,
             answer,
+            outdated: _,
         } = mem::take(&mut self.run);
         if plugin_compaction {
             add(&mut self.carried, spent);
@@ -582,6 +587,9 @@ impl ClaudeStream {
     fn committed(&mut self, origin: Option<&Origin>, committed: &CommittedMessage) {
         let message = &committed.message;
         let parent = parent_of(origin);
+        if origin.is_none() && is_new_input(message) {
+            self.run.outdated = true;
+        }
         match message.role {
             Role::Assistant => {
                 let thread = self.thread(origin);
@@ -594,7 +602,10 @@ impl ClaudeStream {
                 self.partial_events(origin, events);
                 let content = said(message, self.tool_name);
                 if origin.is_none() {
-                    self.run.answer = text_of(&content);
+                    if mem::take(&mut self.run.outdated) {
+                        self.run.answer.clear();
+                    }
+                    self.run.answer.push_str(&text_of(&content));
                 }
                 let progress = origin.and_then(|origin| {
                     self.tasks
@@ -684,13 +695,16 @@ impl Encoder for ClaudeStream {
                 });
             }
             SessionEvent::MessageCommitted(committed) => self.committed(stamp, committed),
-            // A later turn's text replaces it, so it answers only when
+            // The next reply's text replaces it, so it answers only when
             // every message was dropped.
             SessionEvent::Steered {
                 kind: SteerKind::MessageDropped,
                 text,
                 ..
-            } if stamp.is_none() => self.run.answer.clone_from(text),
+            } if stamp.is_none() => {
+                self.run.answer.clone_from(text);
+                self.run.outdated = true;
+            }
             // A prompt that joined the open run is answered by it.
             SessionEvent::Steered {
                 item: Some(item), ..
@@ -771,6 +785,12 @@ fn returned(message: &Message) -> Vec<ContentBlock> {
 fn is_empty_marker(message: &Message) -> bool {
     message.display_text.is_none()
         && matches!(&message.content[..], [ContentBlock::Text { text }] if text == EMPTY_RESPONSE_MARKER)
+}
+
+/// Whether the reply after `message` is a new one. A message that only asks
+/// to go on, or tells what changed, is followed by the rest of the same reply.
+fn is_new_input(message: &Message) -> bool {
+    message.role == Role::User && !asks_to_go_on(message) && !message.is_context_update()
 }
 
 fn without_cut_note(text: &str) -> &str {
@@ -999,6 +1019,38 @@ mod tests {
         assert_eq!(result.subtype, subtype);
         assert_eq!(result.result, ANSWER);
         assert_eq!(result.num_turns, TURNS);
+    }
+
+    /// The compaction brings no text of its own, and what the model said
+    /// before it still opens the answer. Text before a tool call does not.
+    #[test]
+    fn a_compaction_before_the_rest_keeps_the_start_of_the_answer() {
+        let results = Message {
+            content: vec![ContentBlock::tool_result(TOOL_CALL, "", false)],
+            ..Message::default()
+        };
+        let compaction = |stage| SessionEvent::Compaction { stage };
+        let mut events = vec![prompted(&[])];
+        events.extend(turn(STREAMED));
+        events.push(commit(results));
+        events.extend(turn("the build "));
+        events.push(compaction(CompactionStage::Started { auto: true }));
+        events.push(SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: Vec::new(),
+        });
+        events.push(compaction(CompactionStage::Done {
+            context_size_before: 0,
+            context_size_after: 0,
+            context_window: 0,
+            summary: SUMMARY.into(),
+            duration_ms: 0,
+            plugin: None,
+        }));
+        events.extend(turn("passed"));
+        events.push(ended(done(DoneReason::EndTurn), INPUT));
+
+        assert_eq!(only_result(&encode(events)).result, ANSWER);
     }
 
     /// History keeps a note for the model on the cut turn, which is no part

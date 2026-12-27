@@ -20,8 +20,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent,
-    MouseEventKind,
+    Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, join_all, select_all};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -84,6 +83,7 @@ use crate::app::{
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
 use crate::color_compat;
+use crate::components::command::ParsedCommand;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
@@ -96,7 +96,9 @@ use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, Claimed, LeftRemote, OpenSession, RemoteParams};
 
 use crate::storage_writer::{self, Pen, StorageWriter};
-use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
+use crate::terminal::{
+    self, BlockedKind, ProgramResumeReporter, ProgramState, ProgramStatusReporter, cursor_style,
+};
 use crate::terminal_image;
 
 /// Max events handled per frame so a flood cannot starve rendering.
@@ -104,6 +106,9 @@ const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
+const SESSIONS_COMMAND: &str = "/sessions";
+/// Read by `plugins/sessions`.
+const SESSIONS_ON_LATEST: &str = "latest";
 const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
 const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
@@ -154,6 +159,8 @@ pub struct EventLoopParams {
     pub startup_notice: Option<String>,
     /// Shown in a popup that stays up until dismissed, not a flash.
     pub startup_alert: Option<String>,
+    /// Open the session picker, unless a login has to come first.
+    pub pick_session: bool,
     pub storage: StateDir,
     /// The same for every generation of the process.
     pub pen: Pen,
@@ -390,6 +397,19 @@ fn blocked_kind(attention: &Attention) -> BlockedKind {
         Attention::Question | Attention::PlanReady => BlockedKind::Question,
         Attention::Authentication => BlockedKind::Auth,
     }
+}
+
+/// The terminal brings back a single session, and opening an empty tab should
+/// not make it forget the one next to it.
+fn select_program_resume<'a>(
+    mut tabs: impl Iterator<Item = &'a AppSession> + Clone,
+    focused: usize,
+) -> Option<&'a AppSession> {
+    let has_content = |session: &&AppSession| session_has_content(session);
+    tabs.clone()
+        .nth(focused)
+        .filter(has_content)
+        .or_else(|| tabs.find(has_content))
 }
 
 fn program_state_rank(state: ProgramState) -> u8 {
@@ -918,6 +938,7 @@ pub(crate) struct EventLoop<'t> {
     focus: Focus,
     notifier: Option<terminal::TerminalNotifier>,
     program_status: Option<ProgramStatusReporter>,
+    program_resume: Option<ProgramResumeReporter>,
     ctx: SpawnCtx,
     input: InputReader,
     warn_rx: UnboundedReceiver<String>,
@@ -1224,18 +1245,6 @@ fn spawn_model_fetch(host: Arc<AttachingHost>) -> BackgroundModels {
     }
 }
 
-/// Used when [`terminal::ctrl_h_is_backspace`] holds. Alt is kept, so
-/// Alt+Backspace still deletes a word.
-fn normalize_key(mut key: KeyEvent) -> KeyEvent {
-    if key.code == KeyCode::Char('h')
-        && key.modifiers.difference(KeyModifiers::ALT) == KeyModifiers::CONTROL
-    {
-        key.code = KeyCode::Backspace;
-        key.modifiers.remove(KeyModifiers::CONTROL);
-    }
-    key
-}
-
 /// Applies the config theme before the warmup thread spawns, or warmup could bake the syntax
 /// palette from the old theme. It is not persisted, so the user's saved pick survives.
 fn apply_theme(ui_config: &UiConfig, warnings: &mut Vec<String>) {
@@ -1283,6 +1292,7 @@ impl<'t> EventLoop<'t> {
             mut startup_warnings,
             startup_notice,
             startup_alert,
+            pick_session,
             storage,
             pen,
             ui_config,
@@ -1360,6 +1370,13 @@ impl<'t> EventLoop<'t> {
         }
         if needs_login {
             app.login_picker.open(app.storage.clone());
+        } else if pick_session {
+            let command = ParsedCommand {
+                name: SESSIONS_COMMAND.into(),
+                args: SESSIONS_ON_LATEST.into(),
+                bang: false,
+            };
+            app.execute_command(command, 0);
         }
         if !ctx.mcp_config_errors.is_empty() {
             let msg = format!("MCP config error: {}", ctx.mcp_config_errors);
@@ -1470,6 +1487,11 @@ impl<'t> EventLoop<'t> {
         let ui_config = &ctx.ui_config;
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
         let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
+        // The command a terminal would run again is one for this machine.
+        let program_resume = match &ctx.backend {
+            Backend::Here(host) => ProgramResumeReporter::new(host.config()),
+            Backend::There(_) => None,
+        };
         Ok(Self {
             terminal,
             sessions,
@@ -1479,6 +1501,7 @@ impl<'t> EventLoop<'t> {
             focus: Focus::default(),
             notifier,
             program_status,
+            program_resume,
             ctx,
             input: InputReader::new().context("watch terminal input")?,
             warn_rx,
@@ -1786,6 +1809,7 @@ impl<'t> EventLoop<'t> {
         self.emit_task_changes();
         self.emit_notifications();
         self.emit_program_status();
+        self.emit_program_resume();
         // An `exit_on_done` exit waits on `Drained`. A dead host task can
         // never send it, so fail instead of hanging forever.
         if let Some(runtime) = self.sessions.iter().find(|rt| {
@@ -2057,6 +2081,19 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = reporter.report(state, title, msg.as_deref()) {
             warn!(%error, "program status reporting disabled after write failure");
             self.program_status = None;
+        }
+    }
+
+    fn emit_program_resume(&mut self) {
+        if let Some(reporter) = &mut self.program_resume {
+            let tabs = self.sessions.iter().map(|rt| &*rt.app.state.session);
+            let session = select_program_resume(tabs, self.focused);
+            // `/cd` moves the whole process, but `session.cwd` only of its tab.
+            let cwd = std::env::current_dir().ok();
+            let cwd = cwd.as_ref().map(|cwd| cwd.to_string_lossy());
+            reporter.report(
+                session.map(|session| (session.id, cwd.as_deref().unwrap_or(&session.cwd))),
+            );
         }
     }
 
@@ -2650,14 +2687,11 @@ impl<'t> EventLoop<'t> {
             // The one place the host's view of a keypress is normalized, so
             // it can never disagree with the identity a plugin is handed. A
             // key no notation names passes through untouched: nothing to
-            // normalize, and `text_buffer` still reads its SUPER bit.
+            // normalize, and `text_buffer` still reads its SUPER bit. Whether
+            // Ctrl+H means Backspace depends on the bindings active at the
+            // key's turn, so the app settles that before anyone sees the key.
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.focus.note_input();
-                let key = if terminal::ctrl_h_is_backspace() {
-                    normalize_key(key)
-                } else {
-                    key
-                };
                 (
                     Some(Msg::Key(Key::from_event(key).map_or(key, KeyEvent::from))),
                     None,
@@ -2967,6 +3001,9 @@ impl<'t> EventLoop<'t> {
                 let _pause = self.input.pause();
                 terminal::suspend(self.terminal);
                 self.focus.on_resume();
+                if let Some(reporter) = &mut self.program_resume {
+                    reporter.repeat();
+                }
             }
             Action::RefreshModels => self.refresh_models(),
             Action::RefreshUsage => self.refresh_usage(),
@@ -3158,6 +3195,14 @@ impl<'t> EventLoop<'t> {
         }
         if !self.sessions[self.focused].app.exits_on_done() {
             self.clear_program_status();
+        }
+        // No exit request means something broke, often the terminal itself, and
+        // then the report is what brings the session back. A reload keeps it
+        // too, since the terminal can go away during the rebuild.
+        if matches!(exit, ExitRequest::Success | ExitRequest::Error)
+            && let Some(reporter) = &mut self.program_resume
+        {
+            reporter.report(None);
         }
         // The loop already stopped draining `UiAction`, so close the channel
         // before the handlers run. The receiver lives until this returns, and
@@ -3481,6 +3526,24 @@ mod tests {
         ];
         let (_, title) = select_program_status(candidates.into_iter()).unwrap();
         assert_eq!(title, expected_title);
+    }
+
+    #[test_case(&[true, true], 1, Some(1) ; "the_tab_on_screen")]
+    #[test_case(&[false, true, false], 2, Some(1) ; "another_one_while_it_is_empty")]
+    #[test_case(&[false, false], 0, None ; "nothing_to_come_back_to")]
+    fn select_program_resume_cases(content: &[bool], focused: usize, expected: Option<usize>) {
+        let tabs: Vec<_> = content
+            .iter()
+            .map(|&has_content| {
+                let mut session = AppSession::new("test-model", "/tmp");
+                if has_content {
+                    session.push_message(Message::user("hi".into()));
+                }
+                session
+            })
+            .collect();
+        let selected = select_program_resume(tabs.iter(), focused).map(|session| session.id);
+        assert_eq!(selected, expected.map(|i| tabs[i].id));
     }
 
     /// A background tab that never saw the `/permissions` removal must not
@@ -3910,20 +3973,5 @@ mod tests {
         let answer = answered(&mut opening).await.unwrap();
         assert!(matches!(&*answer, OpenedSession(_, Err(e)) if e == OPEN_ERROR));
         assert!(opening.is_none());
-    }
-
-    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_is_backspace")]
-    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::ALT), KeyCode::Backspace, KeyModifiers::ALT ; "ctrl_alt_h_is_alt_backspace")]
-    #[test_case(KeyCode::Char('h'), KeyModifiers::NONE, KeyCode::Char('h'), KeyModifiers::NONE ; "plain_h_untouched")]
-    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT), KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT) ; "ctrl_shift_h_untouched")]
-    #[test_case(KeyCode::Char('g'), KeyModifiers::CONTROL, KeyCode::Char('g'), KeyModifiers::CONTROL ; "other_ctrl_untouched")]
-    fn normalize_key_cases(
-        code: KeyCode,
-        modifiers: KeyModifiers,
-        want_code: KeyCode,
-        want_modifiers: KeyModifiers,
-    ) {
-        let got = normalize_key(KeyEvent::new(code, modifiers));
-        assert_eq!((got.code, got.modifiers), (want_code, want_modifiers));
     }
 }

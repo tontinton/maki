@@ -6,13 +6,14 @@ use maki_providers::retry::{RetryPolicy, RetryState};
 use maki_providers::{
     ContentBlock, ContextGauge, Message, Model, Overflow, ProviderEvent, RequestOptions, Role,
     StreamResponse, TokenUsage, estimate_message_tokens, estimate_prompt_tokens,
+    prompt_observation,
 };
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::{Instant, sleep};
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::call_ids::{CallIds, ReplyIds};
 use crate::cancel::CancelToken;
@@ -380,6 +381,7 @@ pub(crate) async fn stream_with_retry(
         .await
         .map_err(|_| StreamError::Cancelled { cut: None })?;
     let messages = &*adapted;
+    let (text_bytes, images) = prompt_observation(messages, system, tools);
     let mut retry = RetryState::new(retry, provider.keys().map_or(1, |keys| keys.key_count()));
     let mut ids = call_ids.map(CallIds::reply);
     loop {
@@ -428,8 +430,18 @@ pub(crate) async fn stream_with_retry(
                 }
                 r.message.message_id = Some(message_id);
                 emit_api_request(model, &r, opts, took);
+                info!(
+                    model = %model.id,
+                    estimated = prompt,
+                    measured = r.usage.total_input(),
+                    "prompt estimate vs measured"
+                );
                 if let Some(gauge) = gauge.as_deref_mut() {
-                    gauge.record(r.usage.total_input().min(u32::MAX as u64) as u32);
+                    gauge.record(
+                        r.usage.total_input().min(u32::MAX as u64) as u32,
+                        text_bytes,
+                        images,
+                    );
                 }
                 return Ok(Answered {
                     response: r,
@@ -509,7 +521,7 @@ pub(crate) async fn stream_with_retry(
                     };
                     // The server counted the prompt maki could only estimate.
                     if let Some(gauge) = gauge.as_deref_mut() {
-                        gauge.record(measured.unwrap_or(0));
+                        gauge.record(measured.unwrap_or(0), text_bytes, images);
                     }
                     let shrinks = matches!(output_budget, OutputBudget::Planned(_))
                         && budget_retries < MAX_BUDGET_RETRIES;
@@ -524,6 +536,7 @@ pub(crate) async fn stream_with_retry(
                         model = %model.id,
                         from = budget,
                         to = next,
+                        estimated = prompt,
                         measured_prompt = measured,
                         "output budget did not fit the window, retrying smaller"
                     );

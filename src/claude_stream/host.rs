@@ -471,12 +471,14 @@ mod tests {
     use futures::stream;
     use maki_acp::testing::{Pipes, REMOTE_LATENCY};
     use maki_acp::{Dialer, RemoteHost};
-    use maki_protocol::{AskAnswer, PermissionAnswer, PromptInput, RunOutcome, Seq};
+    use maki_protocol::{AskAnswer, Encoder, PermissionAnswer, PromptInput, RunOutcome, Seq};
     use maki_server::testing::{Turn, guarded_call, scripted_host};
+    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::claude_stream::{ClaudeStream, Output, claude_tool_name};
 
     const TITLE: &str = "from the catch-up";
     const LIVE_DRAFT: &str = "typed after the catch-up";
@@ -485,6 +487,9 @@ mod tests {
     const GUARDED_CALL: &str = "toolu_guarded";
     const PROMPT: &str = "fix the build";
     const REPLY: &str = "fixed";
+    const CALL: &str = "toolu_1";
+    const UNKNOWN_TOOL: &str = "no_such_tool";
+    const WHOLE_ANSWER: &str = "The bug is in auth.rs, line 7.";
     const FEED_CAPACITY: usize = 64;
     const NOT_CONNECTED: &str = "the remote host connects";
     const NOT_OPENED: &str = "the session opens on the remote host";
@@ -583,6 +588,53 @@ mod tests {
             }
         };
         assert!(matches!(outcome, RunOutcome::Done { .. }), "{NOT_DONE}");
+    }
+
+    /// The agent asks for the rest of a cut answer, and again after an empty
+    /// turn, so its real prompts must not pass for something new to answer.
+    #[test_case(vec![Turn::Cut("The bug is in "), Turn::Cut("auth.rs, "), Turn::Text("line 7.")] ; "cut_twice")]
+    #[test_case(vec![Turn::Cut("The bug is in "), Turn::Text(""), Turn::Text("auth.rs, line 7.")] ; "nudged_before_the_rest")]
+    #[tokio::test]
+    async fn a_cut_answer_is_reported_whole(parts: Vec<Turn>) {
+        let cwd = TempDir::new().unwrap();
+        let mut script = vec![Turn::Text(REPLY), Turn::tool(CALL, UNKNOWN_TOOL, json!({}))];
+        script.extend(parts);
+        let (host, _state) = scripted_host(script, HostSettings::default());
+        let cli = Cli::parse_from(SDK_ARGS);
+        let frontend = Frontend {
+            name: CLIENT,
+            kind: ClientKind::Sdk,
+            attendance: Attendance::Unattended,
+            config: StartConfig::default(),
+            unattended_asks: None,
+        };
+        let mut session = HeadlessSession::open(host, &cli, cwd.path(), frontend)
+            .await
+            .expect(NOT_OPENED);
+        let mut stream = ClaudeStream::new(false, claude_tool_name);
+
+        for expected in [REPLY, WHOLE_ANSWER] {
+            let input = PromptInput {
+                text: PROMPT.into(),
+                images: Vec::new(),
+            };
+            session
+                .send(Command::Prompt { input })
+                .await
+                .expect(NOT_SENT);
+            let result = loop {
+                let event = session.next().await.expect(ENDED_EARLY);
+                stream.on_event(session.view(), &event);
+                let result = stream.drain().find_map(|output| match output {
+                    Output::Result(result) => Some(result),
+                    _ => None,
+                });
+                if let Some(result) = result {
+                    break result;
+                }
+            };
+            assert_eq!(result.result, expected);
+        }
     }
 
     /// A stream the host ended before `SessionEnded` leaves the run's end

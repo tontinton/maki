@@ -18,7 +18,10 @@ use tracing::warn;
 
 use super::client_builder;
 use crate::AgentError;
-use crate::browser::{LOGIN_START_PATH, browser_env_uses_tty, login_redirect_response, open_url};
+use crate::browser::{
+    LOGIN_PAGE_HINT, LOGIN_START_PATH, browser_env_uses_tty, is_wsl, login_redirect_response,
+    open_url,
+};
 
 /// The budget for the whole head, so a peer trickling a byte at a time cannot
 /// hold up the login.
@@ -149,11 +152,11 @@ impl LoginUi for TerminalUi {
             // A text browser blocks until it exits, while the start page is only
             // served afterwards.
             None if page.start.is_some() && browser_env_uses_tty() => {}
-            None => {
-                if let Err(e) = open_url(page.start.as_ref().unwrap_or(&page.url)) {
-                    warn!(error = %e, "failed to open browser");
-                }
-            }
+            None => match open_url(page.start.as_ref().unwrap_or(&page.url)) {
+                Ok(()) if page.start.is_some() => println!("{LOGIN_PAGE_HINT}"),
+                Ok(()) => {}
+                Err(e) => warn!(error = %e, "failed to open browser"),
+            },
         }
         if page.paste {
             println!("{PASTE_HINT}");
@@ -484,8 +487,7 @@ fn browser_elsewhere() -> bool {
     env::var_os("SSH_CONNECTION").is_some()
         || env::var_os("SSH_CLIENT").is_some()
         || env::var_os("SSH_TTY").is_some()
-        || env::var_os("WSL_DISTRO_NAME").is_some()
-        || env::var_os("WSL_INTEROP").is_some()
+        || is_wsl()
         || env::var_os("container").is_some()
         || env::var_os("KUBERNETES_SERVICE_HOST").is_some()
         || env::var_os("CODESPACES").is_some()

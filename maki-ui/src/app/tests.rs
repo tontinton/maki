@@ -3406,6 +3406,16 @@ fn scrollbar_drag_does_not_start_a_selection() {
 }
 
 #[test]
+fn a_press_after_a_lost_scrollbar_release_selects_text() {
+    let mut app = app_on_scrollbar(8..=10);
+    press_scrollbar(&mut app, 9);
+
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5));
+    app.update(mouse_event(MouseEventKind::Drag(MouseButton::Left), 20, 10));
+    assert_eq!(drag_end(&app), (RowPos::At(10), 20));
+}
+
+#[test]
 fn double_esc_cancels_flushes_and_fails_tools() {
     let mut app = test_app();
     app.status = Status::Streaming;
@@ -5124,6 +5134,37 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
         .session_mut()
         .push_message(Message::user("hello".into()));
     assert!(!chatted.is_blank());
+
+    let mut shelled = test_app();
+    shelled.checkpoint();
+    assert!(shelled.is_blank());
+    let id = shelled.shell.reserve_id();
+    assert!(!shelled.is_blank());
+    shelled.handle_shell_event(shell_done(&id));
+    assert!(!shelled.is_blank());
+}
+
+fn shell_done(id: &str) -> shell::ShellEvent {
+    shell::ShellEvent::Done {
+        id: id.to_owned(),
+        command: "true".into(),
+        output: String::new(),
+        is_error: false,
+        visible: true,
+    }
+}
+
+#[test]
+fn shell_output_does_not_follow_into_a_new_session() {
+    let mut app = test_app();
+    let finished = app.shell.reserve_id();
+    let running = app.shell.reserve_id();
+    app.handle_shell_event(shell_done(&finished));
+
+    app.reset_session();
+    app.handle_shell_event(shell_done(&running));
+
+    assert!(app.shell.drain_results().is_empty());
 }
 
 #[test]
@@ -5196,6 +5237,49 @@ fn restore_resumed_session_flushes_queued_messages_and_round_trips() {
 
     app.checkpoint();
     assert_eq!(app.state.session.meta.queued_messages, ["q1", "q2"]);
+}
+
+/// A process start sends nothing by itself, Enter does. A queued image without
+/// text is stored empty and leaves no gap behind.
+#[test_case(None,          &["q1", "q2"], "q1\n\nq2"           ; "several_prompts")]
+#[test_case(Some("draft"), &["q1"],       "draft\n\nq1"        ; "after_the_draft")]
+#[test_case(None,          &["", "q1"],   "q1"                 ; "an_image_without_text")]
+fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], expected: &str) {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.push_message(Message::user(RESUMED_PROMPT.into()));
+    session.meta.input_draft = draft.map(Into::into);
+    session.meta.queued_messages = queued.iter().map(ToString::to_string).collect();
+    let mut tab = tmp_tab(session);
+
+    tab.hold_queued_prompts();
+    let mut app = spawned_app(tab, test_permissions(false));
+    app.restore_resumed_session();
+
+    assert!(app.queue.is_empty());
+    assert_eq!(app.input_box.buffer.value(), format!("{expected}\n\n"));
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let [Action::SendMessage(input)] = actions.as_slice() else {
+        panic!("Enter sends the held prompts");
+    };
+    assert_eq!(input.message, expected);
+}
+
+/// A plugin may have queued the prompt, so Enter must not run it as the user's
+/// shell line, and it must not clear what is known about the draft.
+#[test_case(None,                         SHELL_LINE => Some(StoredWriters::Agent)   ; "a_shell_line")]
+#[test_case(None,                         PLAIN_LINE => None                         ; "a_message")]
+#[test_case(Some(StoredWriters::Unknown), PLAIN_LINE => Some(StoredWriters::Unknown) ; "a_draft_a_plugin_wrote")]
+fn held_prompts_keep_their_writers(
+    draft: Option<StoredWriters>,
+    queued: &str,
+) -> Option<StoredWriters> {
+    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
+    session.meta.input_draft = draft.map(|_| TYPED_DRAFT.into());
+    session.meta.input_draft_writers = draft;
+    session.meta.queued_messages = vec![queued.into()];
+    let mut tab = tmp_tab(session);
+    tab.hold_queued_prompts();
+    tab.session.meta.input_draft_writers
 }
 
 const LOST_ID: &str = "toolu_lost";
@@ -7740,6 +7824,30 @@ fn a_normal_binding_rests_while_typing_and_fires_in_normal_mode() {
     assert_eq!(app.input_box.buffer.value(), "j");
 }
 
+/// {bound} lists the modes a plugin binds `<C-h>` in. The app is in insert
+/// mode, so a normal mode binding is not active.
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, &[], KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_is_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, INSERT, KeyCode::Char('h'), KeyModifiers::CONTROL ; "bound_ctrl_h_stays")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, NORMAL, KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_bound_in_another_mode_is_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::ALT), INSERT, KeyCode::Backspace, KeyModifiers::ALT ; "ctrl_alt_h_is_alt_backspace")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::NONE, &[], KeyCode::Char('h'), KeyModifiers::NONE ; "plain_h_untouched")]
+#[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT), &[], KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT) ; "ctrl_shift_h_untouched")]
+#[test_case(KeyCode::Char('g'), KeyModifiers::CONTROL, &[], KeyCode::Char('g'), KeyModifiers::CONTROL ; "other_ctrl_untouched")]
+fn backspace_unless_bound_cases(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    bound: &[InputMode],
+    want_code: KeyCode,
+    want_modifiers: KeyModifiers,
+) {
+    let mut app = test_app();
+    let ctrl_h = plugin_key(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    let _probe = install_binding(&mut app, bound, ctrl_h);
+
+    let got = app.backspace_unless_bound(KeyEvent::new(code, modifiers));
+    assert_eq!((got.code, got.modifiers), (want_code, want_modifiers));
+}
+
 fn type_keys(app: &mut App, text: &str) {
     for c in text.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
@@ -9509,8 +9617,7 @@ fn a_command_runs_into_history() {
 
 /// The palette matches loosely, so what was typed can run another row the next
 /// time. History gets the command that ran.
-#[test_case("/", "/workflow", "/workflow" ; "bare_slash")]
-#[test_case("/ workflow", "/workflow", "/workflow" ; "space_after_the_slash")]
+#[test_case("/bt why", "/btw", "/btw why" ; "args")]
 #[test_case("/pack! demo", "/packdel", "/packdel! demo" ; "bang_and_args")]
 fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
     typed: &str,
@@ -9531,6 +9638,18 @@ fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
 
     app.update(Msg::Key(key(KeyCode::Up)));
     assert_eq!(app.input_box.buffer.value(), recalled);
+}
+
+/// Without arguments there is nothing to get back, and `/exit` on top of the
+/// history would be the first thing ↑ shows in the next session.
+#[test]
+fn a_command_without_arguments_stays_out_of_history() {
+    let mut app = test_app();
+    app.input_box.set_history(InputHistory::default());
+    type_keys(&mut app, "/exit");
+    press_enter(&mut app).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert!(app.input_box.history().is_empty());
 }
 
 /// A command a plugin wrote stays out of the history, as on a submit.
@@ -10837,6 +10956,16 @@ fn a_key_an_unfocused_popup_claimed_never_reaches_the_chat_input() {
     assert!(actions.is_empty(), "no turn was sent");
     assert_eq!(app.input_box.buffer.value(), TYPED.to_string());
     assert!(took_a_key(&mut events), "{CLAIM_DELIVERED}");
+}
+
+#[test]
+fn a_ctrl_h_a_popup_claimed_is_not_a_backspace() {
+    let mut app = test_app();
+    let (_events, _cmd_tx) =
+        open_claiming_popup(&mut app, KeyCode::Char('h'), KeyModifiers::CONTROL);
+
+    let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    assert_eq!(app.backspace_unless_bound(ctrl_h), ctrl_h);
 }
 
 /// Everything the popup did not claim is still the chat input's, which is the
