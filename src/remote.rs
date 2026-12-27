@@ -12,6 +12,8 @@ use shell_words::quote;
 use thiserror::Error;
 
 const SOCKET_PREFIX: &str = "unix:";
+#[cfg(unix)]
+const UNIX: &str = "unix";
 const FOLDER_SEPARATOR: char = ':';
 
 /// A `maki serve` to reach.
@@ -57,13 +59,28 @@ impl Target {
     }
 
     /// The command that opens `session` in the TUI again, which it prints as
-    /// it exits.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the TUI on a remote host comes with R3")
-    )]
-    pub fn resume_command(&self, session: &str) -> String {
-        format!("maki --remote {} -r {session}", self.quoted())
+    /// it exits. Over ssh it names the `folder` of the session, or a shell in
+    /// another one would move it there.
+    pub fn resume_command(&self, session: &str, folder: &Path) -> String {
+        let target = match self {
+            Self::Ssh { host, .. } if folder.is_absolute() => Self::Ssh {
+                host: host.clone(),
+                folder: Some(folder.to_owned()),
+            },
+            target => target.clone(),
+        };
+        format!("maki --remote {} -r {session}", target.quoted())
+    }
+}
+
+#[cfg(unix)]
+impl Target {
+    /// The host in the status bar, in front of the folder.
+    pub fn host(&self) -> &str {
+        match self {
+            Self::Ssh { host, .. } => host,
+            Self::Socket(_) => UNIX,
+        }
     }
 }
 
@@ -158,11 +175,14 @@ mod tests {
         assert_eq!(target.folder(Path::new(HERE)), Path::new(expected));
     }
 
-    #[test_case("box", "maki --remote box -r 01965087-4c71-7f00-8000-000000000000" ; "a_host")]
-    #[test_case("me@box:/srv/app", "maki --remote me@box:/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_host_and_folder")]
-    #[test_case("box:/srv/my app;x", "maki --remote 'box:/srv/my app;x' -r 01965087-4c71-7f00-8000-000000000000" ; "a_folder_the_shell_would_split")]
-    fn a_session_is_opened_again_with(target: &str, expected: &str) {
+    #[test_case("box", "/srv/app", "maki --remote box:/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_host")]
+    #[test_case("me@box:/srv/app", "/srv/app", "maki --remote me@box:/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_host_and_folder")]
+    #[test_case("box:/srv/app", "/srv/moved", "maki --remote box:/srv/moved -r 01965087-4c71-7f00-8000-000000000000" ; "a_session_that_works_elsewhere")]
+    #[test_case("box", "/srv/my app;x", "maki --remote 'box:/srv/my app;x' -r 01965087-4c71-7f00-8000-000000000000" ; "a_folder_the_shell_would_split")]
+    #[test_case("box", "not absolute", "maki --remote box -r 01965087-4c71-7f00-8000-000000000000" ; "a_folder_no_target_takes")]
+    #[test_case("unix:/run/my maki.sock", "/srv/app", "maki --remote 'unix:/run/my maki.sock' -r 01965087-4c71-7f00-8000-000000000000" ; "a_socket")]
+    fn a_session_is_opened_again_with(target: &str, folder: &str, expected: &str) {
         let target: Target = target.parse().unwrap();
-        assert_eq!(target.resume_command(SESSION), expected);
+        assert_eq!(target.resume_command(SESSION, Path::new(folder)), expected);
     }
 }

@@ -8,6 +8,7 @@ use maki_lua::{
     LuaCommandInfo, LuaCommandReader, LuaCommandSnapshot, Missing, Permission, PluginReach,
     SENDS_PROMPT,
 };
+use maki_protocol::CommandInfo;
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
 use ratatui::Frame;
@@ -16,6 +17,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
+use crate::components::Reach;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::repaint::{Dirty, Watch};
 use crate::text_buffer::TextBuffer;
@@ -72,6 +74,8 @@ pub struct BuiltinCommand {
     /// handler can be reached by a bang it ignores.
     pub bang: bool,
     pub plugin_access: PluginAccess,
+    /// What it does on a tab whose session runs on another host.
+    pub reach: Reach,
 }
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
@@ -81,6 +85,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: usize::MAX,
         bang: false,
         plugin_access: SUBMITS_PROMPT,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/new",
@@ -88,6 +93,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: true,
         plugin_access: WRITES_SESSION,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/fork",
@@ -95,6 +101,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: WRITES_SESSION,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/help",
@@ -102,6 +109,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        reach: Reach::Same,
     },
     BuiltinCommand {
         name: "/usage",
@@ -109,6 +117,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        reach: Reach::Same,
     },
     BuiltinCommand {
         name: "/queue",
@@ -116,6 +125,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        reach: Reach::Same,
     },
     BuiltinCommand {
         name: "/model",
@@ -123,6 +133,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/theme",
@@ -130,6 +141,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        reach: Reach::Same,
     },
     BuiltinCommand {
         name: "/mcp",
@@ -137,6 +149,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        reach: Reach::NotYet,
     },
     BuiltinCommand {
         name: "/login",
@@ -144,6 +157,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        reach: Reach::NotYet,
     },
     BuiltinCommand {
         name: "/cd",
@@ -151,6 +165,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 1,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        reach: Reach::NotYet,
     },
     BuiltinCommand {
         name: "/btw",
@@ -158,6 +173,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: usize::MAX,
         bang: false,
         plugin_access: STARTS_TURNS,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/yolo",
@@ -165,6 +181,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/fast",
@@ -172,6 +189,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/context",
@@ -179,6 +197,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 2,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/workflow",
@@ -186,6 +205,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/exit",
@@ -193,6 +213,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
+        reach: Reach::Same,
     },
     BuiltinCommand {
         name: "/reload",
@@ -200,6 +221,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: true,
         plugin_access: PluginAccess::Open,
+        reach: Reach::NotYet,
     },
     BuiltinCommand {
         name: "/trust",
@@ -207,6 +229,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
+        reach: Reach::NotYet,
     },
     BuiltinCommand {
         name: "/permissions",
@@ -214,6 +237,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
+        reach: Reach::NotYet,
     },
     BuiltinCommand {
         name: "/packupdate",
@@ -221,6 +245,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 2,
         bang: true,
         plugin_access: PluginAccess::UserOnly,
+        reach: Reach::NotYet,
     },
     BuiltinCommand {
         name: "/packdel",
@@ -228,6 +253,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 1,
         bang: true,
         plugin_access: PluginAccess::UserOnly,
+        reach: Reach::NotYet,
     },
 ];
 
@@ -263,12 +289,28 @@ enum CommandType {
     Custom(usize),
     McpPrompt(usize),
     Lua(usize),
+    /// Of another host, which runs it.
+    Offered(usize),
 }
 
 struct CommandItem {
     name: String,
     max_args: usize,
     command_type: CommandType,
+}
+
+/// Hosts name a command without the slash.
+fn slash_name(command: &CommandInfo) -> String {
+    format!("{COMMAND_PREFIX}{}", command.name)
+}
+
+/// A command of the host itself that takes any says so with a hint.
+fn max_args(command: &CommandInfo) -> usize {
+    match (command.max_args, &command.hint) {
+        (Some(max), _) => usize::try_from(max).unwrap_or(usize::MAX),
+        (None, Some(_)) => usize::MAX,
+        (None, None) => 0,
+    }
 }
 
 struct Match {
@@ -294,6 +336,8 @@ pub struct CommandPalette {
     mcp: Watch<McpSnapshot>,
     lua_reader: LuaCommandReader,
     lua: Watch<LuaCommandSnapshot>,
+    /// What another host runs of itself, see [`Self::offer`].
+    offered: Vec<CommandInfo>,
     nucleo: Nucleo<CommandItem>,
     matcher: Matcher,
     current_arg_count: usize,
@@ -308,7 +352,7 @@ impl CommandPalette {
     ) -> Self {
         let mcp = mcp_reader.load_full();
         let lua = Arc::clone(&lua_reader.load());
-        let nucleo = Self::build_nucleo(&custom_commands, &mcp.prompts, &lua.commands);
+        let nucleo = Self::build_nucleo(&custom_commands, &mcp.prompts, &lua.commands, &[]);
         Self {
             synced_version: None,
             tracking_query: false,
@@ -320,6 +364,7 @@ impl CommandPalette {
             mcp: Watch::seeded(mcp),
             lua_reader,
             lua: Watch::seeded(lua),
+            offered: Vec::new(),
             nucleo,
             matcher: Matcher::new(Config::DEFAULT),
             current_arg_count: 0,
@@ -328,11 +373,12 @@ impl CommandPalette {
     }
 
     /// Every command the palette knows, in display order. The one place that
-    /// enumerates the four sources: matching and name lookup both read it.
+    /// enumerates the five sources: matching and name lookup both read it.
     fn items<'a>(
         custom_commands: &'a [CustomCommand],
         mcp_prompts: &'a [McpPromptInfo],
         lua_commands: &'a [LuaCommandInfo],
+        offered: &'a [CommandInfo],
     ) -> impl Iterator<Item = CommandItem> + 'a {
         let builtins = BUILTIN_COMMANDS.iter().map(|cmd| CommandItem {
             name: cmd.name.to_string(),
@@ -353,18 +399,24 @@ impl CommandPalette {
             max_args: cmd.max_args,
             command_type: CommandType::Lua(i),
         });
-        builtins.chain(prompt_commands).chain(lua)
+        let offered = offered.iter().enumerate().map(|(i, cmd)| CommandItem {
+            name: slash_name(cmd),
+            max_args: max_args(cmd),
+            command_type: CommandType::Offered(i),
+        });
+        builtins.chain(prompt_commands).chain(lua).chain(offered)
     }
 
     fn build_nucleo(
         custom_commands: &[CustomCommand],
         mcp_prompts: &[McpPromptInfo],
         lua_commands: &[LuaCommandInfo],
+        offered: &[CommandInfo],
     ) -> Nucleo<CommandItem> {
         let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), None, 1);
         let injector = nucleo.injector();
 
-        for item in Self::items(custom_commands, mcp_prompts, lua_commands) {
+        for item in Self::items(custom_commands, mcp_prompts, lua_commands, offered) {
             injector.push(item, |item, cols| {
                 cols[0] = Utf32String::from(item.name.as_str());
             });
@@ -447,7 +499,41 @@ impl CommandPalette {
         if changed == Dirty::NO {
             return Dirty::NO;
         }
-        self.nucleo = Self::build_nucleo(&self.custom, self.mcp_prompts(), self.lua_commands());
+        self.rebuild(input)
+    }
+
+    /// The commands another host runs, for a tab on a session of its. One a built-in
+    /// has the name of is that one's.
+    pub fn offer(&mut self, commands: &[CommandInfo], input: &TextBuffer) {
+        let is_builtin = |command: &&CommandInfo| {
+            let name = slash_name(command);
+            let mut builtins = BUILTIN_COMMANDS.iter();
+            builtins.any(|builtin| builtin.name.eq_ignore_ascii_case(&name))
+        };
+        let offered: Vec<_> = commands
+            .iter()
+            .filter(|command| !is_builtin(command))
+            .cloned()
+            .collect();
+        if offered != self.offered {
+            self.offered = offered;
+            let _ = self.rebuild(input);
+        }
+    }
+
+    pub fn is_offered(&self, name: &str) -> bool {
+        self.offered
+            .iter()
+            .any(|command| slash_name(command) == name)
+    }
+
+    fn rebuild(&mut self, input: &TextBuffer) -> Dirty {
+        self.nucleo = Self::build_nucleo(
+            &self.custom,
+            self.mcp_prompts(),
+            self.lua_commands(),
+            &self.offered,
+        );
         if !self.tracking_query {
             return Dirty::NO;
         }
@@ -622,6 +708,7 @@ impl CommandPalette {
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).takes_args(),
             CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).takes_args(),
             CommandType::Lua(i) => self.lua_commands()[i].max_args > 0,
+            CommandType::Offered(i) => max_args(&self.offered[i]) > 0,
         }
     }
 
@@ -631,6 +718,7 @@ impl CommandPalette {
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).description(),
             CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).description(),
             CommandType::Lua(i) => &self.lua_commands()[i].description,
+            CommandType::Offered(i) => &self.offered[i].description,
         }
     }
 
@@ -653,7 +741,8 @@ impl CommandPalette {
     /// alias names one command on purpose, and a typo should report itself
     /// instead of running the closest neighbor.
     fn find_item(&self, name: &str) -> Option<CommandItem> {
-        Self::items(&self.custom, self.mcp_prompts(), self.lua_commands())
+        let (mcp, lua) = (self.mcp_prompts(), self.lua_commands());
+        Self::items(&self.custom, mcp, lua, &self.offered)
             .find(|item| item.name.eq_ignore_ascii_case(name))
     }
 
@@ -672,7 +761,9 @@ impl CommandPalette {
     fn plugin_refusal(&self, item: &CommandItem, caller: &PluginReach) -> Option<String> {
         let access = match item.command_type {
             CommandType::Builtin(cmd) => cmd.plugin_access,
-            CommandType::Custom(_) | CommandType::McpPrompt(_) => SUBMITS_PROMPT,
+            CommandType::Custom(_) | CommandType::McpPrompt(_) | CommandType::Offered(_) => {
+                SUBMITS_PROMPT
+            }
             CommandType::Lua(i) => {
                 return caller
                     .first_missing(&self.lua_commands()[i].reach)

@@ -4,9 +4,9 @@ pub(crate) mod code_view;
 pub mod command;
 pub(crate) mod file_picker;
 pub(crate) mod form;
-#[cfg(test)]
 pub(crate) mod form_window;
 pub(crate) mod help_modal;
+pub(crate) mod host_forms;
 pub mod input;
 pub mod keybindings;
 pub(crate) mod list_picker;
@@ -21,9 +21,6 @@ pub(crate) mod permission_prompt;
 pub(crate) mod permissions_picker;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
-// The remote tab is the first to open these two forms. Until then only their
-// tests build them.
-#[cfg(test)]
 pub(crate) mod question_form;
 pub mod queue_panel;
 pub(crate) mod rewind_picker;
@@ -35,7 +32,6 @@ pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
 pub(crate) mod tool_display;
-#[cfg(test)]
 pub(crate) mod trust_form;
 pub(crate) mod usage_modal;
 
@@ -47,7 +43,10 @@ use maki_agent::AgentInput;
 use maki_agent::permissions::PermissionAnswer;
 use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
-use maki_protocol::{AskId, Cursor, TaskEnd as WireTaskEnd, ToolStatus as WireToolStatus};
+use maki_protocol::{
+    AskAnswer, AskId, Cursor, OpenSession as HostedSession, TaskEnd as WireTaskEnd, ToolCallId,
+    ToolStatus as WireToolStatus,
+};
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellWidth};
@@ -55,6 +54,8 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+#[cfg(test)]
+use strum::{EnumDiscriminants, EnumIter};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{Claimed, OpenSession};
@@ -304,6 +305,8 @@ impl ModalScroll {
 
 use std::path::PathBuf;
 
+#[cfg_attr(test, derive(EnumDiscriminants))]
+#[cfg_attr(test, strum_discriminants(derive(EnumIter, Hash)))]
 pub enum Action {
     SendMessage(Box<AgentInput>),
     ManualExit,
@@ -324,6 +327,8 @@ pub enum Action {
         /// Read at the stop: a rewind drops the tab before this runs.
         plugin: Arc<str>,
     },
+    /// The same for a plugin on the host of the session.
+    StopTask(ToolCallId),
     /// The host cuts the session back to the cursor.
     Rewind(Cursor),
     /// The user's answer to the host's permission ask.
@@ -331,10 +336,23 @@ pub enum Action {
         ask: AskId,
         answer: PermissionAnswer,
     },
+    /// The same for an ask of another host that a form drew.
+    AnswerForm {
+        ask: AskId,
+        answer: AskAnswer,
+    },
     /// `/new` swapped a blank session in, which the host runs and stores from here.
     NewSession(Claimed),
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
+    /// `/new` or a fork on another host, which `request` asks to open. The tab leaves
+    /// this session, and the new one starts with `draft` in its box.
+    OpenElsewhere {
+        request: Box<HostedSession>,
+        draft: Option<String>,
+    },
+    /// The next open session, for a tab without the session picker.
+    NextSession,
     ChangeModel(String),
     /// The session's context window cap moved; re-derive its model slot.
     ReapplyModel,
@@ -356,6 +374,56 @@ pub enum Action {
     Btw(String),
     PreparePack(PackCommand),
     Suspend,
+}
+
+/// Where a command or an [`Action`] lands on a tab whose session runs on another host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// About this terminal and the text in it, as on any tab.
+    Same,
+    /// The host does it.
+    Host,
+    /// It acts on this machine, and the host cannot be asked for it yet. So the tab says
+    /// so and does nothing.
+    NotYet,
+}
+
+impl Action {
+    /// The event loop asks this before it acts. No wildcard, or a new one could act on the
+    /// wrong machine.
+    pub(crate) fn reach(&self) -> Reach {
+        match self {
+            Self::ManualExit | Self::EditInputInEditor | Self::NextSession | Self::Suspend => {
+                Reach::Same
+            }
+            Self::SendMessage(_)
+            | Self::CancelAgent { .. }
+            | Self::CancelSubagent { .. }
+            | Self::StopTask(_)
+            | Self::Rewind(_)
+            | Self::AnswerAsk { .. }
+            | Self::AnswerForm { .. }
+            | Self::OpenElsewhere { .. }
+            | Self::Compact(_)
+            | Self::ToggleMcp(..)
+            | Self::Btw(_) => Reach::Host,
+            Self::ShellCommand { .. }
+            | Self::CancelPluginTask { .. }
+            | Self::NewSession(_)
+            | Self::OpenFork(_)
+            | Self::ChangeModel(_)
+            | Self::ReapplyModel
+            | Self::RebuildModel
+            | Self::RefreshProvider { .. }
+            | Self::AssignTier(..)
+            | Self::UnassignTier(..)
+            | Self::RefreshModels
+            | Self::RefreshUsage
+            | Self::OpenEditor(_)
+            | Self::OpenUrl(_)
+            | Self::PreparePack(_) => Reach::NotYet,
+        }
+    }
 }
 
 const ERROR_DISPLAY: Duration = Duration::from_secs(5);

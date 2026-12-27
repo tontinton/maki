@@ -10,6 +10,7 @@ mod agent_events;
 mod alone;
 mod btw;
 mod commands;
+pub(crate) mod elsewhere;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
@@ -44,6 +45,7 @@ use crate::components::btw_modal::{BtwEvent, BtwModal};
 use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SUBMITS_PROMPT};
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
+use crate::components::host_forms::HostForms;
 use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
 use crate::components::keybindings::key;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -61,7 +63,7 @@ use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::usage_modal::{ProviderQuota, UsageModal};
 use crate::components::{
-    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
+    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Reach, RetryInfo, Status, is_ctrl,
 };
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
@@ -100,6 +102,9 @@ pub(crate) use crate::agent::QueuedMessage;
 #[cfg(test)]
 use agent_events::TabProjection;
 use agent_events::Tapped;
+pub(crate) use elsewhere::Client;
+use elsewhere::Elsewhere;
+pub(crate) use elsewhere::NOT_HERE_MSG;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
@@ -237,6 +242,9 @@ enum KeyboardOwner {
     /// review and plan form, so after [`Self::FocusedFloat`] it goes before
     /// both. The pack review waits on nothing.
     Permission,
+    /// A question of another host, in the place of the prompt. It lets go of the keys
+    /// while it is put aside or was not up for long enough, see [`HostForms`].
+    HostForm,
     PackReview,
     /// Hands `<Tab>` on to the owner under it, see [`PlanFormAction::Passthrough`].
     PlanForm,
@@ -439,6 +447,7 @@ pub(crate) enum Attention {
     PackReview,
     PlanReady,
     Question,
+    Trust,
 }
 
 impl Attention {
@@ -449,6 +458,7 @@ impl Attention {
             Self::PackReview => "Package review",
             Self::PlanReady => "Plan ready",
             Self::Question => "Question requested",
+            Self::Trust => "Folder trust requested",
         }
     }
 
@@ -460,6 +470,7 @@ impl Attention {
             Self::PackReview => "Package changes to review".into(),
             Self::PlanReady => "Plan ready".into(),
             Self::Question => "Question requested".into(),
+            Self::Trust => "Folder trust requested".into(),
         }
     }
 }
@@ -611,6 +622,8 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
+    /// The other asks of a session on another host.
+    pub(super) host_forms: HostForms,
     /// The host asks the tab answered, until they resolve, so an answer that
     /// lost the race is told, see [`Self::ask_resolved`].
     answered_asks: HashSet<AskId>,
@@ -681,6 +694,9 @@ pub struct App {
     /// The session as its host stores it, which the tab reads and never writes. Sealed
     /// between a swap and its attach.
     pub(crate) saved: Recorder,
+    /// `Some` for a session of another host, of which the tab knows what that host told
+    /// ([`Self::view`]) and nothing else. `saved` is sealed for good then.
+    pub(super) elsewhere: Option<Elsewhere>,
     /// For what is of no session.
     storage_writer: Arc<StorageWriter>,
     pub(crate) shell: shell::ShellState,
@@ -799,6 +815,7 @@ impl App {
             file_picker: FilePickerModal::new(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
+            host_forms: HostForms::default(),
             answered_asks: HashSet::new(),
             permissions_picker: PermissionsPicker::new(),
             plan_form: PlanForm::new(),
@@ -842,6 +859,7 @@ impl App {
             paste_rx: vec![],
             mouse_paste_rx: vec![],
             saved: Recorder::default(),
+            elsewhere: None,
             storage_writer,
             shell: shell::ShellState::default(),
             ui_config,
@@ -920,6 +938,7 @@ impl App {
                 self.float_mgr.focused_on_screen() && Overlay::is_modal(&self.float_mgr)
             }
             KeyboardOwner::FocusedSplit => self.float_mgr.focused_on_screen(),
+            KeyboardOwner::HostForm => self.host_forms.listens(),
             KeyboardOwner::PlanForm => self.plan_form_active(),
             KeyboardOwner::Queue => self.queue_focused(),
             KeyboardOwner::Chat => true,
@@ -1066,8 +1085,12 @@ impl App {
         let level = ThinkingConfig::parse(input.trim(), current).map_err(str::to_owned)?;
         self.state.pick_thinking(level);
         let stored = StoredThinking::from(self.state.thinking);
-        self.storage_writer
-            .persist(move |dir| persist_thinking(dir, stored));
+        match &mut self.elsewhere {
+            Some(elsewhere) => elsewhere.picked_thinking(),
+            None => self
+                .storage_writer
+                .persist(move |dir| persist_thinking(dir, stored)),
+        }
         Ok(self.state.thinking)
     }
 
@@ -1238,6 +1261,9 @@ impl App {
         sight: Sight,
         caller: Option<&PluginReach>,
     ) -> Result<Vec<Action>, String> {
+        if matches!(sending, Sending::Message) && self.is_over() {
+            return Err(self.why_over().to_owned());
+        }
         if !matches!(sending, Sending::Nothing) {
             let refusal = |plugin: &PluginReach| sending.refusal(plugin, &self.command_palette);
             if let Some(refusal) = send_refusal(sight, caller, refusal)
@@ -1522,6 +1548,10 @@ impl App {
         try_picker!(self.login_picker);
         try_picker!(self.mcp_picker);
         try_picker!(self.permissions_picker);
+        if self.host_forms.contains(pos) {
+            self.host_forms.scroll(delta);
+            return true;
+        }
         false
     }
 
@@ -1619,6 +1649,13 @@ impl App {
                 self.answered_asks.insert(ask.clone());
                 Some(vec![Action::AnswerAsk { ask, answer }])
             }
+            KeyboardOwner::HostForm => {
+                let Some((ask, answer)) = self.host_forms.handle_key(key) else {
+                    return Some(vec![]);
+                };
+                self.answered_asks.insert(ask.clone());
+                Some(vec![Action::AnswerForm { ask, answer }])
+            }
             KeyboardOwner::PackReview => Some(match self.pack_review.handle_key(key) {
                 Some(PackReviewAction::Accept(plan)) => self.quit_with(ExitRequest::Pack(plan)),
                 Some(PackReviewAction::Decline) => {
@@ -1637,7 +1674,7 @@ impl App {
             }
             KeyboardOwner::Usage => {
                 if key::REFRESH.matches(key) {
-                    return Some(vec![Action::RefreshUsage]);
+                    return Some(self.fetches(Action::RefreshUsage));
                 }
                 self.usage_modal.handle_key(key);
                 Some(vec![])
@@ -1722,6 +1759,7 @@ impl App {
                 ThemePickerAction::Closed => vec![],
             }),
             KeyboardOwner::ModelPicker => Some(match self.model_picker.handle_key(key) {
+                action if self.elsewhere.is_some() => self.pick_elsewhere(action),
                 ModelPickerAction::Consumed => vec![],
                 ModelPickerAction::Select(spec) => {
                     vec![Action::ChangeModel(spec)]
@@ -1766,6 +1804,12 @@ impl App {
                 Some(self.handle_permissions_action(action))
             }
             KeyboardOwner::Chat => {
+                if self.host_forms.comes_back(key) || self.holds_for_next(key) {
+                    return Some(vec![]);
+                }
+                if let Some(actions) = self.plugin_key(key) {
+                    return Some(actions);
+                }
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
                 }
@@ -1913,6 +1957,10 @@ impl App {
     }
 
     fn run_builtin_action(&mut self, action: BuiltinAction) -> (bool, Vec<Action>) {
+        if self.elsewhere.is_some() && elsewhere::reach(action) == Reach::NotYet {
+            self.flash(NOT_HERE_MSG.into());
+            return (false, vec![]);
+        }
         let handled = match action {
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.state.session.cwd);
@@ -1967,7 +2015,7 @@ impl App {
             }
             BuiltinAction::ModelPicker => {
                 self.model_picker.open(&self.state.model.spec());
-                return (true, vec![Action::RefreshModels]);
+                return (true, self.fetches(Action::RefreshModels));
             }
             BuiltinAction::InputRaw => {
                 self.input_box.buffer.toggle_raw();
@@ -1984,6 +2032,15 @@ impl App {
             BuiltinAction::Background => self.move_to_background(None),
         };
         (handled, vec![])
+    }
+
+    /// What an action like `fetch` asks the providers of this machine for says nothing of
+    /// another host's.
+    pub(super) fn fetches(&self, fetch: Action) -> Vec<Action> {
+        match self.elsewhere {
+            Some(_) => vec![],
+            None => vec![fetch],
+        }
     }
 
     /// The input actions skip the mode check the keys make. The mode decides
@@ -2045,6 +2102,7 @@ impl App {
             return vec![Action::Suspend];
         }
 
+        self.host_forms.note_key();
         if let Some(actions) = self.dispatch_overlay(key, sight, turn) {
             return actions;
         }
@@ -2451,12 +2509,15 @@ impl App {
     /// before its result wakes the agent. A wake that
     /// [`Self::start_woken_run`] is about to claim counts for the same reason.
     pub(crate) fn is_working(&self) -> bool {
+        if self.is_over() {
+            return false;
+        }
         self.runs_turn()
             || self.running_background_tasks().next().is_some()
-            || self.live_mailbox().is_some_and(|mailbox| {
-                let backlog = mailbox.backlog();
-                backlog.running || (backlog.wake && self.takes_wake())
-            })
+            || !self.receipts().is_empty()
+            || self
+                .live_mailbox()
+                .is_some_and(|mailbox| mailbox.backlog().wake && self.takes_wake())
     }
 
     /// Queued input counts as a turn. The agent loop starts its run by itself,
@@ -2489,13 +2550,22 @@ impl App {
             working: self.is_working(),
             restoring: self.restoring.load(Ordering::Relaxed),
             retry: self.retry_info.as_ref(),
+            trouble: self.link_trouble(),
         }
     }
 
     /// Background tasks of every open session. They all run in the one Lua
     /// host, which a quit or a reload ends.
     fn background_everywhere(&self) -> usize {
-        self.running_background_tasks().count() + self.background_elsewhere
+        self.background_here() + self.background_elsewhere
+    }
+
+    /// Those of this session that end with it. On another host they go on.
+    pub(crate) fn background_here(&self) -> usize {
+        match self.elsewhere {
+            Some(_) => 0,
+            None => self.running_background_tasks().count(),
+        }
     }
 
     /// Flashes how many background tasks are {running}, if any, and says
@@ -2536,7 +2606,7 @@ impl App {
     /// `/new` ends this session, and its background tasks with it. Only the
     /// tab's own count: other tabs keep running.
     fn start_new_session(&mut self, force: bool) -> Vec<Action> {
-        let running = self.running_background_tasks().count();
+        let running = self.background_here();
         if !force && self.warn_if_running(running, NEW_ONE_RUNNING, NEW_MANY_RUNNING_SUFFIX) {
             return vec![];
         }
@@ -2586,9 +2656,7 @@ impl App {
             && self
                 .background_deadline
                 .is_some_and(|deadline| now < deadline)
-            && self
-                .live_mailbox()
-                .is_some_and(|mailbox| mailbox.outstanding() > 0)
+            && !self.receipts().is_empty()
     }
 
     pub(crate) fn exit_when_done(&mut self, background_wait: Option<Duration>) {
@@ -2623,6 +2691,14 @@ impl App {
     }
 
     fn run_shell_line(&mut self, prefix: ShellPrefix) -> Vec<Action> {
+        let sigil = if prefix.visible { "!" } else { "!!" };
+        let display = format!("{sigil} {}", prefix.command);
+        if self.elsewhere.is_some() {
+            // It would run on this machine, so it goes back to where it was typed.
+            self.restore_input(&display, None);
+            self.flash(NOT_HERE_MSG.into());
+            return vec![];
+        }
         // The shell belongs to the session, not to the subagent being watched,
         // so the main chat comes to front where the output lands.
         self.set_active_chat(MAIN_CHAT);
@@ -2631,8 +2707,6 @@ impl App {
             self.flash(SHELL_CD_REFUSED_MSG.into());
         }
         let id = self.shell.reserve_id();
-        let sigil = if prefix.visible { "!" } else { "!!" };
-        let display = format!("{sigil} {}", prefix.command);
         self.main_chat().show_user_message(display, Vec::new());
         vec![Action::ShellCommand {
             id,
@@ -2686,6 +2760,7 @@ impl App {
         Some(match owner {
             KeyboardOwner::Alert => &self.alert_modal,
             KeyboardOwner::Permission => &self.permission_prompt,
+            KeyboardOwner::HostForm => &self.host_forms,
             KeyboardOwner::PackReview => &self.pack_review,
             KeyboardOwner::Help => &self.help_modal,
             KeyboardOwner::Usage => &self.usage_modal,
@@ -2710,6 +2785,7 @@ impl App {
         Some(match owner {
             KeyboardOwner::Alert => &mut self.alert_modal,
             KeyboardOwner::Permission => &mut self.permission_prompt,
+            KeyboardOwner::HostForm => &mut self.host_forms,
             KeyboardOwner::PackReview => &mut self.pack_review,
             KeyboardOwner::Help => &mut self.help_modal,
             KeyboardOwner::Usage => &mut self.usage_modal,
@@ -2751,6 +2827,12 @@ impl App {
                 .then(|| normalize_preview(&tool.to_string()))
                 .flatten();
             return Some(Attention::Permission { tool });
+        }
+        if !self.host_forms.is_empty() {
+            return Some(match self.host_forms.asks_for_trust() {
+                true => Attention::Trust,
+                false => Attention::Question,
+            });
         }
         if self.turn_awaits_auth() {
             return Some(Attention::Authentication);
@@ -2951,6 +3033,7 @@ impl App {
             | KeyboardOwner::Btw
             | KeyboardOwner::Queue => {}
             KeyboardOwner::Permission => self.permission_prompt.handle_paste(text),
+            KeyboardOwner::HostForm => self.host_forms.handle_paste(text),
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Paste(text.to_owned()), turn);
             }

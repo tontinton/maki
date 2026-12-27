@@ -2,7 +2,6 @@ mod host;
 #[cfg(test)]
 mod model;
 mod port;
-#[cfg(test)]
 mod remote;
 mod settings;
 pub(crate) mod shared_queue;
@@ -43,6 +42,7 @@ use crate::{AppSession, Claimed};
 
 pub(crate) use self::host::{HostUpdate, Resync, Told};
 use self::host::{TabHost, TabStream};
+pub(crate) use self::remote::{Left, RemoteTab, Unanswered};
 use self::settings::Said;
 pub(crate) use self::settings::{DRAFT_GAP, Kept};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
@@ -179,16 +179,6 @@ impl TabSession {
         self.queue.configure(ConfigChange::Model {
             model: app.state.model.spec(),
         });
-    }
-
-    /// Esc: stops {run_id} and everything queued under it or before it. The
-    /// session lives on and takes the next run.
-    pub(crate) fn cancel_run(&self, run_id: u64) {
-        self.queue.cancel_through(run_id);
-    }
-
-    pub(crate) fn cancel_subagent(&self, tool_use_id: String) {
-        self.queue.cancel_subagent(tool_use_id);
     }
 
     /// Another session or shutdown: this session is done, whatever it was
@@ -1456,7 +1446,7 @@ maki.api.register_tool({
     fn esc(app: &mut App, handles: &TabSession) {
         let cut = app.queue_run();
         cancel_app(app);
-        handles.cancel_run(cut);
+        handles.queue.cancel_through(cut);
     }
 
     #[derive(Debug, PartialEq)]

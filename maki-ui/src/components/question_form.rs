@@ -146,6 +146,10 @@ impl QuestionForm {
         self.hidden
     }
 
+    pub(crate) fn put_aside(&mut self) {
+        self.hidden = true;
+    }
+
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> QuestionFormAction {
         // Spelled the way a float hands a key to the Lua form.
         let named = Key::from_event(key).map(KeyEvent::from);
@@ -190,6 +194,10 @@ impl QuestionForm {
 
     pub(crate) fn scroll(&mut self, delta: i32) {
         self.window.scroll(delta);
+    }
+
+    pub(crate) fn scroll_to(&mut self, position: u32) {
+        self.window.scroll_to(position);
     }
 
     pub(crate) fn contains(&self, pos: Position) -> bool {

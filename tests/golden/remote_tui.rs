@@ -1,0 +1,458 @@
+//! The TUI on a `maki serve` elsewhere, with the real binary on both ends and a terminal in
+//! memory: over the fake ssh of [`crate::remote`], and beside it on the daemon's socket.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::iter::repeat_n;
+use std::mem;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::ptr;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+
+use rustix::process::{Pid, Signal, kill_process, setsid};
+use rustix::termios::{LocalModes, tcgetattr};
+use serde_json::json;
+
+use crate::harness::{BASH_TOOL, HANG_GUARD, MODEL, Sandbox, assert_append_only};
+use crate::remote::{HOST, REMOTE_FLAG, Remote, SSH, processes_under};
+use crate::scripted_provider::{ScriptedProvider, Turn, gate};
+
+const COLUMNS: usize = 120;
+const ROWS: usize = 40;
+const ESCAPE: char = '\u{1b}';
+const BELL: char = '\u{7}';
+const TERM_VAR: &str = "TERM";
+const TERM: &str = "xterm-256color";
+const ENTER: &str = "\r";
+const EXIT_LINE: &str = "/exit\r";
+
+const PROJECT_DIR: &str = ".maki";
+const PROJECT_INIT: &str = "init.lua";
+const TRUST_KEYS: &str = "t/y";
+const YES: &str = "y";
+const FIRST: &str = "say something";
+const FIRST_ANSWER: &str = "Something it is.";
+const SECOND: &str = "run the echo";
+const SECOND_ANSWER: &str = "It echoed.";
+const THIRD: &str = "take your time";
+const THIRD_ANSWER: &str = "That took a while.";
+const CALL: &str = "toolu_echo";
+const ASKS: &str = "Permission Required";
+const RESUMES: &str = "maki --remote box:";
+const READY: &str = "[BUILD]";
+const PASSWORD: &str = "me@box's password:";
+/// The first answer, the call and its answer, and the last one.
+const MODEL_REQUESTS: usize = 4;
+/// 128 and the number of the signal, as a shell reports one.
+const HUNG_UP: i32 = 129;
+const TERMINATED: i32 = 143;
+
+const NO_TERMINAL: &str = "cannot open a terminal";
+const NO_PROJECT: &str = "the test ships a gated file";
+const NOT_STARTED: &str = "maki does not start";
+const NEVER_SHOWN: &str = "the screen never came to show";
+const NEVER_ENDED: &str = "maki never exited";
+const SSH_STAYED: &str = "an ssh outlived the TUI";
+
+/// What a terminal shows, as far as the text goes.
+struct Screen {
+    cells: Vec<char>,
+    row: usize,
+    column: usize,
+    /// The start of a sequence the last read cut.
+    cut: String,
+    ended: bool,
+}
+
+impl Screen {
+    fn new() -> Self {
+        Self {
+            cells: vec![' '; COLUMNS * ROWS],
+            row: 0,
+            column: 0,
+            cut: String::new(),
+            ended: false,
+        }
+    }
+
+    fn text(&self) -> String {
+        let rows = self.cells.chunks(COLUMNS);
+        let rows = rows.map(|row| row.iter().collect::<String>().trim_end().to_owned());
+        rows.collect::<Vec<_>>().join("\n")
+    }
+
+    fn write(&mut self, output: &str) {
+        let output = mem::take(&mut self.cut) + output;
+        let mut rest = output.as_str();
+        while let Some(symbol) = rest.chars().next() {
+            let Some(len) = sequence_len(rest) else {
+                rest.clone_into(&mut self.cut);
+                return;
+            };
+            match symbol {
+                ESCAPE => self.obey(&rest[1..len]),
+                '\r' => self.column = 0,
+                '\n' => self.next_row(),
+                symbol if symbol.is_control() => {}
+                symbol => self.put(symbol),
+            }
+            rest = &rest[len..];
+        }
+    }
+
+    fn put(&mut self, symbol: char) {
+        if self.column == COLUMNS {
+            self.column = 0;
+            self.next_row();
+        }
+        self.cells[self.row * COLUMNS + self.column] = symbol;
+        self.column += 1;
+    }
+
+    fn next_row(&mut self) {
+        if self.row + 1 < ROWS {
+            self.row += 1;
+            return;
+        }
+        self.cells.drain(..COLUMNS);
+        self.cells.extend(repeat_n(' ', COLUMNS));
+    }
+
+    /// Only what moves the cursor or clears, as nothing else changes the text.
+    fn obey(&mut self, sequence: &str) {
+        let Some(sequence) = sequence.strip_prefix('[') else {
+            return;
+        };
+        let (numbers, end) = sequence.split_at(sequence.len() - 1);
+        let mut numbers = numbers.split(';').map(|number| number.parse().ok());
+        let mut number = || numbers.next().flatten().unwrap_or(1).max(1) - 1;
+        let at = self.row * COLUMNS + self.column.min(COLUMNS - 1);
+        match end {
+            "H" => (self.row, self.column) = (number().min(ROWS - 1), number().min(COLUMNS - 1)),
+            "J" => self.cells.fill(' '),
+            "K" => self.cells[at..(self.row + 1) * COLUMNS].fill(' '),
+            _ => {}
+        }
+    }
+}
+
+/// How many bytes the character or the whole sequence at the start of `text` takes. `None`
+/// if there is more of it to come.
+fn sequence_len(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    let (_, first) = chars.next()?;
+    if first != ESCAPE {
+        return Some(first.len_utf8());
+    }
+    let (_, kind) = chars.next()?;
+    let end = match kind {
+        '[' => chars.find(|(_, symbol)| ('@'..='~').contains(symbol))?,
+        ']' | 'P' | '_' | '^' => {
+            let mut last = kind;
+            chars.find(|(_, symbol)| {
+                let ends = *symbol == BELL || (last, *symbol) == (ESCAPE, '\\');
+                last = *symbol;
+                ends
+            })?
+        }
+        '(' | ')' => chars.next()?,
+        _ => return Some(ESCAPE.len_utf8() + kind.len_utf8()),
+    };
+    Some(end.0 + end.1.len_utf8())
+}
+
+type Shown = Arc<(Mutex<Screen>, Condvar)>;
+
+/// A terminal with maki in it.
+struct Tui {
+    terminal: File,
+    shown: Shown,
+    maki: Child,
+}
+
+impl Tui {
+    fn start(mut command: Command) -> Self {
+        let (terminal, end) = open_terminal();
+        let streams = [&end; 3].map(|end| Stdio::from(end.try_clone().expect(NO_TERMINAL)));
+        let [input, output, errors] = streams;
+        command
+            .env(TERM_VAR, TERM)
+            .stdin(input)
+            .stdout(output)
+            .stderr(errors);
+        // SAFETY: setsid and ioctl are async-signal-safe, so they are sound in pre_exec.
+        unsafe {
+            command.pre_exec(|| {
+                setsid()?;
+                libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0);
+                Ok(())
+            });
+        }
+        let maki = command.spawn().expect(NOT_STARTED);
+        let shown = Shown::new((Mutex::new(Screen::new()), Condvar::new()));
+        let output = terminal.try_clone().expect(NO_TERMINAL);
+        let screen = Arc::clone(&shown);
+        thread::spawn(move || watch(output, &screen));
+        Self {
+            terminal,
+            shown,
+            maki,
+        }
+    }
+
+    fn types(&mut self, keys: &str) {
+        self.terminal.write_all(keys.as_bytes()).expect(NO_TERMINAL);
+    }
+
+    fn until(&self, what: &str, is: impl Fn(&Screen) -> bool) -> String {
+        let (screen, changed) = &*self.shown;
+        let screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
+        let (screen, waited) = changed
+            .wait_timeout_while(screen, HANG_GUARD, |screen| !is(screen))
+            .unwrap_or_else(PoisonError::into_inner);
+        let text = screen.text();
+        assert!(!waited.timed_out(), "{NEVER_SHOWN} {what}:\n{text}");
+        text
+    }
+
+    fn shows(&self, text: &str) -> String {
+        self.until(text, |screen| screen.text().contains(text))
+    }
+
+    fn lacks(&self, text: &str) {
+        self.until(&format!("no {text}"), |screen| {
+            !screen.text().contains(text)
+        });
+    }
+
+    /// The screen it left, once it is gone.
+    fn exits(mut self) -> (String, ExitStatus) {
+        let left = self.until(NEVER_ENDED, |screen| screen.ended);
+        (left, self.maki.wait().expect(NEVER_ENDED))
+    }
+}
+
+/// However the test ends, no maki stays.
+impl Drop for Tui {
+    fn drop(&mut self) {
+        let _ = self.maki.kill();
+        let _ = self.maki.wait();
+    }
+}
+
+fn open_terminal() -> (File, OwnedFd) {
+    let size = libc::winsize {
+        ws_row: ROWS as u16,
+        ws_col: COLUMNS as u16,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut terminal, mut end) = (0, 0);
+    // SAFETY: both fds are written before they are read, and null asks for the defaults.
+    let opened = unsafe {
+        libc::openpty(
+            &raw mut terminal,
+            &raw mut end,
+            ptr::null_mut(),
+            ptr::null(),
+            &raw const size,
+        )
+    };
+    assert_eq!(opened, 0, "{NO_TERMINAL}");
+    // SAFETY: openpty just opened them, and nothing else owns them. A child must hold neither
+    // but as its own streams, or the terminal never ends.
+    unsafe {
+        for fd in [terminal, end] {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        (File::from_raw_fd(terminal), OwnedFd::from_raw_fd(end))
+    }
+}
+
+/// Ends with an error once the last process lets go of the terminal.
+fn watch(mut output: File, shown: &Shown) {
+    let (screen, changed) = &**shown;
+    let mut bytes = Vec::new();
+    let mut read = [0; 4096];
+    loop {
+        let len = output.read(&mut read).unwrap_or(0);
+        bytes.extend_from_slice(&read[..len]);
+        let whole = match str::from_utf8(&bytes) {
+            Ok(text) => text.len(),
+            Err(cut) => cut.valid_up_to(),
+        };
+        let mut screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
+        screen.write(&String::from_utf8_lossy(&bytes[..whole]));
+        bytes.drain(..whole);
+        screen.ended = len == 0;
+        changed.notify_all();
+        if len == 0 {
+            return;
+        }
+    }
+}
+
+/// Two terminals on one session. One goes through ssh, trusts the folder, loses its link in
+/// a run and quits in the next. The other answers beside it and sees all of it.
+#[test]
+fn the_tui_runs_a_session_of_another_host() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.cwd().join(PROJECT_DIR);
+    let shipped = fs::create_dir(&project).and_then(|()| fs::write(project.join(PROJECT_INIT), ""));
+    shipped.expect(NO_PROJECT);
+    let [(second, opens_second), (third, opens_third)] = [gate(), gate()];
+    let gated = |gate, answer| Turn::Gated {
+        gate,
+        then: Box::new(Turn::Text(answer)),
+    };
+    let provider = ScriptedProvider::start(vec![
+        Turn::Text(FIRST_ANSWER),
+        Turn::tool(
+            CALL,
+            BASH_TOOL,
+            json!({"command": "echo hi", "description": "Say hi"}),
+        ),
+        gated(second, SECOND_ANSWER),
+        gated(third, THIRD_ANSWER),
+    ]);
+    let remote = Remote::new(&sandbox, &provider);
+    let maki = |target: &str, args: &[&str]| {
+        let mut command = remote.command(&sandbox, &provider);
+        command.args([REMOTE_FLAG, target]).args(args);
+        Tui::start(command)
+    };
+
+    let mut far = maki(HOST, &["-m", MODEL]);
+    far.shows(TRUST_KEYS);
+    far.types(YES);
+    far.lacks(TRUST_KEYS);
+    far.types(FIRST);
+    far.types(ENTER);
+    far.shows(FIRST_ANSWER);
+    // The bar comes last in a frame, which one read may cut.
+    far.shows(&format!("{HOST}:{}", sandbox.cwd().display()));
+
+    let socket = format!("unix:{}", remote.socket().display());
+    let mut near = maki(&socket, &["-c"]);
+    near.shows(FIRST_ANSWER);
+    near.types(SECOND);
+    near.types(ENTER);
+    near.shows(ASKS);
+    far.shows(ASKS);
+    far.types(YES);
+    near.lacks(ASKS);
+
+    opens_second.await_request();
+    for link in remote.links() {
+        link.signal(Signal::TERM);
+    }
+    opens_second.open();
+    near.shows(SECOND_ANSWER);
+    far.shows(SECOND_ANSWER);
+
+    far.types(THIRD);
+    far.types(ENTER);
+    opens_third.await_request();
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let resumes = format!("{RESUMES}{} -r ", sandbox.cwd().display());
+    assert!(left.contains(&resumes), "{left}");
+    let is_ssh = |args: &Vec<String>| args.iter().any(|arg| arg.ends_with(&format!("/{SSH}")));
+    let stayed = processes_under(sandbox.home());
+    let stayed: Vec<_> = stayed.iter().filter(|(_, args)| is_ssh(args)).collect();
+    assert!(stayed.is_empty(), "{SSH_STAYED}: {stayed:?}");
+
+    opens_third.open();
+    near.shows(THIRD_ANSWER);
+    let pid = Pid::from_child(&near.maki);
+    kill_process(pid, Signal::HUP).expect(NEVER_ENDED);
+    let (left, status) = near.exits();
+    assert_eq!(
+        (status.code(), status.signal()),
+        (Some(HUNG_UP), None),
+        "{left}"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), MODEL_REQUESTS, "{requests:#?}");
+    assert_append_only(&requests);
+}
+
+/// Before the host told any message of the session.
+#[test]
+fn a_quit_right_behind_the_first_prompt_says_how_to_come_back() {
+    let sandbox = Sandbox::new();
+    let (held, _keeper) = gate();
+    let provider = ScriptedProvider::start(vec![Turn::Gated {
+        gate: held,
+        then: Box::new(Turn::Text(FIRST_ANSWER)),
+    }]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
+    let mut far = Tui::start(command);
+    far.shows(READY);
+
+    far.types(&format!("{FIRST}{ENTER}{EXIT_LINE}"));
+
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    assert!(left.contains(RESUMES), "{left}");
+}
+
+#[test]
+fn a_login_cut_short_leaves_the_echo_on() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(Vec::new());
+    let remote = Remote::new(&sandbox, &provider);
+    remote.asks_for_a_password(PASSWORD);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST]);
+    let far = Tui::start(command);
+    let terminal = far.terminal.try_clone().expect(NO_TERMINAL);
+    let echoes = || {
+        let modes = tcgetattr(&terminal).expect(NO_TERMINAL);
+        modes.local_modes.contains(LocalModes::ECHO)
+    };
+    far.shows(PASSWORD);
+    assert!(!echoes());
+
+    kill_process(Pid::from_child(&far.maki), Signal::TERM).expect(NEVER_ENDED);
+
+    let (left, status) = far.exits();
+    assert_eq!(status.code(), Some(TERMINATED), "{left}");
+    assert!(echoes(), "{left}");
+}
+
+/// The next daemon has the session file, and gets the prompt typed meanwhile once.
+#[test]
+fn a_restart_of_the_host_does_not_end_the_tui() {
+    let sandbox = Sandbox::new();
+    let provider =
+        ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER), Turn::Text(SECOND_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
+    let mut far = Tui::start(command);
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+
+    let daemons = remote.daemons();
+    for daemon in &daemons {
+        kill_process(*daemon, Signal::TERM).expect(NEVER_ENDED);
+    }
+    // One on its way out may still take the prompt, and then the user hears that it is lost.
+    remote.outlives(&daemons);
+    far.types(&format!("{SECOND}{ENTER}"));
+
+    far.shows(SECOND_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    assert_eq!(provider.requests().len(), 2);
+}

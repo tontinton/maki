@@ -15,7 +15,7 @@ use crate::image;
 use crate::repaint::Dirty;
 
 use super::image_paste::{spawn_read, take_ready};
-use super::{App, InputWriter, MAIN_CHAT, Msg, ScrollDrag};
+use super::{App, InputWriter, MAIN_CHAT, Msg, NOT_HERE_MSG, ScrollDrag};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -127,8 +127,7 @@ impl App {
             ScrollOwner::LoginPicker => self.login_picker.scroll_to(position),
             ScrollOwner::McpPicker => self.mcp_picker.scroll_to(position),
             ScrollOwner::Permissions => self.permissions_picker.scroll_to(position),
-            #[cfg(test)]
-            ScrollOwner::Form => {}
+            ScrollOwner::Form => self.host_forms.scroll_to(position),
         }
     }
 
@@ -144,6 +143,13 @@ impl App {
             }
             outcome => outcome,
         };
+        // Its plugin is on the host, which hears of no clicks yet.
+        if self.elsewhere.is_some()
+            && outcome == ClickOutcome::Handled
+            && self.chats[chat].is_plugin_drawn(row, area)
+        {
+            self.flash(NOT_HERE_MSG.into());
+        }
         self.handle_click_outcome(outcome);
     }
 
@@ -162,7 +168,8 @@ impl App {
     }
 
     /// What the chat input does with a paste no one else took: a line that is
-    /// an image path attaches the image, otherwise the text goes in.
+    /// an image path attaches the image, otherwise the text goes in. On a tab of another
+    /// host a path of no file here is one there, so it stays text.
     pub(super) fn builtin_paste(&mut self, text: &str) {
         // A finished tab has no input box, so the paste goes to the main
         // chat, the way typed keys do.
@@ -172,7 +179,9 @@ impl App {
         }
         let mut any_image = false;
         for line in text.lines() {
-            if let Some((path, media_type)) = image::try_parse_image_path(line) {
+            if let Some((path, media_type)) = image::try_parse_image_path(line)
+                && (self.elsewhere.is_none() || path.is_file())
+            {
                 self.start_file_image_paste(path, media_type);
                 any_image = true;
             }

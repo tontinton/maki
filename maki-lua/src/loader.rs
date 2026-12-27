@@ -1143,9 +1143,15 @@ impl EventHandle {
         self.background.stop_in(chat, id)
     }
 
+    /// For a frontend whose plugins run on another host. Nothing reads what goes in, and
+    /// whoever waits for an answer hears at once that none comes.
+    pub fn detached() -> Self {
+        Self::from_tx(unbounded_channel().0)
+    }
+
     #[doc(hidden)]
     pub fn disconnected_for_test() -> Self {
-        Self::from_tx(unbounded_channel().0)
+        Self::detached()
     }
 
     /// Whether a plugin is layering either of the plan form slots. False on a

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
+use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 
@@ -9,13 +10,14 @@ use crate::theme;
 use maki_agent::{AgentInput, AgentMode, InputSource};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_protocol::{Mode as SessionMode, SessionConfig};
-use maki_providers::{Model, RequestOptions};
+use maki_providers::{Model, RequestOptions, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::plans;
 use maki_storage::sessions::StoredThinking;
 use ratatui::style::{Color, Modifier, Style};
 use tracing::{debug, warn};
 
+use super::elsewhere::unknown_model;
 use super::{App, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +113,7 @@ impl App {
         let Some(path) = self.state.plan.path() else {
             return false;
         };
-        let content = match fs::read_to_string(path) {
+        let content = match self.read_plan(path) {
             Ok(content) => content,
             Err(error) => {
                 debug!(path = %path.display(), %error, "no plan revision to offer");
@@ -129,8 +131,20 @@ impl App {
         true
     }
 
+    /// The plan as its file has it. The one of another host is not on this disk, even if
+    /// a file of that name is.
+    pub(super) fn read_plan(&self, path: &Path) -> io::Result<String> {
+        match self.elsewhere {
+            Some(_) => Err(io::ErrorKind::Unsupported.into()),
+            None => fs::read_to_string(path),
+        }
+    }
+
     pub(super) fn enter_plan(&mut self) {
-        self.state.plan.allocate_path(&self.storage);
+        // Another host names the file itself, and tells it with its settings.
+        if self.elsewhere.is_none() {
+            self.state.plan.allocate_path(&self.storage);
+        }
         self.state.mode = Mode::Plan;
     }
 
@@ -157,7 +171,10 @@ impl App {
             Mode::Plan => match self.state.plan.path() {
                 Some(p) => AgentMode::Plan(p.to_path_buf()),
                 None => {
-                    debug_assert!(false, "Plan mode without path - invariant violated");
+                    debug_assert!(
+                        self.elsewhere.is_some(),
+                        "Plan mode without path - invariant violated"
+                    );
                     AgentMode::Build
                 }
             },
@@ -176,8 +193,17 @@ impl App {
     }
 
     /// The settings the host runs the tab's session with: what the next
-    /// prompt would be sent under.
+    /// prompt would be sent under. What the user did not change on another host is as
+    /// that has it.
     pub(crate) fn session_config(&self) -> SessionConfig {
+        let shown = self.shown_config();
+        match &self.elsewhere {
+            Some(elsewhere) => elsewhere.as_told(shown),
+            None => shown,
+        }
+    }
+
+    pub(super) fn shown_config(&self) -> SessionConfig {
         let RequestOptions { thinking, fast, .. } = self.request_options();
         SessionConfig {
             model: self.state.model.spec(),
@@ -199,13 +225,16 @@ impl App {
     /// or the host kept when it refused the tab's change. Returns what the host
     /// now knows of the tab's settings. A thinking level that followed the model,
     /// or that another client took back, is not among them, so it goes out as the
-    /// tab's own change.
+    /// tab's own change. Another host finds the level itself.
     pub(crate) fn adopt_config(&mut self, config: &SessionConfig) -> SessionConfig {
         let is_same_level = config.thinking == self.session_config().thinking;
         if config.model != self.state.model.spec() {
-            match Model::from_spec(&config.model) {
-                Ok(model) => self.state.update_model(&model),
-                Err(error) => warn!(model = %config.model, %error, "a model this tab cannot show"),
+            match (Model::from_spec(&config.model), &self.elsewhere) {
+                (Ok(model), _) => self.state.update_model(&model),
+                (Err(_), Some(_)) => self.state.update_model(&unknown_model(&config.model)),
+                (Err(error), None) => {
+                    warn!(model = %config.model, %error, "a model this tab cannot show")
+                }
             }
         }
         match &config.mode {
@@ -239,6 +268,13 @@ impl App {
             self.state.set_context_window(config.context_window);
             let model = self.state.catalog_model().clone();
             self.state.update_model(&model);
+        }
+        if self.elsewhere.is_some() {
+            if config.thinking.is_none() && !is_same_level {
+                self.state.pick_thinking(ThinkingConfig::Off);
+            }
+            self.takes_as_told(config.clone());
+            return config.clone();
         }
         let mut known = self.session_config();
         if is_same_level || config.thinking.is_none() {

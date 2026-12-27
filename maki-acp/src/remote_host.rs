@@ -43,7 +43,7 @@ use crate::native::{
     SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, UPGRADE, api_error,
 };
 
-const PEER: &str = "the maki host";
+pub(crate) const PEER: &str = "the maki host";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The first redial is at once, the next after this, doubling up to
 /// [`RECONNECT_MAX`].
@@ -89,6 +89,12 @@ pub trait Dialer: Send + Sync + 'static {
     fn probe_interval(&self) -> Option<Duration> {
         None
     }
+
+    /// What kept the last dial from the host, if the dialer heard more of it than the
+    /// connection did, as ssh says it.
+    async fn last_words(&self) -> Option<String> {
+        None
+    }
 }
 
 pub struct RemoteHost {
@@ -106,6 +112,8 @@ pub enum LinkState {
         /// When it was noticed. A link that went quiet shows only by a
         /// [`Dialer::probe_interval`].
         since: Instant,
+        /// What the last dial failed with. `None` until one did.
+        why: Option<String>,
     },
     /// Out of reach for good. Every call fails with this.
     Gone(ApiError),
@@ -438,7 +446,7 @@ impl Shared {
         let since = Instant::now();
         Arc::new(Self {
             link: watch::channel(Link::Down).0,
-            state: watch::channel(LinkState::Down { since }).0,
+            state: watch::channel(LinkState::Down { since, why: None }).0,
             info: Mutex::default(),
             feeds: Mutex::default(),
             feed_capacity,
@@ -460,6 +468,7 @@ impl Shared {
                     (Link::Rejoining(_) | Link::Down, LinkState::Down { .. }) => return false,
                     (Link::Rejoining(_) | Link::Down, _) => LinkState::Down {
                         since: Instant::now(),
+                        why: None,
                     },
                 };
                 *state = shown;
@@ -471,6 +480,16 @@ impl Shared {
             *link = next;
             true
         })
+    }
+
+    fn dial_failed(&self, error: String) {
+        self.state.send_if_modified(|state| match state {
+            LinkState::Down { why, .. } if why.as_ref() != Some(&error) => {
+                *why = Some(error);
+                true
+            }
+            _ => false,
+        });
     }
 
     /// Resolves once the host is out of reach for good.
@@ -858,6 +877,11 @@ async fn dial_until(
                     return Err(e);
                 }
                 debug!(attempt, error = %e, "could not reach the host again");
+                let error = match e {
+                    ApiError::Transport { message } => message,
+                    error => error.to_string(),
+                };
+                shared.dial_failed(dialer.last_words().await.unwrap_or(error));
             }
         }
         attempt += 1;

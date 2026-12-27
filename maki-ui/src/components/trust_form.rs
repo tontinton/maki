@@ -1,8 +1,6 @@
 //! The folder-trust question of a host on another machine. The words, the
 //! choices and their keys are the ones of the card a local maki shows.
 
-use std::path::Path;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_config::project::{TrustAnswer, named_trust_question_lines};
 use maki_lua::Key;
@@ -23,13 +21,12 @@ pub(crate) struct TrustForm {
 }
 
 impl TrustForm {
-    /// Takes the fields of an `Ask::Trust`.
-    pub(crate) fn new(path: &Path, present: &[String], added: &[String]) -> Self {
+    /// Takes the fields of an `Ask::Trust`, with the host in front of the {folder}.
+    pub(crate) fn new(folder: &str, present: &[String], added: &[String]) -> Self {
         let names = |files: &[String]| files.iter().map(|file| marked(file)).collect::<Vec<_>>();
-        let folder = marked(&path.to_string_lossy());
         Self {
             card: TrustCard::with_body(named_trust_question_lines(
-                folder,
+                marked(folder),
                 &names(present),
                 &names(added),
             )),
@@ -73,6 +70,10 @@ impl TrustForm {
         self.window.scroll(delta);
     }
 
+    pub(crate) fn scroll_to(&mut self, position: u32) {
+        self.window.scroll_to(position);
+    }
+
     pub(crate) fn contains(&self, pos: Position) -> bool {
         self.window.contains(pos)
     }
@@ -81,9 +82,11 @@ impl TrustForm {
         self.rows(width).height(screen_rows)
     }
 
-    pub(crate) fn view(&mut self, frame: &mut Frame, area: Rect) {
+    /// Names its keys only once it `listens` to them.
+    pub(crate) fn view(&mut self, frame: &mut Frame, area: Rect, listens: bool) {
         let rows = self.rows(area.width);
-        self.window.view(frame, area, TITLE, HINTS, rows);
+        let hints = if listens { HINTS } else { &[] };
+        self.window.view(frame, area, TITLE, hints, rows);
     }
 
     /// The choices are pinned, so a long list of files never hides them.
@@ -147,17 +150,13 @@ mod tests {
     }
 
     fn form() -> TrustForm {
-        TrustForm::new(
-            Path::new(FOLDER),
-            &files(&["init.lua", "mcp.toml", NEWER_FILE]),
-            &[],
-        )
+        TrustForm::new(FOLDER, &files(&["init.lua", "mcp.toml", NEWER_FILE]), &[])
     }
 
     fn draw(form: &mut TrustForm, width: u16, height: u16) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| form.view(frame, frame.area()))
+            .draw(|frame| form.view(frame, frame.area(), true))
             .unwrap();
         terminal
     }
@@ -208,7 +207,7 @@ mod tests {
     #[test_case(&["mcp.toml"], NEWER_FILE, false ; "but_none_the_user_said_yes_to")]
     fn it_names_the_files_the_answer_is_about(added: &[&str], file: &str, named: bool) {
         let present = files(&["mcp.toml", NEWER_FILE]);
-        let mut form = TrustForm::new(Path::new(FOLDER), &present, &files(added));
+        let mut form = TrustForm::new(FOLDER, &present, &files(added));
         let drawn = text(&draw(&mut form, WIDTH, SCREEN_ROWS));
         assert!(drawn.contains(FOLDER));
         assert_eq!(drawn.contains(file), named, "{drawn}");
@@ -218,7 +217,7 @@ mod tests {
     #[test]
     fn hostile_text_fits_any_size_and_never_reaches_the_terminal_raw() {
         let names: Vec<String> = (0..50).map(|n| format!("{HOSTILE}{n}")).collect();
-        let mut form = TrustForm::new(Path::new(HOSTILE), &names, &[]);
+        let mut form = TrustForm::new(HOSTILE, &names, &[]);
         assert!(text(&draw(&mut form, WIDTH, SCREEN_ROWS)).contains("/a\u{fffd}This"));
         for (width, height) in (0..40).flat_map(|w| (0..30).map(move |h| (w, h))) {
             let height = form.height(width, height);
@@ -240,7 +239,7 @@ mod tests {
     #[test]
     fn a_long_list_of_files_scrolls_between_the_folder_and_the_choices() {
         let names: Vec<String> = (0..200).map(|n| format!("file{n}.lua")).collect();
-        let mut form = TrustForm::new(Path::new(FOLDER), &names, &[]);
+        let mut form = TrustForm::new(FOLDER, &names, &[]);
         let height = form.height(WIDTH, SCREEN_ROWS);
         let first = text(&draw(&mut form, WIDTH, height));
         assert!(first.contains(FOLDER) && first.contains("Never"), "{first}");

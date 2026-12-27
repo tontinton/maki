@@ -25,8 +25,8 @@ use crate::harness::{
 use crate::scripted_provider::{GateKeeper, ScriptedProvider, Turn, gate};
 use crate::sdk::{self, SDK_ARGS};
 
-const HOST: &str = "box";
-const REMOTE_FLAG: &str = "--remote";
+pub const HOST: &str = "box";
+pub const REMOTE_FLAG: &str = "--remote";
 const PRINT_ARGS: [&str; 5] = ["-p", "--output-format", "json", "-m", MODEL];
 const PROMPT: &str = "Write note.txt, then say so";
 const FILE_NAME: &str = "note.txt";
@@ -73,6 +73,13 @@ echo "$$ $!" >"$link/relay.tmp"
 mv "$link/relay.tmp" "$link/relay"
 exec cat <"$link/down" 2>/dev/null 3<&-
 "#;
+/// An ssh that waits for a password, as it does with the echo of the terminal off.
+const ASKING_SSH: &str = r#"#!/bin/sh
+stty -echo </dev/tty
+echo "@ASKS@" >/dev/tty
+exec sleep 1000
+"#;
+const ASKS_PLACEHOLDER: &str = "@ASKS@";
 const LINKS_PLACEHOLDER: &str = "@LINKS@";
 const BANNER_PLACEHOLDER: &str = "@BANNER@";
 const BANNER: &str = "Welcome to box";
@@ -80,13 +87,14 @@ const REFUSE_PLACEHOLDER: &str = "@REFUSE@";
 const REFUSE_FILE: &str = "refuse";
 const REFUSAL_PLACEHOLDER: &str = "@REFUSAL@";
 const REFUSAL: &str = "me@box: Permission denied (publickey,password).";
-const SSH: &str = "ssh";
+pub const SSH: &str = "ssh";
 const MAKI: &str = "maki";
 const BIN_DIR: &str = "bin";
 const LINKS_DIR: &str = "links";
 const RUNTIME_DIR: &str = "run";
 /// What the login shell names instead, where no client looks.
 const LOGIN_RUNTIME_DIR: &str = "login-run";
+const SOCKET_FILE: &str = "maki/serve.sock";
 const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
 const RELAY_FILE: &str = "relay";
 const SHELL_VAR: &str = "SHELL";
@@ -117,6 +125,7 @@ const RELAY_UNREADABLE: &str = "the fake ssh named no relay pids";
 const NOT_ONE_LINK: &str = "the run dialed the host other than once before the drop";
 const NOT_ONE_DAEMON: &str = "not exactly one maki serve ran on the host";
 const DAEMON_REPLACED: &str = "the redial left other than the first maki serve running";
+const DAEMON_STAYED: &str = "a maki serve that was told to stop runs on";
 const NEVER_STOPPED: &str = "the link's cats never stopped";
 const NOT_REDIALED: &str = "the client never dialed the host again";
 const LINK_ENDED: &str = "the stalled link ended, so the client never had to notice it";
@@ -140,7 +149,7 @@ enum Cut {
 
 /// One dial's link: the `cat` toward the client, then the one toward the host.
 #[derive(Debug)]
-struct Link([Pid; 2]);
+pub struct Link([Pid; 2]);
 
 impl Link {
     fn parse(relay: &str) -> Self {
@@ -151,7 +160,7 @@ impl Link {
         Self(pids.try_into().expect(RELAY_UNREADABLE))
     }
 
-    fn signal(&self, signal: Signal) {
+    pub fn signal(&self, signal: Signal) {
         for pid in self.0 {
             let _ = kill_process(pid, signal);
         }
@@ -183,7 +192,7 @@ struct Dropped {
 /// reached if it binds the socket its start waits on. Dropping it stops the
 /// host's daemon and kills whatever the run left behind, even when a test
 /// failed.
-struct Remote {
+pub struct Remote {
     dir: TempDir,
     home: PathBuf,
     path: OsString,
@@ -191,7 +200,7 @@ struct Remote {
 }
 
 impl Remote {
-    fn new(sandbox: &Sandbox, provider: &ScriptedProvider) -> Self {
+    pub fn new(sandbox: &Sandbox, provider: &ScriptedProvider) -> Self {
         let dir = TempDir::new().expect(SETUP_FAILED);
         let [bin, links, runtime, login_runtime] =
             [BIN_DIR, LINKS_DIR, RUNTIME_DIR, LOGIN_RUNTIME_DIR].map(|name| dir.path().join(name));
@@ -242,7 +251,7 @@ impl Remote {
     /// The binary as `sandbox` runs it, reaching the host through the fake
     /// ssh, whose `maki attach --stdio` inherits this env. The daemon it
     /// starts takes only the base env of it, under the login env.
-    fn command(&self, sandbox: &Sandbox, provider: &ScriptedProvider) -> Command {
+    pub fn command(&self, sandbox: &Sandbox, provider: &ScriptedProvider) -> Command {
         let mut command = sandbox.command(provider);
         command
             .env(PATH_VAR, &self.path)
@@ -251,8 +260,13 @@ impl Remote {
         command
     }
 
+    /// Where the host's daemon listens.
+    pub fn socket(&self) -> PathBuf {
+        self.dir.path().join(RUNTIME_DIR).join(SOCKET_FILE)
+    }
+
     /// Every link the fake ssh finished setting up.
-    fn links(&self) -> Vec<Link> {
+    pub fn links(&self) -> Vec<Link> {
         fs::read_dir(self.dir.path().join(LINKS_DIR))
             .into_iter()
             .flatten()
@@ -260,6 +274,12 @@ impl Remote {
             .filter_map(|entry| fs::read_to_string(entry.path().join(RELAY_FILE)).ok())
             .map(|relay| Link::parse(&relay))
             .collect()
+    }
+
+    /// ssh `asks` on the terminal, and nobody answers.
+    pub fn asks_for_a_password(&self, asks: &str) {
+        let ssh = self.dir.path().join(BIN_DIR).join(SSH);
+        fs::write(ssh, ASKING_SSH.replace(ASKS_PLACEHOLDER, asks)).expect(SETUP_FAILED);
     }
 
     /// Only the first login works.
@@ -272,7 +292,7 @@ impl Remote {
         tries.lines().count()
     }
 
-    fn daemons(&self) -> Vec<Pid> {
+    pub fn daemons(&self) -> Vec<Pid> {
         processes_under(&self.home)
             .into_iter()
             .filter(|(_, args)| {
@@ -281,6 +301,16 @@ impl Remote {
             })
             .map(|(pid, _)| pid)
             .collect()
+    }
+
+    /// Waits until none of `daemons` runs any more.
+    pub fn outlives(&self, daemons: &[Pid]) {
+        let is_gone = || {
+            self.daemons()
+                .iter()
+                .all(|daemon| !daemons.contains(daemon))
+        };
+        assert!(poll(DAEMON_STOP_DEADLINE, is_gone), "{DAEMON_STAYED}");
     }
 
     /// Waits until the run waits on the model, after its tool call ran on
@@ -364,7 +394,7 @@ fn poll(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
 
 /// Every process whose env has `home` for `HOME`, with its arguments: the
 /// client, the fake ssh's, and the host's daemon and workers.
-fn processes_under(home: &Path) -> Vec<(Pid, Vec<String>)> {
+pub fn processes_under(home: &Path) -> Vec<(Pid, Vec<String>)> {
     let home_var = format!("{HOME_VAR}={}", home.display());
     fs::read_dir(PROC)
         .into_iter()

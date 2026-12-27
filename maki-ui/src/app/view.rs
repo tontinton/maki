@@ -26,6 +26,8 @@ pub(super) struct ViewLayout {
     bottom_area: Rect,
     pub(super) status_area: Rect,
     queue_area: Rect,
+    /// Where a question the user put aside says that it waits.
+    notice_area: Rect,
     panel_windows: Vec<(usize, Rect)>,
     pub(super) input_area: Rect,
     pub(super) splits: SplitLayout,
@@ -34,7 +36,7 @@ pub(super) struct ViewLayout {
 
 impl App {
     fn prompt_open(&self) -> bool {
-        self.pack_review.is_open() || self.permission_prompt.is_open()
+        self.pack_review.is_open() || self.permission_prompt.is_open() || self.host_forms.is_open()
     }
 
     pub(super) fn form_visible(&self) -> bool {
@@ -42,7 +44,7 @@ impl App {
     }
 
     /// The caret of {owner}, the holder of the keyboard: the input box's
-    /// {input}, the permission prompt's {prompt}, the focused window's own, or
+    /// {input}, the {prompt} one of a prompt or a form, the focused window's own, or
     /// the {picker} one for a picker. None for an owner with no text field.
     fn keyboard_caret(
         &self,
@@ -53,7 +55,7 @@ impl App {
     ) -> Option<Position> {
         match owner {
             KeyboardOwner::Chat => input,
-            KeyboardOwner::Permission => prompt,
+            KeyboardOwner::Permission | KeyboardOwner::HostForm => prompt,
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.float_mgr.focused_caret()
             }
@@ -167,17 +169,26 @@ impl App {
             )
         };
         let panel_height: u16 = panel_reqs.iter().map(|(_, h)| *h).sum();
+        let notice_height = if self.host_forms.is_hidden() && !bottom_takeover {
+            self.host_forms.height(inner.width, content.height)
+        } else {
+            0
+        };
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
         let bottom_height = if self.permission_prompt.is_open() {
             self.permission_prompt.height(inner.width).min(max_bottom)
         } else if self.pack_review.is_open() {
             self.pack_review.height(inner.width).min(max_bottom)
+        } else if self.host_forms.is_open() {
+            let wanted = self.host_forms.height(inner.width, content.height);
+            wanted.min(max_bottom)
         } else if below_active {
             0
         } else if self.form_visible() {
             self.plan_form.height(max_bottom).min(max_bottom)
         } else if self.chat_accepts_input() {
-            queue_height + panel_height + self.input_box.height(inner.width).min(max_bottom)
+            let input_height = self.input_box.height(inner.width).min(max_bottom);
+            queue_height + panel_height + notice_height + input_height
         } else {
             panel_height + 1
         };
@@ -191,6 +202,7 @@ impl App {
         for &(_, h) in &panel_reqs {
             constraints.push(Constraint::Length(h));
         }
+        constraints.push(Constraint::Length(notice_height));
         constraints.push(Constraint::Min(1));
 
         let areas = Layout::vertical(constraints).split(bottom_area);
@@ -200,6 +212,7 @@ impl App {
             .enumerate()
             .map(|(i, &(idx, _))| (idx, areas[1 + i]))
             .collect();
+        let notice_area = areas[areas.len() - 2];
         let input_area = areas[areas.len() - 1];
 
         ViewLayout {
@@ -207,6 +220,7 @@ impl App {
             bottom_area,
             status_area,
             queue_area,
+            notice_area,
             panel_windows,
             input_area,
             splits,
@@ -248,6 +262,8 @@ impl App {
             return (None, prompt_caret);
         } else if self.pack_review.is_open() {
             self.pack_review.view(frame, layout.bottom_area);
+        } else if self.host_forms.is_open() {
+            return (None, self.host_forms.view(frame, layout.bottom_area));
         } else if !self.chat_accepts_input() {
             let panel_reqs = self.float_mgr.panel_reqs();
             let panel_h: u16 = panel_reqs.iter().map(|(_, h)| *h).sum();
@@ -280,6 +296,9 @@ impl App {
             queue_panel::view(frame, layout.queue_area, &queue_entries, focus);
             for &(idx, rect) in &layout.panel_windows {
                 self.float_mgr.view_panel(frame, idx, rect);
+            }
+            if layout.notice_area.height > 0 {
+                self.host_forms.view(frame, layout.notice_area);
             }
             let placeholder = self.input_placeholder();
             let panel_hint = self

@@ -287,6 +287,10 @@ impl BackgroundMoves {
     }
 }
 
+fn first_line(text: &str) -> Option<&str> {
+    text.lines().next().filter(|line| !line.is_empty())
+}
+
 /// {one} when {count} is 1, else {count} followed by {many_suffix}.
 pub(crate) fn count_phrase(count: usize, one: &str, many_suffix: &str) -> String {
     if count == 1 {
@@ -350,9 +354,11 @@ impl App {
                         call.tool
                     )));
             } else {
-                self.background_moves
-                    .pending
-                    .push(self.lua_event_handle.request_background(call.id.clone()));
+                let answer = match self.elsewhere {
+                    Some(_) => self.queue.move_to_background(&call.id),
+                    None => self.lua_event_handle.request_background(call.id.clone()),
+                };
+                self.background_moves.pending.push(answer);
             }
         }
         if asked && self.background_moves.pending.is_empty() {
@@ -418,19 +424,19 @@ impl App {
             return;
         };
         row.movable = false;
+        // After a gap the row shows the receipt already, which says nothing of the work.
+        if row.background.take().is_some() {
+            row.tool_output = None;
+            row.annotation = None;
+            row.text = first_line(&row.text).unwrap_or_default().to_owned();
+        }
         row.annotation = row.annotation.as_deref().and_then(without_timeout);
         // Esc may have failed the row just before a racing move landed, as it
         // may have ended a subagent's tab, see `adopt_subagent`.
         if let DisplayRole::Tool(tool) = &mut row.role {
             tool.status = ToolStatus::InProgress;
         }
-        let name = row
-            .text
-            .lines()
-            .next()
-            .filter(|line| !line.is_empty())
-            .unwrap_or(&call.tool)
-            .to_owned();
+        let name = first_line(&row.text).unwrap_or(&call.tool).to_owned();
         let mut chat = self.new_chat(Some(id), name);
         chat.plugin = Some(tool_owner(&Arc::from(call.tool.as_str())));
         chat.backs_moved_call = true;
@@ -708,9 +714,7 @@ impl App {
     /// nobody. A moved batch is its running parts, and a receipt with no tab,
     /// like a moved `bash`, is still one.
     pub(crate) fn awaited_tasks(&self) -> usize {
-        self.live_mailbox()
-            .map(SessionMailbox::outstanding_receipts)
-            .unwrap_or_default()
+        self.receipts()
             .iter()
             .map(|receipt| {
                 self.running_background_tasks()
@@ -719,6 +723,17 @@ impl App {
                     .max(1)
             })
             .sum()
+    }
+
+    /// The calls that moved to the background and still owe the model a result.
+    pub(super) fn receipts(&self) -> Vec<String> {
+        if self.elsewhere.is_some() {
+            let tasks = self.view.background.iter();
+            return tasks.map(|task| task.call.0.clone()).collect();
+        }
+        self.live_mailbox()
+            .map(SessionMailbox::outstanding_receipts)
+            .unwrap_or_default()
     }
 
     /// One rule decides what `/tasks` lists and what every count counts, so
@@ -811,6 +826,10 @@ impl App {
         let chat = &self.chats[idx];
         let live = !chat.is_finished();
         let action = match &chat.plugin {
+            // The plugin runs on that host.
+            Some(_) if live && self.elsewhere.is_some() => {
+                Action::StopTask(ToolCallId(id.to_owned()))
+            }
             Some(plugin) if live => Action::CancelPluginTask {
                 id: id.to_owned(),
                 plugin: Arc::clone(plugin),

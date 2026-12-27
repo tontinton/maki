@@ -53,6 +53,9 @@ impl App {
     /// {depth} is the `maki.api.run_command` hop count, forwarded to a Lua
     /// handler so an alias cycle keeps counting. 0 when the user typed it.
     pub(super) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
+        if let Some(actions) = self.execute_elsewhere(&cmd) {
+            return actions;
+        }
         match cmd.name.as_str() {
             "/compact" => {
                 let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());
@@ -67,7 +70,7 @@ impl App {
             "/usage" => {
                 self.toggle_prompt(self.usage_modal.is_open(), |app| app.usage_modal.toggle());
                 if self.usage_modal.is_open() {
-                    vec![Action::RefreshUsage]
+                    self.fetches(Action::RefreshUsage)
                 } else {
                     vec![]
                 }
@@ -381,7 +384,7 @@ impl App {
     /// this session, and `/context default` (also `auto`, `off`, or `0`) lifts
     /// that cap. `/context model 256000` writes the row for the focused
     /// provider and model, and `/context model default` removes it.
-    fn cmd_context(&mut self, args: &str) -> Vec<Action> {
+    pub(super) fn cmd_context(&mut self, args: &str) -> Vec<Action> {
         let arg = match *args.split_whitespace().collect::<Vec<_>>() {
             [] => {
                 self.flash(self.context_status());

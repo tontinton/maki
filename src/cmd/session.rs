@@ -13,6 +13,8 @@ use color_eyre::eyre::{Context, Report, bail, eyre};
 use serde::Serialize;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+#[cfg(unix)]
+use maki_acp::router::plain_text;
 use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::store_new;
@@ -143,8 +145,8 @@ pub fn list_remote(sessions: Vec<HostSummary>, json: bool) -> Result<()> {
             }
             Some(SessionSummary {
                 id,
-                title: session.title.unwrap_or_default(),
-                cwd: session.cwd.to_string_lossy().into_owned(),
+                title: plain_text(&session.title.unwrap_or_default()),
+                cwd: plain_text(&session.cwd.to_string_lossy()),
                 updated_at: session.updated_at.unwrap_or_default() / MILLIS_PER_SEC,
             })
         })

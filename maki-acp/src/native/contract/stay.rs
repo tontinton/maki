@@ -21,7 +21,7 @@ use super::{
     scripted, subscribe_request, subscriber,
 };
 use crate::front::INITIALIZE;
-use crate::remote_host::{Dialer, LinkState, RemoteHost};
+use crate::remote_host::{Dialer, LinkState, PEER, RemoteHost};
 use crate::testing::{NO_LATENCY, Pipes};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -91,9 +91,13 @@ async fn a_client_that_stays_comes_back_after_the_grace() {
         .expect(SEND_FAILED);
     local.run_ended().await;
     sleep(HOUR).await;
+    let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
     assert_eq!(
         *link.borrow_and_update(),
-        LinkState::Down { since: cut },
+        LinkState::Down {
+            since: cut,
+            why: Some(format!("{PEER}: {refused}")),
+        },
         "{NOT_DOWN}"
     );
 

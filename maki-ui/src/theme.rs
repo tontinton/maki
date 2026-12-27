@@ -217,16 +217,20 @@ fn load_from(user_dir: Option<&Path>, name: &str) -> Result<Theme, String> {
     {
         Theme::from_toml(&toml).map_err(|e| format!("{}: {e}", path.display()))
     } else {
-        BUNDLED_THEMES
-            .iter()
-            .find(|e| e.name == name)
-            .map(|e| Theme::from_toml(e.toml))
-            .unwrap_or_else(|| Err(format!("unknown theme: {name}")))
+        bundled(name)
     }?;
     Ok(Theme {
         name: name.to_owned(),
         ..theme
     })
+}
+
+pub(crate) fn bundled(name: &str) -> Result<Theme, String> {
+    BUNDLED_THEMES
+        .iter()
+        .find(|e| e.name == name)
+        .map(|e| Theme::from_toml(e.toml))
+        .unwrap_or_else(|| Err(format!("unknown theme: {name}")))
 }
 
 fn user_themes_dir() -> Option<PathBuf> {

@@ -83,6 +83,7 @@
 //! What the user names, the level aside, is stored at once. A task whose transcript no
 //! process ever got stays listed in the file, and no tab opens it.
 
+mod beside;
 mod checks;
 mod disk;
 mod overheard;

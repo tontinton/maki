@@ -19,6 +19,7 @@ use futures::future::{Fuse, FusedFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_agent::{AgentEvent, Envelope, EventStreamGuard};
+use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandKey, DropReason, Failure,
     FailureKind, LogEpoch, Mode, Origin, PermissionAsk, QueueItemId, RejectCode, ResumePoint,
@@ -40,6 +41,9 @@ pub(super) const DROPPED: &str = "Not sent";
 const UNRUN: &str = "The session ended or its host restarted before this was seen to run";
 const HOST_RESTARTED: &str = "the host restarted in the middle of the run";
 pub(super) const DROPPED_ON: &str = "dropped on";
+const STOP: &str = "The stop";
+const ANSWER: &str = "The answer";
+const MAY_BE_LOST: &str = "may not have reached the host";
 const CHANGED_ON: &str = "changed on";
 const ANSWERED_ON: &str = "answered on";
 const ANOTHER_CLIENT: &str = "another client";
@@ -117,6 +121,9 @@ pub(crate) enum HostUpdate {
         subagent: Option<String>,
         permission: Box<PermissionAsk>,
     },
+    /// The host asks the user something else, which a plugin or the binary asks for a
+    /// session of this process.
+    Form { id: AskId, ask: Ask },
     /// The ask is settled, by any client or by the host. `note` says where
     /// when another client answered it.
     AskResolved { id: AskId, note: Option<String> },
@@ -644,7 +651,6 @@ impl TabHost {
     /// posted. So the user hears of all that was refused or never got an answer. Waits
     /// for the answers, which must not take long any more. If the session `is_over`, what it
     /// had queued never runs either.
-    #[cfg(test)]
     pub(super) async fn settle(&mut self, is_over: bool) {
         self.posted.close();
         while let Some(posted) = self.posted.recv().await {
@@ -944,6 +950,13 @@ impl TabHost {
                 id.clone(),
                 permission.clone(),
             )),
+            SessionEvent::Ask {
+                id,
+                ask: ask @ (Ask::Question { .. } | Ask::Trust { .. }),
+            } => Some(HostUpdate::Form {
+                id: id.clone(),
+                ask: ask.clone(),
+            }),
             SessionEvent::AskResolved { id, resolver } => {
                 let note = matches!(resolver, AskResolver::Answered)
                     .then(|| self.elsewhere(by))
@@ -1037,6 +1050,9 @@ impl TabHost {
                 self.tell(HostUpdate::RewindTaken(key));
             }
             Asked::Unrun => self.check_unrun(),
+            Asked::Move(told) => {
+                let _ = told.send(MoveOutcome::Moved);
+            }
             _ => {}
         }
     }
@@ -1085,17 +1101,21 @@ impl TabHost {
             Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
             Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
             Asked::SubagentSend => {
-                let reason = subagent_refusal(error);
+                let reason = refusal(error);
                 Some(HostUpdate::SubagentRefused { reason })
+            }
+            Asked::Move(told) => {
+                let _ = told.send(MoveOutcome::NotMovable(refusal(error)));
+                None
             }
             Asked::Answer(id) => match error {
                 ApiError::Rejected {
                     code: RejectCode::AlreadyResolved,
                     ..
                 } => Some(HostUpdate::AnswerLost { id }),
-                _ => is_lost.then_some(HostUpdate::Refused { message }),
+                _ => is_lost.then(|| lost(ANSWER, &message)),
             },
-            Asked::Stop => is_lost.then_some(HostUpdate::Refused { message }),
+            Asked::Stop => is_lost.then(|| lost(STOP, &message)),
             Asked::Unrun => {
                 self.check_unrun();
                 None
@@ -1112,6 +1132,12 @@ impl TabHost {
             self.tell(update);
         }
     }
+}
+
+/// Nobody can tell whether `what` got to the host.
+fn lost(what: &str, why: &str) -> HostUpdate {
+    let message = format!("{what} {MAY_BE_LOST}: {why}");
+    HostUpdate::Refused { message }
 }
 
 fn is_root_start(told: &Sequenced) -> bool {
@@ -1200,9 +1226,9 @@ fn host_ask(origin: Option<&Origin>, id: AskId, permission: Box<PermissionAsk>) 
     }
 }
 
-/// Why the host refused a message typed for a subagent: a rejection's own
-/// message, without the prefix the error adds.
-fn subagent_refusal(error: &ApiError) -> String {
+/// Why the host refused a message typed for a subagent, or to move a call: a
+/// rejection's own message, without the prefix the error adds.
+fn refusal(error: &ApiError) -> String {
     match error {
         ApiError::Rejected { message, .. } => message.clone(),
         _ => error.to_string(),
@@ -1775,8 +1801,8 @@ mod tests {
             session: SessionId(CHILD.into()),
         };
 
-        assert_eq!(subagent_refusal(&rejected), NOT_RUNNING);
-        assert!(subagent_refusal(&ended).contains(CHILD));
+        assert_eq!(refusal(&rejected), NOT_RUNNING);
+        assert!(refusal(&ended).contains(CHILD));
     }
 
     fn at(seq: u64, event: SessionEvent) -> Sequenced {

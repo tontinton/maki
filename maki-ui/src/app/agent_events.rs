@@ -13,7 +13,7 @@ use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{AgentEvent, Envelope, RunOrigin, SharedBuf, SubagentInfo, ToolOutput};
 use maki_config::ToolKey;
 use maki_lua::agent_autocmd::{self, host_event_for};
-use maki_protocol::{AskId, PermissionAsk, SessionId};
+use maki_protocol::{Ask, AskId, PermissionAsk, ProjectAnswers as ToldAnswers, SessionId};
 #[cfg(test)]
 use maki_protocol::{
     Mode, PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent,
@@ -25,6 +25,7 @@ use maki_server::clock::{epoch_ms, now_ms};
 use maki_server::projection::{Child, Input, Projected, Projection};
 use maki_storage::id::MakiId;
 
+use super::elsewhere::project_answers;
 use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, RESTORE_RUN_ID};
 #[cfg(test)]
 use crate::agent::Told;
@@ -636,9 +637,12 @@ impl App {
         tool: ToolKey,
         scopes: Vec<String>,
         reason: Option<String>,
+        told: &ToldAnswers,
     ) {
-        let project_answers =
-            ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
+        let project_answers = match self.elsewhere {
+            Some(_) => project_answers(told),
+            None => ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust),
+        };
         self.open_prompt(|app| {
             app.permission_prompt
                 .push(asker, tool, scopes, project_answers, reason);
@@ -663,6 +667,7 @@ impl App {
             tool,
             scopes,
             reason,
+            project_answers,
             ..
         } = permission;
         let tool = ToolKey::parse(&tool).unwrap_or_else(|_| ToolKey::Native(tool.into()));
@@ -671,7 +676,19 @@ impl App {
             subagent_id: subagent,
             ask,
         };
-        self.ask_permission(asker, tool, scopes, reason);
+        self.ask_permission(asker, tool, scopes, reason, &project_answers);
+    }
+
+    /// Any other ask of the host, for one of its forms.
+    pub(crate) fn host_form(&mut self, ask: AskId, asked: Ask) {
+        // In this process the plugin that asks draws its own.
+        if self.elsewhere.is_none()
+            || self.host_forms.holds(&ask)
+            || self.answered_asks.contains(&ask)
+        {
+            return;
+        }
+        self.open_prompt(|app| app.host_forms.push(ask, asked));
     }
 
     /// The host settled `ask`. When another client answered it while it was
@@ -680,6 +697,7 @@ impl App {
     pub(crate) fn ask_resolved(&mut self, ask: &AskId, note: Option<String>) {
         let answered = self.answered_asks.remove(ask);
         let withdrawn = self.permission_prompt.withdraw(ask);
+        let withdrawn = withdrawn.or_else(|| self.host_forms.withdraw(ask));
         if !answered && withdrawn.is_none() {
             return;
         }
@@ -706,6 +724,7 @@ impl App {
         let settled: Vec<AskId> = self
             .permission_prompt
             .asks()
+            .chain(self.host_forms.asks())
             .filter(|ask| !standing.contains(ask))
             .cloned()
             .collect();
@@ -716,7 +735,7 @@ impl App {
     }
 
     /// Joins `draft` to what the input holds, below it, so neither is lost.
-    fn keep_draft(&mut self, draft: &str) {
+    pub(super) fn keep_draft(&mut self, draft: &str) {
         let buffer = &mut self.input_box.buffer;
         buffer.move_to_end();
         if !buffer.value().trim().is_empty() {

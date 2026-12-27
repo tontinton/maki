@@ -9,11 +9,13 @@ use std::time::Duration;
 use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, SessionMailbox,
 };
+use maki_lua::MoveOutcome;
 use maki_protocol::{
     Cursor, DoneReason, Image, PromptInput, QueueItem as HostItem, QueueItemId, QueuedWork,
     RunCause, RunId, RunOutcome, RunRecord, SessionId, ToolCallId,
 };
 use maki_server::persist::{Leaving, Waiting};
+use tokio::sync::oneshot::{Receiver, channel};
 
 use super::{Action, App, Status};
 
@@ -532,6 +534,15 @@ impl MessageQueue {
         }
     }
 
+    /// See [`TabQueue::move_to_background`].
+    pub(super) fn move_to_background(&self, call: &str) -> Receiver<MoveOutcome> {
+        let shared = self.shared.as_ref();
+        shared.map_or_else(
+            || channel().1,
+            |shared| shared.move_to_background(ToolCallId(call.to_owned())),
+        )
+    }
+
     fn clamp_focus(&mut self) {
         let len = self.panel_len();
         self.focus = match self.focus {
@@ -602,9 +613,6 @@ impl App {
     /// the chat's own control.
     pub(super) fn queue_for_subagent(&mut self, msg: QueuedMessage) -> Vec<Action> {
         let chat = &self.chats[self.active_chat];
-        let Some(control) = chat.control.as_ref() else {
-            return vec![];
-        };
         if let Some(child) = chat.task_id().and_then(|call| self.queue.subagent(call)) {
             let input = PromptInput {
                 images: msg.images.iter().map(Image::from).collect(),
@@ -613,6 +621,9 @@ impl App {
             self.queue.send_to_subagent(child, input);
             return vec![];
         }
+        let Some(control) = chat.control.as_ref() else {
+            return vec![];
+        };
         let (thinking, fast) = chat
             .opts
             .map_or((self.state.thinking, self.state.fast), |o| {
@@ -735,7 +746,9 @@ impl App {
     /// Between a swap and its attach the queue still leads to the session before,
     /// which must hear nothing of this one.
     fn attached_queue(&self) -> Option<&TabQueue> {
-        self.live_mailbox().and(self.queue.shared.as_ref())
+        // A tab on another host never swaps its session, and has no mailbox.
+        let is_attached = self.elsewhere.is_some() || self.live_mailbox().is_some();
+        self.queue.shared.as_ref().filter(|_| is_attached)
     }
 
     /// Push restored queue items only here, never in `restore_display`: on

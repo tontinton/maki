@@ -29,11 +29,12 @@ use maki_agent::{
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, LuaCommandInfo, WinView};
 use maki_protocol::{
-    ChunkKind, CompactionStage, RunOutcome, SessionEvent, SessionId, SteerKind, TaskEnd,
+    ChunkKind, CompactionStage, RunOutcome, SessionEvent, SessionId, SteerKind, Subagent, TaskEnd,
     ToolBodyPatch, ToolCall,
 };
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
+use maki_storage::sessions::StoredThinking;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -136,6 +137,9 @@ pub struct Chat {
     /// `App::queue_for_subagent`. Taken when the chat finishes, since nothing
     /// would drain it after that.
     pub(crate) control: Option<Arc<SessionControl>>,
+    /// Whether its host delivers what is typed here, for a subagent of another
+    /// host, which has no `control` on this one.
+    has_inbox: bool,
     /// Where a subagent retries a lapsed login. It lives until the chat
     /// finishes, not the turn, so a subagent moved off its turn still can.
     pub(crate) answer_tx: Option<UnboundedSender<String>>,
@@ -180,6 +184,7 @@ impl Chat {
             model_id: None,
             opts: None,
             control: None,
+            has_inbox: false,
             answer_tx: None,
             draft: Draft::default(),
             pending_turn_usage: None,
@@ -241,6 +246,20 @@ impl Chat {
             self.control = Some(Arc::clone(&info.control));
         }
         self.opts = self.opts.or(info.opts);
+    }
+
+    /// What [`Self::take_handles`] does, for a subagent only its host can reach.
+    pub(crate) fn takes_input_elsewhere(&mut self, subagent: &Subagent) {
+        self.has_inbox = true;
+        self.opts = self.opts.or_else(|| {
+            let told = subagent.options.as_ref()?;
+            let thinking = StoredThinking::parse_setting(&told.thinking).ok()?;
+            Some(RequestOptions {
+                thinking: thinking.into(),
+                fast: told.fast,
+                ..RequestOptions::default()
+            })
+        });
     }
 
     pub fn set_pending_turn_usage(&mut self, usage: String) {
@@ -567,6 +586,11 @@ impl Chat {
         self.messages_panel.set_accent(color);
     }
 
+    /// Leaves out the tips a session of another host cannot follow.
+    pub(crate) fn show_tips_for_another_host(&mut self) {
+        self.messages_panel.idle_splash.is_of_another_host = true;
+    }
+
     pub fn tick(&mut self) -> Dirty {
         self.messages_panel.tick()
     }
@@ -613,6 +637,10 @@ impl Chat {
 
     pub fn toggle_click(&mut self, row: u16, area: Rect) -> ClickOutcome {
         self.messages_panel.toggle_click(row, area)
+    }
+
+    pub(crate) fn is_plugin_drawn(&self, row: u16, area: Rect) -> bool {
+        self.messages_panel.is_plugin_drawn(row, area)
     }
 
     pub fn has_tool(&self, tool_id: &str) -> bool {
@@ -774,7 +802,7 @@ impl Chat {
 
     /// A moved call's task has no inbox, a finished one nothing to read it.
     pub(crate) fn takes_messages(&self) -> bool {
-        self.control.is_some() && !self.is_finished()
+        (self.control.is_some() || self.has_inbox) && !self.is_finished()
     }
 
     /// A plugin-owned transcript item: `running` creates or re-titles a

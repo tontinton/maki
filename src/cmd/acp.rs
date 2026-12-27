@@ -38,6 +38,7 @@ pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool, attach: bool)
         ..
     } = Bootstrap::start(cli, Mode::Acp).await?;
     let interrupt = interrupt.expect("ACP catches signals at startup");
+    maki_ui::highlight_for_clients();
     let trusted = trust.project_config.is_trusted();
     // The session's own close stops it.
     let factory = StackFactory {

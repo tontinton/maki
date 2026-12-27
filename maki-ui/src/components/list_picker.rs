@@ -743,7 +743,7 @@ fn find_scroll_offset_for_bottom<T: PickerItem>(
     find_scroll_offset_for(filtered, items, len - 1, viewport_height)
 }
 
-fn truncate_label(label: &str, max_width: usize) -> String {
+pub(crate) fn truncate_label(label: &str, max_width: usize) -> String {
     if label.width() <= max_width {
         return label.to_string();
     }

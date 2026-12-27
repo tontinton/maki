@@ -56,7 +56,6 @@ pub enum ScrollOwner {
     McpPicker,
     Permissions,
     /// See `form_window`.
-    #[cfg(test)]
     Form,
 }
 

@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, pending, ready};
 use std::mem;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,9 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent,
     MouseEventKind,
 };
-use futures::future::{LocalBoxFuture, select_all};
+use futures::future::{LocalBoxFuture, join_all, select_all};
 use futures::stream::{FuturesUnordered, StreamExt};
+use maki_acp::{LinkState, RemoteHost};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
 use maki_agent::permissions::PermissionManager;
@@ -45,7 +47,10 @@ use maki_lua::{
     PlanRequest, SessionEndReason, SessionRequest, TaskRequest, UiAction, UiReply, WinEvent,
     fetch_provider_usage,
 };
-use maki_protocol::{CompactionStage, RunCause, RunOutcome, SessionEvent, SessionView};
+use maki_protocol::{
+    ApiError, CompactionStage, OpenSession as HostedSession, RunCause, RunOutcome, SessionApi,
+    SessionEvent, SessionInfo, SessionView,
+};
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::{Message, Model, ModelTier, Role};
@@ -58,6 +63,7 @@ use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
@@ -65,13 +71,15 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
 use crate::agent::{
-    AgentDeps, HostUpdate, TabQueue, TabSession, TabStart, shared_queue::QueuedInput,
+    AgentDeps, HostUpdate, Left, RemoteTab, TabQueue, TabSession, TabStart,
+    shared_queue::QueuedInput,
 };
+use crate::app::elsewhere::unknown_model;
 use crate::app::mode::Mode;
 use crate::app::tasks::TaskWatch;
 use crate::app::{
-    App, Attention, Msg, Notification, QueuedMessage, SubmitOutcome, normalize_preview,
-    session_has_content, turn_response,
+    App, Attention, Client, Msg, NOT_HERE_MSG, Notification, QueuedMessage, SubmitOutcome,
+    normalize_preview, session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -80,12 +88,12 @@ use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
-use crate::components::{Action, ExitRequest};
+use crate::components::{Action, ExitRequest, Reach};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{AppSession, Claimed, OpenSession};
+use crate::{AppSession, Claimed, LeftRemote, OpenSession, RemoteParams};
 
 use crate::storage_writer::{self, Pen, StorageWriter};
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
@@ -104,6 +112,14 @@ const LEAVING_MSG: &str = "That session is still ending, waiting for it...";
 /// Short enough that the flash stays up until the wait is over.
 const LEAVING_MSG_EVERY: Duration = Duration::from_secs(1);
 const FORKED_MSG: &str = "Forked, {key} to switch back";
+const OPENING_MSG: &str = "Opening a session...";
+const BACK_ON: &str = "Back on";
+const NO_NEXT: &str = "no other session";
+const GOES_ON: &str = "The session goes on there. Quit, and maki says how to come back to it";
+const IS_OVER_ON: &str = "The session is over on";
+const STARTS_ANOTHER: &str = "/new starts another";
+const LEAVING_OFFLINE: &str = "Leaving, waiting up to 3s for";
+const UNSENT_DRAFT: &str = "Not sent, still in the input";
 const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
 const INVALID_MODEL_ERR: &str = "Invalid model";
 const SUSPEND_UNAVAILABLE_MSG: &str = "Ctrl+Z needs a job control shell";
@@ -368,7 +384,9 @@ fn select_notification(
 /// menu passes as a question and the package review as a permission.
 fn blocked_kind(attention: &Attention) -> BlockedKind {
     match attention {
-        Attention::Permission { .. } | Attention::PackReview => BlockedKind::Permission,
+        Attention::Permission { .. } | Attention::PackReview | Attention::Trust => {
+            BlockedKind::Permission
+        }
         Attention::Question | Attention::PlanReady => BlockedKind::Question,
         Attention::Authentication => BlockedKind::Auth,
     }
@@ -478,10 +496,59 @@ fn parse_mode(mode: &str) -> Result<Mode, String> {
     }
 }
 
+/// A tab's end of its session, by where that runs.
+pub(crate) enum TabEnd {
+    Here(TabSession),
+    There(RemoteTab),
+}
+
+impl TabEnd {
+    fn queue(&self) -> &TabQueue {
+        match self {
+            Self::Here(session) => &session.queue,
+            Self::There(tab) => &tab.queue,
+        }
+    }
+
+    /// The tab hears no more of the session, and read all it heard.
+    fn is_over(&self) -> bool {
+        match self {
+            Self::Here(session) => {
+                session.is_finished() && session.agent_rx.is_empty() && session.host_rx.is_empty()
+            }
+            Self::There(tab) => tab.is_finished() && tab.host_rx.is_empty(),
+        }
+    }
+
+    fn why_over(&self) -> Option<&str> {
+        match self {
+            Self::Here(_) => None,
+            Self::There(tab) => tab.why_over(),
+        }
+    }
+
+    pub(crate) fn here(&self) -> Option<&TabSession> {
+        match self {
+            Self::Here(session) => Some(session),
+            Self::There(_) => None,
+        }
+    }
+
+    pub(crate) fn here_mut(&mut self) -> Option<&mut TabSession> {
+        match self {
+            Self::Here(session) => Some(session),
+            Self::There(_) => None,
+        }
+    }
+}
+
 /// One tab: a session's UI state and the agent that runs it.
 pub(crate) struct SessionTab {
     pub(crate) app: App,
-    pub(crate) session: TabSession,
+    pub(crate) end: TabEnd,
+    /// The prompts another host never got. The user sees them in the chat, and once the
+    /// session is over also as maki exits.
+    unsent: Vec<String>,
     shell_tx: UnboundedSender<ShellEvent>,
     shell_rx: UnboundedReceiver<ShellEvent>,
     last_status: SessionStatus,
@@ -492,11 +559,16 @@ pub(crate) struct SessionTab {
 
 impl SessionTab {
     pub(crate) fn new(app: App, session: TabSession) -> Self {
+        Self::on(app, TabEnd::Here(session))
+    }
+
+    fn on(app: App, end: TabEnd) -> Self {
         let (shell_tx, shell_rx) = unbounded_channel::<ShellEvent>();
         let last_title = app.state.session.title.clone();
         Self {
             app,
-            session,
+            end,
+            unsent: Vec::new(),
             shell_tx,
             shell_rx,
             last_status: SessionStatus::Idle,
@@ -508,6 +580,24 @@ impl SessionTab {
 
     fn id(&self) -> MakiId {
         self.app.state.session.id
+    }
+
+    /// The session and its folder, if the user has a reason to open it again. A run may
+    /// have started with no message told yet.
+    fn worth_a_return(&self) -> Option<(MakiId, PathBuf)> {
+        let session = &self.app.state.session;
+        let is_worth = session_has_content(session) || self.app.is_working();
+        is_worth.then(|| (session.id, session.cwd.clone().into()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session(&self) -> &TabSession {
+        self.end.here().expect(NOT_LIVE_ERR)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_mut(&mut self) -> &mut TabSession {
+        self.end.here_mut().expect(NOT_LIVE_ERR)
     }
 
     fn program_state(&self) -> (ProgramState, Option<String>) {
@@ -529,7 +619,12 @@ impl SessionTab {
     }
 
     pub(crate) fn follow(&mut self, update: HostUpdate) -> Vec<Action> {
-        let queue = &self.session.queue;
+        if let (TabEnd::There(_), HostUpdate::ItemGone { note, .. }) = (&self.end, &update) {
+            let lost = note.iter().cloned();
+            self.unsent
+                .extend(lost.inspect(|lost| self.app.show_lost(lost)));
+        }
+        let queue = self.end.queue();
         follow_host(&mut self.app, queue, &mut self.notifications, update)
     }
 
@@ -545,9 +640,11 @@ impl SessionTab {
         });
     }
 
+    /// Esc: stops {run_id} and everything queued under it or before it. The
+    /// session lives on and takes the next run.
     pub(crate) fn cancel(&mut self, run_id: u64) {
         self.notifications.reset();
-        self.session.cancel_run(run_id);
+        self.end.queue().cancel_through(run_id);
     }
 
     /// Pushes a compaction to the queue, so a mid-run request lands at the
@@ -560,7 +657,9 @@ impl SessionTab {
     /// The tab swapped another session in, which the host runs from here.
     pub(crate) fn attach(&mut self, claimed: Claimed) {
         self.reset_run_notifications();
-        self.session.attach(claimed, &mut self.app);
+        if let TabEnd::Here(session) = &mut self.end {
+            session.attach(claimed, &mut self.app);
+        }
     }
 
     /// The compaction a plugin asked for, then the run of a pending wake.
@@ -633,12 +732,46 @@ pub(crate) fn follow_host(
             subagent,
             permission,
         } => app.host_permission(id, subagent, *permission),
+        HostUpdate::Form { id, ask } => app.host_form(id, ask),
         HostUpdate::AskResolved { id, note } => app.ask_resolved(&id, note),
         HostUpdate::SubagentRefused { reason } => app.subagent_refused(&reason),
         HostUpdate::AnswerLost { id } => app.answer_lost(&id),
         HostUpdate::AsksStanding { asks } => app.asks_standing(&asks),
     }
     Vec::new()
+}
+
+/// Where the sessions of all tabs run.
+enum Backend {
+    /// In this process. It runs the models, the MCP servers and the commands typed with
+    /// `!` as well.
+    Here(Arc<AttachingHost>),
+    There(There),
+}
+
+/// Another host, over the one connection all tabs share.
+struct There {
+    host: Arc<RemoteHost>,
+    name: Arc<str>,
+    link: watch::Receiver<LinkState>,
+    /// The user was told that it is out of reach.
+    is_away: bool,
+}
+
+impl There {
+    /// Why a tab hears no more of its session, which `told` says if anything does.
+    fn why_over(&self, told: Option<&str>) -> String {
+        match &*self.link.borrow() {
+            LinkState::Gone(ApiError::Transport { message }) => {
+                format!("{}. {GOES_ON}", message.trim_end_matches('.'))
+            }
+            LinkState::Gone(error) => format!("{error}. {GOES_ON}"),
+            LinkState::Up | LinkState::Down { .. } => {
+                let why = told.map(|why| format!(": {why}")).unwrap_or_default();
+                format!("{IS_OVER_ON} {}{why}. {STARTS_ANOTHER}", self.name)
+            }
+        }
+    }
 }
 
 /// Everything needed to bring up a new session runtime after startup.
@@ -658,14 +791,28 @@ struct SpawnCtx {
     picker_memory: Arc<PickerMemory>,
     storage_writer: Arc<StorageWriter>,
     trust: TrustState,
-    /// Every tab's session runs on it.
-    host: Arc<AttachingHost>,
+    backend: Backend,
+    model_policy: Arc<ModelPolicy>,
     /// What a session comes up on when its own model will not resolve.
     startup_model: Model,
 }
 
 impl SpawnCtx {
-    fn spawn_runtime(&self, open: OpenSession, model: &Model) -> SessionTab {
+    /// `None` if the sessions run on another host. A tab of one never asks for what needs
+    /// this, see [`Action::reach`].
+    fn here(&self) -> Option<&Arc<AttachingHost>> {
+        match &self.backend {
+            Backend::Here(host) => Some(host),
+            Backend::There(_) => None,
+        }
+    }
+
+    fn spawn_runtime(
+        &self,
+        host: &Arc<AttachingHost>,
+        open: OpenSession,
+        model: &Model,
+    ) -> SessionTab {
         let (session, claimed) = open.split();
         let mut app = App::new(
             model,
@@ -673,7 +820,7 @@ impl SpawnCtx {
             self.storage.clone(),
             Arc::clone(&self.available_models),
             Arc::clone(&self.picker_memory),
-            self.host.mcp_reader(),
+            host.mcp_reader(),
             self.mcp_config_errors.clone(),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
@@ -683,7 +830,7 @@ impl SpawnCtx {
             self.ui_config.clone(),
             self.session_defaults,
             self.input_history_size,
-            self.host.permissions(),
+            host.permissions(),
             Arc::clone(&self.custom_commands),
             self.lua_event_handle.clone(),
         );
@@ -694,7 +841,7 @@ impl SpawnCtx {
             AgentDeps {
                 #[cfg(test)]
                 mcp_config_errors: self.mcp_config_errors.clone(),
-                host: Arc::clone(&self.host),
+                host: Arc::clone(host),
                 connector: None,
             },
         );
@@ -705,10 +852,26 @@ impl SpawnCtx {
         SessionTab::new(app, session)
     }
 
+    /// A tab on a session of the other host, which runs it in `cwd`.
+    fn tab_there(&self, tab: RemoteTab, view: SessionView, cwd: &Path) -> Result<SessionTab> {
+        let Backend::There(there) = &self.backend else {
+            return Err(eyre!(NOT_LIVE_ERR));
+        };
+        let client = Client {
+            storage: self.storage.clone(),
+            storage_writer: Arc::clone(&self.storage_writer),
+            ui_config: self.ui_config.clone(),
+            host: Arc::clone(&there.name),
+            link: there.link.clone(),
+        };
+        let app = tab.app(cwd, view, client);
+        Ok(SessionTab::on(app, TabEnd::There(tab)))
+    }
+
     /// A session always comes up: on its own model, or on the one the
     /// process started on when its own will not resolve, and then why.
     fn session_model(&self, spec: &str) -> (Model, Option<String>) {
-        match resolve_model(self.host.model_policy(), spec) {
+        match resolve_model(&self.model_policy, spec) {
             Ok(model) => (model, None),
             Err(reason) => {
                 let chosen = self.startup_model.spec();
@@ -776,7 +939,24 @@ pub(crate) struct EventLoop<'t> {
     stored_writes: TaskTracker,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
-    _model_fetch_task: AbortOnDropHandle<()>,
+    /// The session another host opens for the tab of `/new` or `/fork`.
+    opening_there: Option<OpeningThere>,
+    /// The sessions of another host the tabs left, each until its host heard of that.
+    /// They end with what the user has to hear.
+    left: Vec<JoinHandle<Vec<String>>>,
+    /// Quits as the user does.
+    stop: CancelToken,
+    _model_fetch_task: Option<AbortOnDropHandle<()>>,
+}
+
+type OpenedThere = Result<(RemoteTab, SessionView, SessionInfo), ApiError>;
+
+struct OpeningThere {
+    from: MakiId,
+    /// The session of a fork runs beside the one it came from. A new one takes its place.
+    is_fork: bool,
+    draft: Option<String>,
+    task: Option<AbortOnDropHandle<OpenedThere>>,
 }
 
 /// A focus that reads a stored session.
@@ -831,6 +1011,11 @@ enum Wake {
     /// `None` when the read panicked, which dropped its reply.
     SessionOpened(Option<Box<OpenedSession>>),
     ModelsDiscovered,
+    /// The way to the other host changed.
+    Link,
+    /// `None` when the task panicked.
+    OpenedThere(Box<Option<OpenedThere>>),
+    Stop,
 }
 
 /// A value from the channel, or never, once it is closed: a closed channel
@@ -870,6 +1055,49 @@ async fn answered<T>(task: &mut Option<AbortOnDropHandle<T>>) -> Option<T> {
     let answer = handle.await.ok();
     *task = None;
     answer
+}
+
+/// The session another host opened, or never, while none is asked for.
+async fn opened_there(opening: &mut Option<OpeningThere>) -> Option<OpenedThere> {
+    match opening {
+        Some(opening) => answered(&mut opening.task).await,
+        None => pending().await,
+    }
+}
+
+/// Resolves as the link of another host changes.
+async fn link_changed(backend: &mut Backend) {
+    if let Backend::There(there) = backend
+        && there.link.changed().await.is_ok()
+    {
+        return;
+    }
+    pending().await
+}
+
+/// Opens what `request` says on `host`, and a tab on it.
+async fn open_there(host: Arc<RemoteHost>, request: HostedSession) -> OpenedThere {
+    let info = host.open(request).await?;
+    let (tab, view) = RemoteTab::open(host, info.id.clone()).await?;
+    Ok((tab, view, info))
+}
+
+/// The tab lets go of the session, which goes on. Returns what the user has to hear.
+fn leave_there(
+    mut app: App,
+    tab: RemoteTab,
+    unsent: Vec<String>,
+) -> impl Future<Output = Vec<String>> {
+    let is_over = app.is_over();
+    app.leave();
+    let draft = app.kept().draft.text;
+    async move {
+        let Left { notes, is_told } = tab.leave().await;
+        let shown = unsent.into_iter().filter(|_| is_over);
+        let draft = Some(draft).filter(|draft| !is_told && !draft.is_empty());
+        let draft = draft.map(|draft| format!("{UNSENT_DRAFT}: {draft}"));
+        shown.chain(notes).chain(draft).collect()
+    }
 }
 
 /// The host of a session a tab left holds it until its end is on disk, for
@@ -918,14 +1146,18 @@ async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
         .iter_mut()
         .enumerate()
         .flat_map(|(i, rt)| {
-            let (agent_rx, host_rx, shell_rx) = (
-                &mut rt.session.agent_rx,
-                &mut rt.session.host_rx,
-                &mut rt.shell_rx,
-            );
+            let shell_rx = &mut rt.shell_rx;
+            let (agent_rx, host_rx) = match &mut rt.end {
+                TabEnd::Here(session) => (Some(&mut session.agent_rx), &mut session.host_rx),
+                TabEnd::There(tab) => (None, &mut tab.host_rx),
+            };
             [
-                Box::pin(async move { Wake::Agent(i, Box::new(next_or_pending(agent_rx).await)) })
-                    as LocalBoxFuture<'_, Wake>,
+                Box::pin(async move {
+                    match agent_rx {
+                        Some(agent_rx) => Wake::Agent(i, Box::new(next_or_pending(agent_rx).await)),
+                        None => pending().await,
+                    }
+                }) as LocalBoxFuture<'_, Wake>,
                 Box::pin(async move { Wake::Host(i, next_or_pending(host_rx).await) }),
                 Box::pin(async move {
                     match shell_rx.recv().await {
@@ -1004,6 +1236,42 @@ fn normalize_key(mut key: KeyEvent) -> KeyEvent {
     key
 }
 
+/// Applies the config theme before the warmup thread spawns, or warmup could bake the syntax
+/// palette from the old theme. It is not persisted, so the user's saved pick survives.
+fn apply_theme(ui_config: &UiConfig, warnings: &mut Vec<String>) {
+    let Some(pair) = &ui_config.theme else {
+        return;
+    };
+    let background = appearance::background();
+    if pair.follows_background() && background.is_none() {
+        warnings.push(RESTART_FOR_BACKGROUND.to_owned());
+    }
+    let name = pair.name(background == Some(Background::Light));
+    match crate::theme::load_by_name(name) {
+        Ok(theme) => crate::theme::set(theme),
+        Err(e) => warnings.push(format!("config ui.theme: {e}")),
+    }
+}
+
+fn warm_up() {
+    static PROCESS_WARMUP: std::sync::Once = std::sync::Once::new();
+    PROCESS_WARMUP.call_once(|| {
+        maki_highlight::pool::spawn(crate::highlight::warmup);
+        crate::update::spawn_check();
+    });
+}
+
+/// What wakes an event loop beside its terminal and its tabs.
+struct Sources {
+    warn_rx: UnboundedReceiver<String>,
+    warn_tx: UnboundedSender<String>,
+    models_fetched: Arc<Notify>,
+    ui_action_rx: UnboundedReceiver<UiAction>,
+    ui_waker: UiWaker,
+    stop: CancelToken,
+    model_fetch_task: Option<AbortOnDropHandle<()>>,
+}
+
 impl<'t> EventLoop<'t> {
     pub(crate) async fn new(terminal: &'t mut Tui, params: EventLoopParams) -> Result<Self> {
         let EventLoopParams {
@@ -1035,26 +1303,8 @@ impl<'t> EventLoop<'t> {
             trust,
             handed_over,
         } = params;
-        // Apply the config theme before the warmup thread spawns, or warmup
-        // could bake the syntax palette from the old theme. It is not
-        // persisted, so the user's saved pick survives.
-        if let Some(ref pair) = ui_config.theme {
-            let background = appearance::background();
-            if pair.follows_background() && background.is_none() {
-                startup_warnings.push(RESTART_FOR_BACKGROUND.to_owned());
-            }
-            let name = pair.name(background == Some(Background::Light));
-            match crate::theme::load_by_name(name) {
-                Ok(theme) => crate::theme::set(theme),
-                Err(e) => startup_warnings.push(format!("config ui.theme: {e}")),
-            }
-        }
-
-        static PROCESS_WARMUP: std::sync::Once = std::sync::Once::new();
-        PROCESS_WARMUP.call_once(|| {
-            maki_highlight::pool::spawn(crate::highlight::warmup);
-            crate::update::spawn_check();
-        });
+        apply_theme(&ui_config, &mut startup_warnings);
+        warm_up();
 
         let model_policy = Arc::clone(host.model_policy());
         let bg = spawn_model_fetch(Arc::clone(&host));
@@ -1062,15 +1312,14 @@ impl<'t> EventLoop<'t> {
         let storage_writer = Arc::new(writer);
         host.save_through(&storage_writer);
 
-        let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
-        let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
         let recent_models = read_recents(&storage)
             .into_iter()
             .filter(|spec| model_policy.allows(spec))
             .collect();
         let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
         let ctx = SpawnCtx {
-            host,
+            backend: Backend::Here(Arc::clone(&host)),
+            model_policy,
             storage,
             ui_config,
             session_defaults,
@@ -1093,7 +1342,7 @@ impl<'t> EventLoop<'t> {
             .into_iter()
             .map(|open| {
                 let (model, reason) = ctx.session_model(&open.session.model);
-                let mut rt = ctx.spawn_runtime(open, &model);
+                let mut rt = ctx.spawn_runtime(&host, open, &model);
                 if let Some(reason) = reason {
                     rt.app.flash(reason);
                 }
@@ -1126,9 +1375,104 @@ impl<'t> EventLoop<'t> {
             app.open_alert(alert);
         }
 
+        let sources = Sources {
+            warn_rx: bg.warn_rx,
+            warn_tx: bg.warn_tx,
+            models_fetched: bg.models_fetched,
+            ui_action_rx,
+            ui_waker,
+            stop: CancelToken::none(),
+            model_fetch_task: Some(bg.task),
+        };
+        Self::on(terminal, ctx, runtimes, focused, sources).await
+    }
+
+    /// On a session another host runs, with `tab` and `view` as [`RemoteTab::open`]
+    /// returned them. Nothing of this machine's stack is there: no plugin, no provider and
+    /// no session file.
+    pub(crate) async fn there(
+        terminal: &'t mut Tui,
+        params: RemoteParams,
+        (tab, view): (RemoteTab, SessionView),
+    ) -> Result<Self> {
+        let RemoteParams {
+            host,
+            name,
+            session,
+            storage,
+            ui_config,
+            max_log_bytes: _,
+            stop,
+        } = params;
+        let mut warnings = Vec::new();
+        apply_theme(&ui_config, &mut warnings);
+        warm_up();
+        let (warn_tx, warn_rx) = unbounded_channel();
+        let writer = StorageWriter::with_pen(Pen::default(), storage.clone(), warn_tx.clone());
+        let there = There {
+            link: host.link(),
+            host,
+            name: name.into(),
+            is_away: false,
+        };
+        let ctx = SpawnCtx {
+            backend: Backend::There(there),
+            model_policy: Arc::default(),
+            storage,
+            ui_config,
+            session_defaults: SessionDefaults::default(),
+            input_history_size: 0,
+            custom_commands: Arc::from([]),
+            lua_command_reader: LuaCommandReader::empty(),
+            keymap_reader: KeymapReader::empty(),
+            hint_reader: HintReader::empty(),
+            input_rules_reader: InputRulesReader::empty(),
+            lua_event_handle: EventHandle::detached(),
+            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
+            available_models: Arc::default(),
+            picker_memory: Arc::default(),
+            storage_writer: Arc::new(writer),
+            trust: TrustState::Inert,
+            startup_model: unknown_model(""),
+        };
+        let mut rt = ctx.tab_there(tab, view, &session.cwd)?;
+        for warning in warnings {
+            rt.app.queue_flash(warning);
+        }
+        let sources = Sources {
+            warn_rx,
+            warn_tx,
+            models_fetched: Arc::default(),
+            ui_action_rx: unbounded_channel().1,
+            ui_waker: UiWaker::default(),
+            stop,
+            model_fetch_task: None,
+        };
+        Self::on(terminal, ctx, vec![rt], 0, sources).await
+    }
+
+    async fn on(
+        terminal: &'t mut Tui,
+        ctx: SpawnCtx,
+        sessions: Vec<SessionTab>,
+        focused: usize,
+        sources: Sources,
+    ) -> Result<Self> {
+        let Sources {
+            warn_rx,
+            warn_tx,
+            models_fetched,
+            ui_action_rx,
+            ui_waker,
+            stop,
+            model_fetch_task,
+        } = sources;
+        let ui_config = &ctx.ui_config;
+        let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
+        let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
         Ok(Self {
             terminal,
-            sessions: runtimes,
+            sessions,
             focused,
             last_focus: None,
             last_mode: InputMode::Insert,
@@ -1137,9 +1481,9 @@ impl<'t> EventLoop<'t> {
             program_status,
             ctx,
             input: InputReader::new().context("watch terminal input")?,
-            warn_rx: bg.warn_rx,
-            warn_tx: bg.warn_tx,
-            models_fetched: bg.models_fetched,
+            warn_rx,
+            warn_tx,
+            models_fetched,
             ui_action_rx,
             ui_waker,
             pack: None,
@@ -1147,7 +1491,10 @@ impl<'t> EventLoop<'t> {
             queued_focus: VecDeque::new(),
             stored_writes: TaskTracker::new(),
             cwd_lost: false,
-            _model_fetch_task: bg.task,
+            opening_there: None,
+            left: Vec::new(),
+            stop,
+            _model_fetch_task: model_fetch_task,
         })
     }
 
@@ -1173,6 +1520,20 @@ impl<'t> EventLoop<'t> {
     }
 
     pub(crate) async fn run(mut self, initial_prompt: Option<String>) -> Result<ShutdownReport> {
+        let result = self.serve(initial_prompt).await;
+        // Fatal errors still save every session and drain the storage
+        // writer before the process exits. The binary stops MCP after.
+        let report = self.shutdown().await;
+        result.map(|()| report)
+    }
+
+    /// [`Self::run`] on the sessions of another host, which the tabs leave as they are.
+    pub(crate) async fn run_there(mut self, initial_prompt: Option<String>) -> LeftRemote {
+        let result = self.serve(initial_prompt).await;
+        self.leave(result).await
+    }
+
+    async fn serve(&mut self, initial_prompt: Option<String>) -> Result<()> {
         if let Some(prompt) = initial_prompt {
             let sub = Submission {
                 text: prompt,
@@ -1190,7 +1551,7 @@ impl<'t> EventLoop<'t> {
         // events meanwhile land in it. A keypress never waits.
         let mut last_paint: Option<Instant> = None;
         let mut input_owed = false;
-        let result = loop {
+        loop {
             dirty |= self.tick();
             match self.drain_channels().await {
                 Ok((d, input)) => {
@@ -1260,11 +1621,7 @@ impl<'t> EventLoop<'t> {
                 // the screen.
                 None => dirty |= Dirty::from(cadence.moves()),
             }
-        };
-        // Fatal errors still save every session and drain the storage
-        // writer before the process exits. The binary stops MCP after.
-        let report = self.shutdown().await;
-        result.map(|()| report)
+        }
     }
 
     /// Wait for the next event from any source, or time out so animations
@@ -1298,6 +1655,9 @@ impl<'t> EventLoop<'t> {
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
             answer = answered(&mut self.opening) => Wake::SessionOpened(answer),
             () = self.models_fetched.notified() => Wake::ModelsDiscovered,
+            () = link_changed(&mut self.ctx.backend) => Wake::Link,
+            opened = opened_there(&mut self.opening_there) => Wake::OpenedThere(Box::new(opened)),
+            () = self.stop.cancelled() => Wake::Stop,
             wake = session_wake(&mut self.sessions) => wake,
         }
     }
@@ -1315,6 +1675,14 @@ impl<'t> EventLoop<'t> {
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
             Wake::ModelsDiscovered => self.rebuild_models(),
+            Wake::Link => self.note_link(),
+            Wake::OpenedThere(opened) => self.finish_open_there(*opened),
+            Wake::Stop => {
+                self.stop = CancelToken::none();
+                let rt = &mut self.sessions[self.focused];
+                rt.app.exit_request = ExitRequest::Success;
+                rt.notifications.on_manual_exit();
+            }
         }
         Ok(())
     }
@@ -1323,6 +1691,10 @@ impl<'t> EventLoop<'t> {
     /// surfaces as an unrelated "no such file". The frame that flashes owes a
     /// paint, or an idle loop lets it expire unseen.
     fn watch_cwd(&mut self) -> Dirty {
+        // The sessions of another host do not run in the folder of this process.
+        if self.ctx.here().is_none() {
+            return Dirty::NO;
+        }
         let lost = std::env::current_dir().is_err();
         if lost == self.cwd_lost {
             return Dirty::NO;
@@ -1345,10 +1717,10 @@ impl<'t> EventLoop<'t> {
         let running: usize = self
             .sessions
             .iter()
-            .map(|rt| rt.app.running_background_tasks().count())
+            .map(|rt| rt.app.background_here())
             .sum();
         for rt in &mut self.sessions {
-            rt.app.background_elsewhere = running - rt.app.running_background_tasks().count();
+            rt.app.background_elsewhere = running - rt.app.background_here();
         }
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             if i == self.focused {
@@ -1365,6 +1737,8 @@ impl<'t> EventLoop<'t> {
             self.dispatch(i, actions);
         }
         self.replay_typeahead();
+        self.end_lost_sessions();
+        self.drop_unwanted_opening();
         dirty
     }
 
@@ -1417,9 +1791,7 @@ impl<'t> EventLoop<'t> {
         if let Some(runtime) = self.sessions.iter().find(|rt| {
             rt.app.exit_request != ExitRequest::None
                 && rt.notifications.waiting_for_drain()
-                && rt.session.is_finished()
-                && rt.session.agent_rx.is_empty()
-                && rt.session.host_rx.is_empty()
+                && rt.end.is_over()
         }) {
             return Err(eyre!(
                 "agent for session {} stopped before queue drain",
@@ -1459,7 +1831,9 @@ impl<'t> EventLoop<'t> {
             },
             UiAction::Model { req, reply_tx } => self.handle_model_request(req, reply_tx),
             UiAction::ProviderUsage { slug, reply_tx } => {
-                let host = Arc::clone(&self.ctx.host);
+                let Some(host) = self.ctx.here().cloned() else {
+                    return;
+                };
                 tokio::spawn(async move {
                     let _ = reply_tx.send(provider_usage_reply(host, slug).await);
                 });
@@ -1779,9 +2153,14 @@ impl<'t> EventLoop<'t> {
                         self.ctx
                             .lua_event_handle
                             .end_session(rt.id(), SessionEndReason::Delete);
-                        rt.session.cancel_all();
+                        let TabEnd::Here(session) = rt.end else {
+                            return;
+                        };
+                        session.cancel_all();
                         rt.app.saved.delete(done);
-                        self.sessions[self.focused].session.take_leaving(rt.session);
+                        if let Some(focused) = self.sessions[self.focused].end.here_mut() {
+                            focused.take_leaving(session);
+                        }
                     }
                     None => {
                         let writer = Arc::downgrade(&self.ctx.storage_writer);
@@ -2043,7 +2422,10 @@ impl<'t> EventLoop<'t> {
             focus,
             reply_tx,
         } = created;
-        let idx = self.push_runtime(self.ctx.spawn_runtime(open, model));
+        let Some(host) = self.ctx.here() else {
+            return;
+        };
+        let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
         let id = self.sessions[idx].id();
         maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(&id.to_string()));
         if let Some(reason) = fallback {
@@ -2076,7 +2458,8 @@ impl<'t> EventLoop<'t> {
     }
 
     fn until_let_go(&self, id: MakiId) -> impl Future<Output = ()> + Send + use<> {
-        let left = self.sessions.iter().find_map(|rt| rt.session.leaving(id));
+        let mut here = self.sessions.iter().filter_map(|rt| rt.end.here());
+        let left = here.find_map(|session| session.leaving(id));
         until_let_go(left, self.warn_tx.clone())
     }
 
@@ -2230,8 +2613,8 @@ impl<'t> EventLoop<'t> {
             let claimed = app.apply_loaded_session(open, model);
             app.usage_slot.store(None);
             self.sessions[idx].attach(claimed);
-        } else {
-            let idx = self.push_runtime(self.ctx.spawn_runtime(open, model));
+        } else if let Some(host) = self.ctx.here() {
+            let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
             self.set_focused(idx);
         }
         if let Some(reason) = fallback {
@@ -2423,7 +2806,7 @@ impl<'t> EventLoop<'t> {
 
     fn reread_model(&mut self, idx: usize) {
         let spec = self.sessions[idx].app.state.model.spec();
-        if let Ok(model) = resolve_model(self.ctx.host.model_policy(), &spec) {
+        if let Ok(model) = resolve_model(&self.ctx.model_policy, &spec) {
             self.apply_model(idx, &model);
         }
     }
@@ -2436,15 +2819,20 @@ impl<'t> EventLoop<'t> {
             if on_provider.is_some_and(|slug| *rt.app.state.model.provider != *slug) {
                 continue;
             }
-            rt.session.reconnect(&rt.app);
+            if let TabEnd::Here(session) = &rt.end {
+                session.reconnect(&rt.app);
+            }
             self.reread_model(idx);
         }
     }
 
     /// The fork runs on the model of the session it came from.
     fn open_fork(&mut self, idx: usize, open: OpenSession) {
+        let Some(host) = self.ctx.here() else {
+            return;
+        };
         let model = self.sessions[idx].app.state.catalog_model().clone();
-        let fork = self.push_runtime(self.ctx.spawn_runtime(open, &model));
+        let fork = self.push_runtime(self.ctx.spawn_runtime(host, open, &model));
         self.set_focused(fork);
         let id = self.sessions[self.focused].id();
         maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(&id.to_string()));
@@ -2452,14 +2840,31 @@ impl<'t> EventLoop<'t> {
             .flash(FORKED_MSG.replace("{key}", key::SESSIONS.label));
     }
 
+    /// Whether a tab on another host leaves `action` be, and the user heard why.
+    fn is_refused_there(&mut self, idx: usize, action: &Action) -> bool {
+        if self.ctx.here().is_some() {
+            return false;
+        }
+        let app = &mut self.sessions[idx].app;
+        let opens_another = matches!(action, Action::OpenElsewhere { .. });
+        match action.reach() {
+            Reach::NotYet => app.flash(NOT_HERE_MSG.into()),
+            Reach::Host if app.is_over() && !opens_another => app.refuse_as_over(),
+            Reach::Same | Reach::Host => return false,
+        }
+        true
+    }
+
     fn handle_action(&mut self, idx: usize, action: Action) {
+        if self.is_refused_there(idx, &action) {
+            return;
+        }
         match action {
             Action::SendMessage(input) => self.sessions[idx].send(*input),
             Action::CancelAgent { run_id } => self.sessions[idx].cancel(run_id),
             Action::CancelSubagent { tool_use_id } => {
-                self.sessions[idx]
-                    .session
-                    .cancel_subagent(tool_use_id.clone());
+                let queue = self.sessions[idx].end.queue();
+                queue.cancel_subagent(tool_use_id.clone());
                 self.emit_task_stopped(idx, &tool_use_id, None);
             }
             Action::CancelPluginTask { id, plugin } => {
@@ -2468,10 +2873,16 @@ impl<'t> EventLoop<'t> {
             }
             Action::Rewind(cursor) => self.sessions[idx].app.send_rewind(cursor),
             Action::AnswerAsk { ask, answer } => {
-                self.sessions[idx].session.queue.answer(ask, answer);
+                self.sessions[idx].end.queue().answer(ask, answer);
+            }
+            Action::AnswerForm { ask, answer } => {
+                self.sessions[idx].end.queue().answer_form(ask, answer);
             }
             Action::NewSession(claimed) => self.sessions[idx].attach(claimed),
+            Action::StopTask(call) => self.sessions[idx].end.queue().stop_task(call),
             Action::OpenFork(open) => self.open_fork(idx, *open),
+            Action::OpenElsewhere { request, draft } => self.open_there(idx, *request, draft),
+            Action::NextSession => self.focus_next(),
             Action::ChangeModel(spec) => self.change_model(self.focused, spec, PickOrigin::Picker),
             Action::ReapplyModel => {
                 let model = self.sessions[idx].app.state.catalog_model().clone();
@@ -2489,19 +2900,20 @@ impl<'t> EventLoop<'t> {
                 self.sessions[idx].queue_compact(CompactTrigger::Manual(instructions));
             }
             Action::ToggleMcp(server, enabled) => {
-                self.sessions[idx].session.queue.toggle_mcp(server, enabled);
+                self.sessions[idx].end.queue().toggle_mcp(server, enabled);
             }
             Action::ShellCommand {
                 id,
                 command,
                 visible,
             } => {
+                let Some(host) = self.ctx.here() else {
+                    return;
+                };
                 let rt = &mut self.sessions[idx];
                 let (trigger, cancel) = CancelToken::new();
                 rt.app.shell.add_trigger(trigger);
-                self.ctx
-                    .host
-                    .shell(command, id, visible, rt.shell_tx.clone(), cancel);
+                host.shell(command, id, visible, rt.shell_tx.clone(), cancel);
             }
             Action::OpenEditor(path) => {
                 self.open_editor(idx, &path);
@@ -2543,7 +2955,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::Btw(question) => {
                 let rt = &mut self.sessions[idx];
-                let id = rt.session.queue.btw(question.clone());
+                let id = rt.end.queue().btw(question.clone());
                 rt.app.open_btw(id, &question);
             }
             Action::PreparePack(command) => self.start_pack(idx, command),
@@ -2566,7 +2978,7 @@ impl<'t> EventLoop<'t> {
     /// cannot reach fails that run, and the tab takes back the model the
     /// session kept.
     fn change_model(&mut self, idx: usize, spec: String, origin: PickOrigin) {
-        match resolve_model(self.ctx.host.model_policy(), &spec) {
+        match resolve_model(&self.ctx.model_policy, &spec) {
             Ok(model) => self.apply_pick(idx, spec, &model, origin),
             Err(error) => self.refuse_pick(origin, error),
         }
@@ -2579,7 +2991,7 @@ impl<'t> EventLoop<'t> {
         self.apply_model(idx, model);
         self.ctx
             .picker_memory
-            .record_recent(&spec, self.ctx.host.model_policy());
+            .record_recent(&spec, &self.ctx.model_policy);
         self.ctx.storage_writer.persist(move |dir| {
             persist_model(dir, &picked);
             push_recent(dir, &spec);
@@ -2634,15 +3046,21 @@ impl<'t> EventLoop<'t> {
     }
 
     fn refresh_models(&self) {
+        let Some(host) = self.ctx.here() else {
+            return;
+        };
         fetch_models(
             Arc::clone(&self.ctx.available_models),
-            Arc::clone(&self.ctx.host),
+            Arc::clone(host),
             self.warn_tx.clone(),
             Arc::clone(&self.models_fetched),
         );
     }
 
     fn refresh_usage(&mut self) {
+        let Some(host) = self.ctx.here().cloned() else {
+            return;
+        };
         let rt = &self.sessions[self.focused];
         let current = Arc::clone(&rt.app.state.model.provider);
         let mut slugs: Vec<Arc<str>> = vec![Arc::clone(&current)];
@@ -2666,7 +3084,6 @@ impl<'t> EventLoop<'t> {
                 })
                 .collect::<Vec<_>>(),
         )));
-        let host = Arc::clone(&self.ctx.host);
         tokio::spawn(async move {
             let mut pending = FuturesUnordered::new();
             for slug in slugs {
@@ -2760,13 +3177,22 @@ impl<'t> EventLoop<'t> {
         let session_end_ms = lap();
         for rt in &mut self.sessions {
             rt.app.leave();
-            rt.session.cancel_all();
+            if let TabEnd::Here(session) = &rt.end {
+                session.cancel_all();
+            }
         }
         let mut stopping = Vec::with_capacity(self.sessions.len());
         let mut mailboxes = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         for rt in self.sessions.drain(..) {
-            let SessionTab { app, session, .. } = rt;
+            let SessionTab {
+                app,
+                end: TabEnd::Here(session),
+                ..
+            } = rt
+            else {
+                continue;
+            };
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
             stopping.push(app.saved.clone());
@@ -2783,7 +3209,9 @@ impl<'t> EventLoop<'t> {
             .filter_map(|saved| saved.take())
             .map(OpenSession::from)
             .collect();
-        self.ctx.host.seal_sessions();
+        if let Some(host) = self.ctx.here() {
+            host.seal_sessions();
+        }
         // Ahead of the writer, which a delete that waited for a host just now
         // still goes to.
         self.stored_writes.close();
@@ -2810,6 +3238,171 @@ impl<'t> EventLoop<'t> {
             focused: self.focused,
             unsaved,
             mailboxes,
+        }
+    }
+}
+
+/// On the sessions of another host.
+impl EventLoop<'_> {
+    /// A tab next to this one shares the connection.
+    fn open_there(&mut self, idx: usize, request: HostedSession, draft: Option<String>) {
+        let Backend::There(there) = &self.ctx.backend else {
+            return;
+        };
+        let is_fork = matches!(request, HostedSession::Fork { .. });
+        let opening = tokio::spawn(open_there(Arc::clone(&there.host), request));
+        let app = &mut self.sessions[idx].app;
+        app.awaits_next();
+        app.flash(OPENING_MSG.into());
+        self.opening_there = Some(OpeningThere {
+            from: app.state.session.id,
+            is_fork,
+            draft,
+            task: Some(AbortOnDropHandle::new(opening)),
+        });
+    }
+
+    fn finish_open_there(&mut self, opened: Option<OpenedThere>) {
+        let Some(opening) = self.opening_there.take() else {
+            return;
+        };
+        let Some(from) = self.position(opening.from) else {
+            return;
+        };
+        let opened = match opened {
+            Some(Ok((tab, view, info))) => self
+                .ctx
+                .tab_there(tab, view, &info.cwd)
+                .map_err(|error| error.to_string()),
+            Some(Err(error)) => Err(self.describe(&error)),
+            None => Err(NO_NEXT.to_owned()),
+        };
+        let mut next = match opened {
+            Ok(next) if self.sessions[from].app.is_awaiting_next() => next,
+            // The user took it back as it came.
+            Ok(next) => return self.leave_tab(next),
+            Err(why) => return self.sessions[from].app.no_next(why),
+        };
+        let typed = self.sessions[from].app.take_typed();
+        let actions = next.app.go_on_with(opening.draft, typed);
+        let at = if opening.is_fork {
+            let forked = FORKED_MSG.replace("{key}", key::SESSIONS.label);
+            next.app.flash(forked);
+            self.push_runtime(next)
+        } else {
+            let left = mem::replace(&mut self.sessions[from], next);
+            self.leave_tab(left);
+            from
+        };
+        self.set_focused(at);
+        self.dispatch(at, actions);
+    }
+
+    fn describe(&self, error: &ApiError) -> String {
+        match &self.ctx.backend {
+            Backend::There(there) => error.describe(&there.host.info()),
+            Backend::Here(_) => error.to_string(),
+        }
+    }
+
+    /// The user goes on, and hears once the host does what never got there.
+    fn leave_tab(&mut self, rt: SessionTab) {
+        let SessionTab {
+            app,
+            end: TabEnd::There(tab),
+            unsent,
+            ..
+        } = rt
+        else {
+            return;
+        };
+        let leaving = leave_there(app, tab, unsent);
+        let tell = self.warn_tx.clone();
+        self.left.push(tokio::spawn(async move {
+            let notes = leaving.await;
+            for note in &notes {
+                let _ = tell.send(note.clone());
+            }
+            notes
+        }));
+    }
+
+    fn focus_next(&mut self) {
+        let count = self.sessions.len();
+        if count < 2 {
+            return self.focused_app().flash(NOT_HERE_MSG.into());
+        }
+        let next = (self.focused + 1) % count;
+        self.set_focused(next);
+        let app = self.focused_app();
+        let title = app.state.session.title.clone();
+        app.flash(format!("{title} ({} of {count})", next + 1));
+    }
+
+    fn note_link(&mut self) {
+        let Backend::There(there) = &mut self.ctx.backend else {
+            return;
+        };
+        let is_up = *there.link.borrow_and_update() == LinkState::Up;
+        if is_up && mem::take(&mut there.is_away) {
+            let back = format!("{BACK_ON} {}", there.name);
+            self.focused_app().flash(back);
+        } else {
+            there.is_away = !is_up;
+        }
+    }
+
+    /// The tabs whose sessions ended, or whose host is gone for good.
+    fn end_lost_sessions(&mut self) {
+        let Backend::There(there) = &self.ctx.backend else {
+            return;
+        };
+        let is_lost = |rt: &&mut SessionTab| rt.end.is_over() && !rt.app.is_over();
+        for rt in self.sessions.iter_mut().filter(is_lost) {
+            rt.notifications.reset();
+            rt.app.lose_session(there.why_over(rt.end.why_over()));
+        }
+    }
+
+    /// The user took the `/new` back.
+    fn drop_unwanted_opening(&mut self) {
+        let Some(opening) = &self.opening_there else {
+            return;
+        };
+        let from = self.sessions.iter().find(|rt| rt.id() == opening.from);
+        if !from.is_some_and(|rt| rt.app.is_awaiting_next()) {
+            self.opening_there = None;
+        }
+    }
+
+    /// Nothing ends on the host. Waits a moment for what the tabs still had to say.
+    async fn leave(mut self, result: Result<()>) -> LeftRemote {
+        let is_slow = self.focused_app().link_trouble().is_some();
+        if let Backend::There(there) = &self.ctx.backend
+            && is_slow
+            && !matches!(*there.link.borrow(), LinkState::Gone(_))
+        {
+            let leaving = format!("{LEAVING_OFFLINE} {}", there.name);
+            self.focused_app().flash(leaving);
+            let _ = self.paint();
+        }
+        self.clear_program_status();
+        self.opening_there = None;
+        self.sessions[..=self.focused].rotate_right(1);
+        let sessions = self.sessions.iter().filter_map(SessionTab::worth_a_return);
+        let sessions = sessions.collect();
+        for rt in mem::take(&mut self.sessions) {
+            self.leave_tab(rt);
+        }
+        let notes = join_all(mem::take(&mut self.left)).await;
+        let notes = notes.into_iter().filter_map(|notes| notes.ok());
+        let writer = &self.ctx.storage_writer;
+        // Of no session, which it would return.
+        let _ = writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await;
+        LeftRemote {
+            sessions,
+            unsent: notes.flatten().collect(),
+            result,
         }
     }
 }

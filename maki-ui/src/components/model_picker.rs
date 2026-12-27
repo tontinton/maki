@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -296,11 +296,9 @@ impl ModelPicker {
         }
         // Keyed by display name, then slug: the order the providers list in.
         let mut groups: BTreeMap<(String, String), Vec<ModelEntry>> = BTreeMap::new();
-        for entry in list
-            .iter()
-            .flat_map(|l| &l.specs)
-            .filter_map(|spec| parse_model_entry(spec))
-        {
+        for entry in list.iter().flat_map(|l| &l.specs).filter_map(|spec| {
+            parse_model_entry(spec).or_else(|| named_by_slug(spec, &list?.providers))
+        }) {
             let key = (entry.provider_display.clone(), entry.provider.clone());
             groups.entry(key).or_default().push(entry);
         }
@@ -520,9 +518,21 @@ fn provider_display(slug: &str) -> Option<String> {
     }
 }
 
+/// Another host can have a provider this machine never heard of. One that answers has a
+/// row, and its slug for a name.
+fn named_by_slug(spec: &str, providers: &HashMap<String, ProviderStatus>) -> Option<ModelEntry> {
+    let (slug, _) = spec.split_once('/')?;
+    let is_live = providers.get(slug) == Some(&ProviderStatus::Live);
+    is_live.then(|| model_entry(spec, slug.to_owned()))?
+}
+
 fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
+    let (slug, _) = spec.split_once('/')?;
+    model_entry(spec, provider_display(slug)?)
+}
+
+fn model_entry(spec: &str, provider_display: String) -> Option<ModelEntry> {
     let (provider_str, model_id) = spec.split_once('/')?;
-    let provider_display = provider_display(provider_str)?;
 
     let override_tiers = model_registry::override_tiers(spec);
     let (tier, free, price) = match Model::from_spec(spec) {
@@ -566,8 +576,6 @@ fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::components::keybindings::key as kb;
     use crate::components::{buffer_text, key};

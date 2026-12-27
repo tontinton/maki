@@ -16,10 +16,11 @@ mod clock;
 mod color_compat;
 mod components;
 mod decor_worker;
+pub use components::Reach;
 pub use components::command::{BUILTIN_COMMANDS, BuiltinCommand, PluginAccess, SUBMITS_PROMPT};
 pub use components::keybindings;
 mod highlight;
-pub use highlight::highlight_ansi;
+pub use highlight::{highlight_ansi, highlight_for_clients};
 pub mod image;
 mod markdown;
 pub use markdown::text_to_lines;
@@ -37,6 +38,7 @@ pub mod update;
 pub mod wrap;
 
 mod agent;
+pub use app::elsewhere::policy as remote_policy;
 mod backend;
 mod event_loop;
 mod input;
@@ -44,13 +46,18 @@ mod present;
 mod terminal;
 mod terminal_image;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use color_eyre::Result;
-use maki_agent::SessionMailbox;
+use color_eyre::eyre::eyre;
+use maki_acp::RemoteHost;
 use maki_agent::session::StoreError;
+use maki_agent::{CancelToken, SessionMailbox};
+use maki_config::UiConfig;
 use maki_lua::PackPlan;
+use maki_protocol::{SessionApi, SessionInfo};
 // The host's writer, under the name the tabs have always used for it.
 use maki_server::persist as storage_writer;
 use maki_server::persist::Taken;
@@ -241,4 +248,61 @@ pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Res
             }
         }
     })
+}
+
+/// What the TUI on a session of another host starts from.
+pub struct RemoteParams {
+    pub host: Arc<RemoteHost>,
+    /// The host, as the status bar names it.
+    pub name: String,
+    /// The first tab's. The host opened it under [`remote_policy`].
+    pub session: SessionInfo,
+    /// Of this machine, for what is of no session, like the theme.
+    pub storage: StateDir,
+    pub ui_config: UiConfig,
+    /// See [`EventLoopParams::max_log_bytes`].
+    pub max_log_bytes: u64,
+    /// Quits as the user does.
+    pub stop: CancelToken,
+}
+
+/// How the TUI on another host ended. Its sessions did not.
+pub struct LeftRemote {
+    /// Those with something in them or at work, the one on screen first. Each with the
+    /// folder the host runs it in.
+    pub sessions: Vec<(MakiId, PathBuf)>,
+    /// What never got to the host, one line each.
+    pub unsent: Vec<String>,
+    pub result: Result<()>,
+}
+
+/// Leaves the plain terminal alone until the first tab has its session, so the user can read
+/// why it has none.
+pub async fn run_remote(
+    params: RemoteParams,
+    initial_prompt: Option<String>,
+) -> Result<LeftRemote> {
+    let host = Arc::clone(&params.host);
+    let opening = agent::RemoteTab::open(host, params.session.id.clone());
+    let Ok(opened) = params.stop.race(opening).await else {
+        return Ok(LeftRemote {
+            sessions: Vec::new(),
+            unsent: Vec::new(),
+            result: Ok(()),
+        });
+    };
+    let (tab, view) = opened.map_err(|error| eyre!(error.describe(&params.host.info())))?;
+    let (_guard, mut terminal) = match terminal::TerminalGuard::init(params.max_log_bytes) {
+        Ok(entered) => entered,
+        Err(error) => {
+            // Or the host would wait for this client to come back.
+            tab.leave().await;
+            return Err(error);
+        }
+    };
+    color_compat::init();
+    appearance::init(params.ui_config.theme.as_ref());
+    terminal::detect_ctrl_h();
+    let el = event_loop::EventLoop::there(&mut terminal, params, (tab, view)).await?;
+    Ok(el.run_there(initial_prompt).await)
 }

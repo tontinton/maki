@@ -543,10 +543,10 @@ impl World {
                 Action::NewSession(claimed) => self.tab.attach(claimed),
                 // The plugin host stops the work of a moved call.
                 Action::CancelPluginTask { id, .. } => {
-                    self.tab.session.mailbox().cancel_call(&id);
+                    self.tab.session().mailbox().cancel_call(&id);
                 }
                 Action::CancelSubagent { tool_use_id } => {
-                    self.tab.session.cancel_subagent(tool_use_id);
+                    self.tab.session().queue.cancel_subagent(tool_use_id);
                 }
                 _ => {}
             }
@@ -609,12 +609,11 @@ impl World {
             }
             TypeCompact => self.type_command(COMPACT_COMMAND),
             Remove(nth) => {
-                let queue = &mut self.tab.app.queue;
-                let Some(at) = pick(nth, queue.panel_len()) else {
+                let Some(at) = pick(nth, self.tab.app.queue.panel_len()) else {
                     return Ok(());
                 };
-                let removed = self.tab.session.queue.panel_item(at);
-                queue.remove(at);
+                let removed = self.tab.session().queue.panel_item(at);
+                self.tab.app.queue.remove(at);
                 if let Some(item) = removed {
                     self.waiting.remove(&item);
                     self.doom(&item, Fate::Removed);
@@ -945,7 +944,7 @@ impl World {
 
     /// `false` once the agent has nothing more to tell the tab.
     pub(super) fn tap(&mut self) -> bool {
-        let Ok(envelope) = try_recv(&mut self.tab.session.agent_rx) else {
+        let Ok(envelope) = try_recv(&mut self.tab.session_mut().agent_rx) else {
             return false;
         };
         self.overhear(&envelope);
@@ -967,7 +966,7 @@ impl World {
 
     /// `false` once the host has nothing more to tell the tab.
     pub(super) fn hear(&mut self) -> bool {
-        let Ok(update) = try_recv(&mut self.tab.session.host_rx) else {
+        let Ok(update) = try_recv(&mut self.tab.session_mut().host_rx) else {
             return false;
         };
         trace(format!("  told {}", outline(&update)));

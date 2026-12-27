@@ -72,10 +72,6 @@ pub(super) struct ServeSettings {
     pub(super) storage: StorageConfig,
     pub(super) telemetry: TelemetryConfig,
     /// How a TUI on a remote host draws (decision 8).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the TUI on a remote host comes with R3")
-    )]
     pub(super) ui: UiConfig,
 }
 

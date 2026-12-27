@@ -252,6 +252,15 @@ impl SessionState {
             .unwrap_or_else(|| model.clone());
     }
 
+    /// What the host of the session measures against. Under a cap that says nothing of
+    /// the model's own.
+    pub fn take_window(&mut self, window: u32) {
+        self.model.context_window = window;
+        if self.context_window.is_none_or(|cap| window < cap) {
+            self.catalog_model.context_window = window;
+        }
+    }
+
     /// Sets or lifts this session's context window cap. It reaches the model
     /// and the agent on the next `update_model`, which takes the uncapped
     /// model.

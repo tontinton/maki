@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
+use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
     DropReason, Image, PermissionAnswer, PlanFile, PromptInput, QueueItemId, RunCause, RunId,
@@ -22,6 +23,7 @@ use maki_server::persist::{Leaving, Waiting};
 use maki_server::{LocalInput, LocalPost, LocalWork};
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
 use super::port::{Acked, SessionPort};
 use super::settings::{Kept, Said, Settings};
@@ -148,6 +150,8 @@ pub(crate) enum Asked {
     Stop,
     /// Nothing. Its answer comes behind all that a host which restarted queues again.
     Unrun,
+    /// A call the tab asked another host to move to the background.
+    Move(oneshot::Sender<MoveOutcome>),
 }
 
 /// What the panel shows of an item.
@@ -725,6 +729,19 @@ impl TabQueue {
         self.stop(Command::Cancel { target });
     }
 
+    /// Has the plugin behind the task of {call} stop it, on the host of the session.
+    pub(crate) fn stop_task(&self, call: ToolCallId) {
+        self.stop(Command::TaskStop { call });
+    }
+
+    /// Has the host move {call} to the background, for a tab without the plugins of its
+    /// session.
+    pub(crate) fn move_to_background(&self, call: ToolCallId) -> oneshot::Receiver<MoveOutcome> {
+        let (told, answer) = oneshot::channel();
+        self.ask(mint_key(), Command::Background { call }, Asked::Move(told));
+        answer
+    }
+
     /// The running subagent the call {call} opened, as the host announced
     /// it. `None` for one of a session the host does not run.
     pub(crate) fn subagent(&self, call: &str) -> Option<SessionId> {
@@ -740,9 +757,16 @@ impl TabQueue {
     /// The user's answer to the host's permission ask {ask}. A refusal
     /// means another answer won, see [`super::HostUpdate::AnswerLost`].
     pub(crate) fn answer(&self, ask: AskId, answer: AgentAnswer) {
-        let answer = AskAnswer::Permission {
-            answer: permission(answer),
-        };
+        self.answer_form(
+            ask,
+            AskAnswer::Permission {
+                answer: permission(answer),
+            },
+        );
+    }
+
+    /// [`Self::answer`] for an ask of any other kind.
+    pub(crate) fn answer_form(&self, ask: AskId, answer: AskAnswer) {
         let command = Command::Answer {
             ask: ask.clone(),
             answer,

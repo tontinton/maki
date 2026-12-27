@@ -5,8 +5,10 @@
 //! file, no mailbox, and so no run of its own making. A prompt goes out as it was typed,
 //! and the host expands a command in it.
 
+use std::future::ready;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -15,13 +17,14 @@ use maki_acp::{LinkState, Outbox, RemoteHost, may_have_acted};
 use maki_agent::channel::try_recv;
 use maki_agent::{CancelToken, CancelTrigger, InputId};
 use maki_protocol::{
-    ApiError, Command, CommandKey, DraftWriters, EventStream, RejectCode, ResumePoint, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest, Subscription,
-    SubscriptionId,
+    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, OpenSession, RejectCode,
+    ResumePoint, Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId, SessionView,
+    StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::LocalWork;
 use maki_server::persist::Asked;
+use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionMeta, StoredThinking, StoredWriters};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{Instant, sleep, timeout_at};
@@ -33,15 +36,29 @@ use super::port::{Acked, SessionPort, nothing};
 use super::settings::Said;
 use super::shared_queue::{Start, TabQueue, mint_key, queue};
 use super::tui_subscriber;
+use crate::app::elsewhere::{policy, start_config};
+use crate::app::{App, Client};
 
 /// The wait after a subscribe a host in reach refused, as while it restarts the session.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// How often a restarted host is asked for the session. The process before may still hold
+/// it, or have yet to store it, for some seconds.
+const REOPEN_TRIES: u32 = 10;
+/// A session that is over again this soon would only end once more.
+pub(super) const REOPEN_PAUSE: Duration = Duration::from_secs(60);
 /// How long a tab that goes waits for the answers to what it posted. Many round trips to
 /// a far host, and short enough for a user who quits.
 const LEAVE_WAIT: Duration = Duration::from_secs(3);
 const LEFT: &str = "the tab left before the host confirmed it";
 const NOT_DONE: &str = "the link dropped, and the host did not do it";
+const BAD_ID: &str = "the host named a session no tab can be on";
 const NO_CONFIG: &str = "the host told no settings of the session";
+const CLOSED: &str = "another client closed it";
+pub(super) const DELETED: &str = "another client deleted it";
+const TAKEN_OVER: &str = "another maki on the host took it over";
+const FAILED: &str = "it failed";
+const COMPLETED: &str = "it was done";
+pub(super) const NOT_REOPENED: &str = "the host could not open it again";
 
 /// A session of `host`, for as long as a tab is on it.
 struct RemotePort {
@@ -53,14 +70,82 @@ struct RemotePort {
     /// it said again.
     holds_wakes: AtomicBool,
     leaving: CancelTrigger,
+    unanswered: Arc<Unanswered>,
+    /// The draft as the tab said it last. A host that restarted has none, or an older one.
+    draft: Mutex<Command>,
+    reopened_at: Mutex<Option<Instant>>,
+    told: Arc<Mutex<Told>>,
+    over: Arc<OnceLock<String>>,
+}
+
+/// What the host told last.
+struct Told {
+    ended: Option<EndReason>,
+    config: SessionConfig,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Since when the host owes the tab an answer and gave none.
+#[derive(Default)]
+pub(crate) struct Unanswered(Mutex<Owed>);
+
+#[derive(Default)]
+struct Owed {
+    answers: usize,
+    /// Of the last answer, or of the first command since there was nothing to answer.
+    since: Option<Instant>,
+}
+
+impl Unanswered {
+    fn owed(&self) -> MutexGuard<'_, Owed> {
+        lock(&self.0)
+    }
+
+    /// Until the guard goes.
+    fn wait(self: &Arc<Self>) -> AwaitedAnswer {
+        let mut owed = self.owed();
+        owed.answers += 1;
+        owed.since.get_or_insert_with(Instant::now);
+        AwaitedAnswer(Arc::clone(self))
+    }
+
+    pub(crate) fn for_how_long(&self) -> Option<Duration> {
+        Some(self.owed().since?.elapsed())
+    }
+}
+
+struct AwaitedAnswer(Arc<Unanswered>);
+
+impl Drop for AwaitedAnswer {
+    fn drop(&mut self) {
+        let mut owed = self.0.owed();
+        owed.answers -= 1;
+        owed.since = (owed.answers > 0).then(Instant::now);
+    }
+}
+
+/// What the user has to hear of a session the tab left.
+#[derive(Default)]
+pub(crate) struct Left {
+    /// One line for each thing that never got there.
+    pub(crate) notes: Vec<String>,
+    /// All the tab posted got there, its draft too.
+    pub(crate) is_told: bool,
 }
 
 /// A tab's end of a session on another host.
 pub(crate) struct RemoteTab {
+    session: MakiId,
     pub(crate) queue: TabQueue,
     /// As [`TabSession::host_rx`](super::TabSession::host_rx).
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
-    task: AbortOnDropHandle<()>,
+    unanswered: Arc<Unanswered>,
+    over: Arc<OnceLock<String>>,
+    /// `true` once all the tab posted got there.
+    task: AbortOnDropHandle<bool>,
 }
 
 impl RemoteTab {
@@ -70,11 +155,16 @@ impl RemoteTab {
         host: Arc<RemoteHost>,
         session: SessionId,
     ) -> Result<(Self, SessionView), ApiError> {
+        let id = session.0.parse().map_err(|_| ApiError::Internal {
+            message: format!("{BAD_ID}: {session}"),
+        })?;
         let (subscription, view) = attach(&host, &session).await?;
         let Some(config) = view.config.clone() else {
             let message = NO_CONFIG.into();
             return Err(ApiError::Internal { message });
         };
+        let unanswered = Arc::<Unanswered>::default();
+        let over = Arc::<OnceLock<_>>::default();
         let port = Arc::new(RemotePort {
             outbox: Arc::new(Outbox::new(&host, &subscription)),
             host,
@@ -82,6 +172,17 @@ impl RemoteTab {
             subscription: Mutex::new(subscription.id.clone()),
             holds_wakes: AtomicBool::new(false),
             leaving: CancelToken::new().0,
+            unanswered: Arc::clone(&unanswered),
+            draft: Mutex::new(Command::SetDraft {
+                text: view.draft.clone(),
+                writers: view.draft_writers.clone(),
+            }),
+            reopened_at: Mutex::default(),
+            told: Arc::new(Mutex::new(Told {
+                ended: None,
+                config: config.clone(),
+            })),
+            over: Arc::clone(&over),
         });
         let (queue, feed, posted) = queue(Some(Start {
             host: Arc::clone(&port) as _,
@@ -92,11 +193,24 @@ impl RemoteTab {
         let tab = TabHost::remote((feed, posted), updates);
         let task = AbortOnDropHandle::new(tokio::spawn(serve(tab, port, subscription)));
         let tab = Self {
+            session: id,
             queue,
             host_rx,
+            unanswered,
+            over,
             task,
         };
         Ok((tab, view))
+    }
+
+    /// The app of the tab, with `view` as [`Self::open`] returned it. The host runs the
+    /// session in `cwd`.
+    pub(crate) fn app(&self, cwd: &Path, view: SessionView, client: Client) -> App {
+        let unanswered = Arc::clone(&self.unanswered);
+        let mut app = App::elsewhere(self.session, cwd, client, unanswered);
+        app.queue.set_shared(self.queue.clone());
+        app.show_told(view);
+        app
     }
 
     /// The tab hears no more of the session: it left, the session is over or its host is
@@ -105,13 +219,19 @@ impl RemoteTab {
         self.task.is_finished()
     }
 
+    /// Why the tab hears no more of the session, if its host said so.
+    pub(crate) fn why_over(&self) -> Option<&str> {
+        self.over.get().map(String::as_str)
+    }
+
     /// The session goes on without the tab. Waits a moment for what was posted to get
-    /// there, and returns what the user has to hear of the rest.
-    pub(crate) async fn leave(mut self) -> Vec<String> {
+    /// there.
+    pub(crate) async fn leave(mut self) -> Left {
         self.queue.close();
-        if let Err(error) = self.task.await {
+        let is_told = self.task.await.unwrap_or_else(|error| {
             warn!(%error, "the task of a remote tab failed");
-        }
+            false
+        });
         let mut notes = Vec::new();
         while let Ok(update) = try_recv(&mut self.host_rx) {
             notes.extend(match update {
@@ -125,22 +245,26 @@ impl RemoteTab {
         }
         // One Esc can stop several things.
         notes.dedup();
-        notes
+        Left { notes, is_told }
     }
 }
 
-async fn serve(mut tab: TabHost, port: Arc<RemotePort>, subscription: Subscription) {
-    let (gives_up, is_over) = tokio::select! {
+async fn serve(mut tab: TabHost, port: Arc<RemotePort>, subscription: Subscription) -> bool {
+    let subscription = port.noting_ends(subscription);
+    let (is_told, gives_up) = tokio::select! {
         biased;
         _ = tab.listen(&*port, subscription) => {
-            let is_gone = matches!(*port.host.link().borrow(), LinkState::Gone(_));
-            (Instant::now() + LEAVE_WAIT, !is_gone)
+            port.note_over();
+            (false, Instant::now() + LEAVE_WAIT)
         }
-        gives_up = port.wind_down() => (gives_up, false),
+        left = port.wind_down() => left,
     };
     port.outbox.close(refused(LEFT));
-    tab.settle(is_over).await;
+    // The draft too is gone with a host that took it.
+    let is_lost = port.lost_its_queue();
+    tab.settle(is_lost).await;
     port.detach(gives_up).await;
+    is_told && !is_lost
 }
 
 /// Subscribes and reads the catch-up, which the subscription then tells once more.
@@ -183,9 +307,12 @@ fn request(
     resume: Option<ResumePoint>,
     rebind: Option<SubscriptionId>,
 ) -> SubscribeRequest {
+    let mut subscriber = tui_subscriber();
+    // The binary asks for a session of this process, before there is a tab.
+    subscriber.asks.trust = true;
     SubscribeRequest {
         session: session.clone(),
-        subscriber: tui_subscriber(),
+        subscriber,
         resume,
         rebind,
     }
@@ -243,9 +370,108 @@ async fn ask_again(outbox: &Outbox, key: CommandKey, command: Command) -> Acked 
 
 impl RemotePort {
     fn subscription(&self) -> MutexGuard<'_, SubscriptionId> {
-        self.subscription
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.subscription)
+    }
+
+    /// `subscription`, without the word that its host exits. That ends no session: the
+    /// host has it stored, and opens it again once it is back. So the stream only breaks
+    /// off, as it does when the host crashes.
+    fn noting_ends(&self, mut subscription: Subscription) -> Subscription {
+        let last = Arc::clone(&self.told);
+        let events = subscription.events.filter(move |told| {
+            let is_exit = match &told.event {
+                _ if told.origin.is_some() => false,
+                SessionEvent::Config { config } => {
+                    lock(&last).config.clone_from(config);
+                    false
+                }
+                SessionEvent::SessionEnded { reason, .. } => {
+                    lock(&last).ended = Some(reason.clone());
+                    *reason == EndReason::Shutdown
+                }
+                _ => false,
+            };
+            ready(!is_exit)
+        });
+        subscription.events = events.boxed();
+        subscription
+    }
+
+    /// The tab hears no more of the session. Leaves a reason that is known already.
+    fn note_over(&self) {
+        let why = lock(&self.told)
+            .ended
+            .as_ref()
+            .and_then(|reason| match reason {
+                EndReason::Closed => Some(CLOSED),
+                EndReason::Deleted => Some(DELETED),
+                EndReason::Replaced => Some(TAKEN_OVER),
+                EndReason::Failed => Some(FAILED),
+                EndReason::Completed => Some(COMPLETED),
+                EndReason::Shutdown | EndReason::Unknown(_) => None,
+            });
+        if let Some(why) = why {
+            let _ = self.over.set(why.to_owned());
+        }
+    }
+
+    /// Whether nothing on the host runs what it had queued. One that only lets this client
+    /// in no more goes on with it, and one of another version is a new process.
+    fn lost_its_queue(&self) -> bool {
+        lock(&self.told).ended.is_some()
+            || matches!(
+                *self.host.link().borrow(),
+                LinkState::Gone(ApiError::Incompatible { .. })
+            )
+    }
+
+    /// Has a host that restarted open the session again, from its file and on the settings
+    /// it had. Fails with what ends the tab.
+    async fn reopen(&self) -> Result<(), ApiError> {
+        let mut tries = 0;
+        let mut config = start_config(lock(&self.told).config.clone());
+        loop {
+            let resume = OpenSession::Resume {
+                id: self.session.clone(),
+                cwd: None,
+                policy: policy(),
+                config: config.clone(),
+                mcp_servers: Vec::new(),
+            };
+            let Err(error) = self.host.open(resume).await else {
+                return Ok(());
+            };
+            // One of the link, and of a host on its way down, passes.
+            if !matches!(error, ApiError::Transport { .. }) {
+                tries += 1;
+            }
+            if tries >= REOPEN_TRIES || self.is_refused(&error) {
+                return Err(error);
+            }
+            debug!(%error, "the host did not open the session again yet");
+            // It may take one of the settings no more, the model above all.
+            if matches!(error, ApiError::Rejected { .. }) && config.model.take().is_none() {
+                config = StartConfig::default();
+            }
+            sleep(RETRY_AFTER).await;
+        }
+    }
+
+    /// The host does not know the session. Unless it told of another end, the process that
+    /// ran it is gone.
+    fn may_reopen(&self) -> bool {
+        let is_exit =
+            *lock(&self.told).ended.get_or_insert(EndReason::Shutdown) == EndReason::Shutdown;
+        let reopened_at = *lock(&self.reopened_at);
+        is_exit && reopened_at.is_none_or(|at| at.elapsed() > REOPEN_PAUSE)
+    }
+
+    /// An empty one stays unsaid, or it would wipe the draft of another client.
+    fn say_draft(&self) {
+        let draft = lock(&self.draft).clone();
+        if matches!(&draft, Command::SetDraft { text, .. } if !text.is_empty()) {
+            drop(self.outbox.post(mint_key(), draft));
+        }
     }
 
     fn subscribed(&self, subscription: &Subscription) {
@@ -257,19 +483,19 @@ impl RemotePort {
         }
     }
 
-    /// Whether no later try finds the session either.
-    fn is_over(&self, error: &ApiError) -> bool {
-        matches!(error, ApiError::Ended { .. } | ApiError::NotFound { .. })
+    /// Whether the host takes no call of this client any more.
+    fn is_refused(&self, error: &ApiError) -> bool {
+        matches!(error, ApiError::Incompatible { .. })
             || matches!(*self.host.link().borrow(), LinkState::Gone(_))
     }
 
     /// Resolves once the tab left and all it posted is answered, or it waited for long
-    /// enough. Returns until when it may still wait.
-    async fn wind_down(&self) -> Instant {
+    /// enough. Returns which of the two it is, and until when it may still wait.
+    async fn wind_down(&self) -> (bool, Instant) {
         self.leaving.token().cancelled().await;
         let gives_up = Instant::now() + LEAVE_WAIT;
-        let _ = timeout_at(gives_up, self.outbox.drained()).await;
-        gives_up
+        let is_told = timeout_at(gives_up, self.outbox.drained()).await.is_ok();
+        (is_told, gives_up)
     }
 
     /// The host waits for this client no more, and asks somebody else.
@@ -290,13 +516,17 @@ impl SessionPort for RemotePort {
         command: Command,
         _local: Option<LocalWork>,
     ) -> BoxFuture<'static, Acked> {
-        if let Command::HoldWakes { on } = command {
-            self.holds_wakes.store(on, Ordering::Release);
+        match &command {
+            Command::HoldWakes { on } => self.holds_wakes.store(*on, Ordering::Release),
+            Command::SetDraft { .. } => lock(&self.draft).clone_from(&command),
+            _ => {}
         }
         let rewind = matches!(command, Command::Rewind { .. }).then(|| command.clone());
         let ack = self.outbox.post(key.clone(), command);
         let outbox = Arc::clone(&self.outbox);
+        let awaited = self.unanswered.wait();
         Box::pin(async move {
+            let _awaited = awaited;
             match ack.await {
                 Err(lost) if may_have_acted(&lost) => match rewind {
                     Some(rewind) => ask_again(&outbox, key, rewind).await,
@@ -321,17 +551,43 @@ impl SessionPort for RemotePort {
 
     fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
         Box::pin(async move {
+            let _awaited = self.unanswered.wait();
             loop {
-                let rebind = Some(self.subscription().clone());
+                // A host that exits would only tell its end again.
+                let exits = lock(&self.told).ended == Some(EndReason::Shutdown);
+                let rebind = (!exits).then(|| self.subscription().clone());
                 let request = request(&self.session, Some(resume.clone()), rebind);
-                let error = match self.host.subscribe(request).await {
+                let mut error = match self.host.subscribe(request).await {
                     Ok(subscription) => {
+                        lock(&self.told).ended = None;
                         self.subscribed(&subscription);
-                        return Ok(subscription);
+                        if subscription.epoch != resume.epoch {
+                            self.say_draft();
+                        }
+                        return Ok(self.noting_ends(subscription));
                     }
                     Err(error) => error,
                 };
-                if self.is_over(&error) {
+                let is_unknown =
+                    matches!(error, ApiError::Ended { .. } | ApiError::NotFound { .. });
+                if is_unknown && self.may_reopen() {
+                    match self.reopen().await {
+                        Ok(()) => {
+                            *lock(&self.reopened_at) = Some(Instant::now());
+                            continue;
+                        }
+                        Err(why) => error = why,
+                    }
+                }
+                if is_unknown || self.is_refused(&error) {
+                    let why = match error {
+                        ApiError::Ended { .. } | ApiError::NotFound { .. } => {
+                            NOT_REOPENED.to_owned()
+                        }
+                        ref error => error.describe(&self.host.info()),
+                    };
+                    self.note_over();
+                    let _ = self.over.set(why);
                     self.outbox.close(refused(error.to_string()));
                     return Err(error);
                 }
@@ -339,5 +595,1300 @@ impl SessionPort for RemotePort {
                 sleep(RETRY_AFTER).await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::fs;
+    use std::future::ready;
+    use std::mem;
+    use std::path::PathBuf;
+
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use maki_agent::permissions::PermissionAnswer;
+    use maki_agent::tools::ToolRegistry;
+    use maki_agent::{AgentInput, AgentMode, InputSource};
+    use maki_config::{
+        ModelDefaults, PluginsConfig, SessionDefaults, UiConfig, install_model_settings,
+    };
+    use maki_lua::{PackCommand, PluginHost};
+    use maki_protocol::{
+        Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CommandInfo, CommittedMessage,
+        ConfigChange, ContextFill, Cursor, CursorSide, MessageId, Mode, ModelInfo, OpenSession,
+        PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption, SessionConfig,
+        SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
+        TrustAnswer,
+    };
+    use maki_providers::{Message, Model, ModelTier};
+    use maki_storage::StateDir;
+    use maki_storage::sessions::Effort;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use strum::IntoEnumIterator;
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::watch;
+
+    use super::super::port::Acked;
+    use super::super::shared_queue::{Posted, QueueFeed};
+    use super::*;
+    use crate::app::elsewhere::{PLUGIN_COMMANDS, policy};
+    use crate::app::tests::enter_runtime;
+    use crate::app::{Msg, NOT_HERE_MSG};
+    use crate::components::command::BUILTIN_COMMANDS;
+    use crate::components::rewind_picker::RewindEntry;
+    use crate::components::{Action, ActionDiscriminants, Reach, Status, buffer_text, key};
+    use crate::storage_writer::StorageWriter;
+    use crate::{Claimed, OpenSession as StoredTab};
+
+    const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
+    const CWD: &str = "/srv/project";
+    const HOSTS_MODEL: &str = "hosts-plugin/secret-1";
+    const KNOWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const WINDOW: u32 = 123_000;
+    const CAP: u32 = 50_000;
+    const PLAN: &str = "/state/plans/calm-red-fox.md";
+    const HOSTS_LEVEL: &str = "a-level-of-a-newer-maki";
+    const HIGH: &str = "high";
+    const DRAFT: &str = "half a thought";
+    const PROMPT: &str = "run the build";
+    const NEXT_PROMPT: &str = "and the tests";
+    const GREET: &str = "project:greet";
+    const PLUGIN_COMMAND: &str = "review";
+    const BASH: &str = "bash";
+    const CALL: &str = "toolu_bash";
+    const ASK: &str = "ask-1";
+    const HOST: &str = "box";
+    const REASON: &str = "No route to host";
+    const SAID_BY_SSH: &str = "ssh: connect to host box port 22: No route to host";
+    const BAD_KEY: &str = "authentication failed, run `maki auth login` or check your API key";
+    const HOSTS_IMAGE: &str = "/srv/project/no-such-file-here/shot.png";
+    const LINE: &str = "yes, and then";
+    const TYPED: &str = "neither";
+    const FILES: [&str; 1] = ["init.lua"];
+    const TRUST_HINT: &str = "t/y";
+    const QUESTION: &str = "Which color?";
+    const OPTIONS: [&str; 2] = ["Red", "Blue"];
+    const NO_COMMANDS: &str = "the bundled plugins load";
+    const NO_THUMB: &str = "a long form has a scrollbar";
+    const NOT_COVERED: &str = "the test leaves an action out";
+    const SAYS_NOTHING: &str = "a tab must not tell its host what nobody asked for";
+    const WRONG_MACHINE: &str = "acts on the machine of the tab";
+    const BLANK: &str = "the test opens a new app on it";
+
+    /// The host's end, which takes note and refuses what `refuses` says.
+    #[derive(Default)]
+    struct Phony {
+        posted: Mutex<Vec<Command>>,
+        refuses: Option<ApiError>,
+    }
+
+    impl SessionPort for Phony {
+        fn post(
+            &self,
+            _: CommandKey,
+            command: Command,
+            _: Option<LocalWork>,
+        ) -> BoxFuture<'static, Acked> {
+            self.posted.lock().unwrap().push(command);
+            let acked = match &self.refuses {
+                Some(error) => Err(error.clone()),
+                None => Ok(maki_protocol::CommandAck::Accepted),
+            };
+            Box::pin(ready(acked))
+        }
+
+        fn leave(&self) -> Option<InputId> {
+            None
+        }
+
+        fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    struct There {
+        app: App,
+        link: watch::Sender<LinkState>,
+        unanswered: Arc<Unanswered>,
+        host: Arc<Phony>,
+        queue: TabQueue,
+        feed: QueueFeed,
+        posted: UnboundedReceiver<Posted>,
+        laptop: TempDir,
+    }
+
+    fn config() -> SessionConfig {
+        SessionConfig {
+            model: HOSTS_MODEL.into(),
+            mode: Mode::Build,
+            thinking: Some(HIGH.into()),
+            fast: false,
+            yolo: false,
+            workflow: false,
+            context_window: None,
+        }
+    }
+
+    fn view_with(config: SessionConfig) -> SessionView {
+        let mut view = SessionView {
+            context: Some(ContextFill {
+                size: Some(10),
+                window: WINDOW,
+            }),
+            ..SessionView::default()
+        };
+        view.apply(&Sequenced {
+            seq: maki_protocol::Seq(1),
+            origin: None,
+            by: None,
+            event: SessionEvent::Config { config },
+        });
+        view
+    }
+
+    fn said(texts: &[&str]) -> Vec<CommittedMessage> {
+        let messages = texts.iter().enumerate();
+        messages
+            .map(|(at, text)| CommittedMessage {
+                id: MessageId(format!("m-{at}")),
+                message: Message::user((*text).into()),
+            })
+            .collect()
+    }
+
+    fn moved() -> BackgroundTask {
+        BackgroundTask {
+            call: ToolCallId(CALL.into()),
+            tool: BASH.into(),
+            name: BASH.into(),
+            status: ToolStatus::Running,
+            started_at: 0,
+        }
+    }
+
+    impl There {
+        fn open(view: SessionView) -> Self {
+            Self::on(Phony::default(), view)
+        }
+
+        fn on(host: Phony, view: SessionView) -> Self {
+            let _runtime = enter_runtime();
+            let host = Arc::new(host);
+            let laptop = TempDir::new().unwrap();
+            let storage = StateDir::from_path(laptop.path().to_path_buf());
+            let writer = StorageWriter::new(storage.clone(), unbounded_channel().0);
+            let link = watch::channel(LinkState::Up).0;
+            let client = Client {
+                storage,
+                storage_writer: Arc::new(writer),
+                ui_config: UiConfig::default(),
+                host: HOST.into(),
+                link: link.subscribe(),
+            };
+            let unanswered = Arc::<Unanswered>::default();
+            let (queue, feed, posted) = queue(Some(Start {
+                host: Arc::clone(&host) as _,
+                config: view.config.clone().unwrap(),
+                said: super::said(&view),
+            }));
+            let id = SESSION.parse().unwrap();
+            let mut app = App::elsewhere(id, Path::new(CWD), client, Arc::clone(&unanswered));
+            app.queue.set_shared(queue.clone());
+            app.show_told(view);
+            Self {
+                app,
+                link,
+                unanswered,
+                host,
+                queue,
+                feed,
+                posted,
+                laptop,
+            }
+        }
+
+        /// All the event loop does between two events, and what reached the host by then.
+        fn posts(&mut self) -> Vec<Command> {
+            self.app.refresh();
+            let _ = self.app.tick();
+            self.app.sync_host();
+            self.queue.follow_config(&mut self.app);
+            self.app.sync_host();
+            mem::take(&mut *self.host.posted.lock().unwrap())
+        }
+
+        fn changes(&mut self) -> Vec<ConfigChange> {
+            let posts = self.posts().into_iter();
+            posts
+                .map(|command| match command {
+                    Command::Config { change } => change,
+                    other => panic!("{SAYS_NOTHING}: {other:?}"),
+                })
+                .collect()
+        }
+
+        fn run(&mut self, name: &str, args: &str) -> Vec<Action> {
+            self.app.input_box.set_input(&format!("{name} {args}"));
+            self.app.update(Msg::Key(key(KeyCode::Enter)))
+        }
+
+        fn flash(&self) -> &str {
+            self.app.flash_text().unwrap_or_default()
+        }
+
+        fn screen(&mut self) -> String {
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let drawn = terminal.draw(|frame| {
+                self.app.view(frame);
+            });
+            buffer_text(drawn.unwrap().buffer)
+        }
+
+        fn files(&self) -> usize {
+            fs::read_dir(self.laptop.path()).unwrap().count()
+        }
+    }
+
+    /// Whether the event loop acts on this machine for it, whatever [`Action::reach`] says.
+    /// No wildcard, so a new one has to pick.
+    fn acts_here(action: &Action) -> bool {
+        match action {
+            Action::ShellCommand { .. }
+            | Action::CancelPluginTask { .. }
+            | Action::NewSession(_)
+            | Action::OpenFork(_)
+            | Action::ChangeModel(_)
+            | Action::ReapplyModel
+            | Action::RebuildModel
+            | Action::RefreshProvider { .. }
+            | Action::AssignTier(..)
+            | Action::UnassignTier(..)
+            | Action::RefreshModels
+            | Action::RefreshUsage
+            | Action::OpenEditor(_)
+            | Action::OpenUrl(_)
+            | Action::PreparePack(_) => true,
+            // The editor gets the text of the input box, which is of this machine.
+            Action::EditInputInEditor
+            | Action::SendMessage(_)
+            | Action::ManualExit
+            | Action::CancelAgent { .. }
+            | Action::CancelSubagent { .. }
+            | Action::StopTask(_)
+            | Action::Rewind(_)
+            | Action::AnswerAsk { .. }
+            | Action::AnswerForm { .. }
+            | Action::NextSession
+            | Action::OpenElsewhere { .. }
+            | Action::Compact(_)
+            | Action::ToggleMcp(..)
+            | Action::Btw(_)
+            | Action::Suspend => false,
+        }
+    }
+
+    /// What this machine would do with the host's model, were it asked.
+    fn settings_of_this_machine() {
+        let ours = ModelDefaults {
+            thinking: Some(StoredThinking::Effort { level: Effort::Low }),
+            context_window: Some(CAP),
+        };
+        let models = [HOSTS_MODEL, KNOWN_MODEL].map(|spec| (spec.to_owned(), ours.clone()));
+        install_model_settings(Some(CAP), BTreeMap::from(models));
+    }
+
+    /// Nothing a tab has by itself is a wish of its user: no model it cannot resolve, no
+    /// level it cannot read, no plan file it would name itself.
+    #[test_case(|_| {} ; "a_model_only_the_host_knows")]
+    #[test_case(|it| it.model = KNOWN_MODEL.into() ; "a_model_this_machine_has_settings_for")]
+    #[test_case(|it| it.model = "no-slash".into() ; "a_model_named_in_no_way_we_know")]
+    #[test_case(|it| it.thinking = None ; "no_level")]
+    #[test_case(|it| it.thinking = Some(HOSTS_LEVEL.into()) ; "a_level_of_a_newer_host")]
+    #[test_case(|it| it.mode = Mode::Plan { path: Some(PLAN.into()) } ; "plan_mode")]
+    #[test_case(|it| it.mode = Mode::Plan { path: None } ; "plan_mode_without_a_file")]
+    #[test_case(|it| it.mode = Mode::Unknown(PLAN.into()) ; "a_mode_of_a_newer_host")]
+    #[test_case(|it| (it.model, it.fast) = (KNOWN_MODEL.into(), true) ; "fast_on_a_model_we_deny_it")]
+    #[test_case(|it| it.context_window = Some(CAP) ; "a_cap")]
+    #[test_case(|it| (it.yolo, it.workflow) = (true, true) ; "yolo_and_workflow")]
+    fn the_settings_are_those_of_the_host(set: fn(&mut SessionConfig)) {
+        settings_of_this_machine();
+        let mut told = config();
+        set(&mut told);
+        let mut opened = There::open(view_with(told.clone()));
+        assert_eq!(opened.posts(), [], "{SAYS_NOTHING}");
+        assert_eq!(opened.app.session_config(), told);
+        assert_eq!(opened.files(), 0);
+
+        let mut changed = There::open(view_with(config()));
+        changed.feed.announced(told.clone());
+        assert_eq!(changed.posts(), [], "{SAYS_NOTHING}");
+        assert_eq!(changed.app.session_config(), told);
+        changed.feed.announced(config());
+        assert_eq!(changed.posts(), [], "{SAYS_NOTHING}");
+        assert_eq!(changed.app.session_config(), config());
+    }
+
+    /// The spec and the window are the host's, whatever this machine would make of them.
+    #[test_case(HOSTS_MODEL ; "known_to_the_host_alone")]
+    #[test_case(KNOWN_MODEL ; "known_here_with_another_window")]
+    fn a_model_shows_as_the_host_has_it(spec: &str) {
+        settings_of_this_machine();
+        let mut there = There::open(view_with(SessionConfig {
+            model: spec.into(),
+            ..config()
+        }));
+        assert_eq!(there.app.state.model.spec(), spec);
+        assert_eq!(there.app.state.model.context_window, WINDOW);
+        let screen = there.screen();
+        assert!(screen.contains(spec), "{screen}");
+        assert!(screen.contains("123.0k"), "{screen}");
+        assert!(screen.contains(CWD), "{screen}");
+    }
+
+    /// A pick says the model and nothing else, as the host finds the level itself.
+    #[test]
+    fn a_picked_model_brings_no_level_of_this_machine() {
+        settings_of_this_machine();
+        let view = SessionView {
+            models: [HOSTS_MODEL, KNOWN_MODEL]
+                .map(|spec| ModelInfo { spec: spec.into() })
+                .into(),
+            ..view_with(config())
+        };
+        let mut there = There::open(view);
+        assert!(there.run("/model", "").is_empty());
+        let screen = there.screen();
+        assert!(screen.contains("hosts-plugin "), "{screen}");
+        for typed in "sonnet".chars() {
+            there.app.update(Msg::Key(key(KeyCode::Char(typed))));
+        }
+        assert!(there.app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+        let model = KNOWN_MODEL.to_owned();
+        assert_eq!(there.changes(), [ConfigChange::Model { model }]);
+        assert_eq!(there.changes(), []);
+        assert_eq!(there.files(), 0);
+    }
+
+    #[test_case("/yolo", "", ConfigChange::Yolo { on: true } ; "yolo")]
+    #[test_case("/workflow", "", ConfigChange::Workflow { on: true } ; "workflow")]
+    #[test_case("/fast", "", ConfigChange::Fast { on: true } ; "fast")]
+    #[test_case("/context", "50000", ConfigChange::ContextWindow { tokens: Some(CAP) } ; "context")]
+    fn what_the_user_sets_goes_to_the_host(name: &str, args: &str, change: ConfigChange) {
+        let mut there = There::open(view_with(config()));
+        assert!(!there.run(name, args).iter().any(acts_here));
+        assert_eq!(there.changes(), [change]);
+        assert_eq!(there.changes(), []);
+    }
+
+    /// Also back to the level that was shown for one this build cannot read.
+    #[test]
+    fn a_level_goes_out_however_the_last_one_showed() {
+        let mut there = There::open(view_with(SessionConfig {
+            thinking: Some(HOSTS_LEVEL.into()),
+            ..config()
+        }));
+        for level in ["low", "off"] {
+            there.app.set_thinking(level).unwrap();
+            let thinking = Some(level.to_owned());
+            assert_eq!(there.changes(), [ConfigChange::Thinking { thinking }]);
+        }
+        assert_eq!(there.files(), 0);
+    }
+
+    /// The host names the plan file, and no file of this machine is taken for it.
+    #[test]
+    fn the_host_picks_the_plan_file() {
+        let mut there = There::open(view_with(config()));
+        there.app.update(Msg::Key(key(KeyCode::Tab)));
+        let plan = |path: Option<&str>| Mode::Plan {
+            path: path.map(PathBuf::from),
+        };
+        assert_eq!(there.changes(), [ConfigChange::Mode { mode: plan(None) }]);
+        there.app.submit_prompt(crate::app::QueuedMessage {
+            text: PROMPT.into(),
+            images: Vec::new(),
+        });
+        let posted = there.posted.try_recv().unwrap();
+        let super::super::shared_queue::Asked::Change(key) = posted.asked else {
+            panic!("{SAYS_NOTHING}");
+        };
+        let told = SessionConfig {
+            mode: plan(Some(PLAN)),
+            ..config()
+        };
+        there.feed.announced(told.clone());
+        there.feed.settled(&key);
+        assert_eq!(there.posts(), []);
+        assert_eq!(there.app.session_config(), told);
+        assert_eq!(there.app.kept().plan.unwrap().path, Path::new(PLAN));
+        assert_eq!(there.files(), 0);
+    }
+
+    /// A plan file of the same name can be on this machine too.
+    #[test]
+    fn a_plan_of_this_machine_is_never_shown_for_the_hosts() {
+        let here = TempDir::new().unwrap();
+        let path = here.path().join("plan.md");
+        fs::write(&path, PROMPT).unwrap();
+        let mut there = There::open(SessionView {
+            plan_file: Some(PlanFile {
+                path: path.clone(),
+                shown: true,
+                content: None,
+            }),
+            ..view_with(SessionConfig {
+                mode: Mode::Plan { path: Some(path) },
+                ..config()
+            })
+        });
+        there.app.on_queue_drained();
+        let toggle = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        there.app.update(Msg::Key(toggle));
+        assert_eq!(there.flash(), NOT_HERE_MSG);
+        assert!(!there.screen().contains(PROMPT));
+        assert_eq!(there.app.main_chat().message_count(), 0);
+    }
+
+    /// Every command, typed in every way it takes.
+    #[test]
+    fn no_command_acts_on_this_machine() {
+        let folder = std::env::current_dir().unwrap();
+        for command in BUILTIN_COMMANDS {
+            for (args, bang) in [
+                ("", false),
+                ("", true),
+                ("model 5000", false),
+                ("/tmp", false),
+            ] {
+                let mut there = There::open(SessionView {
+                    root: maki_protocol::ThreadView {
+                        transcript: said(&[PROMPT]),
+                        ..Default::default()
+                    },
+                    ..view_with(config())
+                });
+                let bang_or_not = if bang { "!" } else { "" };
+                let actions = there.run(&format!("{}{bang_or_not}", command.name), args);
+                let name = command.name;
+                assert!(
+                    !actions.iter().any(acts_here),
+                    "{name} {args} {WRONG_MACHINE}"
+                );
+                let is_run = args.split_whitespace().count() <= command.max_args;
+                if command.reach == Reach::NotYet && is_run && (command.bang || !bang) {
+                    assert_eq!(there.flash(), NOT_HERE_MSG, "{name}");
+                    assert!(actions.is_empty(), "{name}");
+                    assert_eq!(there.app.exit_request, crate::components::ExitRequest::None);
+                }
+                assert_eq!(there.files(), 0, "{name} {args} {WRONG_MACHINE}");
+            }
+        }
+        assert_eq!(std::env::current_dir().unwrap(), folder);
+    }
+
+    /// Whatever key reaches the chat, or a list the user can open.
+    #[test_case(None ; "in_the_chat")]
+    #[test_case(Some("/model") ; "in_the_model_picker")]
+    #[test_case(Some("/usage") ; "in_the_usage")]
+    #[test_case(Some("/help") ; "in_the_help")]
+    fn no_key_acts_on_this_machine(opens: Option<&str>) {
+        let chars = ('a'..='z').chain('0'..='9').map(KeyCode::Char);
+        let named = [
+            KeyCode::Tab,
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Up,
+            KeyCode::Delete,
+        ];
+        let codes: Vec<KeyCode> = chars.chain(named).collect();
+        let modifiers = [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT];
+        for (code, modifier) in codes
+            .iter()
+            .flat_map(|code| modifiers.map(|modifier| (*code, modifier)))
+        {
+            let mut there = There::open(SessionView {
+                models: vec![ModelInfo {
+                    spec: KNOWN_MODEL.into(),
+                }],
+                ..view_with(config())
+            });
+            if let Some(command) = opens {
+                there.run(command, "");
+                there.app.update(Msg::Key(key(KeyCode::Down)));
+            }
+            let pressed = KeyEvent::new(code, modifier);
+            let actions = there.app.update(Msg::Key(pressed));
+            assert!(
+                !actions.iter().any(acts_here),
+                "{pressed:?} {WRONG_MACHINE}"
+            );
+            assert_eq!(there.files(), 0, "{pressed:?} {WRONG_MACHINE}");
+        }
+    }
+
+    /// The line would run on the laptop. It is not lost either.
+    #[test_case("! rm -rf build" ; "shown_to_the_model")]
+    #[test_case("!! rm -rf build" ; "hidden_from_it")]
+    fn a_shell_line_goes_back_to_the_box(line: &str) {
+        let mut there = There::open(view_with(config()));
+        there.app.input_box.set_input(line);
+        assert!(there.app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+        assert_eq!(there.flash(), NOT_HERE_MSG);
+        assert_eq!(there.app.input_box.buffer.value(), line);
+        assert_eq!(there.app.main_chat().message_count(), 0);
+    }
+
+    /// The host expands them, so they go out as they were typed.
+    #[test_case(GREET, "world" ; "a_custom_command")]
+    #[test_case(PLUGIN_COMMAND, "" ; "a_command_of_a_plugin")]
+    fn the_palette_offers_what_the_host_runs(name: &str, args: &str) {
+        let offered = |name: &str, hint: Option<&str>, plugin: Option<&str>| CommandInfo {
+            name: name.into(),
+            description: PROMPT.into(),
+            hint: hint.map(str::to_owned),
+            plugin: plugin.map(str::to_owned),
+            max_args: plugin.map(|_| 1),
+        };
+        let mut there = There::open(SessionView {
+            commands: vec![
+                offered("compact", Some("[what]"), None),
+                offered(GREET, Some("<who>"), None),
+                offered(PLUGIN_COMMAND, None, Some(BASH)),
+            ],
+            ..view_with(config())
+        });
+        there.app.input_box.set_input("/");
+        let _ = there.app.tick();
+        assert!(there.screen().contains(PROMPT));
+
+        let line = format!("/{name} {args}");
+        let actions = there.run(&format!("/{name}"), args);
+        let [Action::SendMessage(input)] = &actions[..] else {
+            panic!("{line} starts a run");
+        };
+        assert_eq!(input.message, line.trim_end());
+        assert!(matches!(
+            &there.run("/compact", "")[..],
+            [] | [Action::Compact(None)]
+        ));
+    }
+
+    /// The tab asks for them and goes on as it is, since the session does too.
+    #[test]
+    fn a_new_session_and_a_fork_are_asked_of_the_host() {
+        let told = SessionConfig {
+            mode: Mode::Plan {
+                path: Some(PLAN.into()),
+            },
+            ..config()
+        };
+        let mut there = There::open(SessionView {
+            root: maki_protocol::ThreadView {
+                transcript: said(&[PROMPT, NEXT_PROMPT]),
+                ..Default::default()
+            },
+            background: vec![moved()],
+            ..view_with(told)
+        });
+        let asked = StartConfig {
+            model: Some(HOSTS_MODEL.into()),
+            mode: Some(Mode::Plan { path: None }),
+            thinking: Some(HIGH.into()),
+            fast: Some(false),
+            yolo: Some(false),
+        };
+        let actions = there.run("/new", "");
+        let [
+            Action::OpenElsewhere {
+                request,
+                draft: None,
+            },
+        ] = &actions[..]
+        else {
+            panic!("/new asks for one session: {:?}", there.flash());
+        };
+        let OpenSession::New { cwd, config, .. } = request.as_ref() else {
+            panic!("a blank one");
+        };
+        assert_eq!((cwd.as_path(), config), (Path::new(CWD), &asked));
+
+        let entry = |turn_index| RewindEntry {
+            turn_index,
+            prompt_preview: NEXT_PROMPT.into(),
+            prompt_text: NEXT_PROMPT.into(),
+        };
+        let actions = there.app.fork_to(entry(1));
+        let [Action::OpenElsewhere { request, draft }] = &actions[..] else {
+            panic!("a fork asks for one session");
+        };
+        let OpenSession::Fork { source, at, .. } = request.as_ref() else {
+            panic!("a copy");
+        };
+        assert_eq!(source.0, SESSION);
+        let at = at.as_ref().unwrap();
+        assert_eq!(
+            (at.message.0.as_str(), &at.side),
+            ("m-1", &CursorSide::Before)
+        );
+        assert_eq!(draft.as_deref(), Some(NEXT_PROMPT));
+        for keeps_nothing_or_is_gone in [0, 2] {
+            let entry = entry(keeps_nothing_or_is_gone);
+            assert!(there.app.fork_to(entry).is_empty());
+        }
+        assert_eq!(there.files(), 0);
+    }
+
+    /// Nothing of the session ends with the tab, so it does not warn.
+    #[test]
+    fn a_quit_leaves_background_work_alone() {
+        let mut there = There::open(SessionView {
+            background: vec![moved()],
+            ..view_with(config())
+        });
+        assert!(there.app.is_working());
+        assert_eq!(there.app.awaited_tasks(), 1);
+        assert!(matches!(&there.run("/exit", "")[..], [Action::ManualExit]));
+        assert_eq!(there.files(), 0);
+    }
+
+    /// What the answers do is for the host to say, and its folder cannot be trusted from
+    /// here yet, so nothing may suggest it.
+    #[test_case(ProjectAnswers::Saved, "Always (project)" ; "a_trusted_folder")]
+    #[test_case(ProjectAnswers::SessionOnly, "Project (this session)" ; "an_untrusted_one")]
+    #[test_case(ProjectAnswers::SessionUntilTrusted, "Project (this session)" ; "one_with_nothing_to_load")]
+    fn a_prompt_says_where_the_host_puts_the_answer(told: ProjectAnswers, shown: &str) {
+        let mut there = There::open(view_with(config()));
+        let permission = PermissionAsk {
+            tool_call: ToolCallId(CALL.into()),
+            tool: BASH.into(),
+            raw_input: Default::default(),
+            scopes: vec!["ls".into()],
+            reason: None,
+            file_context: None,
+            project_answers: told,
+        };
+        there
+            .app
+            .host_permission(AskId(ASK.into()), None, permission);
+        let screen = there.screen();
+        assert!(screen.contains(shown), "{screen}");
+        let title = format!("Permission Required on {HOST}");
+        assert!(screen.contains(&title), "{screen}");
+        assert!(!screen.contains("/trust"), "{screen}");
+        let actions = there.app.update(Msg::Key(key(KeyCode::Char('y'))));
+        assert!(matches!(&actions[..], [Action::AnswerAsk { .. }]));
+    }
+
+    fn running_call() -> SessionView {
+        let call = ToolCall {
+            id: ToolCallId(CALL.into()),
+            tool: BASH.into(),
+            status: ToolStatus::Running,
+            summary: Some(BASH.into()),
+            raw_input: None,
+            annotation: None,
+            allowed_by: None,
+            written_path: None,
+            backgrounded: false,
+            parts: Vec::new(),
+            output: None,
+            header: None,
+            duration_ms: None,
+            moved_at: None,
+            ended_at: None,
+        };
+        let state = CallState {
+            call,
+            body: None,
+            part_bodies: BTreeMap::new(),
+            movable: true,
+        };
+        let mut view = view_with(config());
+        view.root.calls.insert(ToolCallId(CALL.into()), state);
+        view.root.runs.push(maki_protocol::RunRecord {
+            run: maki_protocol::RunId("r-1".into()),
+            cause: maki_protocol::RunCause::Prompt { items: Vec::new() },
+            by: None,
+            ended: None,
+        });
+        view
+    }
+
+    /// Only the host has the plugin that decides, and the user hears what it said.
+    #[test_case(None, "Moved 1 call to the background" ; "moved")]
+    #[test_case(Some(PROMPT), PROMPT ; "not_movable")]
+    #[tokio::test]
+    async fn the_host_moves_a_call(refusal: Option<&str>, told: &str) {
+        let refuses = refusal.map(|message| ApiError::Rejected {
+            code: RejectCode::NotMovable,
+            message: message.into(),
+        });
+        let host = Phony {
+            refuses,
+            ..Phony::default()
+        };
+        let mut there = There::on(host, running_call());
+        assert_eq!(there.app.status, Status::Streaming);
+        let press = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(there.app.update(Msg::Key(press)).is_empty());
+        let call = ToolCallId(CALL.into());
+        assert_eq!(there.posts(), [Command::Background { call }]);
+        let (updates, _heard) = unbounded_channel();
+        let mut tab = TabHost::remote((there.feed, there.posted), updates);
+        tab.settle(false).await;
+        let _ = there.app.tick();
+        assert_eq!(there.app.flash_text(), Some(told));
+    }
+
+    /// The box has it back, so the tab does not wipe it on the host either.
+    #[test]
+    fn the_draft_comes_back_with_the_session() {
+        let mut there = There::open(SessionView {
+            draft: DRAFT.into(),
+            ..view_with(config())
+        });
+        assert_eq!(there.app.input_box.buffer.value(), DRAFT);
+        assert_eq!(there.posts(), [], "{SAYS_NOTHING}");
+        assert_eq!(there.app.state.session.cwd, CWD, "{BLANK}");
+        assert!(Model::from_spec(HOSTS_MODEL).is_err());
+    }
+
+    fn one_of_each(storage: &StateDir) -> Vec<Action> {
+        let (_, claimed): (_, Claimed) = StoredTab::fresh(KNOWN_MODEL, CWD, storage).split();
+        let fork = StoredTab::fresh(KNOWN_MODEL, CWD, storage);
+        let name = || CALL.to_owned();
+        let tier = ModelTier::Medium;
+        let request = OpenSession::New {
+            id: None,
+            cwd: CWD.into(),
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let cursor = Cursor {
+            message: MessageId(name()),
+            side: CursorSide::Before,
+        };
+        vec![
+            Action::SendMessage(Box::new(AgentInput::from_defaults(
+                name(),
+                AgentMode::Build,
+                Vec::new(),
+                SessionDefaults::default(),
+                InputSource::Tui,
+            ))),
+            Action::ManualExit,
+            Action::ShellCommand {
+                id: name(),
+                command: name(),
+                visible: true,
+            },
+            Action::CancelAgent { run_id: 0 },
+            Action::CancelSubagent {
+                tool_use_id: name(),
+            },
+            Action::CancelPluginTask {
+                id: name(),
+                plugin: BASH.into(),
+            },
+            Action::StopTask(ToolCallId(name())),
+            Action::Rewind(cursor),
+            Action::AnswerAsk {
+                ask: AskId(ASK.into()),
+                answer: PermissionAnswer::AllowOnce,
+            },
+            Action::AnswerForm {
+                ask: AskId(ASK.into()),
+                answer: AskAnswer::Dismissed,
+            },
+            Action::NewSession(claimed),
+            Action::OpenFork(Box::new(fork)),
+            Action::OpenElsewhere {
+                request: Box::new(request),
+                draft: None,
+            },
+            Action::NextSession,
+            Action::ChangeModel(name()),
+            Action::ReapplyModel,
+            Action::RebuildModel,
+            Action::RefreshProvider { slug: name() },
+            Action::AssignTier(name(), tier),
+            Action::UnassignTier(name(), tier),
+            Action::RefreshModels,
+            Action::RefreshUsage,
+            Action::Compact(None),
+            Action::ToggleMcp(name(), true),
+            Action::OpenEditor(CWD.into()),
+            Action::OpenUrl(name()),
+            Action::EditInputInEditor,
+            Action::Btw(name()),
+            Action::PreparePack(PackCommand::parse("/packupdate", "", false).unwrap()),
+            Action::Suspend,
+        ]
+    }
+
+    /// The event loop does nothing for one that is [`Reach::NotYet`].
+    #[test]
+    fn whatever_acts_on_this_machine_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let actions = one_of_each(&storage);
+        let covered: HashSet<_> = actions.iter().map(ActionDiscriminants::from).collect();
+        let missing = ActionDiscriminants::iter().filter(|it| !covered.contains(it));
+        assert_eq!(missing.collect::<Vec<_>>(), [], "{NOT_COVERED}");
+        for action in &actions {
+            let is_refused = action.reach() == Reach::NotYet;
+            let name = ActionDiscriminants::from(action);
+            assert_eq!(is_refused, acts_here(action), "{name:?}");
+        }
+    }
+
+    /// Without a row for one, its name would do nothing and say nothing.
+    #[test]
+    fn every_command_of_a_bundled_plugin_is_known() {
+        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).expect(NO_COMMANDS);
+        let plugins = PluginsConfig::from_plugins(HashMap::new());
+        host.load_builtins(&plugins).expect(NO_COMMANDS);
+        let commands = host.command_reader().load().commands.clone();
+        let commands = commands.iter().map(|command| command.name.to_string());
+        let commands: BTreeSet<String> = commands.collect();
+        let known = PLUGIN_COMMANDS.iter().map(|(name, _)| format!("/{name}"));
+        assert_eq!(commands, known.collect());
+    }
+
+    #[test]
+    fn a_command_of_a_bundled_plugin_says_that_it_is_not_there() {
+        for (name, _) in PLUGIN_COMMANDS.iter().skip(1) {
+            let mut there = There::open(view_with(config()));
+            let actions = there.run(&format!("/{name}"), "");
+            assert!(actions.is_empty(), "{name}");
+            assert_eq!(there.flash(), NOT_HERE_MSG, "{name}");
+        }
+    }
+
+    /// The host may run one of the same name itself.
+    #[test]
+    fn a_command_the_host_offers_goes_to_the_host() {
+        let (name, _) = PLUGIN_COMMANDS[0];
+        let mut there = There::open(SessionView {
+            commands: vec![CommandInfo {
+                name: name.into(),
+                ..CommandInfo::default()
+            }],
+            ..view_with(config())
+        });
+        let actions = there.run(&format!("/{name}"), "");
+        assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+    }
+
+    /// `/thinking` and its keys are a plugin's, which a tab here has none of.
+    #[test]
+    fn the_level_is_set_without_the_plugin() {
+        let mut there = There::open(view_with(config()));
+        let level = |level: &str| ConfigChange::Thinking {
+            thinking: Some(level.into()),
+        };
+        assert!(there.run("/thinking", "low").is_empty());
+        assert_eq!(there.changes(), [level("low")]);
+        assert_eq!(there.flash(), "Thinking: low");
+
+        let more = KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT);
+        assert!(there.app.update(Msg::Key(more)).is_empty());
+        let stepped = there.app.state.thinking.to_string();
+        assert_ne!(stepped, "low");
+        assert_eq!(there.changes(), [level(&stepped)]);
+        let less = KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT);
+        there.app.update(Msg::Key(less));
+        assert_eq!(there.changes(), [level("low")]);
+
+        assert!(there.run("/thinking", "").is_empty());
+        assert!(there.flash().contains("low"), "{}", there.flash());
+        assert_eq!(there.changes(), []);
+        assert_eq!(there.files(), 0);
+    }
+
+    fn ago(time: Duration) -> Instant {
+        Instant::now().checked_sub(time).unwrap()
+    }
+
+    #[test]
+    fn the_status_bar_says_what_is_wrong_with_the_link() {
+        let mut there = There::open(view_with(config()));
+        let screen = there.screen();
+        assert!(screen.contains(&format!("{HOST}:{CWD}")), "{screen}");
+        assert!(!screen.contains(&format!("{HOST} is")), "{screen}");
+
+        let mut down = |why: Option<&str>, said: &str| {
+            there.link.send_replace(LinkState::Down {
+                since: ago(Duration::from_secs(150)),
+                why: why.map(str::to_owned),
+            });
+            let screen = there.screen();
+            assert!(screen.contains(said), "{screen}");
+        };
+        down(None, "box is out of reach for 2m");
+        down(Some(REASON), "box is out of reach for 2m: No route to host");
+        down(Some(SAID_BY_SSH), "reach for 2m: No route to host");
+
+        there.link.send_replace(LinkState::Up);
+        let waits = there.unanswered.wait();
+        there.unanswered.owed().since = Some(ago(Duration::from_secs(7)));
+        let screen = there.screen();
+        assert!(screen.contains("waiting for box for 7s"), "{screen}");
+        drop(waits);
+        assert_eq!(there.unanswered.for_how_long(), None);
+
+        let gone = LinkState::Gone(refused(REASON));
+        there.link.send_replace(gone);
+        let screen = there.screen();
+        assert!(screen.contains("box is gone for good"), "{screen}");
+        assert!(there.run("/new", "").is_empty());
+        assert!(there.flash().contains("quit"), "{}", there.flash());
+        there.app.lose_session(REASON.into());
+        assert!(there.run("/compact", "").is_empty());
+        assert!(there.flash().contains("quit"), "{}", there.flash());
+    }
+
+    /// What ssh or the host says can be of any length.
+    #[test]
+    fn a_long_reason_leaves_room_for_the_rest_of_the_bar() {
+        let mut there = There::open(view_with(config()));
+        there.link.send_replace(LinkState::Down {
+            since: Instant::now(),
+            why: Some(REASON.repeat(20)),
+        });
+        let screen = there.screen();
+        for shown in [HOST, REASON, "project", "secret-1"] {
+            assert!(screen.contains(shown), "{shown}: {screen}");
+        }
+        there.run("/new", "");
+        let flash = there.flash().to_owned();
+        assert!(!flash.is_empty());
+        let screen = there.screen();
+        assert!(screen.contains(&flash), "{flash}: {screen}");
+    }
+
+    #[test]
+    fn a_bad_key_says_where_to_log_in() {
+        let mut there = There::open(running_call());
+        there.app.lose_session(BAD_KEY.into());
+        let screen = there.screen();
+        assert!(screen.contains(&format!("{BAD_KEY} on {HOST}")), "{screen}");
+    }
+
+    /// The file is there, and a path to read here would be lost.
+    #[test]
+    fn a_pasted_path_of_the_host_stays_text() {
+        let mut there = There::open(view_with(config()));
+        there.app.update(Msg::Paste(HOSTS_IMAGE.into()));
+        assert_eq!(there.app.input_box.buffer.value(), HOSTS_IMAGE);
+    }
+
+    /// Nobody reads what a tab posts then, so nothing may look sent.
+    #[test]
+    fn a_session_that_is_over_takes_nothing() {
+        let mut there = There::open(running_call());
+        there.app.lose_session(REASON.into());
+        assert!(!there.app.is_working());
+        assert!(there.screen().contains(REASON));
+        for line in [PROMPT, "/compact", "/btw what"] {
+            there.app.input_box.set_input(line);
+            let _ = there.app.update(Msg::Key(key(KeyCode::Enter)));
+            assert!(there.flash().contains("/new"), "{line}: {}", there.flash());
+        }
+        there.app.input_box.set_input(PROMPT);
+        let _ = there.app.update(Msg::Key(key(KeyCode::Enter)));
+        assert_eq!(there.app.input_box.buffer.value(), PROMPT);
+        assert!(!there.app.is_working());
+        let mut posts = there.posts().into_iter();
+        assert!(posts.all(|post| matches!(post, Command::SetDraft { .. })));
+        let opens = there.run("/new", "");
+        assert!(matches!(&opens[..], [Action::OpenElsewhere { .. }]));
+    }
+
+    #[test]
+    fn another_session_needs_the_host() {
+        let mut there = There::open(view_with(config()));
+        there.link.send_replace(LinkState::Down {
+            since: Instant::now(),
+            why: None,
+        });
+        assert!(there.run("/new", "").is_empty());
+        assert!(there.flash().contains("offline"), "{}", there.flash());
+    }
+
+    fn type_text(app: &mut App, text: &str) -> Vec<Action> {
+        let keys = text.chars().map(|typed| key(KeyCode::Char(typed)));
+        keys.flat_map(|key| app.update(Msg::Key(key))).collect()
+    }
+
+    /// The host takes a while to open one, and what the user types by then is for that one.
+    #[test_case(None, true, Some(LINE) ; "sent")]
+    #[test_case(None, false, None ; "still_typing")]
+    #[test_case(Some(DRAFT), false, None ; "below_the_draft_of_a_fork")]
+    fn what_is_typed_behind_a_new_goes_to_the_next(
+        draft: Option<&str>,
+        enters: bool,
+        sent: Option<&str>,
+    ) {
+        let mut there = There::open(view_with(config()));
+        there.run("/new", "");
+        there.app.awaits_next();
+        assert!(type_text(&mut there.app, LINE).is_empty());
+        assert_eq!(there.app.input_box.buffer.value(), LINE);
+        if enters {
+            let held = there.app.update(Msg::Key(key(KeyCode::Enter)));
+            assert!(held.is_empty());
+            assert_eq!(there.app.input_box.buffer.value(), LINE);
+        }
+
+        let mut next = There::open(view_with(config()));
+        let typed = there.app.take_typed();
+        let actions = next.app.go_on_with(draft.map(str::to_owned), typed);
+        let messages: Vec<_> = actions
+            .iter()
+            .map(|action| match action {
+                Action::SendMessage(input) => input.message.as_str(),
+                _ => panic!("{SAYS_NOTHING}"),
+            })
+            .collect();
+        assert_eq!(messages, sent.into_iter().collect::<Vec<_>>());
+        let left = match (sent, draft) {
+            (Some(_), _) => String::new(),
+            (None, Some(draft)) => format!("{draft}\n{LINE}"),
+            (None, None) => LINE.to_owned(),
+        };
+        assert_eq!(next.app.input_box.buffer.value(), left);
+        assert_eq!(there.app.input_box.buffer.value(), "");
+    }
+
+    #[test_case(KeyCode::Char('x') ; "typing_on")]
+    #[test_case(KeyCode::Backspace ; "taking_it_back")]
+    fn an_enter_the_user_typed_on_behind_sends_nothing(behind: KeyCode) {
+        let mut there = There::open(view_with(config()));
+        there.app.awaits_next();
+        type_text(&mut there.app, LINE);
+        there.app.update(Msg::Key(key(KeyCode::Enter)));
+        there.app.update(Msg::Key(key(behind)));
+        let mut next = There::open(view_with(config()));
+        let typed = there.app.take_typed();
+        assert!(next.app.go_on_with(None, typed).is_empty());
+        assert!(next.app.input_box.buffer.value().starts_with(&LINE[..3]));
+    }
+
+    #[test]
+    fn ctrl_c_takes_a_new_back() {
+        let mut there = There::open(view_with(config()));
+        there.app.awaits_next();
+        type_text(&mut there.app, LINE);
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(there.app.update(Msg::Key(quit)).is_empty());
+        assert!(!there.app.is_awaiting_next());
+        assert_eq!(there.app.input_box.buffer.value(), LINE);
+        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+        assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+    }
+
+    fn trust() -> Ask {
+        Ask::Trust {
+            path: CWD.into(),
+            present: FILES.map(str::to_owned).into(),
+            added: Vec::new(),
+        }
+    }
+
+    fn question() -> Ask {
+        let options = OPTIONS.map(|label| QuestionOption {
+            label: label.into(),
+            description: String::new(),
+        });
+        Ask::Question {
+            questions: vec![Question {
+                question: QUESTION.into(),
+                header: String::new(),
+                options: options.into(),
+                multi_select: false,
+            }],
+            tool_call: None,
+        }
+    }
+
+    fn ask() -> AskId {
+        AskId(ASK.into())
+    }
+
+    /// One `y` loads the project's code, so the end of a sentence must not say it.
+    #[test]
+    fn keys_typed_before_the_trust_form_never_answer_it() {
+        let mut there = There::open(view_with(config()));
+        type_text(&mut there.app, "s");
+        there.app.host_form(ask(), trust());
+        assert!(type_text(&mut there.app, "y").is_empty());
+        assert!(there.screen().contains(FILES[0]));
+        assert!(!there.screen().contains(TRUST_HINT));
+        // Seen, but the user is still in the middle of it.
+        for typed in ["y", "t"] {
+            assert!(type_text(&mut there.app, typed).is_empty());
+        }
+        assert_eq!(there.app.input_box.buffer.value(), "syyt");
+
+        there.app.wait_out_the_quiet();
+        let screen = there.screen();
+        assert!(screen.contains(TRUST_HINT), "{screen}");
+        assert!(screen.contains(&format!("from {HOST}:{CWD}")), "{screen}");
+        let answer = AskAnswer::Trust {
+            answer: TrustAnswer::Trust,
+        };
+        let actions = type_text(&mut there.app, "y");
+        let [
+            Action::AnswerForm {
+                ask: of,
+                answer: given,
+            },
+        ] = &actions[..]
+        else {
+            panic!("a yes to a question on screen counts");
+        };
+        assert_eq!((of, given), (&ask(), &answer));
+        assert!(!there.app.awaiting_input());
+        assert!(!there.screen().contains(FILES[0]));
+    }
+
+    /// Put aside, a question leaves the keys to the chat and still waits.
+    #[test]
+    fn a_question_can_be_put_aside() {
+        let mut there = There::open(view_with(config()));
+        there.app.host_form(ask(), question());
+        assert!(there.screen().contains(QUESTION));
+        let aside = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
+        there.app.update(Msg::Key(aside));
+        type_text(&mut there.app, LINE);
+        let screen = there.screen();
+        assert!(!screen.contains(QUESTION), "{screen}");
+        assert!(screen.contains("Question waiting"), "{screen}");
+        assert!(screen.contains(LINE), "{screen}");
+        assert!(there.app.awaiting_input());
+
+        there.app.update(Msg::Key(aside));
+        assert!(there.screen().contains(QUESTION));
+        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+        let answers = vec![vec![OPTIONS[0].to_owned()]];
+        let picked = AskAnswer::Question { answers };
+        assert!(matches!(&actions[..], [Action::AnswerForm { answer, .. }] if *answer == picked));
+    }
+
+    /// Esc cuts the run, and the question of a task in the background still waits.
+    #[test]
+    fn an_esc_in_the_chat_keeps_a_question_put_aside() {
+        let mut there = There::open(running_call());
+        there.app.host_form(ask(), question());
+        let aside = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
+        there.app.update(Msg::Key(aside));
+        there.app.update(Msg::Key(key(KeyCode::Esc)));
+        let actions = there.app.update(Msg::Key(key(KeyCode::Esc)));
+        assert!(matches!(&actions[..], [Action::CancelAgent { .. }]));
+        assert!(there.app.awaiting_input());
+    }
+
+    #[test_case(|app| app.ask_resolved(&ask(), Some(HOST.into())) ; "answered_by_another_client")]
+    #[test_case(|app| app.asks_standing(&[]) ; "gone_while_the_tab_was_away")]
+    fn an_answer_elsewhere_closes_the_form(settles: fn(&mut App)) {
+        let mut there = There::open(view_with(config()));
+        there.app.host_form(ask(), question());
+        for _ in OPTIONS {
+            there.app.update(Msg::Key(key(KeyCode::Down)));
+        }
+        there.app.update(Msg::Key(key(KeyCode::Enter)));
+        type_text(&mut there.app, TYPED);
+        settles(&mut there.app);
+        assert!(!there.app.awaiting_input());
+        let screen = there.screen();
+        assert!(!screen.contains(QUESTION), "{screen}");
+        assert_eq!(there.app.input_box.buffer.value(), TYPED);
+    }
+
+    /// The plugin that would unfold it is on the host.
+    #[test]
+    fn a_click_on_a_call_says_that_it_does_nothing() {
+        let mut view = running_call();
+        let id = ToolCallId(CALL.into());
+        let call = view.root.calls.get_mut(&id).unwrap();
+        call.body = Some(CallBody {
+            head: 0,
+            lines: vec![StyledLine {
+                spans: vec![StyledSpan {
+                    text: LINE.into(),
+                    style: SpanStyle::Default,
+                }],
+                layout: None,
+            }],
+        });
+        let mut there = There::open(view);
+        let screen = there.screen();
+        let row = screen.lines().position(|line| line.contains(LINE));
+        let row = row.expect(&screen) as u16;
+        let button = MouseButton::Left;
+        for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
+            there.app.update(Msg::Mouse(MouseEvent {
+                kind,
+                column: 5,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+        assert_eq!(there.flash(), NOT_HERE_MSG);
+    }
+
+    /// The wheel and the thumb scroll the form, and not the chat behind it.
+    #[test]
+    fn the_mouse_scrolls_a_long_question() {
+        let mut there = There::open(view_with(config()));
+        let line = |nth| format!("option {nth}");
+        let options = (0..80).map(|nth| QuestionOption {
+            label: line(nth),
+            description: String::new(),
+        });
+        let asked = Ask::Question {
+            questions: vec![Question {
+                question: QUESTION.into(),
+                header: String::new(),
+                options: options.collect(),
+                multi_select: false,
+            }],
+            tool_call: None,
+        };
+        there.app.host_form(ask(), asked);
+        assert!(there.screen().contains(QUESTION));
+        let (column, row) = (10, 30);
+        there.app.update(Msg::Scroll {
+            column,
+            row,
+            delta: -20,
+        });
+        let screen = there.screen();
+        assert!(!screen.contains(QUESTION), "{screen}");
+
+        let (x, y) = there.app.thumb_of_the_form().expect(NO_THUMB);
+        let event = |kind, row| {
+            Msg::Mouse(MouseEvent {
+                kind,
+                column: x,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        there
+            .app
+            .update(event(MouseEventKind::Down(MouseButton::Left), y));
+        there
+            .app
+            .update(event(MouseEventKind::Drag(MouseButton::Left), 0));
+        assert!(there.screen().contains(QUESTION));
     }
 }

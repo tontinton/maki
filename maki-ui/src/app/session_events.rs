@@ -58,7 +58,7 @@ impl EndOutput {
     }
 }
 
-fn counters(spent: &SessionTotals) -> TokenUsage {
+pub(super) fn counters(spent: &SessionTotals) -> TokenUsage {
     TokenUsage {
         input: spent.usage.input,
         output: spent.usage.output,
@@ -70,7 +70,7 @@ fn counters(spent: &SessionTotals) -> TokenUsage {
 
 /// What a turn would have cost at the list price, when it was billed at
 /// another one.
-fn subsidised(turn: &SessionTotals) -> Option<f64> {
+pub(super) fn subsidised(turn: &SessionTotals) -> Option<f64> {
     turn.list_cost.filter(|_| turn.list_cost != turn.cost)
 }
 
@@ -157,10 +157,11 @@ impl App {
             heard(&told.event);
         }
         let left = self.about_to_replace(&told);
+        self.view.apply(&told);
+        self.note_told(&told);
         if reads_saved(&told.event) {
             self.refresh();
         }
-        self.view.apply(&told);
         self.forget_ended_tasks();
         let Sequenced {
             origin, event, by, ..
@@ -268,8 +269,15 @@ impl App {
     }
 
     /// As the document has it. The totals the host tells lack what subagents spent since
-    /// the last turn of the session itself.
+    /// the last turn of the session itself. Those of another host are all there is.
     pub(super) fn show_spend(&mut self) {
+        if self.elsewhere.is_some() {
+            let total = &self.view.root.totals;
+            self.state.token_usage = counters(total);
+            self.state.cost = total.cost;
+            self.state.subsidised_list_cost = subsidised(total);
+            return;
+        }
         let rows = self.state.session.usage_by_spec().values();
         self.state.token_usage = TokenUsage::default();
         self.state.cost = None;
@@ -370,8 +378,8 @@ impl App {
     /// Never `cut`: a subagent goes with its turn, which took its chat off
     /// [`App::chat_index`], or is off the turn and has a run of its own.
     fn follow_child(&mut self, origin: &Origin, event: SessionEvent, left: Option<EndOutput>) {
-        if matches!(event, SessionEvent::Usage { .. }) {
-            self.show_spend();
+        if let SessionEvent::Usage { turn, .. } = &event {
+            self.show_child_spend(turn);
         }
         let Some(idx) = self.chat_of_subagent(origin) else {
             return;
@@ -466,6 +474,7 @@ impl App {
         self.chats[idx].context_size = size;
         if idx == MAIN_CHAT {
             self.state.context_size = size;
+            self.take_told_window();
         }
     }
 
@@ -569,6 +578,9 @@ impl App {
         let chat = &mut self.chats[idx];
         if chat.mirrors_body {
             chat.taken_by_subagent(id);
+        }
+        if self.elsewhere.is_some() {
+            chat.takes_input_elsewhere(&subagent);
         }
         if chat.parent.is_none() {
             chat.parent = subagent
@@ -706,7 +718,8 @@ impl App {
 
     /// The host told its fold in place of events the tab never got, so the
     /// chats are drawn from that. A tab that just attached has drawn it all
-    /// from the session file, and only takes the fold.
+    /// from the session file, or from what another host told as it opened, and
+    /// only takes the fold.
     pub(crate) fn resync(
         &mut self,
         Resync {
@@ -721,6 +734,7 @@ impl App {
         if attached {
             return;
         }
+        self.note_resync();
         self.refresh();
         self.forget_ended_tasks();
         let at_work = self.view.background.iter().map(|task| task.call.0.clone());
@@ -785,6 +799,7 @@ impl App {
         if let Some(size) = size {
             self.set_context_size(MAIN_CHAT, size);
         }
+        self.take_told_window();
         let last = |view: &SessionView| view.root.runs.last().map(|record| record.run.clone());
         // One the tab was in already stays cut, or not.
         if (is_open || missed_end) && last(&before) != last(&self.view) {
@@ -802,7 +817,8 @@ impl App {
         // The total counts the subagents too, whose chats show their own.
         let children = self.view.children.values();
         let theirs: f64 = children.filter_map(|child| child.totals.cost).sum();
-        self.chats[MAIN_CHAT].cost = self.state.cost.map(|total| total - theirs);
+        // Another host counts what they spent last only with the session's next turn.
+        self.chats[MAIN_CHAT].cost = self.state.cost.map(|total| (total - theirs).max(0.0));
         let calls: Vec<ToolCall> = self
             .view
             .root
@@ -1081,7 +1097,7 @@ impl App {
 
     /// `is_over` when the session ended with the turn. Only then nothing queued
     /// runs any more, or it goes on after a turn that failed.
-    fn end_main_turn(&mut self, result: ChatEventResult, is_over: bool) {
+    pub(super) fn end_main_turn(&mut self, result: ChatEventResult, is_over: bool) {
         match result {
             ChatEventResult::Done => {
                 self.status_bar.clear_flash();
@@ -1095,6 +1111,7 @@ impl App {
                 }
             }
             ChatEventResult::Error(message) => {
+                let message = self.name_login_host(message);
                 self.status = Status::error(message.clone());
                 self.status_bar.clear_flash();
                 self.main_chat().push(DisplayMessage::new(

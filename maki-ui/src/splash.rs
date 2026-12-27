@@ -85,6 +85,9 @@ const TIPS: &[Tip] = &[
     ("/reload", "to apply plugin and config changes", None),
 ];
 
+/// The tips a session of another host cannot follow yet, beside those of the plugins.
+const NOT_ELSEWHERE: [&str; 5] = [key::FILE_PICKER.label, "!cmd", "!!cmd", "/cd", "/reload"];
+
 const COLOR_TRANSITION_SECS: f32 = 0.4;
 
 /// Seconds for the initial fade-in animation (ease-out cubic).
@@ -187,6 +190,7 @@ pub struct Splash {
     animate: bool,
     tip_seed: usize,
     latest_version: Option<&'static str>,
+    pub is_of_another_host: bool,
 }
 
 impl Default for Splash {
@@ -206,6 +210,7 @@ impl Splash {
             animate,
             tip_seed,
             latest_version: None,
+            is_of_another_host: false,
         }
     }
 
@@ -458,7 +463,13 @@ impl Splash {
         if tip_y >= area.y + area.height {
             return;
         }
-        let Some(&(label, desc, _)) = pick_tip(self.tip_seed, lua_commands) else {
+        let tip = match self.is_of_another_host {
+            true => nth_tip(self.tip_seed, |(label, _, needs)| {
+                needs.is_none() && !NOT_ELSEWHERE.contains(label)
+            }),
+            false => pick_tip(self.tip_seed, lua_commands),
+        };
+        let Some(&(label, desc, _)) = tip else {
             return;
         };
         let theme = theme::current();
@@ -487,11 +498,13 @@ fn centred_x(area: Rect, width: u16) -> u16 {
 }
 
 fn pick_tip(seed: usize, lua_commands: &[LuaCommandInfo]) -> Option<&'static Tip> {
-    let available = || {
-        TIPS.iter().filter(|(_, _, needs)| {
-            needs.is_none_or(|name| lua_commands.iter().any(|c| c.name.as_ref() == name))
-        })
-    };
+    nth_tip(seed, |(_, _, needs)| {
+        needs.is_none_or(|name| lua_commands.iter().any(|c| c.name.as_ref() == name))
+    })
+}
+
+fn nth_tip(seed: usize, is_true: impl Fn(&&'static Tip) -> bool) -> Option<&'static Tip> {
+    let available = || TIPS.iter().filter(&is_true);
     available().nth(seed % available().count().max(1))
 }
 

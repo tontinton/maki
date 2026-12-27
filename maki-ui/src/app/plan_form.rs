@@ -1,4 +1,3 @@
-use std::fs;
 use std::time::Instant;
 
 use maki_lua::{BuiltinAction, PlanActionOutcome, PlanMenu, PlanRowAction};
@@ -264,9 +263,7 @@ impl App {
         };
         let path = self.state.plan.path();
         let ready = self.state.plan.is_ready();
-        let content = path
-            .filter(|_| ready)
-            .and_then(|p| fs::read_to_string(p).ok());
+        let content = path.filter(|_| ready).and_then(|p| self.read_plan(p).ok());
         serde_json::json!({
             "mode": mode,
             "path": path.map(|p| p.display().to_string()),
@@ -285,7 +282,7 @@ impl App {
         };
         // Read before touching anything. Clearing the session for a plan that
         // is gone would throw away the conversation that wrote it.
-        let content = match fs::read_to_string(path) {
+        let content = match self.read_plan(path) {
             Ok(content) => content,
             Err(error) => {
                 warn!(path = %path.display(), %error, "plan file unreadable on implement");

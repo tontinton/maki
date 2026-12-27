@@ -17,6 +17,8 @@ use maki_server::{AttachedStack, AttachingHost, HostParams};
 use maki_ui::{OpenSession, RunOutcome};
 
 use crate::FAILURE_EXIT_CODE;
+#[cfg(unix)]
+use crate::bootstrap::report_warnings;
 use crate::bootstrap::{self, Bootstrap, Mode};
 use crate::claude_stream::Headless;
 use crate::cli::Cli;
@@ -46,7 +48,7 @@ fn open_tab(resolved: Resolved, model: &str, explicit_model: bool, cwd: &str) ->
     tab
 }
 
-fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
+pub(super) fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
     match cli_prompt {
         Some(p) => Ok(Some(p)),
         None if !io::stdin().is_terminal() => {
@@ -60,6 +62,9 @@ fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
 
 pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
     if let Some(target) = cli.remote.clone() {
+        if !cli.print {
+            return remote_ui(cli, target, legacy_notice).await;
+        }
         let answered = remote(cli, target).await?;
         exit_unless_answered(answered);
         return Ok(());
@@ -108,6 +113,18 @@ async fn remote(cli: Cli, target: Target) -> Result<bool> {
 
 #[cfg(not(unix))]
 async fn remote(_cli: Cli, _target: Target) -> Result<bool> {
+    bail!(super::REMOTE_UNIX_ONLY)
+}
+
+#[cfg(unix)]
+async fn remote_ui(cli: Cli, target: Target, legacy_notice: Option<String>) -> Result<()> {
+    // The plain terminal is still the user's, and ssh may ask on it next.
+    report_warnings(legacy_notice);
+    super::attach::tui(cli, target).await
+}
+
+#[cfg(not(unix))]
+async fn remote_ui(_cli: Cli, _target: Target, _legacy_notice: Option<String>) -> Result<()> {
     bail!(super::REMOTE_UNIX_ONLY)
 }
 

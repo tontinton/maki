@@ -7,7 +7,7 @@ group = "Guides"
 
 # Remote Sessions
 
-`maki serve` keeps sessions running in a background daemon, so a run goes on after the client that started it is gone. Clients reach the daemon on the same machine or over ssh: `--print` and SDK mode with `--remote`, editors with `maki acp --attach`, and `maki attach` to see what runs.
+`maki serve` keeps sessions running in a background daemon, so a run goes on after the client that started it is gone. Clients reach the daemon on the same machine or over ssh: `--print`, SDK mode and a [preview of the TUI](#the-tui-on-a-host-preview) with `--remote`, editors with `maki acp --attach`, and `maki attach` to see what runs.
 
 ```
 laptop                                         devbox
@@ -92,6 +92,42 @@ The client keeps dialing for as long as the host keeps its place in the stream, 
 A folder whose shared project config the host has not trusted asks the attached client whether to trust it. An answer that changes the trust restarts the folder's worker, and so does a prompt sent after `maki trust add` or `maki trust remove` changed it on the host. Queued work moves to the new worker only for a session that a client still watches. Work whose client left is dropped, so it never runs with nobody watching.
 
 `-p` and SDK mode cannot answer, so they end at once with an error naming the folder. They take their prompt back off the host and delete the session they started, or close the one they resumed, so nothing runs there later when the folder is trusted. Run `maki trust add <folder>` on the host first. See [Folder Trust](/docs/folder-trust/).
+
+## The TUI on a host (preview)
+
+```bash
+maki --remote devbox:/srv/app                  # a new session there
+maki --remote devbox:/srv/app -c               # its newest session
+maki --remote devbox -r <id>                   # one by id
+maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
+```
+
+`--remote` without `-p` opens the TUI on a session of the host. It takes the [targets](#run-headless-on-a-host) of a headless run, `-c`, `-r`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
+
+Quitting leaves the session as it is, and a run goes on. Maki then prints the command that opens the session again, and any prompt that never got there. The draft in the input comes back with the session.
+
+A second terminal can open the same session. A permission prompt or a question shows in both until one of them answers. A folder the host has no trust decision for asks about that first. The trust question takes no key until you have stopped typing for half a second, so the end of a sentence never answers it.
+
+`/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it, and `Ctrl+P` goes to the next open session.
+
+The status bar shows the host before the folder. When the link drops, it shows how long the host has been away and the last error from ssh. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new` and `/fork` are refused until then, since the session may have moved on. Maki dials for as long as the TUI runs. It gives up when ssh refuses the login, or when the host takes the login and hangs up five times in a row. Then quit, and open the session again.
+
+When `maki serve` restarts on the host, the TUI opens the session again by itself. A run that was going is cut off there. Over ssh the TUI also starts a daemon that was stopped, so quit the TUI before `maki serve stop`.
+
+Maki says so when you try something that does not work on a remote session yet:
+
+| Missing | Instead |
+|---------|---------|
+| `!` and `!!` commands | Ask the model, or use a shell on the host |
+| `/login`, `/trust`, `/permissions`, `/mcp`, `/packupdate`, `/packdel` | Run Maki on the host |
+| `/cd`, `/reload` | Quit and open the other folder, or run `maki serve restart` on the host |
+| `/sessions`, `/rename`, `/tasks`, `/memory`, the todo panel and `@` completion | `maki attach devbox` lists the sessions. A click on a task opens its tab |
+| The plan panel and the file picker | The files are on the host |
+| A click that unfolds the output of a call | Ask the model for the part you need |
+| A run that starts by itself when a background task ends | The model reads the result with your next prompt |
+| Quotas in `/usage`, tiers in `/model`, `/context model` | `/usage` still has the tokens and the cost of the session |
+
+Code in the output of a call has the colors of your terminal's palette, not of your theme. The calls of an earlier process show their output as plain text, without diffs or colors.
 
 ## Editors
 

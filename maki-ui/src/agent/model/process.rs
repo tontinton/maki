@@ -97,7 +97,7 @@ impl World {
     /// What the world knows of the session it is about to leave, with `draft` in the box.
     fn about_to_leave(&mut self, draft: String) -> (Left, SessionMailbox, Words) {
         let shown = chat_words(&mut self.tab.app);
-        let mailbox = self.tab.session.mailbox().clone();
+        let mailbox = self.tab.session().mailbox().clone();
         let id = mailbox.session_id();
         let is_untouched = !self.is_touched && !self.overheard.is_changed(id);
         let taken_back = self.prompts.iter();
@@ -108,7 +108,7 @@ impl World {
             prompts: self.unsaid_so_far(),
             taken_back: taken_back.map(|prompt| prompt.text.clone()).collect(),
             said: self.said.clone(),
-            history: Arc::clone(&self.tab.session.history),
+            history: Arc::clone(&self.tab.session().history),
             heard: None,
             plan: self.tab.app.kept().plan,
             wanted: self.wanted.clone(),
@@ -252,7 +252,7 @@ impl World {
 
     /// The user waits for as long as the work does that ignores its stop.
     async fn until_let_go(&mut self, id: MakiId) -> Checked {
-        if let Some(left) = self.tab.session.leaving(id) {
+        if let Some(left) = self.tab.session().leaving(id) {
             if self.is_deaf {
                 while end_work(0) {}
             }
@@ -283,16 +283,18 @@ impl World {
             hosts_fall_behind();
         }
         self.tab.app.leave();
-        self.tab.session.cancel_all();
-        stop_moved(self.tab.session.mailbox());
+        self.tab.session().cancel_all();
+        stop_moved(self.tab.session().mailbox());
         if end == End::Hung {
             sleep(A_TICK).await;
         } else {
             let left: Vec<_> = self.left.iter().map(|left| left.id).collect();
             let left = left.into_iter();
-            let left: Vec<_> = left.filter_map(|id| self.tab.session.leaving(id)).collect();
+            let left: Vec<_> = left
+                .filter_map(|id| self.tab.session().leaving(id))
+                .collect();
             let ended = self.until(|world| {
-                world.tab.session.is_finished() && left.iter().all(|left| left.is_cancelled())
+                world.tab.session().is_finished() && left.iter().all(|left| left.is_cancelled())
             });
             // The clock is paused, and leaps to any deadline while the disk is at work. So the
             // rounds stand for the time the event loop waits.
@@ -303,7 +305,7 @@ impl World {
         let taken = self.tab.app.saved.take().ok_or(NOT_GIVEN_BACK)?;
         self.phone.host.seal_sessions();
         // The tab is gone before it heard what is left.
-        while let Ok(envelope) = try_recv(&mut self.tab.session.agent_rx) {
+        while let Ok(envelope) = try_recv(&mut self.tab.session_mut().agent_rx) {
             self.overhear(&envelope);
         }
         Ok(taken)
@@ -414,13 +416,14 @@ impl World {
         let refused = self.censor.dropped();
         self.disk.unblock();
         // Nobody hears the rest.
-        self.tab.session.cancel_all();
+        self.tab.session().cancel_all();
         stop_moved(&mailbox);
         stop_work();
         for left in self.left.iter().map(|left| left.id).collect::<Vec<_>>() {
             self.until_let_go(left).await?;
         }
-        self.until(|world| world.tab.session.is_finished()).await?;
+        self.until(|world| world.tab.session().is_finished())
+            .await?;
         while self.tap() {}
         for left in mem::take(&mut self.left).iter().filter(|_| is_due) {
             let Ok(stored) = AppSession::read_only(left.id, &disk.storage) else {

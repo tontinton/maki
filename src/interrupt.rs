@@ -18,6 +18,13 @@ use tracing::{info, warn};
 
 #[cfg(unix)]
 const WATCHED: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
+/// A closed terminal hangs up on the TUI, often twice: its shell and the kernel both do.
+#[cfg(unix)]
+const WATCHED_BY_TUI: [SignalKind; 3] = [
+    SignalKind::interrupt(),
+    SignalKind::terminate(),
+    SignalKind::hangup(),
+];
 /// Windows has no signal numbers; a Ctrl-C exits as SIGINT does elsewhere.
 #[cfg(not(unix))]
 const CTRL_C_NUMBER: i32 = 2;
@@ -38,11 +45,25 @@ pub struct Interrupt {
 
 impl Interrupt {
     pub fn install() -> Self {
+        #[cfg(unix)]
+        let signals = watched(&WATCHED);
+        #[cfg(not(unix))]
+        let signals = watched();
+        Self::watching(signals, true)
+    }
+
+    /// For the TUI on another host, which stops nothing as it goes and is gone in seconds.
+    /// So a second signal need not force it.
+    #[cfg(unix)]
+    pub fn for_remote_tui() -> Self {
+        Self::watching(watched(&WATCHED_BY_TUI), false)
+    }
+
+    fn watching(signals: Vec<(i32, SignalStream)>, forces: bool) -> Self {
         let (trigger, stop) = CancelToken::new();
         let caught = Arc::new(OnceLock::new());
-        let signals = watched();
         if !signals.is_empty() {
-            tokio::spawn(watch(signals, trigger, Arc::clone(&caught)));
+            tokio::spawn(watch(signals, trigger, Arc::clone(&caught), forces));
         }
         Self { stop, caught }
     }
@@ -63,9 +84,10 @@ impl Interrupt {
 
 /// The signal streams to watch, each with its number for the exit code.
 #[cfg(unix)]
-fn watched() -> Vec<(i32, SignalStream)> {
-    WATCHED
-        .into_iter()
+fn watched(kinds: &[SignalKind]) -> Vec<(i32, SignalStream)> {
+    kinds
+        .iter()
+        .copied()
         .filter(|&kind| !inherited_ignore(kind))
         .filter_map(|kind| match signal(kind) {
             Ok(stream) => Some((kind.as_raw_value(), stream)),
@@ -92,6 +114,7 @@ async fn watch(
     mut signals: Vec<(i32, SignalStream)>,
     trigger: CancelTrigger,
     caught: Arc<OnceLock<i32>>,
+    forces: bool,
 ) {
     let Some(first) = next_signal(&mut signals).await else {
         return;
@@ -99,6 +122,8 @@ async fn watch(
     info!(signal = first, "signal caught, stopping the session");
     let _ = caught.set(first);
     trigger.cancel();
+    // Kept, since a signal nobody watches any more kills as before.
+    while !forces && next_signal(&mut signals).await.is_some() {}
     if let Some(second) = next_signal(&mut signals).await {
         eprintln!("{FORCED_EXIT}");
         crate::exit_at_once(exit_code(second));

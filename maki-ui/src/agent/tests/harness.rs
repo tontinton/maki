@@ -492,7 +492,7 @@ impl World {
     /// does it. On the run the tab follows, the tab moves past it like
     /// `handle_cancel`. On an older run it is an Esc that came late.
     pub(super) fn cancel(&mut self, run_id: u64) {
-        self.handles.cancel_run(run_id);
+        self.handles.queue.cancel_through(run_id);
         if run_id >= self.tab.run_id {
             self.tab.run_id = run_id + 1;
             self.handovers.push(self.heard.len());

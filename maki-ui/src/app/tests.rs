@@ -68,9 +68,9 @@ use maki_lua::{
     Split, TextEdit, UiAction, WinCommand, WinEvent, WinEventTx,
 };
 use maki_protocol::{
-    AskId, CommandKey, CommittedMessage, Cursor, CursorSide, MessageId, PermissionAsk,
-    ProjectAnswers as HostProjectAnswers, QueueItemId, Seq, Sequenced, SessionConfig, SessionEvent,
-    SessionId, SessionView, SubagentEnd, SubagentStatus, ToolCallId,
+    Ask, AskId, CommandKey, CommittedMessage, Cursor, CursorSide, MessageId, PermissionAsk,
+    ProjectAnswers as HostProjectAnswers, Question, QueueItemId, Seq, Sequenced, SessionConfig,
+    SessionEvent, SessionId, SessionView, SubagentEnd, SubagentStatus, ToolCallId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -425,6 +425,13 @@ pub(crate) fn reload(app: &mut App) {
     app.checkpoint();
     app.reset_ui_chrome();
     app.restore_display();
+}
+
+/// What a tab shows that opens its session again.
+pub(crate) fn reopen(app: &mut App) {
+    app.checkpoint();
+    app.reset_ui_chrome();
+    app.restore_resumed_session();
 }
 
 pub(crate) fn subagent_info(parent_id: &str, name: &str) -> SubagentInfo {
@@ -14867,11 +14874,26 @@ fn open_file_picker(app: &mut App) {
     app.file_picker.open(env!("CARGO_MANIFEST_DIR"));
 }
 
+fn open_host_form(app: &mut App) {
+    let questions = vec![Question {
+        question: OWNER_MISMATCH.into(),
+        header: String::new(),
+        options: Vec::new(),
+        multi_select: false,
+    }];
+    let asked = Ask::Question {
+        questions,
+        tool_call: None,
+    };
+    app.host_forms.push(AskId(MONITOR_ID.into()), asked);
+}
+
 /// Exhaustive on purpose: a new owner does not build until it can be opened.
 fn open_owner(app: &mut App, owner: KeyboardOwner) {
     match owner {
         KeyboardOwner::Alert => open_alert(app),
         KeyboardOwner::Permission => open_permission_prompt(app),
+        KeyboardOwner::HostForm => open_host_form(app),
         KeyboardOwner::PackReview => open_pack_review(app),
         KeyboardOwner::PlanForm => open_plan_form(app),
         KeyboardOwner::Help => open_help(app),
@@ -14895,6 +14917,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::Alert ; "alert")]
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]
+#[test_case(KeyboardOwner::HostForm ; "host_form")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
 #[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Help ; "help")]
@@ -14938,6 +14961,8 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::Alert, KeyboardOwner::FocusedFloat ; "alert_over_focused_float")]
 #[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::Permission ; "focused_float_over_permission")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::PackReview ; "permission_over_pack_review")]
+#[test_case(KeyboardOwner::Permission, KeyboardOwner::HostForm ; "permission_over_host_form")]
+#[test_case(KeyboardOwner::HostForm, KeyboardOwner::PackReview ; "host_form_over_pack_review")]
 #[test_case(KeyboardOwner::PackReview, KeyboardOwner::PlanForm ; "pack_review_over_plan_form")]
 #[test_case(KeyboardOwner::PlanForm, KeyboardOwner::Help ; "plan_form_over_help")]
 #[test_case(KeyboardOwner::Help, KeyboardOwner::Usage ; "help_over_usage")]
@@ -14994,6 +15019,7 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 #[test_case(KeyboardOwner::Alert ; "alert")]
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]
+#[test_case(KeyboardOwner::HostForm ; "host_form")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
 #[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Usage ; "usage")]

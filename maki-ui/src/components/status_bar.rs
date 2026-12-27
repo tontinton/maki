@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::{RetryInfo, Status};
 
 use crate::animation::spinner_frame;
+use crate::components::list_picker::truncate_label;
 use crate::theme;
 
 use maki_providers::format_tokens;
@@ -54,6 +55,8 @@ pub struct Motion<'a> {
     pub working: bool,
     pub restoring: bool,
     pub retry: Option<&'a RetryInfo>,
+    /// What is wrong with the way to the host of the session.
+    pub trouble: Option<String>,
 }
 
 pub struct StatusBarContext<'a> {
@@ -131,6 +134,13 @@ impl StatusBar {
         (self.branch_update_rx, self._branch_watcher) = watch_branch().unzip();
     }
 
+    /// The folder of a session on another host, where nothing here can watch the branch.
+    pub fn show_folder(&mut self, folder: String) {
+        self.cwd_branch = folder;
+        self.branch_update_rx = None;
+        self._branch_watcher = None;
+    }
+
     pub fn poll_branch_update(&mut self) -> Dirty {
         let Some(rx) = &self.branch_update_rx else {
             return Dirty::NO;
@@ -169,7 +179,11 @@ impl StatusBar {
     /// so without frames the next message would never get its turn.
     pub fn cadence(&self, motion: &Motion) -> Cadence {
         Cadence::when(
-            motion.working || motion.restoring || motion.retry.is_some() || !self.queued.is_empty(),
+            motion.working
+                || motion.restoring
+                || motion.retry.is_some()
+                || motion.trouble.is_some()
+                || !self.queued.is_empty(),
             Cadence::SPINNER,
         )
     }
@@ -229,8 +243,6 @@ impl StatusBar {
             ));
         }
 
-        let mut right_spans = Vec::new();
-
         // A flash answers what the user just did, while the path and the
         // model sit there all day. So they shrink to make room for it, one
         // space away, or a cut path reads like the end of the message.
@@ -238,6 +250,17 @@ impl StatusBar {
             .flash
             .as_ref()
             .map(|(msg, _)| Span::styled(format!(" {msg} "), theme::current().status_notice));
+
+        // Another machine words it, so it leaves half of the bar to the rest, and gives
+        // way to a flash for as long as that is up.
+        if let Some(trouble) = &ctx.motion.trouble {
+            let flash = flash_span.as_ref().map_or(0, Span::width);
+            let room = usize::from(area.width / 2).saturating_sub(flash);
+            let trouble = truncate_label(&format!(" {trouble}"), room);
+            left_spans.push(Span::styled(trouble, theme::current().status_retry_error));
+        }
+
+        let mut right_spans = Vec::new();
 
         // An error takes the whole bar over. The label saying the agent
         // approves everything has to survive that, so it is built out here
@@ -483,6 +506,7 @@ mod tests {
         working: false,
         restoring: false,
         retry: None,
+        trouble: None,
     };
     /// Long enough that the countdown cannot lapse mid-render.
     const RETRY_DELAY: Duration = Duration::from_secs(600);
@@ -816,6 +840,7 @@ mod tests {
             working,
             restoring,
             retry: None,
+            trouble: None,
         };
         let drawn = draw_bar(&bar, &ctx) != draw_bar(&bar, &still);
         let ticking = bar.cadence(&ctx.motion) == Cadence::SPINNER;

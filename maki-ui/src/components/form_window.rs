@@ -66,6 +66,11 @@ impl FormWindow {
         };
     }
 
+    /// Brings the row at {position} of those that scroll to the top.
+    pub(crate) fn scroll_to(&mut self, position: u32) {
+        self.scroll = position as usize;
+    }
+
     pub(crate) fn page(&self) -> i32 {
         self.viewport.max(1).into()
     }

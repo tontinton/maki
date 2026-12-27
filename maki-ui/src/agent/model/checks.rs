@@ -113,12 +113,12 @@ impl World {
         if let Some(why) = self.failed.take() {
             return Err(why);
         }
-        check!(!self.tab.session.is_finished(), "{HOST_TASK_ENDED}");
+        check!(!self.tab.session().is_finished(), "{HOST_TASK_ENDED}");
         self.hear_plugins()?;
 
         let app = &self.tab.app;
         self.committed.extend(transcript_words(app.told()));
-        let history = self.tab.session.history.load();
+        let history = self.tab.session().history.load();
         self.said
             .extend(history.messages.iter().flat_map(message_words));
         if let Some(open) = open_run(app.told())
@@ -237,7 +237,7 @@ impl World {
         );
         let left: Vec<_> = self
             .tab
-            .session
+            .session()
             .queue
             .tracked()
             .into_iter()
@@ -271,7 +271,7 @@ impl World {
     /// told would be owed for good. An agent that outlived its host reads the same mailbox,
     /// and only that host could have told what it took.
     fn check_results_wait(&self, stored: &AppSession) -> Checked {
-        let waiting = self.tab.session.mailbox().unsettled();
+        let waiting = self.tab.session().mailbox().unsettled();
         let mut owed = stored.meta.pending_background.iter();
         let lost = owed.find(|call| !waiting.contains(call));
         check!(self.was_hung || lost.is_none(), "{RESULT_LOST} {lost:?}");

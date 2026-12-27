@@ -105,7 +105,7 @@ pub struct MessagesPanel {
     image_generation: u64,
     theme_generation: u64,
     highlight_segment: Option<usize>,
-    idle_splash: Splash,
+    pub(crate) idle_splash: Splash,
     accent: ColorTransition,
     expanded_tools: HashMap<String, SectionFlags>,
     /// Per-tool log of post-completion click rows, replayed on restore.
@@ -1005,6 +1005,14 @@ impl MessagesPanel {
         let col = col.checked_sub(area.x + seg.gutter_cols(area.width))?;
         (pos.row == 0 && hint_columns(seg.lines().first()?)?.contains(&col))
             .then(|| ClickOutcome::MoveCall(tool_id.to_owned()))
+    }
+
+    pub(crate) fn is_plugin_drawn(&self, row: u16, area: Rect) -> bool {
+        let row = u32::from(row.saturating_sub(area.y));
+        let pos = self.layout().advance(self.scroll, row);
+        let seg = self.cache.get(pos.seg);
+        seg.and_then(|seg| seg.tool_id.as_deref())
+            .is_some_and(|tool_id| self.has_snapshot(tool_id))
     }
 
     fn toggle_at(&mut self, row: u16, area: Rect) -> bool {

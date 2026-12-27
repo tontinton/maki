@@ -157,6 +157,7 @@ impl App {
     pub(crate) fn refresh(&mut self) {
         #[cfg(test)]
         self.keep_alone();
+        self.retell();
         if let Some(session) = self.saved.session() {
             self.state.session = session;
         }
@@ -595,7 +596,10 @@ impl App {
     /// The rewind picker's fork. The copy stops right before the chosen prompt
     /// and keeps that prompt as its draft, so it feels like a rewind that left
     /// the original alone.
-    pub(super) fn fork_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+    pub(crate) fn fork_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+        if self.elsewhere.is_some() {
+            return self.fork_elsewhere(Some(entry));
+        }
         self.fork_session_with(|forked| {
             // A receipt the copy drops was never made there, so its id must
             // not come back as a lost notice.
@@ -731,7 +735,7 @@ impl App {
     /// Where the host cuts to keep everything before the message at
     /// `index`. A message stored before ids were kept goes by the name the
     /// host gives it.
-    fn cursor_before(&self, index: usize) -> Option<Cursor> {
+    pub(super) fn cursor_before(&self, index: usize) -> Option<Cursor> {
         let session = &self.state.session;
         let id = stored_message_id(session.messages(), session.id, index)?;
         Some(Cursor {
@@ -845,7 +849,7 @@ impl App {
     /// Puts back a draft from disk or a rewound turn. Its {writers} come back
     /// as one nameless plugin holding what was kept of their grants, see
     /// [`turn_writers`] for a turn.
-    fn restore_input(&mut self, text: &str, writers: Option<StoredWriters>) {
+    pub(super) fn restore_input(&mut self, text: &str, writers: Option<StoredWriters>) {
         self.input_box.set_input(text);
         if let Some(writers) = writers {
             self.input_box.buffer.add_writer(&unknown_writer(writers));

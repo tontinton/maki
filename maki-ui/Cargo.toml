@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+maki-acp = { workspace = true }
 maki-agent = { workspace = true }
 maki-config = { workspace = true }
 maki-otel = { workspace = true }
@@ -55,6 +56,7 @@ rustix = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 maki-acp = { workspace = true, features = ["testing"] }
 maki-server = { workspace = true, features = ["testing"] }
 test-case = { workspace = true }

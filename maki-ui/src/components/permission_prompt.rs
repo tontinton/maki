@@ -81,6 +81,7 @@ const CONFIRM_DENY_PROJECT_SESSION_HINTS: &[(&str, &str)] = &[
 
 const DENY_GUIDANCE_HINTS: &[(&str, &str)] = &[("Enter", "Deny"), ("Esc", "Cancel")];
 const QUEUED_NOTICE: &str = "more request(s) waiting";
+const TITLE: &str = "Permission Required";
 
 fn aligned_hint_rows(rows: &[&[(&str, &str)]]) -> Vec<Line<'static>> {
     let t = theme::current();
@@ -194,6 +195,7 @@ pub struct PermissionPrompt {
     queue: VecDeque<Request>,
     state: PromptState,
     buffer: TextBuffer,
+    title: String,
 }
 
 impl Overlay for PermissionPrompt {
@@ -224,7 +226,13 @@ impl PermissionPrompt {
             queue: VecDeque::new(),
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
+            title: format!(" {TITLE} "),
         }
+    }
+
+    /// The work runs on another {host}, whose files keep the rules too.
+    pub(crate) fn name_host(&mut self, host: &str) {
+        self.title = format!(" {TITLE} on {host} ");
     }
 
     pub fn push(
@@ -554,7 +562,7 @@ impl PermissionPrompt {
             .map(|field| lines[..field.row].to_vec())
             .unwrap_or_default();
         let t = theme::current();
-        let inner = render_form(&t, " Permission Required ", frame, area, lines, (0, 0));
+        let inner = render_form(&t, &self.title, frame, area, lines, (0, 0));
         let field = field?;
         let rows_above = Paragraph::new(lines_above)
             .wrap(FORM_WRAP)

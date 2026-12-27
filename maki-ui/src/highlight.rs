@@ -6,6 +6,9 @@ use ratatui::text::Span;
 
 pub use maki_highlight::TAB_SPACES;
 
+const TERMINAL_COLORS_THEME: &str = "system";
+const TERMINAL_COLORS_LOADS: &str = "the bundled system theme must parse";
+
 pub(crate) fn warmup() {
     refresh_syntax_theme();
     maki_highlight::warmup();
@@ -25,6 +28,13 @@ pub(crate) fn refresh_syntax_theme() {
             .map(|name| ((*name).to_owned(), ui_style(theme::style_by_name(name))))
             .collect(),
     );
+}
+
+/// For a host whose clients draw its spans in themes it does not know. The
+/// colors of the terminal's own palette can be read in all of them.
+pub fn highlight_for_clients() {
+    let theme = theme::bundled(TERMINAL_COLORS_THEME).expect(TERMINAL_COLORS_LOADS);
+    maki_highlight::set_theme(theme.syntax);
 }
 
 fn ui_style(style: Style) -> maki_highlight::UiStyle {
@@ -109,6 +119,17 @@ mod tests {
         let style = convert_segment(&no_mods);
         assert_eq!(style.fg, Some(Color::Rgb(100, 100, 100)));
         assert!(style.add_modifier.is_empty());
+    }
+
+    /// A color of its own could be the background of the client's theme.
+    #[test]
+    fn a_host_leaves_the_colors_to_the_terminal() {
+        highlight_for_clients();
+        let mut code = maki_highlight::Highlighter::for_token("rust");
+        let segments = code.highlight_line("let answer = \"42\"; // why");
+        let colors: Vec<_> = segments.iter().map(|segment| segment.fg).collect();
+        assert!(colors.iter().any(|fg| matches!(fg, SegmentColor::Ansi(_))));
+        assert!(!colors.iter().any(|fg| matches!(fg, SegmentColor::Rgb(_))));
     }
 
     #[test]

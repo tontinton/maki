@@ -11,5 +11,7 @@ mod harness;
 mod print;
 #[cfg(target_os = "linux")]
 mod remote;
+#[cfg(target_os = "linux")]
+mod remote_tui;
 mod scripted_provider;
 mod sdk;

@@ -231,8 +231,9 @@ pub struct Cli {
     #[arg(long)]
     pub include_partial_messages: bool,
 
-    /// Run --print or SDK mode on a `maki serve` elsewhere: `host[:folder]`
-    /// over ssh, or `unix:<socket>`. The run goes on there if the link drops
+    /// Run the session on a `maki serve` elsewhere: `host[:folder]` over ssh,
+    /// or `unix:<socket>`. It goes on there if the link drops or maki quits.
+    /// The TUI on a remote host is a preview
     #[arg(long, value_name = "TARGET")]
     pub remote: Option<Target>,
 
@@ -376,7 +377,7 @@ impl Cli {
             ScopedFlag {
                 name: "remote",
                 set: self.remote.is_some(),
-                paths: &[RunPath::Print, RunPath::Sdk],
+                paths: &[RunPath::Tui, RunPath::Print, RunPath::Sdk],
             },
             ScopedFlag {
                 name: "system-prompt",
@@ -950,7 +951,8 @@ mod tests {
     #[test_case(&["--image", "a.png"], Some("image") ; "tui_image")]
     #[test_case(&["-p", "--remote", "box"], None ; "print_remote")]
     #[test_case(&["-p", "--input-format", "stream-json", "--remote", "box"], None ; "sdk_remote")]
-    #[test_case(&["--remote", "box"], Some("remote") ; "tui_remote")]
+    #[test_case(&["--remote", "box"], None ; "tui_remote")]
+    #[test_case(&["--remote", "box", "--image", "a.png"], Some("image") ; "tui_remote_image")]
     #[test_case(&["--remote", "box", "acp"], Some("remote") ; "acp_remote")]
     fn run_path_flag_check(args: &[&str], rejected: Option<&'static str>) {
         let checked = parse(args).check_run_path_flags();

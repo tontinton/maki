@@ -34,7 +34,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--max-turns`, `--max-budget-usd` | error | yes | yes |
 | `--permission-mode` | error | error | yes |
 | `--include-partial-messages` | no | no | yes |
-| `--remote` | error | yes | yes |
+| `--remote` | yes (preview) | yes | yes |
 
 `no` means the flag is ignored. `error` means Maki exits before the run starts. Subcommands reject `--image`, `--max-turns`, `--max-budget-usd`, `--permission-mode`, `--remote` and the system prompt flags, except that [`maki acp`](#maki-acp) and [`maki prompt`](#maki-prompt) take the system prompt flags.
 
@@ -67,7 +67,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-| `--remote <TARGET>` | Run `--print` or SDK mode in a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. Flags that only shape this machine's stack, like `--max-turns` and `--system-prompt`, are refused with it. See [Remote Sessions](/docs/remote/#run-headless-on-a-host) |
+| `--remote <TARGET>` | Run the session in a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. Flags that only shape this machine's stack, like `--max-turns` and `--system-prompt`, are refused with it. See [Remote Sessions](/docs/remote/#run-headless-on-a-host), and [the TUI on a host](/docs/remote/#the-tui-on-a-host-preview), a preview |
 
 Pass the system prompt flags again when you resume a session. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
 

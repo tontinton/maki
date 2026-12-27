@@ -4,11 +4,12 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -22,9 +23,13 @@ use maki_acp::daemon::{self, SocketDialer};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
 use maki_acp::router::plain_text;
 use maki_acp::{AttachParams, Dialer, LinkState, RemoteHost};
-use maki_protocol::{ApiError, ListFilter, SessionApi};
+use maki_agent::CancelToken;
+use maki_protocol::{ApiError, ListFilter, SessionApi, StartConfig};
 use maki_server::HostSettings;
-use rustix::process::{Pid, Signal, kill_process_group, setsid};
+use maki_storage::StateDir;
+use maki_ui::{LeftRemote, RemoteParams};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group, setsid};
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, join,
     stderr, stdin, stdout,
@@ -36,11 +41,12 @@ use tracing::info;
 
 use super::serve::{self, ServeSettings};
 use super::session;
+use super::tui::read_initial_prompt;
 use crate::claude_stream::{Headless, Host};
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::remote::Target;
-use crate::{print, sdk_mode, setup};
+use crate::{print, resume, sdk_mode, setup};
 
 const SSH: &str = "ssh";
 /// No tty, so the wire passes untouched, and keepalives, so a dead link is
@@ -97,10 +103,17 @@ const TOO_MANY_KEYS: &str = "Too many authentication failures";
 /// it may be the host's words, or those of the ssh behind a `ProxyJump` host,
 /// whose own ssh says it too under a `LogLevel VERBOSE` of the user.
 const LOGGED_IN: &str = "Authenticated to ";
+/// What ssh says of its own as it goes, which tells nobody why it went.
+const PARTING_WORDS: [&str; 2] = ["Transferred: ", "Bytes per second: "];
 /// For the last lines of an ssh that ended, in case something it left behind
 /// holds its stderr open.
 const LAST_WORDS_TIMEOUT: Duration = Duration::from_secs(1);
 const LOGIN_REFUSED: &str = "and reconnecting never asks for a password or a host key. Start maki again to log in. ssh said";
+/// A login the host takes and then refuses, as for a locked account, reads like a lost
+/// link. This many in a row are no bad luck, and a host may ban who goes on knocking. A
+/// host that just started can refuse a few, and the dials are seconds apart by then.
+const SHUT_OUT_MAX: u32 = 5;
+const SHUT_OUT: &str = "takes the login and hangs up at once";
 /// A host that never ends a line on stderr is split there rather than
 /// buffered.
 const STDERR_LINE_MAX: u64 = 64 * 1024;
@@ -118,6 +131,9 @@ const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const END_OF_OPTIONS: &str = "--";
 /// What runs on the host: the bridge to its daemon, which it starts.
 const REMOTE_COMMAND: [&str; 3] = ["maki", "attach", "--stdio"];
+const TTY: &str = "/dev/tty";
+const OPEN_FAILED: &str = "open the session on";
+const RESUME_WITH: &str = "The session goes on there. Resume it:\n\n";
 const NO_PIPES: &str = "ssh started without its pipes";
 const UNREACHABLE: &str = "reach maki serve on";
 const THIS_MACHINE: &str = "this machine";
@@ -131,6 +147,8 @@ const NO_LINGER_WARNING: &str = "maki: systemd does not keep this user's runtime
 
 /// The process group of a redial the host did not answer yet, 0 for none.
 static LOGGING_IN: AtomicI32 = AtomicI32::new(0);
+/// The ssh that runs, 0 for none.
+static SSH_PID: AtomicI32 = AtomicI32::new(0);
 
 /// For a process that is about to exit, which runs no destructor. An ssh the
 /// host answered ends with its input, but one that still logs in has no
@@ -139,6 +157,41 @@ pub fn stop_login() {
     if let Some(group) = Pid::from_raw(LOGGING_IN.swap(0, Ordering::AcqRel)) {
         let _ = kill_process_group(group, Signal::KILL);
     }
+}
+
+/// For the TUI as it exits, which said all it had to. An ssh whose network is gone would
+/// stay until it noticed that itself.
+fn hang_up() {
+    if let Some(ssh) = Pid::from_raw(SSH_PID.swap(0, Ordering::AcqRel)) {
+        kill_ssh(ssh);
+    }
+}
+
+/// The terminal as maki found it. An ssh that is killed while it asks for a password
+/// leaves it without an echo.
+struct TerminalModes(Option<(File, Termios)>);
+
+impl TerminalModes {
+    fn now() -> Self {
+        let terminal = File::open(TTY).ok();
+        Self(terminal.and_then(|terminal| {
+            let modes = tcgetattr(&terminal).ok()?;
+            Some((terminal, modes))
+        }))
+    }
+
+    fn restore(self) {
+        if let Some((terminal, modes)) = self.0 {
+            let _ = tcsetattr(terminal, OptionalActions::Now, &modes);
+        }
+    }
+}
+
+/// A redial leads a group of its own, with the ssh of a `ProxyJump` in it. No group has
+/// the pid of the first ssh.
+fn kill_ssh(ssh: Pid) {
+    let _ = kill_process_group(ssh, Signal::KILL);
+    let _ = kill_process(ssh, Signal::KILL);
 }
 
 /// What a client of `maki serve` starts from.
@@ -180,10 +233,6 @@ impl Client {
     /// For the TUI, which goes on without its host. ssh has the terminal
     /// until this returns, so a password prompt reaches the user. Nothing
     /// ssh says after that does, so the screen may be drawn from then on.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the TUI on a remote host comes with R3")
-    )]
     async fn connect_to_stay(&self, target: &Target) -> Result<RemoteHost> {
         let hushed = Arc::new(AtomicBool::new(false));
         let host = self
@@ -212,6 +261,7 @@ impl Client {
                 host: host.clone(),
                 hushed,
                 last: Mutex::default(),
+                shut_out: AtomicU32::new(0),
             }),
         };
         connect(dialer, HostSettings::default().feed_capacity)
@@ -304,6 +354,88 @@ pub async fn headless(cli: Cli, target: Target) -> Result<bool> {
     Ok(answered)
 }
 
+/// `--remote` alone: the TUI on a session of `target`. However it ends, the session and its
+/// run go on there.
+pub async fn tui(mut cli: Cli, target: Target) -> Result<()> {
+    let prompt = read_initial_prompt(cli.initial_prompt.take())?;
+    let client = Client::load(cli.no_jit).await?;
+    let here = env::current_dir().context(CWD_GONE)?;
+    client.log_to(&here);
+    let interrupt = Interrupt::for_remote_tui();
+    let modes = TerminalModes::now();
+    // ssh ignores Ctrl+C, so a stop during its login ends the dial here.
+    let opening = open_tui(&client, &cli, &target, &here, interrupt.stop());
+    let left = match interrupt.stop().race(opening).await {
+        Ok(opened) => maki_ui::run_remote(opened?, prompt).await,
+        Err(_) => {
+            hang_up();
+            modes.restore();
+            interrupt.exit_if_caught();
+            return Ok(());
+        }
+    };
+    hang_up();
+    let result = left.and_then(|left| {
+        say(&farewell(&target, &left));
+        left.result
+    });
+    interrupt.exit_if_caught();
+    result
+}
+
+async fn open_tui(
+    client: &Client,
+    cli: &Cli,
+    target: &Target,
+    here: &Path,
+    stop: CancelToken,
+) -> Result<RemoteParams> {
+    let host = client.connect_to_stay(target).await?;
+    let config = StartConfig {
+        model: cli.model.clone(),
+        yolo: cli.yolo.then_some(true),
+        ..StartConfig::default()
+    };
+    let cwd = target.folder(here);
+    let opened = resume::open(&host, cli, &cwd, maki_ui::remote_policy(), config);
+    let opened = opened.await;
+    let session = opened.with_context(|| format!("{OPEN_FAILED} {}", target.host()))?;
+    let ServeSettings { storage, ui, .. } = &client.settings;
+    Ok(RemoteParams {
+        host: Arc::new(host),
+        name: target.host().to_owned(),
+        session: session.info,
+        storage: StateDir::resolve().context("resolve state directory")?,
+        ui_config: ui.clone(),
+        max_log_bytes: storage.max_log_bytes,
+        stop,
+    })
+}
+
+/// What the user reads once the screen is his again.
+fn farewell(target: &Target, left: &LeftRemote) -> String {
+    let mut said: String = left
+        .unsent
+        .iter()
+        .map(|unsent| format!("maki: {}\n", plain_text(unsent)))
+        .collect();
+    if !left.sessions.is_empty() {
+        said += RESUME_WITH;
+        for (session, folder) in &left.sessions {
+            // The host names it. Cleaned ahead of the quotes, or it could take one away.
+            let folder = PathBuf::from(plain_text(&folder.to_string_lossy()));
+            let command = target.resume_command(&session.to_string(), &folder);
+            said += &format!("  {command}\n");
+        }
+    }
+    said
+}
+
+/// `eprint!` panics once the terminal is gone.
+fn say(text: &str) {
+    let _ = io::stderr().write_all(text.as_bytes());
+}
+
 /// `maki acp --attach`: the editor's sessions run in this machine's `maki
 /// serve`, started if need be, so they outlive the editor.
 pub async fn acp(cli: Cli) -> Result<()> {
@@ -337,17 +469,51 @@ struct Ssh {
     host: String,
     /// Set once the terminal is no longer the first ssh's to write to.
     hushed: Arc<AtomicBool>,
-    /// The refusal the last ssh ended on, once it ended. `None` before the
-    /// first dial.
-    last: Mutex<Option<Shared<BoxFuture<'static, Option<String>>>>>,
+    /// How the last ssh ended, once it did. `None` before the first dial.
+    last: Mutex<Option<Shared<BoxFuture<'static, Heard>>>>,
+    /// How often in a row the host took the login and hung up.
+    shut_out: AtomicU32,
+}
+
+/// How one ssh ended.
+#[derive(Clone, Default)]
+struct Heard {
+    /// The refusal of a login that no later try gets through without a person.
+    refusal: Option<String>,
+    /// The host answered, so the login worked.
+    answered: bool,
+    /// ssh was logged in, and it was over before the host said a word.
+    shut_out: bool,
+    last_words: Option<String>,
 }
 
 impl Ssh {
-    fn last(&self) -> Option<Shared<BoxFuture<'static, Option<String>>>> {
+    fn last(&self) -> Option<Shared<BoxFuture<'static, Heard>>> {
         self.last
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Why no other dial may follow the ssh that ended as `heard`.
+    fn gives_up_on(&self, heard: Heard) -> Option<String> {
+        let host = &self.host;
+        if let Some(refusal) = heard.refusal {
+            return Some(format!(
+                "ssh could not log in to {host} again, {LOGIN_REFUSED}: {refusal}"
+            ));
+        }
+        if heard.answered {
+            self.shut_out.store(0, Ordering::Relaxed);
+        }
+        if !heard.shut_out || self.shut_out.fetch_add(1, Ordering::Relaxed) + 1 < SHUT_OUT_MAX {
+            return None;
+        }
+        let said = heard.last_words.map(|words| format!(". ssh said: {words}"));
+        let said = said.unwrap_or_default();
+        Some(format!(
+            "{host} {SHUT_OUT}, {SHUT_OUT_MAX} times in a row{said}"
+        ))
     }
 
     fn command(&self, redial: bool) -> Command {
@@ -388,15 +554,9 @@ impl Dialer for Ssh {
         let last = self.last();
         let redial = last.is_some();
         if let Some(last) = last
-            && let Some(refusal) = last.await
+            && let Some(why) = self.gives_up_on(last.await)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "ssh could not log in to {} again, {LOGIN_REFUSED}: {refusal}",
-                    self.host
-                ),
-            ));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
         }
         let mut ssh = self.command(redial).spawn()?;
         let (Some(input), Some(output), Some(errors)) =
@@ -404,18 +564,22 @@ impl Dialer for Ssh {
         else {
             return Err(io::Error::other(NO_PIPES));
         };
-        if redial && let Some(pid) = ssh.id() {
-            LOGGING_IN.store(pid.cast_signed(), Ordering::Release);
+        if let Some(pid) = ssh.id() {
+            SSH_PID.store(pid.cast_signed(), Ordering::Release);
+            if redial {
+                LOGGING_IN.store(pid.cast_signed(), Ordering::Release);
+            }
         }
         let words = Words {
             terminal: (!redial).then(stderr),
             hushed: Arc::clone(&self.hushed),
             logged_in: false,
             refusal: None,
+            last: None,
         };
         let (ended, end) = oneshot::channel();
         let heard = tokio::spawn(hear_out(words, errors, end))
-            .map(|heard| heard.ok().flatten())
+            .map(Result::unwrap_or_default)
             .boxed()
             .shared();
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(heard);
@@ -437,10 +601,14 @@ impl Dialer for Ssh {
     fn probe_interval(&self) -> Option<Duration> {
         Some(SSH_PROBE_INTERVAL)
     }
+
+    async fn last_words(&self) -> Option<String> {
+        self.last()?.await.last_words
+    }
 }
 
-/// The refusal one ssh ended on, `None` when its link was lost or let go.
-/// Three things make a refusal: ssh failed itself, it said so in its own
+/// Listens to one ssh until it ended. Its refusal is `None` when its link was lost or let
+/// go. Three things make a refusal: ssh failed itself, it said so in its own
 /// words, before it was logged in or as its last ones, and nothing ever came
 /// from the host. The last one also covers a login through a
 /// `ControlMaster`, which ssh does not tell of. Whatever it cannot tell apart
@@ -449,26 +617,38 @@ async fn hear_out(
     mut words: Words<impl AsyncWrite + Unpin>,
     errors: impl AsyncRead + Unpin,
     end: oneshot::Receiver<Ended>,
-) -> Option<String> {
-    let gave_up = async {
+) -> Heard {
+    let ended = async {
         let Ok(Ended { mut ssh, answered }) = end.await else {
-            return false;
+            return (false, None);
         };
-        let status = ssh.wait().await;
-        !answered && status.is_ok_and(|status| status.code() == Some(SSH_FAILED))
+        // `None` for one that was killed.
+        let code = ssh.wait().await.ok().and_then(|status| status.code());
+        (answered, code.filter(|_| !answered))
     };
-    let gave_up = {
-        let mut gave_up = pin!(gave_up);
+    let (answered, unheard) = {
+        let mut ended = pin!(ended);
         let mut listening = pin!(words.listen(errors));
         tokio::select! {
-            gave_up = &mut gave_up => {
+            ended = &mut ended => {
                 let _ = timeout(LAST_WORDS_TIMEOUT, listening).await;
-                gave_up
+                ended
             }
-            () = &mut listening => gave_up.await,
+            () = &mut listening => ended.await,
         }
     };
-    words.refusal.filter(|_| gave_up)
+    let Words {
+        logged_in,
+        refusal,
+        last,
+        ..
+    } = words;
+    Heard {
+        refusal: refusal.filter(|_| unheard == Some(SSH_FAILED)),
+        answered,
+        shut_out: unheard.is_some_and(|code| logged_in || code != SSH_FAILED),
+        last_words: last,
+    }
 }
 
 /// What one ssh says on stderr, its host's words included.
@@ -478,6 +658,7 @@ struct Words<T> {
     hushed: Arc<AtomicBool>,
     logged_in: bool,
     refusal: Option<String>,
+    last: Option<String>,
 }
 
 impl<T: AsyncWrite + Unpin> Words<T> {
@@ -513,7 +694,12 @@ impl<T: AsyncWrite + Unpin> Words<T> {
         } else if self.logged_in {
             self.refusal = None;
         }
-        self.logged_in |= line.starts_with(LOGGED_IN);
+        let logs_in = line.starts_with(LOGGED_IN);
+        self.logged_in |= logs_in;
+        let is_parting = PARTING_WORDS.iter().any(|words| line.starts_with(words));
+        if !line.is_empty() && !logs_in && !is_parting {
+            self.last = Some(line.to_owned());
+        }
     }
 }
 
@@ -565,15 +751,18 @@ impl Drop for SshOutput {
         let Some((mut ssh, ended)) = self.ssh.take() else {
             return;
         };
-        // A redial leads a group of its own, with the ssh of a `ProxyJump`
-        // in it. No group has the pid of the first ssh. Nobody waited on ssh
-        // yet, so its pid is still its own, and one that already ended keeps
-        // its exit status.
+        // Nobody waited on ssh yet, so its pid is still its own, and one that already
+        // ended keeps its exit status.
         if let Some(pid) = ssh.id().and_then(|pid| Pid::from_raw(pid.cast_signed())) {
-            let _ = kill_process_group(pid, Signal::KILL);
+            kill_ssh(pid);
         }
         let _ = ssh.start_kill();
         LOGGING_IN.store(0, Ordering::Release);
+        if let Some(pid) = ssh.id() {
+            // A later one may run by now.
+            let (own, none) = (pid.cast_signed(), 0);
+            let _ = SSH_PID.compare_exchange(own, none, Ordering::AcqRel, Ordering::Relaxed);
+        }
         let answered = self.answered;
         let _ = ended.send(Ended { ssh, answered });
     }
@@ -627,6 +816,10 @@ mod tests {
     const TIMED_OUT: &str = "ssh: connect to host box port 22: Connection timed out";
     const NO_NAME: &str =
         "ssh: Could not resolve hostname box: Temporary failure in name resolution";
+    const PARTED: &str = "Bytes per second: sent 1234.5, received 678.9";
+    const CLOSED: &str = "Connection closed by 10.0.0.1 port 22";
+    const NOT_FOUND: &str = "sh: 1: maki: not found";
+    const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const LINK_LOST: &str = "Timeout, server box not responding.";
     const NOT_RUNNABLE: &str = "sh: 1: maki: Permission denied";
     /// Says its pid, then stays until its input ends.
@@ -702,6 +895,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
             host: HOST.into(),
             hushed: Arc::default(),
             last: Mutex::default(),
+            shut_out: AtomicU32::new(0),
         }
     }
 
@@ -763,6 +957,93 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         let again = ssh.dial().await;
 
         assert!(again.is_ok(), "{TAKEN_FOR_REFUSED}: {:?}", again.err());
+    }
+
+    /// As when the account is locked after the key, or the host has no maki any more. One the
+    /// host answered in between starts the count over, and no route to it counts for nothing.
+    #[test_case(&says(&[LOGGED_IN_LINE, CLOSED], SSH_FAILED), CLOSED ; "refused_after_the_login")]
+    #[test_case(&says(&[NOT_FOUND], 127), NOT_FOUND ; "without_maki")]
+    #[tokio::test]
+    async fn a_host_that_hangs_up_on_each_login_is_given_up_on(act: &str, reason: &str) {
+        let fake = FakeSsh::new();
+        let ssh = dialer();
+        fake.acts("echo hi");
+        run_out(&ssh).await;
+        fake.acts(act);
+        for _ in 1..SHUT_OUT_MAX {
+            run_out(&ssh).await;
+        }
+        fake.acts("echo hi");
+        run_out(&ssh).await;
+        fake.acts(&says(&[TIMED_OUT], SSH_FAILED));
+        run_out(&ssh).await;
+        fake.acts(act);
+        for _ in 0..SHUT_OUT_MAX {
+            run_out(&ssh).await;
+        }
+        let dialed = fake.calls().len();
+
+        let refused = ssh.dial().await.err().expect(NOT_REFUSED);
+
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(refused.to_string().contains(reason), "{refused}");
+        assert_eq!(fake.calls().len(), dialed, "{KNOCKED_AGAIN}");
+    }
+
+    /// The status bar shows it for as long as the host is away.
+    #[test_case(&says(&[TIMED_OUT], SSH_FAILED), Some(TIMED_OUT) ; "its_error")]
+    #[test_case(&says(&[LOGGED_IN_LINE, LINK_LOST, PARTED], SSH_FAILED), Some(LINK_LOST) ; "without_its_statistics")]
+    #[test_case("exit 0", None ; "nothing_said")]
+    #[tokio::test]
+    async fn the_last_words_of_ssh_say_what_is_wrong(act: &str, words: Option<&str>) {
+        let fake = FakeSsh::new();
+        let ssh = dialer();
+        fake.acts(act);
+        run_out(&ssh).await;
+        assert_eq!(ssh.last_words().await.as_deref(), words);
+    }
+
+    /// An ssh whose network is gone stays for long after its input ended.
+    #[tokio::test]
+    async fn no_ssh_outlives_the_tui() {
+        let fake = FakeSsh::new();
+        let ssh = dialer();
+        fake.fifo(NEVER);
+        let alive = fake.fifo(ALIVE);
+        fake.acts(&format!("exec 9>{ALIVE}; read -r _ <{NEVER}"));
+        let (opened, up) = oneshot::channel();
+        let (gone, all_gone) = oneshot::channel();
+        thread::spawn(move || {
+            let mut alive = File::open(alive).expect(SETUP_FAILED);
+            let _ = opened.send(());
+            gone.send(alive.read_to_end(&mut Vec::new()).is_ok())
+        });
+        let _dialed = ssh.dial().await.expect(NOT_DIALED);
+        timeout(GUARD, up).await.expect(NOT_DIALED).unwrap();
+
+        hang_up();
+
+        let all_gone = timeout(GUARD, all_gone).await;
+        assert!(matches!(all_gone, Ok(Ok(true))), "{OUTLIVED}");
+    }
+
+    #[test]
+    fn the_user_reads_how_to_come_back_and_what_never_left() {
+        let session = SESSION.parse().unwrap();
+        let left = |sessions, unsent: &[&str]| LeftRemote {
+            sessions,
+            unsent: unsent.iter().map(|&unsent| unsent.to_owned()).collect(),
+            result: Ok(()),
+        };
+        assert_eq!(farewell(&target(), &left(Vec::new(), &[])), "");
+        let sessions = vec![(session, PathBuf::from("/srv/\x1b'; reboot #"))];
+        let said = farewell(&target(), &left(sessions, &["Not sent: \x1b[2Jhi"]));
+        assert_eq!(
+            said,
+            format!(
+                "maki: Not sent: hi\nThe session goes on there. Resume it:\n\n  maki --remote '{HOST}:/srv/; reboot #' -r {SESSION}\n"
+            )
+        );
     }
 
     /// The first dial has the terminal of its session for as long as a login
@@ -852,6 +1133,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
             hushed: Arc::new(AtomicBool::new(hushed)),
             logged_in: false,
             refusal: None,
+            last: None,
         };
 
         words.listen(&b"\x1b[2Jno such identity\r\n"[..]).await;
