@@ -908,6 +908,24 @@ async fn input(
     input_roundtrip(lua, tx.as_ref(), InputRequest::Read).await
 }
 
+/// Returns the prompts the user has sent, oldest first.
+///
+/// The history is the focused tab's, the same one `Up`/`Down` recall
+/// through. An entry is a prompt as sent, so a multi-line prompt stays
+/// one entry, and the current draft is not in it.
+///
+/// @return (table|nil, string|nil) Array of prompt strings, or nil and an error without a UI.
+/// @example
+/// local history = maki.ui.input_history()
+/// for _, prompt in ipairs(history) do print(prompt) end
+#[lua_fn(guard = SessionRead)]
+async fn input_history(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+) -> LuaResult<Pair<mlua::Value>> {
+    input_roundtrip(lua, tx.as_ref(), InputRequest::History).await
+}
+
 /// Read as a `Vec`, a table keeps only its list part, so a single item
 /// passed in place of the list {key} of {func} would quietly read as none.
 fn table_list(list: Table, func: &str, key: &str) -> LuaResult<Vec<Table>> {
@@ -1497,7 +1515,7 @@ lua_table! {
     /// Without a UI (`maki -p`, the sdk, ACP), buffers and the text helpers
     /// still work. The calls that need a screen behave like this:
     ///
-    /// - `input`, `input_edit`, `input_decorate`, `input_submit`, and `action`
+    /// - `input`, `input_history`, `input_edit`, `input_decorate`, `input_submit`, and `action`
     ///   on a built-in name return `nil, "no interactive UI attached"`.
     ///   Plugin actions still run.
     /// - `open_editor` returns -1.
@@ -1512,6 +1530,7 @@ lua_table! {
     /// | Job | Call |
     /// | --- | --- |
     /// | Read the text, the cursor and the selection | [`input`](#maki-ui-input) |
+    /// | Read the sent prompts, oldest first | [`input_history`](#maki-ui-input_history) |
     /// | Style text by what it says, like a `$skill:go` chip | [`input_rules`](#maki-ui-input_rules) |
     /// | Style text from plugin state, like ghost text or diagnostics | [`input_decorate`](#maki-ui-input_decorate) |
     /// | Change the text, the cursor or the selection | [`input_edit`](#maki-ui-input_edit) |
@@ -1656,7 +1675,7 @@ lua_table! {
         buf, theme_color, theme_style, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text,
         manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual set_status_hint,
-        manual set_window_title, manual input, manual input_rules, manual input_decorate,
+        manual set_window_title, manual input, manual input_history, manual input_rules, manual input_decorate,
         manual input_edit, manual input_submit, manual chat_item, manual status_segment,
     ]
 }
@@ -1685,6 +1704,7 @@ pub(crate) fn create_ui_table(
     )?;
     open_editor__register(&t, lua, ui_action_tx.clone())?;
     input__register(&t, lua, reach.permissions(), ui_action_tx.clone())?;
+    input_history__register(&t, lua, reach.permissions(), ui_action_tx.clone())?;
     input_edit__register(
         &t,
         lua,
@@ -2923,6 +2943,7 @@ mod tests {
                         "plugin": req.plugin,
                     })),
                     InputRequest::Submit(_) => Ok(serde_json::json!(true)),
+                    InputRequest::History => Ok(serde_json::json!([])),
                 };
                 let _ = reply_tx.send(reply);
             }

@@ -8506,6 +8506,27 @@ local col = #before:match("[^\n]*$") -- in bytes
 
 ---
 
+### `maki.ui.input_history()` {#maki-ui-input_history}
+
+```lua
+maki.ui.input_history()
+```
+
+Returns the prompts the user has sent, oldest first. The history is the focused tab's, the same one `Up`/`Down` recall through. An entry is a prompt as sent, so a multi-line prompt stays one entry, and the current draft is not in it.
+
+Requires the `session_read` [plugin permission](#plugin-permissions).
+
+**Returns:** (`table|nil`, `string|nil`) Array of prompt strings, or nil and an error without a UI.
+
+**Example:**
+
+```lua
+local history = maki.ui.input_history()
+for _, prompt in ipairs(history) do print(prompt) end
+```
+
+---
+
 ### `maki.ui.input_rules()` {#maki-ui-input_rules}
 
 ```lua
