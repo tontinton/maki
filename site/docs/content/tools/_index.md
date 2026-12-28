@@ -138,7 +138,7 @@ Search file contents using regex.
 | `exclude` | string | no |  | Regex; skip matching lines that also match it (e.g. ^\s*//) |
 | `context_before` | integer | no |  | Context lines before match |
 | `context_after` | integer | no |  | Context lines after match |
-| `limit` | integer | no |  | Max match groups to return |
+| `limit` | integer | no |  | Max match groups to return, or files with `count` |
 | `count` | boolean | no |  | Return how many lines match in each file instead of the lines |
 
 ### `index` {#index}
