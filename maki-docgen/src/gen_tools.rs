@@ -64,7 +64,7 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
             "skill",
         ],
     ),
-    ("Web", &["webfetch", "websearch"]),
+    ("Web", &["webfetch", "websearch", "synthetic_search"]),
 ];
 
 struct Param {

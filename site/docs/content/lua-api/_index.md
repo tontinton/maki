@@ -5555,6 +5555,10 @@ Each slug gets one JSON file at
 writes and a lock against other Maki processes. The plugin decides what
 goes in it. A plugin can only reach slugs it registered itself.
 
+`key` resolves the API key a provider declared with `api_key_env`
+sends, reading the env var, saved login and `providers.toml` instead
+of this store.
+
 ```lua
 maki.provider.auth.set("acme", { access_token = tok, expires = when })
 local creds = maki.provider.auth.get("acme")
@@ -5586,6 +5590,36 @@ like a `table.sort` comparator or a metamethod.
 ```lua
 local creds = maki.provider.auth.get("acme")
 if creds then print(creds.access_token) end
+```
+
+---
+
+### `maki.provider.auth.key()` {#maki-provider-auth-key}
+
+```lua
+maki.provider.auth.key({slug})
+```
+
+Resolve the API key for a provider this plugin declared with
+`api_key_env`. Reads the env var, the credentials saved by `maki auth
+login`, then `api_key` in `providers.toml`, the same order the provider
+uses. A provider whose `auth` hook mints its own key is not consulted.
+Use this in a tool that calls another endpoint with the same key.
+
+Reading the store yields, so this fails in a callback that cannot yield,
+like a `table.sort` comparator or a metamethod.
+
+**Parameters:**
+
+- `{slug}` (`string`) A provider slug this plugin registered.
+
+**Returns:** (`string?`, `string?`) The API key, or nil plus an error.
+
+**Example:**
+
+```lua
+local key, err = maki.provider.auth.key("acme")
+if not key then print(err) end
 ```
 
 ---

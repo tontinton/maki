@@ -42,6 +42,7 @@ use maki_lua::{
 };
 use maki_providers::Timeouts;
 use maki_providers::provider::{BoxFuture, Provider};
+use maki_providers::test_support::isolated_home;
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, ThinkingConfig, TokenUsage,
@@ -87,6 +88,8 @@ const PLAIN_TOOL: &str = "plain_helper";
 const FILE_WRITE_TOOLS_DRIFT: &str = "fs_write tool declarations drifted from FILE_WRITE_TOOLS, update the const or the \
      register_tool declaration";
 const KAGI_KEY_ENV: &str = "KAGI_API_KEY";
+const SYNTHETIC_API_KEY_ENV: &str = "SYNTHETIC_API_KEY";
+const SYNTHETIC_LOGIN_CMD: &str = "maki auth login synthetic";
 const MEMORY_RULES_DROPPED: &str = "memory pre-approved tools nobody had registered yet, so it must load after the plugins owning them";
 const MODULE_NOT_FOUND: &str = "module not found";
 const INDEX_PLUGIN: &str = "index";
@@ -4627,6 +4630,28 @@ fn websearch_kagi_without_key_names_the_env_var() {
     let err = exec_tool(&reg, "websearch", json!({ "query": "rust" }))
         .expect_err("a keyless kagi search must fail");
     assert!(err.contains(KAGI_KEY_ENV), "got: {err}");
+}
+
+fn synthetic_config() -> PluginsConfig {
+    PluginsConfig {
+        enabled: true,
+        names: vec!["synthetic".to_owned()],
+        packages: Vec::new(),
+        opts: HashMap::new(),
+    }
+}
+
+#[test]
+fn synthetic_search_without_login_names_the_login_command() {
+    let _home = isolated_home();
+    unsafe { std::env::remove_var(SYNTHETIC_API_KEY_ENV) };
+    let (reg, _host) = builtins_host_with(&synthetic_config());
+    // The tool resolves its key through the committed provider registry.
+    maki_providers::plugin::commit_load();
+    let err = exec_tool(&reg, "synthetic_search", json!({ "query": "rust" }))
+        .expect_err("a search without Synthetic credentials must fail");
+    assert!(err.contains(SYNTHETIC_API_KEY_ENV), "got: {err}");
+    assert!(err.contains(SYNTHETIC_LOGIN_CMD), "got: {err}");
 }
 
 #[test]

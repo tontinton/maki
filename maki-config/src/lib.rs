@@ -179,8 +179,8 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "write",
 ];
 
-/// The [`DEFAULT_BUILTINS`] that declare a provider and register no tool, so
-/// their names stay free for MCP servers and are not valid tool names.
+/// The [`DEFAULT_BUILTINS`] that declare a provider, so their names stay free
+/// for MCP servers and are not valid tool names.
 pub const PROVIDER_BUILTINS: &[&str] = &[
     "deepseek",
     "mistral",
@@ -1531,7 +1531,7 @@ impl ToolOutputLines {
             "read" | "list" => "read",
             "memory" => "write",
             tool if FILE_WRITE_TOOLS.contains(&tool) => "write",
-            "webfetch" | "websearch" => "web",
+            "webfetch" | "websearch" | "synthetic_search" => "web",
             _ => "other",
         }
     }

@@ -133,7 +133,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `grep` | 3 | glob, grep |
 | `read` | 0 | list, read |
 | `write` | 5 | edit, edit_lines, insert_lines, memory, multiedit, write |
-| `web` | 3 | webfetch, websearch |
+| `web` | 3 | synthetic_search, webfetch, websearch |
 | `other` | 3 | Every other tool, MCP tools included |
 
 ### `agent`
@@ -399,6 +399,13 @@ When you turn a plugin off, one of your own plugins can take its tool name. Perm
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `plugin_dev` | boolean | `true` | - | Offer the builtin maki-plugin-dev skill for writing maki plugins. |
+
+### `plugins.synthetic`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
+| `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 
 ### `plugins.task`
 

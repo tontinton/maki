@@ -150,6 +150,7 @@ declare maki: {
     http_error: @checked (res: any) -> (any),
     auth: {
       get: @checked (slug: string) -> (any, string?),
+      key: @checked (slug: string) -> (string?, string?),
       set: @checked (slug: string, credentials: any) -> (boolean?, string?),
       clear: @checked (slug: string) -> (boolean?, string?),
     },

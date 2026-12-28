@@ -368,7 +368,7 @@ Models are listed live from the API. Managed policies come first, with short ids
 
 - **Env var**: `SYNTHETIC_API_KEY`
 - **API**: `https://api.synthetic.new/openai/v1`
-- **Features**: Reasoning effort (minimal, low, medium, high, xhigh, max), open-weight models, live prices and limits
+- **Features**: Reasoning effort (minimal, low, medium, high, xhigh, max), open-weight models, live prices and limits, web search
 
 | Tier | Models | Pricing (in/out per 1M tokens) | Context |
 |------|--------|-------------------------------|---------|
@@ -766,6 +766,8 @@ maki.provider.auth.clear("acme")
 ```
 
 The value is any JSON object, stored in `~/.local/state/maki/auth/plugins/<slug>.json` with mode 0600. An `auth` hook can call `set` to save a refreshed token.
+
+`maki.provider.auth.key(slug)` resolves the key a provider declared with `api_key_env` sends, reading the env var, the login saved by `maki auth login`, then `providers.toml`. A tool that calls another endpoint with the same key can use it.
 
 ### Slug rules
 

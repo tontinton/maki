@@ -62,7 +62,7 @@ Plan mode changes the flow for two kinds of tools:
 |------|-------------------------|
 | `write`, `edit`, `multiedit`, `edit_lines`, `insert_lines` | Run inside the directory Maki started in (`/cd` does not move it) and in the memory notes. Any other path prompts |
 | `task` | Runs |
-| `bash`, `websearch`, `webfetch`, MCP tools | Prompt, or follow your `default` |
+| `bash`, `websearch`, `synthetic_search`, `webfetch`, MCP tools | Prompt, or follow your `default` |
 | `read`, `list`, `glob`, `grep`, `index`, `memory`, `skill`, `todo_write` | Always run, on any path. **Rules for them have no effect** |
 
 To block a tool from the last row, turn its plugin off in `init.lua` with `plugins.read = { enabled = false }`.
@@ -124,7 +124,7 @@ Here `cargo` commands run, other `bash` commands prompt, and every other tool th
 
 ## Scope Patterns
 
-A pattern is compared with the command for `bash`, the path for file-write tools, the URL for `webfetch`, and the query for `websearch`.
+A pattern is compared with the command for `bash`, the path for file-write tools, the URL for `webfetch`, and the query for `websearch` and `synthetic_search`.
 
 | Pattern | Matches |
 |---------|--------|
@@ -188,7 +188,7 @@ Allowing for the session or for longer saves a wider scope than the call you saw
 | `bash` | `cargo test --all` | `cargo *` |
 | File-write tools | `/path/to/file.rs` | `/path/to/**` |
 | MCP tools | one call | Every call of that tool |
-| `webfetch`, `websearch` | a URL or query | Exactly that URL or query |
+| `webfetch`, `websearch`, `synthetic_search` | a URL or query | Exactly that URL or query |
 
 A deny is saved as it is: `d` on `rm -rf build` blocks only `rm -rf build`. To block every `rm`, write `rm *` in `permissions.toml`. MCP is the exception, where a saved deny blocks the whole tool.
 
@@ -305,7 +305,7 @@ The list also covers the `base_url` of any [provider the plugin registers](/docs
 
 ## Network Addresses
 
-`webfetch`, `websearch` and plugins that call `maki.net` cannot reach private, loopback or link-local addresses, even through a redirect. The model picks these URLs, so a page it reads could otherwise talk it into fetching `http://169.254.169.254/` or an admin panel on your LAN.
+`webfetch`, `websearch`, `synthetic_search` and plugins that call `maki.net` cannot reach private, loopback or link-local addresses, even through a redirect. The model picks these URLs, so a page it reads could otherwise talk it into fetching `http://169.254.169.254/` or an admin panel on your LAN.
 
 To reach a service on your own machine or network, list it in [`net.allowed_private_hosts`](/docs/configuration/#net).
 

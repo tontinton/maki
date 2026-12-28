@@ -1499,6 +1499,22 @@ pub fn resolved_auth(slug: &str) -> Option<ResolvedAuth> {
     Some(entry(slug)?.auth.current.lock().unwrap().clone())
 }
 
+/// Resolve the API key a declaration with `api_key_env` would send right now,
+/// in the same env, saved-login, `providers.toml` order the provider uses.
+pub fn declared_key(slug: &str) -> Result<String, AgentError> {
+    let spec = spec(slug).ok_or_else(|| AgentError::Config {
+        message: format!("provider '{slug}' is not registered"),
+    })?;
+    let env_var = (!spec.api_key_env.is_empty()).then(|| spec.api_key_env.to_owned());
+    match DeclaredKeys::resolve(slug, env_var) {
+        DeclaredKeys::Resolved { pool, .. } => Ok(pool.current().to_owned()),
+        DeclaredKeys::Hooked => Err(AgentError::Config {
+            message: format!("provider '{slug}' has no api_key_env"),
+        }),
+        DeclaredKeys::Missing { message, .. } => Err(AgentError::NotConfigured { message }),
+    }
+}
+
 /// The origin a request to `slug` would reach right now, resolved the way a
 /// codec resolves it per request: an auth-supplied origin, then the user's
 /// `<SLUG>_BASE_URL` or `providers.toml`, then the declared default.
