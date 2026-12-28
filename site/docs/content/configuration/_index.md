@@ -16,6 +16,11 @@ Settings go in `init.lua`, a Lua script that calls `maki.setup()` once. Two file
 Project settings override global ones. A project `init.lua` runs only once you
 trust that folder, see [Folder Trust](/docs/folder-trust/).
 
+The sandbox dialog stores its settings in `[sandbox]` in the project's
+`.maki/permissions.toml`. These values override `agent.sandbox_*` from `init.lua`.
+Maki applies them only in trusted folders. Untrusted projects can use this file
+only to narrow tool permissions.
+
 ## Example
 
 ```lua
@@ -152,6 +157,9 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `rtk` | bool | `true` | - | Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
 | `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models ignore it |
+| `sandbox_enabled` | bool | `false` | - | Run code execution in a sandboxed child process with namespace isolation |
+| `sandbox_backend` | string | `auto` | - | Sandbox isolation backend: `auto` (native, then bubblewrap), `native`, or `bwrap` |
+| `sandbox_profiles` | string[] | `none` | - | Enabled sandbox profiles; only listed profiles contribute mounts and PATH entries |
 
 ### `provider`
 

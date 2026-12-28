@@ -13,6 +13,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
     Config, ProjectConfig, install_model_settings, load_env_files, load_permissions,
+    load_sandbox_config,
 };
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
@@ -37,6 +38,8 @@ struct Stack {
     commands: Vec<CustomCommand>,
     model: Model,
     needs_login: bool,
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    sandbox: Option<Arc<maki_sandbox::Sandbox>>,
 }
 
 impl Stack {
@@ -97,6 +100,9 @@ fn load_config(
         .unwrap_or_default()
         .into_config(&names(plugin_host)?)
         .context("invalid config")?;
+    if !cli.no_plugins {
+        load_sandbox_config(&mut config.agent, project_config).context("load sandbox config")?;
+    }
     config.permissions = load_permissions(project_config);
 
     if cli.yolo || config.always_yolo {
@@ -107,6 +113,20 @@ fn load_config(
     // `Cli::check_run_path_flags` already refused it outside `-p` and SDK mode.
     config.agent.max_turns = cli.max_turns;
     config.agent.max_budget_usd = cli.max_budget_usd;
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    if cli.sandbox {
+        sandbox_backend(config.agent.sandbox_backend)
+            .probe()
+            .map_err(|e| color_eyre::eyre::eyre!("{e}"))
+            .context("sandbox preflight check failed -- cannot start with --sandbox")?;
+        config.agent.sandbox_enabled = true;
+    }
+    #[cfg(not(all(feature = "sandbox", target_os = "linux")))]
+    if cli.sandbox {
+        return Err(color_eyre::eyre::eyre!(
+            "--sandbox is only supported on Linux"
+        ));
+    }
     config.validate()?;
     install_model_settings(
         config.context_window,
@@ -178,6 +198,9 @@ async fn build_stack(
     )
     .await?;
 
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    let sandbox = setup_sandbox(&mut plugin_host, &config.agent)?;
+
     let commands = discover_commands(cli.no_commands, launch.cwd);
 
     setup::remember_thinking(&mut config.session_defaults, launch.storage);
@@ -206,9 +229,51 @@ async fn build_stack(
             commands,
             model,
             needs_login,
+            #[cfg(all(feature = "sandbox", target_os = "linux"))]
+            sandbox,
         },
         super::sanitize_warnings(&warnings),
     ))
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+fn sandbox_backend(backend: maki_config::SandboxBackend) -> maki_sandbox::backend::Backend {
+    maki_sandbox::backend::Backend::from_label(backend.label()).unwrap_or_default()
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+fn setup_sandbox(
+    plugin_host: &mut PluginHost,
+    agent_config: &maki_agent::AgentConfig,
+) -> Result<Option<Arc<maki_sandbox::Sandbox>>> {
+    if agent_config.sandbox_enabled {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let workspace_name = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ns_config = {
+            let mut cfg = maki_sandbox::namespace::NamespaceConfig::from_agent_config(
+                agent_config.sandbox_allowed_env.clone(),
+                &agent_config.sandbox_allowed_paths,
+                &agent_config.sandbox_extra_dirs,
+                &maki_sandbox::profiles::select_profiles(&agent_config.sandbox_profiles),
+                cwd,
+                workspace_name,
+            );
+            cfg.backend = sandbox_backend(agent_config.sandbox_backend);
+            cfg.prune_missing_mounts();
+            cfg
+        };
+        let sandbox = maki_sandbox::Sandbox::new(ns_config).context("initialize sandbox")?;
+        let fs: Arc<maki_sandbox::fs_backend::SandboxFs> = Arc::new(
+            maki_sandbox::fs_backend::SandboxFs::new(Arc::clone(&sandbox)),
+        );
+        plugin_host.set_sandbox_backend(fs)?;
+        Ok(Some(sandbox))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The tab a run opens on. Which session that is lives in [`crate::resume`],
@@ -552,6 +617,8 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 trust: trust.state.clone(),
                 handed_over: std::mem::take(&mut handed_over),
                 host_prompt: cli.host_prompt(),
+                #[cfg(all(feature = "sandbox", target_os = "linux"))]
+                sandbox: stack.sandbox.as_ref().map(Arc::clone),
             },
             initial_prompt.take(),
         )
@@ -773,6 +840,36 @@ mod tests {
             .load_builtins(&config.plugins)
             .expect("builtins load on the live host under --no-plugins");
 
+        plugin_host.begin_shutdown();
+    }
+
+    #[test]
+    fn loads_sandbox_profiles_from_trusted_project_config() {
+        let dir = tempdir().expect("tempdir");
+        let maki_dir = dir.path().join(".maki");
+        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
+        fs::write(
+            maki_dir.join("permissions.toml"),
+            "[sandbox]\nprofiles = [\"rust\", \"c/c++\"]\n",
+        )
+        .expect("write sandbox permissions");
+        let cli = Cli::parse_from(["maki"]);
+        let mut plugin_host =
+            PluginHost::new(Arc::new(ToolRegistry::new())).expect("live host boots");
+        let project_config =
+            project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config;
+
+        let config = load_config(
+            &plugin_host,
+            &cli,
+            InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
+            &project_config,
+            &no_names,
+            &mut Vec::new(),
+        )
+        .expect("load sandbox profiles");
+
+        assert_eq!(config.agent.sandbox_profiles, ["rust", "c/c++"]);
         plugin_host.begin_shutdown();
     }
 

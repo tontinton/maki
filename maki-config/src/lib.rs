@@ -19,6 +19,7 @@ use thiserror::Error;
 use tracing::warn;
 
 pub const PROJECT_DIR: &str = ".maki";
+const SANDBOX_TABLE: &str = "sandbox";
 const PERMISSIONS_FILE: &str = "permissions.toml";
 const ENV_FILE: &str = ".env";
 const OLD_MCP_PREFIX: &str = "mcp:";
@@ -107,6 +108,7 @@ pub const DEFAULT_COMPACTION_KEEP_RECENT: u32 = 0;
 /// An answer allowance, not a ceiling on the request: a turn asks for more
 /// where an effort level needs the room.
 pub const DEFAULT_MAX_TURN_OUTPUT: u32 = 32_768;
+pub const DEFAULT_SANDBOX_ENABLED: bool = false;
 
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_LOW_SPEED_TIMEOUT_SECS: u64 = 120;
@@ -496,6 +498,18 @@ pub fn env_var_refs(value: &str) -> impl Iterator<Item = &str> {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid config {path}: {source}")]
+    ParseFile {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
     #[error("invalid config: {section}.{field} = {value} is below minimum ({min})")]
     BelowMinimum {
         section: &'static str,
@@ -948,6 +962,12 @@ pub struct AgentFileConfig {
     pub rtk: Option<bool>,
     pub shell: Option<ShellPreference>,
     pub thinking_display: Option<ThinkingDisplay>,
+    pub sandbox_enabled: Option<bool>,
+    pub sandbox_backend: Option<SandboxBackend>,
+    pub sandbox_allowed_env: Option<Vec<String>>,
+    pub sandbox_allowed_paths: Option<Vec<String>>,
+    pub sandbox_extra_dirs: Option<Vec<String>>,
+    pub sandbox_profiles: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -1080,7 +1100,7 @@ impl<'de> Deserialize<'de> for PermissionsFileConfig {
         let mut mcp_defaults = HashMap::new();
 
         for (k, v) in table.iter() {
-            if k.is_empty() || k == "default" {
+            if k.is_empty() || k == "default" || k == SANDBOX_TABLE {
                 continue;
             }
             if k.starts_with(OLD_MCP_PREFIX) {
@@ -1554,6 +1574,51 @@ pub enum ShellPreference {
     Program(PathBuf),
 }
 
+/// Which implementation isolates the sandbox child.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SandboxBackend {
+    /// Native namespaces, falling back to bubblewrap when the host refuses
+    /// them and bwrap is installed.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Create the user, mount, and pid namespaces with `unshare`.
+    #[serde(rename = "native")]
+    Native,
+    /// Let bubblewrap create the namespaces and filesystem.
+    #[serde(rename = "bwrap")]
+    Bwrap,
+}
+
+impl SandboxBackend {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Native, Self::Bwrap];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Bwrap => "bwrap",
+        }
+    }
+
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.label() == label)
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Native,
+            Self::Native => Self::Bwrap,
+            Self::Bwrap => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, ConfigSection, Serialize)]
 #[config(section = "agent")]
 pub struct AgentConfig {
@@ -1617,6 +1682,41 @@ pub struct AgentConfig {
     )]
     pub thinking_display: ThinkingDisplay,
 
+    #[config(
+        default = false,
+        desc = "Run code execution in a sandboxed child process with namespace isolation"
+    )]
+    pub sandbox_enabled: bool,
+
+    #[config(
+        default = SandboxBackend::Auto,
+        ty = "string",
+        default_doc = "auto",
+        desc = "Sandbox isolation backend: `auto` (native, then bubblewrap), `native`, or `bwrap`"
+    )]
+    pub sandbox_backend: SandboxBackend,
+
+    #[config(skip, default = "Vec::new()")]
+    pub sandbox_allowed_env: Vec<String>,
+
+    #[config(skip, default = "Vec::new()")]
+    pub sandbox_allowed_paths: Vec<String>,
+
+    /// Extra host directories to bind-mount into the sandbox workspace.
+    /// Each entry is a host path (e.g. "~/src/secrets/my-project"); the
+    /// leaf directory name is used inside the workspace.
+    #[config(skip, default = "Vec::new()")]
+    pub sandbox_extra_dirs: Vec<String>,
+
+    /// Enabled sandbox profiles (e.g. ["rust", "go"]). Only listed built-in
+    /// profiles contribute mounts and PATH entries.
+    #[config(
+        ty = "string[]",
+        default = "Vec::new()",
+        desc = "Enabled sandbox profiles; only listed profiles contribute mounts and PATH entries"
+    )]
+    pub sandbox_profiles: Vec<String>,
+
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
@@ -1660,6 +1760,12 @@ impl AgentConfig {
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
             thinking_display: file.thinking_display.unwrap_or_default(),
+            sandbox_enabled: file.sandbox_enabled.unwrap_or(DEFAULT_SANDBOX_ENABLED),
+            sandbox_backend: file.sandbox_backend.unwrap_or_default(),
+            sandbox_allowed_env: file.sandbox_allowed_env.unwrap_or_default(),
+            sandbox_allowed_paths: file.sandbox_allowed_paths.unwrap_or_default(),
+            sandbox_extra_dirs: file.sandbox_extra_dirs.unwrap_or_default(),
+            sandbox_profiles: file.sandbox_profiles.unwrap_or_default(),
             max_turns: None,
             max_budget_usd: None,
             allowed_tools: Vec::new(),
@@ -3051,6 +3157,143 @@ fn remove_scope_entry(
     Ok(removed)
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct SandboxFileConfig {
+    enabled: Option<bool>,
+    backend: Option<SandboxBackend>,
+    allowed_env: Option<Vec<String>>,
+    allowed_paths: Option<Vec<String>>,
+    extra_dirs: Option<Vec<String>>,
+    profiles: Option<Vec<String>>,
+}
+
+/// Apply the sandbox table from a trusted project's `.maki/permissions.toml`.
+pub fn load_sandbox_config(
+    config: &mut AgentConfig,
+    project_config: &ProjectConfig,
+) -> Result<(), ConfigError> {
+    let Some(path) = project_config.gated_path(GatedFile::Permissions) else {
+        return Ok(());
+    };
+    if !path.is_file() {
+        return Ok(());
+    }
+    let source = fs::read_to_string(&path).map_err(|source| ConfigError::ReadFile {
+        path: path.clone(),
+        source,
+    })?;
+    let table: toml::Table = toml::from_str(&source).map_err(|source| ConfigError::ParseFile {
+        path: path.clone(),
+        source,
+    })?;
+    let Some(value) = table.get(SANDBOX_TABLE) else {
+        return Ok(());
+    };
+    let file: SandboxFileConfig =
+        value
+            .clone()
+            .try_into()
+            .map_err(|source| ConfigError::ParseFile {
+                path: path.clone(),
+                source,
+            })?;
+    if let Some(value) = file.enabled {
+        config.sandbox_enabled = value;
+    }
+    if let Some(value) = file.backend {
+        config.sandbox_backend = value;
+    }
+    if let Some(value) = file.allowed_env {
+        config.sandbox_allowed_env = value;
+    }
+    if let Some(value) = file.allowed_paths {
+        config.sandbox_allowed_paths = value;
+    }
+    if let Some(value) = file.extra_dirs {
+        config.sandbox_extra_dirs = value;
+    }
+    if let Some(value) = file.profiles {
+        config.sandbox_profiles = value;
+    }
+    Ok(())
+}
+
+fn update_sandbox_config(
+    project_config: &ProjectConfig,
+    update: impl FnOnce(&mut toml_edit::Table),
+) -> Result<(), String> {
+    let maki_dir = project_config.config_root().join(PROJECT_DIR);
+    let path = maki_dir.join(PERMISSIONS_FILE);
+    let content = if path.exists() {
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+
+    let sandbox = doc
+        .entry(SANDBOX_TABLE)
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+    let sandbox_table = sandbox
+        .as_table_mut()
+        .ok_or_else(|| "sandbox section is not a table".to_string())?;
+    update(sandbox_table);
+
+    fs::create_dir_all(&maki_dir).map_err(|e| format!("cannot create .maki dir: {e}"))?;
+    maki_storage::atomic_write(&path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    project::record_written_file(project_config, PERMISSIONS_FILE);
+    Ok(())
+}
+
+/// Persist `sandbox.enabled` to the project's `.maki/permissions.toml`.
+pub fn save_sandbox_enabled(project_config: &ProjectConfig, enabled: bool) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        sandbox.insert("enabled", toml_edit::value(enabled));
+    })
+}
+
+/// Persist `sandbox.backend` to the project's `.maki/permissions.toml`.
+pub fn save_sandbox_backend(
+    project_config: &ProjectConfig,
+    backend: SandboxBackend,
+) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        sandbox.insert("backend", toml_edit::value(backend.label()));
+    })
+}
+
+/// Persist the enabled sandbox profiles under `sandbox.profiles`.
+pub fn save_sandbox_profiles(
+    project_config: &ProjectConfig,
+    names: &[String],
+) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        let mut profiles = toml_edit::Array::new();
+        for name in names {
+            profiles.push(name.as_str());
+        }
+        sandbox.insert("profiles", toml_edit::value(profiles));
+    })
+}
+
+/// Persist the extra host directories under `sandbox.extra_dirs`.
+pub fn save_sandbox_extra_dirs(
+    project_config: &ProjectConfig,
+    dirs: &[String],
+) -> Result<(), String> {
+    update_sandbox_config(project_config, |sandbox| {
+        let mut dirs_array = toml_edit::Array::new();
+        for dir in dirs {
+            dirs_array.push(dir.as_str());
+        }
+        sandbox.insert("extra_dirs", toml_edit::value(dirs_array));
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3276,6 +3519,96 @@ mod tests {
     #[test_case("theme = { light = \"a\", dark = \"b\", auto = \"c\" }" ; "unknown_key")]
     fn theme_rejects_bad_pair(line: &str) {
         assert!(toml::from_str::<RawConfig>(&format!("[ui]\n{line}\n")).is_err());
+    }
+
+    #[test_case(SandboxBackend::Auto, "auto" ; "auto")]
+    #[test_case(SandboxBackend::Native, "native" ; "native")]
+    #[test_case(SandboxBackend::Bwrap, "bwrap" ; "bwrap")]
+    fn sandbox_backend_deserializes(backend: SandboxBackend, label: &str) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[agent]\nsandbox_backend = \"{label}\"\n")).unwrap();
+        assert_eq!(raw.agent.sandbox_backend, Some(backend));
+    }
+
+    #[test]
+    fn save_sandbox_backend_writes_and_replaces() {
+        let dir = TempDir::new().unwrap();
+        let project = session_trusted(dir.path());
+        save_sandbox_backend(&project, SandboxBackend::Bwrap).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_backend, SandboxBackend::Bwrap);
+
+        save_sandbox_backend(&project, SandboxBackend::Native).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_backend, SandboxBackend::Native);
+    }
+
+    #[test]
+    fn sandbox_backend_defaults_to_auto() {
+        let raw: RawConfig = toml::from_str("[agent]\n").unwrap();
+        let config = raw.into_config(&[]).unwrap();
+        assert_eq!(config.agent.sandbox_backend, SandboxBackend::Auto);
+    }
+
+    #[test]
+    fn save_sandbox_extra_dirs_writes_and_replaces() {
+        const FIRST: &str = "/home/user/src/something/whatever";
+        const SECOND: &str = "/home/user/data";
+
+        let dir = TempDir::new().unwrap();
+        let project = session_trusted(dir.path());
+        save_sandbox_extra_dirs(&project, &[FIRST.into(), SECOND.into()]).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_extra_dirs, [FIRST, SECOND]);
+
+        save_sandbox_extra_dirs(&project, &[SECOND.into()]).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+        assert_eq!(config.sandbox_extra_dirs, [SECOND]);
+    }
+
+    #[test]
+    fn sandbox_profiles_roundtrip_through_trusted_permissions() {
+        let dir = TempDir::new().unwrap();
+        let project = session_trusted(dir.path());
+        let names = vec!["rust".to_owned(), "c/c++".to_owned()];
+        fs::create_dir_all(dir.path().join(PROJECT_DIR)).unwrap();
+        fs::write(
+            dir.path().join(PROJECT_DIR).join(PERMISSIONS_FILE),
+            "[bash]\nallow = [\"pwd *\"]\n\n[sandbox]\nenabled = true\n",
+        )
+        .unwrap();
+
+        save_sandbox_profiles(&project, &names).unwrap();
+        let mut config = AgentConfig::default();
+        load_sandbox_config(&mut config, &project).unwrap();
+
+        assert_eq!(config.sandbox_profiles, names);
+        assert!(config.sandbox_enabled);
+        let permissions =
+            read_permissions_strict(&project.project_file(GatedFile::Permissions)).unwrap();
+        assert!(permissions.tools.contains_key("bash"));
+        assert!(!permissions.tools.contains_key(SANDBOX_TABLE));
+    }
+
+    #[test]
+    fn sandbox_config_is_ignored_for_an_untrusted_project() {
+        let dir = TempDir::new().unwrap();
+        let project = untrusted_project(dir.path());
+        fs::create_dir_all(dir.path().join(PROJECT_DIR)).unwrap();
+        fs::write(
+            dir.path().join(PROJECT_DIR).join(PERMISSIONS_FILE),
+            "[sandbox]\nprofiles = [\"rust\"]\n",
+        )
+        .unwrap();
+        let mut config = AgentConfig::default();
+
+        load_sandbox_config(&mut config, &project).unwrap();
+
+        assert!(config.sandbox_profiles.is_empty());
     }
 
     #[test]

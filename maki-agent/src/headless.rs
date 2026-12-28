@@ -682,10 +682,24 @@ impl InteractiveHandle {
 }
 
 pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
-    let vars = template::env_vars();
-    let cwd = vars.apply("{cwd}").into_owned();
+    let host_cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| ".".into());
+    let display_cwd = if params.config.sandbox_enabled {
+        let name = std::path::Path::new(&host_cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(template::sandbox_workspace_cwd(&name))
+    } else {
+        None
+    };
+    let vars = template::env_vars_for_cwd(display_cwd.clone());
+    let cwd = host_cwd.clone();
     let config = params.config.instructions.clone();
-    let instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
+    let display = display_cwd.clone();
+    let instructions =
+        blocking(move || agent::load_instructions_display(&cwd, &config, display.as_deref())).await;
     let spec = ContextSpec {
         host_prompt: params.host_prompt,
         background: params.background.seeded(),

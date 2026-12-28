@@ -55,6 +55,8 @@ pub enum ScrollOwner {
     LoginPicker,
     McpPicker,
     Permissions,
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
+    Sandbox,
 }
 
 /// One scrollbar painted this frame, kept so the mouse on its thumb can turn a

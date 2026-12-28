@@ -131,6 +131,8 @@ impl App {
             ScrollOwner::LoginPicker => self.login_picker.scroll_to(position),
             ScrollOwner::McpPicker => self.mcp_picker.scroll_to(position),
             ScrollOwner::Permissions => self.permissions_picker.scroll_to(position),
+            #[cfg(all(feature = "sandbox", target_os = "linux"))]
+            ScrollOwner::Sandbox => self.sandbox_modal.scroll_to(row),
         }
     }
 
