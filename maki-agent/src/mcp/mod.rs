@@ -66,6 +66,8 @@ const DESCRIPTION_HIT_SCORE: usize = 1;
 /// Overflow names shown to the model so it can re-search by exact name.
 const MAX_OVERFLOW_NAMES: usize = 20;
 const SEARCH_NO_MATCH: &str = "No deferred MCP tools matched";
+const SEARCH_STOPPED_PREFIX: &str = "MCP servers not running: ";
+const CONFIG_READ_HINT: &str = "Edits to mcp.toml only apply after a reload or restart.";
 const SEARCH_OVERFLOW_PREFIX: &str = "Also matched but not loaded: ";
 /// A nested search loads nothing, so it must not promise a next request that
 /// carries the matches.
@@ -622,8 +624,9 @@ impl McpSession {
             "MCP tool search"
         );
         if hits.is_empty() {
+            let stopped = stopped_servers(&self.handle.snapshot.load().infos).unwrap_or_default();
             return Ok(format!(
-                "{SEARCH_NO_MATCH} '{query}'. Try other keywords or an exact name from the catalog."
+                "{SEARCH_NO_MATCH} '{query}'. Try other keywords or an exact name from the catalog.{stopped}"
             )
             .into());
         }
@@ -699,6 +702,21 @@ impl McpSession {
 /// request still defers.
 fn loadable(d: &ToolDescriptor, deferral: ToolDeferral) -> bool {
     !d.always_load || deferral == ToolDeferral::Native
+}
+
+/// Without this a server that is down looks like a tool that does not exist,
+/// and the model keeps guessing keywords.
+fn stopped_servers(infos: &[McpServerInfo]) -> Option<String> {
+    let stopped: Vec<String> = infos
+        .iter()
+        .filter_map(|info| Some(format!("{} ({})", info.name, info.status.stopped_label()?)))
+        .collect();
+    (!stopped.is_empty()).then(|| {
+        format!(
+            "\n{SEARCH_STOPPED_PREFIX}{}. {CONFIG_READ_HINT}",
+            stopped.join(", ")
+        )
+    })
 }
 
 impl McpHandle {
@@ -1861,9 +1879,27 @@ mod tests {
             .unwrap()
             .text;
         assert!(result.contains(SEARCH_NO_MATCH), "got: {result}");
+        assert!(!result.contains(SEARCH_STOPPED_PREFIX), "got: {result}");
         let mut tools = json!([]);
         handle.extend_tools(&mut tools, ToolDeferral::Client);
         assert_eq!(tool_names(&tools), vec![TOOL_SEARCH_TOOL_NAME]);
+    }
+
+    #[test_case(McpServerStatus::Connecting,              "down (connecting)"  ; "connecting")]
+    #[test_case(McpServerStatus::Disabled,                "down (disabled)"    ; "disabled")]
+    #[test_case(McpServerStatus::Failed(CHALLENGE.into()), "down (failed)"      ; "failed")]
+    #[test_case(McpServerStatus::NeedsAuth { url: None }, "down (needs login)" ; "needs_auth")]
+    fn search_without_match_names_stopped_servers(status: McpServerStatus, listed: &str) {
+        let mut down = fake_entry("down", FakeTransport::new());
+        down.status = status;
+        down.transport = None;
+        let (_inner, handle) = setup(vec![down, fake_entry("srv", FakeTransport::new())]);
+        let result = handle
+            .search_tools("nothing", CallOrigin::Model, ToolDeferral::Native)
+            .unwrap()
+            .text;
+        let note = format!("\n{SEARCH_STOPPED_PREFIX}{listed}. {CONFIG_READ_HINT}");
+        assert!(result.ends_with(&note), "got: {result}");
     }
 
     #[test]

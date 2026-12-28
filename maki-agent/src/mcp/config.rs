@@ -118,6 +118,17 @@ impl McpServerStatus {
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Running | Self::Connecting)
     }
+
+    /// Why the server's tools are missing, or `None` while it serves them.
+    pub fn stopped_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Running => None,
+            Self::Connecting => Some("connecting"),
+            Self::Disabled => Some("disabled"),
+            Self::Failed(_) => Some("failed"),
+            Self::NeedsAuth { .. } => Some("needs login"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
