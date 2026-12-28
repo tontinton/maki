@@ -4632,20 +4632,29 @@ fn websearch_kagi_without_key_names_the_env_var() {
     assert!(err.contains(KAGI_KEY_ENV), "got: {err}");
 }
 
-fn synthetic_config() -> PluginsConfig {
+fn synthetic_config(opts: serde_json::Value) -> PluginsConfig {
     PluginsConfig {
         enabled: true,
         names: vec!["synthetic".to_owned()],
         packages: Vec::new(),
-        opts: HashMap::new(),
+        opts: HashMap::from([("synthetic".to_owned(), json_obj(opts))]),
     }
+}
+
+#[test]
+fn synthetic_search_is_opt_in() {
+    let (reg, _host) = builtins_host_with(&synthetic_config(json!({})));
+    assert!(
+        reg.get("synthetic_search").is_none(),
+        "synthetic_search must stay off until plugins.synthetic.search is set"
+    );
 }
 
 #[test]
 fn synthetic_search_without_login_names_the_login_command() {
     let _home = isolated_home();
     unsafe { std::env::remove_var(SYNTHETIC_API_KEY_ENV) };
-    let (reg, _host) = builtins_host_with(&synthetic_config());
+    let (reg, _host) = builtins_host_with(&synthetic_config(json!({ "search": true })));
     // The tool resolves its key through the committed provider registry.
     maki_providers::plugin::commit_load();
     let err = exec_tool(&reg, "synthetic_search", json!({ "query": "rust" }))

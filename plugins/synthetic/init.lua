@@ -13,7 +13,13 @@ local REASONING_FEATURE = "reasoning"
 local IMAGE_MODALITY = "image"
 local OFF_EFFORT = "none"
 local DEFAULT_TIER = "medium"
-local opts = maki.api.register_options(output_limits.extend({}))
+local opts = maki.api.register_options(output_limits.extend({
+  search = {
+    default = false,
+    type = "boolean",
+    desc = "Expose the synthetic_search tool. Needs SYNTHETIC_API_KEY or `maki auth login synthetic`.",
+  },
+}))
 local DEFAULTS = {
   ["syn:large:vision"] = true,
   ["syn:large:text"] = true,
@@ -100,80 +106,82 @@ maki.provider.register({
   end,
 })
 
-maki.api.register_tool({
-  name = "synthetic_search",
-  kind = "fetch",
-  description = "Search the web for real-time information using Synthetic's zero-data-retention search API.\n\n"
-    .. "Needs SYNTHETIC_API_KEY or `maki auth login synthetic`.\n\n"
-    .. "For time-sensitive queries, use today's date (see Environment).\n\n"
-    .. "- Use for current events, documentation, APIs, or anything not in local files.\n"
-    .. "- Prefer specific, targeted queries over broad ones.\n"
-    .. "- Results include page titles, URLs, and content snippets.",
-  schema = {
-    type = "object",
-    properties = {
-      query = { type = "string", description = "Search query", required = true },
-    },
-  },
-  permission = "net",
-  permission_scopes = "query",
-  -- research/general included so subagents keep web search now that the
-  -- interpreter only exposes tools the host audience could see itself.
-  audiences = { "main", "research_sub", "general_sub", "interpreter" },
-
-  header = function(input)
-    return input.query
-  end,
-
-  restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, web_view_opts(ctx))
-  end,
-
-  handler = function(input, ctx)
-    local query = input.query
-    if not query then
-      return { llm_output = "error: query is required", is_error = true }
-    end
-
-    local key, key_err = maki.provider.auth.key(SLUG)
-    if not key then
-      return { llm_output = "error: " .. tostring(key_err), is_error = true }
-    end
-
-    local payload, encode_err = synthetic_search.request_body(query)
-    if not payload then
-      return { llm_output = "error: failed to encode request: " .. tostring(encode_err), is_error = true }
-    end
-
-    local resp, err = maki.net.request(synthetic_search.ENDPOINT, {
-      method = "POST",
-      body = payload,
-      headers = {
-        ["Content-Type"] = "application/json",
-        ["Accept"] = "application/json",
-        ["Authorization"] = "Bearer " .. key,
+if opts.search then
+  maki.api.register_tool({
+    name = "synthetic_search",
+    kind = "fetch",
+    description = "Search the web for real-time information using Synthetic's zero-data-retention search API.\n\n"
+      .. "Needs SYNTHETIC_API_KEY or `maki auth login synthetic`.\n\n"
+      .. "For time-sensitive queries, use today's date (see Environment).\n\n"
+      .. "- Use for current events, documentation, APIs, or anything not in local files.\n"
+      .. "- Prefer specific, targeted queries over broad ones.\n"
+      .. "- Results include page titles, URLs, and content snippets.",
+    schema = {
+      type = "object",
+      properties = {
+        query = { type = "string", description = "Search query", required = true },
       },
-      timeout = SEARCH_TIMEOUT_SECS,
-    })
-    if not resp then
-      return { llm_output = "error: " .. tostring(err), is_error = true }
-    end
-    if resp.status < 200 or resp.status >= 300 then
+    },
+    permission = "net",
+    permission_scopes = "query",
+    -- research/general included so subagents keep web search now that the
+    -- interpreter only exposes tools the host audience could see itself.
+    audiences = { "main", "research_sub", "general_sub", "interpreter" },
+
+    header = function(input)
+      return input.query
+    end,
+
+    restore = function(_input, output, _is_error, ctx)
+      return ToolView.restore(output, web_view_opts(ctx))
+    end,
+
+    handler = function(input, ctx)
+      local query = input.query
+      if not query then
+        return { llm_output = "error: query is required", is_error = true }
+      end
+
+      local key, key_err = maki.provider.auth.key(SLUG)
+      if not key then
+        return { llm_output = "error: " .. tostring(key_err), is_error = true }
+      end
+
+      local payload, encode_err = synthetic_search.request_body(query)
+      if not payload then
+        return { llm_output = "error: failed to encode request: " .. tostring(encode_err), is_error = true }
+      end
+
+      local resp, err = maki.net.request(synthetic_search.ENDPOINT, {
+        method = "POST",
+        body = payload,
+        headers = {
+          ["Content-Type"] = "application/json",
+          ["Accept"] = "application/json",
+          ["Authorization"] = "Bearer " .. key,
+        },
+        timeout = SEARCH_TIMEOUT_SECS,
+      })
+      if not resp then
+        return { llm_output = "error: " .. tostring(err), is_error = true }
+      end
+      if resp.status < 200 or resp.status >= 300 then
+        return {
+          llm_output = "error: HTTP " .. tostring(resp.status) .. ": " .. synthetic_search.error_text(resp.body),
+          is_error = true,
+        }
+      end
+
+      local text, search_err = synthetic_search.format_results(resp.body)
+      if not text then
+        return { llm_output = "error: " .. tostring(search_err), is_error = true }
+      end
+
+      local max_lines, max_bytes = output_limits.resolve(opts, ctx)
       return {
-        llm_output = "error: HTTP " .. tostring(resp.status) .. ": " .. synthetic_search.error_text(resp.body),
-        is_error = true,
+        llm_output = truncate(text, max_lines, max_bytes),
+        body = ToolView.restore(text, web_view_opts(ctx)),
       }
-    end
-
-    local text, search_err = synthetic_search.format_results(resp.body)
-    if not text then
-      return { llm_output = "error: " .. tostring(search_err), is_error = true }
-    end
-
-    local max_lines, max_bytes = output_limits.resolve(opts, ctx)
-    return {
-      llm_output = truncate(text, max_lines, max_bytes),
-      body = ToolView.restore(text, web_view_opts(ctx)),
-    }
-  end,
-})
+    end,
+  })
+end

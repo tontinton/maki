@@ -406,6 +406,7 @@ When you turn a plugin off, one of your own plugins can take its tool name. Perm
 |-------|------|---------|-----|-------------|
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
+| `search` | boolean | `false` | - | Expose the synthetic_search tool. Needs SYNTHETIC_API_KEY or `maki auth login synthetic`. |
 
 ### `plugins.task`
 

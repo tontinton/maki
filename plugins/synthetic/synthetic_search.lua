@@ -34,11 +34,10 @@ function M.format_results(body)
   local parsed, decode_err = maki.json.decode(body, DECODE_OPTS)
   if type(parsed) ~= "table" then
     return nil,
-      "Synthetic returned invalid JSON: "
-        .. (decode_err or NOT_AN_OBJECT_MSG)
-        .. " (body: "
-        .. body:sub(1, BODY_PREVIEW_BYTES)
-        .. ")"
+      "Synthetic returned invalid JSON: " .. (decode_err or NOT_AN_OBJECT_MSG) .. " (body: " .. body:sub(
+        1,
+        BODY_PREVIEW_BYTES
+      ) .. ")"
   end
   local results = parsed.results
   if type(results) ~= "table" then
