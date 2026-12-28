@@ -1082,7 +1082,7 @@ fn emit_raw_start(
 }
 
 /// Runs without a permission gate: search only reveals names the deferred
-/// catalog already showed the model.
+/// catalog already showed the model, and which servers are not running.
 fn run_tool_search(
     mcp: &McpSession,
     id: String,

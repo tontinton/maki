@@ -167,6 +167,8 @@ Permission rules for these tools go under `[mcp.<server>]` in `permissions.toml`
 
 `/mcp` lists your servers and turns them on or off. The change is saved to the config file that defines the server.
 
+Maki reads `mcp.toml` at startup and on `/reload`. After editing the file by hand, run `/reload` to apply it.
+
 ## Status
 
 | Status | Meaning |
@@ -177,7 +179,7 @@ Permission rules for these tools go under `[mcp.<server>]` in `permissions.toml`
 | Failed | Error shown in UI |
 | NeedsAuth | Waiting for OAuth (see below) |
 
-If one server fails, the rest still work.
+If one server fails, the rest still work. A tool search that finds nothing names the servers that are not running, so the model can tell you about them.
 
 ## OAuth
 
