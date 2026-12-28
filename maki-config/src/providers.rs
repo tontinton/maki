@@ -34,12 +34,15 @@ pub const BASE_URL_ENV_SUFFIX: &str = "_BASE_URL";
 /// than one of these.
 type FileStamp = (PathBuf, Option<SystemTime>, u64);
 
+type CachedParse = (FileStamp, Result<Arc<ProvidersConfig>, String>);
+
 /// The parse of `providers.toml`, kept until the file changes.
 /// [`ProvidersConfig::load`] runs on nearly every model resolution, and once
 /// per row while the model picker builds its list, so without this each of
-/// those costs a read plus a full TOML parse. A broken file is kept too, so a
-/// caller that polls it parses and reports it once per edit.
-static PARSED: Mutex<Option<(FileStamp, Result<ProvidersConfig, String>)>> = Mutex::new(None);
+/// those costs a read plus a full TOML parse. The snapshot is shared so those
+/// hot callers also skip cloning every provider and model row. A broken file is
+/// kept too, so a caller that polls it parses and reports it once per edit.
+static PARSED: Mutex<Option<CachedParse>> = Mutex::new(None);
 
 /// Valid `top_p` is in the open interval exclusive of 0, up to 1 inclusive.
 const TOP_P_MIN: f64 = 0.0;
@@ -400,7 +403,7 @@ impl ProvidersConfig {
     /// Read and parse `providers.toml`. Hard-exits on parse errors so a typo
     /// in tier or pricing surfaces immediately instead of silently dropping
     /// every provider and starting maki with an empty registry.
-    pub fn load() -> Self {
+    pub fn load() -> Arc<Self> {
         Self::read().unwrap_or_else(|e| {
             eprintln!("error: {e}");
             process::exit(BAD_CONFIG_EXIT_CODE);
@@ -409,18 +412,18 @@ impl ProvidersConfig {
 
     /// Same read, but a typo only costs the answer. For callers past startup,
     /// where taking the process down mid-session is never the right trade.
-    pub fn load_or_default() -> Self {
+    pub fn load_or_default() -> Arc<Self> {
         Self::read().unwrap_or_default()
     }
 
-    fn read() -> Result<Self, String> {
+    fn read() -> Result<Arc<Self>, String> {
         let path = providers_file_path();
         let meta = match fs::metadata(&path) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::default()),
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "cannot read providers.toml");
-                return Ok(Self::default());
+                return Ok(Arc::default());
             }
         };
         let stamp = (path, meta.modified().ok(), meta.len());
@@ -434,10 +437,11 @@ impl ProvidersConfig {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(path = %stamp.0.display(), error = %e, "cannot read providers.toml");
-                return Ok(Self::default());
+                return Ok(Arc::default());
             }
         };
         let result = toml::from_str::<ProvidersConfig>(&content)
+            .map(Arc::new)
             .map_err(|e| format!("invalid {}: {e}", stamp.0.display()))
             .inspect(|_| debug!(path = %stamp.0.display(), "loaded providers config"))
             .inspect_err(|e| tracing::warn!(error = %e, "cannot use providers.toml"));
@@ -521,7 +525,7 @@ pub fn set_model_context_window(spec: &str, window: Option<u32>) -> Result<(), S
         return Err(LOCAL_CONTEXT_ROW.to_string());
     }
     // A file that does not parse is an error, never an empty config to save over.
-    let mut config = ProvidersConfig::read()?;
+    let mut config = Arc::unwrap_or_clone(ProvidersConfig::read()?);
     if slug == APERTURE_SLUG {
         let (upstream, id) = model_id.split_once('/').ok_or(BAD_APERTURE_SPEC)?;
         set_aperture_window(&mut config, upstream, id, window);
@@ -1249,6 +1253,31 @@ tier = "{input}"
 
     fn write_config(config: &ProvidersConfig) {
         config.save().expect("save providers.toml");
+    }
+
+    #[test]
+    fn cached_load_returns_the_shared_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_config_dir(&tmp);
+        write_config(&ProvidersConfig {
+            providers: HashMap::from([(
+                "my-proxy".to_string(),
+                ProviderDef {
+                    protocol: Some(Protocol::Openai),
+                    base_url: Some("https://gw.example.com/v1".into()),
+                    models: vec![ModelDef {
+                        id: "fast".into(),
+                        ..ModelDef::default()
+                    }],
+                    ..ProviderDef::default()
+                },
+            )]),
+        });
+
+        let first = ProvidersConfig::load();
+        let second = ProvidersConfig::load_or_default();
+
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     /// A custom provider's rows declare its models, so clearing one window

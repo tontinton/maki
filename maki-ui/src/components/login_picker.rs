@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -519,7 +521,7 @@ impl LoginPicker {
                         }
                     }
 
-                    let mut config = ProvidersConfig::load();
+                    let mut config = Arc::unwrap_or_clone(ProvidersConfig::load());
 
                     if let Some(info) = &custom_c {
                         let api_key_env =

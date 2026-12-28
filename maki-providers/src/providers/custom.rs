@@ -525,7 +525,12 @@ async fn probe(
 /// at startup.
 pub(crate) async fn discover_entry(slug: &str, provider: &dyn Provider) -> Result<(), AgentError> {
     let owned = slug.to_owned();
-    let def = blocking(move || ProvidersConfig::load_or_default().providers.remove(&owned)).await;
+    let def = blocking(move || {
+        Arc::unwrap_or_clone(ProvidersConfig::load_or_default())
+            .providers
+            .remove(&owned)
+    })
+    .await;
     match def.filter(|def| def.discover_models && def.protocol.is_some()) {
         Some(def) => remember_listing(slug, &def, provider).await.map(drop),
         None => Ok(()),
