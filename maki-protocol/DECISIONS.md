@@ -429,6 +429,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   ends the stream too, and that leads to the next subscription. A prompt that was taken back
   meanwhile stays away, and only its removal goes. Out of reach of the host a command waits, but
   for a few that must not act late, like a rewind, which are refused at once.
+  Once the client read all the host tells, a prompt the host took is over if neither the queue nor
+  the open run has it.
 - A resend is known only while its prompt is in the transcript. Once a compaction or a rewind
   drops the prompt, a resend after a restart runs again. So a client that was away for long
   looks for a summary first, as a tab does. A rewind of another client that it did not hear of

@@ -271,8 +271,6 @@ struct Wire {
     waiting: HashSet<QueueItemId>,
     /// Every item the tab sent.
     known: HashSet<QueueItemId>,
-    /// What the tab saw leave the host's queue, for a run it has yet to hear of.
-    handed: HashSet<QueueItemId>,
     /// Items and runs some client meant to stop, and those of them the user let go of.
     stopped_items: HashSet<QueueItemId>,
     stopped_runs: HashSet<RunId>,
@@ -342,7 +340,6 @@ impl Wire {
             typed: 0,
             waiting: HashSet::new(),
             known: HashSet::new(),
-            handed: HashSet::new(),
             stopped_items: HashSet::new(),
             stopped_runs: HashSet::new(),
             left_items: HashSet::new(),
@@ -443,13 +440,12 @@ impl Wire {
         }
     }
 
-    /// Esc lets go of the run on screen, of all the user sent and of what the host was
-    /// handing to a run.
+    /// Esc lets go of the run on screen and of all the user sent.
     fn note_cancel(&mut self) {
         let view = self.app.told();
         let ended = view.root.runs.iter().filter(|it| it.ended.is_some());
         let ended: HashSet<&QueueItemId> = ended.flat_map(|it| it.cause.items()).collect();
-        let sent = self.known.iter().chain(&self.handed);
+        let sent = self.known.iter();
         self.left_items
             .extend(sent.filter(|item| !ended.contains(item)).cloned());
         if let Some(open) = open_run(view) {
@@ -819,8 +815,6 @@ impl Wire {
         };
         trace(format!("  told {}", outline(&update)));
         let before = chat_words(&mut self.app);
-        let listed = self.app.told().queue.iter().map(|it| it.id.clone());
-        self.handed.extend(listed);
         if let HostUpdate::Session(told) = &update
             && let Some(why) = queue_fault(self.app.told(), &told.event)
         {
@@ -886,19 +880,13 @@ impl Wire {
         self.note_rest();
 
         let view = self.app.told();
-        self.handed
-            .retain(|item| !view.queue.iter().any(|queued| queued.id == *item));
-        for record in &view.root.runs {
+        for record in view.root.runs.iter().filter(|it| it.ended.is_some()) {
             for item in record.cause.items() {
-                self.handed.remove(item);
-                if record.ended.is_some() {
-                    self.waiting.remove(item);
-                }
+                self.waiting.remove(item);
             }
         }
         if let Some(item) = gone {
             self.waiting.remove(&item);
-            self.handed.remove(&item);
             let flash = self.app.flash_text().map(str::to_owned);
             let mut prompts = self.prompts.iter_mut();
             if let Some(prompt) = prompts.find(|prompt| prompt.items.contains(&item)) {
@@ -1020,7 +1008,8 @@ impl Wire {
             moved |= self.script.end(None) || end_work(0);
             rested = if moved { 0 } else { rested + 1 };
             if rested > 1 && !mem::replace(&mut wound_up, true) {
-                // What the tab lost sight of is let go of as the next run starts.
+                self.check_let_go()?;
+                // It still takes a prompt, whatever it went through.
                 self.type_prompt();
                 self.note_sent();
                 rested = 0;
@@ -1043,6 +1032,14 @@ impl Wire {
         ensure(!is_left, || {
             format!("{open:?} goes on, though the user stopped it")
         })
+    }
+
+    /// Whatever the tab missed, no prompt it sent is left once nothing moves.
+    fn check_let_go(&self) -> Checked {
+        let in_flight = self.app.queue.in_flight().map(|_| "in_flight");
+        let left = self.tab.queue.tracked().into_iter().chain(in_flight);
+        let left: Vec<_> = left.collect();
+        ensure(left.is_empty(), || format!("{STILL_TRACKED} {left:?}"))
     }
 
     async fn check_settled(&mut self) -> Checked {
@@ -1070,10 +1067,7 @@ impl Wire {
         ensure(!self.notifications.waiting_for_drain(), || {
             NEVER_NOTIFIED.into()
         })?;
-        let in_flight = app.queue.in_flight().map(|_| "in_flight");
-        let left = self.tab.queue.tracked().into_iter().chain(in_flight);
-        let left: Vec<_> = left.collect();
-        ensure(left.is_empty(), || format!("{STILL_TRACKED} {left:?}"))?;
+        self.check_let_go()?;
         let shown = self.tab.queue.shown_config();
         ensure(shown == view.config, || {
             format!("{OTHER_CONFIG}: {:?}, not {shown:?}", view.config)

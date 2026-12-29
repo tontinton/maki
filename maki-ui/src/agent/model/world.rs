@@ -413,8 +413,6 @@ pub(super) struct World {
     pub(super) said: HashSet<String>,
     /// Every item the tab sent.
     pub(super) known: HashSet<QueueItemId>,
-    /// What the tab saw leave the host's queue, for a run it has yet to hear of.
-    pub(super) handed: HashSet<QueueItemId>,
     /// What the sessions before this one said.
     pub(super) stale: HashSet<String>,
     /// A run ended, and the tab has yet to hear that nothing is left.
@@ -497,7 +495,6 @@ impl World {
             committed: HashSet::new(),
             said: HashSet::new(),
             known: HashSet::new(),
-            handed: HashSet::new(),
             stale: HashSet::new(),
             undrained: false,
             resynced: false,
@@ -582,13 +579,12 @@ impl World {
 
     /// Esc stops the run on screen and all the user sent. The panel lets go of a
     /// prompt before its bubble shows, so that is not only what is in sight, and
-    /// one behind a rewind does not go out again. Of other clients it stops what
-    /// the host was handing to a run as well, for which the tab reads as working.
+    /// one behind a rewind does not go out again.
     fn note_cancel(&mut self) {
         let view = self.tab.app.told();
         let ended = view.root.runs.iter().filter(|it| it.ended.is_some());
         let ended: HashSet<&QueueItemId> = ended.flat_map(|it| it.cause.items()).collect();
-        let sent = self.known.iter().chain(&self.handed);
+        let sent = self.known.iter();
         self.left_items
             .extend(sent.filter(|item| !ended.contains(item)).cloned());
         if let Some(open) = open_run(view) {
@@ -1039,7 +1035,7 @@ impl World {
         if is_late {
             self.fail(GOADED_LATE.into());
         }
-        // What dropped in a gap keeps the tab working until the next run starts.
+        // After a gap the tab may have yet to hear that nothing runs any more.
         if !self.type_prompt() && !is_at_work && !self.resynced {
             self.fail(NOT_STARTED.into());
         }
@@ -1052,8 +1048,6 @@ impl World {
         };
         trace(format!("  told {}", outline(&update)));
         let before = chat_words(&mut self.tab.app);
-        let listed = self.tab.app.told().queue.iter();
-        let listed: Vec<QueueItemId> = listed.map(|it| it.id.clone()).collect();
         if let HostUpdate::Session(told) = &update
             && let Some(why) = queue_fault(self.tab.app.told(), &told.event)
         {
@@ -1129,20 +1123,13 @@ impl World {
             }
         }
         let view = self.tab.app.told();
-        self.handed.extend(listed);
-        self.handed
-            .retain(|item| !view.queue.iter().any(|queued| queued.id == *item));
-        for record in &view.root.runs {
+        for record in view.root.runs.iter().filter(|it| it.ended.is_some()) {
             for item in record.cause.items() {
-                self.handed.remove(item);
-                if record.ended.is_some() {
-                    self.waiting.remove(item);
-                }
+                self.waiting.remove(item);
             }
         }
         if let Some(item) = dropped {
             self.waiting.remove(&item);
-            self.handed.remove(&item);
             let flash = self.tab.app.flash_text().map(str::to_owned);
             let mut prompts = self.prompts.iter_mut();
             if let Some(prompt) = prompts.find(|prompt| prompt.items.contains(&item)) {

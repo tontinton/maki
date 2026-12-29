@@ -1,12 +1,13 @@
 //! The tab's queue as the tab shows it. The queue itself is the host's: the
 //! tab posts each change to the host as it is made, so the host applies
-//! them in the order made, and shows an item from the moment it is typed
-//! until the host's events say it ran, joined a run or dropped.
+//! them in the order made. The tab keeps one list of what it sent, from the moment
+//! it is typed until its run ends or it drops. The panel shows what of it waits.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -118,6 +119,15 @@ impl QueueItem {
             Self::Compact(compaction) => compaction.run_id = run_id,
         }
     }
+
+    /// What the session file keeps of it. `None` for a compaction and a wake, and for
+    /// images alone, which the file has no place for.
+    fn prompt(&self) -> Option<String> {
+        match self {
+            Self::Message(message) => Some(message.text.clone()).filter(|text| !text.is_empty()),
+            Self::Compact(_) => None,
+        }
+    }
 }
 
 /// A command the tab posted, and the host's answer to come.
@@ -156,44 +166,42 @@ pub(crate) enum Asked {
     Move(oneshot::Sender<MoveOutcome>),
 }
 
+/// What the host has of an entry.
+#[derive(PartialEq)]
+enum Stage {
+    /// Nobody said that it has it, so it may still be on its way.
+    Sent,
+    /// Its queue, a run or its answer said so. Once neither its queue nor a run names it,
+    /// it is over.
+    Taken,
+    /// A model answered behind it, or a rewind takes it. A host that restarts does not get
+    /// it again, also if a summary took its message.
+    Stored,
+}
+
+/// What the tab sent, until its run ended or it dropped. One the user took back stays as
+/// well, since a run may have been faster and is then still his.
 struct Entry {
     item: QueueItemId,
     /// As the tab sent it. `displayed` ones already sit in the chat, so hiding
     /// them here stops the panel from reserving a row the run is about to free,
     /// which used to make the bubble hop up by one frame.
     queued: QueueItem,
-    /// The host listed it, so it leaving the host's queue means it left.
-    confirmed: bool,
+    stage: Stage,
+    /// The answers to come, one for each time it went out. After a restart one of the host
+    /// before can still come, and only the last counts.
+    unanswered: usize,
 }
 
 impl Entry {
-    fn of(item: QueueItemId, queued: &QueueItem) -> Self {
-        Self {
-            item,
-            queued: queued.clone(),
-            confirmed: false,
-        }
-    }
-
     fn set_displayed(&mut self, on: bool) {
         if let QueueItem::Message(message) = &mut self.queued {
             message.displayed = on;
         }
     }
 
-    /// What the session file keeps of it. `None` for a compaction and a wake, and for
-    /// images alone, which the file has no place for.
-    fn prompt(&self) -> Option<String> {
-        match &self.queued {
-            QueueItem::Message(message) => {
-                Some(message.text.clone()).filter(|text| !text.is_empty())
-            }
-            QueueItem::Compact(_) => None,
-        }
-    }
-
-    fn waiting(&self) -> Option<Waiting> {
-        Some((self.item.clone(), self.prompt()?))
+    fn as_waiting(&self) -> Option<Waiting> {
+        Some((self.item.clone(), self.queued.prompt()?))
     }
 
     fn visible_in_panel(&self) -> bool {
@@ -221,48 +229,33 @@ impl Entry {
 struct OpenRun {
     run: RunId,
     items: Vec<QueueItemId>,
-    /// Those of the tab, until a model answered. A host that crashes before that may have
-    /// none of them in its file.
-    sent: Vec<Entry>,
 }
 
 #[derive(Default)]
 struct Entries {
-    items: Vec<Entry>,
-    /// What left the host's queue for a run that has not started yet, in
-    /// order. A session that ends before it starts leaves it queued.
-    handed: Vec<Entry>,
+    /// All the tab sent that is not over, in order.
+    sent: Vec<Entry>,
     /// Esc's line: what the tab queues under it never goes out, and it
     /// only rises.
     first_live: u64,
-    /// What the Esc about to come may stop of other clients. `None` when the
-    /// tab did not say, and then all of it.
-    shown: Option<Shown>,
+    /// The run on screen as the user hit Esc, the only one of another client that may stop:
+    /// the tab's host hears of a run before the screen shows it. `None` if the tab did not
+    /// say, and then any may.
+    shown: Option<Option<RunId>>,
     /// The tab is leaving the session, which takes nothing more.
     withdrawn: bool,
-    /// The tab's run id of every item it posted that has not ended.
-    runs: HashMap<QueueItemId, u64>,
-    /// Those of them the host has yet to answer, so they may still be on their way. Once
-    /// for each time one went out.
-    unanswered: Vec<QueueItemId>,
     open: Option<OpenRun>,
     /// A running subagent's child session, by the call that opened it.
     subagents: HashMap<String, SessionId>,
-    /// What other clients queued and no run holds yet.
-    others: Vec<Other>,
-    /// The tab's subscriptions, under which the host lists what it sent.
+    /// The tab's subscriptions, under which the host lists what it sent. A run can take one
+    /// Esc covers, which is no prompt of another client then.
     own: Vec<SubscriptionId>,
-    /// The host's queue as it told it last, what the user took out of the tab's
-    /// included.
+    /// What waits on the host, of every client. While another one has something there, no
+    /// end of a run drains the queue.
     listed: Vec<QueueItemId>,
-    /// What the tab let go of though it heard no end of it. The next run to
-    /// start either has it or proves it dropped.
-    unnamed: Vec<QueueItemId>,
-    /// Those of them that count as queued if the session ends before they ran.
-    lost: Vec<Entry>,
     /// What waited as the tab asked for a rewind. A run may take it before the
-    /// cut and lose it to that, and then it goes out again once the tab hears of
-    /// the cut. A session that ends first keeps it queued.
+    /// cut and lose it to that. Its end takes the entry, and the screen hears of the cut
+    /// later, which sends this again. A session that ends first keeps it queued.
     resend: Vec<(QueueItemId, QueueItem)>,
     /// All the user took back, noted as he does it. None ever leaves, whatever the tab
     /// hears of it: a run may have it by then, and the host may hang before it gets to
@@ -271,27 +264,6 @@ struct Entries {
     /// The last run that ended, until the tab hears the queue drained or the
     /// next run starts.
     ended: Option<Drain>,
-}
-
-/// What runs of other clients the user saw as they hit Esc. The tab's host
-/// hears of a run before the screen shows it.
-pub(crate) struct Shown {
-    pub(crate) run: Option<RunId>,
-    /// What left the queue for a run.
-    pub(crate) handed: Vec<QueueItemId>,
-}
-
-impl Shown {
-    fn has(&self, open: &OpenRun) -> bool {
-        self.run.as_ref() == Some(&open.run)
-            || open.items.iter().any(|item| self.handed.contains(item))
-    }
-}
-
-struct Other {
-    item: QueueItemId,
-    /// Off the host's queue, so a run is about to take it.
-    handed: bool,
 }
 
 /// The end of a run that left nothing to run. `run_id` is the tab's own id of
@@ -312,50 +284,78 @@ impl Entries {
         if self.withdrawn || queued.run_id() < self.first_live {
             return None;
         }
-        self.items.push(Entry::of(item.clone(), queued));
-        self.runs.insert(item.clone(), queued.run_id());
-        self.unanswered.push(item.clone());
+        self.sent.push(Entry {
+            item: item.clone(),
+            queued: queued.clone(),
+            stage: Stage::Sent,
+            unanswered: 1,
+        });
         Some(item)
     }
 
-    /// The prompts among `entries` that go out again if the session ends now.
-    fn waiting<'a>(&self, entries: impl Iterator<Item = &'a Entry>) -> Vec<Waiting> {
-        let live = entries.filter(|entry| !self.taken_back.contains(&entry.item));
-        live.filter_map(Entry::waiting).collect()
+    fn entry(&mut self, item: &QueueItemId) -> Option<&mut Entry> {
+        self.sent.iter_mut().find(|entry| entry.item == *item)
+    }
+
+    fn runs(&self, item: &QueueItemId) -> bool {
+        let open = self.open.as_ref();
+        open.is_some_and(|open| open.items.contains(item))
+    }
+
+    /// What no run has yet, but for what the user took back.
+    fn waiting(&self) -> impl Iterator<Item = &Entry> {
+        let sent = self.sent.iter();
+        let free = sent.filter(move |entry| !self.runs(&entry.item));
+        free.filter(move |entry| !self.taken_back.contains(&entry.item))
+    }
+
+    /// The rows of the panel.
+    fn panel(&self) -> impl Iterator<Item = &Entry> {
+        self.waiting().filter(|entry| entry.visible_in_panel())
     }
 
     /// The part of [`Leaving`] that is about prompts.
     fn left(&self) -> Leaving {
         let again = self.resend.iter();
-        let again: Vec<Entry> = again
-            .map(|(item, queued)| Entry::of(item.clone(), queued))
-            .collect();
-        let sent = self.handed.iter().chain(&self.lost).chain(&self.items);
+        let again = again.filter(|(item, _)| !self.taken_back.contains(item));
         Leaving {
             taken_back: self.taken_back.clone(),
-            waiting: self.waiting(again.iter()),
-            sent: self.waiting(sent),
+            waiting: again
+                .filter_map(|(item, queued)| Some((item.clone(), queued.prompt()?)))
+                .collect(),
+            sent: self.waiting().filter_map(Entry::as_waiting).collect(),
             ..Leaving::default()
         }
     }
 
-    /// Returns what the tab sent as `item`.
-    fn gone(&mut self, item: &QueueItemId) -> Option<Entry> {
-        self.others.retain(|other| other.item != *item);
-        let waiting = [&mut self.items, &mut self.handed, &mut self.lost];
-        let mut gone = waiting
-            .into_iter()
-            .flat_map(|entries| entries.extract_if(.., |entry| entry.item == *item));
-        gone.next()
+    /// The host has `items`.
+    fn host_has(&mut self, items: &[QueueItemId]) {
+        for entry in &mut self.sent {
+            if entry.stage == Stage::Sent && items.contains(&entry.item) {
+                entry.stage = Stage::Taken;
+            }
+        }
     }
 
-    /// The host answered `item`. `false` for an answer from before it went out again: then
-    /// only the next one counts.
-    fn take_answer(&mut self, item: &QueueItemId) -> bool {
-        if let Some(at) = self.unanswered.iter().position(|sent| sent == item) {
-            self.unanswered.swap_remove(at);
+    /// The open run has `items`, whose bubbles are in the chat from here on, also if they
+    /// wait again after a restart.
+    fn joined(&mut self, items: &[QueueItemId]) {
+        self.host_has(items);
+        self.listed.retain(|item| !items.contains(item));
+        let joined = self.sent.iter_mut();
+        for entry in joined.filter(|entry| items.contains(&entry.item)) {
+            entry.set_displayed(true);
         }
-        !self.unanswered.contains(item)
+    }
+
+    /// What the open run has goes out no more.
+    fn store_running(&mut self) {
+        if let Some(open) = &self.open {
+            let running = self.sent.iter_mut();
+            for entry in running.filter(|entry| open.items.contains(&entry.item)) {
+                entry.stage = Stage::Stored;
+            }
+        }
     }
 
     /// It dropped, so it goes out no more.
@@ -363,31 +363,21 @@ impl Entries {
         self.resend.retain(|(waited, _)| waited != item);
     }
 
-    /// Whether it is queued, on its way to a run or in the open one.
-    fn holds(&self, item: &QueueItemId) -> bool {
-        let mut waiting = self.items.iter().chain(&self.handed);
-        let open = self.open.as_ref();
-        self.listed.contains(item)
-            || waiting.any(|entry| entry.item == *item)
-            || open.is_some_and(|open| open.items.contains(item))
-    }
-
     /// The tab's id of a run of `items`: its newest item's, the only run the
     /// tab still follows. `None` for a run the host started on its own.
     fn run_of(&self, items: &[QueueItemId]) -> Option<u64> {
-        items
-            .iter()
-            .filter_map(|item| self.runs.get(item))
-            .max()
-            .copied()
+        let own = self.sent.iter();
+        let own = own.filter(|entry| items.contains(&entry.item));
+        own.map(|entry| entry.queued.run_id()).max()
     }
 
     /// With no run left, the tab hears the queue drained, once per run that
     /// ended. What the tab posted and the host has not listed yet still
     /// counts, so that run's end is the one that drains.
     fn drained(&mut self) -> Option<Drain> {
-        let is_empty = self.items.is_empty() && self.handed.is_empty() && self.others.is_empty();
-        if self.open.is_some() || !is_empty {
+        let sent = self.sent.iter().map(|entry| &entry.item);
+        let mut waiting = self.listed.iter().chain(sent);
+        if self.open.is_some() || waiting.any(|item| !self.taken_back.contains(item)) {
             return None;
         }
         self.ended.take()
@@ -398,72 +388,39 @@ impl Entries {
     /// item is above the line. A late Esc then stops nothing newer: an item
     /// it covers that a newer run holds stays the run's, and one still
     /// queued drops without cutting a newer run, which may have taken it.
-    /// What another client queued stops by its item once it left the queue,
-    /// as the run about to take it has no name yet. Nothing of another client
-    /// stops that the user has not seen run.
+    /// Nothing of another client stops that the user has not seen run.
     fn cancel_through(&mut self, run_id: u64) -> Vec<Command> {
         let shown = self.shown.take();
         self.first_live = self.first_live.max(run_id.saturating_add(1));
         let first_live = self.first_live;
-        self.items
-            .retain(|entry| entry.queued.run_id() >= first_live);
-        let covered = self.runs.iter().filter(|(_, run)| **run < first_live);
-        self.taken_back
-            .extend(covered.map(|(item, _)| item.clone()));
-        let is_covered = |(_, waited): &mut (_, QueueItem)| waited.run_id() < first_live;
-        let covered = self.resend.extract_if(.., is_covered);
-        self.taken_back.extend(covered.map(|(item, _)| item));
-        let covers =
-            |items: &[QueueItemId]| self.run_of(items).is_none_or(|newest| newest < first_live);
-        let handed: Vec<QueueItemId> = self.handed.iter().map(|entry| entry.item.clone()).collect();
-        let handed_newer = !covers(&handed);
-        let open_newer = self.open.as_ref().is_some_and(|open| !covers(&open.items));
-        let newer = open_newer || handed_newer;
-        let is_seen = |open: &&OpenRun| {
-            self.run_of(&open.items).is_some() || shown.as_ref().is_none_or(|it| it.has(open))
-        };
-        let mut commands: Vec<Command> = self
-            .open
-            .iter()
-            .filter(|open| !open_newer && is_seen(open))
-            .map(|cut| Command::Cancel {
-                target: CancelTarget::Run {
-                    run: cut.run.clone(),
-                },
-            })
-            .collect();
-        for (item, _) in self.runs.iter().filter(|(_, run)| **run < first_live) {
-            let held = self
-                .open
-                .as_ref()
-                .is_some_and(|open| open.items.contains(item))
-                || (handed_newer && handed.contains(item));
-            if held {
-                continue;
-            }
-            let item = item.clone();
-            commands.push(if newer {
-                Command::QueueRemove { item }
-            } else {
-                Command::Cancel {
-                    target: CancelTarget::Item { item },
-                }
-            });
-        }
-        let is_handed = |other: &&Other| {
+        let is_covered = |queued: &QueueItem| queued.run_id() < first_live;
+        let sent = self.sent.iter().filter(|entry| is_covered(&entry.queued));
+        let sent: Vec<QueueItemId> = sent.map(|entry| entry.item.clone()).collect();
+        let resend = self.resend.extract_if(.., |(_, waited)| is_covered(waited));
+        self.taken_back.extend(resend.map(|(item, _)| item));
+        self.taken_back.extend(sent.iter().cloned());
+
+        let newest = self.open.as_ref().and_then(|open| self.run_of(&open.items));
+        let is_newer = newest.is_some_and(|newest| newest >= first_live);
+        let is_seen = |run: &RunId| {
             let shown = shown.as_ref();
-            other.handed && shown.is_none_or(|it| it.handed.contains(&other.item))
+            newest.is_some() || shown.is_none_or(|shown| shown.as_ref() == Some(run))
         };
-        let others = self
-            .others
-            .iter()
-            .filter(|other| !newer && is_handed(other));
-        commands.extend(others.map(|other| Command::Cancel {
-            target: CancelTarget::Item {
-                item: other.item.clone(),
+        let open = self.open.as_ref();
+        let cut = open.filter(|open| !is_newer && is_seen(&open.run));
+        let cut = cut.map(|open| Command::Cancel {
+            target: CancelTarget::Run {
+                run: open.run.clone(),
             },
-        }));
-        commands
+        });
+        let queued = sent.into_iter().filter(|item| !self.runs(item));
+        let queued = queued.map(|item| match is_newer {
+            true => Command::QueueRemove { item },
+            false => Command::Cancel {
+                target: CancelTarget::Item { item },
+            },
+        });
+        cut.into_iter().chain(queued).collect()
     }
 }
 
@@ -595,10 +552,7 @@ impl TabQueue {
     pub(crate) fn remove(&self, index: usize) -> Option<QueueItemId> {
         let item = {
             let mut entries = self.shared.entries();
-            let items = entries.items.iter().enumerate();
-            let mut shown = items.filter(|(_, entry)| entry.visible_in_panel());
-            let (at, _) = shown.nth(index)?;
-            let item = entries.items.remove(at).item;
+            let item = entries.panel().nth(index)?.item.clone();
             entries.forget_resend(&item);
             entries.taken_back.insert(item.clone());
             item
@@ -615,12 +569,7 @@ impl TabQueue {
     /// `item` runs as `run` from here on, unless it ran already.
     pub(crate) fn renumber(&self, item: &QueueItemId, run: u64) {
         let mut entries = self.shared.entries();
-        let entries = &mut *entries;
-        if let Some(sent_under) = entries.runs.get_mut(item) {
-            *sent_under = run;
-        }
-        let waiting = entries.items.iter_mut().chain(&mut entries.handed);
-        for entry in waiting.filter(|entry| entry.item == *item) {
+        if let Some(entry) = entries.entry(item) {
             entry.queued.set_run_id(run);
         }
     }
@@ -628,9 +577,7 @@ impl TabQueue {
     /// The panel lists `item` from here on, since its bubble left the chat.
     pub(crate) fn show(&self, item: &QueueItemId) {
         let mut entries = self.shared.entries();
-        let entries = &mut *entries;
-        let mut waiting = entries.items.iter_mut().chain(&mut entries.handed);
-        if let Some(entry) = waiting.find(|entry| entry.item == *item) {
+        if let Some(entry) = entries.entry(item) {
             entry.set_displayed(false);
         }
     }
@@ -656,14 +603,13 @@ impl TabQueue {
         left
     }
 
-    /// Whether the tab sent `item`, which the host lists as sent by `by`.
-    pub(crate) fn is_own(&self, item: &QueueItemId, by: Option<&SubscriptionId>) -> bool {
-        let entries = self.shared.entries();
-        entries.runs.contains_key(item) || by.is_some_and(|by| entries.own.contains(by))
+    /// Whether the tab sent what the host lists as sent by `by`.
+    pub(crate) fn is_own(&self, by: Option<&SubscriptionId>) -> bool {
+        by.is_some_and(|by| self.shared.entries().own.contains(by))
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.shared.entries().items.len()
+        self.shared.entries().waiting().count()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -679,10 +625,11 @@ impl TabQueue {
     /// still want them, and empties it.
     pub(crate) fn recover(&self) -> Vec<Waiting> {
         let mut entries = self.shared.entries();
+        let shown: Vec<_> = entries.panel().map(|entry| entry.item.clone()).collect();
         let shown = entries
-            .items
-            .extract_if(.., |entry| entry.visible_in_panel());
-        shown.filter_map(|entry| entry.waiting()).collect()
+            .sent
+            .extract_if(.., |entry| shown.contains(&entry.item));
+        shown.filter_map(|entry| entry.as_waiting()).collect()
     }
 
     /// Hands back what it took out, all that was sent under run `through` or
@@ -692,21 +639,21 @@ impl TabQueue {
             let mut entries = self.shared.entries();
             // What is queued as the session stops is the session file's to keep.
             let is_live = !entries.withdrawn;
-            let out = entries
-                .items
-                .extract_if(.., |entry| is_live && entry.queued.run_id() <= through);
-            out.map(|entry| entry.item).collect()
+            let out = entries.waiting();
+            let out = out.filter(|entry| is_live && entry.queued.run_id() <= through);
+            let out: Vec<_> = out.map(|entry| entry.item.clone()).collect();
+            entries.taken_back.extend(out.iter().cloned());
+            out
         };
-        self.take_back(removed.iter().cloned());
         for item in &removed {
             self.withdraw(item.clone());
         }
         removed
     }
 
-    /// Says what the user sees of other clients, right before the Esc.
-    pub(crate) fn shows(&self, shown: Shown) {
-        self.shared.entries().shown = Some(shown);
+    /// Says which run is on screen, right before the Esc.
+    pub(crate) fn shows(&self, open: Option<RunId>) {
+        self.shared.entries().shown = Some(open);
     }
 
     /// Esc on {run_id}, a watermark on the tab's run ids: it and everything
@@ -947,9 +894,7 @@ impl TabQueue {
             let mut entries = self.shared.entries();
             entries.resend = waiting;
             // The cut takes the run that is open and gives the user its prompt back.
-            if let Some(open) = &mut entries.open {
-                open.sent.clear();
-            }
+            entries.store_running();
         }
         self.ask(
             key.clone(),
@@ -970,14 +915,10 @@ impl TabQueue {
     pub(crate) fn tracked(&self) -> Vec<&'static str> {
         let entries = self.shared.entries();
         [
-            ("items", !entries.items.is_empty()),
-            ("handed", !entries.handed.is_empty()),
-            ("runs", !entries.runs.is_empty()),
-            ("unanswered", !entries.unanswered.is_empty()),
+            ("sent", !entries.sent.is_empty()),
             ("open", entries.open.is_some()),
-            ("others", !entries.others.is_empty()),
+            ("listed", !entries.listed.is_empty()),
             ("ended", entries.ended.is_some()),
-            ("lost", !entries.lost.is_empty()),
             ("resend", !entries.resend.is_empty()),
         ]
         .into_iter()
@@ -989,26 +930,21 @@ impl TabQueue {
     #[cfg(test)]
     pub(super) fn panel_item(&self, index: usize) -> Option<QueueItemId> {
         let entries = self.shared.entries();
-        let mut shown = entries.items.iter().filter(|it| it.visible_in_panel());
-        shown.nth(index).map(|entry| entry.item.clone())
+        entries.panel().nth(index).map(|entry| entry.item.clone())
     }
 
-    /// What the tab posted and has not heard leave the queue, by item.
+    /// What the tab posted and no run has yet, by item.
     #[cfg(test)]
     pub(super) fn items(&self) -> Vec<QueueItemId> {
         let entries = self.shared.entries();
-        let items = entries.items.iter();
+        let items = entries.waiting();
         items.map(|entry| entry.item.clone()).collect()
     }
 
     /// The prompts the panel shows.
     pub(crate) fn prompts(&self) -> Vec<Waiting> {
         let entries = self.shared.entries();
-        let shown = entries
-            .items
-            .iter()
-            .filter(|entry| entry.visible_in_panel());
-        shown.filter_map(Entry::waiting).collect()
+        entries.panel().filter_map(Entry::as_waiting).collect()
     }
 
     pub(crate) fn text_messages(&self) -> Vec<String> {
@@ -1017,22 +953,12 @@ impl TabQueue {
     }
 
     pub(crate) fn panel_len(&self) -> usize {
-        self.shared
-            .entries()
-            .items
-            .iter()
-            .filter(|entry| entry.visible_in_panel())
-            .count()
+        self.shared.entries().panel().count()
     }
 
     pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
-        self.shared
-            .entries()
-            .items
-            .iter()
-            .filter(|entry| entry.visible_in_panel())
-            .map(Entry::as_queue_entry)
-            .collect()
+        let entries = self.shared.entries();
+        entries.panel().map(Entry::as_queue_entry).collect()
     }
 }
 
@@ -1064,58 +990,24 @@ impl QueueFeed {
             .is_some_and(|mut settings| settings.settled(key))
     }
 
-    /// The host's queue now, in its order. What the open run has is in there too,
-    /// until its message is told, and waits no more. An item the host listed before
-    /// and no longer lists went to a run. One it never listed is still on its way,
-    /// and keeps its place behind.
+    /// The host's queue now. What the open run has is in there too, until its message is
+    /// told, and waits no more.
     pub(super) fn queued(&self, queued: &[QueueItemId]) {
         let mut entries = self.shared.entries();
-        let open = entries.open.as_ref();
-        let waits = |item: &&QueueItemId| open.is_none_or(|open| !open.items.contains(item));
-        let queued: Vec<QueueItemId> = queued.iter().filter(waits).cloned().collect();
-        let (kept, handed): (Vec<Entry>, Vec<Entry>) = mem::take(&mut entries.items)
-            .into_iter()
-            .partition(|entry| !entry.confirmed || queued.contains(&entry.item));
-        entries.items = kept;
-        entries.handed.extend(handed);
-        for item in &queued {
-            let is_known = entries.runs.contains_key(item)
-                || entries.others.iter().any(|other| other.item == *item);
-            if !is_known {
-                entries.others.push(Other {
-                    item: item.clone(),
-                    handed: false,
-                });
-            }
-        }
-        for other in &mut entries.others {
-            other.handed = !queued.contains(&other.item);
-        }
-        for entry in &mut entries.items {
-            entry.confirmed |= queued.contains(&entry.item);
-        }
-        entries.items.sort_by_key(|entry| {
-            queued
-                .iter()
-                .position(|item| *item == entry.item)
-                .unwrap_or(queued.len())
-        });
-        entries.listed = queued;
+        entries.host_has(queued);
+        let waits = queued.iter().filter(|item| !entries.runs(item));
+        let waits = waits.cloned().collect();
+        entries.listed = waits;
     }
 
     /// One the session dropped as it ended never ran, so it stays queued for
-    /// the session file, the run it was handed to included, which never
-    /// started then. Returns the run whose drain this was waiting on.
+    /// the session file. Returns the run whose drain this was waiting on.
     pub(super) fn dropped(&self, item: &QueueItemId, reason: &DropReason) -> Option<Drain> {
         let mut entries = self.shared.entries();
         if *reason != DropReason::SessionEnded {
-            entries.gone(item);
+            entries.sent.retain(|entry| entry.item != *item);
+            entries.listed.retain(|listed| listed != item);
             entries.forget_resend(item);
-            entries.runs.remove(item);
-        } else if entries.handed.iter().any(|entry| entry.item == *item) {
-            let mut restored = mem::take(&mut entries.handed);
-            restored.append(&mut entries.items);
-            entries.items = restored;
         }
         entries.drained()
     }
@@ -1123,53 +1015,34 @@ impl QueueFeed {
     /// What the tab still waited to run as `item`, unless the user took it back.
     pub(super) fn waiting(&self, item: &QueueItemId) -> Option<String> {
         let entries = self.shared.entries();
-        let mut waiting = entries.items.iter().chain(&entries.handed);
-        waiting
-            .find(|entry| entry.item == *item && !entries.taken_back.contains(item))
-            .map(|entry| entry.as_queue_entry().text.into_owned())
-    }
-
-    /// The host takes what the tab sent in order. So what it has no message of, ahead of one
-    /// that `is_told`, dropped unheard and never goes out again. Hands that back.
-    pub(super) fn passed_over(&self, is_told: impl Fn(&QueueItemId) -> bool) -> Vec<QueueItemId> {
-        let mut entries = self.shared.entries();
-        let waiting = [&entries.lost, &entries.handed, &entries.items];
-        let waiting = waiting.into_iter().flatten();
-        let mut passed: Vec<_> = waiting.map(|entry| entry.item.clone()).collect();
-        passed.truncate(passed.iter().rposition(&is_told).unwrap_or_default());
-        passed.retain(|item| !is_told(item));
-        for item in &passed {
-            entries.gone(item);
-        }
-        passed
+        let entry = entries.waiting().find(|entry| entry.item == *item)?;
+        Some(entry.as_queue_entry().text.into_owned())
     }
 
     /// The host lost all but the transcript, which `is_told` knows. What else the tab sent
-    /// waits again, in the order it went out: what the open run had, what left the queue
-    /// for one, and the rest.
-    pub(super) fn restarted(&self, is_told: impl Fn(&QueueItemId) -> bool) {
+    /// waits again, in the order it went out. Hands back what is over: what is stored, what
+    /// the user took back, and all up to the last one that `is_told`. The host takes them
+    /// in order, so one of those it has no message of dropped unheard.
+    pub(super) fn restarted(&self, is_told: impl Fn(&QueueItemId) -> bool) -> Vec<QueueItemId> {
         let mut entries = self.shared.entries();
         let entries = &mut *entries;
-        let taken_back = &entries.taken_back;
-        let is_wanted = |entry: &Entry| !taken_back.contains(&entry.item);
-        let mut sent = Vec::new();
-        if let Some(open) = &mut entries.open {
-            sent.append(&mut open.sent);
-            sent.retain(is_wanted);
-        }
-        sent.append(&mut entries.handed);
-        sent.append(&mut entries.lost);
-        sent.append(&mut entries.items);
-        sent.retain(|entry| !is_told(&entry.item));
-        (entries.items, entries.handed) = sent.into_iter().partition(is_wanted);
-        for entry in &mut entries.items {
-            entry.confirmed = false;
+        let sent = &mut entries.sent;
+        let last_told = sent.iter().rposition(|entry| is_told(&entry.item));
+        let behind = sent.split_off(last_told.map_or(0, |last| last + 1));
+        let mut over = mem::take(sent);
+        for mut entry in behind {
+            if entry.stage == Stage::Stored || entries.taken_back.contains(&entry.item) {
+                over.push(entry);
+            } else {
+                entry.stage = Stage::Sent;
+                sent.push(entry);
+            }
         }
         // The end of that run is not theirs.
         if let Some(open) = &mut entries.open {
-            let waits = |item: &QueueItemId| entries.items.iter().any(|entry| entry.item == *item);
-            open.items.retain(|item| !waits(item));
+            open.items.clear();
         }
+        over.into_iter().map(|entry| entry.item).collect()
     }
 
     /// What went out and the host does not list, oldest first. See [`Entries::list`].
@@ -1177,7 +1050,7 @@ impl QueueFeed {
         let entries = self.shared.entries();
         let unsent = self.shared.host().map(SessionPort::unsent);
         let unsent = unsent.unwrap_or_default();
-        let unlisted = entries.items.iter().filter(|entry| !entry.confirmed);
+        let unlisted = entries.waiting().filter(|entry| entry.stage == Stage::Sent);
         unlisted
             .map(|entry| (CommandKey(entry.item.0.clone()), &entry.queued))
             .filter(|(key, _)| !unsent.contains(key))
@@ -1187,29 +1060,32 @@ impl QueueFeed {
 
     /// The host has the prompts of the open run in its file, so none goes out again.
     pub(super) fn answered(&self) {
-        if let Some(open) = &mut self.shared.entries().open {
-            open.sent.clear();
-        }
+        self.shared.entries().store_running();
     }
 
     /// `item` went out once more, so an answer from before says nothing any more.
     pub(super) fn sent_again(&self, item: &QueueItemId) {
-        self.shared.entries().unanswered.push(item.clone());
+        if let Some(entry) = self.shared.entries().entry(item) {
+            entry.unanswered += 1;
+        }
     }
 
-    /// See [`Entries::take_answer`].
+    /// The host answered `item`. `false` if that says nothing: it is over already, or it
+    /// went out again since.
     pub(super) fn take_answer(&self, item: &QueueItemId) -> bool {
-        self.shared.entries().take_answer(item)
+        let mut entries = self.shared.entries();
+        let Some(entry) = entries.entry(item) else {
+            return false;
+        };
+        entry.unanswered = entry.unanswered.saturating_sub(1);
+        entry.unanswered == 0
     }
 
     /// What of the tab's the host had queued, and no run is known to have.
     pub(super) fn unrun(&self) -> Vec<Waiting> {
         let entries = self.shared.entries();
-        let listed = entries.items.iter().filter(|entry| entry.confirmed);
-        let live = listed
-            .chain(&entries.handed)
-            .filter(|entry| !entries.taken_back.contains(&entry.item));
-        live.map(|entry| (entry.item.clone(), entry.as_queue_entry().text.into_owned()))
+        let had = entries.waiting().filter(|entry| entry.stage != Stage::Sent);
+        had.map(|entry| (entry.item.clone(), entry.as_queue_entry().text.into_owned()))
             .collect()
     }
 
@@ -1218,11 +1094,11 @@ impl QueueFeed {
         entries.open.as_ref().map(|open| open.run.clone())
     }
 
-    /// Whether the panel has `item`, and the tab never saw the host list it.
-    pub(super) fn is_unheard(&self, item: &QueueItemId) -> bool {
+    /// Whether the user waits for `item` and nothing says that it got to the host.
+    pub(super) fn is_unsent(&self, item: &QueueItemId) -> bool {
         let entries = self.shared.entries();
-        let mut items = entries.items.iter();
-        items.any(|entry| entry.item == *item && !entry.confirmed)
+        let mut waiting = entries.waiting();
+        waiting.any(|entry| entry.item == *item && entry.stage == Stage::Sent)
     }
 
     /// The host refused it, so it never runs. One refused as the session
@@ -1235,46 +1111,23 @@ impl QueueFeed {
         self.dropped(item, &reason)
     }
 
-    /// The host took `item`, which it lists before it answers. One the tab
-    /// never saw listed, though it read everything up to the answer, came and
-    /// went while the tab was behind. `true` for such a one, which goes.
-    pub(super) fn took_unheard(&self, item: &QueueItemId) -> bool {
-        let mut entries = self.shared.entries();
-        if !entries.take_answer(item) {
-            return false;
-        }
-        let is_unheard = |entry: &mut Entry| !entry.confirmed && entry.item == *item;
-        let gone: Vec<Entry> = entries.items.extract_if(.., is_unheard).collect();
-        let is_gone = !gone.is_empty();
-        entries.lost.extend(gone);
-        // The user may have removed its row before the answer came.
-        if entries.runs.contains_key(item) && !entries.holds(item) {
-            entries.unnamed.push(item.clone());
-        }
-        is_gone
+    /// The host took `item`, or may have, which what it tells next says.
+    pub(super) fn took(&self, item: &QueueItemId) {
+        self.shared.entries().host_has(slice::from_ref(item));
     }
 
-    /// After a rebuilt catch-up: lets go of what left the queue for a run the
-    /// catch-up does not name, since it dropped unheard. The tab's id of its run
-    /// stays, for the one case where the host was just about to start it.
+    /// Once all the host told is read: lets go of what it took and neither queues nor runs
+    /// any more. That is over, and the tab was behind as it was told.
     pub(super) fn drop_unnamed(&self) -> Vec<QueueItemId> {
         let mut entries = self.shared.entries();
-        let own = mem::take(&mut entries.handed);
-        let others = entries.others.extract_if(.., |other| other.handed);
-        let others: Vec<QueueItemId> = others.map(|other| other.item).collect();
-        let gone = own
-            .iter()
-            .map(|entry| entry.item.clone())
-            .chain(others)
-            .collect();
-        entries.lost.extend(own);
-        // What the user removed and Esc covered may have dropped unheard too.
-        let sent = entries.runs.keys();
-        let is_gone =
-            |item: &&QueueItemId| !entries.holds(item) && !entries.unanswered.contains(item);
-        let unnamed = sent.filter(is_gone);
-        entries.unnamed = unnamed.cloned().collect();
-        gone
+        let Entries {
+            sent, listed, open, ..
+        } = &mut *entries;
+        let running = open.as_ref().map_or(&[][..], |open| &open.items[..]);
+        let is_named = |item: &QueueItemId| listed.contains(item) || running.contains(item);
+        let is_over = |entry: &mut Entry| entry.stage != Stage::Sent && !is_named(&entry.item);
+        let over = sent.extract_if(.., is_over);
+        over.map(|entry| entry.item).collect()
     }
 
     /// The run whose drain waited on what is gone now.
@@ -1285,9 +1138,8 @@ impl QueueFeed {
     /// The open run took it at a turn boundary.
     pub(super) fn steered(&self, item: QueueItemId) {
         let mut entries = self.shared.entries();
-        let sent = entries.gone(&item);
+        entries.joined(slice::from_ref(&item));
         if let Some(open) = &mut entries.open {
-            open.sent.extend(sent);
             open.items.push(item);
         }
     }
@@ -1297,23 +1149,10 @@ impl QueueFeed {
     pub(super) fn run_started(&self, run: RunId, cause: RunCause) -> Option<u64> {
         let items = cause.items().to_vec();
         let mut entries = self.shared.entries();
-        let taken = items.iter().filter_map(|item| entries.gone(item));
-        let mut sent: Vec<Entry> = taken.collect();
-        // A rebuilt catch-up tells of the run in flight again.
-        if let Some(open) = entries.open.take_if(|open| open.run == run) {
-            sent.extend(open.sent);
-        } else {
-            entries.lost.clear();
-            for item in mem::take(&mut entries.unnamed) {
-                if !items.contains(&item) {
-                    entries.runs.remove(&item);
-                }
-            }
-        }
+        entries.joined(&items);
         let run_id = entries.run_of(&items);
-        // Its bubble is in the chat from here on.
-        sent.iter_mut().for_each(|entry| entry.set_displayed(true));
-        entries.open = Some(OpenRun { run, items, sent });
+        // A rebuilt catch-up tells of the run in flight again.
+        entries.open = Some(OpenRun { run, items });
         entries.ended = None;
         run_id
     }
@@ -1341,9 +1180,9 @@ impl QueueFeed {
         entries.ended = Some(Drain {
             run_id: entries.run_of(&open.items),
         });
-        for item in &open.items {
-            entries.runs.remove(item);
-        }
+        entries
+            .sent
+            .retain(|entry| !open.items.contains(&entry.item));
         entries.drained()
     }
 
@@ -1416,7 +1255,6 @@ fn command_of(queued: QueueItem) -> (Command, LocalWork) {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
-    use std::slice;
     use std::sync::{OnceLock, Weak};
 
     use maki_agent::{InputId, InputSource};
@@ -1494,7 +1332,9 @@ mod tests {
     }
 
     fn answered(feed: &QueueFeed, item: &QueueItemId) {
-        feed.took_unheard(item);
+        assert!(feed.take_answer(item));
+        feed.took(item);
+        feed.drop_unnamed();
     }
 
     fn told_anew(feed: &QueueFeed, _item: &QueueItemId) {
@@ -1594,7 +1434,7 @@ mod tests {
     }
 
     /// An item shows from the moment it is typed: before the host lists it,
-    /// and until the host's queue no longer does.
+    /// and until a run has it.
     #[test]
     fn an_item_shows_until_the_host_moves_it_on() {
         let (tx, feed) = detached();
@@ -1605,7 +1445,7 @@ mod tests {
         feed.queued(&posted[..1]);
         assert_eq!(tx.text_messages(), [FIRST, SECOND]);
 
-        feed.queued(&[]);
+        started(&feed, &run(), &posted[0]);
         assert_eq!(tx.text_messages(), [SECOND]);
     }
 
@@ -1647,7 +1487,6 @@ mod tests {
         tx.push(message(SECOND, RUN_ID + 1, true));
         let posted = tx.items();
         feed.queued(&posted);
-        feed.queued(&[]);
         if queued_behind {
             tx.push(message(FIRST, RUN_ID + 1, false));
         }
@@ -1672,7 +1511,6 @@ mod tests {
         tx.push(message(SECOND, RUN_ID + 1, false));
         let posted = tx.items();
         feed.queued(&posted);
-        feed.queued(&[]);
         let run = run();
         feed.run_started(run.clone(), RunCause::Prompt { items: posted });
 
@@ -1692,7 +1530,6 @@ mod tests {
         tx.push(message(FIRST, RUN_ID + 1, true));
         let running = tx.items();
         feed.queued(&running);
-        feed.queued(&[]);
         feed.run_started(run(), RunCause::Prompt { items: running });
         tx.push(message(SECOND, RUN_ID, false));
         let queued = tx.items();
@@ -1703,24 +1540,13 @@ mod tests {
         assert_eq!(commands, [Command::QueueRemove { item }], "{LATE_ESC_CUT}");
     }
 
-    /// Another client's prompt that left the queue has no run to name yet, so
-    /// Esc stops it by its item. One still queued is that client's to run.
-    #[test_case(false ; "still_queued")]
-    #[test_case(true ; "handed_over")]
-    fn esc_stops_what_another_client_has_about_to_run(handed: bool) {
+    /// What another client queued is that client's to run.
+    #[test]
+    fn esc_spares_what_another_client_has_queued() {
         let (tx, feed) = detached();
-        let item = QueueItemId(mint_key().0);
-        feed.queued(slice::from_ref(&item));
-        if handed {
-            feed.queued(&[]);
-        }
-
+        feed.queued(&[QueueItemId(mint_key().0)]);
         let commands = tx.shared.entries().cancel_through(RUN_ID);
-
-        let stopped = handed.then_some(Command::Cancel {
-            target: CancelTarget::Item { item },
-        });
-        assert_eq!(commands, Vec::from_iter(stopped));
+        assert!(commands.is_empty(), "{commands:?}");
     }
 
     /// The host queues a prompt until its message is told. So a queue told early in a run
@@ -1749,7 +1575,6 @@ mod tests {
         let posted = tx.items();
         if handed {
             feed.queued(&posted);
-            feed.queued(&[]);
         }
 
         tx.close();
@@ -1765,38 +1590,69 @@ mod tests {
         assert_eq!(left(&tx), [FIRST], "{NOT_KEPT_ONCE}");
     }
 
+    fn texts(sent: Vec<(CommandKey, Command)>) -> Vec<String> {
+        let texts = sent.into_iter().map(|(_, command)| match command {
+            Command::Prompt { input } => input.text,
+            other => panic!("{other:?}"),
+        });
+        texts.collect()
+    }
+
     /// The host restarts with one prompt in a run and one behind it, and the tab types a
-    /// third. The answer of before must not pass for the one of the new host.
+    /// third.
     #[test_case(false, &[FIRST, SECOND, THIRD] ; "nothing_reached_the_file")]
     #[test_case(true, &[SECOND, THIRD] ; "the_file_has_the_first")]
     fn what_a_restart_lost_goes_out_again_in_order(is_stored: bool, again: &[&str]) {
         let (tab, feed) = detached();
         let first = tab.push(message(FIRST, RUN_ID, true)).unwrap();
         let second = tab.push(message(SECOND, RUN_ID + 1, false)).unwrap();
-        feed.queued(&[first.clone(), second.clone()]);
-        assert!(!feed.took_unheard(&first));
-        feed.queued(slice::from_ref(&second));
-        feed.run_started(
-            run(),
-            RunCause::Prompt {
-                items: vec![first.clone()],
-            },
-        );
+        feed.queued(&[first.clone(), second]);
+        started(&feed, &run(), &first);
         tab.push(message(THIRD, RUN_ID + 2, false));
 
-        feed.restarted(|item| is_stored && *item == first);
+        let over = feed.restarted(|item| is_stored && *item == first);
+        assert_eq!(over.contains(&first), is_stored);
         feed.queued(&[]);
-        let unlisted = feed.unlisted().into_iter();
-        let texts = unlisted.map(|(_, command)| match command {
-            Command::Prompt { input } => input.text,
-            other => panic!("{other:?}"),
-        });
-        assert_eq!(texts.collect::<Vec<_>>(), again);
+        assert_eq!(texts(feed.unlisted()), again);
+    }
 
-        feed.sent_again(&second);
-        assert!(!feed.took_unheard(&second), "{STALE_ANSWER}");
-        assert!(tab.text_messages().contains(&SECOND.to_owned()));
-        assert!(feed.took_unheard(&second));
+    /// The new host has only the last prompt. It takes them in order, so somebody dropped
+    /// the one ahead of it.
+    #[test]
+    fn what_a_restarted_host_passed_over_is_over() {
+        let (tab, feed) = detached();
+        let sent = [FIRST, SECOND, THIRD].map(|text| tab.push(message(text, RUN_ID, false)));
+        let [first, second, _] = sent.map(Option::unwrap);
+        feed.queued(&[first.clone(), second.clone()]);
+
+        assert_eq!(feed.restarted(|item| *item == second), [first, second]);
+        assert_eq!(texts(feed.unlisted()), [THIRD]);
+    }
+
+    /// The host before the restart answers late. Taken for the new one's, that would say
+    /// that the prompt is over.
+    #[test]
+    fn only_the_answer_to_the_last_post_counts() {
+        let (tab, feed) = detached();
+        let item = tab.push(message(FIRST, RUN_ID, false)).unwrap();
+        feed.restarted(|_| false);
+        feed.sent_again(&item);
+
+        assert!(!feed.take_answer(&item), "{STALE_ANSWER}");
+        assert!(feed.drop_unnamed().is_empty(), "{STALE_ANSWER}");
+        assert_eq!(tab.text_messages(), [FIRST]);
+        assert!(feed.take_answer(&item));
+    }
+
+    /// The tab was behind as the prompt dropped, and only that the host names it nowhere
+    /// says so. One it has yet to answer may still be on its way.
+    #[test]
+    fn what_the_host_took_and_names_nowhere_is_over() {
+        let (tab, feed) = detached();
+        let taken = tab.push(message(FIRST, RUN_ID, false)).unwrap();
+        tab.push(message(SECOND, RUN_ID, false));
+        answered(&feed, &taken);
+        assert_eq!(tab.text_messages(), [SECOND]);
     }
 
     /// A host out of reach, where all that is posted waits.
@@ -1871,7 +1727,6 @@ mod tests {
         let (tab, feed) = detached();
         let item = tab.push(message(FIRST, RUN_ID, true)).unwrap();
         feed.queued(slice::from_ref(&item));
-        feed.queued(&[]);
         started(&feed, &run(), &item);
         act(&tab, &feed, &item);
         feed.restarted(|_| false);
@@ -1914,7 +1769,6 @@ mod tests {
         let item = tab.push(message(FIRST, RUN_ID, false)).unwrap();
         feed.queued(slice::from_ref(&item));
         act(&tab, &feed, &item);
-        feed.queued(&[]);
         let run = run();
         for hear in heard {
             hear(&feed, &run, &item);

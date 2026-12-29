@@ -187,7 +187,6 @@ impl App {
                             self.hold_back_prompts(cause.items());
                         }
                         self.queue.stop_awaiting(cause.items());
-                        self.queue.forget_lost(cause.items());
                         if !cut {
                             self.run_began();
                             if run.is_none() {
@@ -764,40 +763,26 @@ impl App {
             }
         }
         let running = self.open_run().map(|record| record.cause.items().to_vec());
+        let is_open = running.is_some();
         let running = running.unwrap_or_default();
         self.hand_over(&running);
-        if let Some(record) = self.view.root.runs.last()
-            && self.view.root.runs.len() > before.root.runs.len()
-        {
-            self.queue.forget_lost(record.cause.items());
-        }
-        let transcript = &self.view.root.transcript;
+        let root = &self.view.root;
+        let is_told = |item: &QueueItemId| root.transcript.iter().any(|told| told.id.0 == item.0);
         // A host that restarted has the prompts of before, but none of their runs.
-        let runs = &self.view.root.runs;
-        self.queue.forget_where(|item| {
-            transcript.iter().any(|told| told.id.0 == item.0)
-                && !runs.iter().any(|it| it.cause.items().contains(item))
-        });
-        let mut is_open = false;
-        for record in &self.view.root.runs {
-            is_open = record.ended.is_none();
-            if !is_open {
-                self.queue.settled(record.cause.items());
-                continue;
-            }
-            self.queue.expect_commits(record.cause.items());
-            for item in record.cause.items() {
-                // Drawn below, with all the rest.
-                if transcript.iter().any(|told| told.id.0 == item.0) {
-                    self.queue.is_told(item);
-                } else if self.queue.is_unheard(item) {
-                    break;
-                } else {
-                    let _ = self.queue.draw(item);
-                }
+        let ran = |item: &QueueItemId| root.runs.iter().any(|it| it.cause.items().contains(item));
+        self.queue
+            .resync(&running, |item| is_told(item) || ran(item));
+        self.queue.expect_commits(&running);
+        for item in &running {
+            // Drawn below, with all the rest.
+            if is_told(item) {
+                self.queue.is_told(item);
+            } else if self.queue.is_unheard(item) {
+                break;
+            } else {
+                let _ = self.queue.draw(item);
             }
         }
-        self.queue.lose_unnamed(&running, &self.view.queue);
         self.show_spend();
         let context = self.view.context.as_ref();
         let size = context.and_then(|context| context.size);

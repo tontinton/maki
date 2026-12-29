@@ -204,8 +204,8 @@ impl World {
             moved |= self.script.end(None) || end_work(0);
             rested = if moved { 0 } else { rested + 1 };
             if rested > 1 && self.resynced && !mem::replace(&mut wound_up, true) {
-                // What dropped while the tab was behind is let go of as the
-                // next run starts. That run would fill a session a gap emptied.
+                self.check_let_go()?;
+                // The run of the next prompt would fill a session a gap emptied.
                 let view = self.phone.fold().await;
                 self.check_emptied(&view).await?;
                 self.type_prompt();
@@ -217,6 +217,20 @@ impl World {
             }
         }
         Err(NEVER_RESTS.into())
+    }
+
+    /// Whatever the tab missed, no prompt it sent is left once nothing moves.
+    fn check_let_go(&self) -> Checked {
+        let left = self.tab.session().queue.tracked();
+        check!(left.is_empty(), "{STILL_TRACKED} {left:?}");
+        let in_flight = self.tab.app.queue.in_flight();
+        let in_flight: Vec<_> = in_flight.map(|(item, ..)| item).collect();
+        check!(
+            in_flight.is_empty(),
+            "{STILL_IN_FLIGHT}: {}",
+            self.named(in_flight)
+        );
+        Ok(())
     }
 
     /// What must hold once nothing is left to do.
@@ -265,21 +279,9 @@ impl World {
         let is_held_up = self.tab.holds_plugins_up(Instant::now()) || self.goad == Goad::Sent;
         check!(!is_held_up, "{HELD_UP}");
         let app = &self.tab.app;
-        let left: Vec<_> = self
-            .tab
-            .session()
-            .queue
-            .tracked()
-            .into_iter()
-            .chain(app.tracked())
-            .collect();
+        let left = app.tracked();
         check!(left.is_empty(), "{STILL_TRACKED} {left:?}");
-        let in_flight: Vec<_> = app.queue.in_flight().map(|(item, ..)| item).collect();
-        check!(
-            in_flight.is_empty(),
-            "{STILL_IN_FLIGHT}: {}",
-            self.named(in_flight)
-        );
+        self.check_let_go()?;
         self.check_runs(&view)?;
         self.check_words(&view)?;
         self.check_prompts(&view)?;

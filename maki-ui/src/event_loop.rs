@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::{Future, pending, ready};
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -721,7 +722,7 @@ pub(crate) fn follow_host(
         }
         HostUpdate::CutElsewhere => app.redraw(),
         HostUpdate::ItemGone { item, note } => {
-            app.queue.lose(&item);
+            app.queue.settled(slice::from_ref(&item));
             app.settle_status();
             if let Some(note) = note {
                 app.flash(note);

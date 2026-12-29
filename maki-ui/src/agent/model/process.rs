@@ -177,7 +177,6 @@ impl World {
         self.stale.extend(self.script.words());
         self.stale.extend(shown);
         self.waiting.clear();
-        self.handed.clear();
         self.committed.clear();
         self.said.clear();
         self.undrained = false;

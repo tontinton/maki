@@ -142,9 +142,8 @@ pub(crate) enum HostUpdate {
     /// A catch-up the host rebuilt from its fold announced these asks, the
     /// only ones still pending.
     AsksStanding { asks: Vec<AskId> },
-    /// No run will take the item: the host refused it, or it dropped while the
-    /// tab was behind. `note` says so when the user still waited on it, unless
-    /// a run may yet take it.
+    /// No run will take the item: the host refused it, or it ended while the tab was
+    /// behind. `note` says so when the user still waited on it and the host said why.
     ItemGone {
         item: QueueItemId,
         note: Option<String>,
@@ -301,8 +300,9 @@ pub(super) struct TabHost {
     acks: FuturesUnordered<BoxFuture<'static, (Asked, Acked)>>,
     /// The answers ahead of the events that tell what they mean.
     early: Vec<(Asked, Acked)>,
-    /// What the host took, of which all events are read once nothing else is left to read.
-    taken: Vec<QueueItemId>,
+    /// The host took a prompt. All it told of that is read once nothing else is left to
+    /// read, and a prompt it names nowhere by then is over.
+    took_some: bool,
     updates: UnboundedSender<HostUpdate>,
     /// This tab's subscriptions, which name what it caused. A stream lost for
     /// longer than the host's grace comes back under a new one, and what the
@@ -350,7 +350,7 @@ impl TabHost {
             posted,
             acks: FuturesUnordered::new(),
             early: Vec::new(),
-            taken: Vec::new(),
+            took_some: false,
             updates,
             own: Vec::new(),
             config: None,
@@ -447,10 +447,7 @@ impl TabHost {
                         self.answered(asked, acked);
                     }
                 }
-                () = ready(()), if is_current && !self.taken.is_empty() => {
-                    let taken = mem::take(&mut self.taken);
-                    self.check_taken(taken);
-                }
+                () = ready(()), if is_current && self.took_some => self.check_taken(),
                 () = self.bodies.due() => self.tell_bodies(),
                 Some(posted) = self.posted.recv() => self.await_ack(posted),
                 Some((asked, acked)) = self.acks.next(), if !self.acks.is_empty() => {
@@ -540,16 +537,20 @@ impl TabHost {
     }
 
     fn answered(&mut self, asked: Asked, acked: Acked) {
-        match (asked, acked) {
-            (Asked::Item(item), Ok(_)) => self.taken.push(item),
-            (Asked::Item(item), Err(error)) => {
-                if self.queue.take_answer(&item) {
-                    self.refused(Asked::Item(item), &error);
-                }
-            }
-            (asked, Ok(_)) => self.accepted(asked),
-            (asked, Err(error)) => self.refused(asked, &error),
+        if let Asked::Item(item) = &asked
+            && !self.queue.take_answer(item)
+        {
+            return;
         }
+        match acked {
+            Ok(_) => self.accepted(asked),
+            Err(error) => self.refused(asked, &error),
+        }
+    }
+
+    fn took(&mut self, item: &QueueItemId) {
+        self.queue.took(item);
+        self.took_some = true;
     }
 
     /// The stream goes on as subscription `id`, from `catch_up` on.
@@ -660,10 +661,10 @@ impl TabHost {
         }
         let transcript = &view.root.transcript;
         let is_told = |item: &QueueItemId| transcript.iter().any(|told| told.id.0 == item.0);
-        let mut gone = self.queue.passed_over(is_told);
-        if catch_up.restarted {
-            self.queue.restarted(is_told);
-        }
+        let mut gone = match catch_up.restarted {
+            true => self.queue.restarted(is_told),
+            false => Vec::new(),
+        };
         let queued: Vec<_> = view.queue.iter().map(|queued| queued.id.clone()).collect();
         self.queue.queued(&queued);
         let summary = self.summary.clone();
@@ -763,10 +764,9 @@ impl TabHost {
         }
     }
 
-    /// What the host took, and whose events are read by now.
-    fn check_taken(&mut self, mut items: Vec<QueueItemId>) {
-        items.retain(|item| self.queue.took_unheard(item));
-        self.tell_gone(items);
+    fn check_taken(&mut self) {
+        self.took_some = false;
+        self.tell_gone(self.queue.drop_unnamed());
     }
 
     fn tell_gone(&self, items: Vec<QueueItemId>) {
@@ -929,6 +929,7 @@ impl TabHost {
     /// it did not show still moves what the tab shows.
     fn accepted(&mut self, asked: Asked) {
         match asked {
+            Asked::Item(item) => self.took(&item),
             Asked::Change(key) if self.queue.settled(&key) => {
                 self.tell(HostUpdate::Config { note: None });
             }
@@ -943,11 +944,6 @@ impl TabHost {
         }
     }
 
-    /// Whether the user waits for `item` and nothing says that it got to the host.
-    fn is_unsent(&self, item: &QueueItemId) -> bool {
-        self.queue.is_unheard(item) && self.queue.waiting(item).is_some()
-    }
-
     /// The tab shows what it asked as done already, so a refusal undoes
     /// it: a queued item never runs, a side question ends unanswered, and a
     /// change gives way to the host's setting, with why.
@@ -960,10 +956,9 @@ impl TabHost {
         let update = match asked {
             // The host may have it all the same: it listed it, or the user took it back on
             // its way there. So a run of it that starts yet is the tab's.
-            Asked::Item(item) if is_lost && !self.is_unsent(&item) => {
-                self.taken.push(item.clone());
-                let is_wanted = self.queue.waiting(&item).is_some();
-                (!is_wanted).then_some(HostUpdate::ItemGone { item, note: None })
+            Asked::Item(item) if is_lost && !self.queue.is_unsent(&item) => {
+                self.took(&item);
+                None
             }
             Asked::Item(item) => {
                 let note = match error {
@@ -1209,9 +1204,9 @@ mod tests {
     use futures::stream;
     use maki_agent::{AgentInput, AgentMode, InputId, InputSource, SessionDefaults};
     use maki_protocol::{
-        Command, CommittedMessage, DoneReason, DropReason, EndReason, MessageId, ProjectAnswers,
-        PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, SpanStyle, StyledLine,
-        StyledSpan, ToolCallId,
+        Command, CommandAck, CommittedMessage, DoneReason, DropReason, EndReason, MessageId,
+        ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, SpanStyle,
+        StyledLine, StyledSpan, ToolCallId,
     };
     use maki_providers::Message;
     use maki_server::LocalWork;
@@ -1742,8 +1737,7 @@ mod tests {
     }
 
     /// The fold does not name the queued prompt. One the host had listed is
-    /// gone, one it never listed may be on its way until the host took it. If
-    /// it was about to start after all, it still shows, once.
+    /// gone, one it never listed may be on its way until the host took it.
     #[test_case(true ; "listed_before")]
     #[test_case(false ; "never_listed")]
     fn a_prompt_the_fold_does_not_name_is_waited_on_only_while_it_may_come(listed: bool) {
@@ -1763,14 +1757,59 @@ mod tests {
         };
         told.rebuild(vec![transcript, started(RUN, &first), ended(RUN)]);
         assert_eq!(told.app.is_working(), !listed);
-        told.host.check_taken(vec![second.clone()]);
+        let took = CommandAck::Queued {
+            item: second.clone(),
+        };
+        told.host.answered(Asked::Item(second), Ok(took));
+        told.host.check_taken();
         told.take();
         assert!(!told.app.is_working());
         assert_eq!(told.app.status, Status::Idle);
         assert_eq!(told.bubbles(), 1);
+    }
 
-        told.hear(HEAD + 1, started(NEXT_RUN, &second));
-        assert_eq!(told.app.status, Status::Streaming);
+    /// The host neither queues nor runs what it had, so nothing is left to wait for, also
+    /// ahead of the next run.
+    #[test]
+    fn a_prompt_a_rebuilt_catch_up_lacks_is_over() {
+        let mut told = Hosted::new();
+        told.hear(RESUMED_AT, queue_of(&told.sent.clone()));
+        told.rebuild(Vec::new());
+
+        let in_flight: Vec<_> = told.app.queue.in_flight().map(|(item, ..)| item).collect();
+        assert!(in_flight.is_empty(), "{in_flight:?}");
+        let tracked = told.queue.tracked();
+        assert!(tracked.is_empty(), "{tracked:?}");
+        assert!(!told.app.is_working());
+    }
+
+    /// The host restarts in the run of the first prompt, with another client's run ahead of
+    /// it by the time the tab is back. So the prompt waits again, below that run.
+    #[test]
+    fn a_prompt_a_restart_took_waits_again() {
+        let mut told = Hosted::new();
+        let [first, _] = <[_; 2]>::try_from(told.sent.clone()).unwrap();
+        told.hear(RESUMED_AT, queue_of(&told.sent.clone()));
+        told.hear(RESUMED_AT, started(RUN, &first));
+        assert_eq!(told.app.queue.panel_len(), 1);
+
+        let again = streamed(NEW_EPOCH, false, Vec::new());
+        let catch_up = CatchUp::after(&LogEpoch(EPOCH.into()), &again);
+        told.host.rebound(again.id, catch_up);
+        let elsewhere = QueueItemId(ELSEWHERE.into());
+        for event in [
+            queue_of(slice::from_ref(&elsewhere)),
+            started(NEXT_RUN, &elsewhere),
+            SessionEvent::ReplayComplete,
+        ] {
+            told.hear(HEAD, event);
+        }
+
+        assert_eq!(told.app.queue.panel_len(), 2);
+        assert_eq!(told.bubbles(), 1, "{DRAWN_ONCE}");
+        told.hear(HEAD, ended(NEXT_RUN));
+        told.hear(HEAD, queue_of(slice::from_ref(&first)));
+        told.hear(HEAD, started(RUN, &first));
         assert_eq!(told.bubbles(), 2, "{DRAWN_ONCE}");
     }
 

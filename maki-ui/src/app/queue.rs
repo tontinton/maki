@@ -20,7 +20,7 @@ use tracing::info;
 use super::{Action, App, Status};
 
 use crate::agent::DRAFT_GAP;
-use crate::agent::shared_queue::{Compaction, QueueItem, QueuedInput, Shown, TabQueue};
+use crate::agent::shared_queue::{Compaction, QueueItem, QueuedInput, TabQueue};
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
 
@@ -67,13 +67,12 @@ struct InFlight {
     /// Drawn as it was typed, or since a run took it.
     drawn: bool,
     /// What the tab sent, to send it again behind a rewind if it still waits in
-    /// the panel by then.
+    /// the panel by then. The tab's host may know of its run already, and has it no more.
+    /// `None` once the user took it back.
     resend: Option<QueueItem>,
-    /// Its run has yet to start, and the tab waits for that.
+    /// Its run has yet to start, and the tab waits for that. The user can take it back while
+    /// it is on its way to one, and then it is here and waits no more.
     awaited: bool,
-    /// A rebuilt catch-up named it nowhere. The next run to start either has it
-    /// or proves that it dropped.
-    lost: bool,
 }
 
 impl InFlight {
@@ -89,13 +88,12 @@ impl InFlight {
             drawn,
             resend: Some(queued.waiting()),
             awaited: true,
-            lost: false,
         }
     }
 
     /// Drawn as it was typed, before the tab heard of its run.
     fn is_drawn_ahead(&self) -> bool {
-        self.drawn && (self.awaited || self.lost) && self.sent_under.is_some()
+        self.drawn && self.awaited && self.sent_under.is_some()
     }
 }
 
@@ -139,11 +137,10 @@ impl MessageQueue {
         self.in_flight.extend(sent);
     }
 
-    /// A run is about to take `queued`. What the tab sent itself it knows
-    /// already, or let go of.
+    /// A run takes `queued`. What the tab sent itself it knows already, or let go of.
     pub(super) fn handed(&mut self, queued: &HostItem) {
         let shared = self.shared.as_ref();
-        if shared.is_some_and(|shared| shared.is_own(&queued.id, queued.by.as_ref())) {
+        if shared.is_some_and(|shared| shared.is_own(queued.by.as_ref())) {
             return;
         }
         let input = match &queued.work {
@@ -173,8 +170,7 @@ impl MessageQueue {
             bubble,
             drawn: false,
             resend: None,
-            awaited: true,
-            lost: false,
+            awaited: false,
         });
     }
 
@@ -223,44 +219,39 @@ impl MessageQueue {
             .filter_map(|sent| Some((&sent.item, sent.bubble.as_ref()?)))
     }
 
-    /// Their run started, or none is coming. They stay until the host said
-    /// which, so a run that takes one after all still finds its bubble.
-    pub(crate) fn stop_awaiting(&mut self, items: &[QueueItemId]) {
+    /// Their run started.
+    pub(super) fn stop_awaiting(&mut self, items: &[QueueItemId]) {
         for sent in &mut self.in_flight {
-            let is_done = items.contains(&sent.item);
-            sent.awaited &= !is_done;
-            sent.lost &= !is_done;
+            sent.awaited &= !items.contains(&sent.item);
         }
     }
 
-    /// The user took `items` out, so they never go out again. One a run took
-    /// first still shows.
-    fn give_up(&mut self, items: &[QueueItemId]) {
-        self.stop_awaiting(items);
+    /// The user took out what `is_meant` picks, so it never goes out again. One a run took
+    /// first still shows, so it stays until the host said how it ended.
+    fn give_up(&mut self, is_meant: impl Fn(&QueueItemId) -> bool) {
         for sent in &mut self.in_flight {
-            sent.resend.take_if(|_| items.contains(&sent.item));
+            if is_meant(&sent.item) {
+                sent.awaited = false;
+                sent.resend = None;
+            }
         }
     }
 
-    /// The tab hears no more of `item`, unless a run takes it after all.
-    pub(crate) fn lose(&mut self, item: &QueueItemId) {
-        for sent in self.in_flight.iter_mut().filter(|sent| sent.item == *item) {
-            sent.awaited = false;
-            sent.lost = true;
-        }
-    }
-
-    /// After a rebuilt catch-up, which has all the host lists or runs.
-    pub(super) fn lose_unnamed(&mut self, running: &[QueueItemId], queued: &[HostItem]) {
-        for sent in self.in_flight.iter_mut().filter(|sent| !sent.awaited) {
-            let is_queued = queued.iter().any(|queued| queued.id == sent.item);
-            sent.lost = !is_queued && !running.contains(&sent.item);
-        }
-    }
-
-    pub(super) fn forget_lost(&mut self, running: &[QueueItemId]) {
-        self.in_flight
-            .retain(|sent| !sent.lost || running.contains(&sent.item));
+    /// After a rebuilt catch-up, in which the open run has `running`. What another client
+    /// sent goes with its run. What the tab sent waits, also if it ran on a host that
+    /// restarted, until its own host says that it is gone.
+    pub(super) fn resync(
+        &mut self,
+        running: &[QueueItemId],
+        is_over: impl Fn(&QueueItemId) -> bool,
+    ) {
+        self.in_flight.retain_mut(|sent| {
+            if running.contains(&sent.item) {
+                return true;
+            }
+            sent.awaited = sent.resend.is_some();
+            sent.sent_under.is_some() && !is_over(&sent.item)
+        });
     }
 
     /// A run started with `items`. What another client queued can have gone to
@@ -303,11 +294,7 @@ impl MessageQueue {
     }
 
     pub(crate) fn settled(&mut self, items: &[QueueItemId]) {
-        self.forget_where(|item| items.contains(item));
-    }
-
-    pub(super) fn forget_where(&mut self, is_over: impl Fn(&QueueItemId) -> bool) {
-        self.in_flight.retain(|sent| !is_over(&sent.item));
+        self.in_flight.retain(|sent| !items.contains(&sent.item));
     }
 
     /// Whether something waits for its run. Work started then would take a newer
@@ -333,19 +320,10 @@ impl MessageQueue {
     /// the run on screen.
     pub(super) fn cancel(&mut self, open: Option<RunId>) {
         if let Some(shared) = &self.shared {
-            let sent = self.in_flight.iter();
-            // One the host lost may run after all, but the user no longer waits
-            // for it.
-            let others = sent.filter(|sent| sent.awaited && sent.sent_under.is_none());
-            shared.shows(Shown {
-                run: open,
-                handed: others.map(|sent| sent.item.clone()).collect(),
-            });
+            shared.shows(open);
         }
         self.leave(u64::MAX);
-        for sent in &mut self.in_flight {
-            sent.awaited = false;
-        }
+        self.give_up(|_| true);
     }
 
     /// The agent's own events name no item of a run, so what is on screen is
@@ -392,15 +370,14 @@ impl MessageQueue {
         if let Some(ref shared) = self.shared
             && let Some(item) = shared.remove(index)
         {
-            self.give_up(&[item]);
+            self.give_up(|sent| *sent == item);
             self.clamp_focus();
         }
     }
 
     /// See [`TabQueue::recover`].
     pub(super) fn recover(&mut self) -> Vec<Waiting> {
-        let all: Vec<_> = self.in_flight.iter().map(|it| it.item.clone()).collect();
-        self.give_up(&all);
+        self.give_up(|_| true);
         self.focus = None;
         let shared = self.shared.as_ref();
         shared.map(TabQueue::recover).unwrap_or_default()
@@ -415,8 +392,8 @@ impl MessageQueue {
 
     pub(crate) fn clear(&mut self) {
         let cleared = |shared: &TabQueue| shared.clear_through(u64::MAX);
-        let removed = self.shared.as_ref().map(cleared);
-        self.give_up(&removed.unwrap_or_default());
+        let removed = self.shared.as_ref().map(cleared).unwrap_or_default();
+        self.give_up(|sent| removed.contains(sent));
         self.focus = None;
     }
 
@@ -426,7 +403,7 @@ impl MessageQueue {
         let Some(shared) = &self.shared else {
             return Vec::new();
         };
-        let waits = |sent: &&mut InFlight| !sent.drawn && (sent.awaited || sent.lost);
+        let waits = |sent: &&mut InFlight| !sent.drawn && sent.awaited;
         self.in_flight
             .iter_mut()
             .filter(waits)
