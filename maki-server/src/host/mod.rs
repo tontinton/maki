@@ -38,7 +38,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use futures::future::join;
-use maki_agent::headless::{Connector, SessionSetup, batch_key};
+use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{
@@ -47,11 +47,11 @@ use maki_agent::{
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, BackgroundMode, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor,
-    CursorSide, EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState,
-    McpServerConfig, Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint,
-    SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
+    ApiError, BackgroundMode, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
+    EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mode,
+    OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{Message, RequestOptions, ThinkingConfig};
@@ -80,7 +80,7 @@ use crate::lua::LuaHost;
 use crate::persist::{
     Asked, Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
 };
-use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
+use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
 use crate::services::models::ModelCatalog;
 use crate::services::quota::Quotas;
@@ -214,8 +214,7 @@ pub struct LocalSession {
     /// A rebind keeps it, unless its grace ran out.
     subscription: Mutex<SubscriptionId>,
     requests: UnboundedSender<Request>,
-    /// The session's, so a prompt posted mid-run joins the run's next turn
-    /// before the host hears of it.
+    /// The session's, for [`Self::withdraw`].
     steering: Arc<Steering>,
     /// Checks a model switch as it is posted, so the switch keeps its place
     /// among the commands.
@@ -259,8 +258,7 @@ impl LocalSession {
 
     /// Reaches the session before this returns, so commands apply in the
     /// order posted, like [`SessionApi::send`] in the order sent, and the
-    /// ack follows. A prompt the run in flight joins is the run's to take
-    /// from here on, at its next turn boundary.
+    /// ack follows.
     pub fn post(
         &self,
         key: CommandKey,
@@ -318,45 +316,16 @@ impl LocalSession {
         };
         let path = self.plans.look_up_own(&command);
         let by = self.subscription().clone();
-        let item = QueueItemId(key.0.clone());
-        // A rewind and a cancel too, or a prompt posted behind one could join the
-        // run it cuts, and go with that run.
-        let holds_order = matches!(
-            command,
-            Command::Prompt { .. }
-                | Command::Steer { .. }
-                | Command::Compact { .. }
-                | Command::Rewind { .. }
-                | Command::Cancel {
-                    target: CancelTarget::Run { .. }
-                        | CancelTarget::Item { .. }
-                        | CancelTarget::All
-                }
-        );
-        let prompt = match (&command, local.as_ref().map(|local| &local.input)) {
-            (Command::Prompt { .. }, Some(LocalInput::Prompt { input, .. })) => {
-                batch_key(input).map(|key| ((Some(by.clone()), key), input.clone()))
-            }
-            _ => None,
-        };
-        let request = |posted| Request::Command {
-            by,
-            key,
-            command,
-            model,
-            path,
-            local: local.map(Box::new),
-            posted,
-            reply,
-        };
-        let sent = if refused.is_some() {
-            false
-        } else if holds_order {
-            self.steering
-                .post(item, prompt, |posted| send(request(posted)))
-        } else {
-            send(request(Posted::Aside))
-        };
+        let sent = refused.is_none()
+            && send(Request::Command {
+                by,
+                key,
+                command,
+                model,
+                path,
+                local: local.map(Box::new),
+                reply,
+            });
         let session = self.info.id.clone();
         async move {
             if let Some(refused) = refused {
@@ -633,7 +602,6 @@ enum Request {
         path: Option<Found>,
         /// What an in-process frontend built for the item it queues.
         local: Option<Box<LocalWork>>,
-        posted: Posted,
         reply: oneshot::Sender<Result<CommandAck, ApiError>>,
     },
     /// Commands the session takes in one step, see [`LocalSession::post_all`].
@@ -1286,7 +1254,6 @@ impl SessionApi for LocalHost {
             model,
             path,
             local: None,
-            posted: Posted::Aside,
             reply,
         })?;
         // An ack can wait for a plugin or a disk, and a cancel sent after it must not.
@@ -1780,15 +1747,15 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::tools::ToolRegistry;
-    use maki_agent::{Cutter, InputSource, InterruptSource, TaskEnd, ToolOutput};
+    use maki_agent::{Cutter, TaskEnd, ToolOutput};
     use maki_config::{ModelDefaults, install_model_settings};
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters,
-        ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
-        Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
-        ToolStatus,
+        Ask, AskAnswer, AskId, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind,
+        DraftWriters, ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile,
+        PromptInput, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall,
+        ToolCallId, ToolStatus,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -2014,7 +1981,6 @@ maki.api.register_tool({
     /// The failed run's and the answered one's.
     const PROMPTS_SENT: usize = 2;
     const SAVED_AS_IT_GOES: &str = "a crash must not take a whole run";
-    const JOINED_THE_CUT: &str = "a prompt posted behind a rewind joined the run it cuts";
 
     fn host(provider: ScriptedProvider, state: &TempDir, settings: HostSettings) -> LocalHost {
         local_host(
@@ -2022,49 +1988,6 @@ maki.api.register_tool({
             StateDir::from_path(state.path().to_path_buf()),
             settings,
         )
-    }
-
-    /// The run reaches its next turn before the host read either post.
-    #[test]
-    fn a_prompt_posted_behind_a_rewind_never_joins_the_run_it_cuts() {
-        let steering = Arc::<Steering>::default();
-        let (requests, _unread) = unbounded_channel();
-        let by = SubscriptionId(CLIENT.into());
-        let session = LocalSession {
-            info: SessionInfo {
-                id: SessionId(CLIENT.into()),
-                cwd: PathBuf::new(),
-                history_cwd: None,
-                host: HostInfo::default(),
-            },
-            subscriber: interactive(),
-            subscription: Mutex::new(by.clone()),
-            requests,
-            steering: Arc::clone(&steering),
-            model_policy: Arc::default(),
-            plans: Plans::new(StateDir::from_path(PathBuf::new()), None),
-        };
-        let input = AgentInput::from_defaults(
-            FIRST.into(),
-            AgentMode::Build,
-            Vec::new(),
-            SessionDefaults::default(),
-            InputSource::Tui,
-        );
-        steering.offer(Vec::new(), batch_key(&input).map(|key| (Some(by), key)));
-
-        let to = at(PROMPTED, CursorSide::Before).unwrap();
-        drop(session.post(CommandKey(FIRST.into()), Command::Rewind { to }, None));
-        let local = LocalWork {
-            run: 1,
-            input: LocalInput::Prompt {
-                input,
-                shown: false,
-            },
-        };
-        drop(session.post(CommandKey(SECOND.into()), prompt(), Some(local)));
-
-        assert!(steering.poll().is_none(), "{JOINED_THE_CUT}");
     }
 
     fn scripted_host(script: Vec<Turn>, state: &TempDir) -> LocalHost {
@@ -2380,7 +2303,6 @@ maki.api.register_tool({
                     model: None,
                     path,
                     local: None,
-                    posted: Posted::Aside,
                     reply,
                 })
             };

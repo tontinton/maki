@@ -44,7 +44,7 @@ use crate::components::{Action, key, test_model};
 use crate::storage_writer::StorageWriter;
 use crate::{AppSession, OpenSession};
 
-use super::test_deps;
+use super::{test_deps, until_host_read};
 
 /// Only a hang reaches it. A Mac of the CI that runs the hunts beside this has taken over 30 s
 /// for what takes one.
@@ -467,10 +467,11 @@ impl World {
         self.push(run_id, tui_input(text), true);
     }
 
-    /// A message typed while the agent was busy. The tab draws it only once
-    /// the agent takes it.
+    /// A message typed while the agent was busy, which the host has by the
+    /// time this returns. The tab draws it only once the agent takes it.
     pub(super) fn queue_typed(&self, run_id: u64, text: &str) {
         self.push(run_id, tui_input(text), false);
+        until_host_read(&self.handles);
     }
 
     /// What the event loop does for an idle tab whose mailbox holds a wake.

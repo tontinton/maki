@@ -21,6 +21,7 @@
 //! - No prompt, word of a reply or call shows twice, and none is of a session
 //!   before.
 //! - A run the user cut shows nothing more, unless the chat is drawn anew.
+//! - A prompt that joins a run was in the queue until then, so its host let it in.
 //! - The tab hears the queue drained with no run open and nothing queued, but
 //!   for what the user let go of. It hears so once per end of a run, unless it
 //!   took a fold, which tells no single end.
@@ -679,8 +680,10 @@ fn a_prompt_a_plugin_dropped_stays_gone(steps: &[Step]) {
 /// A plugin still thinks the prompt over as the session ends, so it never ran.
 #[test_case(&[Ponders, Type, RunAll, New, RunAll, Load(0)] ; "the_first_one")]
 #[test_case(&[Type, Rest, Say, Ponders, Type, Finish, RunAll, New, RunAll, Load(0)] ; "one_steered_in")]
-#[test_case(&[Type, Rest, Behind, Say, RunAll, Ponders, Type, Finish, RunAll, PhoneDraft, RunAll, New, RunAll, Load(0)] ; "one_the_run_had_before_its_host")]
-#[test_case(&[Type, Rest, Behind, Say, RunAll, Ponders, Type, Finish, RunAll, Reload] ; "one_as_the_process_ends")]
+#[test_case(&[Type, Rest, Behind, Say, RunAll, Ponders, Type, Finish, RunAll, PhoneDraft, RunAll, New, RunAll, Load(0)] ; "one_sent_as_its_host_was_behind")]
+#[test_case(&[Type, Rest, Say, Ponders, Type, RunAll, Behind, Say, RunAll, Finish, RunAll, PhoneDraft, RunAll, New, RunAll, Load(0)] ; "one_a_run_took_as_its_host_was_behind")]
+#[test_case(&[Type, Rest, Behind, Say, RunAll, Ponders, Type, Finish, RunAll, Reload] ; "one_sent_as_the_process_ends")]
+#[test_case(&[Type, Rest, Say, Ponders, Type, RunAll, Behind, Say, RunAll, Finish, RunAll, Reload] ; "one_a_run_took_as_the_process_ends")]
 fn a_prompt_a_plugin_thinks_over_waits(steps: &[Step]) {
     for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
         replay(feed, steps);

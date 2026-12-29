@@ -21,8 +21,8 @@ use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
     PlanFile, PromptInput, QueueItemId, ResumePoint, RunCause, RunId, RunRecord, Seq, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId,
+    SessionApi, SessionEvent, SessionId, SessionView, SteerKind as Joined, SubscribeRequest,
+    Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::persist::rules_to_stored;
@@ -78,6 +78,7 @@ const PHONE_CUT_OFF: &str = "the host takes no second client";
 const NOT_JUST_TYPED: &str = "the phone sends the prompt it just typed";
 const DRAINED_WITH_PROMPTS: &str = "the tab heard the queue drained with prompts in it";
 const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
+const JOINED_UNQUEUED: &str = "a prompt joined a run without having been in the queue";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
 const GOADED_LATE: &str = "a plugin asks for a run, and the tab is behind the turn end it heard";
 const NOT_STARTED: &str = "nothing is at work, and the prompt of a plugin starts no run";
@@ -1059,6 +1060,11 @@ impl World {
             HostUpdate::Session(told) if told.event.origin.is_none() => match &told.event.event {
                 SessionEvent::RunEnded { .. } => self.undrained = true,
                 SessionEvent::ItemDropped { item, .. } => dropped = Some(item.clone()),
+                SessionEvent::Steered {
+                    kind: Joined::Interrupted,
+                    item: Some(item),
+                    ..
+                } if !listed.contains(item) => self.fail(JOINED_UNQUEUED.into()),
                 _ => {}
             },
             HostUpdate::Resync(resync) if !resync.attached => {

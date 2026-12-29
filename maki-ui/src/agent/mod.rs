@@ -452,9 +452,9 @@ mod tests {
     };
     use maki_lua::{MoveOutcome, UiAction};
     use maki_protocol::{
-        Ask, CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
-        PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
-        SubscribeRequest, SubscriptionId, ToolCallId,
+        Ask, CancelTarget, Command, Cursor, CursorSide, Image, ListFilter, MessageId,
+        Mode as SessionMode, PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent,
+        SessionId, SessionView, SubscribeRequest, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
@@ -1000,6 +1000,17 @@ maki.api.register_tool({
             run_id,
             displayed: true,
         }));
+    }
+
+    /// The host read all that was sent to it so far. Only then can the run in flight take
+    /// a prompt typed behind it. The summary it asks for waits its turn in the same channel.
+    fn until_host_read(handles: &TabSession) {
+        let live = ListFilter {
+            live_only: true,
+            ..ListFilter::default()
+        };
+        let listed = runtime().block_on(handles.deps.host.api().list(live));
+        assert!(!listed.expect(HOST_SILENT).is_empty(), "{HOST_SILENT}");
     }
 
     /// The failed turn's `Error` is what says the run is over. Queue the next
@@ -1556,6 +1567,7 @@ maki.api.register_tool({
         for app in [&mut hosted, &mut shimmed] {
             submit(app, SECOND_PROMPT, vec![picture()]);
         }
+        until_host_read(&world.handles);
         release.send(()).expect(GATE_CLOSED);
         // The call, then its subagent, which only asks once the call can move.
         for _ in 0..2 {
@@ -1765,6 +1777,7 @@ maki.api.register_tool({
         let _ = world.next_request();
 
         send(&world, &mut app);
+        until_host_read(&world.handles);
         release.send(()).expect(GATE_CLOSED);
         let runs = if joins { 1 } else { 2 };
         let said = said_until(&mut world.handles, is_nth_end(runs));
@@ -2100,6 +2113,7 @@ maki.api.register_tool({
             queued_mode(update, RESTORED_TEXT).is_some()
         });
         let _ = take(&mut app, &world.handles, said, Order::HostFirst);
+        until_host_read(&world.handles);
         release.send(()).expect(GATE_CLOSED);
         let said = said_until(&mut world.handles, is_drained(app.queue_run()));
         let notifications = take(&mut app, &world.handles, said, Order::HostFirst);

@@ -524,6 +524,11 @@ later run, which the agent's input-id watermark does today.
   of that item. A client that attaches later then no longer sees that a result started
   the run, but one that waits for the prompt hears its end. Until an item lands the fold
   still lists it. One the agent took but never landed (its run was cut first) stays queued.
+- Nobody but the host lets a prompt into a run, not even a frontend in its own process. The
+  order of its commands is then all that counts, so a prompt behind a rewind or a cancel
+  cannot join the run they cut. A prompt sent in the last moment before a turn boundary, which
+  the host has yet to read, joins at the next boundary. If that was the last one, the prompt
+  gets a run of its own.
 - Only a `CancelTarget::Item` of a taken item cuts the run, as it cuts the run of any
   item that run holds. `QueueRemove` never cuts a run. From the take on it is
   refused with `ItemNotQueued`, since the run reads the item unless something else cuts

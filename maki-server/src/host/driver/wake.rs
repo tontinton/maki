@@ -10,7 +10,6 @@ use maki_protocol::{Ask, Attendance, QueueItemId, RunCause, SessionEvent};
 
 use super::{Dispatch, Driver, Joining};
 use crate::host::{agent_mode, mint};
-use crate::runtime::JoinKey;
 
 impl Driver {
     /// Where a wake may come from now. `None` while the session starts no run by
@@ -57,7 +56,7 @@ impl Driver {
     /// nothing.
     pub(super) fn start_wake(&mut self) {
         let workflow = self.defaults.workflow;
-        let compaction = self.hand_from_mailbox(None, |mailbox| {
+        let compaction = self.hand_from_mailbox(|mailbox| {
             let trigger = CompactTrigger::Requested(mailbox.take_compact()?);
             Some(SessionInput::Compaction { trigger, workflow })
         });
@@ -81,12 +80,8 @@ impl Driver {
         let input =
             AgentInput::from_defaults(String::new(), mode, Vec::new(), self.defaults, source);
         let key = batch_key(&input).map(|key| (user, key));
-        // A result of a `!` waits for a prompt, so no prompt may join the run
-        // before the host heard of it and gave it that.
-        let joins = key.clone().filter(|_| !self.shells.has_untold());
-        let woken = self.hand_from_mailbox(joins, |mailbox| {
-            mailbox.claim_wake().then(|| SessionInput::Woken(input))
-        });
+        let woken = self
+            .hand_from_mailbox(|mailbox| mailbox.claim_wake().then(|| SessionInput::Woken(input)));
         if let Some(input) = woken {
             self.started_alone(input, RunCause::Wake, Joining::Open(key));
         }
@@ -112,7 +107,6 @@ impl Driver {
     /// `None` when `take` finds nothing or the session takes nothing any more.
     fn hand_from_mailbox(
         &self,
-        joins: Option<JoinKey>,
         take: impl FnOnce(&SessionMailbox) -> Option<SessionInput>,
     ) -> Option<InputId> {
         let runtime = self.runtime()?;
@@ -121,7 +115,7 @@ impl Driver {
                 .send(take(runtime.mailbox()).ok_or(())?)
                 .map_err(drop)
         };
-        self.steering.hand_over(Vec::new(), joins, send)?.ok()
+        self.steering.hand_over(Vec::new(), send)?.ok()
     }
 
     fn started_alone(&mut self, input: InputId, cause: RunCause, joining: Joining) {

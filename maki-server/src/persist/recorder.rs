@@ -780,15 +780,6 @@ impl Recorder {
         });
     }
 
-    /// The same for a prompt the run took before the host heard of it.
-    pub fn hand_over_unheard(&self, item: QueueItemId, text: &str) {
-        self.with(|record| {
-            if record.keep == Keep::Tab {
-                record.handed.push((item, text.to_owned()));
-            }
-        });
-    }
-
     /// The session is ending and takes `item` no more. The frontend that sent it may be
     /// gone, and then nobody but the file has it.
     pub fn refuse(&self, item: &QueueItem) {

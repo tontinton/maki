@@ -98,7 +98,7 @@ use self::Step::{
     Turns, UnblockDisk, Wait,
 };
 use super::{
-    HostParams, Launch, LocalHost, Posted, Request, SessionFactory, SetupRequest, mint, request,
+    HostParams, Launch, LocalHost, Request, SessionFactory, SetupRequest, mint, request,
     session_ref,
 };
 use crate::persist::{GAP, Keep, Recorder, Taken};
@@ -964,7 +964,6 @@ impl World {
             model,
             path,
             local: None,
-            posted: Posted::Aside,
             reply,
         });
         let ack = sent.await.ok()?.ok();

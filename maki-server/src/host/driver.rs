@@ -67,7 +67,7 @@ use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
 use crate::persist::{Recorder, StorageWriter};
 use crate::projection::{self, Child, Input, Projected, Projection};
-use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
+use crate::runtime::{JoinKey, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
 use crate::services::quota::{Asked, Quotas};
@@ -335,8 +335,8 @@ pub(super) struct Driver {
     /// run started carries for good. So an ask of work that outlived its run
     /// still finds whose work it is.
     root_runs: HashMap<u64, RunId>,
-    /// The prompts the open run has yet to draw. It draws its own before it takes any
-    /// other, and by then it may have taken one the host has yet to hear of.
+    /// The prompts the open run has yet to draw. It draws its own before any it takes, and
+    /// may have taken one by the time the host hears of its own.
     unshown: usize,
     /// Whose prompts each root run read on its way, `None` for one that came
     /// from no client.
@@ -399,13 +399,6 @@ struct Unraised {
     id: AskId,
     origin: Option<Origin>,
     ask: Ask,
-}
-
-/// What an in-process frontend's post brings beside its command.
-struct Queuing {
-    local: Option<Box<LocalWork>>,
-    /// The run in flight took the item before the host heard of it.
-    held: bool,
 }
 
 /// What a command names, resolved by the host before the command got here.
@@ -971,15 +964,12 @@ impl Driver {
 
     /// The run landed the oldest item it took, so the item joins it.
     fn steered(&mut self, text: &str) {
-        let Some((item, posted_by)) = self.steering.landed() else {
+        let Some(item) = self.steering.landed() else {
             return;
         };
         let queued = self.log.view.queue.iter().find(|queued| queued.id == item);
-        let by = queued.and_then(|queued| queued.by.clone()).or(posted_by);
-        match queued {
-            Some(queued) => self.recorder.hand_over([queued]),
-            None => self.recorder.hand_over_unheard(item.clone(), text),
-        }
+        let by = queued.and_then(|queued| queued.by.clone());
+        self.recorder.hand_over(queued);
         if let Some(run) = self.open_root_run().map(|record| record.run.clone()) {
             self.steered_by.entry(run).or_default().insert(by.clone());
         }
@@ -997,15 +987,14 @@ impl Driver {
     /// commands. The run takes nothing while that is worked out, or it could read
     /// a result twice.
     fn offer_steering(&mut self) {
-        let has_results = self.shells.has_untold();
-        if has_results {
+        if self.shells.has_untold() {
             self.steering.withdraw();
         }
-        let (mut offer, joins) = self.steering_offer(&self.log.view.queue);
+        let mut offer = self.steering_offer(&self.log.view.queue);
         if let Some(first) = offer.first_mut() {
             self.give_results(first);
         }
-        self.steering.offer(offer, joins.filter(|_| !has_results));
+        self.steering.offer(offer);
     }
 
     fn give_results(&mut self, prompt: &mut (QueueItemId, AgentInput)) {
@@ -1014,24 +1003,12 @@ impl Driver {
         self.shells.go_with(prompt, &held);
     }
 
-    /// What the run takes of `queue` it has not taken already, and the key
-    /// a prompt posted after joins under: the run's, once it takes all.
-    fn steering_offer(
-        &self,
-        queue: &[QueueItem],
-    ) -> (Vec<(QueueItemId, AgentInput)>, Option<JoinKey>) {
-        let Joining::Open(run_key) = &self.joining else {
-            return (Vec::new(), None);
-        };
-        let free: Vec<&QueueItem> = queue
+    /// What the run takes of `queue` it has not taken already.
+    fn steering_offer(&self, queue: &[QueueItem]) -> Vec<(QueueItemId, AgentInput)> {
+        let free = queue
             .iter()
-            .filter(|queued| !self.steering.holds(&queued.id))
-            .collect();
-        let offer = self.prompts_while(free.iter().copied(), |queued, key| {
-            self.joining.takes(queued, key)
-        });
-        let joins = run_key.clone().filter(|_| offer.len() == free.len());
-        (offer, joins)
+            .filter(|queued| !self.steering.holds(&queued.id));
+        self.prompts_while(free, |queued, key| self.joining.takes(queued, key))
     }
 
     /// The prompts at the front of `queued` that may share a run and that
@@ -1407,9 +1384,9 @@ impl Driver {
             };
             let run = self.local_run(&cause);
             self.joining = joining;
-            let (offer, joins) = self.steering_offer(&items);
+            let offer = self.steering_offer(&items);
             let sent = self.runtime().and_then(|runtime| {
-                self.steering.hand_over(offer, joins, || match run {
+                self.steering.hand_over(offer, || match run {
                     Some(run) => runtime.send_as(run, input),
                     None => runtime.send(input),
                 })
@@ -1597,25 +1574,14 @@ impl Driver {
                 model,
                 path,
                 local,
-                posted,
                 reply,
             } => {
-                let held = match posted {
-                    Posted::Aside => false,
-                    Posted::Offered => self.steering.heard(&QueueItemId(key.0.clone())),
-                    Posted::Blocking => {
-                        self.steering.unblock();
-                        false
-                    }
-                };
-                // The run may have taken an offered post already, so it is
-                // never refused for a subscription the host let go.
                 let sent_as = key.clone();
-                let acked = if posted != Posted::Offered && self.log.client(&by).is_none() {
+                let acked = if self.log.client(&by).is_none() {
                     Err(not_subscribed(&by))
                 } else {
                     let found = Resolved { model, path };
-                    self.command(by, key, command, found, Queuing { local, held })
+                    self.command(by, key, command, found, local)
                 };
                 match acked.transpose() {
                     Some(acked) => {
@@ -1626,9 +1592,6 @@ impl Driver {
                             self.moves.wait(&sent_as, reply);
                         }
                     }
-                }
-                if posted != Posted::Aside {
-                    self.offer_steering();
                 }
             }
             Request::Together(requests) => {
@@ -1807,12 +1770,12 @@ impl Driver {
         key: CommandKey,
         command: Command,
         found: Resolved,
-        queued: Queuing,
+        local: Option<Box<LocalWork>>,
     ) -> Result<Option<CommandAck>, ApiError> {
         // A hold ends with its subscription, so one sent again under a new one
         // has to hold again.
         if matches!(command, Command::HoldWakes { .. }) {
-            return self.act(&by, &key, command, found, queued).map(Some);
+            return self.act(&by, &key, command, found, local).map(Some);
         }
         let sent = digest(&command);
         let is_draft = matches!(command, Command::SetDraft { .. });
@@ -1838,7 +1801,7 @@ impl Driver {
             self.moves.start(view, (key, sent), by, call.clone(), ask)?;
             return Ok(None);
         }
-        let ack = self.act(&by, &key, command, found, queued)?;
+        let ack = self.act(&by, &key, command, found, local)?;
         let acks = match is_draft {
             true => &mut self.draft_acks,
             false => &mut self.acks,
@@ -1853,19 +1816,19 @@ impl Driver {
         key: &CommandKey,
         command: Command,
         Resolved { model, path }: Resolved,
-        queued: Queuing,
+        local: Option<Box<LocalWork>>,
     ) -> Result<CommandAck, ApiError> {
         match command {
             Command::Prompt { input } => {
-                let work = self.queued_work(input, queued.local.as_deref())?;
-                self.enqueue(by, key, work, false, queued)
+                let work = self.queued_work(input, local.as_deref())?;
+                self.enqueue(by, key, work, false, local)
             }
             Command::Steer { input } => {
-                let work = self.queued_work(input, queued.local.as_deref())?;
-                self.enqueue(by, key, work, true, queued)
+                let work = self.queued_work(input, local.as_deref())?;
+                self.enqueue(by, key, work, true, local)
             }
             Command::Compact { instructions } => {
-                self.enqueue(by, key, QueuedWork::Compact { instructions }, false, queued)
+                self.enqueue(by, key, QueuedWork::Compact { instructions }, false, local)
             }
             Command::QueueRemove { item } => {
                 self.unqueue(item, DropReason::Removed, by)?;
@@ -1991,19 +1954,16 @@ impl Driver {
     /// one the ack cache lost, like after a reopen, so it acts once. A steer
     /// queues behind the steers before it and ahead of the rest, and the run
     /// in flight takes it whatever its mode. It never cuts a run.
-    ///
-    /// A prompt the run took before the host heard of it queues all the
-    /// same, so it stays queued unless the run lands it.
     fn enqueue(
         &mut self,
         by: &SubscriptionId,
         key: &CommandKey,
         work: QueuedWork,
         steer: bool,
-        Queuing { local, held }: Queuing,
+        local: Option<Box<LocalWork>>,
     ) -> Result<CommandAck, ApiError> {
         let id = QueueItemId(key.0.clone());
-        if !held && self.knows_item(&id) {
+        if self.knows_item(&id) {
             return Ok(CommandAck::Queued { item: id });
         }
         let item = QueueItem {
@@ -2012,7 +1972,7 @@ impl Driver {
             work,
             steer,
         };
-        if !held && (self.input_ended || self.runtime().is_none()) {
+        if self.input_ended || self.runtime().is_none() {
             if local.is_some() {
                 self.recorder.refuse(&item);
             }

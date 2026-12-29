@@ -82,46 +82,19 @@ pub(crate) struct SessionRuntime {
 /// its asks follow, and the agent's [`BatchKey`].
 pub(crate) type JoinKey = (Option<SubscriptionId>, BatchKey);
 
-/// What a command an in-process frontend posted did before the host heard
-/// of it, see [`Steering::post`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Posted {
-    /// Nothing: it queues nothing, or it came through [`SessionApi`].
-    ///
-    /// [`SessionApi`]: maki_protocol::SessionApi
-    Aside,
-    /// The run in flight may take it at its next turn boundary already.
-    Offered,
-    /// The run may not take it, nor anything posted after it, before the
-    /// host heard of it.
-    Blocking,
-}
-
 /// What the run in flight may take at a turn boundary: the prompts the host
-/// offers it off the front of its queue, then those an in-process frontend
-/// posted since that join the run, so a prompt typed mid-run makes the
-/// run's next turn whether or not the host got to it first. The queue
-/// stays the host's. A take only holds the items until the run says it
-/// landed each one, with a `QueueItemConsumed` per item in the order taken.
+/// offers it off the front of its queue. The queue stays the host's, and nobody
+/// else lets a prompt into a run. A take only holds the items until the run says
+/// it landed each one, with a `QueueItemConsumed` per item in the order taken.
 ///
 /// A host withdraws the offer before it reads what was taken, so nothing
-/// can be taken between the two, and replaces it in one step, so nothing
-/// posted in between joins the run ahead of what the host offers.
+/// can be taken between the two, and replaces it in one step.
 #[derive(Default)]
 pub(crate) struct Steering(Mutex<Offer>);
 
 #[derive(Default)]
 struct Offer {
     offered: Vec<(QueueItemId, AgentInput)>,
-    /// What a posted prompt must share to join the run before the host heard
-    /// of it. Set only while the offer holds all the run has not taken of
-    /// the queue.
-    joins: Option<JoinKey>,
-    /// Posted prompts the host has not heard of yet, in the order posted,
-    /// each under the key it joins under.
-    posted: VecDeque<(QueueItemId, JoinKey, AgentInput)>,
-    /// Posts the host has not heard of yet that the run may not take.
-    blocking: usize,
     /// Taken and not landed yet, oldest first.
     taken: VecDeque<Taken>,
     /// The host takes nothing more off its queue.
@@ -132,8 +105,6 @@ struct Offer {
 
 struct Taken {
     item: QueueItemId,
-    /// Who posted it, for one the host had not heard of when it was taken.
-    by: Option<SubscriptionId>,
     /// Why it drops if the run ends before it lands. `None` stays queued.
     dropped: Option<DropReason>,
 }
@@ -143,43 +114,11 @@ impl Offer {
         self.taken.iter().any(|taken| taken.item == *item)
     }
 
-    /// Whether a prompt posted under `key` joins the run before the host
-    /// heard of it: nothing posted before it waits on the host, and the
-    /// run takes all of the queue it has not taken already.
-    fn takes_posted(&self, key: &JoinKey) -> bool {
-        self.blocking == 0
-            && self.joins.as_ref() == Some(key)
-            && self.posted.iter().all(|(_, posted, _)| posted == key)
-    }
-
-    fn replace(&mut self, items: Vec<(QueueItemId, AgentInput)>, joins: Option<JoinKey>) {
+    fn replace(&mut self, items: Vec<(QueueItemId, AgentInput)>) {
         self.offered = items
             .into_iter()
             .filter(|(item, _)| !self.holds(item))
             .collect();
-        self.joins = joins;
-    }
-
-    fn withdraw(&mut self) {
-        self.offered.clear();
-        self.joins = None;
-    }
-
-    fn take(
-        &mut self,
-        item: QueueItemId,
-        by: Option<SubscriptionId>,
-        input: AgentInput,
-    ) -> InterruptInput {
-        self.taken.push_back(Taken {
-            item: item.clone(),
-            by,
-            dropped: None,
-        });
-        InterruptInput {
-            input,
-            key: Some(item.0),
-        }
     }
 }
 
@@ -189,12 +128,11 @@ impl Steering {
     }
 
     /// Replaces the offer, leaving out what the run took since the host
-    /// read the queue. `joins` is what a posted prompt joins under, `None`
-    /// unless `items` is all of the queue the run has not taken.
-    pub(crate) fn offer(&self, items: Vec<(QueueItemId, AgentInput)>, joins: Option<JoinKey>) {
+    /// read the queue.
+    pub(crate) fn offer(&self, items: Vec<(QueueItemId, AgentInput)>) {
         let mut offer = self.offer_guard();
         if !offer.closed {
-            offer.replace(items, joins);
+            offer.replace(items);
         }
     }
 
@@ -204,7 +142,6 @@ impl Steering {
     pub(crate) fn hand_over<E>(
         &self,
         items: Vec<(QueueItemId, AgentInput)>,
-        joins: Option<JoinKey>,
         send: impl FnOnce() -> Result<InputId, E>,
     ) -> Option<Result<InputId, E>> {
         let mut offer = self.offer_guard();
@@ -214,14 +151,14 @@ impl Steering {
         let sent = send();
         if let Ok(run) = sent {
             offer.last_run = run;
-            offer.replace(items, joins);
+            offer.replace(items);
         }
         Some(sent)
     }
 
     /// Nothing more is taken until the next offer.
     pub(crate) fn withdraw(&self) {
-        self.offer_guard().withdraw();
+        self.offer_guard().offered.clear();
     }
 
     /// The frontend is stopping the session: the run takes nothing more and
@@ -230,66 +167,12 @@ impl Steering {
     pub(crate) fn close(&self) -> InputId {
         let mut offer = self.offer_guard();
         offer.closed = true;
-        offer.withdraw();
+        offer.offered.clear();
         offer.last_run
     }
 
     pub(crate) fn closed(&self) -> bool {
         self.offer_guard().closed
-    }
-
-    /// An in-process frontend posts a command that queues `item`, or cuts a run,
-    /// with `send`, under the lock, so the posts the host has yet to hear of
-    /// keep the order they reach it in. A `prompt` that joins the run in
-    /// flight is offered at once. Returns what `send` did.
-    pub(crate) fn post(
-        &self,
-        item: QueueItemId,
-        prompt: Option<(JoinKey, AgentInput)>,
-        send: impl FnOnce(Posted) -> bool,
-    ) -> bool {
-        let mut offer = self.offer_guard();
-        let joining = prompt.filter(|(key, _)| offer.takes_posted(key));
-        let posted = match joining {
-            Some(_) => Posted::Offered,
-            None => Posted::Blocking,
-        };
-        if !send(posted) {
-            return false;
-        }
-        match joining {
-            Some((key, input)) => offer.posted.push_back((item, key, input)),
-            None => offer.blocking += 1,
-        }
-        true
-    }
-
-    /// The host heard of `item`, posted as [`Posted::Offered`]. One the run
-    /// has not taken stays offered, in its place behind the offer, unless
-    /// the run moved on, and then nothing posted joins until the next offer.
-    /// Returns whether the run holds it.
-    pub(crate) fn heard(&self, item: &QueueItemId) -> bool {
-        let mut offer = self.offer_guard();
-        let offer = &mut *offer;
-        let Some(at) = offer.posted.iter().position(|(posted, ..)| posted == item) else {
-            return offer.holds(item);
-        };
-        if let Some((item, key, input)) = offer.posted.remove(at) {
-            if at == 0 && offer.joins.as_ref() == Some(&key) {
-                offer.offered.push((item, input));
-            } else {
-                offer.joins = None;
-            }
-        }
-        false
-    }
-
-    /// The host heard of a post that was [`Posted::Blocking`]. Nothing
-    /// posted joins until the host offers again, with that post queued.
-    pub(crate) fn unblock(&self) {
-        let mut offer = self.offer_guard();
-        offer.blocking = offer.blocking.saturating_sub(1);
-        offer.joins = None;
     }
 
     /// Whether the run took `item` and has not landed it yet.
@@ -308,20 +191,16 @@ impl Steering {
         true
     }
 
-    /// The item a `QueueItemConsumed` of the root says the run landed, with
-    /// who posted it when the host had not heard of it as it was taken.
-    pub(crate) fn landed(&self) -> Option<(QueueItemId, Option<SubscriptionId>)> {
-        self.offer_guard()
-            .taken
-            .pop_front()
-            .map(|taken| (taken.item, taken.by))
+    /// The item a `QueueItemConsumed` of the root says the run landed.
+    pub(crate) fn landed(&self) -> Option<QueueItemId> {
+        self.offer_guard().taken.pop_front().map(|taken| taken.item)
     }
 
     /// Once the run ended: what it took and never landed, which never ran,
     /// and must drop since a cancel named it.
     pub(crate) fn release(&self) -> Vec<(QueueItemId, DropReason)> {
         let mut offer = self.offer_guard();
-        offer.withdraw();
+        offer.offered.clear();
         offer
             .taken
             .drain(..)
@@ -333,19 +212,17 @@ impl Steering {
 impl InterruptSource for Steering {
     fn poll(&self) -> Option<ExtractedCommand> {
         let mut offer = self.offer_guard();
-        let offer = &mut *offer;
-        let mut inputs = Vec::new();
-        for (item, input) in mem::take(&mut offer.offered) {
-            inputs.push(offer.take(item, None, input));
-        }
-        while offer
-            .posted
-            .front()
-            .is_some_and(|(_, key, _)| offer.joins.as_ref() == Some(key))
-            && let Some((item, (by, _), input)) = offer.posted.pop_front()
-        {
-            inputs.push(offer.take(item, by, input));
-        }
+        let offered = mem::take(&mut offer.offered).into_iter();
+        let inputs: Vec<_> = offered
+            .map(|(item, input)| {
+                let key = Some(item.0.clone());
+                offer.taken.push_back(Taken {
+                    item,
+                    dropped: None,
+                });
+                InterruptInput { input, key }
+            })
+            .collect();
         (!inputs.is_empty()).then_some(ExtractedCommand::Interrupt(inputs))
     }
 }
@@ -760,7 +637,6 @@ fn excluded_tools(policy: &Policy) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::future::{pending, ready};
-    use std::iter;
     use std::sync::{Arc, Once};
 
     use maki_agent::session::Resumed;
@@ -859,13 +735,7 @@ maki.api.register_tool({
     const UNNAMED_DROPPED: &str = "a take no cancel named stays queued when its run ends";
     const NOT_DROPPED_ONCE: &str = "a cancelled take drops once, unless its run landed it";
     const NAMED_RELEASED: &str = "a remove leaves a take to the run that took it";
-    const POSTER: &str = "sub-tui";
-    const OTHER_POSTER: &str = "sub-acp";
-    const POSTED_LATE: &str = "a prompt posted mid-run joins the run's next turn, in order, once";
-    const POSTED_HELD: &str = "a post the run took is the run's when the host hears of it";
-    const JUMPED_AHEAD: &str = "nothing posted joins ahead of a post the run may not take";
     const CLOSED_TAKEN: &str = "a closed host hands over and offers nothing";
-    const MOVED_PAST: &str = "a post the run moved past waits for the host's next offer";
 
     struct Listing;
 
@@ -1371,20 +1241,16 @@ maki.api.register_tool({
         }
     }
 
-    fn landed(steering: &Steering) -> Option<QueueItemId> {
-        steering.landed().map(|(item, _)| item)
-    }
-
     #[test]
     fn a_take_holds_its_items_until_each_lands_in_order() {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]), None);
+        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]));
 
         assert_eq!(taken(&steering), [FIRST_ITEM, SECOND_ITEM]);
         assert!(taken(&steering).is_empty(), "{TAKEN_TWICE}");
         let second = QueueItemId(SECOND_ITEM.into());
         assert!(steering.holds(&second));
-        assert_eq!(landed(&steering), Some(QueueItemId(FIRST_ITEM.into())));
+        assert_eq!(steering.landed(), Some(QueueItemId(FIRST_ITEM.into())));
         assert!(steering.release().is_empty(), "{UNNAMED_DROPPED}");
         assert!(!steering.holds(&second));
     }
@@ -1392,7 +1258,7 @@ maki.api.register_tool({
     #[test]
     fn a_withdrawn_offer_is_never_taken() {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM]), None);
+        steering.offer(offered(&[FIRST_ITEM]));
         steering.withdraw();
         assert!(taken(&steering).is_empty(), "{WITHDRAWN_TAKEN}");
         assert!(!steering.cancel(&QueueItemId(FIRST_ITEM.into()), DropReason::Cancelled));
@@ -1404,7 +1270,7 @@ maki.api.register_tool({
     #[test_case(true, None ; "landed_after_all")]
     fn a_cancelled_take_drops_once_unless_it_lands(lands: bool, dropped: Option<DropReason>) {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]), None);
+        steering.offer(offered(&[FIRST_ITEM, SECOND_ITEM]));
         taken(&steering);
         let second = QueueItemId(SECOND_ITEM.into());
 
@@ -1422,68 +1288,14 @@ maki.api.register_tool({
     #[test]
     fn a_removed_take_stays_the_runs() {
         let steering = Steering::default();
-        steering.offer(offered(&[FIRST_ITEM]), None);
+        steering.offer(offered(&[FIRST_ITEM]));
         taken(&steering);
         let first = QueueItemId(FIRST_ITEM.into());
 
         assert!(steering.cancel(&first, DropReason::Removed));
         assert!(steering.holds(&first), "{NAMED_RELEASED}");
-        assert_eq!(landed(&steering), Some(first), "{NAMED_RELEASED}");
+        assert_eq!(steering.landed(), Some(first), "{NAMED_RELEASED}");
         assert!(steering.release().is_empty(), "{NAMED_RELEASED}");
-    }
-
-    fn join_key(by: &str) -> JoinKey {
-        let (_, input) = offered(&[FIRST_ITEM]).remove(0);
-        let key = headless::batch_key(&input).expect("a plain prompt joins runs");
-        (Some(SubscriptionId(by.into())), key)
-    }
-
-    /// Posts {item} as a prompt of {by}, and returns what it did.
-    fn post(steering: &Steering, item: &str, by: &str) -> Posted {
-        let (item, input) = offered(&[item]).remove(0);
-        let mut posted = Posted::Aside;
-        steering.post(item, Some((join_key(by), input)), |sent| {
-            posted = sent;
-            true
-        });
-        posted
-    }
-
-    /// What the frontend posts while the run is in flight makes the run's
-    /// next turn, whether or not the host heard of it first.
-    #[test_case(false ; "before_the_host_heard")]
-    #[test_case(true ; "after_the_host_heard")]
-    fn a_prompt_posted_mid_run_joins_its_next_turn(heard: bool) {
-        let steering = Steering::default();
-        steering.offer(Vec::new(), Some(join_key(POSTER)));
-        assert_eq!(post(&steering, FIRST_ITEM, POSTER), Posted::Offered);
-        assert_eq!(post(&steering, SECOND_ITEM, POSTER), Posted::Offered);
-        if heard {
-            assert!(!steering.heard(&QueueItemId(FIRST_ITEM.into())));
-            steering.offer(offered(&[FIRST_ITEM]), Some(join_key(POSTER)));
-        }
-
-        assert_eq!(taken(&steering), [FIRST_ITEM, SECOND_ITEM], "{POSTED_LATE}");
-        assert!(taken(&steering).is_empty(), "{POSTED_LATE}");
-        assert!(
-            steering.heard(&QueueItemId(SECOND_ITEM.into())),
-            "{POSTED_HELD}"
-        );
-        let poster = Some(SubscriptionId(POSTER.into()));
-        let landed = iter::from_fn(|| steering.landed()).last();
-        assert_eq!(landed, Some((QueueItemId(SECOND_ITEM.into()), poster)));
-    }
-
-    /// A post the run may not take, here another sender's, holds back the
-    /// posts after it until the host heard of it.
-    #[test]
-    fn a_post_the_run_may_not_take_holds_back_the_rest() {
-        let steering = Steering::default();
-        steering.offer(Vec::new(), Some(join_key(POSTER)));
-
-        assert_eq!(post(&steering, FIRST_ITEM, OTHER_POSTER), Posted::Blocking);
-        assert_eq!(post(&steering, SECOND_ITEM, POSTER), Posted::Blocking);
-        assert!(taken(&steering).is_empty(), "{JUMPED_AHEAD}");
     }
 
     #[test]
@@ -1491,25 +1303,9 @@ maki.api.register_tool({
         let steering = Steering::default();
         steering.close();
 
-        let handed = steering.hand_over(offered(&[FIRST_ITEM]), Some(join_key(POSTER)), || {
-            Ok::<InputId, ()>(1)
-        });
+        let handed = steering.hand_over(offered(&[FIRST_ITEM]), || Ok::<InputId, ()>(1));
         assert!(handed.is_none(), "{CLOSED_TAKEN}");
-        assert_eq!(post(&steering, SECOND_ITEM, POSTER), Posted::Blocking);
+        steering.offer(offered(&[SECOND_ITEM]));
         assert!(taken(&steering).is_empty(), "{CLOSED_TAKEN}");
-    }
-
-    /// A cut withdraws the offer, so a post the host hears of after it is
-    /// left for the host to queue and offer again, ahead of later posts.
-    #[test]
-    fn a_post_the_run_moved_past_waits_for_the_next_offer() {
-        let steering = Steering::default();
-        steering.offer(Vec::new(), Some(join_key(POSTER)));
-        post(&steering, FIRST_ITEM, POSTER);
-        post(&steering, SECOND_ITEM, POSTER);
-        steering.withdraw();
-
-        assert!(!steering.heard(&QueueItemId(FIRST_ITEM.into())));
-        assert!(taken(&steering).is_empty(), "{MOVED_PAST}");
     }
 }

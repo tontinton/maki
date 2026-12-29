@@ -544,6 +544,7 @@ mod tests {
     const ELSEWHERE: &str = "elsewhere";
     const NO_GRANT: &str = "a folder the session moved to must still ask for a write";
     const ONE_STEP: &str = "prompts posted together must reach the host as one request";
+    const TOOK_UNHEARD: &str = "a run took a prompt its host had not heard of";
     const ONLY_BORROWED: &str = "a frontend must still be able to shut its writer down";
     /// The paused clock moves on only once nothing else can.
     const A_WHILE: Duration = Duration::from_secs(1);
@@ -1005,15 +1006,19 @@ mod tests {
                 images: Vec::new(),
             };
             self.send(key, Command::Prompt { input }).await.unwrap();
+            self.run_heard(probe, &mut SessionView::default()).await
+        }
+
+        /// The same until a run ends, which `view` folds.
+        async fn run_heard(&mut self, probe: &RequestProbe, view: &mut SessionView) -> Vec<String> {
             let id = self.id.to_string();
-            let mut view = SessionView::default();
             let mut heard = Vec::new();
             let mut is_over = false;
             while !is_over {
                 // Also answers the run, which asks plugins for its prompt slots.
                 is_over = tokio::select! {
                     biased;
-                    () = run_ended(&mut self.attached.events, &mut view) => true,
+                    () = run_ended(&mut self.attached.events, view) => true,
                     () = sleep(A_WHILE) => false,
                 };
                 for (event, data) in iter::from_fn(|| probe.try_recv_autocmd()) {
@@ -1041,6 +1046,35 @@ mod tests {
         feed.silence();
         assert!(rig.heard(&probe, SECOND).await.is_empty());
         assert_eq!(feed.runs_ended(), 2);
+    }
+
+    /// The first run waits for its prompt slots until the probe reads that, so the second
+    /// prompt is there before the model answers. It runs once the host has it.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_takes_no_prompt_its_host_has_not_heard_of() {
+        let (plugins, probe) = probed_event_handle();
+        let script = vec![Turn::Text(REPLY), Turn::Text(REPLY)];
+        let mut rig = rig_heard_by(plugins, script, false);
+        rig.relay();
+        drop(rig.attached.session.post_all(vec![prompt(FIRST, 1)]));
+        sleep(A_WHILE).await;
+
+        let (requests, mut unheard) = unbounded_channel();
+        let host = mem::replace(&mut rig.attached.session.requests, requests);
+        drop(rig.attached.session.post_all(vec![prompt(SECOND, 2)]));
+        let mut view = SessionView::default();
+        rig.run_heard(&probe, &mut view).await;
+        let ran = |view: &SessionView| -> Vec<RunCause> {
+            view.root.runs.iter().map(|run| run.cause.clone()).collect()
+        };
+        let [first, second] = [FIRST, SECOND].map(|key| RunCause::Prompt {
+            items: vec![QueueItemId(key.into())],
+        });
+        assert_eq!(ran(&view), [first.clone()], "{TOOK_UNHEARD}");
+
+        assert!(host.send(unheard.try_recv().unwrap()).is_ok());
+        rig.run_heard(&probe, &mut view).await;
+        assert_eq!(ran(&view), [first, second]);
     }
 
     /// The agent of a session taken back may go on for as long as it likes. The next
