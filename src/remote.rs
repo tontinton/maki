@@ -15,6 +15,7 @@ const SOCKET_PREFIX: &str = "unix:";
 #[cfg(unix)]
 const UNIX: &str = "unix";
 const FOLDER_SEPARATOR: char = ':';
+const SCRIPT: &str = "maki -p";
 
 /// A `maki serve` to reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +70,8 @@ impl Target {
             },
             target => target.clone(),
         };
-        format!("maki --remote {} -r {session}", target.quoted())
+        let target = target.to_string();
+        format!("maki --remote {} -r {session}", quote(&target))
     }
 }
 
@@ -85,9 +87,19 @@ impl Target {
 }
 
 impl Target {
-    /// As one word of a shell, for a command to copy.
-    pub fn quoted(&self) -> String {
-        quote(&self.to_string()).into_owned()
+    /// What a script runs instead of `--remote`.
+    pub fn script_command(&self) -> String {
+        match self {
+            Self::Ssh { host, folder: None } => format!("ssh {} {SCRIPT}", quote(host)),
+            Self::Ssh {
+                host,
+                folder: Some(folder),
+            } => {
+                let script = format!("cd {} && {SCRIPT}", quote(&folder.to_string_lossy()));
+                format!("ssh {} {}", quote(host), quote(&script))
+            }
+            Self::Socket(_) => SCRIPT.to_owned(),
+        }
     }
 }
 
@@ -184,5 +196,12 @@ mod tests {
     fn a_session_is_opened_again_with(target: &str, folder: &str, expected: &str) {
         let target: Target = target.parse().unwrap();
         assert_eq!(target.resume_command(SESSION, Path::new(folder)), expected);
+    }
+
+    #[test_case("me@box", "ssh me@box maki -p" ; "a_host")]
+    #[test_case("box:/srv/app", "ssh box 'cd /srv/app && maki -p'" ; "a_host_and_folder")]
+    #[test_case("unix:/run/maki.sock", "maki -p" ; "this_machine")]
+    fn a_script_runs(target: &str, expected: &str) {
+        assert_eq!(target.parse::<Target>().unwrap().script_command(), expected);
     }
 }

@@ -1,8 +1,8 @@
-//! `--remote` over an ssh link that drops mid-run, with the real binary on
-//! both ends. A fake `ssh` first on `PATH` runs the host's `maki attach
-//! --stdio` on this machine, under the sandbox's home and a runtime dir of
-//! its own, behind two `cat`s that stand in for the network. The test kills
-//! them for a clean drop, or stops them for one neither end sees.
+//! The host's side of `--remote`, with the real binary on both ends. A fake
+//! `ssh` first on `PATH` runs the host's `maki attach --stdio` on this
+//! machine, under the sandbox's home and a runtime dir of its own, behind two
+//! `cat`s that stand in for the network, which a test kills to drop the link.
+//! Only the TUI goes there ([`crate::remote_tui`]).
 
 use std::env;
 use std::ffi::OsString;
@@ -15,45 +15,26 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
-use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use crate::harness::{
-    BINARY, HOME_VAR, MODEL, PATH_VAR, Peer, Sandbox, WRITE_TOOL, assert_append_only, provider_env,
-};
-use crate::scripted_provider::{GateKeeper, ScriptedProvider, Turn, gate};
-use crate::sdk::{self, SDK_ARGS};
+use crate::harness::{BINARY, HOME_VAR, PATH_VAR, Peer, Sandbox, provider_env};
+use crate::scripted_provider::ScriptedProvider;
+use crate::sdk::SDK_ARGS;
 
 pub const HOST: &str = "box";
 pub const REMOTE_FLAG: &str = "--remote";
-const PRINT_ARGS: [&str; 5] = ["-p", "--output-format", "json", "-m", MODEL];
-const PROMPT: &str = "Write note.txt, then say so";
-const FILE_NAME: &str = "note.txt";
-const FILE_CONTENT: &str = "kept\n";
-const ANSWER: &str = "Wrote note.txt.";
-const TOOL_CALL_ID: &str = "toolu_write";
-/// The tool call, then the answer the gate holds.
-const MODEL_REQUESTS: usize = 2;
-const MESSAGES_FIELD: &str = "messages";
-const SUBTYPE_FIELD: &str = "subtype";
-const RESULT_FIELD: &str = "result";
-const SUCCESS: &str = "success";
+const PROMPT: &str = "Say hi";
+const INSTEAD: &str = "`ssh box maki -p`";
 
 /// ssh as `maki --remote` runs it: its options, `--` and the host are
 /// dropped, and the rest runs through the login shell, as sshd runs it. The
 /// command's stdio goes through two `cat`s, the link, whose pids `relay`
-/// names. The command's stderr goes to a log of the link, so no stalled
-/// link holds a pipe the test reads to its end. While `refuse` exists only
-/// the first login works, and each later try is noted there.
+/// names. The command's stderr goes to a log of the link, so nothing left of
+/// one holds a pipe the test reads to its end.
 const FAKE_SSH: &str = r#"#!/bin/sh
 set -eu
 echo "@BANNER@" >&2
-if [ -e "@REFUSE@" ] && [ -n "$(ls -A "@LINKS@")" ]; then
-    echo try >>"@REFUSE@"
-    echo "@REFUSAL@" >&2
-    exit 255
-fi
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --) shift; break ;;
@@ -83,10 +64,6 @@ const ASKS_PLACEHOLDER: &str = "@ASKS@";
 const LINKS_PLACEHOLDER: &str = "@LINKS@";
 const BANNER_PLACEHOLDER: &str = "@BANNER@";
 const BANNER: &str = "Welcome to box";
-const REFUSE_PLACEHOLDER: &str = "@REFUSE@";
-const REFUSE_FILE: &str = "refuse";
-const REFUSAL_PLACEHOLDER: &str = "@REFUSAL@";
-const REFUSAL: &str = "me@box: Permission denied (publickey,password).";
 pub const SSH: &str = "ssh";
 const MAKI: &str = "maki";
 const BIN_DIR: &str = "bin";
@@ -111,41 +88,17 @@ const STOP_ARGS: [&str; 2] = ["serve", "stop"];
 const PROC: &str = "/proc";
 const ENVIRON: &str = "environ";
 const CMDLINE: &str = "cmdline";
-const STAT: &str = "stat";
-const STAT_NAME_END: char = ')';
-const STOPPED_STATE: char = 'T';
 const NUL: u8 = 0;
-/// Process state is the one thing no event announces, so it is polled.
+/// Whether a process ended is the one thing no event announces, so it is polled.
 const PROCESS_POLL: Duration = Duration::from_millis(10);
-const PROCESS_DEADLINE: Duration = Duration::from_secs(10);
 const DAEMON_STOP_DEADLINE: Duration = Duration::from_secs(30);
 
 const SETUP_FAILED: &str = "cannot build the fake ssh";
 const RELAY_UNREADABLE: &str = "the fake ssh named no relay pids";
-const NOT_ONE_LINK: &str = "the run dialed the host other than once before the drop";
-const NOT_ONE_DAEMON: &str = "not exactly one maki serve ran on the host";
-const DAEMON_REPLACED: &str = "the redial left other than the first maki serve running";
 const DAEMON_STAYED: &str = "a maki serve that was told to stop runs on";
-const NEVER_STOPPED: &str = "the link's cats never stopped";
-const NOT_REDIALED: &str = "the client never dialed the host again";
-const LINK_ENDED: &str = "the stalled link ended, so the client never had to notice it";
-const FAILED_EXIT: &str = "the client exited with an error";
-const NOT_ONE_RESULT: &str = "the run did not end on exactly one result";
-const NOT_SUCCESS: &str = "the run did not succeed through the redial";
-const SERIES_BROKEN: &str = "the provider did not see one request series";
-const PROMPT_REPEATED: &str = "the prompt reached the model other than once";
-const NOT_ONE_BANNER: &str = "ssh spoke on the terminal other than while it first dialed";
-const NOT_ENDED: &str = "a refused redial did not end the client with an error";
-const NOT_TOLD_WHY: &str = "the client did not say why ssh was refused";
-const KNOCKED_AGAIN: &str = "the client tried a refused login again";
-const NOT_WRITTEN: &str = "the tool call never ran on the host";
-
-enum Cut {
-    /// The link's processes exit, so both ends read the end of input.
-    Clean,
-    /// The link's processes stop, so neither end reads anything again.
-    HalfOpen,
-}
+const NOT_REFUSED: &str = "a headless run took --remote";
+const NOT_TOLD_HOW: &str = "the refusal does not say what works";
+const DIALED: &str = "a refused run started ssh";
 
 /// One dial's link: the `cat` toward the client, then the one toward the host.
 #[derive(Debug)]
@@ -165,24 +118,6 @@ impl Link {
             let _ = kill_process(pid, signal);
         }
     }
-
-    fn stopped(&self) -> bool {
-        self.0
-            .iter()
-            .all(|&pid| process_state(pid) == Some(STOPPED_STATE))
-    }
-
-    /// The client kills its own ssh, the `cat` toward it, once it gives the
-    /// link up. The other one only ends if the link does.
-    fn toward_host_stopped(&self) -> bool {
-        process_state(self.0[1]) == Some(STOPPED_STATE)
-    }
-}
-
-/// What the test reads back once the link it cut is replaced.
-struct Dropped {
-    daemon: Pid,
-    link: Link,
 }
 
 /// The host's side: the fake ssh first on `PATH`, `maki` beside it, a
@@ -212,12 +147,9 @@ impl Remote {
                 .expect(SETUP_FAILED);
         }
         let ssh = bin.join(SSH);
-        let refuse = dir.path().join(REFUSE_FILE);
         let script = FAKE_SSH
             .replace(LINKS_PLACEHOLDER, &links.display().to_string())
-            .replace(REFUSE_PLACEHOLDER, &refuse.display().to_string())
-            .replace(BANNER_PLACEHOLDER, BANNER)
-            .replace(REFUSAL_PLACEHOLDER, REFUSAL);
+            .replace(BANNER_PLACEHOLDER, BANNER);
         fs::write(&ssh, script).expect(SETUP_FAILED);
         fs::set_permissions(&ssh, Permissions::from_mode(EXECUTABLE_MODE)).expect(SETUP_FAILED);
         symlink(BINARY, bin.join(MAKI)).expect(SETUP_FAILED);
@@ -282,16 +214,6 @@ impl Remote {
         fs::write(ssh, ASKING_SSH.replace(ASKS_PLACEHOLDER, asks)).expect(SETUP_FAILED);
     }
 
-    /// Only the first login works.
-    fn refuse_redials(&self) {
-        fs::write(self.dir.path().join(REFUSE_FILE), "").expect(SETUP_FAILED);
-    }
-
-    fn refused_redials(&self) -> usize {
-        let tries = fs::read_to_string(self.dir.path().join(REFUSE_FILE)).expect(SETUP_FAILED);
-        tries.lines().count()
-    }
-
     pub fn daemons(&self) -> Vec<Pid> {
         processes_under(&self.home)
             .into_iter()
@@ -311,53 +233,6 @@ impl Remote {
                 .all(|daemon| !daemons.contains(daemon))
         };
         assert!(poll(DAEMON_STOP_DEADLINE, is_gone), "{DAEMON_STAYED}");
-    }
-
-    /// Waits until the run waits on the model, after its tool call ran on
-    /// the host, then cuts the link and lets the model answer.
-    fn drop_mid_run(&self, keeper: &GateKeeper, cut: &Cut) -> Dropped {
-        keeper.await_request();
-        let daemons = self.daemons();
-        let [daemon] = daemons[..] else {
-            panic!("{NOT_ONE_DAEMON}: {daemons:?}");
-        };
-        let [link] = <[Link; 1]>::try_from(self.links()).expect(NOT_ONE_LINK);
-        match cut {
-            Cut::Clean => link.signal(Signal::TERM),
-            Cut::HalfOpen => {
-                link.signal(Signal::STOP);
-                assert!(poll(PROCESS_DEADLINE, || link.stopped()), "{NEVER_STOPPED}");
-            }
-        }
-        keeper.open();
-        Dropped { daemon, link }
-    }
-
-    fn assert_kept(
-        &self,
-        sandbox: &Sandbox,
-        provider: &ScriptedProvider,
-        dropped: &Dropped,
-        cut: &Cut,
-    ) {
-        assert_eq!(self.daemons(), [dropped.daemon], "{DAEMON_REPLACED}");
-        assert!(self.links().len() > 1, "{NOT_REDIALED}");
-        if let Cut::HalfOpen = cut {
-            assert!(dropped.link.toward_host_stopped(), "{LINK_ENDED}");
-        }
-        let requests = provider.requests();
-        assert_eq!(
-            requests.len(),
-            MODEL_REQUESTS,
-            "{SERIES_BROKEN}: {requests:#?}"
-        );
-        assert_append_only(&requests);
-        let prompts = requests
-            .last()
-            .map(|request| request[MESSAGES_FIELD].to_string().matches(PROMPT).count());
-        assert_eq!(prompts, Some(1), "{PROMPT_REPEATED}");
-        let written = fs::read_to_string(sandbox.cwd().join(FILE_NAME)).ok();
-        assert_eq!(written.as_deref(), Some(FILE_CONTENT), "{NOT_WRITTEN}");
     }
 }
 
@@ -418,114 +293,20 @@ pub fn processes_under(home: &Path) -> Vec<(Pid, Vec<String>)> {
         .collect()
 }
 
-/// The state letter of `/proc/<pid>/stat`, after the parenthesized name.
-fn process_state(pid: Pid) -> Option<char> {
-    let stat = Path::new(PROC)
-        .join(pid.as_raw_pid().to_string())
-        .join(STAT);
-    let stat = fs::read_to_string(stat).ok()?;
-    stat.rsplit_once(STAT_NAME_END)?
-        .1
-        .trim_start()
-        .chars()
-        .next()
-}
-
-/// A write in the project, then the answer, which waits on the gate.
-fn gated_script(sandbox: &Sandbox) -> (Vec<Turn>, GateKeeper) {
-    let (gate, keeper) = gate();
-    let turns = vec![
-        Turn::tool(
-            TOOL_CALL_ID,
-            WRITE_TOOL,
-            json!({"path": sandbox.cwd().join(FILE_NAME), "content": FILE_CONTENT}),
-        ),
-        Turn::Gated {
-            gate,
-            then: Box::new(Turn::Text(ANSWER)),
-        },
-    ];
-    (turns, keeper)
-}
-
-fn assert_one_success<'a>(received: impl Iterator<Item = &'a Value>) {
-    let results: Vec<&Value> = received.filter(|message| sdk::is_result(message)).collect();
-    let [result] = results[..] else {
-        panic!("{NOT_ONE_RESULT}: {results:#?}");
-    };
-    assert_eq!(result[SUBTYPE_FIELD], SUCCESS, "{NOT_SUCCESS}: {result:#}");
-    assert_eq!(result[RESULT_FIELD], ANSWER, "{NOT_SUCCESS}: {result:#}");
-}
-
-#[test_case(Cut::Clean ; "clean")]
-#[test_case(Cut::HalfOpen ; "half_open")]
-fn print_run_outlives_a_dropped_link(cut: Cut) {
+/// A script runs maki on the host instead.
+#[test_case(&["-p", PROMPT] ; "print")]
+#[test_case(&SDK_ARGS ; "sdk")]
+fn a_headless_run_is_refused_before_it_dials(args: &[&str]) {
     let sandbox = Sandbox::new();
-    let (turns, keeper) = gated_script(&sandbox);
-    let provider = ScriptedProvider::start(turns);
+    let provider = ScriptedProvider::start(Vec::new());
     let remote = Remote::new(&sandbox, &provider);
     let mut command = remote.command(&sandbox, &provider);
-    command
-        .args(PRINT_ARGS)
-        .args([REMOTE_FLAG, HOST])
-        .arg(PROMPT);
-    let client = Peer::spawn(command);
+    command.args(args).args([REMOTE_FLAG, HOST]);
 
-    let dropped = remote.drop_mid_run(&keeper, &cut);
-    let run = client.finish();
+    let run = Peer::spawn(command).finish();
 
-    assert_eq!(run.exit_code(), Some(0), "{FAILED_EXIT}: {}", run.stderr());
-    assert_one_success(run.received());
-    let banners = run.stderr().matches(BANNER).count();
-    assert_eq!(banners, 1, "{NOT_ONE_BANNER}: {}", run.stderr());
-    remote.assert_kept(&sandbox, &provider, &dropped, &cut);
-}
-
-/// The user would have to log in, which a redial never asks for. The client
-/// ends at once, with why and how to go on, and never knocks again.
-#[test]
-fn a_refused_redial_ends_the_print_run() {
-    let sandbox = Sandbox::new();
-    let (turns, keeper) = gated_script(&sandbox);
-    let provider = ScriptedProvider::start(turns);
-    let remote = Remote::new(&sandbox, &provider);
-    let mut command = remote.command(&sandbox, &provider);
-    command
-        .args(PRINT_ARGS)
-        .args([REMOTE_FLAG, HOST])
-        .arg(PROMPT);
-    remote.refuse_redials();
-    let client = Peer::spawn(command);
-
-    remote.drop_mid_run(&keeper, &Cut::Clean);
-    let run = client.finish();
-
-    assert_eq!(run.exit_code(), Some(1), "{NOT_ENDED}: {}", run.stderr());
-    assert!(run.received().any(sdk::is_result), "{NOT_ENDED}");
-    assert!(
-        run.stderr().contains(REFUSAL),
-        "{NOT_TOLD_WHY}: {}",
-        run.stderr()
-    );
-    assert_eq!(remote.refused_redials(), 1, "{KNOCKED_AGAIN}");
-}
-
-#[test]
-fn sdk_run_outlives_a_dropped_link() {
-    let sandbox = Sandbox::new();
-    let (turns, keeper) = gated_script(&sandbox);
-    let provider = ScriptedProvider::start(turns);
-    let remote = Remote::new(&sandbox, &provider);
-    let mut command = remote.command(&sandbox, &provider);
-    command.args(SDK_ARGS).args([REMOTE_FLAG, HOST]);
-    let mut client = sdk::initialized(command);
-    client.send(sdk::user(PROMPT));
-
-    let dropped = remote.drop_mid_run(&keeper, &Cut::Clean);
-    client.expect("the result after the redial", sdk::is_result);
-    let run = client.finish();
-
-    assert_eq!(run.exit_code(), Some(0), "{FAILED_EXIT}: {}", run.stderr());
-    assert_one_success(run.received());
-    remote.assert_kept(&sandbox, &provider, &dropped, &Cut::Clean);
+    let told = run.stderr();
+    assert_eq!(run.exit_code(), Some(1), "{NOT_REFUSED}: {told}");
+    assert!(told.contains(INSTEAD), "{NOT_TOLD_HOW}: {told}");
+    assert!(!told.contains(BANNER), "{DIALED}: {told}");
 }

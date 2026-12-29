@@ -22,7 +22,7 @@ use futures::future::{BoxFuture, Shared};
 use maki_acp::daemon::{self, SocketDialer};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
 use maki_acp::router::plain_text;
-use maki_acp::{AttachParams, Dialer, LinkState, RemoteHost};
+use maki_acp::{AttachParams, Dialer, RemoteHost};
 use maki_agent::CancelToken;
 use maki_protocol::{ApiError, ListFilter, SessionApi, StartConfig};
 use maki_server::HostSettings;
@@ -42,11 +42,10 @@ use tracing::info;
 use super::serve::{self, ServeSettings};
 use super::session;
 use super::tui::read_initial_prompt;
-use crate::claude_stream::{Headless, Host};
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::remote::Target;
-use crate::{print, resume, sdk_mode, setup};
+use crate::{resume, setup};
 
 const SSH: &str = "ssh";
 /// No tty, so the wire passes untouched, and keepalives, so a dead link is
@@ -321,40 +320,7 @@ async fn warn_without_linger() {
     }
 }
 
-/// `-p` and the SDK with `--remote`. The host runs the session on its own
-/// config, so no local stack is built. `false` when the run ends on an
-/// error result.
-pub async fn headless(cli: Cli, target: Target) -> Result<bool> {
-    let client = Client::load(cli.no_jit).await?;
-    let here = env::current_dir().context(CWD_GONE)?;
-    client.log_to(&here);
-    let interrupt = Interrupt::install();
-    // ssh ignores Ctrl+C, so a stop during its login ends the dial here.
-    let Ok(host) = interrupt.stop().race(client.connect(Some(&target))).await else {
-        interrupt.exit_if_caught();
-        return Ok(false);
-    };
-    let host = host?;
-    let link = host.link();
-    let cwd = target.folder(&here);
-    let run = Headless {
-        cli: &cli,
-        cwd: &cwd,
-        stop: interrupt.stop(),
-        host: Host::Remote(Arc::new(host)),
-    };
-    let answered = match cli.is_sdk_mode() {
-        true => sdk_mode::run(&run).await.context("run sdk mode")?,
-        false => print::run(&run).await.context("run print mode")?,
-    };
-    if let LinkState::Gone(reason) = &*link.borrow() {
-        eprintln!("maki: {reason}");
-    }
-    interrupt.exit_if_caught();
-    Ok(answered)
-}
-
-/// `--remote` alone: the TUI on a session of `target`. However it ends, the session and its
+/// `--remote`: the TUI on a session of `target`. However it ends, the session and its
 /// run go on there.
 pub async fn tui(mut cli: Cli, target: Target) -> Result<()> {
     let prompt = read_initial_prompt(cli.initial_prompt.take())?;
@@ -459,8 +425,8 @@ pub async fn acp(cli: Cli) -> Result<()> {
 ///
 /// The first dial is the user's: ssh shares the terminal, so a password
 /// prompt reaches them, and what ssh and the host's maki say goes to this
-/// process's stderr, as plain text. ssh ignores Ctrl+C, so the link stays up
-/// to carry the cancel the signal makes this process send.
+/// process's stderr, as plain text. ssh ignores Ctrl+C, which is for this
+/// process to act on.
 ///
 /// Every later dial has no terminal at all, and what it says goes to the
 /// log. The login is over only after [`Dialer::dial`] returned, so a refused
@@ -777,6 +743,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::thread;
 
+    use maki_acp::LinkState;
     use maki_protocol::HostInfo;
     use maki_providers::test_support::isolated_home;
     use rustix::process::getsid;

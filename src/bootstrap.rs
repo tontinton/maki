@@ -314,6 +314,13 @@ impl Bootstrap {
             interrupt: mode.catches_signals().then(Interrupt::install),
         })
     }
+
+    /// Fires on the first SIGINT or SIGTERM, in the modes that catch them.
+    pub fn stop(&self) -> CancelToken {
+        self.interrupt
+            .as_ref()
+            .map_or_else(CancelToken::none, Interrupt::stop)
+    }
 }
 
 /// Everything a non-session subcommand needs before it can do work: the model

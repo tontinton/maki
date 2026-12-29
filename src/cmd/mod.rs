@@ -42,8 +42,8 @@ const DAEMON_UNREACHABLE: &str = "warning: cannot ask maki serve which sessions 
 
 pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
-    cli.check_run_path_flags()?;
     cli.check_remote_flags()?;
+    cli.check_run_path_flags()?;
     // First, so anything moved out of `~/.maki` lands before this start writes
     // a file of its own. `migrate xdg` is the same move asked for by hand.
     let legacy_notice = match cli.command {

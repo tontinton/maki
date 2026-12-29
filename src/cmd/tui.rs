@@ -20,7 +20,6 @@ use crate::FAILURE_EXIT_CODE;
 #[cfg(unix)]
 use crate::bootstrap::report_warnings;
 use crate::bootstrap::{self, Bootstrap, Mode};
-use crate::claude_stream::Headless;
 use crate::cli::Cli;
 use crate::print;
 use crate::provider_scripts;
@@ -72,29 +71,20 @@ pub(super) fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<S
 
 pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
     if let Some(target) = cli.remote.clone() {
-        if !cli.print {
-            return remote_ui(cli, target, legacy_notice).await;
-        }
-        let answered = remote(cli, target).await?;
-        exit_unless_answered(answered);
-        return Ok(());
+        return remote_ui(cli, target, legacy_notice).await;
     }
     let mode = if cli.print { Mode::Print } else { Mode::Tui };
     let boot = Bootstrap::start(cli, mode).await?;
 
-    // The headless modes resolve the session flags through the host they
-    // run on, with the same meaning (`resume::open`), and report the start
-    // once it opened the session, under the id it runs as.
+    // The headless modes resolve the session flags through their host, with
+    // the same meaning (`resume::open`), and report the start once it opened
+    // the session, under the id it runs as.
     if boot.launch.cli.is_sdk_mode() {
-        let answered = sdk_mode::run(&Headless::local(&boot))
-            .await
-            .context("run sdk mode")?;
+        let answered = sdk_mode::run(&boot).await.context("run sdk mode")?;
         finish_headless(boot);
         exit_unless_answered(answered);
     } else if boot.launch.cli.print {
-        let answered = print::run(&Headless::local(&boot))
-            .await
-            .context("run print mode")?;
+        let answered = print::run(&boot).await.context("run print mode")?;
         finish_headless(boot);
         exit_unless_answered(answered);
     } else {
@@ -112,18 +102,6 @@ fn exit_unless_answered(answered: bool) {
     if !answered {
         crate::exit(FAILURE_EXIT_CODE);
     }
-}
-
-/// `-p` and the SDK on a `maki serve` elsewhere. No local stack is built:
-/// the host runs the session on its own config.
-#[cfg(unix)]
-async fn remote(cli: Cli, target: Target) -> Result<bool> {
-    super::attach::headless(cli, target).await
-}
-
-#[cfg(not(unix))]
-async fn remote(_cli: Cli, _target: Target) -> Result<bool> {
-    bail!(super::REMOTE_UNIX_ONLY)
 }
 
 #[cfg(unix)]

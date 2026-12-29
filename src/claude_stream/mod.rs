@@ -23,9 +23,7 @@ use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Role};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-#[cfg(test)]
-pub use self::host::testing;
-pub use self::host::{Frontend, Headless, HeadlessSession, Host};
+pub use self::host::{Frontend, HeadlessSession};
 use self::synth::StreamSynth;
 use self::tasks::{Announced, SubagentTasks, TaskMessage};
 

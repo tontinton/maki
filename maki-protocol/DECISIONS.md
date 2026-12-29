@@ -2234,3 +2234,25 @@ no subagent at all. The TUI reads those from the file, which no remote client ca
   the split by model, which `/usage` shows.
 - **Who does not.** `-p` and the SDK print what happens from there on, and a TUI draws its tab from
   the file. Both tell none of it.
+
+## 40. `--remote` is the TUI's alone
+
+**Decision.** `-p` and the SDK refuse `--remote` before they dial, and name what works: `ssh <host>
+maki -p`, with the input on stdin.
+
+This replaces what decision 28 says of headless runs: that `--remote` runs `-p` and the SDK, the
+second half of "A dropped link" (3 sends, an error result with a hint to resume), "Stopping" and
+"Asks". The client in the example of decision 5 is an editor now. The TUI, `maki acp --attach` and
+`maki attach` reach the daemon as before.
+
+**Why.** Such a script joined the session a person had open, denied his asks and ended it. ssh runs
+the same script on the host without any of that, and nothing needed more.
+
+**Consequences.**
+- `-p` and the SDK always run on a host of their own process. So their link never drops, trust is
+  settled before the session starts, and they own every session they open.
+- A run no longer goes on when the link of its script drops. Whoever needs that runs `maki -p` in
+  `tmux` or under a service manager on the host.
+- What stays refused with `--remote` and `maki acp --attach` is one list, for one reason: the flag
+  does not reach a session of `maki serve`. `--session-id`, `--fork-session` and `--exit-on-done` are
+  on it for the editor too, which dropped them before.

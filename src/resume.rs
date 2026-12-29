@@ -1,14 +1,14 @@
 //! What `-c`, `-r`, `--fork-session` and `--session-id` mean. One definition,
 //! so the TUI, the SDK and `--print` cannot disagree about a flag again. The
-//! TUI resolves them against storage ([`resolve`]), and the headless modes
-//! through the host they run on ([`open`]), so they work on any host.
+//! TUI on this machine resolves them against storage ([`resolve`]). The
+//! headless modes and `--remote` do through their host ([`open`]).
 
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Report, bail, eyre};
+use color_eyre::eyre::{Report, eyre};
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
@@ -35,10 +35,6 @@ const ID_IN_USE_FORK_HINT: &str = "pass -r/--resume to continue it, or drop --se
 /// but splits off from it, and dropping the flag starts over here.
 const BUSY_HINT: &str = "  --fork-session  work on a copy of it
   or drop -c/-r to start a new session here";
-const FORK_ID_IGNORED: &str =
-    "the host forked under an id of its own, it is older than --session-id needs";
-const FORK_NOT_DELETED: &str = "could not delete the fork the host made under its own id";
-
 pub struct Resolved {
     /// The id this run writes under: the resumed one, `--session-id`, a fresh
     /// fork id, or a generated one. Always concrete, so every caller can report
@@ -286,7 +282,7 @@ fn with_busy_hint(e: SessionError) -> Report {
     }
 }
 
-/// A session a headless run opened on its host, and how it started.
+/// A session opened on its host, and how it started.
 pub struct Opened {
     pub info: SessionInfo,
     pub start_type: &'static str,
@@ -368,15 +364,6 @@ pub async fn open(
             return Err(refused(e, &host.info(), target.as_ref(), cli.fork_session));
         }
     };
-    if let Some(target) = target.filter(|_| !in_place)
-        && info.id.0.parse::<MakiId>().ok() != Some(target.id())
-    {
-        // Nobody asked for a fork under this id, so it would only linger.
-        if let Err(error) = host.delete(info.id.clone()).await {
-            warn!(session = %info.id, %error, "{FORK_NOT_DELETED}");
-        }
-        bail!("{FORK_ID_IGNORED}: {}", info.id);
-    }
     Ok(Opened { info, start_type })
 }
 
@@ -483,7 +470,6 @@ mod tests {
     const OLDER_ID: &str = "CNK1hV6GWoysH3KQMm5wv";
     const NEWEST_ID: &str = "CNK1hV6GWoysH3KQMm5ww";
     const ORIGINAL_FREE: &str = "a fork holds its copy, not the session it copied";
-    const FORK_KEPT: &str = "the fork made under the host's own id must not linger";
     const TEMPDIR: &str = "create a temp dir";
     const CLAIMED: &str = "claim the session";
     const SAVED: &str = "write session to disk";
@@ -835,28 +821,17 @@ mod tests {
     }
 
     /// A host that answers every open with the id it was proposed, or the
-    /// source's, and lists `stored`. An older one mints a fork's id.
+    /// source's, and lists `stored`.
     struct Recorder {
         stored: Vec<SessionSummary>,
-        takes_fork_id: bool,
         opened: Mutex<Vec<HostOpen>>,
-        deleted: Mutex<Vec<SessionId>>,
     }
 
     impl Recorder {
         fn listing(stored: Vec<SessionSummary>) -> Self {
             Self {
                 stored,
-                takes_fork_id: true,
                 opened: Mutex::default(),
-                deleted: Mutex::default(),
-            }
-        }
-
-        fn older() -> Self {
-            Self {
-                takes_fork_id: false,
-                ..Self::listing(Vec::new())
             }
         }
 
@@ -869,7 +844,6 @@ mod tests {
     impl SessionApi for Recorder {
         async fn open(&self, req: HostOpen) -> Result<SessionInfo, ApiError> {
             let id = match &req {
-                HostOpen::Fork { .. } if !self.takes_fork_id => None,
                 HostOpen::New { id, .. } | HostOpen::Fork { id, .. } => id.clone(),
                 HostOpen::Resume { id, .. } => Some(id.clone()),
                 HostOpen::Unknown(_) => None,
@@ -908,9 +882,8 @@ mod tests {
             Err(unused())
         }
 
-        async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
-            self.deleted.lock().unwrap().push(id);
-            Ok(())
+        async fn delete(&self, _id: SessionId) -> Result<(), ApiError> {
+            Err(unused())
         }
 
         fn info(&self) -> HostInfo {
@@ -1033,35 +1006,5 @@ mod tests {
 
         assert_eq!(opened.start_type, START_FRESH);
         assert_eq!(asked(host.opened()), Asked::New(None));
-    }
-
-    /// An older host ignores the proposed id, so the fork it made under
-    /// its own is nobody's and goes before the run fails.
-    #[tokio::test]
-    async fn a_fork_under_an_id_the_host_ignored_is_deleted() {
-        let host = Recorder::older();
-        let cli = Cli::parse_from([
-            "maki",
-            "-r",
-            HEX_SESSION_ID,
-            "--session-id",
-            UNUSED_SESSION_ID,
-        ]);
-
-        let refused = open(
-            &host,
-            &cli,
-            Path::new(RESUME_CWD),
-            policy(),
-            StartConfig::default(),
-        )
-        .await;
-
-        assert!(refused.is_err(), "{FORK_KEPT}");
-        assert_eq!(
-            *host.deleted.lock().unwrap(),
-            vec![SessionId(MINTED_ID.into())],
-            "{FORK_KEPT}"
-        );
     }
 }

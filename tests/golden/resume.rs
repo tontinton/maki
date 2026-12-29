@@ -8,8 +8,6 @@ use test_case::test_case;
 
 use crate::acp;
 use crate::harness::{MODEL, Peer, Sandbox};
-#[cfg(target_os = "linux")]
-use crate::remote::{HOST, REMOTE_FLAG, Remote};
 use crate::scripted_provider::{ScriptedProvider, Turn};
 
 const PRINT: &str = "-p";
@@ -96,40 +94,4 @@ fn a_run_here_resumes_on_the_model_of_today(flags: &[&str], expected: &str) {
     let (sandbox, provider) = machine();
     let models = ran_on(&provider, flags, || sandbox.command(&provider));
     assert_eq!(models, [MODEL, expected]);
-}
-
-#[cfg(target_os = "linux")]
-#[test_case(&[], MODEL ; "it_had")]
-#[test_case(&[MODEL_FLAG, NAMED], NAMED ; "the_run_names")]
-fn a_run_on_a_host_resumes_on_the_model(flags: &[&str], expected: &str) {
-    let (sandbox, provider) = machine();
-    let remote = Remote::new(&sandbox, &provider);
-    let models = ran_on(&provider, flags, || {
-        let mut command = remote.command(&sandbox, &provider);
-        command.args([REMOTE_FLAG, HOST]);
-        command
-    });
-    assert_eq!(models, [MODEL, expected]);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_run_on_a_host_says_that_its_model_is_gone() {
-    let (sandbox, provider) = machine();
-    let remote = Remote::new(&sandbox, &provider);
-    let run = |args: &[&str]| {
-        let mut command = remote.command(&sandbox, &provider);
-        command.args(args);
-        let run = Peer::spawn(command).finish();
-        assert_eq!(run.exit_code(), Some(0), "{}", run.stderr());
-        run
-    };
-    run(&[REMOTE_FLAG, HOST, PRINT, MODEL_FLAG, MODEL, PROMPT]);
-    run(&["serve", "stop"]);
-    configure(&sandbox, &format!("\"{MODEL}\""));
-
-    let resumed = run(&[REMOTE_FLAG, HOST, PRINT, CONTINUE, PROMPT]);
-    let told = resumed.stderr();
-    assert!(told.contains(MODEL) && told.contains(DEFAULT), "{told}");
-    assert_eq!(models(&provider), [MODEL, DEFAULT]);
 }

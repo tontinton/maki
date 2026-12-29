@@ -64,14 +64,6 @@ pub struct UnsupportedFlag {
     supported: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Error)]
-pub enum RemoteFlagError {
-    #[error("--{0} does not reach a remote host, whose own config runs the session")]
-    LocalOnly(&'static str),
-    #[error("the TUI does not take --{0} on a remote host")]
-    NotInTui(&'static str),
-}
-
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
     #[default]
@@ -231,9 +223,10 @@ pub struct Cli {
     #[arg(long)]
     pub include_partial_messages: bool,
 
-    /// Run the session on a `maki serve` elsewhere: `host[:folder]` over ssh,
-    /// or `unix:<socket>`. It goes on there if the link drops or maki quits.
-    /// The TUI on a remote host is a preview
+    /// Open the TUI on a session of a `maki serve` elsewhere: `host[:folder]`
+    /// over ssh, or `unix:<socket>`. The session goes on there if the link
+    /// drops or maki quits. This is a preview. A script runs `ssh host maki -p`
+    /// instead
     #[arg(long, value_name = "TARGET")]
     pub remote: Option<Target>,
 
@@ -377,7 +370,7 @@ impl Cli {
             ScopedFlag {
                 name: "remote",
                 set: self.remote.is_some(),
-                paths: &[RunPath::Tui, RunPath::Print, RunPath::Sdk],
+                paths: &[RunPath::Tui],
             },
             ScopedFlag {
                 name: "system-prompt",
@@ -435,11 +428,17 @@ impl Cli {
         })
     }
 
-    /// `--remote` and `maki acp --attach` run sessions on the host's own
-    /// config, so a flag that only shapes this process's stack is refused
-    /// rather than dropped. The TUI there takes `-c`, `-r`, `-m` and
-    /// `--yolo`, and no other flag that says how a session starts or ends.
-    pub fn check_remote_flags(&self) -> Result<(), RemoteFlagError> {
+    /// `--remote` opens the TUI alone. A session of `maki serve` runs on the
+    /// host's own config, so a flag that would not reach it is refused rather
+    /// than dropped. Runs ahead of [`Self::check_run_path_flags`], which
+    /// cannot tell a script what to run instead.
+    pub fn check_remote_flags(&self) -> Result<()> {
+        if let Some(target) = self.remote.as_ref().filter(|_| self.print) {
+            let instead = target.script_command();
+            bail!(
+                "--remote only opens the TUI. A script runs maki on the host: `{instead}`, with its input on stdin"
+            );
+        }
         let attached = matches!(self.command, Some(Command::Acp { attach: true, .. }));
         if self.remote.is_none() && !attached {
             return Ok(());
@@ -448,28 +447,23 @@ impl Cli {
         let local = [
             ("system-prompt", host_prompt.replaces()),
             ("append-system-prompt", host_prompt.appends()),
-            ("max-turns", self.max_turns.is_some()),
-            ("max-budget-usd", self.max_budget_usd.is_some()),
             ("allowed-tools", !self.allowed_tools.is_empty()),
             ("disallowed-tools", !self.disallowed_tools.is_empty()),
             ("no-commands", self.no_commands),
             ("trust", self.trust),
             ("no-plugins", self.no_plugins),
-        ];
-        if let Some((flag, _)) = local.into_iter().find(|(_, set)| *set) {
-            return Err(RemoteFlagError::LocalOnly(flag));
-        }
-        let not_in_tui = [
             ("session-id", self.session_id.is_some()),
             ("fork-session", self.fork_session),
             ("exit-on-done", self.exit_on_done),
-            ("background-timeout", self.background_timeout.is_some()),
+            // An editor's sessions do get it.
+            (
+                "background-timeout",
+                self.background_timeout.is_some() && !attached,
+            ),
         ];
-        match not_in_tui.into_iter().find(|(_, set)| *set) {
-            Some((flag, _)) if self.run_path() == RunPath::Tui => {
-                Err(RemoteFlagError::NotInTui(flag))
-            }
-            _ => Ok(()),
+        match local.into_iter().find(|(_, set)| *set) {
+            Some((flag, _)) => bail!("--{flag} does not reach a session of `maki serve`"),
+            None => Ok(()),
         }
     }
 
@@ -951,8 +945,6 @@ mod tests {
     #[test_case(&["--max-turns", "3"], Some("max-turns") ; "tui_max_turns")]
     #[test_case(&["-p", "--permission-mode", "plan"], Some("permission-mode") ; "print_permission_mode")]
     #[test_case(&["--image", "a.png"], Some("image") ; "tui_image")]
-    #[test_case(&["-p", "--remote", "box"], None ; "print_remote")]
-    #[test_case(&["-p", "--input-format", "stream-json", "--remote", "box"], None ; "sdk_remote")]
     #[test_case(&["--remote", "box"], None ; "tui_remote")]
     #[test_case(&["--remote", "box", "--image", "a.png"], Some("image") ; "tui_remote_image")]
     #[test_case(&["--remote", "box", "acp"], Some("remote") ; "acp_remote")]
@@ -962,29 +954,33 @@ mod tests {
         assert_eq!(checked.err().map(|e| e.flag), rejected);
     }
 
-    #[test_case(&["-p", "--remote", "box", "--max-turns", "3"], Some(RemoteFlagError::LocalOnly("max-turns")) ; "remote_max_turns")]
-    #[test_case(&["-p", "--remote", "box", "--append-system-prompt", APPEND], Some(RemoteFlagError::LocalOnly("append-system-prompt")) ; "remote_append")]
-    #[test_case(&["-p", "--remote", "box", "--yolo", "-m", "a/b", "-c"], None ; "remote_session_flags")]
-    #[test_case(&["--trust", "acp", "--attach"], Some(RemoteFlagError::LocalOnly("trust")) ; "attached_trust")]
-    #[test_case(&["acp", "--attach"], None ; "attached")]
-    #[test_case(&["-p", "--remote", "box", "--no-plugins"], Some(RemoteFlagError::LocalOnly("no-plugins")) ; "remote_no_plugins")]
-    #[test_case(&["--no-plugins", "acp", "--attach"], Some(RemoteFlagError::LocalOnly("no-plugins")) ; "attached_no_plugins")]
-    #[test_case(&["-p", "--max-turns", "3"], None ; "local_max_turns")]
-    #[test_case(&["--remote", "box", "-m", "a/b", "--yolo", "-c"], None ; "tui_flags")]
+    /// The refusal names `rejected`: the flag, or for a script what it runs
+    /// instead.
+    #[test_case(&["-p", "--remote", "box"], Some("`ssh box maki -p`") ; "print")]
+    #[test_case(&["-p", "--input-format", "stream-json", "--remote", "box"], Some("`ssh box maki -p`") ; "sdk")]
+    #[test_case(&["-p", "--max-turns", "3"], None ; "local_print")]
+    #[test_case(&["--remote", "box", "-m", "a/b", "--yolo", "-c"], None ; "tui")]
     #[test_case(&["--remote", "box:/srv/app", "-r", SESSION_ID], None ; "tui_resume")]
-    #[test_case(&["--remote", "box", "--trust"], Some(RemoteFlagError::LocalOnly("trust")) ; "tui_trust")]
-    #[test_case(&["--remote", "box", "--session-id", SESSION_ID], Some(RemoteFlagError::NotInTui("session-id")) ; "tui_session_id")]
-    #[test_case(&["--remote", "box", "-c", "--fork-session"], Some(RemoteFlagError::NotInTui("fork-session")) ; "tui_fork")]
-    #[test_case(&["--remote", "box", "--exit-on-done"], Some(RemoteFlagError::NotInTui("exit-on-done")) ; "tui_exit_on_done")]
-    #[test_case(&["--remote", "box", "--background-timeout", "9"], Some(RemoteFlagError::NotInTui("background-timeout")) ; "tui_background_timeout")]
-    #[test_case(&["-p", "--remote", "box", "-c", "--fork-session", "--background-timeout", "9"], None ; "print_fork")]
-    fn a_flag_only_this_process_reads_is_refused_for_a_remote_host(
-        args: &[&str],
-        rejected: Option<RemoteFlagError>,
-    ) {
-        let checked = parse(args).check_remote_flags();
+    #[test_case(&["--remote", "box", "--append-system-prompt", APPEND], Some("--append-system-prompt") ; "tui_append")]
+    #[test_case(&["--remote", "box", "--trust"], Some("--trust") ; "tui_trust")]
+    #[test_case(&["--remote", "box", "--no-plugins"], Some("--no-plugins") ; "tui_no_plugins")]
+    #[test_case(&["--remote", "box", "--session-id", SESSION_ID], Some("--session-id") ; "tui_session_id")]
+    #[test_case(&["--remote", "box", "-c", "--fork-session"], Some("--fork-session") ; "tui_fork")]
+    #[test_case(&["--remote", "box", "--exit-on-done"], Some("--exit-on-done") ; "tui_exit_on_done")]
+    #[test_case(&["--remote", "box", "--background-timeout", "9"], Some("--background-timeout") ; "tui_background_timeout")]
+    #[test_case(&["acp", "--attach"], None ; "attached")]
+    #[test_case(&["--background-timeout", "0", "acp", "--attach"], None ; "attached_background_timeout")]
+    #[test_case(&["--trust", "acp", "--attach"], Some("--trust") ; "attached_trust")]
+    #[test_case(&["--no-plugins", "acp", "--attach"], Some("--no-plugins") ; "attached_no_plugins")]
+    fn what_never_reaches_maki_serve_is_refused(args: &[&str], rejected: Option<&str>) {
+        let refusal = parse(args)
+            .check_remote_flags()
+            .err()
+            .map(|e| e.to_string());
 
-        assert_eq!(checked.err(), rejected);
+        assert_eq!(refusal.is_some(), rejected.is_some(), "{refusal:?}");
+        let refusal = refusal.unwrap_or_default();
+        assert!(refusal.contains(rejected.unwrap_or_default()), "{refusal}");
     }
 
     #[test_case(&["acp", "--attach", "-m", "a/b"] ; "a_model")]
