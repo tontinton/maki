@@ -65,7 +65,7 @@ fn a_moved_call_keeps_reaching_the_tab_after_a_respawn() {
     let outcome = world
         .host
         .event_handle()
-        .request_background(PARK_ID.to_owned());
+        .request_background_in(world.chat(), PARK_ID.to_owned());
     assert_eq!(
         wait_reply(outcome, WAIT).expect(NO_OUTCOME),
         MoveOutcome::Moved
@@ -80,7 +80,7 @@ fn a_moved_call_keeps_reaching_the_tab_after_a_respawn() {
     world
         .host
         .event_handle()
-        .request_click(PARK_ID.to_owned(), 0);
+        .request_click(world.chat(), PARK_ID.to_owned(), 0);
 
     world.wait_for(|event| matches!(event, AgentEvent::ToolParts { id, .. } if id == PARK_ID));
 }

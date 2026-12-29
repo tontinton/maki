@@ -35,15 +35,11 @@ const UNATTENDED_RUN_ID: u64 = 0;
 static LIVE_SESSIONS: LazyLock<Mutex<HashMap<MakiId, Weak<LiveSession>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Subagent mailboxes by task id, so a plugin that only sees the id in an
-/// event can reach one. The session that opened the task guards it.
-static LIVE_TASKS: LazyLock<Mutex<HashMap<String, TaskEntry>>> =
+/// Subagent mailboxes by the session that opened the task and the task's id,
+/// which is unique within that session alone. A plugin that only sees the id in
+/// an event reaches one through it.
+static LIVE_TASKS: LazyLock<Mutex<HashMap<(MakiId, String), SessionMailbox>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-struct TaskEntry {
-    parent: MakiId,
-    mailbox: SessionMailbox,
-}
 
 /// Every frontend registers the mailbox, but only an interactive agent loop
 /// publishes a seed. The seed is held weakly, so it dies with its loop. The
@@ -474,37 +470,26 @@ impl SessionMailbox {
         display: Option<&str>,
         wake: bool,
     ) -> Result<(), MailboxError> {
-        let tasks = lock(&LIVE_TASKS);
-        let entry = tasks
-            .get(task_id)
-            .filter(|entry| entry.parent == session_id)
-            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry
-            .mailbox
+        Self::of_task(session_id, task_id)?
             .change(|state| state.push(observation(text, display), wake));
         Ok(())
     }
 
-    /// Makes `task_id` reachable through [`Self::notify_task`].
-    pub fn track_task(&self, task_id: &str, parent: MakiId) {
-        lock(&LIVE_TASKS).insert(
-            task_id.to_owned(),
-            TaskEntry {
-                parent,
-                mailbox: self.clone(),
-            },
-        );
+    fn of_task(session_id: MakiId, task_id: &str) -> Result<Self, MailboxError> {
+        lock(&LIVE_TASKS)
+            .get(&(session_id, task_id.to_owned()))
+            .cloned()
+            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))
     }
 
-    /// Drops the entry only while it is this mailbox's: siblings can share a task id.
-    pub fn untrack_task(&self, task_id: &str) {
-        let mut tasks = lock(&LIVE_TASKS);
-        if tasks
-            .get(task_id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.mailbox.live, &self.live))
-        {
-            tasks.remove(task_id);
-        }
+    /// Makes `task_id` of `parent` reachable through [`Self::notify_task`].
+    pub fn track_task(&self, task_id: &str, parent: MakiId) {
+        lock(&LIVE_TASKS).insert((parent, task_id.to_owned()), self.clone());
+    }
+
+    /// Goes by the mailbox and not by the task id, which siblings can share.
+    pub fn untrack_task(&self) {
+        lock(&LIVE_TASKS).retain(|_, mailbox| !Arc::ptr_eq(&mailbox.live, &self.live));
     }
 
     /// Queues a compaction for `session_id`. A running agent applies it
@@ -527,12 +512,7 @@ impl SessionMailbox {
         task_id: &str,
         instructions: Option<String>,
     ) -> Result<(), MailboxError> {
-        let tasks = lock(&LIVE_TASKS);
-        let entry = tasks
-            .get(task_id)
-            .filter(|entry| entry.parent == session_id)
-            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry.mailbox.queue_compact(CompactRequest {
+        Self::of_task(session_id, task_id)?.queue_compact(CompactRequest {
             instructions,
             deferred: false,
         })
@@ -1766,7 +1746,7 @@ mod tests {
         SessionMailbox::notify_task(parent, &task_id, NOTICE_BODY.into(), None, false).unwrap();
 
         assert_eq!(text(&subagent.drain().remove(0)), NOTICE_BODY);
-        subagent.untrack_task(&task_id);
+        subagent.untrack_task();
     }
 
     #[test]
@@ -1778,12 +1758,38 @@ mod tests {
         let newer = SessionMailbox::register(MakiId::generate());
         newer.track_task(&task_id, parent);
 
-        older.untrack_task(&task_id);
+        older.untrack_task();
         SessionMailbox::notify_task(parent, &task_id, NOTICE_BODY.into(), None, false).unwrap();
 
         assert_eq!(text(&newer.drain().remove(0)), NOTICE_BODY);
         assert!(older.drain().is_empty());
-        newer.untrack_task(&task_id);
+        newer.untrack_task();
+    }
+
+    /// Some providers number their calls, so two sessions can each run a task
+    /// of the same id.
+    #[test]
+    fn a_task_id_reaches_the_subagent_of_the_session_that_names_it() {
+        let parents = [MakiId::generate(), MakiId::generate()];
+        let task_id = MakiId::generate().to_string();
+        let subagents = parents.map(|parent| {
+            let subagent = SessionMailbox::register(MakiId::generate());
+            subagent.track_task(&task_id, parent);
+            subagent
+        });
+        let notify =
+            |parent| SessionMailbox::notify_task(parent, &task_id, NOTICE_BODY.into(), None, false);
+
+        for (parent, subagent) in parents.into_iter().zip(&subagents) {
+            notify(parent).unwrap();
+            assert_eq!(subagent.drain().len(), 1);
+        }
+
+        subagents[1].untrack_task();
+        assert!(notify(parents[1]).is_err());
+        notify(parents[0]).unwrap();
+        assert_eq!(subagents[0].drain().len(), 1);
+        subagents[0].untrack_task();
     }
 
     #[test_case(false ; "never tracked")]
@@ -1794,7 +1800,7 @@ mod tests {
         if tracked {
             let subagent = SessionMailbox::register(MakiId::generate());
             subagent.track_task(&task_id, parent);
-            subagent.untrack_task(&task_id);
+            subagent.untrack_task();
         }
 
         let error = SessionMailbox::notify_task(parent, &task_id, NOTICE_BODY.into(), None, false)
@@ -1823,7 +1829,7 @@ mod tests {
 
         assert!(stranger.is_err());
         assert!(subagent.drain().is_empty());
-        subagent.untrack_task(&task_id);
+        subagent.untrack_task();
     }
 
     #[test]

@@ -228,7 +228,7 @@ impl Run {
     }
 
     fn request_move(&self) -> MoveOutcome {
-        request_move(&self.handle, &self.call_id)
+        request_move(&self.handle, self.session, &self.call_id)
     }
 
     fn move_to_background(&self) -> String {
@@ -610,7 +610,7 @@ fn the_view_ends_on_the_line_the_final_reply_ends_on(stop: bool) {
     run.move_to_background();
 
     if stop {
-        run.handle.cancel_plugin_session(&run.call_id);
+        run.handle.stop_task(run.session, &run.call_id);
     } else {
         run.release();
     }

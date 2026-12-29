@@ -13673,7 +13673,7 @@ fn background_key_names_its_own_session() {
 
     assert_eq!(
         probe.try_recv(),
-        Some((Some(app.state.session.id), TASK_ID.to_owned()))
+        Some((app.state.session.id, TASK_ID.to_owned()))
     );
 }
 

@@ -1658,7 +1658,7 @@ mod tests {
                 .take_compact()
                 .is_some_and(|request| request.instructions.is_none())
         );
-        subagent.untrack_task(&task_id);
+        subagent.untrack_task();
     }
 
     #[test]
@@ -1738,7 +1738,7 @@ mod tests {
         let messages = subagent.drain();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].first_text_content(), Some("built"));
-        subagent.untrack_task(&task_id);
+        subagent.untrack_task();
     }
 
     #[test_case(" agent-1 finished ", Some("agent-1 finished"); "trimmed")]

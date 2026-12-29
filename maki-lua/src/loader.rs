@@ -11,9 +11,9 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use include_dir::{Dir, File, include_dir};
+use maki_agent::SessionEndReason;
 use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
-use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use maki_protocol::{SubscriptionId, UiEvent};
 use maki_providers::plugin::{DeclAuthority, keep_granted};
@@ -42,7 +42,7 @@ use crate::plugin_permissions::{
 };
 use crate::runtime::{
     self, ClickFallback, ConfigScope, EndSession, LoadChunk, LoadContext, LuaThread, MoveOutcome,
-    MoveRequest, Request, RestoreItem,
+    MoveRequest, MoveTrigger, Request, RestoreItem,
 };
 use maki_agent::prompt::ResolvedPrompts;
 use maki_storage::id::{MakiId, SessionRef};
@@ -1128,17 +1128,13 @@ impl EventHandle {
         self.floats.take_event(from, event);
     }
 
-    /// Esc in a plugin task's tab. Ends the session as stopped by the user,
-    /// so the plugin's pending `:prompt()` returns "stopped by user".
+    /// The user's stop of a background task of {chat}, like Esc in its tab. Ends
+    /// a session as stopped by the user, so the plugin's pending `:prompt()`
+    /// returns "stopped by user". Answers the plugin whose task it was,
+    /// `None` when {chat} runs none or it was stopped before.
+    ///
     /// Synchronous on purpose: the registry is a mutex the Lua thread shares,
     /// so a busy Lua thread cannot delay the stop.
-    pub fn cancel_plugin_session(&self, id: &str) {
-        self.background.stop(id, Cutter::User);
-    }
-
-    /// [`Self::cancel_plugin_session`] for a task of {chat} alone, since two
-    /// chats can have a call of the same id. Answers the plugin it was of, `None`
-    /// when {chat} runs none or it was stopped before.
     pub fn stop_task(&self, chat: MakiId, id: &str) -> Option<Arc<str>> {
         self.background.stop_in(chat, id)
     }
@@ -1285,8 +1281,9 @@ impl EventHandle {
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
     /// outside it (header line etc.).
-    pub fn request_click(&self, tool_use_id: String, row: usize) {
+    pub fn request_click(&self, chat: MakiId, tool_use_id: String, row: usize) {
         let _ = self.tx.send(Request::ClickTool {
+            chat,
             tool_use_id,
             row,
             fallback: None,
@@ -1299,37 +1296,28 @@ impl EventHandle {
     /// `event_tx`. Callers need no knowledge of the runtime's warm cache.
     pub fn request_click_with_fallback(
         &self,
+        chat: MakiId,
         tool_use_id: String,
         row: usize,
         item: RestoreItem,
         event_tx: maki_agent::EventSender,
     ) {
         let _ = self.tx.send(Request::ClickTool {
+            chat,
             tool_use_id,
             row,
             fallback: Some(Box::new(ClickFallback { item, event_tx })),
         });
     }
 
-    /// Asks the newest call of the id to move to the background, for a host
-    /// that runs one chat. The answer arrives once its `ctx:on_background` hook
-    /// ran.
-    pub fn request_background(&self, tool_use_id: String) -> oneshot::Receiver<MoveOutcome> {
-        self.request_move(None, tool_use_id)
-    }
-
-    /// [`Self::request_background`] for a call of {chat} alone, since two chats
-    /// can have a call of the same id.
+    /// Asks a call of {chat} to move to the background. The answer arrives once
+    /// its `ctx:on_background` hook ran.
     pub fn request_background_in(
         &self,
         chat: MakiId,
         tool_use_id: String,
     ) -> oneshot::Receiver<MoveOutcome> {
-        self.request_move(Some(chat), tool_use_id)
-    }
-
-    fn request_move(&self, chat: Option<MakiId>, id: String) -> oneshot::Receiver<MoveOutcome> {
-        let (request, rx) = MoveRequest::by_user(chat, id);
+        let (request, rx) = MoveRequest::new(chat, tool_use_id, MoveTrigger::User);
         let _ = self.moves.send(request);
         rx
     }

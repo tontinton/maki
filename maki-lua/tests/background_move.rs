@@ -27,6 +27,8 @@ const CALL_ID: &str = "toolu_move";
 const SUBAGENT_TASK_ID: &str = "toolu_subagent";
 const MOVABLE: &str = "movable";
 const PLAIN: &str = "plain";
+const CLICKABLE: &str = "clickable";
+const CLICKED: &str = "clicked";
 const RACING: &str = "racing";
 const SELF_MOVING: &str = "self_moving";
 const REPORTING: &str = "reporting";
@@ -64,7 +66,6 @@ const MOVED_AT_TIMEOUT: &str = "Hit its 0 s timeout and was moved to the backgro
 const DECLINED: &str = "movable declined to move";
 const TIMED_OUT: &str = "timed out after";
 const RUN_ENDED: &str = "the run this call reports to has ended";
-const ID_TAKEN: &str = "a background call of another session has the same id";
 const CANCELLED: &str = "cancelled";
 const HOOK: &str = "hook";
 /// `MAX_BACKGROUND_TASKS`, which the crate keeps private.
@@ -166,6 +167,14 @@ tool("plain", function(_, ctx)
   return "plain done"
 end)
 
+tool("clickable", function(_, ctx)
+  local buf = maki.ui.buf()
+  buf:on("click", function() buf:set_lines({ "clicked" }) end)
+  ctx:live_buf(buf)
+  park("clickable")
+  return "clickable done"
+end)
+
 tool("racing", function(_, ctx)
   local finished = false
   ctx:on_background(function()
@@ -259,8 +268,8 @@ impl Host {
         Self { reg, host, ui }
     }
 
-    fn request(&self) -> MoveOutcome {
-        request_move(&self.host.event_handle(), CALL_ID)
+    fn request(&self, chat: &Chat) -> MoveOutcome {
+        request_move(&self.host.event_handle(), chat.id, CALL_ID)
     }
 
     fn release(&self, name: &str) {
@@ -347,7 +356,7 @@ fn movable_input() -> Value {
 fn moved(host: &Host, chat: &Chat) -> Running {
     let mut running = Running::start(host, chat.id, MOVABLE, movable_input());
     running.wait_movable();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(chat), MoveOutcome::Moved);
     running
 }
 
@@ -445,7 +454,7 @@ fn a_call_can_move_after_its_namesake_ended(namesake_first: bool) {
     host.release(PLAIN);
     assert!(!namesake.result().backgrounded);
 
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(running.result().backgrounded);
     host.release(MOVABLE);
     host.task_done();
@@ -476,7 +485,7 @@ fn a_moved_call_still_reports_parts_after_its_namesake_ended() {
     let (chat, other) = (Chat::live(), Chat::live());
     let mut moving = Running::start(&host, chat.id, REPORTING, json!({}));
     moving.wait_movable();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(moving.result().backgrounded);
 
     let mut namesake = Running::start(&host, other.id, PLAIN, json!({}));
@@ -491,23 +500,68 @@ fn a_moved_call_still_reports_parts_after_its_namesake_ended() {
     );
 }
 
-/// A moved call is settled by its id alone, so the end of one would settle and
-/// stop the other.
 #[test]
-fn a_call_stays_while_another_chat_has_its_id_in_the_background() {
-    let host = Host::new();
-    let (chat, other) = (Chat::live(), Chat::live());
-    assert!(moved(&host, &other).result().backgrounded);
-    let mut running = Running::start(&host, chat.id, MOVABLE, movable_input());
-    running.wait_movable();
+fn two_chats_move_a_call_of_one_id_and_each_settles_its_own() {
+    let mut host = Host::new();
+    let (chat, stopped) = (Chat::live(), Chat::live());
+    for chat in [&chat, &stopped] {
+        assert!(moved(&host, chat).result().backgrounded);
+    }
 
-    assert_eq!(host.request(), MoveOutcome::NotMovable(ID_TAKEN.to_owned()));
-    assert_eq!(other.mailbox.unsettled(), [CALL_ID]);
+    host.host.event_handle().stop_task(stopped.id, CALL_ID);
+    host.task_done();
+    assert_eq!(stopped.mailbox.drain().len(), 1);
+    assert!(stopped.mailbox.unsettled().is_empty());
+    assert!(chat.mailbox.drain().is_empty());
+    assert_eq!(chat.mailbox.unsettled(), [CALL_ID]);
 
     host.release(MOVABLE);
-    let done = running.result();
-    assert!(!done.backgrounded);
-    assert_eq!(done_text(&done), (FINAL_REPLY.to_owned(), false));
+    assert_eq!(
+        done_text(&host.task_done()),
+        (FINAL_REPLY.to_owned(), false)
+    );
+    assert_eq!(chat.mailbox.drain().len(), 1);
+}
+
+/// Whichever started last, and also once both calls are over.
+#[test_case(true, false ; "the_first_while_it_runs")]
+#[test_case(false, false ; "the_last_while_it_runs")]
+#[test_case(true, true ; "the_first_once_it_ended")]
+#[test_case(false, true ; "the_last_once_it_ended")]
+fn a_click_reaches_the_call_of_its_own_chat(first: bool, ended: bool) {
+    let host = Host::new();
+    let chats = [Chat::live(), Chat::live()];
+    let [(early, early_body), (late, late_body)] = chats.each_ref().map(|chat| {
+        let mut call = Running::start(&host, chat.id, CLICKABLE, json!({}));
+        let body = wait_live_buf(&mut call.events, CALL_ID);
+        (call, body)
+    });
+    let bodies = [early_body, late_body];
+    let end = || {
+        host.release(CLICKABLE);
+        for call in [early, late] {
+            assert!(!call.result().backgrounded);
+        }
+    };
+    let target = usize::from(!first);
+    let click = || {
+        host.host
+            .event_handle()
+            .request_click(chats[target].id, CALL_ID.to_owned(), 0);
+        poll_until("the click never reached its call", || {
+            bodies[target].take().text().contains(CLICKED).then_some(())
+        });
+    };
+
+    if ended {
+        end();
+        click();
+    } else {
+        click();
+        end();
+    }
+
+    assert!(!bodies[1 - target].take().text().contains(CLICKED));
 }
 
 #[test]
@@ -517,7 +571,7 @@ fn a_second_request_finds_the_call_already_moved() {
     let running = moved(&host, &chat);
 
     assert_eq!(
-        host.request(),
+        host.request(&chat),
         MoveOutcome::NotMovable(ALREADY_MOVED.to_owned())
     );
 
@@ -534,7 +588,7 @@ fn clicks_still_reach_a_moved_call() {
 
     host.host
         .event_handle()
-        .request_click(CALL_ID.to_owned(), 0);
+        .request_click(chat.id, CALL_ID.to_owned(), 0);
 
     assert_eq!(
         done_text(&host.task_done()),
@@ -551,7 +605,7 @@ fn async_run_from_a_moved_call_outlives_its_final_reply() {
     let mut running = Running::start(&host, chat.id, LATE, json!({}));
     let body = wait_live_buf(&mut running.events, &running.id);
     running.wait_movable();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(running.result().backgrounded);
 
     host.release(LATE);
@@ -576,7 +630,10 @@ fn a_declining_hook_keeps_the_call_in_the_foreground(reason: Option<&str>, expec
     let mut running = Running::start(&host, chat.id, MOVABLE, input);
     running.wait_movable();
 
-    assert_eq!(host.request(), MoveOutcome::NotMovable(expected.to_owned()));
+    assert_eq!(
+        host.request(&chat),
+        MoveOutcome::NotMovable(expected.to_owned())
+    );
 
     host.release(MOVABLE);
     let result = running.result();
@@ -592,7 +649,7 @@ fn a_call_without_a_hook_has_nothing_to_move() {
     let mut running = Running::start(&host, chat.id, PLAIN, json!({}));
     running.wait_live_buf();
 
-    assert_eq!(host.request(), MoveOutcome::NoHook);
+    assert_eq!(host.request(&chat), MoveOutcome::NoHook);
 
     host.release(PLAIN);
     assert_eq!(
@@ -609,7 +666,7 @@ fn a_finish_that_beats_the_move_is_the_only_answer() {
     let mut running = Running::start(&host, chat.id, RACING, json!({}));
     running.wait_movable();
 
-    assert_eq!(host.request(), MoveOutcome::NoHook);
+    assert_eq!(host.request(&chat), MoveOutcome::NoHook);
 
     let result = running.result();
     assert!(!result.backgrounded);
@@ -630,7 +687,7 @@ fn a_nested_call_outlives_its_deadlines_once_the_scope_moved() {
         json!({ "sleep_ms": INNER_SLEEP_MS, "timeout": INNER_TIMEOUT_SECS }),
     );
     running.wait_movable();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(running.result().backgrounded);
 
     host.release(OUTER);
@@ -649,7 +706,7 @@ fn a_reload_passes_a_moved_call_with_a_parked_nested_child() {
     let chat = Chat::live();
     let mut running = Running::start(&host, chat.id, NESTING, json!({}));
     running.wait_movable();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(running.result().backgrounded);
 
     let (unloaded_tx, unloaded_rx) = sync_channel(1);
@@ -735,7 +792,7 @@ fn the_user_moves_a_subagents_call_and_it_reports_to_the_subagent() {
     });
     running.wait_movable();
 
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(running.result().backgrounded);
     assert_eq!(subagent.unsettled(), [CALL_ID]);
 
@@ -827,7 +884,7 @@ fn a_refused_entry_leaves_the_call_unmoved() {
     chat.mailbox.close();
 
     assert_eq!(
-        host.request(),
+        host.request(&chat),
         MoveOutcome::NotMovable(RUN_ENDED.to_owned())
     );
 
@@ -851,7 +908,7 @@ fn an_esc_while_the_hook_is_parked_ends_the_call_quietly() {
     let outcome = host
         .host
         .event_handle()
-        .request_background(CALL_ID.to_owned());
+        .request_background_in(chat.id, CALL_ID.to_owned());
     running.wait_live_buf();
 
     running.run.cancel();
@@ -877,7 +934,7 @@ fn a_call_over_the_task_cap_stays_in_the_foreground() {
         let mut running = Running::start_as(&host, chat.id, &id, MOVABLE, movable_input(), |_| {});
         running.wait_movable();
         assert_eq!(
-            request_move(&host.host.event_handle(), &id),
+            request_move(&host.host.event_handle(), chat.id, &id),
             MoveOutcome::Moved
         );
         assert!(running.result().backgrounded);
@@ -886,7 +943,7 @@ fn a_call_over_the_task_cap_stays_in_the_foreground() {
     let mut running = Running::start(&host, chat.id, MOVABLE, movable_input());
     running.wait_movable();
     assert_eq!(
-        host.request(),
+        host.request(&chat),
         MoveOutcome::NotMovable(format!("{TASK_CAP} {CAP_REACHED}"))
     );
 

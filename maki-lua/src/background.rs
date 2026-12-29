@@ -15,8 +15,8 @@ use std::time::Duration;
 use maki_agent::cancel::{CancelHandle, CancelToken, CancelTrigger};
 use maki_agent::{
     Activity, AgentEvent, AgentInput, AgentSeed, BackgroundNotice, Cutter, Delivery, EndReason,
-    Envelope, EventSender, MovedTrigger, SessionControl, SessionMailbox, TaskEnd, TaskLabel,
-    ToolDoneEvent, result_notice,
+    Envelope, EventSender, MovedTrigger, SessionControl, SessionMailbox, TaskEnd, TaskHome,
+    TaskLabel, ToolDoneEvent, result_notice,
 };
 use maki_storage::id::MakiId;
 use mlua::Lua;
@@ -117,6 +117,12 @@ pub(crate) struct BackgroundTask {
 }
 
 impl BackgroundTask {
+    /// Call ids are unique within a chat alone, so an id counts only with its
+    /// chat.
+    fn is(&self, chat: MakiId, id: &str) -> bool {
+        self.session == chat && self.info.id == id
+    }
+
     fn is_call(&self) -> bool {
         matches!(self.info.kind, Kind::Call { .. })
     }
@@ -273,6 +279,7 @@ pub(crate) struct BackgroundInfo {
 /// the entry under one lock, so exactly one settles the receipt.
 pub(crate) struct MovedEnd {
     registry: BackgroundTasks,
+    chat: MakiId,
     id: String,
     ui: Option<UnboundedSender<UiAction>>,
     landed: bool,
@@ -281,11 +288,13 @@ pub(crate) struct MovedEnd {
 impl MovedEnd {
     pub(crate) fn new(
         registry: BackgroundTasks,
+        chat: MakiId,
         id: String,
         ui: Option<UnboundedSender<UiAction>>,
     ) -> Self {
         Self {
             registry,
+            chat,
             id,
             ui,
             landed: false,
@@ -295,8 +304,10 @@ impl MovedEnd {
     pub(crate) fn land(mut self, done: Option<ToolDoneEvent>) {
         self.landed = true;
         match done {
-            Some(done) => self.registry.deliver(&self.id, done, self.ui.take()),
-            None => self.registry.lose(&self.id),
+            Some(done) => self
+                .registry
+                .deliver(self.chat, &self.id, done, self.ui.take()),
+            None => self.registry.lose(self.chat, &self.id),
         }
     }
 }
@@ -304,10 +315,13 @@ impl MovedEnd {
 impl Drop for MovedEnd {
     fn drop(&mut self) {
         if !self.landed {
-            self.registry.abandon(&self.id);
+            self.registry.abandon(self.chat, &self.id);
         }
     }
 }
+
+/// By the chat and the id of the call.
+type Waiters = HashMap<(MakiId, String), oneshot::Sender<String>>;
 
 /// Each session handle keeps a clone, and a handle dropped mid-prompt can
 /// close from another thread, hence the `Mutex`.
@@ -317,7 +331,7 @@ pub(crate) struct BackgroundTasks {
     /// The model's `task_stop`, parked until the final reply of the call it
     /// stopped. Whoever removes the sender decides who gets the output.
     /// Locked after `entries` when both are, never the other way round.
-    waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
+    waiters: Arc<Mutex<Waiters>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -383,26 +397,27 @@ impl BackgroundTasks {
         Ok(())
     }
 
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.locked().iter().any(|entry| entry.info.id == id)
+    #[cfg(test)]
+    fn contains(&self, chat: MakiId, id: &str) -> bool {
+        self.locked().iter().any(|e| e.is(chat, id))
     }
 
-    pub(crate) fn update(&self, id: &str, apply: impl FnOnce(&mut BackgroundTask)) {
-        if let Some(entry) = self.locked().iter_mut().find(|e| e.info.id == id) {
+    pub(crate) fn update(&self, chat: MakiId, id: &str, apply: impl FnOnce(&mut BackgroundTask)) {
+        if let Some(entry) = self.locked().iter_mut().find(|e| e.is(chat, id)) {
             apply(entry);
         }
     }
 
-    pub(crate) fn stopped_by(&self, id: &str) -> Option<Cutter> {
-        self.locked().iter().find(|e| e.info.id == id)?.stopped
+    pub(crate) fn stopped_by(&self, chat: MakiId, id: &str) -> Option<Cutter> {
+        self.locked().iter().find(|e| e.is(chat, id))?.stopped
     }
 
     /// Where moved call `id` reports, which the sessions it runs report to as
     /// well, so its caller reaches them too.
-    pub(crate) fn mailbox(&self, id: &str) -> Option<SessionMailbox> {
+    pub(crate) fn mailbox(&self, chat: MakiId, id: &str) -> Option<SessionMailbox> {
         self.locked()
             .iter()
-            .find(|e| e.info.id == id)?
+            .find(|e| e.is(chat, id))?
             .mailbox
             .clone()
     }
@@ -456,8 +471,8 @@ impl BackgroundTasks {
         Ok(names)
     }
 
-    pub(crate) fn remove(&self, id: &str) {
-        self.extract(|e| e.info.id == id);
+    pub(crate) fn remove(&self, chat: MakiId, id: &str) {
+        self.extract(|e| e.is(chat, id));
     }
 
     /// The stop is recorded before the work is cut short, so the work sees
@@ -465,42 +480,45 @@ impl BackgroundTasks {
     /// which needs its session, plugin and stop. Its work is fired right away,
     /// outside the lock. Nested sessions get the stop too: the token alone reads
     /// as a cancel, and a `task` in a stopped `batch` would offer a resume.
-    pub(crate) fn stop(&self, id: &str, by: Cutter) {
-        self.stop_where(id, by, |_| true);
+    pub(crate) fn stop(&self, chat: MakiId, id: &str, by: Cutter) {
+        self.stop_where(chat, id, by, |_| true);
     }
 
     /// The user's stop of what `chat` runs under `id`, unless it is over or
     /// somebody stopped it before. Answers the plugin it was of.
     pub(crate) fn stop_in(&self, chat: MakiId, id: &str) -> Option<Arc<str>> {
-        self.stop_where(id, Cutter::User, |e| {
+        self.stop_where(chat, id, Cutter::User, |e| {
             let is_running = match e.is_call() {
                 true => !e.cancel.stopped_by_host(),
                 false => e.live_session().is_some(),
             };
-            e.session == chat && e.stopped.is_none() && is_running
+            e.stopped.is_none() && is_running
         })
     }
 
     fn stop_where(
         &self,
+        chat: MakiId,
         id: &str,
         by: Cutter,
         is_target: impl Fn(&BackgroundTask) -> bool,
     ) -> Option<Arc<str>> {
         let (plugin, fired) = {
             let mut entries = self.locked();
-            let mut named = entries.iter_mut().filter(|e| e.info.id == id);
+            let mut named = entries.iter_mut().filter(|e| e.is(chat, id));
             let entry = named.find(|e| is_target(e))?;
             entry.stop(by);
             let plugin = Arc::clone(&entry.info.plugin);
             let fired = entry.is_call().then(|| entry.cancel.disarm());
-            for nested in entries.iter_mut().filter(|e| e.parent() == Some(id)) {
-                nested.stop(by);
+            for nested in entries.iter_mut() {
+                if nested.session == chat && nested.parent() == Some(id) {
+                    nested.stop(by);
+                }
             }
             (plugin, fired)
         };
         if fired.is_none() {
-            self.remove(id);
+            self.remove(chat, id);
         }
         Some(plugin)
     }
@@ -520,7 +538,7 @@ impl BackgroundTasks {
         // Armed before the stop fires, so a call that ignores the stop is
         // abandoned (cancel + the same wait) only after this gives up.
         let deadline = Instant::now() + wait;
-        let (reply, mut stopped) = self.begin_model_stop(mailbox, id)?;
+        let (chat, reply, mut stopped) = self.begin_model_stop(mailbox, id)?;
         let Some(mut reply) = reply else {
             return Ok(stopped);
         };
@@ -530,19 +548,19 @@ impl BackgroundTasks {
             .and_then(Result::ok);
         // Taken for an output that arrived too, whose receipt is settled under
         // this lock: a chat told of the stop must not still be owed the result.
-        lock(&self.waiters).remove(id);
+        lock(&self.waiters).remove(&(chat, id.to_owned()));
         stopped.output = arrived.or_else(|| reply.try_recv().ok());
         Ok(stopped)
     }
 
-    /// The final reply to wait on, which only a call has, and the stop so
-    /// far.
+    /// The chat of the stopped task, the final reply to wait on, which only a
+    /// call has, and the stop so far.
     fn begin_model_stop(
         &self,
         mailbox: Option<MakiId>,
         id: &str,
-    ) -> Result<(Option<oneshot::Receiver<String>>, ModelStop), String> {
-        let (reply, stopped) = {
+    ) -> Result<(MakiId, Option<oneshot::Receiver<String>>, ModelStop), String> {
+        let (chat, reply, stopped) = {
             let entries = self.locked();
             let stoppable = || entries.iter().filter(|e| e.stoppable_by(mailbox));
             let Some(target) = stoppable().find(|e| e.info.id == id) else {
@@ -552,7 +570,7 @@ impl BackgroundTasks {
             // go means a final reply can't land in the gap and go unseen.
             let reply = target.is_call().then(|| {
                 let (waiter, reply) = oneshot::channel();
-                lock(&self.waiters).insert(id.to_owned(), waiter);
+                lock(&self.waiters).insert((target.session, id.to_owned()), waiter);
                 reply
             });
             let stopped = ModelStop {
@@ -560,10 +578,10 @@ impl BackgroundTasks {
                 name: target.info.name.clone(),
                 parent: target.parent().map(str::to_owned),
             };
-            (reply, stopped)
+            (target.session, reply, stopped)
         };
-        self.stop(id, Cutter::Parent);
-        Ok((reply, stopped))
+        self.stop(chat, id, Cutter::Parent);
+        Ok((chat, reply, stopped))
     }
 
     /// The final reply of a moved call: tells the host, settles its receipt in
@@ -574,11 +592,12 @@ impl BackgroundTasks {
     /// died.
     pub(crate) fn deliver(
         &self,
+        chat: MakiId,
         id: &str,
         done: ToolDoneEvent,
         ui: Option<UnboundedSender<UiAction>>,
     ) {
-        let Some(mut task) = self.take(id) else {
+        let Some(mut task) = self.take(chat, id) else {
             tracing::debug!(id, "final reply of a background task that already settled");
             return;
         };
@@ -590,7 +609,7 @@ impl BackgroundTasks {
         let (text, display, end) = task.notice(&done, &output);
         task.tell_host(end, Some(&done));
         if let Some(mailbox) = &task.mailbox
-            && !self.hand_to_waiter(id, &output, mailbox)
+            && !self.hand_to_waiter(chat, id, &output, mailbox)
         {
             mailbox.settle(
                 id,
@@ -623,17 +642,17 @@ impl BackgroundTasks {
         }
     }
 
-    /// Sends the model the result of {part} of moved call `id` now, while the
+    /// Sends the model the result of {part} of the moved call now, while the
     /// rest keeps running. It is worded like the final reply of a call that
     /// moved alone, so the transcript reads the same either way. A part that
     /// ran as subagent `task` is named by that id, the one the receipt gave
     /// it, so the model can tell which of its tasks ended. Says `false` once
     /// the call stopped or has its final reply, because that reply will carry
-    /// the part and explain the stop. Also `false` when nothing waits on `id`
-    /// any more.
+    /// the part and explain the stop. Also `false` when nothing waits on the
+    /// call any more.
     pub(crate) fn report_part(
         &self,
-        id: &str,
+        home: &TaskHome,
         task: Option<&str>,
         part: &TaskLabel,
         failed: bool,
@@ -643,15 +662,15 @@ impl BackgroundTasks {
         let Some(mailbox) = self
             .locked()
             .iter()
-            .find(|e| e.info.id == id && is_running_call(e) && !e.has_final())
+            .find(|e| e.is(home.chat, &home.id) && is_running_call(e) && !e.has_final())
             .and_then(|e| e.mailbox.clone())
         else {
             return false;
         };
-        let named = task.unwrap_or(id);
+        let named = task.unwrap_or(&home.id);
         let (text, display, end) = result_notice(part, named, failed, false, output);
         mailbox.report_part(
-            id,
+            &home.id,
             BackgroundNotice {
                 text,
                 display: Some(&display),
@@ -664,24 +683,30 @@ impl BackgroundTasks {
 
     /// Marks the final reply of moved call `id` as existing, so a host dying
     /// from here on leaves the call to [`Self::deliver`].
-    pub(crate) fn final_ready(&self, id: &str) {
-        self.update(id, |e| e.replied = true);
+    pub(crate) fn final_ready(&self, chat: MakiId, id: &str) {
+        self.update(chat, id, |e| e.replied = true);
     }
 
     /// Takes the entry out whole, so whoever gets it is the one that settles
     /// it.
-    fn take(&self, id: &str) -> Option<BackgroundTask> {
+    fn take(&self, chat: MakiId, id: &str) -> Option<BackgroundTask> {
         let mut entries = self.locked();
-        let at = entries.iter().position(|e| e.info.id == id)?;
+        let at = entries.iter().position(|e| e.is(chat, id))?;
         Some(entries.remove(at))
     }
 
     /// Under the lock the timeout path takes to withdraw, so the output goes to
     /// exactly one of the stop and the run's mailbox.
-    fn hand_to_waiter(&self, id: &str, output: &str, mailbox: &SessionMailbox) -> bool {
+    fn hand_to_waiter(
+        &self,
+        chat: MakiId,
+        id: &str,
+        output: &str,
+        mailbox: &SessionMailbox,
+    ) -> bool {
         let mut waiters = lock(&self.waiters);
         let handed = waiters
-            .remove(id)
+            .remove(&(chat, id.to_owned()))
             .is_some_and(|waiter| waiter.send(output.to_owned()).is_ok());
         if handed {
             mailbox.settle(id, None);
@@ -693,9 +718,9 @@ impl BackgroundTasks {
     /// dropped it, and with it the tail that lands the final reply. The work
     /// ends as if it never moved, and its receipt cannot come back as lost on
     /// resume.
-    pub(crate) fn abandon(&self, id: &str) {
+    pub(crate) fn abandon(&self, chat: MakiId, id: &str) {
         self.settle_unanswered(
-            |e| e.info.id == id,
+            |e| e.is(chat, id),
             |task, mailbox| {
                 mailbox.forget(&task.info.id);
             },
@@ -704,8 +729,8 @@ impl BackgroundTasks {
 
     /// A moved call whose work ended without a final reply, its Lua task
     /// gone with the host or a panic.
-    pub(crate) fn lose(&self, id: &str) {
-        self.settle_unanswered(|e| e.info.id == id, BackgroundTask::report_lost);
+    pub(crate) fn lose(&self, chat: MakiId, id: &str) {
+        self.settle_unanswered(|e| e.is(chat, id), BackgroundTask::report_lost);
     }
 
     pub(crate) fn end_session(&self, session: MakiId) {
@@ -803,7 +828,7 @@ impl BackgroundTasks {
 
     fn drop_waiters(&self, ended: &[BackgroundTask]) {
         if !ended.is_empty() {
-            lock(&self.waiters).retain(|id, _| ended.iter().all(|e| e.info.id != *id));
+            lock(&self.waiters).retain(|(chat, id), _| !ended.iter().any(|e| e.is(*chat, id)));
         }
     }
 
@@ -1020,10 +1045,10 @@ pub(crate) mod tests {
         let id = opened.info.id.clone();
         registry.register(opened).unwrap();
 
-        registry.stop(&id, Cutter::User);
+        registry.stop(session, &id, Cutter::User);
 
         assert!(token.is_cancelled());
-        assert!(!registry.contains(&id));
+        assert!(!registry.contains(session, &id));
     }
 
     /// The owner token carries what the call left running, like a highlight.
@@ -1039,9 +1064,9 @@ pub(crate) mod tests {
         registry.register(entry).unwrap();
 
         if stopped {
-            registry.stop(CALL_ID, Cutter::User);
+            registry.stop(session, CALL_ID, Cutter::User);
         }
-        registry.deliver(CALL_ID, done(OUTPUT, false), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, false), None);
 
         assert!(call.cancel().is_cancelled());
         assert_eq!(call.owner().is_cancelled(), stopped);
@@ -1080,12 +1105,12 @@ pub(crate) mod tests {
         let (mailbox, _seed) = live(session);
         let (registry, token) = registry_with_call(session);
         if let Some(stop) = stop {
-            registry.stop(CALL_ID, stop);
+            registry.stop(session, CALL_ID, stop);
             assert!(token.is_cancelled());
-            assert!(registry.contains(CALL_ID), "{KEPT_UNTIL_DELIVER}");
+            assert!(registry.contains(session, CALL_ID), "{KEPT_UNTIL_DELIVER}");
         }
 
-        registry.deliver(CALL_ID, done(OUTPUT, is_error), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, is_error), None);
 
         assert_eq!(mailbox.claim_wake(), wakes);
         let notices = mailbox.drain();
@@ -1104,7 +1129,7 @@ pub(crate) mod tests {
                 end
             })
         );
-        assert!(!registry.contains(CALL_ID));
+        assert!(!registry.contains(session, CALL_ID));
     }
 
     #[test_case(ToolOutput::Markdown(OUTPUT.into()), true ; "markdown_reply")]
@@ -1118,7 +1143,7 @@ pub(crate) mod tests {
             output: Arc::new(output),
             ..done(OUTPUT, false)
         };
-        registry.deliver(CALL_ID, done, None);
+        registry.deliver(session, CALL_ID, done, None);
 
         assert_eq!(mailbox.drain()[0].markdown, markdown);
     }
@@ -1130,7 +1155,7 @@ pub(crate) mod tests {
         let (registry, ..) = registry_with_call(session);
         let (tx, mut rx) = unbounded_channel();
 
-        registry.deliver(CALL_ID, done(OUTPUT, false), Some(tx));
+        registry.deliver(session, CALL_ID, done(OUTPUT, false), Some(tx));
 
         let events: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
             .map(|action| {
@@ -1159,9 +1184,9 @@ pub(crate) mod tests {
         let session = MakiId::generate();
         let _live = live(session);
         let (registry, mut events) = registry_with_hosted_call(session, None);
-        registry.stop(CALL_ID, stop);
+        registry.stop(session, CALL_ID, stop);
 
-        registry.deliver(CALL_ID, done(OUTPUT, true), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, true), None);
 
         assert_eq!(
             host_ends(&mut events),
@@ -1178,8 +1203,8 @@ pub(crate) mod tests {
         let (stopped, ()) = tokio::join!(
             registry.stop_by_model(Some(session), CALL_ID, FOREVER),
             async {
-                assert_eq!(registry.stopped_by(CALL_ID), Some(Cutter::Parent));
-                registry.deliver(CALL_ID, done(OUTPUT, true), None)
+                assert_eq!(registry.stopped_by(session, CALL_ID), Some(Cutter::Parent));
+                registry.deliver(session, CALL_ID, done(OUTPUT, true), None)
             },
         );
 
@@ -1187,7 +1212,7 @@ pub(crate) mod tests {
         assert!(token.is_cancelled());
         assert!(mailbox.unsettled().is_empty());
         assert!(mailbox.drain().is_empty());
-        assert!(!registry.contains(CALL_ID));
+        assert!(!registry.contains(session, CALL_ID));
     }
 
     #[tokio::test]
@@ -1201,14 +1226,34 @@ pub(crate) mod tests {
             .await;
 
         assert_eq!(stopped.map(|stop| stop.output), Ok(None));
-        assert!(registry.contains(CALL_ID));
+        assert!(registry.contains(session, CALL_ID));
 
-        registry.deliver(CALL_ID, done(OUTPUT, true), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, true), None);
 
         assert!(!mailbox.claim_wake());
         let notices = mailbox.drain();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].first_text_content().unwrap().ends_with(OUTPUT));
+    }
+
+    #[tokio::test]
+    async fn model_stop_spares_a_call_of_the_same_id_in_another_chat() {
+        let chats = [MakiId::generate(), MakiId::generate()];
+        let _live = chats.map(live);
+        let registry = BackgroundTasks::default();
+        let [spared, stopped] = chats.map(|chat| {
+            let (call, token) = call_entry(chat, CALL_ID);
+            registry.register(call).unwrap();
+            token
+        });
+
+        let stop = registry
+            .stop_by_model(Some(chats[1]), CALL_ID, Duration::ZERO)
+            .await;
+
+        assert!(stop.is_ok());
+        assert!(stopped.is_cancelled());
+        assert!(!spared.is_cancelled());
     }
 
     #[test]
@@ -1218,7 +1263,7 @@ pub(crate) mod tests {
         let (registry, ..) = registry_with_call(session);
         drop(registry.begin_model_stop(Some(session), CALL_ID).unwrap());
 
-        registry.deliver(CALL_ID, done(OUTPUT, false), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, false), None);
 
         assert_eq!(mailbox.drain().len(), 1);
     }
@@ -1355,7 +1400,7 @@ pub(crate) mod tests {
 
         assert!(agent_token.is_cancelled());
         for id in [CALL_ID, NESTED_ID, OTHER_NESTED_ID] {
-            assert!(registry.contains(id), "{id}");
+            assert!(registry.contains(chat, id), "{id}");
         }
     }
 
@@ -1438,8 +1483,8 @@ pub(crate) mod tests {
         );
         assert_eq!(stopped.ended(), Some(EndReason::Stopped(Cutter::Parent)));
         assert_eq!(kept.ended(), None);
-        assert!(registry.contains(CALL_ID));
-        assert!(!registry.contains(NESTED_ID));
+        assert!(registry.contains(chat, CALL_ID));
+        assert!(!registry.contains(chat, NESTED_ID));
     }
 
     #[test]
@@ -1448,7 +1493,7 @@ pub(crate) mod tests {
         let _live = live(chat);
         let (registry, controls) = registry_with_nested(chat);
 
-        registry.stop(CALL_ID, Cutter::User);
+        registry.stop(chat, CALL_ID, Cutter::User);
 
         for control in controls {
             assert_eq!(control.ended(), Some(EndReason::Stopped(Cutter::User)));
@@ -1465,7 +1510,7 @@ pub(crate) mod tests {
         let _live = live(session);
         let (registry, _token) = registry_with_call(session);
         let control = Arc::new(SessionControl::default());
-        let attach = || registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
+        let attach = || registry.update(session, CALL_ID, |e| e.attach(Arc::clone(&control)));
         if attached_first {
             attach();
         }
@@ -1473,12 +1518,12 @@ pub(crate) mod tests {
             control.end(EndReason::Closed);
         }
 
-        registry.stop(CALL_ID, Cutter::Parent);
+        registry.stop(session, CALL_ID, Cutter::Parent);
         if !attached_first {
             attach();
         }
 
-        assert_eq!(registry.stopped_by(CALL_ID), Some(Cutter::Parent));
+        assert_eq!(registry.stopped_by(session, CALL_ID), Some(Cutter::Parent));
         let ended = if closed {
             EndReason::Closed
         } else {
@@ -1501,10 +1546,10 @@ pub(crate) mod tests {
         registry.end_mailbox(&subagent);
 
         assert!(ended_token.is_cancelled());
-        assert!(registry.contains(CALL_ID), "{KEPT_UNTIL_DELIVER}");
+        assert!(registry.contains(chat, CALL_ID), "{KEPT_UNTIL_DELIVER}");
         assert!(subagent.drain().is_empty());
         assert!(!kept_token.is_cancelled());
-        assert!(registry.contains(OTHER_CALL_ID));
+        assert!(registry.contains(chat, OTHER_CALL_ID));
         assert_eq!(chat_mailbox.unsettled(), [OTHER_CALL_ID]);
     }
 
@@ -1515,7 +1560,7 @@ pub(crate) mod tests {
         let (mailbox, _seed) = live(session);
         let (registry, token) = registry_with_call(session);
         let control = Arc::new(SessionControl::new(&token));
-        registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
+        registry.update(session, CALL_ID, |e| e.attach(Arc::clone(&control)));
         let (tx, mut rx) = unbounded_channel();
 
         match retire {
@@ -1525,12 +1570,12 @@ pub(crate) mod tests {
 
         assert!(token.is_cancelled());
         assert_eq!(control.ended(), Some(EndReason::Cancelled));
-        assert_eq!(registry.stopped_by(CALL_ID), Some(Cutter::User));
-        assert!(registry.contains(CALL_ID), "{KEPT_UNTIL_DELIVER}");
+        assert_eq!(registry.stopped_by(session, CALL_ID), Some(Cutter::User));
+        assert!(registry.contains(session, CALL_ID), "{KEPT_UNTIL_DELIVER}");
 
-        registry.deliver(CALL_ID, done(OUTPUT, true), Some(tx));
+        registry.deliver(session, CALL_ID, done(OUTPUT, true), Some(tx));
 
-        assert!(!registry.contains(CALL_ID));
+        assert!(!registry.contains(session, CALL_ID));
         assert!(!mailbox.claim_wake());
         assert_eq!(mailbox.drain().len(), 1);
         let tab_events = iter::from_fn(|| rx.try_recv().ok())
@@ -1573,15 +1618,15 @@ pub(crate) mod tests {
         let (mailbox, _seed) = live(session);
         let (registry, ..) = registry_with_call(session);
 
-        registry.final_ready(CALL_ID);
+        registry.final_ready(session, CALL_ID);
         registry.lose_all();
 
-        assert!(registry.contains(CALL_ID));
+        assert!(registry.contains(session, CALL_ID));
         assert_eq!(mailbox.outstanding(), 1);
 
-        registry.deliver(CALL_ID, done(OUTPUT, false), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, false), None);
 
-        assert!(!registry.contains(CALL_ID));
+        assert!(!registry.contains(session, CALL_ID));
         assert!(delivered_output(&mailbox));
     }
 
@@ -1606,7 +1651,7 @@ pub(crate) mod tests {
         let session = MakiId::generate();
         let (mailbox, _seed) = live(session);
         let (registry, token) = registry_with_call(session);
-        let end = MovedEnd::new(registry.clone(), CALL_ID.to_owned(), None);
+        let end = MovedEnd::new(registry.clone(), session, CALL_ID.to_owned(), None);
         let finish = move || match ending {
             Ending::Delivered => end.land(Some(done(OUTPUT, false))),
             Ending::Lost => end.land(None),
@@ -1622,7 +1667,7 @@ pub(crate) mod tests {
         }
 
         assert!(token.is_cancelled());
-        assert!(!registry.contains(CALL_ID));
+        assert!(!registry.contains(session, CALL_ID));
         assert_eq!(mailbox.outstanding(), 0);
         match delivered {
             Some(delivered) => assert_eq!(delivered_output(&mailbox), delivered),
@@ -1648,7 +1693,7 @@ pub(crate) mod tests {
         let session = MakiId::generate();
         let _live = live(session);
         let (registry, mut events) = registry_with_hosted_call(session, None);
-        let end = MovedEnd::new(registry.clone(), CALL_ID.to_owned(), None);
+        let end = MovedEnd::new(registry.clone(), session, CALL_ID.to_owned(), None);
         let finish = move || match ending {
             Ending::Delivered => end.land(Some(done(OUTPUT, false))),
             Ending::Lost => end.land(None),
@@ -1678,7 +1723,7 @@ pub(crate) mod tests {
 
         let (stopped, ()) = tokio::join!(
             registry.stop_by_model(Some(session), CALL_ID, FOREVER),
-            async { registry.deliver(CALL_ID, done(OUTPUT, true), None) },
+            async { registry.deliver(session, CALL_ID, done(OUTPUT, true), None) },
         );
 
         assert_eq!(stopped.map(|stop| stop.output), Ok(Some(OUTPUT.to_owned())));
@@ -1702,13 +1747,13 @@ pub(crate) mod tests {
 
         if by_session {
             let control = Arc::new(SessionControl::new(call.cancel()));
-            registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
+            registry.update(session, CALL_ID, |e| e.attach(Arc::clone(&control)));
             control.end(EndReason::Stopped(Cutter::User));
         } else {
             call.stop(Cutter::User);
         }
         assert_eq!(call.cancel().is_cancelled(), !by_session);
-        registry.deliver(CALL_ID, done(OUTPUT, true), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, true), None);
 
         assert_eq!(
             host_ends(&mut events),
@@ -1727,10 +1772,10 @@ pub(crate) mod tests {
         let (mailbox, _seed) = live(session);
         let (registry, mut events) = registry_with_hosted_call(session, None);
         let control = Arc::new(SessionControl::default());
-        registry.update(CALL_ID, |e| e.attach(Arc::clone(&control)));
+        registry.update(session, CALL_ID, |e| e.attach(Arc::clone(&control)));
 
         control.end(EndReason::Stopped(Cutter::User));
-        registry.deliver(CALL_ID, done(OUTPUT, false), None);
+        registry.deliver(session, CALL_ID, done(OUTPUT, false), None);
 
         assert_eq!(
             host_ends(&mut events),
@@ -1741,7 +1786,7 @@ pub(crate) mod tests {
 
     /// A child of a moved `batch` whose model took long to look up. The end of
     /// the chat is no stop, so it leaves that child something to resume.
-    #[test_case(|registry, _| registry.stop(CALL_ID, Cutter::Parent), EndReason::Stopped(Cutter::Parent) ; "stopped")]
+    #[test_case(|registry, chat| registry.stop(chat, CALL_ID, Cutter::Parent), EndReason::Stopped(Cutter::Parent) ; "stopped")]
     #[test_case(BackgroundTasks::end_session, EndReason::Cancelled ; "cut_with_its_chat")]
     fn a_session_opened_late_hears_how_its_moved_call_ended(
         end: fn(&BackgroundTasks, MakiId),

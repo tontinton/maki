@@ -337,7 +337,7 @@ pub mod test_support {
 
     impl MoveProbe {
         /// Next request as `(chat, call id)`.
-        pub fn try_recv(&mut self) -> Option<(Option<MakiId>, String)> {
+        pub fn try_recv(&mut self) -> Option<(MakiId, String)> {
             let request = self.0.try_recv().ok()?;
             Some((request.chat, request.tool_use_id))
         }

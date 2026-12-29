@@ -1574,7 +1574,7 @@ maki.api.register_tool({
             let _ = world.next_request();
         }
         let plugins = world.host.event_handle();
-        let moved = plugins.request_background(HELPER_CALL.to_owned());
+        let moved = plugins.request_background_in(world.chat(), HELPER_CALL.to_owned());
         assert_eq!(wait_reply(moved, LONG_TIMEOUT), Some(MoveOutcome::Moved));
         let _ = world.next_request();
         release_helper.send(()).expect(GATE_CLOSED);

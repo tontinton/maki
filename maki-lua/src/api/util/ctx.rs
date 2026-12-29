@@ -552,7 +552,7 @@ impl UserData for LuaCtx {
             let markdown = extract_format(&part) == LuaOutputFormat::Markdown;
             let label = TaskLabel::new(&tool, name.as_deref());
             let reported = BackgroundTasks::of(lua).report_part(
-                &home.id,
+                home,
                 task.as_deref(),
                 &label,
                 failed,

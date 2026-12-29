@@ -226,7 +226,7 @@ mod tests {
 
     use super::super::acks::digest;
     use super::*;
-    use crate::host::{HostParams, LocalHost, ended};
+    use crate::host::{HostParams, LocalHost, ended, session_ref};
     use crate::lua::LuaHost;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
 
@@ -596,7 +596,8 @@ maki.api.register_tool({
         let mut other = rig.watch().await;
         movable(&mut watch).await;
 
-        let pressed = rig.plugins().request_background(JOB_CALL.into());
+        let chat = session_ref(&rig.session).unwrap().id();
+        let pressed = rig.plugins().request_background_in(chat, JOB_CALL.into());
         let (pressed, first, second) = join3(
             pressed,
             rig.send(&watch, SECOND, move_call(JOB_CALL)),

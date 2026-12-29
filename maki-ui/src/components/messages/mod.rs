@@ -1046,13 +1046,15 @@ impl MessagesPanel {
             return false;
         }
 
-        if self.has_snapshot(tool_id) {
+        if self.has_snapshot(tool_id)
+            && let Some(chat) = self.session_id()
+        {
             let buf_row = seg
                 .source_line_at(pos.row, width)
                 .map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
                 self.lua_event_handle
-                    .request_click(tool_id.to_owned(), buf_row);
+                    .request_click(chat, tool_id.to_owned(), buf_row);
                 return true;
             }
             // Recorded even when the warm path serves the click: theme
@@ -1075,9 +1077,9 @@ impl MessagesPanel {
             // Without the buf only a fresh restore can show the result.
             match (self.watching(tool_id), item) {
                 (true, Some(item)) => {
-                    eh.request_click_with_fallback(tool_id.to_owned(), buf_row, item, tx);
+                    eh.request_click_with_fallback(chat, tool_id.to_owned(), buf_row, item, tx);
                 }
-                (true, None) => eh.request_click(tool_id.to_owned(), buf_row),
+                (true, None) => eh.request_click(chat, tool_id.to_owned(), buf_row),
                 (false, Some(item)) => eh.request_restore(item, tx),
                 (false, None) => {}
             }

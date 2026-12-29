@@ -147,7 +147,7 @@ fn moved(steps: Vec<Step>) -> (World, SeenRequest) {
     let outcome = world
         .host
         .event_handle()
-        .request_background(PARK_ID.to_owned());
+        .request_background_in(world.chat(), PARK_ID.to_owned());
     assert_eq!(
         wait_reply(outcome, WAIT).expect(NO_OUTCOME),
         MoveOutcome::Moved
@@ -163,7 +163,7 @@ impl World {
     fn finish_moved_call(&self) {
         self.host
             .event_handle()
-            .request_click(PARK_ID.to_owned(), 0);
+            .request_click(self.chat(), PARK_ID.to_owned(), 0);
     }
 
     /// The final reply of the moved call, as its task tab gets it. The chat
@@ -294,7 +294,7 @@ fn a_task_stopped_by_the_user_is_a_quiet_notice_that_waits_for_the_next_prompt()
     world.wait_idle();
     world.assert_row_moved();
 
-    world.host.event_handle().cancel_plugin_session(PARK_ID);
+    world.host.event_handle().stop_task(world.chat(), PARK_ID);
     assert_eq!(world.task_done().output.as_text(), PARTIAL_OUTPUT);
     world.assert_no_wake_left();
 

@@ -29,7 +29,7 @@ use maki_providers::{
     StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 use maki_storage::StateDir;
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::EnterGuard;
@@ -443,6 +443,10 @@ impl World {
             _serial: serial,
             _runtime: entered,
         }
+    }
+
+    pub(super) fn chat(&self) -> MakiId {
+        self.tab.state.session.id
     }
 
     fn push(&self, run_id: u64, input: AgentInput, displayed: bool) {
