@@ -177,18 +177,20 @@ local search = SEARCHERS[provider.transport] or search_mcp
 -- time_range only reaches searxng; advertising it to the other backends
 -- would spend prompt tokens on a parameter they silently drop.
 local properties = {
-  query = { type = "string", description = "Search query", required = true },
-  num_results = {
+  { name = "query", type = "string", description = "Search query", required = true },
+  {
+    name = "num_results",
     type = "integer",
     description = "Number of results to return (default " .. DEFAULT_NUM_RESULTS .. ")",
   },
 }
 if provider.transport == "searxng" then
-  properties.time_range = {
+  table.insert(properties, {
+    name = "time_range",
     type = "string",
     enum = { "day", "week", "month", "year" },
     description = "Only results from the past day, week, month, or year",
-  }
+  })
 end
 
 maki.api.register_tool({

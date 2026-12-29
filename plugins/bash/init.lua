@@ -772,11 +772,16 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      command = { type = "string", description = "The bash command to execute", required = true },
-      timeout = { type = "integer", description = "Timeout in seconds (default 120)" },
-      workdir = { type = "string", description = "Working directory (default: cwd)" },
-      description = { type = "string", description = "What the command does in 3-5 words, not the command itself" },
-      background = {
+      { name = "command", type = "string", description = "The bash command to execute", required = true },
+      {
+        name = "description",
+        type = "string",
+        description = "What the command does in 3-5 words, not the command itself",
+      },
+      { name = "timeout", type = "integer", description = "Timeout in seconds (default 120)" },
+      { name = "workdir", type = "string", description = "Working directory (default: cwd)" },
+      {
+        name = "background",
         type = "boolean",
         description = "Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need.",
         needs_background = true,

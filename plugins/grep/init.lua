@@ -8,6 +8,7 @@ local NO_MATCHES = "No files found"
 local COUNT_TOTAL = "%d %s in %d %s"
 local COUNT_LINE = "%s: %d"
 local LIMIT_NOTE = "[limit of %d reached, %d more %s from %d %s not shown]"
+local COUNT_LIMIT_NOTE = "[limit of %d reached, %d more %s not shown]"
 local CUT_NOTE =
   "[%d %s cut at %d bytes, the `...` at the end is not in the file. Use read with limit=1 on a line for more of it]"
 local MIN_PER_CALL_LIMIT = 1
@@ -22,7 +23,7 @@ local opts = maki.api.register_options(output_limits.extend({
   search_result_limit = {
     default = 100,
     min = 10,
-    desc = "Max match groups per search. A call's `limit` param overrides it.",
+    desc = "Max match groups per search, or files with `count`. A call's `limit` param overrides it.",
   },
   max_line_bytes = { default = 500, min = 80, desc = "Truncate lines the model sees at this many bytes." },
 }))
@@ -71,12 +72,14 @@ local function format_llm_output(entries)
   return table.concat(parts, "\n")
 end
 
-local function format_counts(counts)
+local function format_counts(counts, limit)
   local total = 0
   local parts = { "" }
-  for _, file in ipairs(counts) do
+  for i, file in ipairs(counts) do
     total = total + file.matches
-    parts[#parts + 1] = COUNT_LINE:format(file.path, file.matches)
+    if i <= limit then
+      parts[#parts + 1] = COUNT_LINE:format(shorten_path(file.path), file.matches)
+    end
   end
   parts[1] = COUNT_TOTAL:format(total, plural(total, "matching line"), #counts, plural(#counts, "file"))
   return table.concat(parts, "\n"), parts[1]
@@ -241,21 +244,27 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      pattern = { type = "string", description = "Regex pattern", required = true },
-      path = { type = "string", description = "Directory to search in (default: cwd)" },
-      include = {
+      { name = "pattern", type = "string", description = "Regex pattern", required = true },
+      { name = "path", type = "string", description = "Directory to search in (default: cwd)" },
+      {
+        name = "include",
         type = "string",
         description = "File glob filter (e.g. *.c, or !**/tests/** to leave files out)",
         alias = "glob",
       },
-      exclude = {
+      {
+        name = "exclude",
         type = "string",
         description = "Regex; skip matching lines that also match it (e.g. ^\\s*//)",
       },
-      context_before = { type = "integer", description = "Context lines before match" },
-      context_after = { type = "integer", description = "Context lines after match" },
-      limit = { type = "integer", description = "Max match groups to return" },
-      count = { type = "boolean", description = "Return how many lines match in each file instead of the lines" },
+      { name = "context_before", type = "integer", description = "Context lines before match" },
+      { name = "context_after", type = "integer", description = "Context lines after match" },
+      { name = "limit", type = "integer", description = "Max match groups to return, or files with `count`" },
+      {
+        name = "count",
+        type = "boolean",
+        description = "Return how many lines match in each file instead of the lines",
+      },
     },
   },
 
@@ -299,8 +308,15 @@ maki.api.register_tool({
       if #counts == 0 then
         return { llm_output = NO_MATCHES }
       end
-      local llm_output, total = format_counts(counts)
-      return { llm_output = truncate(llm_output, max_lines, max_bytes), annotation = total }
+      local default_limit = ctx:output_mode() == "compact" and opts.search_result_limit or #counts
+      local limit = math.max(input.limit or default_limit, MIN_PER_CALL_LIMIT)
+      local llm_output, total = format_counts(counts, limit)
+      llm_output = truncate(llm_output, max_lines, max_bytes)
+      local omitted = #counts - limit
+      if omitted > 0 then
+        llm_output = llm_output .. "\n\n" .. COUNT_LIMIT_NOTE:format(limit, omitted, plural(omitted, "file"))
+      end
+      return { llm_output = llm_output, annotation = total }
     end
 
     local limit = math.max(MIN_PER_CALL_LIMIT, math.min(input.limit or opts.search_result_limit, MAX_PER_CALL_LIMIT))

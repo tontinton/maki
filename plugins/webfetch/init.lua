@@ -189,9 +189,9 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      url = { type = "string", description = "URL to fetch (http:// or https://)", required = true },
-      format = { type = "string", description = "Output format: markdown (default), text, or html" },
-      timeout = { type = "integer", description = "Timeout in seconds (default 30, max 120)" },
+      { name = "url", type = "string", description = "URL to fetch (http:// or https://)", required = true },
+      { name = "format", type = "string", description = "Output format: markdown (default), text, or html" },
+      { name = "timeout", type = "integer", description = "Timeout in seconds (default 30, max 120)" },
     },
   },
   permission = "net",

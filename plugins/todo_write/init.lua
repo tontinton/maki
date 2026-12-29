@@ -160,23 +160,22 @@ maki.api.register_tool({
     type = "object",
     required = { "todos" },
     properties = {
-      todos = {
+      {
+        name = "todos",
         type = "array",
         description = "The updated todo list",
         items = {
           type = "object",
           required = { "content", "status" },
           properties = {
-            content = { type = "string", description = "Task description" },
-            status = {
+            { name = "content", type = "string", description = "Task description" },
+            {
+              name = "status",
               type = "string",
               enum = { "pending", "in_progress", "completed", "cancelled" },
               value_alias = { done = "completed" },
             },
-            priority = {
-              type = "string",
-              enum = { "high", "medium", "low" },
-            },
+            { name = "priority", type = "string", enum = { "high", "medium", "low" } },
           },
         },
       },

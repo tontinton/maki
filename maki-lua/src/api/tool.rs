@@ -11,7 +11,9 @@ use maki_agent::permissions::is_universal_scope;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
 use maki_agent::tools::registry::{Header, RegisteredTool, ToolRegistry};
-use maki_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, validate};
+use maki_agent::tools::schema::{
+    ParamSchema, normalize_properties, to_json_schema, try_from_json, validate,
+};
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
     PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation,
@@ -196,7 +198,7 @@ pub(crate) struct BackgroundOnly {
 
 impl BackgroundOnly {
     fn from_spec(spec: &Table, schema: &Value) -> LuaResult<Self> {
-        let params = schema
+        let params: Vec<String> = schema
             .get("properties")
             .and_then(Value::as_object)
             .into_iter()
@@ -341,7 +343,7 @@ impl Tool for LuaTool {
         let mut schema = self.schema();
         if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
             for param in &self.meta.background_only.params {
-                properties.remove(param);
+                properties.shift_remove(param);
             }
         }
         Some(schema)
@@ -777,6 +779,13 @@ fn register_prompt(
 ///   name            (string)   Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
 ///   description     (string)   Required. Non-empty description shown to the model.
 ///   schema          (table)    Required. JSON Schema object describing the tool's input parameters.
+///                              `properties` can be a map (`{ path = { ... } }`) or a list
+///                              (`{ { name = "path", ... } }`). The list form is recommended:
+///                              Lua tables with string keys do not preserve insertion order,
+///                              but the list form does, and constrained decoding engines
+///                              can produce malformed tool calls when properties appear in
+///                              unexpected orders. Both forms are converted to an ordered
+///                              map at registration time.
 ///                              A property can also carry keys the model never sees:
 ///                                alias         (string|string[]) Other names the model may send for this property, with the real name winning when both arrive.
 ///                                hint          (string)  Appended to the error when this required property is missing or its enum value does not match.
@@ -859,6 +868,7 @@ fn register_tool(
     let audiences: Option<mlua::Table> = spec.opt("audiences").ok().flatten();
 
     let schema_val: Value = lua.from_value(schema_table)?;
+    let schema_val = normalize_properties(schema_val).map_err(mlua::Error::runtime)?;
     let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
 
     if !spec.get::<LuaValue>("permission_scope")?.is_nil() {
@@ -1533,14 +1543,20 @@ fn tool_entry_to_lua(lua: &Lua, entry: &RegisteredTool) -> LuaResult<Table> {
 /// background moves gets, leaves out. A tool that such a session never sees
 /// has none, since the whole tool is the condition.
 fn background_params(schema: &Value, offered: Option<Value>) -> Vec<String> {
-    let properties = |schema: &Value| schema.get("properties").and_then(Value::as_object).cloned();
-    let (Some(all), Some(offered)) = (properties(schema), offered.as_ref().and_then(properties))
-    else {
+    fn prop_names(schema: &Value) -> Vec<String> {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+    let Some(offered_val) = offered else {
         return Vec::new();
     };
-    all.keys()
-        .filter(|name| !offered.contains_key(*name))
-        .cloned()
+    let all = prop_names(schema);
+    let offered = prop_names(&offered_val);
+    all.into_iter()
+        .filter(|name| !offered.contains(name))
         .collect()
 }
 

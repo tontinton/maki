@@ -380,7 +380,7 @@ When you turn a plugin off, one of your own plugins can take its tool name. Perm
 | `max_line_bytes` | integer | `500` | 80 | Truncate lines the model sees at this many bytes. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
-| `search_result_limit` | integer | `100` | 10 | Max match groups per search. A call's `limit` param overrides it. |
+| `search_result_limit` | integer | `100` | 10 | Max match groups per search, or files with `count`. A call's `limit` param overrides it. |
 
 ### `plugins.index`
 

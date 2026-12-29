@@ -138,7 +138,7 @@ maki-pack = { path = "maki-pack" }
 maki-protocol = { path = "maki-protocol" }
 maki-server = { path = "maki-server" }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 bs58 = "0.5"
 uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }

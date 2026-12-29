@@ -212,7 +212,8 @@ maki.api.register_tool({
   schema = {
     type = "object",
     properties = {
-      command = {
+      {
+        name = "command",
         type = "string",
         enum = { "list", "read", "write", "append", "delete" },
         hint = "memory has no search. Use list or read with tags to find an entry. To update it, use `append` or the `edit` tool on its file. `write` replaces the whole body and needs `force = true` on an existing memory.",
@@ -223,20 +224,20 @@ maki.api.register_tool({
           .. "- `delete`: `path`.",
         required = true,
       },
-      path = {
-        type = "string",
-        description = "Relative path, e.g. 'architecture.md'.",
-      },
-      content = {
+      { name = "path", type = "string", description = "Relative path, e.g. 'architecture.md'." },
+      {
+        name = "content",
         type = "string",
         description = "Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter.",
       },
-      tags = {
+      {
+        name = "tags",
         type = "array",
         items = { type = "string" },
         description = "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem).",
       },
-      force = {
+      {
+        name = "force",
         type = "boolean",
         description = "Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites.",
       },
