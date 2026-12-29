@@ -1,6 +1,10 @@
 use std::io;
 use std::process::ExitStatus;
+#[cfg(unix)]
+use std::thread;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 #[cfg(unix)]
 use rustix::io::Errno;
@@ -10,6 +14,17 @@ use tokio::process::Child;
 use tokio::time::timeout;
 
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Whether a kill of a group can miss the child of a fork under way. Linux
+/// starts such a fork over. macOS finishes it though the parent is killed, and
+/// passes over a child it is still making.
+#[cfg(unix)]
+const KILL_MISSES_FORKS: bool = cfg!(target_os = "macos");
+/// How long such a fork may take. The caller waits, so no longer than that for
+/// a process that is slow to die.
+#[cfg(unix)]
+const FORK_LIMIT: Duration = Duration::from_millis(200);
+#[cfg(unix)]
+const FORK_PAUSE: Duration = Duration::from_millis(1);
 
 pub struct ChildGuard {
     pid: u32,
@@ -68,15 +83,27 @@ impl ChildGuard {
     }
 }
 
+/// Kills all of the group `pid` leads. Where [`KILL_MISSES_FORKS`], again and
+/// again until nobody is left who could have forked.
 #[cfg(unix)]
-pub(crate) fn sigkill_process_group(pid: u32) {
+pub fn sigkill_process_group(pid: u32) {
     let Some(group) = unix_pid(pid) else {
         return;
     };
-    if let Err(err) = kill_process_group(group, Signal::KILL)
-        && err != Errno::SRCH
-    {
-        tracing::warn!(pid, %err, "failed to kill process group");
+    let started = Instant::now();
+    loop {
+        match kill_process_group(group, Signal::KILL) {
+            Ok(()) if KILL_MISSES_FORKS && started.elapsed() < FORK_LIMIT => {
+                thread::sleep(FORK_PAUSE);
+            }
+            Ok(()) | Err(Errno::SRCH) => return,
+            // What macOS says of a group with nothing but zombies.
+            Err(Errno::PERM) if KILL_MISSES_FORKS => return,
+            Err(err) => {
+                tracing::warn!(pid, %err, "failed to kill process group");
+                return;
+            }
+        }
     }
 }
 

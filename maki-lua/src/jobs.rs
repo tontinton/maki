@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use maki_agent::channel::try_recv;
+#[cfg(unix)]
+use maki_agent::child_guard::sigkill_process_group;
 use maki_config::ShellPreference;
 use maki_providers::{shell_command, strip_provider_keys};
 use maki_storage::id::MakiId;
@@ -1304,14 +1306,7 @@ fn kill_job(job: &JobMeta) {
         return;
     }
     #[cfg(unix)]
-    {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        if let Ok(raw) = i32::try_from(job.pid)
-            && let Some(pid) = Pid::from_raw(raw)
-        {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
-    }
+    sigkill_process_group(job.pid);
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")

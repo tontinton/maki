@@ -1024,7 +1024,9 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         let mut limits = vec![ssh.handshake_timeout()];
         for _ in 0..2 {
             let (reader, _input) = ssh.dial().await.expect(NOT_DIALED);
-            let said = BufReader::new(reader).lines().next_line().await;
+            // Its drop kills ssh, and macOS tells no session of a dead process.
+            let mut output = BufReader::new(reader).lines();
+            let said = output.next_line().await;
             let pid = said.ok().flatten().and_then(|pid| pid.parse().ok());
             let pid = pid.and_then(Pid::from_raw).expect(NO_PID);
             sessions.push((pid, getsid(Some(pid)).expect(NO_PID)));

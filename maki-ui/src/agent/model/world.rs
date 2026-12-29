@@ -5,6 +5,8 @@ use std::env;
 use std::fs;
 use std::future::ready;
 use std::mem;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,7 @@ use maki_server::testing::sessions::{
 };
 use maki_server::{AttachingHost, LocalHost};
 use maki_storage::id::MakiId;
+use maki_storage::paths::canonicalize_clean;
 use maki_storage::sessions::StoredMode;
 use serde_json::Value;
 use tokio::task::{JoinHandle, yield_now};
@@ -79,6 +82,8 @@ const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
 const GOADED_LATE: &str = "a plugin asks for a run, and the tab is behind the turn end it heard";
 const NOT_STARTED: &str = "nothing is at work, and the prompt of a plugin starts no run";
+#[cfg(unix)]
+const LINK: &str = "link";
 const NO_FOLDER: &str = "the test makes the folder it moves to";
 
 /// Longer than a frame, a retry's backoff and any wait of a session's end.
@@ -702,9 +707,17 @@ impl World {
                 work_ignores_stops(true);
             }
             Cd(nth) => {
-                let folder = self.disk.state.path().join(format!("folder-{nth}"));
-                fs::create_dir_all(&folder).expect(NO_FOLDER);
-                self.type_command(&format!("{CD_COMMAND} {}", folder.display()));
+                let named = self.disk.state.path().join(format!("folder-{nth}"));
+                fs::create_dir_all(&named).expect(NO_FOLDER);
+                // All keep the folder itself, whatever link it is named by.
+                let folder = canonicalize_clean(&named);
+                #[cfg(unix)]
+                let named = {
+                    let link = named.with_extension(LINK);
+                    let _ = symlink(&folder, &link);
+                    link
+                };
+                self.type_command(&format!("{CD_COMMAND} {}", named.display()));
                 self.wanted.cwd = folder.to_string_lossy().into_owned();
             }
             ShowPlan => self.show_plan(),
