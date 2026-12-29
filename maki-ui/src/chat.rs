@@ -23,8 +23,8 @@ use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::{
-    AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SharedBuf, SubagentInfo,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, display_order, observation_detail,
+    AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SubagentInfo, ToolDoneEvent,
+    ToolOutput, ToolStartEvent, display_order, observation_detail,
 };
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, LuaCommandInfo, WinView};
@@ -114,8 +114,8 @@ pub struct Chat {
     /// Shows a call moved off its turn. The call is out until its final
     /// result, whatever its runs do in between, so it never reads idle.
     pub(crate) backs_moved_call: bool,
-    /// The call had a body by the time it moved, so the row this tab opened
-    /// with goes on showing it.
+    /// The row this tab opened with shows the body of its moved call, until a
+    /// subagent of the call speaks here.
     pub(crate) mirrors_body: bool,
     /// The moved call `/tasks` lists this task under.
     pub(crate) parent: Option<TaskParent>,
@@ -831,20 +831,12 @@ impl Chat {
         self.messages_panel.tool_message(tool_id)
     }
 
-    pub(crate) fn live_buf(&self, tool_id: &str) -> Option<Arc<SharedBuf>> {
-        self.messages_panel.live_buf(tool_id)
-    }
-
     pub(crate) fn opens_with_tool(&self, tool_id: &str) -> bool {
         self.messages_panel.opens_with_tool(tool_id)
     }
 
     pub(crate) fn tool_name(&self, tool_id: &str) -> Option<Arc<str>> {
         self.messages_panel.tool_name(tool_id)
-    }
-
-    pub(crate) fn watch_buf(&mut self, tool_id: String, buf: Arc<SharedBuf>) {
-        self.messages_panel.watch_buf(tool_id, buf);
     }
 
     pub(crate) fn settle_tool(&mut self, tool_id: &str, status: ToolStatus) {
@@ -1251,7 +1243,7 @@ mod tests {
     use maki_agent::types::{ALLOWED_BY, TodoItem, TodoPriority, TodoStatus, tool_results};
     use maki_agent::{
         AgentEvent, DoneReason, GrepFileEntry, GrepMatchGroup, InstructionBlock, RunTotals,
-        SnapshotLine, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolOutput,
+        SharedBuf, SnapshotLine, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolOutput,
         ToolStartEvent, TurnCompleteEvent,
     };
     use maki_config::UiConfig;

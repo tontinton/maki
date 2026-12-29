@@ -35,7 +35,7 @@ use crate::update;
 use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
 use ratatui_image::picker::Picker;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,11 +45,11 @@ use super::streaming_content::StreamingContent;
 use super::thinking;
 use maki_agent::types::append_annotation;
 use maki_agent::{
-    BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
-    SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND, ToolDoneEvent,
+    ToolOutput, ToolStartEvent,
 };
 use maki_lua::{
-    ChatItem, ChatItemStatus, Documents, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView,
+    ChatItem, ChatItemStatus, Documents, EventHandle, LuaCommandInfo, RestoreItem, WinView,
     snapshot_line,
 };
 use maki_protocol::{ToolBodyPatch, splice_lines};
@@ -112,11 +112,6 @@ pub struct MessagesPanel {
     expanded_tools: HashMap<String, SectionFlags>,
     /// Per-tool log of post-completion click rows, replayed on restore.
     lua_clicks: HashMap<String, Vec<usize>>,
-    /// Bufs of the calls on screen, so what a warm click writes to a finished
-    /// one shows, whose body nobody streams any more. Purely local: every
-    /// finished-tool click carries a restore fallback, so we never track the
-    /// runtime's warm cache.
-    watched_bufs: VecDeque<(String, BufWatch)>,
     /// Rows whose body [`Self::tool_body`] changed since they were last
     /// built. A chatty call patches many times a frame, so [`Self::view`]
     /// builds each once.
@@ -187,7 +182,6 @@ impl MessagesPanel {
             accent: ColorTransition::new(theme::current().mode_build),
             expanded_tools: HashMap::new(),
             lua_clicks: HashMap::new(),
-            watched_bufs: VecDeque::new(),
             patched_bodies: HashSet::new(),
             host_bodies: HashSet::new(),
             #[cfg(test)]
@@ -220,7 +214,7 @@ impl MessagesPanel {
         self.session_id.as_ref().map(SessionRef::id)
     }
 
-    fn stamp_chat(&self, item: &mut maki_lua::RestoreItem) {
+    fn stamp_chat(&self, item: &mut RestoreItem) {
         item.session_id = self.session_id.clone();
         item.task_id = self.task_id.clone();
     }
@@ -291,7 +285,6 @@ impl MessagesPanel {
         self.cache.clear();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
-        self.watched_bufs.clear();
         self.patched_bodies.clear();
         self.host_bodies.clear();
         self.rebake_requested.clear();
@@ -381,7 +374,6 @@ impl MessagesPanel {
         let theme_generation = self.theme_generation;
         let msg = &mut self.messages[index];
         let ended = badge.as_ref().and_then(|badge| badge.outcome);
-        let moved = badge.is_some();
         // The row a call moved out of keeps its receipt. The final result is
         // the task tab's to show, and a stop that was drawn already stands.
         if let (Some(shown), Some(outcome)) = (&mut msg.background, ended) {
@@ -412,16 +404,7 @@ impl MessagesPanel {
             if let Some(shown) = &msg.tool_output {
                 add_images(&mut output, shown.images());
             }
-            let fell_back = show_output(msg, output, max_output_lines);
-            if fell_back && !moved && self.watching(&id) {
-                // The plugin streamed a body but none ever landed: this is
-                // the raw llm_output glitch users report.
-                warn!(
-                    tool_id = %id,
-                    ?status,
-                    "live buf had no body when the call ended, falling back to llm_output"
-                );
-            }
+            show_output(msg, output, max_output_lines);
         }
         self.rebuild_tool_segment(&id);
     }
@@ -459,15 +442,8 @@ impl MessagesPanel {
         }
         truncate_to_header(&mut msg.text);
         msg.snapshot_theme_gen = theme_generation;
-        // A reply can bring a body of its own, which what the buf held before
-        // must not overwrite.
-        if matches!(patch, ToolBodyPatch::Replace { .. }) {
-            if let Some((_, watch)) = self.watched_bufs.iter_mut().find(|(id, _)| id == tool_id) {
-                let _ = watch.changed();
-            }
-            if !self.host_bodies.contains(tool_id) {
-                self.host_bodies.insert(tool_id.to_owned());
-            }
+        if matches!(patch, ToolBodyPatch::Replace { .. }) && !self.host_bodies.contains(tool_id) {
+            self.host_bodies.insert(tool_id.to_owned());
         }
         if !self.patched_bodies.contains(tool_id) {
             self.patched_bodies.insert(tool_id.to_owned());
@@ -481,10 +457,8 @@ impl MessagesPanel {
         !self.host_bodies.contains(tool_id) && self.tool_index(tool_id).is_some()
     }
 
-    /// Takes the body off the row of `tool_id`, and lets go of the buf that
-    /// would bring it back.
+    /// Takes the body off the row of `tool_id`.
     pub fn drop_tool_body(&mut self, tool_id: &str) {
-        self.stop_watching(tool_id);
         self.host_bodies.remove(tool_id);
         let body = self
             .find_tool_msg_mut(tool_id)
@@ -637,13 +611,6 @@ impl MessagesPanel {
             DisplayRole::Tool(tool) => Some(Arc::clone(&tool.name)),
             _ => None,
         }
-    }
-
-    /// The buf the call writes to, while this panel still watches it.
-    pub fn live_buf(&self, tool_id: &str) -> Option<Arc<SharedBuf>> {
-        self.watched_bufs
-            .iter()
-            .find_map(|(id, watch)| (id == tool_id).then(|| Arc::clone(watch.buf())))
     }
 
     pub fn has_tool(&self, tool_id: &str) -> bool {
@@ -1052,36 +1019,27 @@ impl MessagesPanel {
             let buf_row = seg
                 .source_line_at(pos.row, width)
                 .map_or(0, |l| seg.buf_row(l));
-            if self.tool_in_progress(tool_id) {
-                self.lua_event_handle
-                    .request_click(chat, tool_id.to_owned(), buf_row);
-                return true;
+            let mut fallback = None;
+            if !self.tool_in_progress(tool_id) {
+                // Recorded even when the runtime serves the click warm: theme
+                // rebake and session restore replay the full sequence.
+                let clicks = self.lua_clicks.entry(tool_id.to_owned()).or_default();
+                clicks.push(buf_row);
+                let clicks = clicks.clone();
+                fallback = self
+                    .lua_restore_item(tool_id)
+                    .map(|item| RestoreItem { clicks, ..item });
             }
-            // Recorded even when the warm path serves the click: theme
-            // rebake and session restore replay the full sequence.
-            self.lua_clicks
-                .entry(tool_id.to_owned())
-                .or_default()
-                .push(buf_row);
-            let item = self.lua_restore_item(tool_id).map(|mut item| {
-                item.clicks = self.lua_clicks[tool_id].clone();
-                item
-            });
-            let Some(tx) = self.restore_event_tx.clone() else {
-                return true;
-            };
-            let eh = &self.lua_event_handle;
-            // Watching the buf means a runtime-side warm click would be
-            // visible here, so try the fast path; the fallback item lets
-            // the runtime degrade to restore+replay if its cache is cold.
-            // Without the buf only a fresh restore can show the result.
-            match (self.watching(tool_id), item) {
-                (true, Some(item)) => {
-                    eh.request_click_with_fallback(chat, tool_id.to_owned(), buf_row, item, tx);
-                }
-                (true, None) => eh.request_click(chat, tool_id.to_owned(), buf_row),
-                (false, Some(item)) => eh.request_restore(item, tx),
-                (false, None) => {}
+            // A running call gets the channel too, as it can be over before
+            // the runtime gets to the click.
+            if let Some(tx) = self.restore_event_tx.clone() {
+                self.lua_event_handle.request_answered_click(
+                    chat,
+                    tool_id.to_owned(),
+                    buf_row,
+                    tx,
+                    fallback,
+                );
             }
             return true;
         }
@@ -1121,12 +1079,11 @@ impl MessagesPanel {
         }
     }
 
-    /// Drains the highlight worker, every watched tool buffer and the finished
-    /// image decodes. These used to run inside [`Self::view`], which is why a
-    /// running tool had to claim it was animating: it was the only way to keep
-    /// them fed.
+    /// Drains the highlight worker and the finished image decodes. These used
+    /// to run inside [`Self::view`], which is why a running tool had to claim
+    /// it was animating: it was the only way to keep them fed.
     pub fn tick(&mut self) -> Dirty {
-        let mut dirty = self.drain_highlights() | self.poll_watched_bufs() | self.refresh_images();
+        let mut dirty = self.drain_highlights() | self.refresh_images();
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1470,20 +1427,12 @@ impl MessagesPanel {
         )
     }
 
-    fn watching(&self, tool_id: &str) -> bool {
-        self.watched_bufs.iter().any(|(id, _)| id == tool_id)
-    }
-
-    fn stop_watching(&mut self, tool_id: &str) {
-        self.watched_bufs.retain(|(id, _)| id != tool_id);
-    }
-
     fn has_snapshot(&self, tool_id: &str) -> bool {
         self.find_tool_msg(tool_id)
             .is_some_and(|m| m.render_snapshot.is_some())
     }
 
-    fn lua_restore_item(&self, tool_id: &str) -> Option<maki_lua::RestoreItem> {
+    fn lua_restore_item(&self, tool_id: &str) -> Option<RestoreItem> {
         self.restore_item_for(self.find_tool_msg(tool_id)?, self.theme_generation)
     }
 
@@ -1522,9 +1471,6 @@ impl MessagesPanel {
             }
         }
         for id in requested {
-            // The watched buf still carries old-theme lines; clicks in
-            // the rebake window must go through restore, not warm.
-            self.stop_watching(&id);
             self.rebake_requested.insert(id, current_gen);
         }
     }
@@ -1552,12 +1498,6 @@ impl MessagesPanel {
         is_header: bool,
         theme_gen: Option<u64>,
     ) {
-        if theme_gen.is_some() {
-            // A generation only comes with restore replies. The restore
-            // superseded the old live view (and evicted the runtime's
-            // warm handle), so its buf must not overwrite this snapshot.
-            self.stop_watching(tool_id);
-        }
         let Some(applied_gen) = self.resolve_snapshot_gen(tool_id, theme_gen) else {
             return;
         };
@@ -1611,46 +1551,6 @@ impl MessagesPanel {
             width: body_width(self.viewport_width),
             tool_output_lines: &self.tool_output_lines,
         }
-    }
-
-    /// The buf the call writes to from here on. The cap lets go of the oldest
-    /// one whose call is over, or a call that runs for long would lose its buf
-    /// to the quick ones that came after it.
-    pub fn watch_buf(&mut self, id: String, body: Arc<SharedBuf>) {
-        self.stop_watching(&id);
-        self.watched_bufs.push_back((id, BufWatch::new(body)));
-        if self.watched_bufs.len() > WARM_TOOL_CAP {
-            let over = self
-                .watched_bufs
-                .iter()
-                .position(|(id, _)| !self.find_tool_msg(id).is_some_and(DisplayMessage::streams))
-                .unwrap_or_default();
-            self.watched_bufs.remove(over);
-        }
-    }
-
-    /// Snapshots are baked at the last width `view` saw, and a resize
-    /// invalidates every segment anyway (see `width_changed` in `view`), so
-    /// polling ahead of the frame that reflows them is safe.
-    ///
-    /// While a call runs, [`Self::tool_body`] brings what its buf gains.
-    fn poll_watched_bufs(&mut self) -> Dirty {
-        let updated: Vec<_> = self
-            .watched_bufs
-            .iter_mut()
-            .filter_map(|(id, watch)| watch.changed().map(|snapshot| (id.clone(), snapshot)))
-            .collect();
-        let mut dirty = Dirty::NO;
-        for (tool_id, snapshot) in updated {
-            let is_over = self
-                .find_tool_msg(&tool_id)
-                .is_some_and(|msg| !msg.streams());
-            if is_over {
-                self.store_snapshot(&tool_id, snapshot, false, None);
-                dirty = Dirty::YES;
-            }
-        }
-        dirty
     }
 
     fn build_tool_segment_lines(
@@ -1990,10 +1890,10 @@ impl MessagesPanel {
 }
 
 /// Puts `output` on the row. A text output is drawn as it is only where no
-/// body was rendered for it, and whether it was is handed back.
-fn show_output(msg: &mut DisplayMessage, output: Arc<ToolOutput>, max_lines: usize) -> bool {
+/// body was rendered for it.
+fn show_output(msg: &mut DisplayMessage, output: Arc<ToolOutput>, max_lines: usize) {
     truncate_to_header(&mut msg.text);
-    let falls_back = match output.as_ref() {
+    match output.as_ref() {
         ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text)
             if msg.render_snapshot.is_none() =>
         {
@@ -2003,18 +1903,15 @@ fn show_output(msg: &mut DisplayMessage, output: Arc<ToolOutput>, max_lines: usi
                 msg.text.push('\n');
                 msg.text.push_str(&truncated.kept);
             }
-            true
         }
         ToolOutput::GrepResult { entries } if entries.is_empty() => {
             msg.text.push('\n');
             msg.text.push_str(NO_FILES_FOUND);
-            false
         }
-        _ => false,
-    };
+        _ => {}
+    }
     msg.tool_output = Some(output);
     msg.live_output = None;
-    falls_back
 }
 
 /// The images a call returned beside its text. An output that has its own

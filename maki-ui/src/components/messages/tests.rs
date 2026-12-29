@@ -4,7 +4,7 @@ use crate::chat::{DONE_TEXT, ERROR_TEXT};
 use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::components::tool_display::{BACKGROUND_INDICATOR, TOOL_INDICATOR};
 use crate::markdown::{EXPAND_HINT, TRUNCATION_PREFIX};
-use crate::repaint::expect::{OWED, QUIET};
+use crate::repaint::expect::QUIET;
 use crate::selection::{DocPos, Selection, SelectionZone};
 use crate::theme::Theme;
 use crate::wrap;
@@ -237,23 +237,14 @@ fn done(id: &str) -> ToolDoneEvent {
     }
 }
 
-fn finish_with_live_buf(
-    panel: &mut MessagesPanel,
-    id: &str,
-    text: &str,
-    is_error: bool,
-) -> Arc<maki_agent::SharedBuf> {
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    buf.set_lines(vec![snap_line(text)]);
+fn finish_streamed(panel: &mut MessagesPanel, id: &str, text: &str, is_error: bool) {
     show(panel, &running_command(id));
-    panel.watch_buf(id.into(), Arc::clone(&buf));
     stream_body(panel, id, 0, &[text]);
     let mut result = finished(id);
     if is_error {
         result.status = WireStatus::Error;
     }
     show(panel, &result);
-    buf
 }
 
 #[test_case(false, ToolStatus::Success ; "success_updates_start_to_success")]
@@ -1676,18 +1667,15 @@ fn handle_click_on_done_tool_records_click_row() {
 
 #[test]
 fn handle_click_on_running_tool_forwards_live_without_recording() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.set_chat(MakiId::generate(), None);
-    show(&mut panel, &running("t1", BASH_TOOL_NAME));
-    panel.tool_snapshot(
-        "t1",
-        BufferSnapshot::from_arc(Arc::new(vec![snap_line("streaming")])),
-        None,
-    );
-    render(&mut panel, 80, 24);
-    let area = Rect::new(0, 0, 80, 24);
-    assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
+    let (mut panel, probe) = probed_panel();
+    show(&mut panel, &running_command("t1"));
+    stream_body(&mut panel, "t1", 0, &["streaming"]);
+
+    click_top(&mut panel);
+
     assert!(panel.lua_clicks.is_empty());
+    assert_eq!(probe.try_recv(), Some(("click", vec![])));
+    assert_eq!(probe.try_recv(), None);
 }
 
 #[test]
@@ -1709,80 +1697,54 @@ fn handle_click_non_tool_segment_returns_nothing() {
     assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::None);
 }
 
-/// Patches bring the body of a running call. Its buf is read only once the
-/// call is over, when nobody streams it any more.
-#[test]
-fn a_buf_is_read_once_its_call_is_over() {
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
-    panel.watch_buf("t1".into(), Arc::clone(&buf));
-
-    buf.set_lines(vec![snap_line("while it runs")]);
-    assert_eq!(panel.poll_watched_bufs(), Dirty::NO, "{QUIET}");
-    assert_eq!(first_line(&panel, "t1"), None);
-
-    buf.set_lines(vec![snap_line("as it ended")]);
-    show(&mut panel, &finished("t1"));
-    assert_eq!(panel.poll_watched_bufs(), Dirty::YES, "{OWED}");
-    assert_eq!(first_line(&panel, "t1").as_deref(), Some("as it ended"));
-    assert_eq!(panel.poll_watched_bufs(), Dirty::NO, "{QUIET}");
-}
-
-/// A reply can bring a body of its own, and what the buf held by then must
-/// not come back over it.
-#[test]
-fn a_body_the_reply_brought_stands_over_what_the_buf_held() {
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
-    panel.watch_buf("t1".into(), Arc::clone(&buf));
-    buf.set_lines(vec![snap_line("streamed")]);
-
-    stream_body(&mut panel, "t1", 0, &["the reply's own"]);
-    show(&mut panel, &finished("t1"));
-
-    assert_eq!(panel.poll_watched_bufs(), Dirty::NO, "{QUIET}");
-    assert_eq!(first_line(&panel, "t1").as_deref(), Some("the reply's own"));
-}
-
-/// The handler's buf must supersede the `start` preview: the UI keeps only
-/// the last registered buf per tool_use_id.
-#[test]
-fn a_second_buf_of_a_call_replaces_the_first() {
-    let preview = Arc::new(maki_agent::SharedBuf::new());
-    preview.set_lines(vec![snap_line("preview")]);
-    let handler = Arc::new(maki_agent::SharedBuf::new());
-    handler.set_lines(vec![snap_line("handler")]);
-
-    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
-    panel.watch_buf("t1".into(), Arc::clone(&preview));
-    panel.watch_buf("t1".into(), Arc::clone(&handler));
-    show(&mut panel, &finished("t1"));
-    let _ = panel.poll_watched_bufs();
-
-    assert_eq!(first_line(&panel, "t1").as_deref(), Some("handler"));
-}
-
-/// Every finished-tool click on a watched buf carries the full recorded
-/// click list as a restore fallback: the runtime serves it warm when it
-/// can and restores otherwise, so the UI never guesses runtime state.
-#[test_case(false ; "success")]
-#[test_case(true ; "error_finish")]
-fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
+fn probed_panel() -> (MessagesPanel, maki_lua::test_support::RequestProbe) {
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let (tx, _rx) = unbounded_channel();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
     panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
-    finish_with_live_buf(&mut panel, "t1", "body", is_error);
-    assert!(panel.watching("t1"));
+    panel.set_restore_channel(Some(test_event_sender()));
+    (panel, probe)
+}
 
-    render(&mut panel, 80, 24);
+fn click_top(panel: &mut MessagesPanel) {
+    render(panel, 80, 24);
     let area = Rect::new(0, 0, 80, 24);
     assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
-    let recorded = panel.lua_clicks["t1"].clone();
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(probe.try_recv(), Some(("click_fallback", recorded)));
-    assert_eq!(probe.try_recv(), None);
+}
+
+/// Every click on a finished row carries the full recorded click list as a
+/// restore fallback: the runtime serves it warm when it can and restores
+/// otherwise, so the UI never guesses runtime state.
+#[test_case(false ; "success")]
+#[test_case(true ; "error_finish")]
+fn a_click_on_a_finished_row_leaves_the_way_to_the_runtime(is_error: bool) {
+    let (mut panel, probe) = probed_panel();
+    finish_streamed(&mut panel, "t1", "body", is_error);
+
+    for clicks in 1..=2 {
+        click_top(&mut panel);
+        let recorded = panel.lua_clicks["t1"].clone();
+        assert_eq!(recorded.len(), clicks);
+        assert_eq!(probe.try_recv(), Some(("click_fallback", recorded)));
+        assert_eq!(probe.try_recv(), None);
+    }
+}
+
+/// The runtime answers a warm click with the view alone, which carries no
+/// theme generation.
+#[test]
+fn the_view_a_click_made_shows_on_the_finished_row() {
+    let (mut panel, _probe) = probed_panel();
+    finish_streamed(&mut panel, "t1", "before", false);
+
+    for view in ["after", "after the next"] {
+        panel.tool_snapshot("t1", BufferSnapshot::plain_text(view.into()), None);
+        assert_eq!(first_line(&panel, "t1").as_deref(), Some(view));
+    }
+    assert_eq!(
+        panel.cadence(),
+        Cadence::IDLE,
+        "a finished tool must not leave a spinner running"
+    );
 }
 
 /// The body carries no width, so each resize lays it out again, and a click on
@@ -1830,118 +1792,20 @@ fn a_markdown_body_follows_the_width_of_the_panel() {
         );
         assert_eq!(
             probe.try_recv(),
-            Some(("restore", vec![SOURCE.len() + 1])),
+            Some(("click_fallback", vec![SOURCE.len() + 1])),
             "the note is the last line of the buf"
         );
     }
 }
 
-#[test]
-fn a_finished_calls_buf_is_polled_but_not_animating() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let buf = finish_with_live_buf(&mut panel, "t1", "before", false);
-    assert!(panel.watching("t1"));
-    assert_eq!(
-        panel.cadence(),
-        Cadence::IDLE,
-        "a finished tool must not leave a spinner running"
-    );
-
-    buf.set_lines(vec![snap_line("after")]);
-    assert_eq!(panel.poll_watched_bufs(), Dirty::YES, "{OWED}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
-    assert_eq!(
-        msg.render_snapshot.as_ref().unwrap().first_line_text(),
-        "after"
-    );
-}
-
-#[test]
-fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_clicks() {
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let (tx, _rx) = unbounded_channel();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
-    let buf = finish_with_live_buf(&mut panel, "t0", "before", false);
-
-    render(&mut panel, 80, 24);
-    let area = Rect::new(0, 0, 80, 24);
-    assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
-    assert_eq!(panel.lua_clicks.get("t0").map(Vec::len), Some(1));
-    assert_eq!(
-        probe.try_recv(),
-        Some(("click_fallback", panel.lua_clicks["t0"].clone()))
-    );
-
-    for i in 1..=WARM_TOOL_CAP {
-        finish_with_live_buf(&mut panel, &format!("t{i}"), "body", false);
-    }
-    assert_eq!(panel.watched_bufs.len(), WARM_TOOL_CAP);
-    assert!(!panel.watching("t0"));
-
-    buf.set_lines(vec![snap_line("after-eviction")]);
-    assert_eq!(
-        panel.poll_watched_bufs(),
-        Dirty::NO,
-        "evicted buf must no longer be polled"
-    );
-    let msg = panel.find_tool_msg_mut("t0").unwrap();
-    assert_eq!(
-        msg.render_snapshot.as_ref().unwrap().first_line_text(),
-        "before",
-        "evicted buf must no longer be polled"
-    );
-
-    render(&mut panel, 80, 24);
-    panel.scroll_to_top();
-    assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
-    let recorded = panel.lua_clicks["t0"].clone();
-    assert_eq!(recorded.len(), 2);
-    assert_eq!(probe.try_recv(), Some(("restore", recorded)));
-    assert_eq!(probe.try_recv(), None);
-}
-
-#[test]
-fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let (tx, _rx) = unbounded_channel();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
-    show(&mut panel, &running_command("t1"));
-    panel.tool_snapshot(
-        "t1",
-        BufferSnapshot::from_arc(Arc::new(vec![snap_line("body")])),
-        None,
-    );
-    show(&mut panel, &finished("t1"));
-    assert!(!panel.watching("t1"));
-
-    render(&mut panel, 80, 24);
-    let area = Rect::new(0, 0, 80, 24);
-    assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
-    assert_eq!(
-        probe.try_recv(),
-        Some(("restore", panel.lua_clicks["t1"].clone()))
-    );
-    assert_eq!(probe.try_recv(), None);
-}
-
 /// A run that was cut draws no result, so the cancel itself must settle its
-/// calls: no spinner left running, and the tool stays clickable through the
-/// warm path.
+/// calls: no spinner left running, and the row still takes what the tool paints
+/// last and stays clickable.
 #[test]
-fn a_cancelled_calls_buf_is_still_read() {
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let (tx, _rx) = unbounded_channel();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    buf.set_lines(vec![snap_line("body")]);
+fn a_cancelled_call_still_takes_its_body_and_clicks() {
+    let (mut panel, probe) = probed_panel();
     show(&mut panel, &running_command("t1"));
-    panel.watch_buf("t1".into(), Arc::clone(&buf));
+    stream_body(&mut panel, "t1", 0, &["body"]);
 
     panel.cancel_in_progress();
     assert_eq!(
@@ -1949,87 +1813,28 @@ fn a_cancelled_calls_buf_is_still_read() {
         Cadence::IDLE,
         "cancel must not leave a tool marked in progress"
     );
-    assert!(panel.watching("t1"));
+    stream_body(&mut panel, "t1", 0, &["after-cancel"]);
+    assert_eq!(first_line(&panel, "t1").as_deref(), Some("after-cancel"));
 
-    buf.set_lines(vec![snap_line("after-cancel")]);
-    // The tool hands that same repaint to the host as its reply body. Taking a
-    // body must not cost the screen the last thing a cancelled tool painted.
-    let _dropped_reply = buf.take();
-    assert_eq!(panel.poll_watched_bufs(), Dirty::YES, "{OWED}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
-    assert_eq!(
-        msg.render_snapshot.as_ref().unwrap().first_line_text(),
-        "after-cancel"
-    );
-
-    render(&mut panel, 80, 24);
-    let area = Rect::new(0, 0, 80, 24);
-    assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
+    click_top(&mut panel);
     assert_eq!(probe.try_recv(), Some(("click", vec![])));
     assert_eq!(probe.try_recv(), None);
 }
 
-/// A restore reply supersedes the old live view: the buf must stop
-/// being watched so its stale content can't overwrite the fresh
-/// snapshot, and later clicks must go through restore.
+/// The runtime lets go of the old-theme view as it gets to a rebake, so a click
+/// in the request/reply window has to come behind it and bring its fallback.
 #[test]
-fn restore_reply_stops_watching_buf() {
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let (tx, _rx) = unbounded_channel();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
-    let buf = finish_with_live_buf(&mut panel, "t1", "old-theme", false);
-    assert!(panel.watching("t1"));
-
-    let baked_gen = panel.snapshot_gen_of("t1").unwrap();
-    panel.tool_snapshot(
-        "t1",
-        BufferSnapshot::from_arc(Arc::new(vec![snap_line("rebaked")])),
-        Some(baked_gen),
-    );
-    assert!(!panel.watching("t1"));
-
-    buf.set_lines(vec![snap_line("stale-mutation")]);
-    assert_eq!(
-        panel.poll_watched_bufs(),
-        Dirty::NO,
-        "unwatched buf must no longer be polled"
-    );
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
-    assert_eq!(
-        msg.render_snapshot.as_ref().unwrap().first_line_text(),
-        "rebaked",
-        "unwatched buf must not overwrite the restored snapshot"
-    );
-
-    render(&mut panel, 80, 24);
-    let area = Rect::new(0, 0, 80, 24);
-    assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
-    assert_eq!(
-        probe.try_recv(),
-        Some(("restore", panel.lua_clicks["t1"].clone()))
-    );
-    assert_eq!(probe.try_recv(), None);
-}
-
-/// Requesting a rebake already stops watching: clicks inside the
-/// request/reply window must restore (with the new theme) instead of
-/// mutating the old-theme buf.
-#[test]
-fn rebake_request_stops_watching_buf() {
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let (tx, _rx) = unbounded_channel();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
-    finish_with_live_buf(&mut panel, "t1", "old-theme", false);
-    assert!(panel.watching("t1"));
-
+fn a_click_behind_a_rebake_brings_its_fallback() {
+    let (mut panel, probe) = probed_panel();
+    finish_streamed(&mut panel, "t1", "old-theme", false);
     let next_gen = panel.snapshot_gen_of("t1").unwrap() + 1;
+
     panel.rebake_stale_snapshots(next_gen);
-    assert!(!panel.watching("t1"));
+    click_top(&mut panel);
+
     assert_eq!(probe.try_recv(), Some(("restore", vec![])));
+    let recorded = panel.lua_clicks["t1"].clone();
+    assert_eq!(probe.try_recv(), Some(("click_fallback", recorded)));
     assert_eq!(probe.try_recv(), None);
 }
 
@@ -2046,7 +1851,7 @@ fn rebake_stamps_the_chat_and_asks_for_a_rerender() {
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
     panel.set_chat(session_id, Some(Arc::from(REBAKE_TASK_ID)));
     panel.set_restore_channel(Some(test_event_sender()));
-    finish_with_live_buf(&mut panel, "t1", "old-theme", false);
+    finish_streamed(&mut panel, "t1", "old-theme", false);
 
     panel.rebake_stale_snapshots(panel.snapshot_gen_of("t1").unwrap() + 1);
 
@@ -2244,7 +2049,7 @@ fn a_patch_to_one_copy_of_a_row_leaves_the_other() {
 }
 
 #[test]
-fn tool_done_without_live_buf_preserves_existing_snapshot() {
+fn a_result_keeps_the_body_drawn_before_it() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     show(&mut panel, &running("t1", BASH_TOOL_NAME));
     panel.tool_snapshot(
@@ -2259,17 +2064,6 @@ fn tool_done_without_live_buf_preserves_existing_snapshot() {
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "pre-existing"
     );
-}
-
-#[test]
-fn a_buf_nobody_wrote_to_draws_no_body() {
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
-    panel.watch_buf("t1".into(), Arc::clone(&buf));
-    show(&mut panel, &finished("t1"));
-    let _ = panel.poll_watched_bufs();
-
-    assert_eq!(first_line(&panel, "t1"), None);
 }
 
 const REQUEST_RECORDED_MSG: &str = "a fired re-bake records the requested generation";
@@ -3625,33 +3419,6 @@ fn a_moved_row_keeps_its_head_and_follows_it() {
 
     stream_body(&mut panel, MOVABLE_ID, 1, &[NEW_COMMAND, STREAMED]);
     assert!(view_text(&mut panel).contains(NEW_COMMAND));
-}
-
-/// A long moved call outlives many quick calls after it, and those must not
-/// evict its buf, which a click on its finished row needs. A move that races
-/// Esc lands on a row Esc already ended, and streams again all the same.
-#[test_case(false ; "moved_while_running")]
-#[test_case(true ; "moved_after_esc")]
-fn a_moved_calls_buf_outlives_the_quick_calls_after_it(esc_first: bool) {
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    let mut panel = panel_with_tools(&[(MOVABLE_ID, BASH_TOOL_NAME)]);
-    panel.watch_buf(MOVABLE_ID.into(), Arc::clone(&buf));
-    if esc_first {
-        panel.cancel_in_progress();
-    }
-    receive_receipt(&mut panel, RECEIPT);
-    for i in 0..=WARM_TOOL_CAP {
-        finish_with_live_buf(&mut panel, &format!("quick{i}"), STREAMED, false);
-    }
-    let _ = panel.poll_watched_bufs();
-
-    buf.set_lines_with_head(vec![snap_line(COMMAND)], 1);
-    assert_eq!(panel.poll_watched_bufs(), Dirty::NO, "{QUIET}");
-    panel.set_background_outcome(MOVABLE_ID, BackgroundOutcome::Done);
-    buf.set_lines_with_head(vec![snap_line(NEW_COMMAND)], 1);
-
-    assert_eq!(panel.poll_watched_bufs(), Dirty::YES, "{OWED}");
-    assert_eq!(first_line(&panel, MOVABLE_ID).as_deref(), Some(NEW_COMMAND));
 }
 
 #[test_case(None, BACKGROUND_INDICATOR, |t| t.tool_dim ; "running")]

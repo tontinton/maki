@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
-use common::{end_session, poll_until};
+use common::{end_session, next_event, poll_until};
 use futures::FutureExt;
 use maki_agent::agent::tool_dispatch;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
@@ -2800,12 +2800,24 @@ fn exec_warm_tool(
     runtime().block_on(inv.execute(ctx)).output
 }
 
-/// A click on a finished tool takes the warm path: it mutates the live
-/// root buf and the fallback restore stays unused. Failed tools stay
-/// warm too, since people click them to see what went wrong.
-#[test_case::test_case(false ; "success")]
-#[test_case::test_case(true ; "error_finish")]
-fn warm_click_reaches_finished_tool(is_error: bool) {
+fn next_view(rx: &mut UnboundedReceiver<Envelope>, id: &str) -> String {
+    next_event(rx, |event| match event {
+        AgentEvent::ToolSnapshot {
+            id: got, snapshot, ..
+        } if got == id => Some(snapshot.text()),
+        _ => None,
+    })
+}
+
+/// A click on a finished tool takes the warm path: it changes the live root
+/// buf, the UI gets the new view, and the fallback restore stays unused.
+/// Failed tools stay warm too, since people click them to see what went
+/// wrong. A click on a call that was still running for the UI brings no
+/// fallback, and finds the tool finished all the same.
+#[test_case::test_case(false, true ; "success")]
+#[test_case::test_case(true, true ; "error_finish")]
+#[test_case::test_case(false, false ; "without_a_fallback")]
+fn a_warm_click_sends_the_new_view(is_error: bool, has_fallback: bool) {
     const WARM_ID: &str = "warm-click-1";
     let chat = MakiId::generate();
     let (reg, host) = warm_host(is_error, true);
@@ -2816,20 +2828,132 @@ fn warm_click_reaches_finished_tool(is_error: bool) {
 
     let (fb_tx, mut fb_rx) = unbounded_channel();
     let eh = host.event_handle();
-    eh.request_click_with_fallback(
+    eh.request_answered_click(
         chat,
         WARM_ID.to_owned(),
         0,
-        warm_restore_item(chat, WARM_ID, vec![0]),
-        maki_agent::EventSender::new(fb_tx, 0),
+        EventSender::new(fb_tx, 0),
+        has_fallback.then(|| warm_restore_item(chat, WARM_ID, vec![0])),
     );
-    barrier(&host);
 
+    assert_eq!(next_view(&mut fb_rx, WARM_ID), WARM_CLICK_LINE);
+    barrier(&host);
     assert_eq!(body.read()[0].spans[0].text, WARM_CLICK_LINE);
     assert!(
         snapshot_texts(&mut fb_rx, WARM_ID).is_empty(),
-        "warm hit must not trigger the fallback restore"
+        "one click sends one view and no fallback restore"
     );
+}
+
+const PARKED_CLICK_TOOL: &str = "parked_click";
+const PARKED_RELEASE_TOOL: &str = "parked_click_release";
+const PARKED_LATE_LINE: &str = "late";
+
+/// The first click parks until [`PARKED_RELEASE_TOOL`] runs, and writes once
+/// more after that.
+fn parked_click_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"local release, released
+        local clicks = 0
+        maki.api.register_tool({{
+            name = "{PARKED_CLICK_TOOL}",
+            description = "parks its first click",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local buf = maki.ui.buf()
+                buf:set_lines({{ "{WARM_INITIAL_LINE}" }})
+                buf:on("click", function()
+                    clicks = clicks + 1
+                    buf:set_lines({{ "click " .. clicks }})
+                    if clicks > 1 then
+                        return
+                    end
+                    if not released then
+                        maki.async.await(1, function(cb) release = cb end)
+                    end
+                    buf:line("{PARKED_LATE_LINE}")
+                end)
+                ctx:live_buf(buf)
+                return "done"
+            end,
+            restore = function()
+                local buf = maki.ui.buf()
+                buf:set_lines({{ "{WARM_RESTORED_LINE}" }})
+                return {{ body = buf }}
+            end
+        }})
+        maki.api.register_tool({{
+            name = "{PARKED_RELEASE_TOOL}",
+            description = "lets the first click go on",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                if release then release() else released = true end
+                return "released"
+            end
+        }})"#,
+    );
+    host.load_source("parked_click_plugin", &src).unwrap();
+    (reg, host)
+}
+
+/// The first click is still at work as the second one is done. What the row
+/// shows last has both.
+#[test]
+fn overlapping_clicks_end_with_the_newest_view() {
+    const WARM_ID: &str = "warm-overlap-1";
+    let chat = MakiId::generate();
+    let (reg, host) = parked_click_host();
+    let (ctx, _rx) = warm_ctx(chat, WARM_ID);
+    exec_warm_tool(&reg, PARKED_CLICK_TOOL, &ctx).expect("tool output");
+
+    let (tx, mut views) = unbounded_channel();
+    let eh = host.event_handle();
+    for expected in ["click 1", "click 2"] {
+        let tx = EventSender::new(tx.clone(), 0);
+        eh.request_answered_click(chat, WARM_ID.to_owned(), 0, tx, None);
+        assert_eq!(next_view(&mut views, WARM_ID), expected);
+    }
+    exec_tool(&reg, PARKED_RELEASE_TOOL, json!({})).expect("release");
+
+    assert_eq!(
+        next_view(&mut views, WARM_ID),
+        format!("click 2\n{PARKED_LATE_LINE}")
+    );
+    barrier(&host);
+    assert!(snapshot_texts(&mut views, WARM_ID).is_empty());
+}
+
+/// A restore, as after a theme change, takes the place of the warm view. A
+/// click still at work on the old one must not put it back.
+#[test]
+fn a_click_overtaken_by_a_restore_sends_no_more() {
+    const WARM_ID: &str = "warm-overtaken-1";
+    let chat = MakiId::generate();
+    let (reg, host) = parked_click_host();
+    let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
+    exec_warm_tool(&reg, PARKED_CLICK_TOOL, &ctx).expect("tool output");
+    let body = recv_live_buf(&mut rx, WARM_ID).expect("live buf published");
+
+    let (tx, mut views) = unbounded_channel();
+    let tx = EventSender::new(tx, 0);
+    let eh = host.event_handle();
+    eh.request_answered_click(chat, WARM_ID.to_owned(), 0, tx.clone(), None);
+    assert_eq!(next_view(&mut views, WARM_ID), "click 1");
+    let item = maki_lua::RestoreItem {
+        tool: Arc::from(PARKED_CLICK_TOOL),
+        ..warm_restore_item(chat, WARM_ID, vec![0])
+    };
+    eh.request_restore(item, tx);
+    assert_eq!(next_view(&mut views, WARM_ID), WARM_RESTORED_LINE);
+    exec_tool(&reg, PARKED_RELEASE_TOOL, json!({})).expect("release");
+    barrier(&host);
+
+    assert!(body.take().text().contains(PARKED_LATE_LINE));
+    assert!(snapshot_texts(&mut views, WARM_ID).is_empty());
 }
 
 /// The reply waits for its dispatcher while the task a handler left behind
@@ -2889,12 +3013,12 @@ fn click_fallback_restores_when_warm_missing() {
     let (tx, mut rx) = unbounded_channel();
 
     let eh = host.event_handle();
-    eh.request_click_with_fallback(
+    eh.request_answered_click(
         chat,
         GONE_ID.to_owned(),
         0,
-        warm_restore_item(chat, GONE_ID, vec![0]),
-        maki_agent::EventSender::new(tx, 0),
+        EventSender::new(tx, 0),
+        Some(warm_restore_item(chat, GONE_ID, vec![0])),
     );
     barrier(&host);
 
@@ -2918,12 +3042,12 @@ fn click_fallback_restores_when_warm_buf_has_no_handler() {
 
     let (fb_tx, mut fb_rx) = unbounded_channel();
     let eh = host.event_handle();
-    eh.request_click_with_fallback(
+    eh.request_answered_click(
         chat,
         WARM_ID.to_owned(),
         0,
-        warm_restore_item(chat, WARM_ID, vec![0]),
-        maki_agent::EventSender::new(fb_tx, 0),
+        EventSender::new(fb_tx, 0),
+        Some(warm_restore_item(chat, WARM_ID, vec![0])),
     );
     barrier(&host);
 
@@ -3042,10 +3166,10 @@ fn warm_map_cleared_by_load_source() {
     assert_eq!(body.read()[0].spans[0].text, WARM_INITIAL_LINE);
 }
 
-/// LoadSource's drain barrier spawns and awaits queued async jobs, so
-/// jobs a warm click enqueues land before the barrier returns.
+/// What a warm click leaves to an async job shows too. The plugin has no
+/// `restore`, so only the warm view can answer.
 #[test]
-fn warm_click_runs_async_jobs() {
+fn a_warm_click_shows_what_its_async_jobs_write() {
     const WARM_ID: &str = "warm-async-1";
     const ASYNC_LINE: &str = "async_appended";
     let chat = MakiId::generate();
@@ -3072,16 +3196,22 @@ fn warm_click_runs_async_jobs() {
     );
     host.load_source("warm_async_plugin", &src).unwrap();
 
-    let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
+    let (ctx, _rx) = warm_ctx(chat, WARM_ID);
     exec_warm_tool(&reg, "warm_async", &ctx).expect("tool output");
-    let body = recv_live_buf(&mut rx, WARM_ID).expect("live buf published");
 
+    let (tx, mut views) = unbounded_channel();
+    let item = maki_lua::RestoreItem {
+        tool: Arc::from("warm_async"),
+        ..warm_restore_item(chat, WARM_ID, vec![0])
+    };
+    let tx = EventSender::new(tx, 0);
     let eh = host.event_handle();
-    eh.request_click(chat, WARM_ID.to_owned(), 0);
-    barrier(&host);
+    eh.request_answered_click(chat, WARM_ID.to_owned(), 0, tx, Some(item));
 
-    let text = body.take().text();
-    assert!(text.contains(ASYNC_LINE), "async job line missing: {text}");
+    assert_eq!(
+        next_view(&mut views, WARM_ID),
+        format!("{WARM_INITIAL_LINE}\n{ASYNC_LINE}")
+    );
 }
 
 /// The call token fires with the reply, but a highlight queued by the

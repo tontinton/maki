@@ -519,9 +519,8 @@ impl App {
         self.chats[idx].tool_call(call, facts);
     }
 
-    /// A moved call's row and its task tab show the same body when the call had
-    /// one by the time it moved. The tab of a subagent shows the transcript
-    /// that the card on the row sums up.
+    /// A moved call's row and its task tab show the same body. The tab of a
+    /// subagent shows the transcript that the card on the row sums up.
     fn moved_body(&mut self, child: Option<&SessionId>, call: &ToolCallId, body: &ToolBodyPatch) {
         if subagent_of(&self.view, child, call).is_some() {
             return;
@@ -1754,7 +1753,7 @@ mod tests {
     /// A task started in the background moves before its subagent speaks, so
     /// its tab opens as a copy of the row. The card on that row sums up the
     /// transcript, so it goes once the tab shows the transcript itself, and
-    /// one drawn after the move never gets there.
+    /// never comes back.
     #[test_case(true ; "card_drawn_before_the_move")]
     #[test_case(false ; "card_drawn_after_the_move")]
     fn the_tab_of_a_background_task_never_repeats_its_card(drawn_before: bool) {
@@ -1774,8 +1773,7 @@ mod tests {
             from_run(&mut app, 1, event);
         }
         let tab = app.tab_of_call(None, MOVED_ID).unwrap();
-        let copied = drawn_before.then_some(BODY);
-        assert_eq!(row_of(&app, tab, MOVED_ID).body.as_deref(), copied);
+        assert_eq!(row_of(&app, tab, MOVED_ID).body.as_deref(), Some(BODY));
 
         from_subagent(&mut app, MOVED_ID, text(REPLY));
         app.chats[tab].flush();
@@ -2070,14 +2068,14 @@ mod tests {
     /// tab heard how to reach it.
     #[test_case(Ahead::Tap ; "the_tap_ahead")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
-    fn a_subagents_chat_gets_its_handles_and_bufs(ahead: Ahead) {
+    fn a_subagents_chat_gets_its_handles_and_bodies(ahead: Ahead) {
         let mut app = streaming_app();
         let (answer_tx, _answers) = unbounded_channel();
         let info = SubagentInfo {
             answer_tx: Some(answer_tx),
             ..subagent_info(CALL, RESEARCH_NAME)
         };
-        let (live, buf) = live_buf(NESTED_ID);
+        let (live, _buf) = live_buf(NESTED_ID);
         let mut envelopes = vec![of_run(tool_start(CALL, SLOW_TOOL))];
         envelopes.extend(
             [text(REPLY), tool_start(NESTED_ID, SLOW_TOOL), live].map(|event| Envelope {
@@ -2088,9 +2086,10 @@ mod tests {
 
         feed(&mut app, &envelopes, ahead);
 
-        let chat = &app.chats[app.chat_of_task(CALL).unwrap()];
+        let idx = app.chat_of_task(CALL).unwrap();
+        let chat = &app.chats[idx];
         assert!(chat.takes_messages() && chat.answer_tx.is_some());
-        assert!(Arc::ptr_eq(&chat.live_buf(NESTED_ID).unwrap(), &buf));
+        assert_eq!(row_of(&app, idx, NESTED_ID).body.as_deref(), Some(BODY));
     }
 
     /// Both rows of a moved call show the plugin state of what they show, and

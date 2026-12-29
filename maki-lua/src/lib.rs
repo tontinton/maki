@@ -221,10 +221,10 @@ pub mod test_support {
         /// `"click_fallback"` and `"restore"` carry their restore item's.
         pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
             Some(match self.0.lock().unwrap().try_recv().ok()? {
-                Request::ClickTool { fallback: None, .. } => ("click", Vec::new()),
-                Request::ClickTool {
-                    fallback: Some(fb), ..
-                } => ("click_fallback", fb.item.clicks),
+                Request::ClickTool { answer, .. } => match answer.and_then(|a| a.fallback) {
+                    Some(item) => ("click_fallback", item.clicks),
+                    None => ("click", Vec::new()),
+                },
                 Request::RestoreToolAsync { item, .. } => ("restore", item.clicks),
                 _ => ("other", Vec::new()),
             })

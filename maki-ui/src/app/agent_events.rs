@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use maki_agent::tools::MAIN_TASK_ID;
-use maki_agent::{AgentEvent, Envelope, SharedBuf, SubagentInfo, ToolOutput};
+use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolOutput};
 use maki_config::ToolKey;
 use maki_protocol::{Ask, AskId, PermissionAsk, ProjectAnswers as ToldAnswers, SessionId};
 #[cfg(test)]
@@ -69,8 +69,6 @@ impl Tapped {
 struct Thread {
     /// How to reach a subagent that has no chat yet. A chat has its own.
     info: Option<SubagentInfo>,
-    /// The live bufs of a subagent that has no chat yet, by call.
-    bufs: Vec<(String, Arc<SharedBuf>)>,
     /// The message it committed last.
     last_commit: Option<String>,
     /// Its chat cannot be parked while Esc has it swept, only once the receipt
@@ -313,21 +311,14 @@ impl App {
                 self.chats[idx].unpark(event);
             }
         }
-        match event {
-            AgentEvent::LiveToolBuf { id, body } => match self.chat_of_thread(thread) {
-                Some(idx) => self.chats[idx].watch_buf(id.clone(), Arc::clone(body)),
-                None => self.tap(thread).bufs.push((id.clone(), Arc::clone(body))),
-            },
-            AgentEvent::AuthRequired => {
-                let thread = self.tap(thread);
-                thread.lapsed = Some(LapsedLogin {
-                    info: subagent.clone(),
-                    after: thread.last_commit.clone(),
-                    parked: false,
-                });
-                self.park_lapsed();
-            }
-            _ => {}
+        if matches!(event, AgentEvent::AuthRequired) {
+            let thread = self.tap(thread);
+            thread.lapsed = Some(LapsedLogin {
+                info: subagent.clone(),
+                after: thread.last_commit.clone(),
+                parked: false,
+            });
+            self.park_lapsed();
         }
     }
 
@@ -381,14 +372,9 @@ impl App {
 
     /// Gives the chat of the subagent `id` opened what was kept for it.
     pub(super) fn hand_over(&mut self, idx: usize, id: &str) {
-        let Some(thread) = self.tapped.threads.get_mut(id) else {
-            return;
-        };
-        if let Some(info) = thread.info.take() {
+        let thread = self.tapped.threads.get_mut(id);
+        if let Some(info) = thread.and_then(|thread| thread.info.take()) {
             self.chats[idx].take_handles(&info);
-        }
-        for (call, buf) in thread.bufs.drain(..) {
-            self.chats[idx].watch_buf(call, buf);
         }
     }
 

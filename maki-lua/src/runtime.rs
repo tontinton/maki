@@ -28,9 +28,9 @@ use maki_agent::tools::{
     ToolSource,
 };
 use maki_agent::{
-    AgentEvent, AgentSeed, BufferSnapshot, CallScope, Cutter, EventSender, SessionEndReason,
-    SessionMailbox, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker,
-    receipt_tag,
+    AgentEvent, AgentSeed, BufWatch, BufferSnapshot, CallScope, Cutter, EventSender,
+    SessionEndReason, SessionMailbox, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, TaskHome,
+    UiWaker, receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
@@ -124,7 +124,6 @@ const GATE_SLOTS_OPEN: &str = "the inflight gate never closes";
 /// Finished tools kept clickable without a restore round-trip. Purely a
 /// cache: a click that misses it falls back to the restore item carried
 /// by the request, so eviction only costs latency, never correctness.
-/// The UI reuses this cap for how many finished bufs it keeps watching.
 pub const WARM_TOOL_CAP: usize = 32;
 const GC_STEP_INTERVAL: usize = 4;
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
@@ -630,10 +629,7 @@ pub enum Request {
         /// 1-based line in the tool's live buffer; 0 means the click landed
         /// outside the buffer (e.g. on the header line).
         row: usize,
-        /// Cold path for finished tools: when no live or warm handle
-        /// exists, restore from this item (its `clicks` already include
-        /// `row`) instead of dropping the click.
-        fallback: Option<Box<ClickFallback>>,
+        answer: Option<Box<ClickAnswer>>,
     },
     RunKeybindCallback {
         ticket: KeybindTicket,
@@ -729,9 +725,12 @@ pub enum RestoreReason {
     Rerender,
 }
 
-pub(crate) struct ClickFallback {
-    pub item: RestoreItem,
-    pub event_tx: maki_agent::EventSender,
+/// How the UI hears what a click did to a finished tool.
+pub(crate) struct ClickAnswer {
+    pub event_tx: EventSender,
+    /// Cold path: when no live or warm handle exists, restore from this item
+    /// (its `clicks` already include the row) instead of dropping the click.
+    pub fallback: Option<RestoreItem>,
 }
 
 pub(crate) struct RestoreReply {
@@ -1547,6 +1546,65 @@ struct WarmTool {
     id: String,
     handle: TaskHandle,
     _claim: Arc<BufsClaim>,
+    /// Where the last click came from, see [`spawn_warm_view`].
+    ui: watch::Sender<Option<EventSender>>,
+}
+
+impl WarmTool {
+    fn is(&self, chat: Option<MakiId>, id: &str) -> bool {
+        self.chat == chat && self.id == id
+    }
+}
+
+/// Sends the UI what clicks make of the view of a finished tool, with the work
+/// they leave behind. The host streams what changed before the call was over,
+/// and nobody else what changes after it. Nothing is sent until a click names a
+/// sender.
+///
+/// The view is read as it is sent, so however clicks overlap, the newest one
+/// lands last. All ends with the sender in the [`WarmTool`], or an old view
+/// could stand over the restore that took its place.
+fn spawn_warm_view(id: String, root: Arc<SharedBuf>) -> watch::Sender<Option<EventSender>> {
+    let (ui, mut clicked) = watch::channel(None::<EventSender>);
+    let written = UiWaker::default();
+    root.wake_on_change(&written);
+    let mut view = BufWatch::new(root);
+    // The host has shown it so far.
+    let _ = view.changed();
+    spawn_local(async move {
+        loop {
+            tokio::select! {
+                biased;
+                click = clicked.changed() => {
+                    if click.is_err() {
+                        return;
+                    }
+                }
+                () = written.woken() => {}
+            }
+            let event_tx = clicked.borrow().clone();
+            if let Some(event_tx) = event_tx
+                && let Some(snapshot) = view.changed()
+            {
+                let event = AgentEvent::ToolSnapshot {
+                    id: id.clone(),
+                    snapshot,
+                    theme_gen: None,
+                };
+                send_render_event(&event_tx, &id, "click_snapshot", event);
+            }
+        }
+    });
+    ui
+}
+
+/// Shows on {event_tx} what clicks do to a call that is over. One that still
+/// runs has the host to stream its view.
+fn show_clicks(warm_tools: &WarmTools, chat: MakiId, id: &str, event_tx: &EventSender) {
+    let warm = warm_tools.borrow();
+    if let Some(tool) = warm.iter().find(|tool| tool.is(Some(chat), id)) {
+        tool.ui.send_replace(Some(event_tx.clone()));
+    }
 }
 
 pub(crate) fn lock_cell(handle: &TaskHandle) -> std::sync::MutexGuard<'_, TaskCell> {
@@ -4706,7 +4764,7 @@ impl LuaRuntime {
     fn evict_warm(&self, chat: Option<MakiId>, tool_use_id: &str) {
         self.warm_tools
             .borrow_mut()
-            .retain(|w| w.chat != chat || w.id != tool_use_id);
+            .retain(|tool| !tool.is(chat, tool_use_id));
     }
 
     async fn compute_permission_scopes(
@@ -4883,7 +4941,7 @@ impl LuaRuntime {
         chat: MakiId,
         tool_use_id: String,
         row: usize,
-        fallback: Option<Box<ClickFallback>>,
+        answer: Option<Box<ClickAnswer>>,
     ) {
         let handle = live_task(&self.live_tasks, chat, &tool_use_id)
             .map(|task| Arc::clone(&task.handle))
@@ -4891,8 +4949,8 @@ impl LuaRuntime {
                 self.warm_tools
                     .borrow()
                     .iter()
-                    .find(|w| w.chat == Some(chat) && w.id == tool_use_id)
-                    .map(|w| Arc::clone(&w.handle))
+                    .find(|tool| tool.is(Some(chat), &tool_use_id))
+                    .map(|tool| Arc::clone(&tool.handle))
             });
         let func = handle
             .as_ref()
@@ -4902,10 +4960,12 @@ impl LuaRuntime {
             // No handle, or a buf without a click handler (some plugins wire
             // clicks only in restore): either way the fallback restore serves
             // it.
-            if let Some(fb) = fallback {
-                spawn_restore(gate, restores, self, fb.item, fb.event_tx);
-            } else {
-                tracing::debug!(tool_use_id, "unhandled click ignored");
+            match answer.map(|answer| *answer) {
+                Some(ClickAnswer {
+                    event_tx,
+                    fallback: Some(item),
+                }) => spawn_restore(gate, restores, self, item, event_tx),
+                _ => tracing::debug!(tool_use_id, "unhandled click ignored"),
             }
             return;
         };
@@ -4918,12 +4978,21 @@ impl LuaRuntime {
             }
             Err(_) => LuaValue::Nil,
         };
+        let warm_tools = Rc::clone(&self.warm_tools);
         spawn_local(async move {
             let slot = Some(gate.acquire().await);
+            let show = || {
+                if let Some(answer) = &answer {
+                    show_clicks(&warm_tools, chat, &tool_use_id, &answer.event_tx);
+                }
+            };
+            show();
             let call = covered(slot, ScopedFuture::new(lua.clone(), handle, func.call(arg)));
             if let Err(e) = call.await {
                 tracing::warn!(tool_use_id, error = %e, "live click failed");
             }
+            // The call may have ended under the click.
+            show();
         });
     }
 }
@@ -5959,20 +6028,19 @@ async fn run_tool_call(
             .borrow_mut()
             .retain(|live| !Rc::ptr_eq(live, task));
         // Best-effort cache: any tool with a root buf can serve clicks.
-        // Warming a tool the UI never watches is harmless because its
-        // clicks arrive as restore requests, which evict the entry.
         if let Some(root) = resolve_root_buf(&handle) {
             // A fresh cell, because the original's cancel token and
             // deadline are stale: the watchdog interrupt would use them to
             // kill warm clicks.
             let mut cell = TaskCell::new(CancelToken::none(), None, None);
-            cell.root_buf = Some(root);
+            cell.root_buf = Some(Arc::clone(&root));
             let mut warm = warm_tools.borrow_mut();
             warm.push_back(WarmTool {
                 chat: task.chat,
                 id: task.id.clone(),
                 handle: Arc::new(Mutex::new(cell)),
                 _claim: scope.bufs_claim(),
+                ui: spawn_warm_view(task.id.clone(), root),
             });
             if warm.len() > WARM_TOOL_CAP {
                 warm.pop_front();
@@ -6491,8 +6559,8 @@ pub fn spawn(
                             chat,
                             tool_use_id,
                             row,
-                            fallback,
-                        } => rt.click_tool(&gate, &restores, chat, tool_use_id, row, fallback),
+                            answer,
+                        } => rt.click_tool(&gate, &restores, chat, tool_use_id, row, answer),
                         Request::FireAutocmd {
                             event,
                             data,

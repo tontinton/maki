@@ -14523,8 +14523,20 @@ fn moved_badge_outcome(app: &App) -> Option<Option<BackgroundOutcome>> {
         .map(|badge| badge.outcome)
 }
 
+fn assert_shows_what_it_writes(app: &mut App, tab: usize, id: &str, buf: &SharedBuf) {
+    buf.append(SnapshotLine::plain(TOOL_OUTPUT_LINE.into()));
+    let _ = app.tick();
+    let drawn = app.chats[tab]
+        .tool_message(id)
+        .and_then(|row| row.render_snapshot);
+    assert_eq!(
+        drawn.map(|body| body.text()).as_deref(),
+        Some(TOOL_OUTPUT_LINE)
+    );
+}
+
 /// A move racing Esc lands after the run it left was cancelled. The task
-/// lives on, so its receipt still opens its tab, on the same live buf, and
+/// lives on, so its receipt still opens its tab, which shows its body, and
 /// takes back what Esc did to a subagent's. The tab runs until the call's
 /// result ends it.
 #[test_case(running_call          ; "call")]
@@ -14541,11 +14553,7 @@ fn a_receipt_landing_after_esc_still_opens_its_task(start: fn(&mut App) -> Optio
     assert_eq!(moved_badge_outcome(&app), Some(None));
     if let Some(buf) = buf {
         assert_eq!(app.chats[tab].in_progress_count(), 1);
-        assert!(
-            app.chats[tab]
-                .live_buf(MOVED_ID)
-                .is_some_and(|shared| Arc::ptr_eq(&shared, &buf))
-        );
+        assert_shows_what_it_writes(&mut app, tab, MOVED_ID, &buf);
     }
 
     deliver_moved_result(&mut app);
@@ -14627,11 +14635,7 @@ fn a_call_moved_out_of_a_subagent_gets_its_own_task() {
     let tab = app.chat_of_task(SUB_MOVED_ID).unwrap();
     assert_ne!(tab, subagent);
     assert_eq!(app.chats[tab].task_status(), TaskStatus::Working);
-    assert!(
-        app.chats[tab]
-            .live_buf(SUB_MOVED_ID)
-            .is_some_and(|shared| Arc::ptr_eq(&shared, &buf))
-    );
+    assert_shows_what_it_writes(&mut app, tab, SUB_MOVED_ID, &buf);
     assert!(app.chats[subagent].plugin.is_none());
     assert_eq!(app.chat_index.get(TASK_ID), Some(&subagent));
     assert_eq!(app.running_background_tasks().count(), 1);

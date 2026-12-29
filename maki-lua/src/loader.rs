@@ -39,7 +39,7 @@ use crate::plugin_permissions::{
     load_plugin_granted_providers, load_plugin_permissions,
 };
 use crate::runtime::{
-    self, ClickFallback, ConfigScope, EndSession, LoadChunk, LoadContext, LuaThread, MoveOutcome,
+    self, ClickAnswer, ConfigScope, EndSession, LoadChunk, LoadContext, LuaThread, MoveOutcome,
     MoveRequest, MoveTrigger, Request, RestoreItem,
 };
 use maki_agent::prompt::ResolvedPrompts;
@@ -1263,27 +1263,28 @@ impl EventHandle {
             chat,
             tool_use_id,
             row,
-            fallback: None,
+            answer: None,
         });
     }
 
-    /// Like [`Self::request_click`], but when the runtime no longer holds
-    /// a live or warm handle for the tool it restores from `item` (whose
-    /// `clicks` must already include `row`) and emits fresh snapshots on
-    /// `event_tx`. Callers need no knowledge of the runtime's warm cache.
-    pub fn request_click_with_fallback(
+    /// Like [`Self::request_click`], and what the click makes of a finished
+    /// tool's view comes back as snapshots on `event_tx`. When the runtime no
+    /// longer holds a live or warm handle for the tool it restores from
+    /// `fallback`, whose `clicks` must already include `row`. Callers need no
+    /// knowledge of the runtime's warm cache.
+    pub fn request_answered_click(
         &self,
         chat: MakiId,
         tool_use_id: String,
         row: usize,
-        item: RestoreItem,
         event_tx: maki_agent::EventSender,
+        fallback: Option<RestoreItem>,
     ) {
         let _ = self.tx.send(Request::ClickTool {
             chat,
             tool_use_id,
             row,
-            fallback: Some(Box::new(ClickFallback { item, event_tx })),
+            answer: Some(Box::new(ClickAnswer { event_tx, fallback })),
         });
     }
 

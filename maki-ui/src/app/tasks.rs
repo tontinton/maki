@@ -445,12 +445,7 @@ impl App {
         chat.called_in = child.cloned();
         chat.clock = TaskClock::of_call(call);
         chat.load_messages(vec![row]);
-        let buf = self.chats[origin].live_buf(id);
-        let call_state = self.call_in(child, id);
-        chat.mirrors_body = buf.is_some() || call_state.is_some_and(|state| state.body.is_some());
-        if let Some(buf) = buf {
-            chat.watch_buf(id.to_owned(), buf);
-        }
+        chat.mirrors_body = true;
         self.chats.push(chat);
     }
 
@@ -1173,21 +1168,23 @@ mod tests {
         assert_eq!(app.status_bar.flash_text(), flash.as_deref());
     }
 
-    /// The tab starts as a copy of the row holding the very buf the call
-    /// streams into, so it shows the command still running with nothing
-    /// replayed, and `/tasks` lists it as running.
+    /// The tab starts as a copy of the row and goes on with what the host tells
+    /// of the call, also of one that moved before it wrote its first line.
+    /// `/tasks` lists it as running.
     #[test]
-    fn a_moved_call_becomes_a_working_task_sharing_its_live_buf() {
-        let (app, buf) = app_with_moved_call();
+    fn a_moved_call_becomes_a_working_task_showing_its_body() {
+        let (mut app, buf) = app_with_moved_call();
+        buf.append(SnapshotLine::plain(FINAL_OUTPUT.into()));
+        assert_eq!(app.tick(), Dirty::YES);
 
         let tab = &app.chats[1];
         assert_eq!(tab.task_id().map(|id| &**id), Some(MOVED_ID));
         assert_eq!(tab.task_status(), TaskStatus::Working);
         assert_eq!(tab.plugin.as_deref(), Some(SLOW_TOOL));
-        assert!(
-            tab.live_buf(MOVED_ID)
-                .is_some_and(|shared| Arc::ptr_eq(&shared, &buf))
-        );
+        let drawn = tab
+            .tool_message(MOVED_ID)
+            .and_then(|row| row.render_snapshot);
+        assert_eq!(drawn.map(|body| body.text()).as_deref(), Some(FINAL_OUTPUT));
         let badge = app.chats[0]
             .tool_message(MOVED_ID)
             .and_then(|row| row.background);
