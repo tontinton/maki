@@ -2,7 +2,7 @@ name: Rust
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "remote"]
   pull_request:
     branches: ["main"]
 
