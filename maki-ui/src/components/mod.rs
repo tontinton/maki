@@ -26,11 +26,13 @@ pub mod queue_panel;
 pub(crate) mod rewind_picker;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
+pub(crate) mod session_picker;
 pub(crate) mod split_layout;
 pub mod status_bar;
 pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
+pub(crate) mod todo_panel;
 pub(crate) mod tool_display;
 pub(crate) mod usage_modal;
 
@@ -43,8 +45,8 @@ use maki_agent::permissions::PermissionAnswer;
 use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
 use maki_protocol::{
-    AskAnswer, AskId, Cursor, OpenSession as HostedSession, TaskEnd as WireTaskEnd, ToolCallId,
-    ToolStatus as WireToolStatus,
+    AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession, SessionSummary,
+    TaskEnd as WireTaskEnd, ToolCallId, ToolStatus as WireToolStatus,
 };
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
@@ -55,6 +57,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 #[cfg(test)]
 use strum::{EnumDiscriminants, EnumIter};
+use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{Claimed, OpenSession};
@@ -304,6 +307,9 @@ impl ModalScroll {
 
 use std::path::PathBuf;
 
+/// Where the answer to a question of a picker goes. A refusal is worded for the user.
+pub type Reply<T> = oneshot::Sender<Result<T, String>>;
+
 #[cfg_attr(test, derive(EnumDiscriminants))]
 #[cfg_attr(test, strum_discriminants(derive(EnumIter, Hash)))]
 pub enum Action {
@@ -344,14 +350,22 @@ pub enum Action {
     NewSession(Claimed),
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
-    /// `/new` or a fork on another host, which `request` asks to open. The tab leaves
-    /// this session, and the new one starts with `draft` in its box.
+    /// `/new`, a fork or a stored session on another host, which `request` asks to open.
+    /// The tab leaves this session, and the new one starts with `draft` in its box.
     OpenElsewhere {
         request: Box<HostedSession>,
         draft: Option<String>,
     },
-    /// The next open session, for a tab without the session picker.
-    NextSession,
+    /// Asks another host for the sessions of `cwd`.
+    ListSessions {
+        cwd: PathBuf,
+        reply: Reply<Vec<SessionSummary>>,
+    },
+    /// The same for files.
+    ListFiles {
+        search: FileSearch,
+        reply: Reply<FoundFiles>,
+    },
     ChangeModel(String),
     /// The session's context window cap moved; re-derive its model slot.
     ReapplyModel,
@@ -392,9 +406,7 @@ impl Action {
     /// wrong machine.
     pub(crate) fn reach(&self) -> Reach {
         match self {
-            Self::ManualExit | Self::EditInputInEditor | Self::NextSession | Self::Suspend => {
-                Reach::Same
-            }
+            Self::ManualExit | Self::EditInputInEditor | Self::Suspend => Reach::Same,
             Self::SendMessage(_)
             | Self::CancelAgent { .. }
             | Self::CancelSubagent { .. }
@@ -403,6 +415,8 @@ impl Action {
             | Self::AnswerAsk { .. }
             | Self::AnswerForm { .. }
             | Self::OpenElsewhere { .. }
+            | Self::ListSessions { .. }
+            | Self::ListFiles { .. }
             | Self::Compact(_)
             | Self::ToggleMcp(..)
             | Self::Btw(_) => Reach::Host,

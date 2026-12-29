@@ -14,9 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::Stream;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, RejectCode,
-    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals,
-    StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, ListFilter,
+    OpenSession, RejectCode, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_providers::LOG_FORMAT_VERSION;
 use maki_storage::id::MakiId;
@@ -33,8 +33,8 @@ use tracing::{debug, warn};
 use crate::connection::{Connection, Handler, Notification, ResponseFuture, RpcError, lock};
 use crate::front::INITIALIZE;
 use crate::native::{
-    self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, Listed, OPEN,
-    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, UPGRADE,
+    self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed,
+    OPEN, SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, UPGRADE,
     api_error,
 };
 
@@ -687,6 +687,10 @@ impl SessionApi for RemoteHost {
         self.call::<Done>(DELETE, Session { session: id })
             .await
             .map(drop)
+    }
+
+    async fn files(&self, search: FileSearch) -> Result<FoundFiles, ApiError> {
+        self.call(FILES, search).await
     }
 
     fn info(&self) -> HostInfo {

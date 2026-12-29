@@ -57,6 +57,7 @@ pub(crate) const SUBSCRIBE: &str = "maki/subscribe";
 pub(crate) const DETACH: &str = "maki/detach";
 pub(crate) const CLOSE: &str = "maki/close";
 pub(crate) const DELETE: &str = "maki/delete";
+pub(crate) const FILES: &str = "maki/files";
 /// The notification of the client.
 pub(crate) const DROP: &str = "maki/drop";
 /// Notifications of the host.

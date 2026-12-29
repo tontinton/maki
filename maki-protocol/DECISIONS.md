@@ -857,6 +857,7 @@ and result are the `maki-protocol` types:
 | `maki/detach` | `{ subscription }` | `{}` |
 | `maki/close` | `{ session }` | `SessionTotals` |
 | `maki/delete` | `{ session }` | `{}` |
+| `maki/files` | `FileSearch` | `FoundFiles` |
 
 The client also sends the notification `maki/drop { stream }`. The host
 sends `maki/event { stream, sequenced }` and `maki/end { stream }`. Only the socket of a
@@ -2022,4 +2023,10 @@ windows, and the TUI can draw those itself from events it already has.
 - **On a host without a TUI** a window reads as closed at once and `recv` answers `nil`, so a
   plugin that opens one goes on. A question to the UI fails with "no interactive UI attached".
 - **Bundled windows** come to a remote session one by one, built into the TUI, as the form of
-  `question` did.
+  `question` did. The session picker reads `maki/list`, and the todo panel the `todo_write` calls
+  of the turn that runs.
+- **Files** needed a request, `maki/files`. The host ranks its folder for what the user typed and
+  sends the 100 best paths, and the client asks again with each key. The whole list would be
+  megabytes for a large repository, in front of every event on a slow link, and a list cut short
+  would lack files at random. The client narrows the last answer itself until the next one is
+  there, by the same ranking, so typing does not wait for the link.

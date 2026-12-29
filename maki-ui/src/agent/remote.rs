@@ -663,10 +663,10 @@ mod tests {
     use maki_lua::{PackCommand, PluginHost};
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CommandInfo, CommittedMessage,
-        ConfigChange, ContextFill, Cursor, CursorSide, MessageId, Mode, ModelInfo, OpenSession,
-        Origin, PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption, RejectCode,
-        SessionConfig, SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId,
-        ToolStatus,
+        ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId, Mode, ModelInfo,
+        OpenSession, Origin, PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption,
+        RejectCode, SessionConfig, SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall,
+        ToolCallId, ToolStatus,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -677,7 +677,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedReceiver;
-    use tokio::sync::watch;
+    use tokio::sync::{oneshot, watch};
 
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
@@ -690,6 +690,8 @@ mod tests {
     use crate::components::{Action, ActionDiscriminants, Reach, Status, buffer_text, key};
     use crate::storage_writer::StorageWriter;
     use crate::{Claimed, OpenSession as StoredTab};
+
+    mod pickers;
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const CWD: &str = "/srv/project";
@@ -928,8 +930,9 @@ mod tests {
             | Action::Rewind(_)
             | Action::AnswerAsk { .. }
             | Action::AnswerForm { .. }
-            | Action::NextSession
             | Action::OpenElsewhere { .. }
+            | Action::ListSessions { .. }
+            | Action::ListFiles { .. }
             | Action::Compact(_)
             | Action::ToggleMcp(..)
             | Action::Btw(_)
@@ -1481,7 +1484,17 @@ mod tests {
                 request: Box::new(request),
                 draft: None,
             },
-            Action::NextSession,
+            Action::ListSessions {
+                cwd: CWD.into(),
+                reply: oneshot::channel().0,
+            },
+            Action::ListFiles {
+                search: FileSearch {
+                    cwd: CWD.into(),
+                    query: name(),
+                },
+                reply: oneshot::channel().0,
+            },
             Action::ChangeModel(name()),
             Action::ReapplyModel,
             Action::RebuildModel,
@@ -1532,7 +1545,7 @@ mod tests {
 
     #[test]
     fn a_command_of_a_bundled_plugin_says_that_it_is_not_there() {
-        let works = ["thinking", "tasks"];
+        let works = ["thinking", "sessions", "tasks"];
         let missing = PLUGIN_COMMANDS.iter().map(|(name, _)| name);
         for name in missing.filter(|name| !works.contains(name)) {
             for args in ["", "more words than one"] {

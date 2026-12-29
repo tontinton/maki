@@ -61,6 +61,7 @@ impl App {
             }
             KeyboardOwner::Search
             | KeyboardOwner::FilePicker
+            | KeyboardOwner::SessionPicker
             | KeyboardOwner::RewindPicker
             | KeyboardOwner::ThemePicker
             | KeyboardOwner::ModelPicker
@@ -305,7 +306,8 @@ impl App {
                 .plan_toggle_ready()
                 .then(|| self.plan_form.hint_line())
                 .flatten()
-                .or_else(|| self.lua_hint_line());
+                .or_else(|| self.lua_hint_line())
+                .or_else(|| self.todos_hint());
             let caret = self.input_box.view(
                 frame,
                 layout.input_area,
@@ -357,6 +359,12 @@ impl App {
             record(
                 KeyboardOwner::FilePicker,
                 self.file_picker.view(frame, full),
+            );
+        }
+        if self.session_picker.is_open() {
+            record(
+                KeyboardOwner::SessionPicker,
+                self.session_picker.view(frame, full),
             );
         }
         if self.rewind_picker.is_open() {

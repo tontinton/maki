@@ -17,6 +17,7 @@ use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, Subscription
 use crate::open_enum::open_enum;
 
 pub const NOT_SUPPORTED_BY_HOST: &str = "is not supported by host";
+const FILES: &str = "files";
 
 /// The logged events. Ends after `SessionEnded`, on `detach`, or when a rebind
 /// takes the subscription over. Ending otherwise means the connection or the
@@ -60,6 +61,14 @@ pub trait SessionApi: Send + Sync {
     async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError>;
     async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError>;
     async fn delete(&self, id: SessionId) -> Result<(), ApiError>;
+    /// The files of a folder that match, best first, as the file picker of a TUI on that
+    /// machine ranks them. The host cuts the list to what a screen shows, so a client asks
+    /// again as the user types on.
+    async fn files(&self, _search: FileSearch) -> Result<FoundFiles, ApiError> {
+        Err(ApiError::Unsupported {
+            feature: FILES.into(),
+        })
+    }
     /// What the host does before any session opens, as every
     /// `SessionInfo::host` says it again.
     fn info(&self) -> HostInfo;
@@ -348,6 +357,22 @@ pub struct SessionSummary {
     pub state: Option<LiveState>,
     /// An ask is waiting and no subscriber can answer it.
     pub needs_input: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileSearch {
+    /// Refused as `OpenSession::New` refuses one.
+    pub cwd: PathBuf,
+    /// What the user typed. Empty lists any.
+    pub query: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FoundFiles {
+    /// Relative to the folder. A directory ends in a separator.
+    pub paths: Vec<String>,
+    /// `false` while the host still reads the folder, so the same search finds more later.
+    pub complete: bool,
 }
 
 /// A summary of what the stream says, for a session nobody is subscribed to.

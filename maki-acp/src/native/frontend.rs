@@ -21,8 +21,8 @@ use tokio::task::unconstrained;
 use tracing::{debug, warn};
 
 use super::{
-    CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, Listed, OPEN, SEND,
-    SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialized,
+    CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed, OPEN,
+    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialized,
     rpc_error, too_long,
 };
 use crate::connection::{
@@ -136,7 +136,7 @@ impl Handler for Native {
             INFO => request.respond(encode(self.host.info())),
             SEND => self.send(request),
             SUBSCRIBE => self.subscribe(request),
-            OPEN | LIST | DETACH | CLOSE | DELETE => self.call(request),
+            OPEN | LIST | DETACH | CLOSE | DELETE | FILES => self.call(request),
             _ => return Some(request),
         }
         None
@@ -398,6 +398,7 @@ async fn serve(
             let deleted = answer(host.delete(session.clone()).await.map(|()| Done {}))?;
             Ok((deleted, Drain::Session(session)))
         }
+        FILES => Ok((answer(host.files(parse(params)?).await)?, Drain::Nothing)),
         _ => Err(RpcError::new(METHOD_NOT_FOUND, method)),
     }
 }

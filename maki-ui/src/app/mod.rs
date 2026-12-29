@@ -11,6 +11,7 @@ mod alone;
 mod btw;
 mod commands;
 pub(crate) mod elsewhere;
+mod host_lists;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
@@ -59,6 +60,7 @@ use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::scrollbar::{self, ScrollOwner, ScrollTarget};
 use crate::components::search_modal::{SearchAction, SearchModal};
+use crate::components::session_picker::SessionPicker;
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::usage_modal::{ProviderQuota, UsageModal};
@@ -260,6 +262,7 @@ enum KeyboardOwner {
     FocusedSplit,
     Search,
     FilePicker,
+    SessionPicker,
     Queue,
     RewindPicker,
     ThemePicker,
@@ -619,6 +622,8 @@ pub struct App {
     pub(super) float_mgr: FloatManager,
     pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
+    /// For a session on another host.
+    pub(super) session_picker: SessionPicker,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
     /// The other asks of a session on another host.
@@ -812,6 +817,7 @@ impl App {
             float_mgr: FloatManager::new(),
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
+            session_picker: SessionPicker::new(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
             host_forms: HostForms::default(),
@@ -1540,6 +1546,7 @@ impl App {
             };
         }
         try_picker!(self.file_picker);
+        try_picker!(self.session_picker);
         try_picker!(self.rewind_picker);
         try_picker!(self.theme_picker);
         try_picker!(self.model_picker);
@@ -1716,20 +1723,26 @@ impl App {
                 }
                 Some(vec![])
             }
+            KeyboardOwner::FilePicker if self.ends_mention(key) => Some(vec![]),
             KeyboardOwner::FilePicker => Some(match self.file_picker.handle_key(key) {
                 FilePickerModalAction::Consumed => vec![],
                 FilePickerModalAction::Select(path) => {
                     self.file_picker.close();
+                    let path = self.picked(path);
                     if let InputAction::Changed = self.input_box.handle_paste_with_spaces(&path) {
                         self.input_changed(InputWriter::Anyone);
                     }
                     vec![]
                 }
                 FilePickerModalAction::Close => {
-                    self.file_picker.close();
+                    self.leave_files();
                     vec![]
                 }
             }),
+            KeyboardOwner::SessionPicker => {
+                let action = self.session_picker.handle_key(key);
+                Some(self.pick_session(action))
+            }
             KeyboardOwner::Queue => {
                 match key.code {
                     KeyCode::Up => self.queue.move_focus_up(),
@@ -1962,6 +1975,7 @@ impl App {
             return (false, vec![]);
         }
         let handled = match action {
+            BuiltinAction::FilePicker if self.elsewhere.is_some() => self.open_hosts_files(),
             BuiltinAction::FilePicker => {
                 self.file_picker.open(&self.state.session.cwd);
                 true
@@ -2842,6 +2856,7 @@ impl App {
             KeyboardOwner::FocusedFloat => &self.float_mgr,
             KeyboardOwner::Search => &self.search_modal,
             KeyboardOwner::FilePicker => &self.file_picker,
+            KeyboardOwner::SessionPicker => &self.session_picker,
             KeyboardOwner::RewindPicker => &self.rewind_picker,
             KeyboardOwner::ThemePicker => &self.theme_picker,
             KeyboardOwner::ModelPicker => &self.model_picker,
@@ -2867,6 +2882,7 @@ impl App {
             KeyboardOwner::FocusedFloat => &mut self.float_mgr,
             KeyboardOwner::Search => &mut self.search_modal,
             KeyboardOwner::FilePicker => &mut self.file_picker,
+            KeyboardOwner::SessionPicker => &mut self.session_picker,
             KeyboardOwner::RewindPicker => &mut self.rewind_picker,
             KeyboardOwner::ThemePicker => &mut self.theme_picker,
             KeyboardOwner::ModelPicker => &mut self.model_picker,
@@ -2950,6 +2966,7 @@ impl App {
         #[cfg(not(test))]
         let projected = Dirty::NO;
         projected
+            | self.tick_host_lists()
             | self.float_mgr.tick()
             | self.tick_typeahead()
             | self.tick_edge_scroll()
@@ -3113,6 +3130,7 @@ impl App {
                 self.refresh_search_matches();
             }
             KeyboardOwner::FilePicker => self.file_picker.handle_paste(text),
+            KeyboardOwner::SessionPicker => self.session_picker.handle_paste(text),
             KeyboardOwner::RewindPicker => self.rewind_picker.handle_paste(text),
             KeyboardOwner::ThemePicker => self.theme_picker.handle_paste(text),
             KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),

@@ -80,7 +80,11 @@ If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) 
 
 A session never asks about trust once it runs, and neither does a reconnect. When the host leaves project files out because nobody decided yet, the chat names the files. Run `maki trust add` in the folder on the host to load them.
 
-`/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it, and `Ctrl+P` goes to the next open session.
+`/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it.
+
+`/sessions` (`Ctrl+P`) lists the sessions of the folder on the host. `Enter` opens one in place of the session on screen, or goes to it if it is open already. `Ctrl+N` starts a new one. The draft you leave in the input stays with its session.
+
+`@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input while it works, and `Ctrl+T` hides it.
 
 When the host was stopped or crashed, the TUI starts it again and opens the session by itself. A run that was going is cut off. Prompts that waited are sent again and run once, but a queued `/compact` is not.
 
@@ -103,13 +107,14 @@ Maki says so when you try something that does not work on a remote session yet:
 | `!` and `!!` commands | Ask the model, or use a shell on the host |
 | `/login`, `/trust`, `/permissions`, `/mcp`, `/packupdate`, `/packdel` | Run Maki on the host |
 | `/cd`, `/reload` | Quit and open the other folder, or run `maki serve stop` on the host |
-| `/sessions`, `/rename`, `/memory`, the todo panel and `@` completion | `ssh devbox maki session list -g` lists the sessions |
+| `/rename`, `/memory` | Run Maki on the host |
+| Rename and delete in `/sessions` | Run Maki on the host |
 | The list of `/tasks` | `Ctrl+X` goes to the tab of the next running task, and after the last one back to the main chat. `/tasks` goes to the first one. A click on the row of a task in the background opens its tab |
-| The plan panel and the file picker | The files are on the host |
+| The plan panel | The file is on the host |
 | A click that unfolds the output of a call | Ask the model for the part you need |
 | Quotas in `/usage`, tiers in `/model`, `/context model` | `/usage` still has the tokens and the cost of the session |
 
-The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines and commands never show in a remote TUI.
+The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines, commands and `@` sources never show in a remote TUI.
 
 Code in the output of a call has the colors of your terminal's palette, not of your theme. The calls of an earlier process show their output as plain text, without diffs or colors.
 

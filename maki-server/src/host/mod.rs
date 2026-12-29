@@ -13,6 +13,7 @@ mod busy;
 mod crash;
 mod driver;
 mod earlier;
+mod files;
 mod folder;
 mod lists;
 mod log;
@@ -47,10 +48,10 @@ use maki_agent::{
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
     ApiError, BackgroundMode, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor,
-    CursorSide, EndReason, HostInfo, ListFilter, LiveState, McpServerConfig, Mode, OpenSession,
-    Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, feature,
+    CursorSide, EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState,
+    McpServerConfig, Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint,
+    SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig};
@@ -1432,6 +1433,10 @@ impl SessionApi for LocalHost {
             true => Ok(()),
             false => Err(not_found(&id)),
         }
+    }
+
+    async fn files(&self, search: FileSearch) -> Result<FoundFiles, ApiError> {
+        self.find_files(search).await
     }
 
     fn info(&self) -> HostInfo {

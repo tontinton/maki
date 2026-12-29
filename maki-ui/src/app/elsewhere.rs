@@ -16,6 +16,7 @@ use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_acp::LinkState;
 use maki_agent::permissions::PermissionManager;
+use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_config::project::ProjectConfig;
 use maki_config::{PermissionsConfig, SessionDefaults, UiConfig};
@@ -40,6 +41,7 @@ use maki_storage::input_history::{InputHistory, MAX_ENTRIES};
 use maki_storage::sessions::StoredWriters;
 use tokio::sync::watch;
 
+use super::host_lists::HostLists;
 use super::session::FORK_EMPTY_MSG;
 use super::session_events::{counters, subsidised};
 use super::{
@@ -72,11 +74,12 @@ const THINKING: &str = "thinking";
 const TASKS: &str = "tasks";
 pub(crate) const NO_TASK_MSG: &str = "no task is running";
 const THINKING_PREFIX: &str = "Thinking: ";
+const SESSIONS: &str = "sessions";
 /// The commands of the bundled plugins, by name and description. A worker tells of none,
-/// as it has no window to draw. The tab does `/thinking` itself and says so of the rest.
+/// as it has no window to draw. The tab does some itself and says so of the rest.
 pub(crate) const PLUGIN_COMMANDS: [(&str, &str); 5] = [
     (THINKING, "Extended thinking: set an effort level"),
-    ("sessions", "Browse and switch sessions"),
+    (SESSIONS, "Browse and switch sessions"),
     ("rename", "Rename the current session"),
     (TASKS, "Go to the first running task"),
     ("memory", "View, edit, and delete memory files"),
@@ -126,6 +129,7 @@ pub(crate) struct Elsewhere {
     /// The tab hears no more of the session.
     is_over: bool,
     next: Option<Next>,
+    pub(super) lists: HostLists,
 }
 
 /// The host opens the session this tab goes to, which takes a round trip at least. What
@@ -134,6 +138,8 @@ pub(crate) struct Elsewhere {
 struct Next {
     /// The last key was an Enter.
     submits: bool,
+    /// What the box had before, which stays with the session it was typed for.
+    left: Draft,
 }
 
 /// What a tab hands to the one that comes after it.
@@ -175,13 +181,12 @@ impl Elsewhere {
 /// As [`Action::reach`]. No wildcard, so a new one has to pick.
 pub(super) fn reach(action: BuiltinAction) -> Reach {
     match action {
-        // The host's files are not on this disk, its plan included.
-        BuiltinAction::FilePicker | BuiltinAction::PlanToggle | BuiltinAction::PlanEditor => {
-            Reach::NotYet
-        }
-        BuiltinAction::ModelPicker | BuiltinAction::PopQueue | BuiltinAction::Background => {
-            Reach::Host
-        }
+        // The host's plan is not on this disk.
+        BuiltinAction::PlanToggle | BuiltinAction::PlanEditor => Reach::NotYet,
+        BuiltinAction::FilePicker
+        | BuiltinAction::ModelPicker
+        | BuiltinAction::PopQueue
+        | BuiltinAction::Background => Reach::Host,
         BuiltinAction::Search
         | BuiltinAction::Help
         | BuiltinAction::EditInput
@@ -354,6 +359,7 @@ impl App {
             unanswered,
             is_over: false,
             next: None,
+            lists: HostLists::default(),
         });
         app.show_hosts_folder();
         #[cfg(test)]
@@ -411,6 +417,9 @@ impl App {
         let Some(elsewhere) = &mut self.elsewhere else {
             return;
         };
+        let origin = told.origin.as_ref();
+        let task = origin.map_or(MAIN_TASK_ID, |it| it.parent_tool_call.0.as_str());
+        elsewhere.lists.todos.follow(task, &told.event);
         match &told.event {
             _ if told.origin.is_some() => {}
             SessionEvent::MessageCommitted(committed) if !elsewhere.is_stale => {
@@ -435,6 +444,7 @@ impl App {
     pub(super) fn note_resync(&mut self) {
         if let Some(elsewhere) = &mut self.elsewhere {
             elsewhere.is_stale = true;
+            elsewhere.lists.todos.resync(&self.view);
         }
     }
 
@@ -552,11 +562,15 @@ impl App {
     }
 
     /// Why the host cannot open another session now.
-    fn cannot_open(&self) -> Option<&'static str> {
-        let elsewhere = self.elsewhere.as_ref()?;
-        if elsewhere.next.is_some() {
-            return Some(STILL_OPENING_MSG);
+    pub(super) fn cannot_open(&self) -> Option<&'static str> {
+        match self.is_awaiting_next() {
+            true => Some(STILL_OPENING_MSG),
+            false => self.out_of_reach(),
         }
+    }
+
+    pub(super) fn out_of_reach(&self) -> Option<&'static str> {
+        let elsewhere = self.elsewhere.as_ref()?;
         match &*elsewhere.link.borrow() {
             LinkState::Up => None,
             LinkState::Down { .. } => Some(OFFLINE_MSG),
@@ -567,7 +581,26 @@ impl App {
     /// From here on what the user types is for the session the host opens.
     pub(crate) fn awaits_next(&mut self) {
         if let Some(elsewhere) = &mut self.elsewhere {
-            elsewhere.next = Some(Next::default());
+            elsewhere.next = Some(Next {
+                submits: false,
+                left: self.input_box.swap_draft(Draft::default()),
+            });
+        }
+    }
+
+    /// The user stays in this session. The box has its draft again, and below that what he
+    /// typed for the next one.
+    pub(crate) fn stay(&mut self) {
+        let next = self.elsewhere.as_mut().and_then(|it| it.next.take());
+        let Some(Next { left, .. }) = next else {
+            return;
+        };
+        if left.text.is_empty() && left.images.is_empty() {
+            return;
+        }
+        let typed = self.input_box.swap_draft(left);
+        if !typed.text.is_empty() {
+            self.keep_draft(&typed.text);
         }
     }
 
@@ -577,38 +610,38 @@ impl App {
 
     /// The host opened none. What was typed for it stays where it is, unsent.
     pub(crate) fn no_next(&mut self, why: String) {
-        if let Some(elsewhere) = &mut self.elsewhere {
-            elsewhere.next = None;
-        }
+        self.stay();
         self.flash(why);
     }
 
     /// The tab of the next session is here, and gets what was typed for it.
     pub(crate) fn take_typed(&mut self) -> Typed {
         let next = self.elsewhere.as_mut().and_then(|it| it.next.take());
+        let Next { submits, left } = next.unwrap_or_default();
         Typed {
-            draft: self.input_box.swap_draft(Draft::default()),
-            submits: next.is_some_and(|next| next.submits),
+            draft: self.input_box.swap_draft(left),
+            submits,
         }
     }
 
     /// Goes on with what the user `typed` in the tab before, below the `draft` the session
-    /// starts with.
+    /// starts with, or the one the host kept of it. That one he may have forgotten, so
+    /// nothing is sent along with it.
     pub(crate) fn go_on_with(&mut self, draft: Option<String>, typed: Typed) -> Vec<Action> {
         let Typed {
             draft: typed,
             submits,
         } = typed;
-        match draft {
-            Some(draft) => {
-                self.input_box.set_input(&draft);
-                if !typed.text.is_empty() {
-                    self.keep_draft(&typed.text);
-                }
-                self.input_box.buffer.move_to_end();
-            }
-            None => drop(self.input_box.swap_draft(typed)),
+        let submits = submits && (draft.is_some() || self.input_box.is_empty());
+        if let Some(draft) = draft {
+            self.input_box.set_input(&draft);
         }
+        if self.input_box.is_empty() {
+            drop(self.input_box.swap_draft(typed));
+        } else if !typed.text.is_empty() {
+            self.keep_draft(&typed.text);
+        }
+        self.input_box.buffer.move_to_end();
         match submits {
             true => self.update(Msg::Key(KeyCode::Enter.into())),
             false => vec![],
@@ -637,7 +670,10 @@ impl App {
     pub(super) fn plugin_key(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
         self.elsewhere.as_ref()?;
         if key::SESSIONS.matches(key) {
-            return Some(vec![Action::NextSession]);
+            return Some(self.open_sessions());
+        }
+        if self.starts_mention(key) || (key::PLAN_TOGGLE.matches(key) && self.toggle_todos()) {
+            return Some(vec![]);
         }
         if key::TASKS.matches(key) {
             self.go_to_next_task();
@@ -782,6 +818,7 @@ impl App {
             match name {
                 THINKING => self.pick_level(&cmd.args),
                 TASKS => self.go_to_next_task(),
+                SESSIONS => return Some(self.open_sessions()),
                 _ => self.flash(NOT_HERE_MSG.into()),
             }
             return Some(vec![]);
@@ -821,22 +858,24 @@ impl App {
                 self.state.update_model(&model);
                 Some(vec![])
             }
-            "/new" => Some(match self.cannot_open() {
-                Some(why) => {
-                    self.flash(why.into());
-                    vec![]
-                }
-                None => vec![self.open_elsewhere(|cwd, config| OpenSession::New {
-                    id: None,
-                    cwd,
-                    policy: policy(),
-                    config,
-                    mcp_servers: Vec::new(),
-                })],
-            }),
+            "/new" => Some(self.new_elsewhere()),
             "/fork" => Some(self.fork_elsewhere(None)),
             _ => None,
         }
+    }
+
+    pub(super) fn new_elsewhere(&mut self) -> Vec<Action> {
+        if let Some(why) = self.cannot_open() {
+            self.flash(why.into());
+            return vec![];
+        }
+        vec![self.open_elsewhere(|cwd, config| OpenSession::New {
+            id: None,
+            cwd,
+            policy: policy(),
+            config,
+            mcp_servers: Vec::new(),
+        })]
     }
 
     /// The copy stops right before the prompt of `entry` and has it as its draft.

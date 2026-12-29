@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::file_index::MAX_ENTRIES;
-use maki_agent::{FILE_MATCH_CONFIG, FileReader, file_haystack_owned, file_index};
+use maki_agent::{FILE_MATCH_CONFIG, FileIndex, FileReader, file_haystack_owned, file_index};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Matcher, Nucleo};
 use ratatui::Frame;
@@ -134,6 +134,9 @@ struct Session {
     /// Whether the root could be listed at all, asked once when the picker
     /// opened rather than read off a corpus that can be twenty seconds old.
     readable: bool,
+    /// Another host walks the tree, and only what it finds for the query is published here.
+    /// So an empty list is a miss, and says nothing about the tree.
+    is_searched_elsewhere: bool,
     started_at: Instant,
 
     walk: Walk,
@@ -162,6 +165,20 @@ impl FilePickerModal {
         // tree is ready to take their place in one go.
         index.rescan();
         self.session = Some(session(index.reader(), readable(root)));
+    }
+
+    /// Over what another host finds. Its owner publishes that to `index` for each
+    /// [`Self::query`].
+    pub fn open_elsewhere(&mut self, index: &FileIndex) {
+        self.session = Some(Session {
+            is_searched_elsewhere: true,
+            ..session(index.clone().reader(), true)
+        });
+    }
+
+    /// What the user typed so far. `None` while closed.
+    pub fn query(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.search.value())
     }
 
     pub fn close(&mut self) {
@@ -296,7 +313,10 @@ impl FilePickerModal {
 
         // A walk slow enough to cross the debounce is already on screen when it
         // answers, so the close cannot sit behind the visibility gate below.
-        if !has_files && let Some(msg) = s.walk.nothing_found_msg() {
+        if !has_files
+            && !s.is_searched_elsewhere
+            && let Some(msg) = s.walk.nothing_found_msg()
+        {
             self.session = None;
             return (Dirty::YES, Some(msg.into()));
         }
@@ -411,6 +431,7 @@ fn session(index: FileReader, readable: bool) -> Session {
         injected: 0,
         generation: 0,
         readable,
+        is_searched_elsewhere: false,
         started_at: Instant::now(),
         walk: Walk::Running,
         matching: false,
@@ -442,7 +463,13 @@ fn pull(s: &mut Session) -> bool {
         // different file. Row 0 included, because with an empty query it is
         // whatever the fresh walk happened to reach first, and it is the row
         // the user reads and the row Enter takes without arrowing at all.
-        s.reselect = s.matches.get(s.selected).map(|m| m.path.clone());
+        // The list of another host is one for the last key typed, so there the top row is
+        // the best match until the user picks another.
+        s.reselect = s
+            .matches
+            .get(s.selected)
+            .filter(|_| !s.is_searched_elsewhere || s.selected > 0)
+            .map(|m| m.path.clone());
         // Not `restart(true)`: that empties the snapshot there and then, and
         // the list would collapse to nothing and grow back a batch a tick
         // while the user is looking at it. The rows on show stay the old

@@ -46,8 +46,8 @@ use maki_lua::{
     SessionRequest, TaskRequest, UiAction, UiReply, WinEvent, fetch_provider_usage,
 };
 use maki_protocol::{
-    ApiError, CompactionStage, OpenSession as HostedSession, RunCause, RunOutcome, SessionApi,
-    SessionEvent, SessionInfo, SessionView,
+    ApiError, CompactionStage, ListFilter, OpenSession as HostedSession, RunCause, RunOutcome,
+    SessionApi, SessionEvent, SessionInfo, SessionView,
 };
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
@@ -86,7 +86,7 @@ use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
-use crate::components::{Action, ExitRequest, Reach};
+use crate::components::{Action, ExitRequest, Reach, Reply};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
@@ -1124,6 +1124,7 @@ fn leave_there(
     unsent: Vec<String>,
 ) -> impl Future<Output = Vec<String>> {
     let is_over = app.is_over();
+    app.stay();
     app.leave();
     let draft = app.kept().draft.text;
     async move {
@@ -2895,10 +2896,13 @@ impl<'t> EventLoop<'t> {
             return false;
         }
         let app = &mut self.sessions[idx].app;
-        let opens_another = matches!(action, Action::OpenElsewhere { .. });
+        let needs_no_session = matches!(
+            action,
+            Action::OpenElsewhere { .. } | Action::ListSessions { .. } | Action::ListFiles { .. }
+        );
         match action.reach() {
             Reach::NotYet => app.flash(NOT_HERE_MSG.into()),
-            Reach::Host if app.is_over() && !opens_another => app.refuse_as_over(),
+            Reach::Host if app.is_over() && !needs_no_session => app.refuse_as_over(),
             Reach::Same | Reach::Host => return false,
         }
         true
@@ -2932,7 +2936,16 @@ impl<'t> EventLoop<'t> {
             Action::StopTask(call) => self.sessions[idx].end.queue().stop_task(call),
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::OpenElsewhere { request, draft } => self.open_there(idx, *request, draft),
-            Action::NextSession => self.focus_next(),
+            Action::ListSessions { cwd, reply } => self.ask_there(reply, |host| async move {
+                let filter = ListFilter {
+                    cwd: Some(cwd),
+                    live_only: false,
+                };
+                host.list(filter).await
+            }),
+            Action::ListFiles { search, reply } => {
+                self.ask_there(reply, |host| async move { host.files(search).await });
+            }
             Action::ChangeModel(spec) => self.change_model(self.focused, spec, PickOrigin::Picker),
             Action::ReapplyModel => {
                 let model = self.sessions[idx].app.state.catalog_model().clone();
@@ -3314,6 +3327,12 @@ impl<'t> EventLoop<'t> {
 impl EventLoop<'_> {
     /// A tab next to this one shares the connection.
     fn open_there(&mut self, idx: usize, request: HostedSession, draft: Option<String>) {
+        if let HostedSession::Resume { id, .. } = &request
+            && let Ok(id) = id.0.parse::<MakiId>()
+            && let Some(at) = self.position(id)
+        {
+            return self.set_focused(at);
+        }
         let Backend::There(there) = &self.ctx.backend else {
             return;
         };
@@ -3395,16 +3414,26 @@ impl EventLoop<'_> {
         }));
     }
 
-    fn focus_next(&mut self) {
-        let count = self.sessions.len();
-        if count < 2 {
-            return self.focused_app().flash(NOT_HERE_MSG.into());
-        }
-        let next = (self.focused + 1) % count;
-        self.set_focused(next);
-        let app = self.focused_app();
-        let title = app.state.session.title.clone();
-        app.flash(format!("{title} ({} of {count})", next + 1));
+    /// Until the picker that waits for the answer drops the question.
+    fn ask_there<T, F>(&self, mut reply: Reply<T>, ask: impl FnOnce(Arc<RemoteHost>) -> F)
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
+        let Backend::There(there) = &self.ctx.backend else {
+            return;
+        };
+        let host = Arc::clone(&there.host);
+        let asked = ask(Arc::clone(&host));
+        let waker = self.ui_waker.clone();
+        tokio::spawn(async move {
+            let answer = tokio::select! {
+                answer = asked => answer,
+                () = reply.closed() => return,
+            };
+            let _ = reply.send(answer.map_err(|error| error.describe(&host.info())));
+            waker.wake();
+        });
     }
 
     fn note_link(&mut self) {

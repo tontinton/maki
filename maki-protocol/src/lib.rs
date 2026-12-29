@@ -41,10 +41,10 @@ pub use ids::{
 };
 pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
-    ExcludedTools, HostInfo, ListFilter, LiveState, McpServerConfig, NOT_SUPPORTED_BY_HOST,
-    NameValue, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionInfo,
-    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    TokenUsage, feature,
+    ExcludedTools, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,
+    NOT_SUPPORTED_BY_HOST, NameValue, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint,
+    SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
+    Subscriber, Subscription, TokenUsage, feature,
 };
 pub use ui::{LineLayout, SpanColor, SpanStyle, StyledLine, StyledSpan};
 pub use view::{
@@ -1206,6 +1206,8 @@ mod tests {
                 session_summary(),
                 SessionSummary { title: None, updated_at: None, state: None, ..session_summary() },
             ],
+            FileSearch => [FileSearch { cwd: CWD.into(), query: TEXT.into() }],
+            FoundFiles => [FoundFiles { paths: vec![PATH.into()], complete: true }],
             SessionTotals => [totals(), SessionTotals { cost: None, list_cost: None, ..totals() }],
             TokenUsage => [totals().usage],
             Subscriber => [subscriber()],

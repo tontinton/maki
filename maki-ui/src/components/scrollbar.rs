@@ -49,6 +49,7 @@ pub enum ScrollOwner {
     Search,
     Float(u32),
     FilePicker,
+    SessionPicker,
     RewindPicker,
     ThemePicker,
     ModelPicker,
