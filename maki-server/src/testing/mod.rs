@@ -28,8 +28,7 @@ pub use provider::{ScriptedProvider, Turn};
 pub use suite::{Case, Watch, body_lines, chatty_call, guarded_call};
 pub use tools::{CHATTY_LINE_GAP, chatty_line};
 
-use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest, TrustGate};
-use crate::services::trust::{self, AskTrust};
+use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest};
 
 /// The one model spec the scripted policy refuses.
 pub const EXCLUDED_MODEL: &str = "scripted/excluded-model";
@@ -58,32 +57,39 @@ pub fn scripted_host(script: Vec<Turn>, settings: HostSettings) -> (Arc<LocalHos
     (Arc::new(host), state)
 }
 
-/// [`local_host`] as `maki serve` starts a worker in `cwd`: it says the
-/// trust it started with, and each session in a folder nobody answered for
-/// asks whether to trust it first.
-pub fn asking_trust_host(provider: ScriptedProvider, storage: StateDir, cwd: &Path) -> LocalHost {
+/// [`local_host`] as `maki acp` runs one in `cwd`: it says the trust it started with, and
+/// a session in a folder nobody answered for says so.
+pub fn consulting_host(
+    provider: ScriptedProvider,
+    storage: StateDir,
+    settings: HostSettings,
+    cwd: &Path,
+) -> LocalHost {
     let trusted = project::resolve(&storage, cwd, TrustMode::Consult)
         .project_config
         .is_trusted();
     let stack = ScriptedStack {
-        ask_trust: Some((storage.clone(), AskTrust::new(trusted))),
+        consults: Some(storage.clone()),
         ..ScriptedStack::new(provider)
     };
     LocalHost::new(HostParams {
         trusted: Some(trusted),
+        settings: HostSettings {
+            tells_open_trust: true,
+            ..settings
+        },
         ..HostParams::new(Arc::new(stack), storage)
     })
 }
 
 /// Every session on the scripted model with default config, trusted for
-/// the session only. Its model policy refuses [`EXCLUDED_MODEL`].
+/// the session only unless it is a [`consulting_host`]'s. Its model policy refuses [`EXCLUDED_MODEL`].
 pub struct ScriptedStack {
     connector: Arc<dyn Connector>,
     registry: Arc<ToolRegistry>,
     model_policy: Arc<ModelPolicy>,
-    /// Set for a worker that asks for its folder's trust, with the store
-    /// that keeps the answer.
-    ask_trust: Option<(StateDir, AskTrust)>,
+    /// The trust store its sessions go by. `None` trusts every folder.
+    consults: Option<StateDir>,
 }
 
 impl ScriptedStack {
@@ -98,7 +104,7 @@ impl ScriptedStack {
             connector: Arc::new(connector),
             registry,
             model_policy: Arc::new(policy),
-            ask_trust: None,
+            consults: None,
         }
     }
 
@@ -120,8 +126,11 @@ impl SessionFactory for ScriptedStack {
             resumed,
             mcp_servers: _,
         } = request;
-        let project_config =
-            project::resolve_noninteractive(&cwd, TrustMode::Session).project_config;
+        let project_config = match &self.consults {
+            Some(storage) => project::resolve(storage, &cwd, TrustMode::Consult),
+            None => project::resolve_noninteractive(&cwd, TrustMode::Session),
+        }
+        .project_config;
         Ok(SessionSetup {
             model: ScriptedProvider::model(),
             registry: Arc::clone(&self.registry),
@@ -149,10 +158,5 @@ impl SessionFactory for ScriptedStack {
 
     fn connector(&self) -> Option<Arc<dyn Connector>> {
         Some(Arc::clone(&self.connector))
-    }
-
-    fn trust_gate(&self, cwd: &Path) -> Option<TrustGate> {
-        let (storage, asking) = self.ask_trust.as_ref()?;
-        Some(trust::trust_gate(cwd, storage, TrustMode::Consult, asking))
     }
 }

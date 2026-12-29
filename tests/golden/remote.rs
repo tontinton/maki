@@ -28,31 +28,39 @@ const PROMPT: &str = "Say hi";
 const INSTEAD: &str = "`ssh box maki -p`";
 
 /// ssh as `maki --remote` runs it: its options, `--` and the host are
-/// dropped, and the rest runs through the login shell, as sshd runs it. The
-/// command's stdio goes through two `cat`s, the link, whose pids `relay`
-/// names. The command's stderr goes to a log of the link, so nothing left of
-/// one holds a pipe the test reads to its end.
+/// dropped, and the rest runs through the login shell, as sshd runs it, whose
+/// exit code is ssh's. With `-t` it gets the terminal. Else the command's stdio
+/// goes through two `cat`s, the link, whose pids `relay` names, and its stderr
+/// to a log of the link, so nothing left of one holds a pipe the test reads to
+/// its end.
 const FAKE_SSH: &str = r#"#!/bin/sh
 set -eu
 echo "@BANNER@" >&2
+terminal=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --) shift; break ;;
+        -t) terminal=yes; shift ;;
         -[BbcDEeFIiJLlmOoPpQRSWw]) shift 2 ;;
         -*) shift ;;
         *) break ;;
     esac
 done
 shift
+[ -z "$terminal" ] || exec sh -c "$*"
 link="@LINKS@/$$"
 mkdir "$link"
 mkfifo "$link/up" "$link/down"
 exec 3<&0
 sh -c "$*" <"$link/up" >"$link/down" 2>"$link/host.log" 3<&- &
+host=$!
 cat <&3 >"$link/up" 2>/dev/null &
-echo "$$ $!" >"$link/relay.tmp"
+up=$!
+cat <"$link/down" 2>/dev/null 3<&- &
+echo "$! $up" >"$link/relay.tmp"
 mv "$link/relay.tmp" "$link/relay"
-exec cat <"$link/down" 2>/dev/null 3<&-
+wait "$!" || :
+wait "$host"
 "#;
 /// An ssh that waits for a password, as it does with the echo of the terminal off.
 const ASKING_SSH: &str = r#"#!/bin/sh

@@ -161,6 +161,7 @@ impl Pump {
                 return ControlFlow::Break(());
             }
             _ if origin.is_some() => {}
+            SessionEvent::Notice { text } => self.notify(notice(&text)),
             SessionEvent::Models { models } => self.announce_models(models),
             SessionEvent::Config { config } => {
                 lock(&self.params.offer).current = Some(config.model);

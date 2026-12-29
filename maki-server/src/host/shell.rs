@@ -300,12 +300,11 @@ mod tests {
 
     use futures::future::join;
     use maki_agent::{AgentMode, InputSource, SessionDefaults, SessionMailbox};
-    use maki_config::PROJECT_DIR;
     use maki_protocol::{
-        Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
+        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
         ClientKind, Command, CommandKey, CommittedMessage, Cursor, CursorSide, ExcludedTools,
         ListFilter, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
-        Seq, Sequenced, SessionApi, SessionId, StartConfig, Subscriber, TrustAnswer, feature,
+        Seq, Sequenced, SessionApi, SessionId, StartConfig, Subscriber, feature,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -315,9 +314,7 @@ mod tests {
     use super::*;
     use crate::host::{HostParams, LocalHost, ended, mint, session_ref};
     use crate::persist::Keep;
-    use crate::testing::{
-        ScriptedProvider, ScriptedStack, Turn, Watch, asking_trust_host, guarded_call,
-    };
+    use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch, guarded_call};
 
     const SHELL: &str = "sh-1";
     const OTHER_SHELL: &str = "sh-2";
@@ -425,7 +422,6 @@ mod tests {
                 attendance: Attendance::Interactive,
                 asks: AskKinds {
                     permission: true,
-                    trust: true,
                     ..AskKinds::default()
                 },
                 client: ClientInfo {
@@ -936,40 +932,6 @@ mod tests {
         watch
             .find(|told| matches!(told.event, SessionEvent::SessionEnded { .. }).then_some(()))
             .await;
-    }
-
-    #[tokio::test]
-    async fn it_waits_for_the_trust_of_its_folder() {
-        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let gated = cwd.path().join(PROJECT_DIR);
-        fs::create_dir(cwd.path().join(".git")).unwrap();
-        fs::create_dir(&gated).unwrap();
-        fs::write(gated.join("init.lua"), "return {}").unwrap();
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        let host = asking_trust_host(ScriptedProvider::new(replies()), storage, cwd.path());
-        let (rig, mut watch) = Rig::open_in(host, state, cwd).await;
-
-        let refused = rig.send(&watch, SHELL, shell(PRINT)).await;
-        assert!(matches!(
-            refused,
-            Err(ApiError::Rejected {
-                code: RejectCode::InvalidValue,
-                ..
-            })
-        ));
-        let asks = &watch.view.asks;
-        let ask = asks.iter().find(|ask| matches!(ask.ask, Ask::Trust { .. }));
-        let answer = Command::Answer {
-            ask: ask.unwrap().id.clone(),
-            answer: AskAnswer::Trust {
-                answer: TrustAnswer::NotNow,
-            },
-        };
-        rig.send(&watch, FIRST, answer).await.unwrap();
-        assert!(watch.view.shells.is_empty());
-
-        rig.run(&watch, shell(PRINT)).await;
-        assert_eq!(shell_ended(&mut watch).await, done());
     }
 
     #[tokio::test]

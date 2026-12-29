@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -43,11 +43,11 @@ use maki_agent::{
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, BackgroundMode, CancelTarget, Command, CommandAck, CommandKey,
-    ConfigChange, Cursor, CursorSide, EndReason, HostInfo, ListFilter, LiveState, McpServerConfig,
-    Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi,
-    SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
-    Subscriber, Subscription, SubscriptionId, feature,
+    ApiError, BackgroundMode, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor,
+    CursorSide, EndReason, HostInfo, ListFilter, LiveState, McpServerConfig, Mode, OpenSession,
+    Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig};
@@ -81,7 +81,6 @@ use crate::services::commands::SessionCommands;
 use crate::services::models::ModelCatalog;
 use crate::services::quota::Quotas;
 use crate::services::rules::SavedRules;
-use crate::services::trust::FolderAnswer;
 use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -175,36 +174,6 @@ pub trait SessionFactory: Send + Sync {
     fn connector(&self) -> Option<Arc<dyn Connector>> {
         None
     }
-
-    /// How a session opened in `cwd` waits on its folder's trust, `None` in
-    /// a process that never asks (decision 10). It reads the trust store, so
-    /// the host calls it off the runtime.
-    fn trust_gate(&self, _cwd: &Path) -> Option<TrustGate> {
-        None
-    }
-}
-
-/// A session of a process that asks for its folder's trust. The session
-/// runs nothing while its ask waits, or after an answer that restarts the
-/// process, so the restart cuts no run and whoever restarts it can hand its
-/// whole queue to the new process.
-pub struct TrustGate {
-    /// `None` when the folder needs no answer as the session opens. The
-    /// session still hears `settled`, since a gated file added later may
-    /// get another session asked.
-    pub ask: Option<TrustAsk>,
-    /// Leaves `Awaited` once any session of the folder got its answer,
-    /// which withdraws this one's ask.
-    pub settled: watch::Receiver<FolderAnswer>,
-}
-
-/// A session's `Ask::Trust` and what records its answer. The answer is the
-/// folder's, so it lands in the trust store and never in the session. A
-/// dismissal, or `unattended_asks` running out, comes as
-/// `AskAnswer::Dismissed`.
-pub struct TrustAsk {
-    pub ask: Ask,
-    pub apply: Box<dyn FnOnce(AskAnswer) + Send>,
 }
 
 /// What a host with these parts does, as [`LocalHost`] says it. A relay
@@ -515,12 +484,17 @@ pub struct HostSettings {
     /// `false` (`--no-commands`) offers only `/compact` and MCP prompts, no
     /// custom commands from disk.
     pub custom_commands: bool,
+    /// Whether a session tells its first user that nobody answered for its folder yet,
+    /// so the project files stayed out. A process that says so before it opens a
+    /// session leaves it off.
+    pub tells_open_trust: bool,
 }
 
 impl Default for HostSettings {
     fn default() -> Self {
         Self {
             custom_commands: true,
+            tells_open_trust: false,
             unattended_asks: UnattendedAsks::default(),
             rebind_grace: DEFAULT_REBIND_GRACE,
             ended_log_bytes: 0,
@@ -1038,11 +1012,11 @@ impl LocalHost {
             })
             .await?;
         setup.model_policy = Arc::clone(&model_policy);
-        let mut notice = None;
+        let mut notices = Vec::new();
         match (model, &stored) {
             (Some(model), _) => setup.model = model,
             (None, Some(stored)) => {
-                notice = stored::keep_model(&mut setup.model, stored, &model_policy).await;
+                notices.extend(stored::keep_model(&mut setup.model, stored, &model_policy).await);
             }
             (None, None) => {}
         }
@@ -1056,17 +1030,16 @@ impl LocalHost {
         let mode = mode.unwrap_or_else(|| meta.map_or(Mode::Build, stored::mode));
         let mode = with_plan_file(mode, &self.params.storage)?;
         let start_mode = agent_mode(&mode)?;
-        let project_answers = {
+        let trust = {
             let project = setup.project_config.clone();
             let cwd = cwd.clone();
             let storage = self.params.storage.clone();
-            blocking(move || trust::project_answers(&project, &cwd, &storage)).await?
+            blocking(move || trust::state(&project, &cwd, &storage)).await?
         };
-        let trust = {
-            let factory = Arc::clone(&self.params.factory);
-            let cwd = cwd.clone();
-            blocking(move || factory.trust_gate(&cwd)).await?
-        };
+        let project_answers = trust::project_answers(&trust);
+        if self.params.settings.tells_open_trust {
+            notices.extend(trust.open_notice());
+        }
         let (raise, raised) = unbounded_channel();
         if matches!(policy.questions, QuestionMode::Ask) {
             setup.local_tools =
@@ -1129,7 +1102,7 @@ impl LocalHost {
             mode,
             defaults,
             configured: Some(configured),
-            notice,
+            notices,
             is_thinking_picked: picked.is_some(),
             commands,
             mcp,
@@ -1145,7 +1118,6 @@ impl LocalHost {
             context_cap,
             carried,
             project_answers,
-            trust,
             settings,
             lua: self.params.lua.clone(),
             wakes,
@@ -1837,7 +1809,7 @@ mod tests {
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters,
+        Ask, AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters,
         ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
         Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
         ToolStatus,
@@ -3751,7 +3723,6 @@ maki.api.register_tool({
                 permission: true,
                 question: true,
                 auth: true,
-                trust: true,
                 plugin: true,
             },
             ..interactive()

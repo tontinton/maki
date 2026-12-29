@@ -1011,7 +1011,7 @@ left. `"FileIndexReady"` and `"ModeChanged"` have none.
   is not complete. A cancelled walk does not fire it.
 - `"AskPending"`: a session waits on a prompt that no attached client can
   answer. `data.id` names it, and `data.kind` is `"permission"`,
-  `"question"`, `"auth"`, `"trust"` or `"plugin"`. Also `data.tool` for a
+  `"question"`, `"auth"` or `"plugin"`. Also `data.tool` for a
   permission, and `data.title` when the session has one. How long the
   prompt waits is up to
   [`unattended_asks`](/docs/configuration/#top-level). When that denies at

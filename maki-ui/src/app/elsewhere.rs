@@ -49,7 +49,6 @@ use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
 use crate::chat::ChatEventResult;
 use crate::components::command::{BUILTIN_COMMANDS, ParsedCommand};
-use crate::components::host_forms::HostForms;
 use crate::components::input::{COMMAND_PREFIX, Draft};
 use crate::components::keybindings::{Bind, key};
 use crate::components::model_picker::ModelPickerAction;
@@ -340,7 +339,6 @@ impl App {
         // Those of the folder the process runs in, which has nothing to do with this one.
         app.input_box.set_history(InputHistory::default());
         app.permission_prompt.name_host(&host);
-        app.host_forms = HostForms::of(Arc::clone(&host));
         app.main_chat().show_tips_for_another_host();
         let config = app.session_config();
         app.elsewhere = Some(Elsewhere {
@@ -871,11 +869,6 @@ impl App {
 
 #[cfg(test)]
 impl App {
-    /// As if nobody typed for as long as the trust form asks for.
-    pub(crate) fn wait_out_the_quiet(&mut self) {
-        self.host_forms.wait_out_the_quiet();
-    }
-
     pub(crate) fn thumb_of_the_form(&self) -> Option<(u16, u16)> {
         let mut targets = self.scroll_targets.iter();
         let form = targets.find(|target| target.owner == ScrollOwner::Form)?;

@@ -56,11 +56,8 @@ use crate::router::{Spawner, child_command, spawn};
 use socket::Bound;
 use supervisor::rebind_grace;
 
-/// The `maki acp` flag that has a worker's sessions ask their client
-/// whether to trust the folder (decision 10).
-const ASK_TRUST_FLAG: &str = "--ask-trust";
 /// What every worker runs, whoever asked for it.
-pub const WORKER_ARGS: [&str; 2] = ["acp", ASK_TRUST_FLAG];
+pub const WORKER_ARGS: [&str; 2] = ["acp", "--worker"];
 pub const STATUS: &str = "maki/serve/status";
 pub const STOP: &str = "maki/serve/stop";
 const CLIENT_PEER: &str = "a maki serve client";

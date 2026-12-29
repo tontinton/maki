@@ -952,7 +952,7 @@ impl TabHost {
             )),
             SessionEvent::Ask {
                 id,
-                ask: ask @ (Ask::Question { .. } | Ask::Trust { .. }),
+                ask: ask @ Ask::Question { .. },
             } => Some(HostUpdate::Form {
                 id: id.clone(),
                 ask: ask.clone(),

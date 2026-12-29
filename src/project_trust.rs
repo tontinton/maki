@@ -5,11 +5,19 @@ use std::path::{Path, PathBuf};
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 use maki_config::ProjectConfig;
+#[cfg(unix)]
+use maki_config::TrustConfig;
 use maki_config::project::{self, TrustMode, TrustQuestion, confirm_trust};
+#[cfg(unix)]
+use maki_config::project::{TrustAnswer, policy_grant};
 use maki_storage::StateDir;
 use maki_storage::trusted_folders::{CanonicalFolder, Change, TrustStatus, TrustedFolders};
+#[cfg(unix)]
+use rustix::termios::{QueueSelector, tcflush};
 
 const NEEDS_A_TERMINAL: &str = "trust add needs a terminal confirmation or --yes";
+#[cfg(unix)]
+const ASK_NEEDS_A_TERMINAL: &str = "trust ask needs a terminal";
 
 pub fn add(storage: &StateDir, path: Option<&Path>, yes: bool) -> Result<()> {
     let path = resolve_argument(path)?;
@@ -49,6 +57,49 @@ pub fn add(storage: &StateDir, path: Option<&Path>, yes: bool) -> Result<()> {
     project::grant(storage, &question).map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
     println!("Trusted: {}", folder.path().display());
     Ok(())
+}
+
+/// Whether a start in `folder` would ask, by the global `init.lua` of this machine.
+#[cfg(unix)]
+pub fn has_open_question(storage: &StateDir, folder: &Path, policy: &TrustConfig) -> bool {
+    let state = project::resolve(storage, folder, TrustMode::Consult).state;
+    policy.prompt && state.unanswered().is_some() && policy_grant(&state, policy).is_none()
+}
+
+/// The card of a local start, for a session that starts elsewhere. "Not now" is an
+/// answer too, and so is a question that is not open any more.
+#[cfg(unix)]
+pub fn ask(storage: &StateDir, folder: &Path) -> Result<()> {
+    ask_with(storage, folder, |question| {
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            bail!(ASK_NEEDS_A_TERMINAL);
+        }
+        // What the user typed while ssh logged in is no answer, and one `y` runs code.
+        tcflush(io::stdin(), QueueSelector::IFlush)?;
+        Ok(maki_ui::ask_trust(question))
+    })
+}
+
+#[cfg(unix)]
+fn ask_with(
+    storage: &StateDir,
+    folder: &Path,
+    ask: impl FnOnce(&TrustQuestion) -> Result<TrustAnswer>,
+) -> Result<()> {
+    let resolve = || project::resolve(storage, folder, TrustMode::Consult);
+    let asked = resolve();
+    let Some(question) = asked.state.unanswered() else {
+        return Ok(());
+    };
+    let answer = ask(question)?;
+    // A card can stand for hours, and a late yes must not overturn a `Never` given since.
+    if resolve().state.unanswered().is_none() {
+        return Ok(());
+    }
+    match project::apply_answer(storage, asked, answer).warning {
+        Some(warning) => bail!("{warning}"),
+        None => Ok(()),
+    }
 }
 
 pub fn remove(storage: &StateDir, path: Option<&Path>) -> Result<()> {
@@ -162,5 +213,113 @@ mod tests {
                 format!("rejected\t{}", rejected.path().display()),
             ]
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ask_tests {
+    use std::fs;
+
+    use maki_config::project::GatedFile;
+    use maki_config::{PROJECT_DIR, TrustFileConfig};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+
+    const GIT_DIR: &str = ".git";
+
+    /// A project nobody answered for that ships one gated file.
+    fn gated_project() -> TempDir {
+        let project = TempDir::new().unwrap();
+        fs::create_dir(project.path().join(GIT_DIR)).unwrap();
+        fs::create_dir(project.path().join(PROJECT_DIR)).unwrap();
+        fs::write(project.path().join(GatedFile::InitLua.to_string()), "").unwrap();
+        project
+    }
+
+    fn status(storage: &StateDir, project: &Path) -> TrustStatus {
+        let folder = CanonicalFolder::resolve(project).unwrap();
+        TrustedFolders::new(storage).status(&folder).unwrap()
+    }
+
+    #[test_case(TrustAnswer::Trust, TrustStatus::Trusted ; "a_yes")]
+    #[test_case(TrustAnswer::Never, TrustStatus::Rejected ; "a_never")]
+    #[test_case(TrustAnswer::NotNow, TrustStatus::Unknown ; "not_now_records_nothing")]
+    fn each_answer_of_the_card_lands_in_the_store(answer: TrustAnswer, expected: TrustStatus) {
+        let (state, project) = (TempDir::new().unwrap(), gated_project());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+
+        ask_with(&storage, project.path(), |_| Ok(answer)).unwrap();
+
+        assert_eq!(status(&storage, project.path()), expected);
+    }
+
+    /// A card on another terminal was quicker.
+    #[test]
+    fn a_late_yes_keeps_a_never_given_since() {
+        let (state, project) = (TempDir::new().unwrap(), gated_project());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+
+        ask_with(&storage, project.path(), |question| {
+            project::deny(&storage, question).unwrap();
+            Ok(TrustAnswer::Trust)
+        })
+        .unwrap();
+
+        assert_eq!(status(&storage, project.path()), TrustStatus::Rejected);
+    }
+
+    /// The user saw one file, so his yes covers that one alone.
+    #[test]
+    fn a_file_that_came_behind_the_card_is_asked_about_next() {
+        let (state, project) = (TempDir::new().unwrap(), gated_project());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+
+        ask_with(&storage, project.path(), |_| {
+            fs::write(project.path().join(GatedFile::Env.to_string()), "").unwrap();
+            Ok(TrustAnswer::Trust)
+        })
+        .unwrap();
+
+        let policy = TrustConfig::default();
+        assert!(has_open_question(&storage, project.path(), &policy));
+    }
+
+    #[test]
+    fn a_question_without_a_terminal_is_no_answer() {
+        let (state, project) = (TempDir::new().unwrap(), gated_project());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+
+        assert!(ask(&storage, project.path()).is_err());
+
+        assert_eq!(status(&storage, project.path()), TrustStatus::Unknown);
+    }
+
+    /// What a start in the folder would ask about, and nothing else.
+    #[test_case(None, None, true, true ; "nobody_answered")]
+    #[test_case(Some(TrustAnswer::Trust), None, true, false ; "trusted")]
+    #[test_case(Some(TrustAnswer::Never), None, true, false ; "never")]
+    #[test_case(None, Some("**"), true, false ; "a_policy_answers")]
+    #[test_case(None, None, false, false ; "the_card_is_off")]
+    fn a_folder_with_an_open_question(
+        answer: Option<TrustAnswer>,
+        paths: Option<&str>,
+        prompt: bool,
+        open: bool,
+    ) {
+        let (state, project) = (TempDir::new().unwrap(), gated_project());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        if let Some(answer) = answer {
+            ask_with(&storage, project.path(), |_| Ok(answer)).unwrap();
+        }
+        let policy = TrustConfig::from_file(TrustFileConfig {
+            paths: paths.map(|path| vec![path.to_owned()]),
+            prompt: Some(prompt),
+        });
+
+        let found = has_open_question(&storage, project.path(), &policy.unwrap());
+
+        assert_eq!(found, open);
     }
 }

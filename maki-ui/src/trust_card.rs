@@ -22,8 +22,8 @@ use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use crate::components::{hint_line, is_ctrl};
 use crate::theme;
 
-pub(crate) const TITLE: &str = " Folder Trust ";
-pub(crate) const HINTS: &[(&str, &str)] = &[
+const TITLE: &str = " Folder Trust ";
+const HINTS: &[(&str, &str)] = &[
     ("t/y", "Trust"),
     ("n", "Not now"),
     ("↑/↓", "Select"),
@@ -34,7 +34,7 @@ pub(crate) const HINTS: &[(&str, &str)] = &[
 const INTERRUPTED_EXIT_CODE: i32 = 130;
 const SELECTED_MARKER: &str = "> ";
 const UNSELECTED_MARKER: &str = "  ";
-pub(crate) const INDENT: &str = "  ";
+const INDENT: &str = "  ";
 const BORDER_LINES: u16 = 2;
 const FALLBACK_WIDTH: u16 = 80;
 
@@ -79,26 +79,22 @@ pub fn ask_trust(question: &TrustQuestion) -> TrustAnswer {
     }
 }
 
-pub(crate) struct TrustCard {
+struct TrustCard {
     body: Vec<String>,
-    pub(crate) selected: usize,
+    selected: usize,
 }
 
 impl TrustCard {
     fn new(question: &TrustQuestion) -> Self {
-        Self::with_body(trust_question_lines(question))
-    }
-
-    pub(crate) fn with_body(body: Vec<String>) -> Self {
         Self {
-            body,
+            body: trust_question_lines(question),
             selected: DEFAULT_CHOICE,
         }
     }
 
     /// Pure, so the key handling is testable without a terminal. Ctrl-C is
     /// deliberately not an answer; the caller turns it into an exit.
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<TrustAnswer> {
+    fn handle_key(&mut self, key: KeyEvent) -> Option<TrustAnswer> {
         match key.code {
             KeyCode::Char('t' | 'T' | 'y' | 'Y') => Some(TrustAnswer::Trust),
             KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(TrustAnswer::NotNow),
@@ -115,23 +111,19 @@ impl TrustCard {
         }
     }
 
-    pub(crate) fn body(&self) -> impl Iterator<Item = Span<'static>> {
-        let docs = theme::current().item_desc;
-        self.body.iter().map(move |line| {
-            let style = if line == TRUST_DOCS {
-                docs
-            } else {
-                Style::default()
-            };
-            Span::styled(line.clone(), style)
-        })
-    }
-
-    /// Each choice as its marker and its text, so a narrow screen can wrap
-    /// the text beside the marker.
-    pub(crate) fn choices(&self) -> impl Iterator<Item = (Span<'static>, [Span<'static>; 2])> {
+    fn lines(&self) -> Vec<Line<'static>> {
         let theme = theme::current();
-        CHOICES.iter().enumerate().map(move |(index, choice)| {
+        let mut lines = vec![Line::raw("")];
+        lines.extend(self.body.iter().map(|line| {
+            let text = format!("{INDENT}{line}");
+            if line == TRUST_DOCS {
+                Line::styled(text, theme.item_desc)
+            } else {
+                Line::raw(text)
+            }
+        }));
+        lines.push(Line::raw(""));
+        for (index, choice) in CHOICES.iter().enumerate() {
             let selected = index == self.selected;
             let marker = if selected {
                 SELECTED_MARKER
@@ -143,23 +135,13 @@ impl TrustCard {
             } else {
                 theme.item
             };
-            let text = [
+            lines.push(Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled(marker, label),
                 Span::styled(choice.label, label),
                 Span::styled(format!(": {}", choice.effect), theme.item_desc),
-            ];
-            (Span::styled(marker, label), text)
-        })
-    }
-
-    fn lines(&self) -> Vec<Line<'static>> {
-        let indent = || Span::raw(INDENT);
-        let mut lines = vec![Line::raw("")];
-        lines.extend(self.body().map(|text| Line::from(vec![indent(), text])));
-        lines.push(Line::raw(""));
-        lines
-            .extend(self.choices().map(|(marker, [label, effect])| {
-                Line::from(vec![indent(), marker, label, effect])
-            }));
+            ]));
+        }
         lines.push(Line::raw(""));
         lines.push(hint_line(HINTS));
         lines

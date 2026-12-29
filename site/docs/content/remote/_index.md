@@ -74,7 +74,9 @@ Quitting leaves the session as it is, and a run goes on. Maki then prints the co
 
 A second terminal can open the same session. A permission prompt or a question shows in both until one of them answers. With no client attached that can answer, it waits as the host's [`unattended_asks`](/docs/configuration/#top-level) says.
 
-A folder the host has no trust decision for asks about that first. The trust question takes no key until you have stopped typing for half a second, so the end of a sentence never answers it.
+If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) on the host, Maki asks about that before the session starts, on the plain terminal. It opens a second ssh connection for the question and a third for the session. So with a password login you type the password up to three times, once per folder. A key in your ssh agent or a `ControlMaster` connection avoids that. After "Not now" or "Never" the session starts without the project config. Without a terminal to ask on, like behind a pipe, it does the same.
+
+A session never asks about trust once it runs, and neither does a reconnect. When the host leaves project files out because nobody decided yet, the chat names the files. Run `maki trust add` in the folder on the host to load them.
 
 `/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it, and `Ctrl+P` goes to the next open session.
 
@@ -127,7 +129,7 @@ The editor's folders are used as they are, so `--attach` only reaches the daemon
 
 Pick the model in the editor, since `--attach` [refuses `-m`](/docs/acp/#flags) and other flags that would not reach the daemon.
 
-An editor cannot show the question whether to trust a folder. In a folder with a `.maki` config and no [trust decision](/docs/folder-trust/), its prompts wait for that answer, so run `maki trust add` there first.
+An editor is never asked whether to trust a folder. In a folder with a `.maki` config and no [trust decision](/docs/folder-trust/), a thread runs without that config, and its chat names the files that were left out. Run `maki trust add` in the folder to load them.
 
 Several clients can share one session. When another client answers a permission prompt first, the editor gets `$/cancel_request` for the request it was sent.
 
@@ -156,7 +158,7 @@ maki attach --json           # the daemon's summaries as one JSON array
 
 - `maki` must be on the `PATH` of a non-interactive ssh shell. Check with `ssh devbox maki --version`.
 - On a systemd host, run `loginctl enable-linger` once. Without it, logging out of the last ssh session removes `XDG_RUNTIME_DIR`, with the daemon's socket in it. The daemon then lets its runs finish and exits, and the next client starts a new one. `maki attach --stdio` warns on stderr when linger is off.
-- When the trust of a folder changes, by an answer or by `maki trust` on the host, its worker restarts at the next prompt at the latest. Queued work moves to the new worker only for a session that a client still watches. The rest is dropped, so it never runs with nobody watching.
+- When `maki trust` changes the trust of a folder on the host, its worker restarts at the next prompt at the latest. Queued work moves to the new worker only for a session that a client still watches. The rest is dropped, so it never runs with nobody watching.
 - What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters. During a redial it goes to the log.
 - The daemon and its clients run on unix systems, like Linux and macOS.
 

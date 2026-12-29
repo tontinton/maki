@@ -47,8 +47,6 @@ pub(crate) struct FormWindow {
     follow: bool,
     /// Where the last frame drew the form, borders included.
     area: Rect,
-    /// The rows of the last frame that scroll.
-    viewport: u16,
 }
 
 impl FormWindow {
@@ -71,17 +69,8 @@ impl FormWindow {
         self.scroll = position as usize;
     }
 
-    pub(crate) fn page(&self) -> i32 {
-        self.viewport.max(1).into()
-    }
-
     pub(crate) fn contains(&self, pos: Position) -> bool {
         self.area.contains(pos)
-    }
-
-    /// Whether the last frame had room for more than the borders.
-    pub(crate) fn shows_rows(&self) -> bool {
-        !self.area.inner(Margin::new(1, 1)).is_empty()
     }
 
     /// Returns the cell the caret of {rows} was painted in.
@@ -123,7 +112,6 @@ impl FormWindow {
         let viewport = usize::from(body_area.height);
         let resized = self.area != area && !self.area.is_empty();
         self.area = area;
-        self.viewport = body_area.height;
         let focus = rows.focus.start.saturating_sub(top)..rows.focus.end.saturating_sub(top);
         if (mem::take(&mut self.follow) || resized) && focus.end <= body.len() {
             // The first row goes last, so it wins when they do not all fit.

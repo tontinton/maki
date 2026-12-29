@@ -145,21 +145,24 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Acp {
             model,
             yolo,
-            ask_trust,
+            worker,
             attach,
         }) => {
             // ACP reads its own `--model` and `--yolo`, never the top-level ones.
             cli.model = model;
             cli.yolo = yolo;
-            acp::run(cli, ask_trust, attach).await?;
+            acp::run(cli, worker, attach).await?;
         }
         Some(Command::Attach {
             target,
             stdio,
+            folder,
+            ask,
             json,
-        }) => {
-            attach(target, stdio, json, &cli).await?;
-        }
+        }) => match stdio {
+            true => bridge(folder.filter(|_| ask), &cli).await?,
+            false => attach(target, json, &cli).await?,
+        },
         Some(Command::Serve {
             action,
             foreground,
@@ -181,6 +184,8 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
                 TrustAction::Add { path, yes } => {
                     project_trust::add(&storage, path.as_deref(), yes)?
                 }
+                #[cfg(unix)]
+                TrustAction::Ask { path } => project_trust::ask(&storage, &path)?,
                 TrustAction::Remove { path } => project_trust::remove(&storage, path.as_deref())?,
                 TrustAction::List => {
                     for decision in project_trust::list(&storage)? {
@@ -227,12 +232,22 @@ async fn serve(
 }
 
 #[cfg(unix)]
-async fn attach(target: Option<Target>, stdio: bool, json: bool, cli: &Cli) -> Result<()> {
-    attach::run(target, stdio, json, cli.no_jit).await
+async fn attach(target: Option<Target>, json: bool, cli: &Cli) -> Result<()> {
+    attach::list(target, json, cli.no_jit).await
 }
 
 #[cfg(not(unix))]
-async fn attach(_target: Option<Target>, _stdio: bool, _json: bool, _cli: &Cli) -> Result<()> {
+async fn attach(_target: Option<Target>, _json: bool, _cli: &Cli) -> Result<()> {
+    bail!(REMOTE_UNIX_ONLY)
+}
+
+#[cfg(unix)]
+async fn bridge(asked_about: Option<PathBuf>, cli: &Cli) -> Result<()> {
+    attach::bridge(asked_about, cli.no_jit).await
+}
+
+#[cfg(not(unix))]
+async fn bridge(_asked_about: Option<PathBuf>, _cli: &Cli) -> Result<()> {
     bail!(REMOTE_UNIX_ONLY)
 }
 

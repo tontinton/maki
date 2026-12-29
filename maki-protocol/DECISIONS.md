@@ -236,16 +236,27 @@ third-party client may log.
 
 ## 10. Trust
 
-**Decision.** Trust is an `Ask`, routed to the attaching client before a worker builds
-its stack. A trust change restarts the worker process.
+**Decision.** Dec 29. Whether to trust a folder is asked on the plain terminal, before a
+session starts there. A host asks nobody: it reads the trust store at its start and keeps
+that for its lifetime. A trust change restarts the worker process.
+
+This replaces `Ask::Trust`, `AskAnswer::Trust`, `TrustAnswer` and `AskKinds::trust`, which
+were in no release.
 
 **Why.** Trust gates code that runs while the stack is built, so it must be answered
-first. Restarting keeps trust immutable for a process lifetime.
+first. An ask inside a session came too late for that. It held every run, side question
+and `!` of the session until somebody answered, and an editor could not even show it.
 
 **Consequences.**
 - A live worker never calls `set_var`.
-- `Ask::Trust` is part of the ask set from WP1. It names the gated files, and its answer
-  is the card's three-way `TrustAnswer`.
+- **Nobody asked is a no.** Project files, plugins and `.env` load after a yes in the store,
+  a match of `trust.paths` or `--trust`, and on nothing else. No client can say yes for a
+  host over the wire: the answer lands in the store of the machine, by the card, `/trust` or
+  `maki trust add` there.
+- **A host with an open question** runs restricted, and each session it opens says so once to
+  the first client with a user, as a `Notice` with the files it left out and `maki trust add`
+  (`TrustState::open_notice`). An editor shows it in the chat. A `Never` is not repeated.
+- The question over ssh is in decision 28.
 
 ## 11. Session state is a fold of the log
 
@@ -945,7 +956,7 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   `--no-plugins` too, in a Lua VM that loads no plugin and is gone before the daemon
   serves. No project file, `.env` or plugin decides where clients connect or what the
   daemon's env holds, and `maki session list` loads no plugin to find the socket.
-- **Workers.** A worker runs a fixed command line (`acp --ask-trust`) in its folder, in a
+- **Workers.** A worker runs a fixed command line (`acp --worker`) in its folder, in a
   process group of its own, with the env `maki serve` started with, taken before it read any
   config. That is the user's login env when maki started the daemon (decision 28), and
   whatever a service manager or shell gave `maki serve --foreground`. A worker then reads its own folder's `.env`, so a key for
@@ -970,25 +981,14 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   rebind grace. A client that was sent `SessionEnded`, or detached, holds nothing up. One
   that was sent the end may still rebind while the daemon runs, since a silent link can
   lose it.
-- **Trust ask.** A worker says in `HostInfo::trusted` the trust it chose at its start.
-  Its session in a folder that ships gated files nobody answered for raises
-  `Ask::Trust` before anything else and runs nothing until it is answered, so an
-  answer never cuts a run. The answer is recorded against the question as asked, and
-  only while the folder still has no answer, so a stale yes never overturns a later
-  `Never`. Once one session of the worker got its answer, the others' trust asks are
-  withdrawn and no new one is raised. Every session of the worker hears that answer,
-  one opened before the folder shipped a gated file included. The ask holds side
-  questions (`Btw`) like runs, since they call the model. It comes before any run, so
-  its session stays `Idle`, as `RequiresAction` means a run waits on an ask, while
-  `needs_input` still tells every client and `maki session list` it needs input.
-- **Trust change.** A worker never changes its trust. An acked trust answer, every open
-  and subscribe, and every prompt or steer before it goes out compare the store with
-  the trust the folder's worker chose, and a worker that differs is let go. A prompt or
-  steer that found it so is refused as a restart. That covers an answer that moved the
-  trust, a `maki trust` change and an answer given while the worker started, so a live
-  worker never runs a prompt under a trust `maki trust remove` took back. The worker
-  saves and ends its sessions, their streams end without `SessionEnded`, and each
-  session resumes in a new worker on its next open or subscribe.
+- **Trust change.** A worker never changes its trust, and says in `HostInfo::trusted`
+  the one it chose at its start. Every open and subscribe, and every prompt or steer
+  before it goes out compare that with the store, and a worker that differs is let go. A
+  prompt or steer that found it so is refused as a restart. So a live worker never runs
+  a prompt under a trust `maki trust remove` took back, also when the change came while
+  the worker started. The worker saves and ends its sessions, their streams end without
+  `SessionEnded`, and each session resumes in a new worker on its next open or
+  subscribe.
 - **A listing says `Running` from the ack on.** `SessionSummary::state` also counts what the fold does
   not show yet: a prompt that was handed over and whose run has yet to open, one that waits for a
   rewind, and a rewind on its way. Else a drain could end the daemon between the ack of a prompt and
@@ -996,28 +996,23 @@ clients, subscriptions, ordering and backpressure from the native frontend and
 - **Settings across workers.** A host reads mode, model, `yolo`, `fast` and `workflow` of a session back
   from no file at a `Resume`. So the daemon keeps what the clients set, and the new worker opens the
   session with it (decision 38).
-- **Queues across a trust change.** An answer that moved the trust holds every queue
-  of the worker for good, so nothing runs under the trust being replaced. A host saves
-  no queue, so before letting the worker go the daemon waits for the commands already
-  on their way to it, then takes each queued item out with `QueueRemove`. Only what
-  the worker gave up moves: an item it kept went to a run and must not run again. Only
-  a session a client still watches keeps what was taken: one with a client subscribed,
-  or subscribing, when its queue is taken, when the old worker is gone and when the
-  items are sent. Otherwise they are dropped. Once the worker is gone the daemon
-  resumes those sessions in the new worker and resends what it took under the original
-  `CommandKey`s, by a subscription of its own that it then detaches, unless a client
-  back first sent them. Until then that work counts as busy and never idle, so no drain
-  or idle stop drops it. A session that ran nothing was never stored, so the new worker
-  opens it anew under its id with the `StartConfig` it first opened with. Every call
-  that resumes a session at once, the daemon's and any client's, shares one resume,
-  since a second open in the new worker would find the session claimed. That resume
-  waits until the old worker is gone and the session's claim is let go. A worker
-  being let go refuses commands, and its clients' streams end before the daemon's
-  removals, which they must not read as their prompts dropped. Held work used to run
-  once after the yes whether or not a client came back. But a `-p` run that ended on a
-  trust ask left its prompt queued, which then ran unattended, maybe under `--yolo`,
-  once someone trusted the folder, and ran twice if the user ran it again. So a prompt
-  never runs once its client left with nobody watching.
+- **Queues across a trust change.** A host saves no queue, so before letting the worker
+  go the daemon waits for the commands already on their way to it, then takes each
+  queued item out with `QueueRemove`. Only what the worker gave up moves: an item it
+  kept went to a run and must not run again. Only a session a client still watches keeps
+  what was taken: one with a client subscribed, or subscribing, when its queue is taken,
+  when the old worker is gone and when the items are sent. Otherwise they are dropped.
+  Once the worker is gone the daemon resumes those sessions in the new worker and
+  resends what it took under the original `CommandKey`s, by a subscription of its own
+  that it then detaches, unless a client back first sent them. Until then that work
+  counts as busy and never idle, so no drain or idle stop drops it. A session that ran
+  nothing was never stored, so the new worker opens it anew under its id with the
+  `StartConfig` it first opened with. Every call that resumes a session at once, the
+  daemon's and any client's, shares one resume, since a second open in the new worker
+  would find the session claimed. That resume waits until the old worker is gone and the
+  session's claim is let go. A worker being let go refuses commands, and its clients'
+  streams end before the daemon's removals, which they must not read as their prompts
+  dropped. A prompt never runs once its client left with nobody watching.
 - **Worker crash.** A worker that dies fails its calls in flight with an error naming
   its folder, from its exit status and stderr tail. Its sessions list as `Unreachable`
   (decision 20) until the next subscribe or open resumes them in a new worker, with
@@ -1030,11 +1025,10 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   forgotten once its client drops the stream, unless a rebind made another stream
   current.
 - **Control.** `maki/serve/status` and `maki/serve/stop { drain }` share the client
-  connection. A drain opens no session for a client and stops the daemon once no
-  session is `Running` or `RequiresAction`, no held work waits for its new worker and no
-  client may come back for the end of a session, so an unanswered trust ask never holds
-  it. `serve.idle_timeout` stops a daemon that had no client, no session in a worker, no
-  held work and no such end for that long.
+  connection. A drain opens no session for a client and stops the daemon once no session
+  is `Running` or `RequiresAction`, no held work waits for its new worker and no client
+  may come back for the end of a session. `serve.idle_timeout` stops a daemon that had
+  no client, no session in a worker, no held work and no such end for that long.
 
 ## 28. Reaching the daemon
 
@@ -1100,11 +1094,20 @@ carry bytes.
   stderr that the run may still be going there, naming the session, and exits.
 - **Asks.** A host follows its own `unattended_asks`, which may wait for a client that
   never comes. So on a remote host `-p` attends as `Interactive` and denies each
-  permission ask itself, unless `--yolo`, and denies at once as it does locally. A trust
-  ask holds every command and no headless run can answer it, so `-p` and the SDK end at
-  once with an error naming the folder and `maki trust add`. Before they end they take
-  their queued prompts back out with `QueueRemove`, and delete the session they made or
-  close the one they resumed, so nothing is left to run once the folder is trusted.
+  permission ask itself, unless `--yolo`, and denies at once as it does locally.
+- **The trust question.** The bridge has no terminal, since its stdio is the wire. So the
+  first dial of a `--remote` whose user has one names the folder of the session and `--ask`:
+  `maki attach --stdio --ask -- <folder>`. If a start in the folder would ask, by the store
+  and the global `init.lua` of that host, the bridge exits with code 78 and starts nothing.
+  The client then runs `ssh -t <host> maki trust ask -- <folder>` on the plain terminal. That
+  hidden command draws the card of a local start and records the answer. After any answer,
+  "not now" too, the client dials once more without `--ask`, and the host does what its store
+  says. Ctrl+C at the card, a question that fails or a second code 78 end the client.
+  Whoever logs in with a password types it three times, once per folder. The folder is one
+  quoted word for the shell of the host, behind `--`. The card drops what was typed before it
+  was drawn, as one `y` runs code. For `unix:` the client asks by itself before it dials.
+- **No redial asks.** It has no terminal and never sends `--ask`. A worker that has to start
+  then goes on without an answer (decision 10), and so does one for `maki acp --attach`.
 - **ssh.** The first ssh keeps the terminal, so a password, second factor or key touch
   reaches the user. Its dial gets a handshake deadline of its own, 10 minutes, long
   enough for that and for the host's daemon to start cold. A socket keeps the short one. ssh runs with
@@ -1608,16 +1611,16 @@ waiting for the next prompt.
 - **An empty draft has no writers**, whatever the event says, so a view built from the prefix is
   the same as a live one.
 - **When a result wakes.** Only an idle session, and the user goes first: not while a prompt is
-  queued, an ask waits (but for a login, which only parks the subagent that needs it), the
-  folder's trust is open, a rewind is on its way or a client holds wakes. A compaction a plugin
-  asked for waits for the same, and runs before the wake. A result wakes a session once. It leaves
-  the mailbox only as its run reads it, and stays owed in the file until the transcript has it
-  (decision 36). So a wake that never runs loses no result, the next run reads it, and one whose
-  call a rewind cut on the way goes with that. A wake that finds nothing any more ends without
-  asking the model. A run that fails or is stopped starts no second one. A result the
-  user stopped, or whose call a rewind cut, wakes nobody. Once the input ended nothing wakes,
-  and the session ends with a compaction that is still queued, held or not. A
-  session that closes hands no run over, so after a reload the new host takes what is left.
+  queued, an ask waits (but for a login, which only parks the subagent that needs it), a rewind is
+  on its way or a client holds wakes. A compaction a plugin asked for waits for the same, and runs
+  before the wake. A result wakes a session once. It leaves the mailbox only as its run reads it,
+  and stays owed in the file until the transcript has it (decision 36). So a wake that never runs
+  loses no result, the next run reads it, and one whose call a rewind cut on the way goes with that.
+  A wake that finds nothing any more ends without asking the model. A run that fails or is stopped
+  starts no second one. A result the user stopped, or whose call a rewind cut, wakes nobody. Once
+  the input ended nothing wakes, and the session ends with a compaction that is still queued, held
+  or not. A session that closes hands no run over, so after a reload the new host takes what is
+  left.
 - **An ask nobody attends** holds wakes for as long as it waits. With `unattended_asks` at its
   default `wait` (decision 7) one background task that asks for a permission over night also
   holds back the results of all others until somebody answers. No result is lost by it, and
@@ -1841,14 +1844,12 @@ session is the wrong machine.
   removes nothing else. One that is gone is `invalid_value`, and so is one in the file of an
   untrusted project. A layer or an effect the host cannot name is `Unsupported`.
 - **What keeps others from running `!`.** It takes a subscription, and with it the user's own
-  socket, ssh login or pipe (decisions 27 and 28).
-  The host reads no `!` out of the text of a prompt, a draft or a command, so neither the model nor a
-  plugin can have it run a line that way. No permission rule and no `Attendance` is asked, since the
-  user typed the line: a script that attends as `AutoAllow` may send one too, and a session nobody
-  attends has nobody who could. It is refused as `invalid_value` while the folder's trust is asked,
-  and for good once the answer restarts the process, as `Btw` is. In a folder the user does not
-  trust it runs, as maki reads nothing of the project for it. Keys of providers are not in its
-  environment.
+  socket, ssh login or pipe (decisions 27 and 28). The host reads no `!` out of the text of a
+  prompt, a draft or a command, so neither the model nor a plugin can have it run a line that way.
+  No permission rule and no `Attendance` is asked, since the user typed the line: a script that
+  attends as `AutoAllow` may send one too, and a session nobody attends has nobody who could. In a
+  folder the user does not trust it runs, as maki reads nothing of the project for it. Keys of
+  providers are not in its environment.
 - **Where `!` runs.** In the folder of the session as the command arrives, so in the new one after a
   `SetCwd`, and never in the one of the process.
 - **How `!` ends.** `CancelTarget::Shell` and the end of the session kill its process group. The

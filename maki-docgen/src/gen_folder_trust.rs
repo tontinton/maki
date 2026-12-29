@@ -30,6 +30,9 @@ Trust, `n` answers Not now, and "Never" needs the arrow keys and Enter. Ctrl-C
 exits Maki. A project that ships no gated file gets no card, but it still starts
 untrusted.
 
+[`maki --remote`](/docs/remote/) draws the same card for a folder on another
+host, before the session starts there. The host keeps the answer.
+
 One answer covers one project root: the active Git checkout, or the working
 directory outside Git. Linked worktrees answer for themselves. Your home
 directory is never a project root, so starting Maki there loads no project
@@ -120,8 +123,9 @@ grant there would record a decision you never saw.
 ## Containers and CI
 
 Headless runs, the SDK, ACP, and utility subcommands never ask. An untrusted
-folder is skipped, the skipped path is reported on standard error, and the run
-continues on global configuration.
+folder is skipped and the run continues on global configuration. The skipped path
+is reported on standard error. In an ACP session the chat names the skipped files
+as long as nobody decided.
 
 Pass `--trust` where the container is already the boundary you rely on:
 

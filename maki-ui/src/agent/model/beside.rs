@@ -3,7 +3,6 @@
 //! what only one of them saw or can say. The others go through what a user far away does.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
 use std::mem;
 use std::path::Path;
@@ -18,7 +17,7 @@ use maki_agent::CompactTrigger;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    ApiError, Ask, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
+    ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
     SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
     Subscription, SubscriptionId,
 };
@@ -26,7 +25,7 @@ use maki_providers::Message;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
 use maki_server::testing::sessions::{Checked, Hunt, ensure, traced};
 use maki_server::testing::{
-    ScriptedProvider, Turn, Watch, asking_trust_host, guarded_call, local_host, scripted_host,
+    ScriptedProvider, Turn, Watch, guarded_call, local_host, scripted_host,
 };
 use maki_server::{AttachingHost, HostSettings, LocalHost};
 use maki_storage::StateDir;
@@ -94,9 +93,6 @@ const HOLD_TOOL: &str = "hold";
 const QUESTION_TOOL: &str = "question";
 const PICKED: &str = "Blue";
 const TYPED: &str = "a sunset";
-const PROJECT_DIR: &str = ".maki";
-const PROJECT_INIT: &str = "init.lua";
-const NO_PROJECT: &str = "the test ships a gated file";
 const NEWER: &str = "speaks a newer wire than this maki";
 const STILL_ON: &str = "the tab goes on with a session its host does not tell";
 const NEVER_BACK: &str = "the tab let go of a session its host has stored";
@@ -724,37 +720,6 @@ async fn a_question_is_answered_in_one_of_two_terminals(dismisses: bool) {
     for given in [PICKED, TYPED] {
         assert_eq!(answer.contains(given), !dismisses, "{answer}");
     }
-}
-
-/// The daemon runs the yes in a new worker, see the test with the real binary. Here the
-/// prompt waits for the answer, and a client that shows no such form hears of none.
-#[tokio::test(start_paused = true)]
-async fn a_folder_nobody_answered_for_asks_first() {
-    let state = TempDir::new().unwrap();
-    let folder = TempDir::new().unwrap();
-    let project = folder.path().join(PROJECT_DIR);
-    let shipped = fs::create_dir(&project).and_then(|()| fs::write(project.join(PROJECT_INIT), ""));
-    shipped.expect(NO_PROJECT);
-    let storage = StateDir::from_path(state.path().to_path_buf());
-    let provider = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
-    let host = Arc::new(asking_trust_host(provider, storage, folder.path()));
-    let opened = host.open(new_session(folder.path(), None)).await;
-    let session = opened.expect(NOT_OPENED).id;
-    let pipes = Pipes::new(host.clone(), folder.path(), REMOTE_LATENCY);
-    let mut there = Seat::at(pipes, &session, folder.path()).await;
-    there.catch_up().await;
-    let asks = &there.app.told().asks;
-    assert!(matches!(&asks[..], [pending] if matches!(pending.ask, Ask::Trust { .. })));
-
-    // Not drawn yet, so the prompt goes to the chat.
-    there.type_line(FIRST).await;
-    assert!(!there.chat().contains(REPLY), "{}", there.chat());
-    let _ = screens(&mut there.app);
-    there.app.wait_out_the_quiet();
-    there.press(KeyCode::Char('n'));
-    there.catch_up().await;
-    assert!(!there.app.awaiting_input());
-    assert!(there.chat().contains(REPLY), "{}", there.chat());
 }
 
 /// The way to the host is long, and the user sees none of it as he types.

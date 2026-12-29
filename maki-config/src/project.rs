@@ -1,4 +1,3 @@
-use std::fmt::Display;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +29,9 @@ const DECLINED: &str = "Shared project config was skipped.";
 const HOW_TO_TRUST: &str =
     "run `maki trust add --yes PATH` and restart Maki, or pass `--trust` to load it for one run";
 const CLEAR_THE_REJECTION: &str = "or `maki trust remove PATH` to clear the decision";
+const NOT_TRUSTED_YET: &str = "this folder is not trusted yet";
+const HOW_TO_LOAD: &str =
+    "Run `maki trust add` in the folder and start Maki again to load what it ships.";
 const REJECTION_NOT_SAVED: &str = "folder rejection was not saved";
 
 /// A file under `.maki/` that only a trusted folder may hand to Maki.
@@ -187,6 +189,16 @@ impl TrustQuestion {
             added: Vec::new(),
         }
     }
+
+    /// The files the question is really about: what the project added since it
+    /// was trusted, or everything it ships when there is no answer yet.
+    fn named(&self) -> &[GatedFile] {
+        if self.added.is_empty() {
+            &self.present
+        } else {
+            &self.added
+        }
+    }
 }
 
 /// The whole answer about a folder. Every derived fact reads off this, so
@@ -255,6 +267,21 @@ impl TrustState {
         }
     }
 
+    /// What a session whose user nobody could ask tells him. Only for a question that is
+    /// still open: a `Never` was his own answer. It names no folder, since the name of
+    /// one is not maki's and this ends up in a chat.
+    pub fn open_notice(&self) -> Option<String> {
+        let question = self.unanswered()?;
+        let skipped = file_list(&question.present)?;
+        let reason = match file_list(&question.added) {
+            Some(added) => format!("the project added {added} {ADDED_SINCE_TRUSTED}"),
+            None => NOT_TRUSTED_YET.to_owned(),
+        };
+        Some(format!(
+            "Maki did not load {skipped}, because {reason}. {HOW_TO_LOAD}"
+        ))
+    }
+
     /// What a run that cannot draw the card prints instead. Separate from
     /// [`ProjectDecision::warning`], which means "something broke": conflating
     /// the two is why a UI that shows the card would also print a redundant
@@ -262,7 +289,7 @@ impl TrustState {
     pub fn restricted_warning(&self) -> Option<String> {
         let question = self.question()?;
         let folder = question.folder.path().display();
-        let added = name_list(question.added.iter().map(|file| file.file_name()));
+        let added = file_list(&question.added);
         let reason = match (self, added) {
             (TrustState::Declined(_), _) => {
                 format!("folder trust was rejected; {HOW_TO_TRUST}, {CLEAR_THE_REJECTION}")
@@ -546,23 +573,8 @@ fn record_written_file_in(storage: &StateDir, project_config: &ProjectConfig, fi
 /// The body of the trust question: every entry point shows these words, so what
 /// the user agreed to never depends on which one they came through.
 pub fn trust_question_lines(question: &TrustQuestion) -> Vec<String> {
-    named_trust_question_lines(
-        question.folder.path().display(),
-        &store_names(&question.present),
-        &store_names(&question.added),
-    )
-}
-
-/// [`trust_question_lines`] for a folder on another machine. It takes names,
-/// since a newer Maki there may gate a file this build has no [`GatedFile`]
-/// for, and the user has to see that one too.
-pub fn named_trust_question_lines<S: AsRef<str>>(
-    folder: impl Display,
-    present: &[S],
-    added: &[S],
-) -> Vec<String> {
-    let files = match name_list(named(present, added).iter().map(AsRef::as_ref)) {
-        Some(files) if added.is_empty() => {
+    let files = match file_list(question.named()) {
+        Some(files) if question.added.is_empty() => {
             format!("This project ships {files}, {SHARED_FILE_POWERS}.")
         }
         Some(files) => {
@@ -571,17 +583,14 @@ pub fn named_trust_question_lines<S: AsRef<str>>(
         None => NO_SHARED_FILES_YET.to_owned(),
     };
     vec![
-        format!("Maki can load shared project configuration from {folder}."),
+        format!(
+            "Maki can load shared project configuration from {}.",
+            question.folder.path().display()
+        ),
         files,
         String::new(),
         TRUST_DOCS.to_owned(),
     ]
-}
-
-/// The files the question is really about: what the project added since it was
-/// trusted, or everything it ships when there is no answer yet.
-fn named<'a, T>(present: &'a [T], added: &'a [T]) -> &'a [T] {
-    if added.is_empty() { present } else { added }
 }
 
 /// The terminal form of the question, for `maki trust add` outside the UI.
@@ -634,11 +643,8 @@ fn from_store_names(names: &[String]) -> Vec<GatedFile> {
         .collect()
 }
 
-fn name_list<'a>(files: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let names: Vec<String> = files
-        .into_iter()
-        .map(|file| format!("{PROJECT_DIR}/{file}"))
-        .collect();
+fn file_list(files: &[GatedFile]) -> Option<String> {
+    let names: Vec<String> = files.iter().map(ToString::to_string).collect();
     match names.split_last()? {
         (last, []) => Some(last.clone()),
         (last, rest) => Some(format!("{} and {last}", rest.join(", "))),
@@ -836,7 +842,7 @@ mod tests {
         fn asked_about(&self, file: GatedFile) -> bool {
             self.asked
                 .as_ref()
-                .is_some_and(|question| named(&question.present, &question.added).contains(&file))
+                .is_some_and(|question| question.named().contains(&file))
         }
     }
 
@@ -984,6 +990,30 @@ mod tests {
 
     /// A linked worktree spells `.git` as a file pointing at the main checkout,
     /// so the marker has to count whether it is a file or a directory.
+    #[test_case(TrustState::Unanswered, &[], Some("did not load .maki/init.lua and .maki/mcp.toml, because this folder is not trusted yet") ; "nobody_answered")]
+    #[test_case(TrustState::Unanswered, &[GatedFile::Mcp], Some("the project added .maki/mcp.toml since you trusted it") ; "a_file_came_since")]
+    #[test_case(TrustState::Declined, &[], None ; "a_never_was_the_users_own")]
+    #[test_case(TrustState::Vacant, &[], None ; "nothing_was_left_out")]
+    fn an_open_question_is_told_with_its_files_and_the_way_out(
+        state: fn(TrustQuestion) -> TrustState,
+        added: &[GatedFile],
+        expected: Option<&str>,
+    ) {
+        let project = tempfile::tempdir().unwrap();
+        let question = TrustQuestion {
+            present: vec![GatedFile::InitLua, GatedFile::Mcp],
+            added: added.to_vec(),
+            ..question_at(project.path())
+        };
+
+        let told = state(question).open_notice();
+
+        assert_eq!(told.is_some(), expected.is_some(), "{told:?}");
+        let told = told.unwrap_or_default();
+        assert!(told.contains(expected.unwrap_or_default()), "{told}");
+        assert_eq!(told.contains("`maki trust add`"), expected.is_some());
+    }
+
     #[test_case(Marker::None ; "a_plain_directory_is_its_own_root")]
     #[test_case(Marker::Directory ; "a_git_directory_marks_the_root")]
     #[test_case(Marker::WorktreeFile ; "a_worktree_git_file_marks_the_root")]

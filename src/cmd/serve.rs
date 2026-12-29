@@ -15,7 +15,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use maki_acp::daemon::{self, DaemonParams, SocketError, Status};
 use maki_agent::tools::ToolRegistry;
-use maki_config::{ServeConfig, StorageConfig, TelemetryConfig, UiConfig};
+use maki_config::{ServeConfig, StorageConfig, TelemetryConfig, TrustConfig, UiConfig};
 use maki_lua::{InitFiles, Interaction, PluginHost};
 use maki_protocol::{ListFilter, SessionApi};
 use maki_server::HostSettings;
@@ -59,6 +59,7 @@ const SERVING_ELSEWHERE_EXIT_CODE: i32 = 75;
 const LOCK_HELD_EXIT_CODE: i32 = 69;
 const NO_PID: &str = "-";
 const UI_IGNORED: &str = "the global init.lua's ui settings are ignored";
+const TRUST_IGNORED: &str = "the global init.lua's trust settings are ignored";
 const TRUSTED: &str = "trusted";
 const RESTRICTED: &str = "restricted";
 const RETIRING: &str = ", restarting";
@@ -73,6 +74,8 @@ pub(super) struct ServeSettings {
     pub(super) telemetry: TelemetryConfig,
     /// How a TUI on a remote host draws (decision 8).
     pub(super) ui: UiConfig,
+    /// Which folders need no question.
+    pub(super) trust: TrustConfig,
 }
 
 /// `given_socket` is the one a start picked for the daemon it spawns.
@@ -150,12 +153,17 @@ pub(super) async fn serve_config(no_jit: bool) -> Result<ServeSettings> {
         warnings.push(format!("{UI_IGNORED}: {error}"));
         ui = UiConfig::default();
     }
+    let trust = TrustConfig::from_file(raw.trust).unwrap_or_else(|error| {
+        warnings.push(format!("{TRUST_IGNORED}: {error}"));
+        TrustConfig::default()
+    });
     report_warnings(warnings);
     Ok(ServeSettings {
         serve: ServeConfig::from_file(raw.serve).context("invalid config")?,
         storage: StorageConfig::from_file(raw.storage),
         telemetry: raw.telemetry,
         ui,
+        trust,
     })
 }
 

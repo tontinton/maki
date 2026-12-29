@@ -350,9 +350,9 @@ impl SessionView {
         })
     }
 
-    /// An ask outside any run, like the folder's trust, leaves the session
-    /// idle: no run waits on it. `SessionSummary::needs_input` still flags it. A
-    /// command line of the user is at work without a run.
+    /// An ask outside any run leaves the session idle: no run waits on it.
+    /// `SessionSummary::needs_input` still flags it. A command line of the user is
+    /// at work without a run.
     pub fn state(&self) -> LiveState {
         let has_run = self.root.runs.last().is_some_and(|run| run.ended.is_none());
         let runs_shell = self.shells.iter().any(|shell| shell.ended.is_none());
@@ -1592,8 +1592,7 @@ mod tests {
         }
     }
 
-    /// Only a run can wait on an ask. A trust ask comes before any run, so it
-    /// keeps the session idle and a drain never waits for it.
+    /// Only a run can wait on an ask, so a drain never waits for one outside a run.
     #[test_case(false, LiveState::Idle ; "outside_a_run")]
     #[test_case(true, LiveState::RequiresAction ; "while_a_run_waits")]
     fn an_ask_requires_action_only_while_a_run_waits_on_it(running: bool, state: LiveState) {

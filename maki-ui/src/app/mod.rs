@@ -245,7 +245,7 @@ enum KeyboardOwner {
     /// both. The pack review waits on nothing.
     Permission,
     /// A question of another host, in the place of the prompt. It lets go of the keys
-    /// while it is put aside or was not up for long enough, see [`HostForms`].
+    /// while it is put aside.
     HostForm,
     PackReview,
     /// Hands `<Tab>` on to the owner under it, see [`PlanFormAction::Passthrough`].
@@ -449,7 +449,6 @@ pub(crate) enum Attention {
     PackReview,
     PlanReady,
     Question,
-    Trust,
 }
 
 impl Attention {
@@ -460,7 +459,6 @@ impl Attention {
             Self::PackReview => "Package review",
             Self::PlanReady => "Plan ready",
             Self::Question => "Question requested",
-            Self::Trust => "Folder trust requested",
         }
     }
 
@@ -472,7 +470,6 @@ impl Attention {
             Self::PackReview => "Package changes to review".into(),
             Self::PlanReady => "Plan ready".into(),
             Self::Question => "Question requested".into(),
-            Self::Trust => "Folder trust requested".into(),
         }
     }
 }
@@ -940,7 +937,6 @@ impl App {
                 self.float_mgr.focused_on_screen() && Overlay::is_modal(&self.float_mgr)
             }
             KeyboardOwner::FocusedSplit => self.float_mgr.focused_on_screen(),
-            KeyboardOwner::HostForm => self.host_forms.listens(),
             KeyboardOwner::PlanForm => self.plan_form_active(),
             KeyboardOwner::Queue => self.queue_focused(),
             KeyboardOwner::Chat => true,
@@ -2111,7 +2107,6 @@ impl App {
             return vec![Action::Suspend];
         }
 
-        self.host_forms.note_key();
         if let Some(actions) = self.dispatch_overlay(key, sight, turn) {
             return actions;
         }
@@ -2886,10 +2881,7 @@ impl App {
             return Some(Attention::Permission { tool });
         }
         if !self.host_forms.is_empty() {
-            return Some(match self.host_forms.asks_for_trust() {
-                true => Attention::Trust,
-                false => Attention::Question,
-            });
+            return Some(Attention::Question);
         }
         if self.turn_awaits_auth() {
             return Some(Attention::Authentication);

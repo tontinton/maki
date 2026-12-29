@@ -84,14 +84,6 @@ expression: catalog()
       "url": "/work/src/main.rs"
     },
     {
-      "added": [],
-      "path": "/work",
-      "present": [
-        "init.lua"
-      ],
-      "type": "trust"
-    },
-    {
       "payload": {
         "text": "hello"
       },
@@ -119,10 +111,6 @@ expression: catalog()
       "type": "auth"
     },
     {
-      "answer": "not_now",
-      "type": "trust"
-    },
-    {
       "type": "plugin",
       "value": "hello"
     },
@@ -138,15 +126,13 @@ expression: catalog()
       "auth": false,
       "permission": true,
       "plugin": false,
-      "question": true,
-      "trust": true
+      "question": true
     },
     {
       "auth": false,
       "permission": false,
       "plugin": false,
-      "question": false,
-      "trust": false
+      "question": false
     }
   ],
   "AskResolver": [
@@ -167,8 +153,7 @@ expression: catalog()
           "auth": false,
           "permission": true,
           "plugin": false,
-          "question": true,
-          "trust": true
+          "question": true
         },
         "attendance": "auto_allow",
         "client": {
@@ -438,8 +423,7 @@ expression: catalog()
         "auth": false,
         "permission": true,
         "plugin": false,
-        "question": true,
-        "trust": true
+        "question": true
       },
       "attendance": "unattended",
       "type": "attend"
@@ -1484,12 +1468,11 @@ expression: catalog()
     },
     {
       "ask": {
-        "added": [],
-        "path": "/work",
-        "present": [
-          "init.lua"
-        ],
-        "type": "trust"
+        "payload": {
+          "text": "hello"
+        },
+        "plugin": "notify",
+        "type": "plugin"
       },
       "id": "a-1",
       "type": "ask"
@@ -1762,8 +1745,7 @@ expression: catalog()
               "auth": false,
               "permission": true,
               "plugin": false,
-              "question": true,
-              "trust": true
+              "question": true
             },
             "attendance": "auto_allow",
             "client": {
@@ -2105,8 +2087,7 @@ expression: catalog()
           "auth": false,
           "permission": true,
           "plugin": false,
-          "question": true,
-          "trust": true
+          "question": true
         },
         "attendance": "auto_allow",
         "client": {
@@ -2125,8 +2106,7 @@ expression: catalog()
           "auth": false,
           "permission": true,
           "plugin": false,
-          "question": true,
-          "trust": true
+          "question": true
         },
         "attendance": "auto_allow",
         "client": {
@@ -2143,8 +2123,7 @@ expression: catalog()
         "auth": false,
         "permission": true,
         "plugin": false,
-        "question": true,
-        "trust": true
+        "question": true
       },
       "attendance": "auto_allow",
       "client": {
@@ -2433,10 +2412,5 @@ expression: catalog()
     "done",
     "error",
     "cancelled"
-  ],
-  "TrustAnswer": [
-    "trust",
-    "not_now",
-    "never"
   ]
 }

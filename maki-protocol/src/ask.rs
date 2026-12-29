@@ -29,14 +29,6 @@ pub enum Ask {
         /// The code a device flow shows the user, if the flow has one.
         code: Option<String>,
     },
-    /// Whether to trust the project at `path` before its config loads.
-    Trust {
-        path: PathBuf,
-        /// The gated files the project ships, as the trust store names them.
-        present: Vec<String>,
-        /// Those gained since a previous yes. Empty when there is none yet.
-        added: Vec<String>,
-    },
     Plugin {
         plugin: String,
         payload: Value,
@@ -119,9 +111,6 @@ pub enum AskAnswer {
     Auth {
         code: Option<String>,
     },
-    Trust {
-        answer: TrustAnswer,
-    },
     Plugin {
         value: Value,
     },
@@ -144,18 +133,6 @@ pub enum PermissionAnswer {
     },
     DenyAlwaysProject,
     DenyAlwaysGlobal,
-    #[serde(skip)]
-    Unknown(Value),
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum TrustAnswer {
-    Trust,
-    /// No, and nothing is recorded, so the question comes back.
-    NotNow,
-    Never,
     #[serde(skip)]
     Unknown(Value),
 }
@@ -184,7 +161,6 @@ pub struct AskKinds {
     pub permission: bool,
     pub question: bool,
     pub auth: bool,
-    pub trust: bool,
     pub plugin: bool,
 }
 
@@ -192,7 +168,6 @@ open_enum!(
     Ask,
     ProjectAnswers,
     AskAnswer,
-    TrustAnswer,
     PermissionAnswer,
     AskResolver
 );

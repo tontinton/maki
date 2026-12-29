@@ -746,6 +746,7 @@ fn carried_spend(view: &SessionView) -> Option<SessionUpdate> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::ErrorKind;
 
     use maki_protocol::testing::FakeHost;
@@ -818,6 +819,8 @@ mod tests {
     const NO_ANSWER: &str = "the transcript ends with the answer";
     const HOST_GONE: &str = "the test holds the agent's host up";
     const NOT_ATTACHED: &str = "the attached agent reaches its host";
+    const GATED_FILE: &str = ".maki/init.lua";
+    const HOW_TO_TRUST: &str = "maki trust add";
     const NO_ASK: &str = "the other client sees the ask the session waits on";
     const NOT_ANSWERED: &str = "the other client's answer is taken";
 
@@ -1070,6 +1073,47 @@ mod tests {
         let provider = ScriptedProvider::new(script);
         let host = Arc::new(testing::local_host(provider, storage, settings));
         (host, cwd, state)
+    }
+
+    /// An editor has no way to show the trust question, so nothing asks it and no prompt
+    /// waits for an answer.
+    #[test_case(false ; "in_this_process")]
+    #[test_case(true ; "in_another_process")]
+    #[tokio::test]
+    async fn an_open_trust_question_is_told_in_the_chat_and_holds_nothing(attached: bool) {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        for dir in [".git", ".maki"] {
+            fs::create_dir(cwd.path().join(dir)).unwrap();
+        }
+        fs::write(cwd.path().join(GATED_FILE), "").unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let provider = ScriptedProvider::new(vec![Turn::Text(REPLY), Turn::Text(SECOND_REPLY)]);
+        let settings = HostSettings::default();
+        let host = testing::consulting_host(provider, storage, settings, cwd.path());
+        let hosting = (Arc::new(host), cwd, state);
+        let mut agent = match attached {
+            true => Agent::attached_to(hosting).await,
+            false => {
+                let mut agent = Agent::spawn_on(hosting);
+                agent.initialize().await;
+                agent
+            }
+        };
+
+        let session = agent.open().await;
+        let mut seen = Vec::new();
+        for prompt in [PROMPT_ID, SECOND_PROMPT_ID] {
+            agent.send_prompt(prompt, &session).await;
+            seen.extend(agent.through_answer(prompt).await);
+            assert_eq!(answer(&seen).pointer(STOP_REASON), Some(&json!(END_TURN)));
+        }
+
+        let seen: Vec<_> = seen.iter().map(Value::to_string).collect();
+        let told = seen.iter().filter(|said| said.contains(GATED_FILE));
+        let [told] = told.collect::<Vec<_>>()[..] else {
+            panic!("{seen:?}");
+        };
+        assert!(told.contains(HOW_TO_TRUST), "{told}");
     }
 
     fn answer(seen: &[Value]) -> &Value {

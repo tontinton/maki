@@ -11,7 +11,7 @@ impl Driver {
     /// wakes in a session that ends after its background work.
     pub(super) fn live_state(&self) -> LiveState {
         let view = &self.log.view;
-        let is_due = !self.rewinds.is_empty() || !view.queue.is_empty() && !self.held_for_trust();
+        let is_due = !self.rewinds.is_empty() || !view.queue.is_empty();
         let is_ending =
             matches!(self.lifecycle, Lifecycle::Finishing { .. }) && view.background.is_empty();
         match view.state() {

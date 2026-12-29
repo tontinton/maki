@@ -25,7 +25,6 @@ use tokio::sync::oneshot;
 const ASK_PERMISSION: &str = "permission";
 const ASK_QUESTION: &str = "question";
 const ASK_AUTH: &str = "auth";
-const ASK_TRUST: &str = "trust";
 const ASK_PLUGIN: &str = "plugin";
 const ASK_UNKNOWN: &str = "unknown";
 
@@ -66,7 +65,6 @@ impl LuaHost {
             Ask::Permission(permission) => (ASK_PERMISSION, Some(permission.tool.as_str())),
             Ask::Question { .. } => (ASK_QUESTION, None),
             Ask::Auth { .. } => (ASK_AUTH, None),
-            Ask::Trust { .. } => (ASK_TRUST, None),
             Ask::Plugin { .. } => (ASK_PLUGIN, None),
             Ask::Unknown(_) => (ASK_UNKNOWN, None),
         };

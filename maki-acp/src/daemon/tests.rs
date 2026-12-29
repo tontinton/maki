@@ -19,12 +19,12 @@ use futures::future::join;
 use maki_agent::{CancelToken, CancelTrigger};
 use maki_config::project::{self, TrustQuestion};
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
+    ApiError, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
     Command, CommandAck, CommandKey, EventStream, ExcludedTools, HostInfo, ListFilter, LiveState,
     LogEpoch, McpServerConfig, Mode, NameValue, OpenSession, PermissionAnswer, Policy, PromptInput,
     QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, Seq, Sequenced,
     SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TrustAnswer,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::Role;
 use maki_server::testing::{self, ScriptedProvider, Turn, guarded_call};
@@ -94,14 +94,11 @@ const SKEW_TAKEN: &str = "a worker of another version was taken";
 const SUBSCRIPTION_KEPT: &str = "a stream its client dropped kept its subscription";
 const NOT_RESTARTED: &str = "the worker that started under other trust was kept";
 const GATED_INIT: &str = "return {}";
-const NOT_ASKED: &str = "the session of an unanswered folder raised no trust ask";
-const NOT_QUEUED: &str = "the prompt was not queued behind the trust ask";
-const NOT_ANSWERED: &str = "the trust answer was refused";
+const NOT_QUEUED: &str = "the prompt was not queued";
 const NO_RUN: &str = "the stream ended before a run did";
-const NOT_RUN_ONCE: &str = "the held prompt did not run exactly once, in the trusted worker";
-const NOT_TRUSTED: &str = "the worker serving the folder is not the trusted one";
+const NOT_RUN_ONCE: &str = "the prompt did not run exactly once, in the trusted worker";
 const END_KEY: &str = "k-3";
-const ASK: &str = "ask-trust";
+const FINDER_KEY: &str = "k-finds-the-change";
 const CLIENT_SUB: &str = "sub-client";
 const TAKER_SUB: &str = "sub-taker";
 const CARRIER_SUB: &str = "sub-carrier";
@@ -184,22 +181,22 @@ struct Workers {
     models: Mutex<Vec<ScriptedProvider>>,
     /// What each worker's model answers.
     script: fn() -> Vec<Turn>,
-    /// Whether a worker asks for its folder's trust, as under `maki serve`.
-    ask_trust: bool,
+    /// Whether a worker goes by the trust store, as under `maki serve`.
+    by_store: bool,
     links: Mutex<HashMap<PathBuf, AbortOnDropHandle<()>>>,
 }
 
 impl Workers {
-    fn new(storage: StateDir, ask_trust: bool) -> Arc<Self> {
-        Self::answering(storage, ask_trust, reply)
+    fn new(storage: StateDir, by_store: bool) -> Arc<Self> {
+        Self::answering(storage, by_store, reply)
     }
 
-    fn answering(storage: StateDir, ask_trust: bool, script: fn() -> Vec<Turn>) -> Arc<Self> {
+    fn answering(storage: StateDir, by_store: bool, script: fn() -> Vec<Turn>) -> Arc<Self> {
         Arc::new(Self {
             storage,
             models: Mutex::default(),
             script,
-            ask_trust,
+            by_store,
             links: Mutex::default(),
         })
     }
@@ -213,15 +210,13 @@ impl Workers {
         let model = ScriptedProvider::new((self.script)());
         lock(&self.models).push(model.clone());
         let storage = self.storage.clone();
-        let host = Arc::new(match self.ask_trust {
-            true => testing::asking_trust_host(model, storage, folder),
-            false => {
-                let settings = HostSettings {
-                    ended_log_bytes: ENDED_LOG_BYTES,
-                    ..HostSettings::default()
-                };
-                testing::local_host(model, storage, settings)
-            }
+        let settings = HostSettings {
+            ended_log_bytes: ENDED_LOG_BYTES,
+            ..HostSettings::default()
+        };
+        let host = Arc::new(match self.by_store {
+            true => testing::consulting_host(model, storage, settings, folder),
+            false => testing::local_host(model, storage, settings),
         });
         let service = Service {
             host: host.clone(),
@@ -604,15 +599,6 @@ fn prompt() -> Command {
     }
 }
 
-fn yes(ask: AskId) -> Command {
-    Command::Answer {
-        ask,
-        answer: AskAnswer::Trust {
-            answer: TrustAnswer::Trust,
-        },
-    }
-}
-
 /// The prompt as a worker queues it under [`KEY`].
 fn queued_prompt() -> QueueItem {
     QueueItem {
@@ -654,8 +640,7 @@ async fn opened_untrusted(
     (worker, subscribed.expect(SUBSCRIBE_FAILED))
 }
 
-/// The store trusts `folder` from now on, as a yes records, so the next
-/// trust answer finds the worker's trust moved and lets it go.
+/// The store trusts `folder` from now on, as after `maki trust add`.
 fn trust_folder(state: &TempDir, folder: &Path) {
     let canonical = CanonicalFolder::resolve(folder).unwrap();
     project::grant(&storage(state), &TrustQuestion::for_folder(&canonical)).unwrap();
@@ -666,11 +651,14 @@ fn distrust_folder(state: &TempDir, folder: &Path) {
     TrustedFolders::new(&storage(state)).remove(folder).unwrap();
 }
 
-/// Answers the client's yes, then serves the restart it starts.
-async fn serve_restart(worker: &mut RawPeer, queue: Vec<QueueItem>, give: bool) {
-    let (answer, _) = take_send(worker).await;
-    worker.answer(&answer, to_value(CommandAck::Accepted)).await;
-    serve_taking(worker, queue, give).await;
+/// Sends a prompt, which finds the trust of the folder changed and goes to no worker.
+async fn finds_the_change(supervisor: &Supervisor, client: &SubscriptionId) {
+    let key = CommandKey(FINDER_KEY.into());
+    let refused = supervisor.send(client, key, prompt()).await;
+    assert!(
+        matches!(refused, Err(ApiError::Transport { .. })),
+        "{OLD_TRUST}"
+    );
 }
 
 /// The daemon reads the queue as `queue` and asks for each item, which
@@ -699,9 +687,9 @@ async fn serve_taking(worker: &mut RawPeer, queue: Vec<QueueItem>, give: bool) {
     assert!(worker.ended().await, "{NOT_HUNG_UP}");
 }
 
-/// [`opened_untrusted`] with [`PROMPT`] queued under [`KEY`], then a yes
-/// whose restart takes it while the client watches, so the daemon holds it
-/// for the next worker. The client leaves after.
+/// [`opened_untrusted`] with [`PROMPT`] queued under [`KEY`], then a change of
+/// trust whose restart takes it while the client watches, so the daemon holds
+/// it for the next worker. The client leaves after.
 async fn held_by_restart(
     supervisor: &Supervisor,
     workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>,
@@ -717,13 +705,8 @@ async fn held_by_restart(
     let (prompted, ()) = join(sending, queueing).await;
     prompted.expect(NOT_QUEUED);
     trust_folder(state, folder);
-    let answer = supervisor.send(
-        &client.id,
-        CommandKey(ANSWER_KEY.into()),
-        yes(AskId(ASK.into())),
-    );
-    let (answered, ()) = join(answer, serve_restart(&mut old, vec![queued_prompt()], true)).await;
-    answered.expect(NOT_ANSWERED);
+    let taking = serve_taking(&mut old, vec![queued_prompt()], true);
+    join(finds_the_change(supervisor, &client.id), taking).await;
 }
 
 /// Serves the next worker for the daemon's carry and a client back at
@@ -1206,7 +1189,7 @@ async fn a_dropped_stream_takes_its_subscription_along() {
 }
 
 /// A worker keeps the trust it chose at its start. One that chose other
-/// than the store says now, like after an answer given while it started,
+/// than the store says now, like after a `maki trust` while it started,
 /// is let go before it runs anything.
 #[tokio::test]
 async fn a_worker_whose_trust_the_store_disagrees_with_is_replaced() {
@@ -1229,19 +1212,6 @@ async fn a_worker_whose_trust_the_store_disagrees_with_is_replaced() {
     opened.expect(OPEN_FAILED);
 }
 
-async fn trust_ask(events: &mut EventStream) -> AskId {
-    while let Some(event) = events.next().await {
-        if let SessionEvent::Ask {
-            id,
-            ask: Ask::Trust { .. },
-        } = event.event
-        {
-            return id;
-        }
-    }
-    panic!("{NOT_ASKED}");
-}
-
 /// Folds the stream until the session replied and no run is open, which
 /// holds whether its run ended before the subscribe, during its catch-up
 /// or after it.
@@ -1261,57 +1231,6 @@ async fn replied(events: &mut EventStream) -> SessionView {
     panic!("{NO_RUN}");
 }
 
-/// The worker holds a prompt sent while the trust ask waits, even past a
-/// yes that moves the folder's trust, and the daemon hands it to the
-/// trusted worker that replaces it, which runs it once. Its client comes
-/// back, so it runs there whichever of the daemon and the client sends it.
-#[tokio::test]
-async fn a_prompt_held_for_the_trust_ask_runs_once_in_the_trusted_worker() {
-    let (state, folder) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    gate(folder.path());
-    let workers = Workers::new(storage(&state), true);
-    let supervisor = Supervisor::new(workers.spawner(), storage(&state), FEED_CAPACITY);
-    let info = supervisor
-        .open(new_session(folder.path()))
-        .await
-        .expect(OPEN_FAILED);
-    let mut request = subscribe_request(&info.id);
-    request.subscriber.asks.trust = true;
-    let Subscription { id, mut events, .. } = supervisor
-        .subscribe(request.clone())
-        .await
-        .expect(SUBSCRIBE_FAILED);
-    let asked = trust_ask(&mut events).await;
-
-    let held = supervisor.send(&id, CommandKey(KEY.into()), prompt()).await;
-    assert!(
-        matches!(held, Ok(CommandAck::Queued { .. })),
-        "{NOT_QUEUED}"
-    );
-    supervisor
-        .send(&id, CommandKey(ANSWER_KEY.into()), yes(asked))
-        .await
-        .expect(NOT_ANSWERED);
-    drop(events);
-    let Subscription { mut events, .. } =
-        supervisor.subscribe(request).await.expect(SUBSCRIBE_FAILED);
-    let view = replied(&mut events).await;
-
-    let requests: Vec<usize> = lock(&workers.models)
-        .iter()
-        .map(ScriptedProvider::requests)
-        .collect();
-    assert_eq!(requests, [0, 1], "{NOT_RUN_ONCE}");
-    assert!(view.queue.is_empty(), "{NOT_RUN_ONCE}");
-    let serving: Vec<bool> = supervisor
-        .workers()
-        .into_iter()
-        .filter(|worker| !worker.retiring)
-        .map(|worker| worker.trusted)
-        .collect();
-    assert_eq!(serving, [true], "{NOT_TRUSTED}");
-}
-
 /// A restart carries only what the daemon took out of the old worker. An
 /// item that worker kept, since a run took it first, ran there and is
 /// never sent to the next one.
@@ -1322,18 +1241,8 @@ async fn an_item_the_old_worker_kept_is_not_sent_again() {
     let supervisor = Supervisor::new(spawner, storage(&state), FEED_CAPACITY);
     let (mut old, client) = opened_untrusted(&supervisor, &mut workers, folder.path()).await;
     trust_folder(&state, folder.path());
-    let answer = supervisor.send(
-        &client.id,
-        CommandKey(ANSWER_KEY.into()),
-        yes(AskId(ASK.into())),
-    );
-
-    let (answered, ()) = join(
-        answer,
-        serve_restart(&mut old, vec![queued_prompt()], false),
-    )
-    .await;
-    answered.expect(NOT_ANSWERED);
+    let taking = serve_taking(&mut old, vec![queued_prompt()], false);
+    join(finds_the_change(&supervisor, &client.id), taking).await;
     drop((old, client));
 
     let session = SessionId(SESSION.into());
@@ -1358,7 +1267,7 @@ async fn an_item_the_old_worker_kept_is_not_sent_again() {
     assert_eq!(next, Command::EndInput, "{RESENT}");
 }
 
-/// A prompt on its way to the worker as a yes lets it go is acked before
+/// A prompt on its way to the worker as it is let go is acked before
 /// the daemon reads the queue, so it moves to the next worker with the
 /// rest instead of landing in a queue already taken.
 #[tokio::test(start_paused = true)]
@@ -1370,21 +1279,13 @@ async fn a_prompt_in_flight_as_the_worker_is_let_go_moves_with_it() {
     let restart = async {
         let (prompted, _) = take_send(&mut old).await;
         trust_folder(&state, folder.path());
-        let answer = supervisor.send(
-            &client.id,
-            CommandKey(ANSWER_KEY.into()),
-            yes(AskId(ASK.into())),
-        );
         let serve = async {
-            let (answered, _) = take_send(&mut old).await;
-            old.answer(&answered, to_value(CommandAck::Accepted)).await;
             let read_early = timeout(QUIET, old.recv()).await;
             assert!(read_early.is_err(), "{NOT_WAITED}");
             old.answer(&prompted, to_value(queued(KEY))).await;
             serve_taking(&mut old, vec![queued_prompt()], true).await;
         };
-        let (answered, ()) = join(answer, serve).await;
-        answered.expect(NOT_ANSWERED);
+        join(finds_the_change(&supervisor, &client.id), serve).await;
     };
 
     let sending = supervisor.send(&client.id, CommandKey(KEY.into()), prompt());
@@ -1431,13 +1332,8 @@ async fn a_prompt_after_a_trust_change_lets_the_worker_go_first() {
     let (mut old, client) = opened_untrusted(&supervisor, &mut workers, folder.path()).await;
     trust_folder(&state, folder.path());
 
-    let sending = supervisor.send(&client.id, CommandKey(KEY.into()), prompt());
-    let (prompted, ()) = join(sending, serve_taking(&mut old, Vec::new(), true)).await;
-
-    assert!(
-        matches!(prompted, Err(ApiError::Transport { .. })),
-        "{OLD_TRUST}"
-    );
+    let taking = serve_taking(&mut old, Vec::new(), true);
+    join(finds_the_change(&supervisor, &client.id), taking).await;
 }
 
 /// The same through a client's [`Outbox`]: the restart is no refusal to the

@@ -103,7 +103,6 @@ pub(super) async fn due(mailbox: Option<&SessionMailbox>) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::future::ready;
     use std::path::Path;
     use std::sync::Arc;
@@ -113,12 +112,11 @@ mod tests {
     use maki_agent::headless::Connector;
     use maki_agent::tools::ToolRegistry;
     use maki_agent::{BackgroundNotice, TaskEnd};
-    use maki_config::PROJECT_DIR;
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
-        ConfigChange, Cursor, CursorSide, ExcludedTools, OpenSession, Policy, PromptInput,
-        QuestionMode, RunOutcome, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
-        SubscribeRequest, Subscriber, Subscription, TrustAnswer,
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ConfigChange,
+        Cursor, CursorSide, ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode,
+        RunOutcome, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
+        SubscribeRequest, Subscriber, Subscription,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{AgentError, Model, Timeouts};
@@ -129,7 +127,7 @@ mod tests {
 
     use super::*;
     use crate::host::{HostParams, LocalHost, session_ref};
-    use crate::testing::{ScriptedProvider, ScriptedStack, Turn, asking_trust_host};
+    use crate::testing::{ScriptedProvider, ScriptedStack, Turn};
 
     const CLIENT: &str = "wake-tests";
     const FIRST: &str = "k-1";
@@ -142,9 +140,6 @@ mod tests {
     const REFUSED: &str = "no credits";
     /// Its provider never connects.
     const UNREACHABLE: &str = "anthropic/claude-opus-4-6";
-    const GIT_DIR: &str = ".git";
-    const INIT_FILE: &str = "init.lua";
-    const GATED_INIT: &str = "return {}";
     /// The paused clock moves on only once nothing else can.
     const A_WHILE: Duration = Duration::from_secs(1);
     const ONCE: &str = "the model reads a result once";
@@ -182,7 +177,6 @@ mod tests {
 
         async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
             let asks = AskKinds {
-                trust: true,
                 ..AskKinds::default()
             };
             let request = SubscribeRequest {
@@ -232,16 +226,6 @@ mod tests {
             }
         }
 
-        async fn asked(&mut self) -> AskId {
-            loop {
-                let told = self.subscription.events.next().await.unwrap();
-                self.view.apply(&told);
-                if let SessionEvent::Ask { id, .. } = told.event {
-                    return id;
-                }
-            }
-        }
-
         /// Closes the session, which ran `causes` and told its model the result
         /// once.
         async fn check(mut self, causes: &[RunCause]) {
@@ -266,30 +250,6 @@ mod tests {
 
     fn storage(state: &TempDir) -> StateDir {
         StateDir::from_path(state.path().to_path_buf())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_wake_waits_for_the_trust_ask() {
-        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let folder = cwd.path().join(PROJECT_DIR);
-        fs::create_dir(cwd.path().join(GIT_DIR)).unwrap();
-        fs::create_dir(&folder).unwrap();
-        fs::write(folder.join(INIT_FILE), GATED_INIT).unwrap();
-        let model = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
-        let host = asking_trust_host(model.clone(), storage(&state), cwd.path());
-        let mut client = Client::open(host, cwd.path()).await;
-        let ask = client.asked().await;
-
-        client.notify();
-        sleep(A_WHILE).await;
-        assert_eq!(model.requests(), 0);
-
-        let answer = AskAnswer::Trust {
-            answer: TrustAnswer::NotNow,
-        };
-        client.send(FIRST, Command::Answer { ask, answer }).await;
-        client.run_ended().await;
-        client.check(&[RunCause::Wake]).await;
     }
 
     /// Reaches every model but [`UNREACHABLE`].

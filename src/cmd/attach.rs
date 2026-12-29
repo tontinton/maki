@@ -5,7 +5,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::Stdio;
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, Report, eyre};
+use color_eyre::eyre::{Context, Report, bail, eyre};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use maki_acp::daemon::{self, SocketDialer};
@@ -30,6 +30,7 @@ use maki_storage::StateDir;
 use maki_ui::{LeftRemote, RemoteParams};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, setsid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
+use shell_words::quote;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, join,
     stderr, stdin, stdout,
@@ -45,14 +46,17 @@ use super::tui::read_initial_prompt;
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::remote::Target;
-use crate::{resume, setup};
+use crate::{project_trust, resume, setup};
 
 const SSH: &str = "ssh";
-/// No tty, so the wire passes untouched, and keepalives, so a dead link is
-/// noticed and dialed again rather than waited on for good. No agent, X11
-/// or port forwarding, which the daemon and its workers would inherit.
-const SSH_ARGS: [&str; 11] = [
-    "-T",
+/// The wire passes untouched.
+const WITHOUT_TERMINAL: &str = "-T";
+/// For the trust question, which is asked there.
+const WITH_TERMINAL: &str = "-t";
+/// Keepalives, so a dead link is noticed and dialed again rather than waited on for
+/// good. No agent, X11 or port forwarding, which the daemon and its workers would
+/// inherit.
+const SSH_ARGS: [&str; 10] = [
     "-a",
     "-x",
     "-o",
@@ -126,16 +130,26 @@ const SSH_REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// that stopped answering, keeps the link open and silent, so the host is
 /// probed on the wire too.
 const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
-/// Ends ssh's options, so no host name reads as one.
+/// Ends the options, so no host name or folder reads as one.
 const END_OF_OPTIONS: &str = "--";
 /// What runs on the host: the bridge to its daemon, which it starts.
 const REMOTE_COMMAND: [&str; 3] = ["maki", "attach", "--stdio"];
+/// Has the bridge exit with [`OPEN_QUESTION_EXIT_CODE`] and start nothing while the
+/// folder waits for an answer.
+const ASK: &str = "--ask";
+const ASK_COMMAND: [&str; 3] = ["maki", "trust", "ask"];
+/// `EX_CONFIG`, which neither ssh nor a shell exits with by itself.
+const OPEN_QUESTION_EXIT_CODE: i32 = 78;
+/// Ctrl+C at the question, which ends a local maki the same way.
+const INTERRUPTED_EXIT_CODE: i32 = 130;
 const TTY: &str = "/dev/tty";
 const OPEN_FAILED: &str = "open the session on";
 const RESUME_WITH: &str = "The session goes on there. Resume it:\n\n";
+const NOT_ASKED: &str = "ask whether to trust the folder on";
 const NO_PIPES: &str = "ssh started without its pipes";
 const UNREACHABLE: &str = "reach maki serve on";
 const THIS_MACHINE: &str = "this machine";
+const NO_STATE_DIR: &str = "resolve state directory";
 const CWD_GONE: &str = "read the current directory";
 const LOGINCTL: &str = "loginctl";
 const SHOW_USER: &str = "show-user";
@@ -225,63 +239,112 @@ impl Client {
 
     /// For a client that ends once its host is out of reach.
     async fn connect(&self, target: Option<&Target>) -> Result<RemoteHost> {
-        self.reach(target, Arc::default(), RemoteHost::connect)
-            .await
-    }
-
-    /// For the TUI, which goes on without its host. ssh has the terminal
-    /// until this returns, so a password prompt reaches the user. Nothing
-    /// ssh says after that does, so the screen may be drawn from then on.
-    async fn connect_to_stay(&self, target: &Target) -> Result<RemoteHost> {
-        let hushed = Arc::new(AtomicBool::new(false));
-        let host = self
-            .reach(
-                Some(target),
-                Arc::clone(&hushed),
-                RemoteHost::connect_to_stay,
-            )
-            .await?;
-        hushed.store(true, Ordering::Release);
-        Ok(host)
-    }
-
-    /// `None` is this machine's daemon. A socket named by `unix:` is never
-    /// started: whoever chose it runs its daemon.
-    async fn reach(
-        &self,
-        target: Option<&Target>,
-        hushed: Arc<AtomicBool>,
-        connect: impl AsyncFnOnce(Arc<dyn Dialer>, usize) -> Result<RemoteHost, ApiError>,
-    ) -> Result<RemoteHost> {
         let dialer: Arc<dyn Dialer> = match target {
             None => Arc::new(SocketDialer(self.local_socket().await?)),
             Some(Target::Socket(socket)) => Arc::new(SocketDialer(socket.clone())),
-            Some(Target::Ssh { host, .. }) => Arc::new(Ssh {
-                host: host.clone(),
-                hushed,
-                last: Mutex::default(),
-                shut_out: AtomicU32::new(0),
-            }),
+            Some(Target::Ssh { host, .. }) => Arc::new(Ssh::to(host, None, Arc::default())),
         };
-        connect(dialer, HostSettings::default().feed_capacity)
-            .await
-            .map_err(|e| {
-                let place = target.map_or_else(|| THIS_MACHINE.to_owned(), ToString::to_string);
-                Report::new(e).wrap_err(format!("{UNREACHABLE} {place}"))
-            })
+        let connected = RemoteHost::connect(dialer, HostSettings::default().feed_capacity).await;
+        reached(target, connected)
+    }
+
+    /// For the TUI, which goes on without its host. ssh has the terminal until this
+    /// returns, so a password prompt reaches the user, and so does the trust question of
+    /// `folder` if he `can_answer`. Nothing ssh says after that does, so the screen may be
+    /// drawn from then on.
+    async fn connect_to_stay(
+        &self,
+        target: &Target,
+        folder: &Path,
+        can_answer: bool,
+    ) -> Result<RemoteHost> {
+        let feed_capacity = HostSettings::default().feed_capacity;
+        let host = match target {
+            Target::Socket(socket) => {
+                if can_answer {
+                    self.ask_here(folder)?;
+                }
+                let dialer = Arc::new(SocketDialer(socket.clone()));
+                return reached(
+                    Some(target),
+                    RemoteHost::connect_to_stay(dialer, feed_capacity).await,
+                );
+            }
+            Target::Ssh { host, .. } => host,
+        };
+        let hushed = Arc::new(AtomicBool::new(false));
+        let ssh = |asks| {
+            let session = SessionFolder {
+                path: folder.to_owned(),
+                asks,
+            };
+            Arc::new(Ssh::to(host, Some(session), Arc::clone(&hushed)))
+        };
+        let first = ssh(can_answer);
+        let dialer = Arc::clone(&first);
+        let mut connected = RemoteHost::connect_to_stay(dialer, feed_capacity).await;
+        if can_answer && connected.is_err() && first.found_a_question().await {
+            ask_there(host, folder).await?;
+            connected = RemoteHost::connect_to_stay(ssh(false), feed_capacity).await;
+        }
+        let connected = reached(Some(target), connected)?;
+        hushed.store(true, Ordering::Release);
+        Ok(connected)
+    }
+
+    /// The daemon behind a socket runs on this machine, so its store is this one.
+    fn ask_here(&self, folder: &Path) -> Result<()> {
+        let storage = StateDir::resolve().context(NO_STATE_DIR)?;
+        if project_trust::has_open_question(&storage, folder, &self.settings.trust) {
+            project_trust::ask(&storage, folder)?;
+        }
+        Ok(())
     }
 }
 
-/// `maki attach`: every session the daemon keeps, live or stored. With
-/// `--stdio`, the bridge `--remote` runs over ssh, which prints nothing
-/// but the wire.
-pub async fn run(target: Option<Target>, stdio: bool, json: bool, no_jit: bool) -> Result<()> {
-    let client = Client::load(no_jit).await?;
-    if stdio {
-        warn_without_linger().await;
-        let socket = client.local_socket().await?;
-        return daemon::bridge(&socket, join(stdin(), stdout())).await;
+fn reached(target: Option<&Target>, connected: Result<RemoteHost, ApiError>) -> Result<RemoteHost> {
+    connected.map_err(|e| {
+        let place = target.map_or_else(|| THIS_MACHINE.to_owned(), ToString::to_string);
+        Report::new(e).wrap_err(format!("{UNREACHABLE} {place}"))
+    })
+}
+
+/// The trust question on the plain terminal, by the maki of `host`, before any session
+/// starts there. What it answered stands in the store of that host, and only there is it
+/// read, so this side has no word to pass on that could be taken for a yes.
+async fn ask_there(host: &str, folder: &Path) -> Result<()> {
+    let mut command = Command::new(SSH);
+    command
+        .arg(WITH_TERMINAL)
+        .args(SSH_ARGS)
+        .args([END_OF_OPTIONS, host])
+        .args(ASK_COMMAND)
+        .args([END_OF_OPTIONS, &quoted(folder)])
+        .kill_on_drop(true);
+    prepare(&mut command, false);
+    let mut ssh = command.spawn()?;
+    let pid = ssh.id().map_or(0, u32::cast_signed);
+    SSH_PID.store(pid, Ordering::Release);
+    let status = ssh.wait().await?;
+    SSH_PID.store(0, Ordering::Release);
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(INTERRUPTED_EXIT_CODE) => crate::exit(INTERRUPTED_EXIT_CODE),
+        _ => bail!("{NOT_ASKED} {host}: {status}"),
     }
+}
+
+/// One word for whatever shell logs in on the host. A backslash stays outside of single
+/// quotes, where fish alone would read it.
+fn quoted(folder: &Path) -> String {
+    let folder = folder.to_string_lossy();
+    let parts: Vec<_> = folder.split('\\').map(quote).collect();
+    parts.join(r"\\")
+}
+
+/// `maki attach`: every session the daemon keeps, live or stored.
+pub async fn list(target: Option<Target>, json: bool, no_jit: bool) -> Result<()> {
+    let client = Client::load(no_jit).await?;
     let host = client.connect(target.as_ref()).await?;
     let cwd = match target {
         Some(Target::Ssh { folder, .. }) => folder,
@@ -296,6 +359,22 @@ pub async fn run(target: Option<Target>, stdio: bool, json: bool, no_jit: bool) 
         .await
         .map_err(|e| eyre!(e.describe(&host.info())))?;
     session::list_remote(sessions, json)
+}
+
+/// `maki attach --stdio`, the bridge `--remote` runs over ssh, which prints nothing but
+/// the wire. While the folder `asked_about` waits for a trust answer it starts nothing
+/// and only says so by its exit code: it has no terminal to ask on.
+pub async fn bridge(asked_about: Option<PathBuf>, no_jit: bool) -> Result<()> {
+    let client = Client::load(no_jit).await?;
+    if let Some(folder) = asked_about {
+        let storage = StateDir::resolve().context(NO_STATE_DIR)?;
+        if project_trust::has_open_question(&storage, &folder, &client.settings.trust) {
+            crate::exit(OPEN_QUESTION_EXIT_CODE);
+        }
+    }
+    warn_without_linger().await;
+    let socket = client.local_socket().await?;
+    daemon::bridge(&socket, join(stdin(), stdout())).await
 }
 
 /// On stderr, which ssh shows the client. Says nothing where `loginctl` is
@@ -356,13 +435,15 @@ async fn open_tui(
     here: &Path,
     stop: CancelToken,
 ) -> Result<RemoteParams> {
-    let host = client.connect_to_stay(target).await?;
+    let cwd = target.folder(here);
+    // Where a local start would ask.
+    let can_answer = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let host = client.connect_to_stay(target, &cwd, can_answer).await?;
     let config = StartConfig {
         model: cli.model.clone(),
         yolo: cli.yolo.then_some(true),
         ..StartConfig::default()
     };
-    let cwd = target.folder(here);
     let opened = resume::open(&host, cli, &cwd, maki_ui::remote_policy(), config);
     let opened = opened.await;
     let session = opened.with_context(|| format!("{OPEN_FAILED} {}", target.host()))?;
@@ -371,7 +452,7 @@ async fn open_tui(
         host: Arc::new(host),
         name: target.host().to_owned(),
         session: session.info,
-        storage: StateDir::resolve().context("resolve state directory")?,
+        storage: StateDir::resolve().context(NO_STATE_DIR)?,
         ui_config: ui.clone(),
         max_log_bytes: storage.max_log_bytes,
         stop,
@@ -433,6 +514,7 @@ pub async fn acp(cli: Cli) -> Result<()> {
 /// one fails the next dial, and every one after it, without another ssh.
 struct Ssh {
     host: String,
+    session: Option<SessionFolder>,
     /// Set once the terminal is no longer the first ssh's to write to.
     hushed: Arc<AtomicBool>,
     /// How the last ssh ended, once it did. `None` before the first dial.
@@ -441,9 +523,18 @@ struct Ssh {
     shut_out: AtomicU32,
 }
 
+struct SessionFolder {
+    path: PathBuf,
+    /// Whether the first dial may end at the trust question of the folder. No other one
+    /// does: it has no terminal, so the host goes on without an answer.
+    asks: bool,
+}
+
 /// How one ssh ended.
 #[derive(Clone, Default)]
 struct Heard {
+    /// The bridge stopped at the trust question of the folder.
+    question: bool,
     /// The refusal of a login that no later try gets through without a person.
     refusal: Option<String>,
     /// The host answered, so the login worked.
@@ -454,6 +545,24 @@ struct Heard {
 }
 
 impl Ssh {
+    fn to(host: &str, session: Option<SessionFolder>, hushed: Arc<AtomicBool>) -> Self {
+        Self {
+            host: host.to_owned(),
+            session,
+            hushed,
+            last: Mutex::default(),
+            shut_out: AtomicU32::new(0),
+        }
+    }
+
+    /// Whether the last dial ended at the trust question.
+    async fn found_a_question(&self) -> bool {
+        match self.last() {
+            Some(last) => last.await.question,
+            None => false,
+        }
+    }
+
     fn last(&self) -> Option<Shared<BoxFuture<'static, Heard>>> {
         self.last
             .lock()
@@ -484,33 +593,41 @@ impl Ssh {
 
     fn command(&self, redial: bool) -> Command {
         let mut command = Command::new(SSH);
-        command.args(SSH_ARGS);
+        command.arg(WITHOUT_TERMINAL).args(SSH_ARGS);
         if redial {
             let (var, nothing) = NO_ASKPASS;
             command.args(REDIAL_ARGS).env(var, nothing);
         }
         command
-            .arg(END_OF_OPTIONS)
-            .arg(&self.host)
-            .args(REMOTE_COMMAND)
+            .args([END_OF_OPTIONS, &self.host])
+            .args(REMOTE_COMMAND);
+        if let Some(SessionFolder { path, asks }) = &self.session {
+            command
+                .args((*asks && !redial).then_some(ASK))
+                .args([END_OF_OPTIONS, &quoted(path)]);
+        }
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // SAFETY: signal and setsid are async-signal-safe, so they are sound
-        // in pre_exec.
-        unsafe {
-            command.pre_exec(move || {
-                libc::signal(libc::SIGINT, libc::SIG_IGN);
-                if redial {
-                    // Without a terminal to open, neither ssh nor the ssh of
-                    // a `ProxyJump` can prompt on it or read its keys.
-                    setsid()?;
-                }
-                Ok(())
-            });
-        }
+        prepare(&mut command, redial);
         command
+    }
+}
+
+/// ssh leaves Ctrl+C to this process. A `detached` one gets no terminal: neither it nor
+/// the ssh of a `ProxyJump` can prompt on one or read its keys.
+fn prepare(ssh: &mut Command, detached: bool) {
+    // SAFETY: signal and setsid are async-signal-safe, so they are sound in pre_exec.
+    unsafe {
+        ssh.pre_exec(move || {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            if detached {
+                setsid()?;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -610,6 +727,7 @@ async fn hear_out(
         ..
     } = words;
     Heard {
+        question: unheard == Some(OPEN_QUESTION_EXIT_CODE),
         refusal: refusal.filter(|_| unheard == Some(SSH_FAILED)),
         answered,
         shut_out: unheard.is_some_and(|code| logged_in || code != SSH_FAILED),
@@ -741,6 +859,7 @@ mod tests {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command as StdCommand;
     use std::thread;
 
     use maki_acp::LinkState;
@@ -754,12 +873,18 @@ mod tests {
     use super::*;
 
     const HOST: &str = "box";
+    /// As the shell of the host gets it, which must read it as one word again.
+    const FOLDER: &str = "/srv/it's; reboot #";
+    const QUOTE_BEHIND_BACKSLASH: &str = r"/srv/ \'; reboot #";
+    const QUOTED_FOLDER: &str = r"'/srv/it'\''s; reboot #'";
     const PATH_VAR: &str = "PATH";
     const CALLS: &str = "calls";
     const USER_ASKPASS: &str = "window";
     const ACT: &str = "act";
     const ALIVE: &str = "alive";
     const NEVER: &str = "never";
+    /// The bridge at an open question.
+    const ASKS: &str = "exit 78";
     const DROP_LINK: &str = "drop";
     const TERMINAL: &str = "terminal";
     const EXECUTABLE_MODE: u32 = 0o755;
@@ -858,12 +983,11 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     }
 
     fn dialer() -> Ssh {
-        Ssh {
-            host: HOST.into(),
-            hushed: Arc::default(),
-            last: Mutex::default(),
-            shut_out: AtomicU32::new(0),
-        }
+        let session = SessionFolder {
+            path: FOLDER.into(),
+            asks: true,
+        };
+        Ssh::to(HOST, Some(session), Arc::default())
     }
 
     /// One whole ssh, from its dial until it ended by itself.
@@ -1046,15 +1170,101 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
                 SSH_REDIAL_TIMEOUT
             ]
         );
-        let bridge = format!("{END_OF_OPTIONS} {HOST} {}", REMOTE_COMMAND.join(" "));
-        let options = SSH_ARGS.join(" ");
+        let bridge = format!("-- {HOST} maki attach --stdio");
+        let (options, redial) = (SSH_ARGS.join(" "), REDIAL_ARGS.join(" "));
         assert_eq!(
             fake.calls(),
             [
-                format!("{options} {bridge} [{USER_ASKPASS}]"),
-                format!("{options} {} {bridge} []", REDIAL_ARGS.join(" ")),
+                format!("-T {options} {bridge} --ask -- {QUOTED_FOLDER} [{USER_ASKPASS}]"),
+                format!("-T {options} {redial} {bridge} -- {QUOTED_FOLDER} []"),
             ]
         );
+    }
+
+    #[test_case(FOLDER ; "a_quote")]
+    #[test_case(QUOTE_BEHIND_BACKSLASH ; "a_quote_behind_a_backslash")]
+    #[test_case("/srv/$(reboot)`reboot`/a\nb\\" ; "substitutions_and_a_newline")]
+    #[test_case("/srv/app" ; "a_plain_one")]
+    fn a_folder_reaches_the_host_as_one_word(folder: &str) {
+        let command = format!("printf '[%s]' {}", quoted(Path::new(folder)));
+        let said = StdCommand::new("/bin/sh").args(["-c", &command]).output();
+        let said = String::from_utf8(said.unwrap().stdout).unwrap();
+        assert_eq!(said, format!("[{folder}]"));
+    }
+
+    /// fish ends no string at a quote behind a backslash, so none may stand in one.
+    #[test]
+    fn no_backslash_stands_inside_of_quotes() {
+        let quoted = quoted(Path::new(QUOTE_BEHIND_BACKSLASH));
+        assert_eq!(quoted, r"'/srv/ '\\''\''; reboot #'");
+    }
+
+    /// The host's answer to the two calls of a dial.
+    fn greet() -> String {
+        let info = serde_json::to_string(&HostInfo::default()).unwrap();
+        GREET.replace(INFO_PLACEHOLDER, &info)
+    }
+
+    /// Each ssh does the next of `acts`, and every later one the last.
+    fn in_turn(acts: &[&str]) -> String {
+        let (last, first) = acts.split_last().unwrap();
+        let first = first.iter().enumerate();
+        let first =
+            first.map(|(nth, act)| format!("if [ ! -e {nth} ]; then : >{nth}; {act}; fi\n"));
+        first.chain([(*last).to_owned()]).collect()
+    }
+
+    /// Which command each ssh ran on the host, and whether it had a terminal there.
+    fn commands(fake: &FakeSsh) -> Vec<String> {
+        let calls = fake.calls().into_iter();
+        let options = SSH_ARGS.join(" ");
+        calls
+            .map(|call| {
+                let call = call.replace(&format!(" {options} -- {HOST}"), "");
+                call.replace(&format!(" -- {QUOTED_FOLDER} [{USER_ASKPASS}]"), "")
+            })
+            .collect()
+    }
+
+    /// The host starts nothing before its folder has an answer, and that comes from the
+    /// plain terminal.
+    #[tokio::test]
+    async fn an_open_trust_question_is_asked_before_the_second_dial() {
+        let fake = FakeSsh::new();
+        let up = format!("{}\nread -r _", greet());
+        fake.acts(&in_turn(&[ASKS, "exit 0", &up]));
+
+        let _host = connected(true).await.expect(NOT_CONNECTED);
+
+        assert_eq!(
+            commands(&fake),
+            [
+                "-T maki attach --stdio --ask",
+                "-t maki trust ask",
+                "-T maki attach --stdio",
+            ]
+        );
+    }
+
+    /// However it goes wrong, no session starts, and nobody is asked over and over.
+    #[test_case(&[ASKS, "exit 1"], true, 2 ; "the_question_failed")]
+    #[test_case(&[ASKS, "exit 255"], true, 2 ; "ssh_failed_at_the_question")]
+    #[test_case(&[ASKS, "exit 0", ASKS], true, 3 ; "a_host_that_asks_forever")]
+    #[test_case(&[ASKS], false, 1 ; "a_host_that_asks_uninvited")]
+    #[tokio::test]
+    async fn a_question_without_an_answer_opens_nothing(
+        acts: &[&str],
+        can_answer: bool,
+        dials: usize,
+    ) {
+        let fake = FakeSsh::new();
+        fake.acts(&in_turn(acts));
+
+        assert!(connected(can_answer).await.is_err(), "{REACHED}");
+
+        let commands = commands(&fake);
+        assert_eq!(commands.len(), dials, "{commands:?}");
+        assert_eq!(commands[0].ends_with(ASK), can_answer, "{commands:?}");
     }
 
     /// As when a redial runs out of time while its `ProxyJump` hangs, or maki
@@ -1121,6 +1331,13 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         HOST.parse().unwrap()
     }
 
+    /// A TUI whose user can answer a question, or cannot.
+    async fn connected(can_answer: bool) -> Result<RemoteHost> {
+        let (client, target) = (client().await, target());
+        let folder = Path::new(FOLDER);
+        client.connect_to_stay(&target, folder, can_answer).await
+    }
+
     /// What a TUI sees: the link that was up is gone for good at the first
     /// refusal, and says why. Nothing any ssh says once it was up reaches
     /// the terminal, where the TUI draws by then.
@@ -1130,19 +1347,14 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         let terminal = fake.dir.path().join(TERMINAL);
         dup2_stderr(File::create(&terminal).unwrap()).unwrap();
         let drop_link = fake.fifo(DROP_LINK);
-        let info = serde_json::to_string(&HostInfo::default()).unwrap();
-        let greet = GREET.replace(INFO_PLACEHOLDER, &info);
+        let greet = greet();
         let refuse = says(&[REFUSED], SSH_FAILED);
         let lost = says(&[LINK_LOST], SSH_FAILED);
         fake.acts(&format!(
             "if [ -e up ]; then {refuse}; fi\n: >up\n{greet}\nread -r _ <{DROP_LINK}\n{lost}"
         ));
 
-        let host = client()
-            .await
-            .connect_to_stay(&target())
-            .await
-            .expect(NOT_CONNECTED);
+        let host = connected(true).await.expect(NOT_CONNECTED);
         let mut link = host.link();
         fs::write(drop_link, "\n").unwrap();
         let gone = timeout(
@@ -1166,7 +1378,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         let fake = FakeSsh::new();
         fake.acts(&says(&[TIMED_OUT], SSH_FAILED));
 
-        let failed = client().await.connect_to_stay(&target()).await;
+        let failed = connected(true).await;
 
         let failed = failed.err().expect(REACHED).to_string();
         assert_eq!(failed, format!("{UNREACHABLE} {HOST}"));

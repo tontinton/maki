@@ -15,6 +15,7 @@ use std::thread;
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{LocalModes, tcgetattr};
 use serde_json::json;
+use test_case::test_case;
 
 use crate::harness::{BASH_TOOL, HANG_GUARD, MODEL, Sandbox, assert_append_only};
 use crate::remote::{HOST, REMOTE_FLAG, Remote, SSH, processes_under};
@@ -33,6 +34,9 @@ const PROJECT_DIR: &str = ".maki";
 const PROJECT_INIT: &str = "init.lua";
 const TRUST_KEYS: &str = "t/y";
 const YES: &str = "y";
+const NOT_NOW: &str = "n";
+const HOW_TO_TRUST: &str = "maki trust add";
+const BROKEN_INIT: &str = "error('nobody trusted this file')";
 const FIRST: &str = "say something";
 const FIRST_ANSWER: &str = "Something it is.";
 const SECOND: &str = "run the echo";
@@ -52,6 +56,7 @@ const TERMINATED: i32 = 143;
 
 const NO_TERMINAL: &str = "cannot open a terminal";
 const NO_PROJECT: &str = "the test ships a gated file";
+const STARTED_UNASKED: &str = "the host started before its folder had an answer";
 const NOT_STARTED: &str = "maki does not start";
 const NEVER_SHOWN: &str = "the screen never came to show";
 const NEVER_ENDED: &str = "maki never exited";
@@ -64,6 +69,8 @@ struct Screen {
     column: usize,
     /// The start of a sequence the last read cut.
     cut: String,
+    /// Somebody asked where the cursor is, as the trust card does.
+    is_asked: bool,
     ended: bool,
 }
 
@@ -74,6 +81,7 @@ impl Screen {
             row: 0,
             column: 0,
             cut: String::new(),
+            is_asked: false,
             ended: false,
         }
     }
@@ -132,6 +140,7 @@ impl Screen {
         let at = self.row * COLUMNS + self.column.min(COLUMNS - 1);
         match end {
             "H" => (self.row, self.column) = (number().min(ROWS - 1), number().min(COLUMNS - 1)),
+            "n" => self.is_asked = true,
             "J" => self.cells.fill(' '),
             "K" => self.cells[at..(self.row + 1) * COLUMNS].fill(' '),
             _ => {}
@@ -174,10 +183,16 @@ struct Tui {
 }
 
 impl Tui {
-    fn start(mut command: Command) -> Self {
+    fn start(command: Command) -> Self {
+        Self::start_reading(command, None)
+    }
+
+    /// With `input` in place of the terminal, as behind a pipe.
+    fn start_reading(mut command: Command, input: Option<Stdio>) -> Self {
         let (terminal, end) = open_terminal();
         let streams = [&end; 3].map(|end| Stdio::from(end.try_clone().expect(NO_TERMINAL)));
-        let [input, output, errors] = streams;
+        let [keys, output, errors] = streams;
+        let input = input.unwrap_or(keys);
         command
             .env(TERM_VAR, TERM)
             .stdin(input)
@@ -187,7 +202,7 @@ impl Tui {
         unsafe {
             command.pre_exec(|| {
                 setsid()?;
-                libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0);
+                libc::ioctl(libc::STDERR_FILENO, libc::TIOCSCTTY, 0);
                 Ok(())
             });
         }
@@ -287,6 +302,10 @@ fn watch(mut output: File, shown: &Shown) {
         let mut screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
         screen.write(&String::from_utf8_lossy(&bytes[..whole]));
         bytes.drain(..whole);
+        if mem::take(&mut screen.is_asked) {
+            let at = format!("{ESCAPE}[{};{}R", screen.row + 1, screen.column + 1);
+            let _ = output.write_all(at.as_bytes());
+        }
         screen.ended = len == 0;
         changed.notify_all();
         if len == 0 {
@@ -327,6 +346,7 @@ fn the_tui_runs_a_session_of_another_host() {
 
     let mut far = maki(HOST, &["-m", MODEL]);
     far.shows(TRUST_KEYS);
+    assert!(remote.daemons().is_empty(), "{STARTED_UNASKED}");
     far.types(YES);
     far.lacks(TRUST_KEYS);
     far.types(FIRST);
@@ -380,6 +400,37 @@ fn the_tui_runs_a_session_of_another_host() {
     let requests = provider.requests();
     assert_eq!(requests.len(), MODEL_REQUESTS, "{requests:#?}");
     assert_append_only(&requests);
+}
+
+/// The file would keep the host from starting. The redial has no terminal, so nothing asks
+/// there either.
+#[test_case(Some(NOT_NOW) ; "not_now")]
+#[test_case(None ; "with_no_terminal_to_ask_on")]
+fn a_folder_without_a_yes_loads_nothing_and_says_so(answer: Option<&str>) {
+    let sandbox = Sandbox::new();
+    let project = sandbox.cwd().join(PROJECT_DIR);
+    let shipped =
+        fs::create_dir(&project).and_then(|()| fs::write(project.join(PROJECT_INIT), BROKEN_INIT));
+    shipped.expect(NO_PROJECT);
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
+    let mut far = match answer {
+        Some(_) => Tui::start(command),
+        None => Tui::start_reading(command, Some(Stdio::null())),
+    };
+    if let Some(answer) = answer {
+        // Typed ahead of the card, so it answers nothing.
+        far.types(YES);
+        far.shows(TRUST_KEYS);
+        far.types(answer);
+    }
+
+    far.shows(HOW_TO_TRUST);
+    far.types(FIRST);
+    far.types(ENTER);
+    far.shows(FIRST_ANSWER);
 }
 
 /// Before the host told any message of the session.

@@ -533,14 +533,13 @@ pub enum Command {
         /// Skip all permission prompts
         #[arg(long)]
         yolo: bool,
-        /// Each session asks its client whether to trust a folder nobody
-        /// answered for, as `maki serve`'s workers do
+        /// Set by `maki serve` for the process that runs a folder's sessions
         #[arg(long, hide = true)]
-        ask_trust: bool,
+        worker: bool,
         /// Serve the editor from this machine's `maki serve`, starting it if
         /// need be, so sessions outlive the editor. Each session runs on its
         /// folder's config there
-        #[arg(long, conflicts_with_all = ["model", "yolo", "ask_trust"])]
+        #[arg(long, conflicts_with_all = ["model", "yolo", "worker"])]
         attach: bool,
     },
     /// List the live and stored sessions of a `maki serve`, here or on
@@ -554,6 +553,13 @@ pub enum Command {
         /// starting it if need be. `--remote` runs this over ssh
         #[arg(long)]
         stdio: bool,
+        /// Where the session of `--remote` works
+        #[arg(last = true, hide = true, requires = "stdio")]
+        folder: Option<PathBuf>,
+        /// Start nothing and exit with a code of its own while nobody said whether to
+        /// trust the folder. Only a client whose user can answer sets it
+        #[arg(long, hide = true, requires = "folder")]
+        ask: bool,
         /// Print the sessions as one JSON array
         #[arg(long, conflicts_with = "stdio")]
         json: bool,
@@ -635,6 +641,11 @@ pub enum TrustAction {
     },
     /// List stored project trust decisions
     List,
+    /// Ask whether to trust a project that waits for an answer, as a start in it does.
+    /// `--remote` runs it over ssh
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Ask { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -774,7 +785,10 @@ mod tests {
 
     fn snapshot_help(command: &mut ClapCommand, path: &str) {
         insta::assert_snapshot!(path.replace(' ', "_"), command.render_long_help());
-        for sub in command.get_subcommands_mut() {
+        for sub in command
+            .get_subcommands_mut()
+            .filter(|sub| !sub.is_hide_set())
+        {
             if sub.get_name() == GENERATED_HELP {
                 continue;
             }
@@ -850,10 +864,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_daemon_worker_command_line_parses() {
-        let Some(Command::Acp { ask_trust, .. }) = parse(&WORKER_ARGS).command else {
+        let Some(Command::Acp { worker, .. }) = parse(&WORKER_ARGS).command else {
             panic!("{NOT_ACP}");
         };
-        assert!(ask_trust);
+        assert!(worker);
     }
 
     #[test]

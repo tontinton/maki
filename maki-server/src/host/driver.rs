@@ -53,8 +53,8 @@ use super::paths::Found;
 use super::rules::{Rules, Work};
 use super::shell::Shells;
 use super::{
-    HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
-    TrustGate, agent_mode, chat_options, cut_at, ended, internal, looked_up, mint, not_subscribed,
+    HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript,
+    agent_mode, chat_options, cut_at, ended, internal, looked_up, mint, not_subscribed,
     parse_thinking, rejected, runnable_mode, session_ref, unknown, unsupported, with_plan_file,
 };
 use crate::asks::{
@@ -68,7 +68,6 @@ use crate::runtime::{JoinKey, Posted, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
 use crate::services::quota::{Asked, Quotas};
-use crate::services::trust::FolderAnswer;
 #[cfg(any(test, feature = "testing"))]
 use crate::testing::sessions::Gate;
 
@@ -95,10 +94,6 @@ const BTW_NOT_RUNNING: &str = "no side question of the session runs under this i
 const BTW_CANCELLED: &str = "the side question was cancelled";
 const BTW_RUNNING: &str = "a side question of the session already runs under this id";
 const NEVER_CONNECTED: &str = "the session ended before it connected to its model";
-const BTW_HELD_FOR_TRUST: &str =
-    "the session calls no model until its folder's trust is settled in this process";
-const SHELL_HELD_FOR_TRUST: &str =
-    "the session runs no command until its folder's trust is settled in this process";
 /// How long a session that ends waits for its last write. A network disk or a
 /// busy one can take many seconds and still work. A process that ends hosts has
 /// to give them at least this.
@@ -117,7 +112,7 @@ pub(super) struct Opening {
     /// settles it.
     pub(super) configured: Option<SessionDefaults>,
     /// What the user has to hear about how the session opened.
-    pub(super) notice: Option<String>,
+    pub(super) notices: Vec<String>,
     pub(super) is_thinking_picked: bool,
     /// Read once at open, like the TUI does at launch.
     pub(super) commands: SessionCommands,
@@ -146,8 +141,6 @@ pub(super) struct Opening {
     pub(super) carried: Option<Carried>,
     /// Trust is fixed for the frame (decision 10), so this is too.
     pub(super) project_answers: ProjectAnswers,
-    /// Raised before the session takes any input.
-    pub(super) trust: Option<TrustGate>,
     pub(super) settings: HostSettings,
     /// Hears of asks nobody attends.
     pub(super) lua: Option<LuaHost>,
@@ -284,9 +277,9 @@ pub(super) struct Driver {
     pricing: Option<Pricing>,
     defaults: SessionDefaults,
     /// See [`Opening::configured`].
-    /// See [`Opening::notice`]. The first client with a user gets it, since no catch-up
-    /// tells of one.
-    notice: Option<String>,
+    /// See [`Opening::notices`]. The first client with a user gets them, since no
+    /// catch-up tells of one.
+    notices: Vec<String>,
     configured: Option<SessionDefaults>,
     is_thinking_picked: bool,
     /// The subscriptions of the frontend in this process, whose user
@@ -310,8 +303,6 @@ pub(super) struct Driver {
     usage_cwd: Option<Arc<ArcSwap<String>>>,
     project_answers: ProjectAnswers,
     router: AskRouter,
-    /// How the folder's trust ask ended, in this session or another.
-    trust_settled: Option<watch::Receiver<FolderAnswer>>,
     recorder: Recorder,
     writer: Option<Arc<StorageWriter>>,
     raised: UnboundedReceiver<RaisedQuestion>,
@@ -434,7 +425,7 @@ impl Driver {
             mode,
             defaults,
             configured,
-            notice,
+            notices,
             is_thinking_picked,
             commands,
             mcp,
@@ -450,7 +441,6 @@ impl Driver {
             context_cap,
             carried,
             project_answers,
-            trust,
             settings,
             lua,
             wakes,
@@ -552,7 +542,7 @@ impl Driver {
             defaults,
             plan: PlanText::new(configured.is_some()),
             configured,
-            notice,
+            notices,
             is_thinking_picked,
             frontend: Vec::new(),
             commands,
@@ -567,7 +557,6 @@ impl Driver {
             storage,
             usage_cwd,
             project_answers,
-            trust_settled: trust.as_ref().map(|gate| gate.settled.clone()),
             recorder,
             writer,
             raised,
@@ -590,11 +579,6 @@ impl Driver {
             end_reason: None,
             closers: Vec::new(),
         };
-        if let Some(TrustAsk { ask, apply }) = trust.and_then(|gate| gate.ask)
-            && let Some(admitted) = driver.admit(AskKind::Trust, Vec::new(), Waiter::Trust(apply))
-        {
-            driver.raise(ask, None, None, admitted);
-        }
         driver.recorder.opened(&driver.log.view);
         driver.log.opened();
         driver
@@ -678,11 +662,6 @@ impl Driver {
                     }
                 },
                 () = due(mailbox.as_ref()), if mailbox.is_some() => self.start_wake(),
-                () = answered_elsewhere(self.trust_settled.as_mut()), if self.router.awaits_trust() => {
-                    let withdrawn = self.router.withdraw_trust();
-                    self.publish_withdrawn(withdrawn);
-                    self.dispatch();
-                }
                 () = until(deadline) => self.on_deadline(),
                 () = self.projection.changed() => {
                     let projected = self.projection.sample();
@@ -1332,23 +1311,12 @@ impl Driver {
             .filter(|record| record.ended.is_none())
     }
 
-    /// While the folder's trust ask waits, and for good once its answer
-    /// moved the folder off the trust this process keeps (decision 10).
-    fn held_for_trust(&self) -> bool {
-        self.router.awaits_trust()
-            || self
-                .trust_settled
-                .as_ref()
-                .is_some_and(|settled| *settled.borrow() == FolderAnswer::Moved)
-    }
-
     /// Whether the agent may be handed work: it answered all it was handed, and
     /// every rewind, since only the cut tells which results of the user's commands
     /// a prompt behind it has to bring.
     fn is_idle(&self) -> bool {
         self.runtime().is_some_and(SessionRuntime::idle)
             && self.rewinds.is_empty()
-            && !self.held_for_trust()
             && self.dispatched.is_none()
             && !self.root_running()
     }
@@ -1684,8 +1652,10 @@ impl Driver {
         self.registration
             .subscribed(&self.session, &subscription.id);
         self.follow_attendance(&subscription.id);
-        if let Some(text) = self.notice.take_if(|_| has_user) {
-            self.log.publish(None, None, SessionEvent::Notice { text });
+        if has_user {
+            for text in mem::take(&mut self.notices) {
+                self.log.publish(None, None, SessionEvent::Notice { text });
+            }
         }
         subscription
     }
@@ -2359,10 +2329,6 @@ impl Driver {
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
-        // It calls the model on the folder's stack, as a run would.
-        if self.held_for_trust() {
-            return Err(rejected(RejectCode::InvalidValue, BTW_HELD_FOR_TRUST));
-        }
         // Taking the id over would leave the running one unstoppable.
         if self.btws.running.contains_key(&id) {
             return Err(rejected(RejectCode::InvalidValue, BTW_RUNNING));
@@ -2447,9 +2413,6 @@ impl Driver {
         }
         if self.input_ended || self.runtime().is_none() {
             return Err(ended(&self.session));
-        }
-        if self.held_for_trust() {
-            return Err(rejected(RejectCode::InvalidValue, SHELL_HELD_FOR_TRUST));
         }
         let cwd = self.cwd.clone();
         self.shells
@@ -2737,21 +2700,6 @@ fn attended(log: &EventLog, audience: &Audience) -> bool {
     log.clients()
         .iter()
         .any(|client| answers(&client.id, &client.subscriber, audience))
-}
-
-/// Resolves once a session of the folder got its answer. A closed channel
-/// never fires: the process that would answer is gone.
-async fn answered_elsewhere(settled: Option<&mut watch::Receiver<FolderAnswer>>) {
-    let Some(settled) = settled else {
-        return pending().await;
-    };
-    if settled
-        .wait_for(|answer| *answer != FolderAnswer::Awaited)
-        .await
-        .is_err()
-    {
-        pending::<()>().await;
-    }
 }
 
 /// Resolves once the servers' first connect pass published, never without

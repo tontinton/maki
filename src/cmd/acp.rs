@@ -8,17 +8,15 @@ use color_eyre::eyre::bail;
 use maki_acp::{AcpParams, RELAYED_ENV};
 use maki_agent::CancelToken;
 use maki_server::services::mcp::McpStartup;
-use maki_server::services::trust::AskTrust;
-use maki_server::{ENDED_LOG_BYTES, HostParams, HostSettings, LuaHost, StackFactory};
+use maki_server::{ENDED_LOG_BYTES, HostParams, HostSettings, LuaHost};
 
 use crate::bootstrap::{Bootstrap, Mode};
 use crate::cli::Cli;
 
-/// `ask_trust` is set by the daemon, which restarts the worker once an answer
-/// changed the folder's trust, and reads the trust it started with from its
-/// `HostInfo`. `attach` serves the client from this machine's `maki serve`
-/// instead, with no stack of its own.
-pub async fn run(cli: Cli, ask_trust: bool, attach: bool) -> Result<()> {
+/// `worker` is set by the daemon, which reads the trust the process started with from
+/// its `HostInfo` and restarts it once the store says otherwise. `attach` serves the
+/// client from this machine's `maki serve` instead, with no stack of its own.
+pub async fn run(cli: Cli, worker: bool, attach: bool) -> Result<()> {
     if attach {
         return attached(cli).await;
     }
@@ -37,21 +35,19 @@ pub async fn run(cli: Cli, ask_trust: bool, attach: bool) -> Result<()> {
     maki_ui::highlight_for_clients();
     let trusted = trust.project_config.is_trusted();
     // The session's own close stops it.
-    let factory = StackFactory {
-        ask_trust: ask_trust.then(|| AskTrust::new(trusted)),
-        ..stack.session_factory(&launch, McpStartup::Background, CancelToken::none())
-    };
+    let factory = stack.session_factory(&launch, McpStartup::Background, CancelToken::none());
     let host = HostParams {
         lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
         settings: HostSettings {
             unattended_asks: stack.config.unattended_asks,
             custom_commands: !launch.cli.no_commands,
+            tells_open_trust: true,
             // The daemon's clients dial again after a lost link. An editor on
             // this process's stdio cannot.
-            ended_log_bytes: if ask_trust { ENDED_LOG_BYTES } else { 0 },
+            ended_log_bytes: if worker { ENDED_LOG_BYTES } else { 0 },
             ..HostSettings::default()
         },
-        trusted: ask_trust.then_some(trusted),
+        trusted: worker.then_some(trusted),
         ..HostParams::new(Arc::new(factory), launch.storage.clone())
     };
     maki_acp::run(AcpParams {

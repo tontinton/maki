@@ -22,11 +22,11 @@ use futures::future::{BoxFuture, FutureExt, Shared, join_all};
 use maki_agent::session::StoredSession;
 use maki_config::project::{self, TrustMode};
 use maki_protocol::{
-    ApiError, AskAnswer, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck,
-    CommandKey, DropReason, EventStream, HostInfo, ListFilter, LiveState, McpServerConfig,
-    OpenSession, Policy, QueueItem, QueuedWork, RejectCode, Sequenced, SessionApi, SessionEvent,
-    SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
+    ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
+    DropReason, EventStream, HostInfo, ListFilter, LiveState, McpServerConfig, OpenSession, Policy,
+    QueueItem, QueuedWork, RejectCode, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber,
+    Subscription, SubscriptionId, feature,
 };
 use maki_server::{HostSettings, host_info};
 use maki_storage::StateDir;
@@ -528,9 +528,7 @@ impl Supervisor {
 
     /// Whether a run is in flight, or waits on an ask, in any worker, work a
     /// restart held has yet to reach the new worker, or a client may still
-    /// come back for the end of a session. A trust ask comes before any run,
-    /// so it leaves its session idle and a drain never waits for someone to
-    /// answer it.
+    /// come back for the end of a session.
     pub async fn busy(&self) -> bool {
         if self.inner.has_held_work() {
             return true;
@@ -670,7 +668,7 @@ impl Inner {
     }
 
     /// Lets `worker` go if the store's trust differs from the one it chose,
-    /// which a `maki trust` change or an answer to a trust ask may cause.
+    /// which `maki trust` may have changed.
     /// Returns whether it did.
     async fn retire_if_trust_moved(self: &Arc<Self>, worker: &Arc<Worker>) -> bool {
         let moved = trusted(&self.storage, &worker.folder).await != worker.trusted;
@@ -1174,8 +1172,7 @@ impl Inner {
             mcp_servers: mcp_servers.clone(),
         };
         match settings::open(&worker, &config, resume).await {
-            // It ran nothing, so it was never stored, like one that waited
-            // on its trust ask: it starts again under its id.
+            // It ran nothing, so it was never stored: it starts again under its id.
             Err(ApiError::NotFound { .. }) => {
                 let again = |config| OpenSession::New {
                     id: Some(id.clone()),
@@ -1340,8 +1337,8 @@ async fn start(inner: Weak<Inner>, id: WorkerId, folder: PathBuf) -> Result<Arc<
         lock(&inner.state).skewed.insert(folder, refused.clone());
         return Err(refused);
     }
-    // What the worker chose, not what the store says now: an answer given
-    // while it started must still restart it.
+    // What the worker chose, not what the store says now: a `maki trust` while it
+    // started must still restart it.
     let trusted = info.trusted.unwrap_or_default();
     let worker = Arc::new(Worker {
         id,
@@ -1806,10 +1803,8 @@ impl SessionApi for Supervisor {
         Ok(summaries)
     }
 
-    /// A trust answer that changed the folder's trust restarts the worker
-    /// once acked (decision 10). A worker being let go takes no command, as
-    /// its queue is taken for the next one, and the restart waits for the
-    /// commands already on their way.
+    /// A worker being let go takes no command, as its queue is taken for the
+    /// next one, and the restart waits for the commands already on their way.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -1824,35 +1819,21 @@ impl SessionApi for Supervisor {
         if starts_work && self.inner.retire_if_trust_moved(&worker).await {
             return Err(restarting(&worker));
         }
-        let answers_trust = matches!(
-            &cmd,
-            Command::Answer {
-                answer: AskAnswer::Trust { .. },
-                ..
-            }
-        );
         let change = match &cmd {
             Command::Config { change } => Some(change.clone()),
             _ => None,
         };
-        // Let go before the restart it may start, which waits for it.
-        let acked = {
-            let sending = worker.sends.read().await;
-            if worker.is_retiring() {
-                return Err(restarting(&worker));
-            }
-            // An ack that may never come would hold up every restart. It queues
-            // nothing and sets nothing a restart has to take along.
-            let _sending = (!acks_late(&cmd)).then_some(sending);
-            let acked = worker.host.send(sub, key, cmd).await;
-            // Before a restart can read it.
-            if let Some(change) = change.filter(|_| acked.is_ok()) {
-                self.inner.note(&session, change);
-            }
-            acked
-        };
-        if answers_trust && acked.is_ok() {
-            self.inner.retire_if_trust_moved(&worker).await;
+        let sending = worker.sends.read().await;
+        if worker.is_retiring() {
+            return Err(restarting(&worker));
+        }
+        // An ack that may never come would hold up every restart. It queues
+        // nothing and sets nothing a restart has to take along.
+        let _sending = (!acks_late(&cmd)).then_some(sending);
+        let acked = worker.host.send(sub, key, cmd).await;
+        // Before a restart can read it.
+        if let Some(change) = change.filter(|_| acked.is_ok()) {
+            self.inner.note(&session, change);
         }
         acked
     }

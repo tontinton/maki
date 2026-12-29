@@ -19,7 +19,7 @@ mod view;
 
 pub use ask::{
     Ask, AskAnswer, AskKinds, AskResolver, FileContext, PermissionAnswer, PermissionAsk,
-    ProjectAnswers, Question, QuestionOption, TrustAnswer,
+    ProjectAnswers, Question, QuestionOption,
 };
 pub use command::{
     CancelTarget, Command, ConfigChange, Cursor, CursorSide, DraftWriters, Image, ImageMediaType,
@@ -93,7 +93,6 @@ mod tests {
     const THINKING: &str = "high";
     const PATH: &str = "/work/src/main.rs";
     const CWD: &str = "/work";
-    const GATED_FILE: &str = "init.lua";
     const IMAGE_DATA: &str = "iVBORw0KGgo=";
     const CLIENT_NAME: &str = "maki";
     const CLIENT_VERSION: &str = "0.8.0";
@@ -418,7 +417,6 @@ mod tests {
             permission: true,
             question: true,
             auth: false,
-            trust: true,
             plugin: false,
         }
     }
@@ -805,7 +803,6 @@ mod tests {
                 Ask::Permission(Box::new(permission_ask())),
                 Ask::Question { questions: vec![question()], tool_call: Some(call()) },
                 Ask::Auth { provider: MODEL.into(), url: PATH.into(), code: Some(TEXT.into()) },
-                Ask::Trust { path: CWD.into(), present: vec![GATED_FILE.into()], added: Vec::new() },
                 Ask::Plugin { plugin: PLUGIN.into(), payload: json!({ "text": TEXT }) },
             ],
             ProjectAnswers as "project_answers" => [
@@ -817,7 +814,6 @@ mod tests {
                 AskAnswer::Permission { answer: PermissionAnswer::AllowOnce },
                 AskAnswer::Question { answers: vec![vec![TEXT.into()]] },
                 AskAnswer::Auth { code: Some(TEXT.into()) },
-                AskAnswer::Trust { answer: TrustAnswer::NotNow },
                 AskAnswer::Plugin { value: json!(TEXT) },
                 AskAnswer::Dismissed,
             ],
@@ -831,7 +827,6 @@ mod tests {
                 PermissionAnswer::DenyAlwaysProject,
                 PermissionAnswer::DenyAlwaysGlobal,
             ],
-            TrustAnswer as "trust_answer" => [TrustAnswer::Trust, TrustAnswer::NotNow, TrustAnswer::Never],
             AskResolver as "ask_resolver" => [AskResolver::Answered, AskResolver::Timeout, AskResolver::Withdrawn],
             LineLayout as "line_layout" => [
                 LineLayout::Markdown { lines: 3, max_width: Some(80) },
@@ -933,7 +928,7 @@ mod tests {
                 SessionEvent::ToolMovable { call: call(), movable: true },
                 SessionEvent::Ask {
                     id: ask_id(),
-                    ask: Ask::Trust { path: CWD.into(), present: vec![GATED_FILE.into()], added: Vec::new() },
+                    ask: Ask::Plugin { plugin: PLUGIN.into(), payload: json!({ "text": TEXT }) },
                 },
                 SessionEvent::AskResolved { id: ask_id(), resolver: AskResolver::Timeout },
                 SessionEvent::Retry { attempt: 1, delay_ms: 500, message: TEXT.into() },

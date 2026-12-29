@@ -60,8 +60,11 @@ Authentication, providers, and permissions come from your normal Maki config, so
 
 The editor picks each session's working directory, and that folder's own
 [trust](/docs/folder-trust/) decides whether its `.maki` config loads. ACP never
-asks, so trust a project with `maki trust add` in it, match it with a
-`trust.paths` pattern, or start the server with `maki --trust acp`.
+asks. If nobody decided yet, the session runs without that config and the chat
+names the files that were left out. To load them, run `maki trust add` in the
+project, match it with a `trust.paths` pattern, or start the server with
+`maki --trust acp`. A plain `maki acp` reads the decision when the editor starts
+it again.
 
 ## Sessions
 

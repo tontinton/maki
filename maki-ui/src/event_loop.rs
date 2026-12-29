@@ -392,9 +392,7 @@ fn select_notification(
 /// menu passes as a question and the package review as a permission.
 fn blocked_kind(attention: &Attention) -> BlockedKind {
     match attention {
-        Attention::Permission { .. } | Attention::PackReview | Attention::Trust => {
-            BlockedKind::Permission
-        }
+        Attention::Permission { .. } | Attention::PackReview => BlockedKind::Permission,
         Attention::Question | Attention::PlanReady => BlockedKind::Question,
         Attention::Authentication => BlockedKind::Auth,
     }

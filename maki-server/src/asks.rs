@@ -89,14 +89,10 @@ pub(crate) fn question_tool(raise: UnboundedSender<RaisedQuestion>) -> LocalTool
     })
 }
 
-/// Records the answer to a session's trust ask, a dismissal included.
-pub(crate) type TrustApply = Box<dyn FnOnce(AskAnswer) + Send>;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum AskKind {
     Permission,
     Question,
-    Trust,
 }
 
 impl AskKind {
@@ -104,7 +100,6 @@ impl AskKind {
         match self {
             Self::Permission => kinds.permission,
             Self::Question => kinds.question,
-            Self::Trust => kinds.trust,
         }
     }
 }
@@ -163,8 +158,6 @@ pub(crate) enum Waiter {
         reply: oneshot::Sender<AskAnswer>,
         scope: Option<Arc<CallScope>>,
     },
-    /// The session's folder waits on whether to trust it (decision 10).
-    Trust(TrustApply),
 }
 
 impl Waiter {
@@ -175,7 +168,6 @@ impl Waiter {
             Self::Question { .. } => {
                 matches!(answer, AskAnswer::Question { .. } | AskAnswer::Dismissed)
             }
-            Self::Trust(_) => matches!(answer, AskAnswer::Trust { .. } | AskAnswer::Dismissed),
         }
     }
 
@@ -188,7 +180,6 @@ impl Waiter {
             Self::Question { reply, .. } => {
                 let _ = reply.send(answer);
             }
-            Self::Trust(apply) => apply(answer),
         }
     }
 
@@ -201,7 +192,6 @@ impl Waiter {
             Self::Question { reply, .. } => {
                 let _ = reply.send(AskAnswer::Dismissed);
             }
-            Self::Trust(apply) => apply(AskAnswer::Dismissed),
         }
     }
 
@@ -209,7 +199,6 @@ impl Waiter {
         match self {
             Self::Permission { answers, .. } => answers.is_closed(),
             Self::Question { reply, .. } => reply.is_closed(),
-            Self::Trust(_) => false,
         }
     }
 
@@ -243,10 +232,9 @@ struct Pending {
 impl Pending {
     /// Whether the end of the run open in the session of `origin` ends its
     /// wait. A call that did not move ends within its run, so such an ask is
-    /// always that run's. A trust ask is the folder's, not a run's.
+    /// always that run's.
     fn ends_with_run(&self, origin: Option<&Origin>) -> bool {
-        self.audience.kind != AskKind::Trust
-            && self.waiter.moved_call().is_none()
+        self.waiter.moved_call().is_none()
             && self.origin.as_ref().map(|origin| &origin.child)
                 == origin.map(|origin| &origin.child)
     }
@@ -458,22 +446,6 @@ impl AskRouter {
         self.take(|pending| allowed(&pending.audience), &allow)
     }
 
-    /// The folder's trust ask waits, which holds every run of the session
-    /// until it is answered (decision 10).
-    pub(crate) fn awaits_trust(&self) -> bool {
-        self.pending
-            .iter()
-            .any(|pending| pending.audience.kind == AskKind::Trust)
-    }
-
-    /// The trust asks, once another session of the folder got its answer.
-    pub(crate) fn withdraw_trust(&mut self) -> Vec<(AskId, Option<Origin>)> {
-        self.take(
-            |pending| pending.audience.kind == AskKind::Trust,
-            &AskAnswer::Dismissed,
-        )
-    }
-
     /// A run's end stops the waits of its session, but none of a call that
     /// moved to the background: that work goes on, whoever's run ends.
     pub(crate) fn withdraw_thread(
@@ -621,7 +593,7 @@ pub(crate) mod tests {
     use futures::future::join;
     use maki_agent::tools::test_support::stub_ctx_with;
     use maki_agent::{AgentMode, CancelToken, EventSender, TaskHome};
-    use maki_protocol::{ClientInfo, ClientKind, SessionId, TrustAnswer};
+    use maki_protocol::{ClientInfo, ClientKind, SessionId};
     use maki_storage::id::MakiId;
     use serde_json::json;
     use tempfile::TempDir;
@@ -649,7 +621,6 @@ pub(crate) mod tests {
     const DENY_AFTER: Duration = Duration::from_secs(600);
     const RUN_ID: u64 = 7;
     const WRONG_RUN: &str = "a question names the run its call started in";
-    const HOLDS_RUNS: &str = "only a waiting trust ask holds the session's runs";
 
     fn interactive() -> AskKinds {
         AskKinds {
@@ -816,59 +787,6 @@ pub(crate) mod tests {
             router
                 .answer(&AskId(ASK.into()), AskAnswer::Dismissed)
                 .is_ok()
-        );
-    }
-
-    /// The folder's ask outlives every run, and takes only a trust answer or
-    /// a dismissal, which it records once.
-    #[test_case(AskAnswer::Trust { answer: TrustAnswer::Trust }, true ; "trust")]
-    #[test_case(AskAnswer::Dismissed, true ; "dismissed")]
-    #[test_case(AskAnswer::Permission { answer: PermissionAnswer::AllowOnce }, false ; "another_kind_is_refused")]
-    fn a_trust_ask_waits_out_runs_for_its_answer(answer: AskAnswer, taken: bool) {
-        let (root, _root_rx) = unbounded_channel();
-        let (recorded_tx, mut recorded) = unbounded_channel();
-        let mut router = router(root);
-        park_trust(&mut router, recorded_tx);
-
-        assert!(router.withdraw_thread(None).is_empty());
-        let result = router.answer(&AskId(ASK.into()), answer.clone());
-
-        assert_eq!(result.is_ok(), taken);
-        assert_eq!(recorded.try_recv().ok(), taken.then_some(answer));
-        assert_eq!(router.awaits_trust(), !taken, "{HOLDS_RUNS}");
-    }
-
-    /// Another session's answer withdraws the ask as dismissed, which
-    /// records nothing, and lets runs go.
-    #[test]
-    fn a_withdrawn_trust_ask_is_dismissed() {
-        let (root, _root_rx) = unbounded_channel();
-        let (recorded_tx, mut recorded) = unbounded_channel();
-        let mut router = router(root);
-        park_trust(&mut router, recorded_tx);
-
-        let withdrawn = router.withdraw_trust();
-
-        assert_eq!(withdrawn.len(), 1);
-        assert_eq!(recorded.try_recv().ok(), Some(AskAnswer::Dismissed));
-        assert!(!router.awaits_trust(), "{HOLDS_RUNS}");
-    }
-
-    fn park_trust(router: &mut AskRouter, recorded: UnboundedSender<AskAnswer>) {
-        let apply = move |answer: AskAnswer| {
-            let _ = recorded.send(answer);
-        };
-        let audience = Audience {
-            kind: AskKind::Trust,
-            given_by: Vec::new(),
-        };
-        router.park(
-            AskId(ASK.into()),
-            None,
-            None,
-            audience,
-            Waiter::Trust(Box::new(apply)),
-            true,
         );
     }
 

@@ -307,12 +307,9 @@ fn request(
     resume: Option<ResumePoint>,
     rebind: Option<SubscriptionId>,
 ) -> SubscribeRequest {
-    let mut subscriber = tui_subscriber();
-    // The binary asks for a session of this process, before there is a tab.
-    subscriber.asks.trust = true;
     SubscribeRequest {
         session: session.clone(),
-        subscriber,
+        subscriber: tui_subscriber(),
         resume,
         rebind,
     }
@@ -621,7 +618,6 @@ mod tests {
         ConfigChange, ContextFill, Cursor, CursorSide, MessageId, Mode, ModelInfo, OpenSession,
         PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption, SessionConfig,
         SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
-        TrustAnswer,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -670,8 +666,6 @@ mod tests {
     const HOSTS_IMAGE: &str = "/srv/project/no-such-file-here/shot.png";
     const LINE: &str = "yes, and then";
     const TYPED: &str = "neither";
-    const FILES: [&str; 1] = ["init.lua"];
-    const TRUST_HINT: &str = "t/y";
     const QUESTION: &str = "Which color?";
     const OPTIONS: [&str; 2] = ["Red", "Blue"];
     const NO_COMMANDS: &str = "the bundled plugins load";
@@ -1695,14 +1689,6 @@ mod tests {
         assert!(matches!(&actions[..], [Action::SendMessage(_)]));
     }
 
-    fn trust() -> Ask {
-        Ask::Trust {
-            path: CWD.into(),
-            present: FILES.map(str::to_owned).into(),
-            added: Vec::new(),
-        }
-    }
-
     fn question() -> Ask {
         let options = OPTIONS.map(|label| QuestionOption {
             label: label.into(),
@@ -1721,43 +1707,6 @@ mod tests {
 
     fn ask() -> AskId {
         AskId(ASK.into())
-    }
-
-    /// One `y` loads the project's code, so the end of a sentence must not say it.
-    #[test]
-    fn keys_typed_before_the_trust_form_never_answer_it() {
-        let mut there = There::open(view_with(config()));
-        type_text(&mut there.app, "s");
-        there.app.host_form(ask(), trust());
-        assert!(type_text(&mut there.app, "y").is_empty());
-        assert!(there.screen().contains(FILES[0]));
-        assert!(!there.screen().contains(TRUST_HINT));
-        // Seen, but the user is still in the middle of it.
-        for typed in ["y", "t"] {
-            assert!(type_text(&mut there.app, typed).is_empty());
-        }
-        assert_eq!(there.app.input_box.buffer.value(), "syyt");
-
-        there.app.wait_out_the_quiet();
-        let screen = there.screen();
-        assert!(screen.contains(TRUST_HINT), "{screen}");
-        assert!(screen.contains(&format!("from {HOST}:{CWD}")), "{screen}");
-        let answer = AskAnswer::Trust {
-            answer: TrustAnswer::Trust,
-        };
-        let actions = type_text(&mut there.app, "y");
-        let [
-            Action::AnswerForm {
-                ask: of,
-                answer: given,
-            },
-        ] = &actions[..]
-        else {
-            panic!("a yes to a question on screen counts");
-        };
-        assert_eq!((of, given), (&ask(), &answer));
-        assert!(!there.app.awaiting_input());
-        assert!(!there.screen().contains(FILES[0]));
     }
 
     /// Put aside, a question leaves the keys to the chat and still waits.
