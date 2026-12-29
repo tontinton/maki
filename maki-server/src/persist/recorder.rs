@@ -408,6 +408,9 @@ struct Record {
     starting: Option<Started>,
     /// What a run that got going since the last checkpoint runs on.
     ran: Option<Started>,
+    /// The file follows the plan file of the fold. In a headless session that was only
+    /// opened, the one plan mode names waits for a run, as the mode does.
+    takes_plan: bool,
     /// A headless session no model answered yet, which gets no file.
     unborn: bool,
     /// The calls and subagents a rewind cut. What still runs of them says
@@ -564,6 +567,7 @@ impl Recorder {
             is_wish_outdated: false,
             starting: None,
             ran: None,
+            takes_plan: !is_on_disk,
             unborn,
             cut: HashSet::new(),
             outlived: Vec::new(),
@@ -736,6 +740,11 @@ impl Recorder {
     /// with it.
     pub fn pick_thinking(&self, is_picked: bool) {
         self.with(|record| record.is_thinking_picked = is_picked);
+    }
+
+    /// A client set the plan file. That is no mode, so it waits for no run.
+    pub fn plan_set(&self) {
+        self.with(|record| record.takes_plan = true);
     }
 
     /// The next checkpoint stores what the user asked for, whatever his model runs.
@@ -1071,6 +1080,7 @@ impl Record {
     }
 
     fn got_going(&mut self) {
+        self.takes_plan = true;
         if let Some(started) = self.starting.take() {
             self.ran = Some(started);
         }
@@ -1218,7 +1228,9 @@ impl Record {
                 })
             }
             Keep::Headless => {
-                store_plan(&mut meta, told.plan_file.as_ref());
+                if self.takes_plan {
+                    store_plan(&mut meta, told.plan_file.as_ref());
+                }
                 self.ran.take()
             }
         };
@@ -1414,10 +1426,6 @@ impl Record {
             return;
         }
         let is_meta = self.sent.content_revision == Some(self.session.content_revision());
-        // Nothing ran yet, so opening a session does not touch its file.
-        if is_meta && self.keep == Keep::Headless && self.sent.at.is_none() {
-            return;
-        }
         let now = Instant::now();
         let due = self.sent.at.map(|at| at + self.keep.gap(is_meta));
         if paced && due.is_some_and(|due| due > now) {
@@ -1652,6 +1660,7 @@ mod tests {
     const OBSERVATION: &str = "build failed";
     const TITLE: &str = "a title the user set";
     const PLAN: &str = "/plans/plan.md";
+    const OTHER_PLAN: &str = "/plans/other.md";
     const DRAFT: &str = "half a thought";
     const LAST_DRAFT: &str = "half a thought more";
     const PICTURED: &str = "an image alone";
@@ -3386,6 +3395,24 @@ mod tests {
         rig.recorder.checkpoint(&rig.view, false);
         let meta = rig.stored().await.meta;
         assert_eq!((meta.plan_path, meta.plan_written), (None, false));
+    }
+
+    /// Nobody has to prompt for that. What plan mode names before any run is a setting,
+    /// see [`a_session_nothing_happened_in_keeps_its_file`].
+    #[test_case(None ; "taken_back")]
+    #[test_case(Some(OTHER_PLAN) ; "another")]
+    #[tokio::test(start_paused = true)]
+    async fn a_headless_host_stores_a_plan_file_set_before_any_run(set: Option<&str>) {
+        let mut rig = reopened(Keep::Headless, stored_as_a_tab());
+        rig.publish(SessionEvent::PlanFile {
+            path: set.map(Into::into),
+            shown: false,
+            content: None,
+        });
+        rig.recorder.plan_set();
+        rig.recorder.checkpoint(&rig.view, false);
+        let meta = rig.stored().await.meta;
+        assert_eq!((meta.plan_path.as_deref(), meta.plan_written), (set, false));
     }
 
     /// The mode says it alone, and a build keeps the plan it was given.

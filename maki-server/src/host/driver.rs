@@ -2207,6 +2207,8 @@ impl Driver {
         {
             return Err(rejected(RejectCode::InvalidValue, PLAN_MODE_LEADS));
         }
+        self.takes_changes()?;
+        self.recorder.plan_set();
         let shown = shown && path.is_some();
         let content = path.as_deref().and_then(|path| self.told_plan(path));
         let told = SessionEvent::PlanFile {

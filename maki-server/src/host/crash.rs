@@ -14,7 +14,9 @@
 //!   adds up to its bill.
 //! - Every output, subagent transcript and title is what the host told.
 //! - The title, the folder and the plan file a client set are ones the session had
-//!   at one time, no older than the last flush, and in a tab so is its draft.
+//!   at one time, no older than the last flush, and in a tab so is its draft. In a
+//!   headless session that was only opened, a plan file that plan mode names is a
+//!   setting like the mode, and is stored with the next run.
 //! - None of that is missing that was flushed, unless a compaction or a rewind
 //!   since then left nothing that reaches it: no call of the transcript, no work
 //!   still going on, and for a rewind no task beside the chat. A nested task is
@@ -356,18 +358,20 @@ impl Settings {
     }
 
     /// These as `view` changed them, as far as a session of `keep` stores that.
-    fn told(self, keep: Keep, view: &SessionView) -> Self {
+    fn told(self, keep: Keep, view: &SessionView, takes_plan: bool) -> Self {
         let title = view.title.clone().filter(|title| is_set_title(title));
         let cwd = view.cwd.as_ref();
         let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
-        let plan = view.plan_file.as_ref();
-        let settings = Self {
+        let mut settings = Self {
             title: title.or(self.title),
             cwd: cwd.unwrap_or(self.cwd),
-            plan: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
-            shown: plan.is_some_and(|plan| plan.shown),
             ..self
         };
+        if takes_plan {
+            let plan = view.plan_file.as_ref();
+            settings.plan = plan.map(|plan| plan.path.to_string_lossy().into_owned());
+            settings.shown = plan.is_some_and(|plan| plan.shown);
+        }
         if keep == Keep::Headless {
             return settings;
         }
@@ -391,6 +395,9 @@ struct Past {
     opened: usize,
     spent: Vec<Spent>,
     settings: Vec<Settings>,
+    /// Something ran since the open or a client set the plan file, or it is a tab.
+    /// Until then a plan file that plan mode names is not the file's.
+    takes_plan: bool,
     /// What each call answered, as first told. A moved one keeps its receipt.
     outputs: HashMap<String, String>,
     /// Whose outputs were told since the open, oldest first. Not of a call a
@@ -708,6 +715,7 @@ impl World {
         world.past.transcripts.push(Vec::new());
         world.past.spent.push(Spent::new());
         world.past.settings.push(settings);
+        world.past.takes_plan = true;
         world.look();
         world
     }
@@ -779,15 +787,20 @@ impl World {
             _ => {}
         }
         self.view.apply(told);
-        let settings = self.past.settings.last().unwrap();
-        let told_now = settings.clone().told(self.keep, &self.view);
-        if *settings != told_now {
-            self.past.settings.push(told_now);
-        }
         let changes = matches!(
             told.event,
             SessionEvent::HistoryReset { .. } | SessionEvent::MessageCommitted(_)
         );
+        let rewound = matches!(&told.event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
+        self.past.takes_plan |=
+            root && changes && !rewound || matches!(told.event, SessionEvent::PlanFile { .. });
+        let settings = self.past.settings.last().unwrap();
+        let told_now = settings
+            .clone()
+            .told(self.keep, &self.view, self.past.takes_plan);
+        if *settings != told_now {
+            self.past.settings.push(told_now);
+        }
         if root && changes {
             let transcript = self.view.root.transcript.iter();
             let transcript: Vec<Message> = transcript
@@ -795,7 +808,6 @@ impl World {
                 .collect();
             self.past.transcripts.push(transcript);
         }
-        let rewound = matches!(&told.event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
         if root
             && changes
             && !rewound
@@ -1705,6 +1717,8 @@ impl World {
                 Vec::new()
             }
         };
+        let takes_plan = self.keep == Keep::Tab || loaded.is_none();
+        self.past.takes_plan = takes_plan;
         self.past.outputs = past.outputs;
         let mut tasks: HashMap<String, Told> = HashMap::new();
         if let Some(loaded) = &loaded {
@@ -1731,6 +1745,7 @@ impl World {
         self.wrong = self.wrong.take().or(self.check_rows().err());
         // Nothing of the restore is written before something happens.
         self.past.opened = self.past.transcripts.len() - 1;
+        self.past.takes_plan = takes_plan;
         self.past.answered.clear();
         self.past.forgotten.clear();
         self.past.unreached.clear();
@@ -1992,6 +2007,10 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
 #[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
 #[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), Reload, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
+#[test_case(Keep::Headless, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
+#[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Reload] ; "plan_mode_after_a_restart_and_a_reload")]
+#[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), PlanFile(0), Restart, PlanFile(2)] ; "a_plan_taken_back_after_a_restart")]
 fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
     for tail in SOME_TAILS {
         for wakes in [false, true] {

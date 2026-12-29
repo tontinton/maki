@@ -1685,9 +1685,11 @@ a tab.
   the list on a push while a reader holds the published one, and the recorder does. Messages
   behind an `Arc` each would end that.
 - **`Keep::Headless`** is every session but those of a TUI's tabs. It gets its file with the first
-  answer of a model. Its queue, draft, rules, yolo and plan stay as they were loaded, since a
+  answer of a model. Its queue, draft, rules and yolo stay as they were loaded, since a
   host that never loaded them would wipe them. Its mode, thinking and model are those the last
-  run that got going ran under. A title a client sets is stored.
+  run that got going ran under. A title and a plan file a client sets are stored. A plan file
+  that plan mode names goes with the mode until something ran, so a switch alone leaves the
+  file and the plan it has.
 - **`Keep::Tab`** is written from the first message on, with all a tab keeps: its queue, draft,
   plan file, rules and yolo, the title and the folder. It goes out 16 ms after the last write at
   the earliest, or 1 s when only the session's meta moved. A prompt a run took counts as queued
