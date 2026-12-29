@@ -191,7 +191,7 @@ Use for chained/dependent tool calls and filtering/processing results, e.g. filt
 - All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.
 - Tool results are complete. Only what you print/return is capped.
 - Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
-- Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
+- Available libs: re, asyncio, sys, os, json, pathlib, base64, collections, csv, dataclasses, datetime, decimal, functools, hashlib, itertools, math, random, statistics, time, tomllib. No other imports, no network access. `open()` works on text files, without `errors=`, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
 - Fresh sandbox each run: no state persists between executions.
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
@@ -203,14 +203,12 @@ local schema = {
   required = { "code" },
   additionalProperties = false,
   properties = {
-    code = {
+    {
+      name = "code",
       type = "string",
       description = "Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`.",
     },
-    timeout = {
-      type = "integer",
-      description = "Script execution timeout in seconds (default 30)",
-    },
+    { name = "timeout", type = "integer", description = "Script execution timeout in seconds (default 30)" },
   },
 }
 

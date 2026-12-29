@@ -97,7 +97,8 @@ Rules:
 local schema = {
   type = "object",
   properties = {
-    tool_calls = {
+    {
+      name = "tool_calls",
       type = "array",
       description = "Array of tool calls to execute in parallel",
       required = true,

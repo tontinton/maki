@@ -1,6 +1,5 @@
 #![allow(clippy::disallowed_methods)]
 
-#[cfg(unix)]
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -48,6 +47,11 @@ const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end 
 const GREP_COUNT_TOTAL: &str = "2 matching lines in 1 file";
 const GREP_COUNT_FILE: &str = "a.rs: 2";
 const GREP_COUNT_EXCLUDED_TOTAL: &str = "1 matching line in 1 file";
+const GREP_COUNT_CUT_TOTAL: &str = "3 matching lines in 3 files";
+const GREP_COUNT_NOTE_TWO_LEFT: &str = "[limit of 1 reached, 2 more files not shown]";
+const GREP_COUNT_IN_CWD: &str = "1 matching line in 1 file\nCargo.toml: 1";
+const GREP_DEFAULT_LIMIT: usize = 100;
+const GREP_COUNT_NOTE_DEFAULT_LIMIT: &str = "[limit of 100 reached, 1 more file not shown]";
 const GREP_FILES: &[&str] = &["a.rs", "b.toml", "c.md"];
 const MODEL_BYTES: usize = 1024;
 const MODEL_LINES: usize = 8;
@@ -328,6 +332,52 @@ fn grep_count_returns_counts_without_the_matching_lines() {
     assert_eq!(total, GREP_COUNT_TOTAL);
     assert!(files.ends_with(GREP_COUNT_FILE), "{model_output}");
     assert!(!model_output.contains("needle"), "{model_output}");
+}
+
+#[test]
+fn grep_count_shortens_paths_under_the_cwd() {
+    let (_registry, _host, ctx) = setup();
+    let path = env::current_dir().unwrap().join("Cargo.toml");
+    let input = json!({ "pattern": r"^\[package\]", "path": path, "count": true });
+    assert_eq!(run(&ctx, "grep", input).unwrap(), GREP_COUNT_IN_CWD);
+}
+
+#[test]
+fn grep_count_limit_cuts_the_files_but_not_the_total() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    for name in GREP_FILES {
+        fs::write(dir.path().join(name), "needle\n").unwrap();
+    }
+    let input = json!({ "pattern": "needle", "path": dir.path(), "count": true, "limit": 1 });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    let lines: Vec<_> = model_output.lines().collect();
+    let [total, _file, "", note] = lines[..] else {
+        panic!("{model_output}");
+    };
+    assert_eq!(total, GREP_COUNT_CUT_TOTAL);
+    assert_eq!(note, GREP_COUNT_NOTE_TWO_LEFT);
+}
+
+#[test]
+fn grep_count_default_limit_spares_scripts() {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let files = GREP_DEFAULT_LIMIT + 1;
+    for i in 0..files {
+        fs::write(dir.path().join(format!("{i}.txt")), "needle\n").unwrap();
+    }
+    let input = json!({ "pattern": "needle", "path": dir.path(), "count": true });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    assert!(
+        model_output.ends_with(GREP_COUNT_NOTE_DEFAULT_LIMIT),
+        "{model_output}"
+    );
+    let code = format!(
+        "text = await grep(pattern='needle', path={:?}, count=True)\nprint(len(text.splitlines()) - 1)",
+        dir.path().to_str().unwrap()
+    );
+    assert_eq!(python(&ctx, &code).unwrap().trim(), files.to_string());
 }
 
 #[test]

@@ -31,6 +31,7 @@ const TOOLS_MODULE_HINT_SUBSTR: &str = "There is no `tools` module";
 const ASYNCIO_HINT_SUBSTR: &str = "asyncio here has only";
 const MISSING_MODULE_HINT_SUBSTR: &str = "only part of the stdlib";
 const METHOD_VALUE_HINT_SUBSTR: &str = "not passed as a value";
+const LIBS_LINE_START: &str = "- Available libs: ";
 const PATHLIB_NAME: &str = "leaf.txt";
 const TASK_PREFIX: &str = "task:";
 const WORKFLOW_NOTE_SUBSTR: &str = "Workflow mode: orchestrate subagents";
@@ -300,6 +301,19 @@ fn interpreter_calls_advertised_tool_end_to_end() {
 
 /// The list form covers a model that forgets the `*`. It must run rather than
 /// cost a TypeError round-trip.
+#[test]
+fn advertised_libs_import() {
+    let (reg, _host) = setup();
+    let desc = describe(&reg, &ToolFilter::All, ToolAudience::MAIN, false);
+    let (libs, _) = desc
+        .lines()
+        .find_map(|l| l.strip_prefix(LIBS_LINE_START))
+        .and_then(|l| l.split_once('.'))
+        .unwrap_or_else(|| panic!("no libs line in: {desc}"));
+    let ctx = shaped_ctx(&reg, |_| {});
+    exec_code(&reg, &ctx, &format!("import {libs}")).expect("advertised libs must import");
+}
+
 #[test_case::test_case("gather(interp_echo(msg='hi'), interp_fail())" ; "varargs")]
 #[test_case::test_case("gather([interp_echo(msg='hi'), interp_fail()])" ; "single_list")]
 fn gather_keeps_sibling_results_when_one_call_fails(call: &str) {
