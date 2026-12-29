@@ -58,6 +58,9 @@ const UNKNOWN_MODE: &str = "unknown mode";
 const UNKNOWN_CONFIG: &str = "unknown config option";
 const MODEL_NOT_VALUE_ID: &str = "model must be a value id";
 const SHUTTING_DOWN: &str = "the agent is shutting down";
+/// Read by the user, whose editor shows nothing else of it.
+const SESSION_LOST: &str = "Maki lost its connection to this session before the answer was complete. \
+    Open the thread again to see how far it got and to go on. If that fails, restart the agent.";
 const NO_ROUTER: &str = "the client connection built no router";
 const SESSION_NEW: &str = AGENT_METHOD_NAMES.session_new;
 const SESSION_LOAD: &str = AGENT_METHOD_NAMES.session_load;
@@ -100,6 +103,33 @@ impl Session {
         join_all(self.pumps).await;
         if let Some(prompt) = lock(&self.prompt).take() {
             prompt.responder.respond(pump::cancelled());
+        }
+    }
+
+    /// For a pump whose stream ended. The next request for its session gets
+    /// `session not found`, on which an editor loads it again. A load makes
+    /// each pump an offer of its own, so one it replaced takes nothing away.
+    pub(crate) fn leave(sessions: &Sessions, sid: &SessionId, offer: &SharedOffer) {
+        let held = {
+            let mut sessions = lock(sessions);
+            let is_own = sessions
+                .get(sid)
+                .is_some_and(|session| Arc::ptr_eq(&session.offer, offer));
+            is_own.then(|| sessions.remove(sid)).flatten()
+        };
+        if let Some(session) = held {
+            session.lost();
+        }
+    }
+
+    /// Answers the prompt whose end no stream will tell any more, as when
+    /// the host restarted or this client fell behind. `SessionEnded` left
+    /// none to answer.
+    fn lost(self) {
+        if let Some(prompt) = lock(&self.prompt).take() {
+            prompt
+                .responder
+                .respond(Err(RpcError::internal(SESSION_LOST)));
         }
     }
 }
@@ -410,7 +440,6 @@ impl Server {
         if let Some(teardown) = self.closing.remove(&named) {
             let _ = teardown.await;
         }
-        let rebind = self.subscription(&named);
         let open = OpenSession::Resume {
             id: HostSessionId(named.0.to_string()),
             cwd: Some(request.cwd),
@@ -424,18 +453,26 @@ impl Server {
             .await
             .map_err(|e| api_error(&e, &self.host.info()))?;
         session_started(START_RESUME, Some(info.id.0.as_str()));
-        let mut opened = self.attach(&info, rebind).await?;
-        // The rebind ended the stream of the pump it replaces, which still
-        // tells what it holds, a run's end too, and then stops. The prompt
-        // it waits on carries over.
-        if let Some(held) = self.sessions().remove(&named) {
-            opened.params.prompt = held.prompt;
-            opened.draining = held
-                .pumps
-                .into_iter()
-                .filter(|pump| !pump.is_finished())
-                .collect();
+        // Out of the table first, since the rebind ends the stream of the
+        // pump it replaces. That one still tells what it holds, a run's end
+        // too, and then stops. The prompt it waits on carries over, unless
+        // the host no longer knew the subscription the prompt was sent on.
+        let held = self.sessions().remove(&named);
+        let rebind = held.as_ref().map(|held| held.subscription.clone());
+        let mut attached = self.attach(&info, rebind).await;
+        match (held, &mut attached) {
+            (Some(held), Ok(opened)) if held.subscription == opened.params.subscription => {
+                opened.params.prompt = held.prompt;
+                opened.draining = held
+                    .pumps
+                    .into_iter()
+                    .filter(|pump| !pump.is_finished())
+                    .collect();
+            }
+            (Some(held), _) => held.lost(),
+            (None, _) => {}
         }
+        let opened = attached?;
         let view = &opened.params.view;
         let history: Vec<_> = view
             .root
@@ -491,6 +528,7 @@ impl Server {
             offer: Arc::new(Mutex::new(Offer::new(&view))),
             view,
             prompt: SharedPrompt::default(),
+            sessions: Arc::clone(&self.sessions),
         };
         Ok(Opened {
             params,
@@ -509,6 +547,9 @@ impl Server {
         let subscription = params.subscription.clone();
         let prompt = Arc::clone(&params.prompt);
         let offer = Arc::clone(&params.offer);
+        // Held over the spawn, or a stream that is over already would end
+        // before its session is in the table, and leave it there for good.
+        let mut sessions = self.sessions();
         pumps.push(pump::spawn(params, events));
         let session = Session {
             subscription,
@@ -516,7 +557,7 @@ impl Server {
             prompt,
             offer,
         };
-        self.sessions().insert(sid, session);
+        sessions.insert(sid, session);
     }
 
     /// Sent as typed, a leading slash command included, which the host
@@ -527,6 +568,7 @@ impl Server {
             Err(e) => return responder.respond(Err(e)),
         };
         let sid = request.session_id;
+        let key = command_key();
         let (subscription, prompt) = {
             let sessions = self.sessions();
             let Some(session) = sessions.get(&sid) else {
@@ -536,14 +578,14 @@ impl Server {
             if lock(&session.prompt).is_some() {
                 return responder.respond(Err(RpcError::internal(PROMPT_RUNNING)));
             }
+            // Set before the send, so the item's end can never come first, and
+            // while the session is held, so a pump that ends now answers it.
+            *lock(&session.prompt) = Some(PendingPrompt {
+                item: QueueItemId(key.0.clone()),
+                responder,
+            });
             (session.subscription.clone(), Arc::clone(&session.prompt))
         };
-        let key = command_key();
-        // Set before the send, so the item's end can never come first.
-        *lock(&prompt) = Some(PendingPrompt {
-            item: QueueItemId(key.0.clone()),
-            responder,
-        });
         let input = translate::prompt_input(&request.prompt);
         let Err(e) = self
             .host
@@ -688,6 +730,8 @@ fn carried_spend(view: &SessionView) -> Option<SessionUpdate> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+
     use maki_protocol::testing::FakeHost;
     use maki_protocol::{
         AskAnswer, HostInfo, Mode, ModelInfo, PermissionAnswer, PromptInput, Seq, Sequenced,
@@ -743,6 +787,7 @@ mod tests {
     const OPTION_VALUES: &str = "/configOptions/0/options";
     const UPDATE_MODEL: &str = "/params/update/configOptions/0/currentValue";
     const FAKE_SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
+    const ERROR_MESSAGE: &str = "/error/message";
     const RESULT_VERSION: &str = "/result/protocolVersion";
     const RESULT_SESSION: &str = "/result/sessionId";
     const RESULT_MODE: &str = "/result/modes/currentModeId";
@@ -783,8 +828,12 @@ mod tests {
             Self::attached_to(scripted(script)).await
         }
 
-        async fn attached_to((host, cwd, state): Hosting) -> Self {
-            let pipes: Arc<dyn Dialer> = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
+        async fn attached_to(hosting: Hosting) -> Self {
+            let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+            Self::attached_over(pipes, hosting).await
+        }
+
+        async fn attached_over(pipes: Arc<dyn Dialer>, (host, cwd, state): Hosting) -> Self {
             let remote = RemoteHost::connect(pipes, HostSettings::default().feed_capacity)
                 .await
                 .expect(NOT_ATTACHED);
@@ -865,6 +914,22 @@ mod tests {
             seen
         }
 
+        /// The prompt that went with its host is answered in words, the next
+        /// one with what has the editor load the session again. Returns what
+        /// came after the first answer.
+        async fn expect_lost(&mut self, session: &Value) -> Vec<Value> {
+            let seen = self.through_answer(PROMPT_ID).await;
+            assert_eq!(
+                answer(&seen).pointer(ERROR_MESSAGE),
+                Some(&json!(SESSION_LOST))
+            );
+            self.send_prompt(SECOND_PROMPT_ID, session).await;
+            let seen = self.through_answer(SECOND_PROMPT_ID).await;
+            let unknown = not_found(session.as_str().unwrap()).code;
+            assert_eq!(answer(&seen).pointer(ERROR_CODE), Some(&json!(unknown)));
+            seen
+        }
+
         async fn expect_commands(&mut self) {
             let update = self.peer.recv().await;
             assert_eq!(update.pointer(UPDATE_KIND), Some(&json!(COMMANDS_UPDATE)));
@@ -915,6 +980,10 @@ mod tests {
                     return message;
                 }
             }
+        }
+
+        async fn through_text(&mut self, text: &str) {
+            while self.peer.recv().await.pointer(UPDATE_TEXT) != Some(&json!(text)) {}
         }
 
         /// Another client of the same host starts a run that only a cancel
@@ -1103,6 +1172,24 @@ mod tests {
         let seen = agent.through_answer(PROMPT_ID).await;
         assert_eq!(chunks(&seen), [(&json!(AGENT_CHUNK), &json!(REPLY))]);
         assert_eq!(stop_reason(&seen), Some(&json!(END_TURN)));
+        agent.finish().await;
+    }
+
+    /// The host stays away until it has let the subscriptions go. The ask it
+    /// waited on is withdrawn too.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_is_answered_when_its_host_goes() {
+        let hosting = scripted(vec![guarded_call(GUARDED_CALL)]);
+        let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+        let mut agent = Agent::attached_over(pipes.clone(), hosting).await;
+        let session = agent.open().await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        let asked = agent.next_request().await;
+
+        pipes.unplug(ErrorKind::ConnectionRefused);
+
+        let seen = agent.expect_lost(&session).await;
+        assert!(seen.contains(&cancel_request(asked[ID].clone())));
         agent.finish().await;
     }
 
@@ -1314,6 +1401,93 @@ mod tests {
         let seen = agent.through_answer(SECOND_PROMPT_ID).await;
         assert_eq!(chunks(&seen), [(&json!(AGENT_CHUNK), &json!(SECOND_REPLY))]);
         assert_eq!(stop_reason(&seen), Some(&json!(END_TURN)));
+        agent.finish().await;
+    }
+
+    /// It comes back without the session, like one that crashed, and the
+    /// load opens it from its file.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_loads_again_once_its_host_restarted() {
+        let script = vec![
+            Turn::Text(REPLY),
+            Turn::Stall(STALLED),
+            Turn::Text(SECOND_REPLY),
+        ];
+        let hosting = scripted(script);
+        let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+        let mut agent = Agent::attached_over(pipes.clone(), hosting).await;
+        let session = agent.open().await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        agent.through_answer(PROMPT_ID).await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        agent.through_text(STALLED).await;
+
+        pipes.unplug(ErrorKind::ConnectionRefused);
+        let host = agent.host.upgrade().expect(HOST_GONE);
+        let id = HostSessionId(session.as_str().unwrap().into());
+        host.close(id).await.unwrap();
+        drop(host);
+        pipes.plug_in();
+
+        agent.expect_lost(&session).await;
+        let seen = agent.load(&session).await;
+        let replayed = chunks(&seen);
+        assert!(replayed.contains(&(&json!(AGENT_CHUNK), &json!(REPLY))));
+        agent.send_prompt(SECOND_PROMPT_ID, &session).await;
+        let seen = agent.through_answer(SECOND_PROMPT_ID).await;
+        assert_eq!(chunks(&seen), [(&json!(AGENT_CHUNK), &json!(SECOND_REPLY))]);
+        agent.finish().await;
+    }
+
+    /// The fake ends the stream and keeps the session, as a host does for a
+    /// client that fell behind.
+    #[tokio::test]
+    async fn a_client_that_fell_behind_has_its_prompt_answered() {
+        let cwd = TempDir::new().unwrap();
+        let info = SessionInfo {
+            id: HostSessionId(FAKE_SESSION.into()),
+            cwd: cwd.path().to_path_buf(),
+            history_cwd: None,
+            host: HostInfo::default(),
+        };
+        let host = Arc::new(FakeHost::new(info, Vec::new()));
+        let service = attached(host.clone(), cwd.path().to_path_buf(), false, None);
+        let mut agent = Agent::serve(service, Weak::new(), cwd, TempDir::new().unwrap());
+        agent.initialize().await;
+        let session = agent.open().await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        // Answered after the prompt before it reached the host.
+        let mode = json!({"sessionId": session, "modeId": methods::MODE_PLAN});
+        agent.call(CONFIG_ID, SESSION_SET_MODE, mode).await;
+
+        let (subscription, _) = host.commands().remove(0);
+        host.detach(&subscription).await.unwrap();
+
+        agent.expect_lost(&session).await;
+        agent.load(&session).await;
+        agent.finish().await;
+    }
+
+    /// The load ends the stream the prompt was told on, which is no loss.
+    #[test_case(false ; "in_this_process")]
+    #[test_case(true ; "in_another_process")]
+    #[tokio::test]
+    async fn a_prompt_outlives_a_reload_of_its_session(is_attached: bool) {
+        let script = vec![Turn::Stall(STALLED)];
+        let mut agent = match is_attached {
+            true => Agent::start_attached(script).await,
+            false => Agent::start(script).await,
+        };
+        let session = agent.open().await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        agent.through_text(STALLED).await;
+
+        agent.load(&session).await;
+        let cancel = notification(SESSION_CANCEL, json!({"sessionId": session}));
+        agent.peer.send(&cancel).await;
+
+        let seen = agent.through_answer(PROMPT_ID).await;
+        assert_eq!(stop_reason(&seen), Some(&json!(CANCELLED)));
         agent.finish().await;
     }
 

@@ -26,6 +26,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use crate::connection::{Connection, Responder, RpcError, lock};
+use crate::server::{Session, Sessions};
 use crate::{commands, elicitation, methods, permissions, translate};
 
 const SESSION_UPDATE: &str = "session/update";
@@ -80,6 +81,8 @@ pub(crate) struct PumpParams {
     pub(crate) view: SessionView,
     pub(crate) prompt: SharedPrompt,
     pub(crate) offer: SharedOffer,
+    /// Where the session is served from until its stream ends.
+    pub(crate) sessions: Sessions,
 }
 
 struct Pump {
@@ -113,7 +116,8 @@ pub(crate) fn spawn(params: PumpParams, events: EventStream) -> AbortOnDropHandl
 }
 
 impl Pump {
-    /// Ends after `SessionEnded`, or when the host ends the stream. Starts
+    /// Ends after `SessionEnded`, or when the host ends the stream. Nobody
+    /// tells of the session from then on, so it leaves the table. Starts
     /// with what the catch-up folded that the client still needs: the
     /// commands, which it drops for a session it does not know yet, and the
     /// asks waiting on it.
@@ -129,6 +133,13 @@ impl Pump {
                 break;
             }
         }
+        let PumpParams {
+            sessions,
+            session,
+            offer,
+            ..
+        } = &self.params;
+        Session::leave(sessions, session, offer);
     }
 
     /// A subagent's content stays out of the client's transcript. Only its
@@ -578,6 +589,7 @@ mod tests {
                 view: SessionView::default(),
                 prompt: Arc::new(Mutex::new(Some(prompt))),
                 offer: Arc::new(Mutex::new(Offer::new(&SessionView::default()))),
+                sessions: Sessions::default(),
             },
             asks: HashMap::new(),
         };
