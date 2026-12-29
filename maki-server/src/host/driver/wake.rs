@@ -23,6 +23,7 @@ impl Driver {
         let is_free = self.is_idle()
             && self.log.view.queue.is_empty()
             && !is_waited_for
+            && self.reads.is_empty()
             && !self.log.wakes_are_held()
             && !self.steering.closed();
         is_free.then(|| runtime.mailbox().clone())

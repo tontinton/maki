@@ -16,7 +16,9 @@ use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use futures::FutureExt;
+use futures::future::BoxFuture;
+use futures::stream::FuturesOrdered;
+use futures::{FutureExt, StreamExt};
 use maki_agent::agent::{live_snapshot, retitle_live};
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
@@ -74,6 +76,8 @@ use crate::testing::sessions::Gate;
 
 mod live;
 mod plan;
+#[cfg(test)]
+mod reads;
 mod wake;
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
@@ -304,6 +308,9 @@ pub(super) struct Driver {
     usage_cwd: Option<Arc<ArcSwap<String>>>,
     project_answers: ProjectAnswers,
     router: AskRouter,
+    /// The asks no client heard of yet, in the order they were made. Each has its
+    /// place in `router` already, so whatever settles it meanwhile finds it there.
+    reads: FuturesOrdered<BoxFuture<'static, Unraised>>,
     recorder: Recorder,
     writer: Option<Arc<StorageWriter>>,
     raised: UnboundedReceiver<RaisedQuestion>,
@@ -385,6 +392,13 @@ struct Admitted {
     waiter: Waiter,
     audience: Audience,
     attended: bool,
+}
+
+/// An ask parked in the router, as clients will hear of it.
+struct Unraised {
+    id: AskId,
+    origin: Option<Origin>,
+    ask: Ask,
 }
 
 /// What an in-process frontend's post brings beside its command.
@@ -531,6 +545,7 @@ impl Driver {
             lua,
             projection: Projection::new(mint as fn() -> String, settled.clone()),
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
+            reads: FuturesOrdered::new(),
             canceller: runtime.canceller(),
             steering: runtime.steering(),
             kept_model: runtime.kept_model(),
@@ -587,7 +602,8 @@ impl Driver {
 
     /// The select is biased, and its order is the point. The agent's events
     /// come first, so a question or a command meets the state they led to,
-    /// and a question whose call already ended is seen as ended. A dropped
+    /// and a question whose call already ended is seen as ended. An ask whose
+    /// file is read comes right after them, ahead of an Esc or a wake. A dropped
     /// stream starts its grace before any request is taken. Deadlines come
     /// after requests, so an answer that arrives with its `deny_after` still
     /// wins. A wake comes after requests too, so a prompt or a hold sent before
@@ -615,7 +631,7 @@ impl Driver {
                 envelope = self.events.next(), if !self.events_ended => match envelope {
                     Some(envelope) => {
                         let streams = is_piece(&envelope.event);
-                        self.on_envelope(envelope).await;
+                        self.on_envelope(envelope);
                         if streams {
                             continue;
                         }
@@ -629,6 +645,7 @@ impl Driver {
                         self.begin_finishing();
                     }
                 },
+                Some(unraised) = self.reads.next() => self.raise(unraised),
                 Some(raised) = self.raised.recv() => self.on_question(raised),
                 Some((id, update)) = self.btws.updated.recv() => self.on_btw(id, update),
                 said = self.shells.heard() => {
@@ -753,7 +770,9 @@ impl Driver {
         }
     }
 
-    async fn on_envelope(&mut self, envelope: Envelope) {
+    /// Not async, like every handler: the session stands still for as long as
+    /// one takes.
+    fn on_envelope(&mut self, envelope: Envelope) {
         let Envelope {
             event,
             subagent,
@@ -844,7 +863,7 @@ impl Driver {
             self.dispatch();
         }
         if let Some(permission) = permission {
-            self.ask_permission(permission, subagent.as_ref()).await;
+            self.ask_permission(permission, subagent.as_ref());
         }
     }
 
@@ -1103,7 +1122,7 @@ impl Driver {
                         self.tell_wakes();
                     }
                     self.log.publish(origin, by.cloned(), event);
-                    self.publish_withdrawn(withdrawn);
+                    self.publish_resolved(withdrawn, AskResolver::Withdrawn, None);
                     if root {
                         self.settle_unlanded();
                         self.dispatch();
@@ -1119,7 +1138,7 @@ impl Driver {
                         self.list_background(&call);
                     }
                     let withdrawn = self.router.withdraw_settled(&self.log.view);
-                    self.publish_withdrawn(withdrawn);
+                    self.publish_resolved(withdrawn, AskResolver::Withdrawn, None);
                 }
                 SessionEvent::Subagent { origin: ref of, .. } => {
                     let child = of.child.clone();
@@ -1172,13 +1191,19 @@ impl Driver {
             .publish(None, None, SessionEvent::Background { tasks, wakes });
     }
 
-    fn publish_withdrawn(&mut self, asks: Vec<(AskId, Option<Origin>)>) {
+    /// An ask settled before it was raised ends as unheard as it was.
+    fn publish_resolved(
+        &mut self,
+        asks: Vec<(AskId, Option<Origin>)>,
+        resolver: AskResolver,
+        by: Option<&SubscriptionId>,
+    ) {
         for (id, origin) in asks {
-            let resolved = SessionEvent::AskResolved {
-                id,
-                resolver: AskResolver::Withdrawn,
-            };
-            self.log.publish(origin, None, resolved);
+            if self.log.view.asks.iter().any(|pending| pending.id == id) {
+                let resolver = resolver.clone();
+                let resolved = SessionEvent::AskResolved { id, resolver };
+                self.log.publish(origin, by.cloned(), resolved);
+            }
         }
     }
 
@@ -1704,13 +1729,8 @@ impl Driver {
         if !expired.is_empty() {
             self.reattend();
         }
-        for (id, origin) in self.router.expire() {
-            let resolved = SessionEvent::AskResolved {
-                id,
-                resolver: AskResolver::Timeout,
-            };
-            self.log.publish(origin, None, resolved);
-        }
+        let denied = self.router.expire();
+        self.publish_resolved(denied, AskResolver::Timeout, None);
         self.dispatch();
     }
 
@@ -1746,13 +1766,7 @@ impl Driver {
     fn follow_attendance(&mut self, by: &SubscriptionId) {
         let log = &self.log;
         let settled = self.router.allow_once(|audience| allowed(log, audience));
-        for (id, origin) in settled {
-            let resolved = SessionEvent::AskResolved {
-                id,
-                resolver: AskResolver::Answered,
-            };
-            self.log.publish(origin, Some(by.clone()), resolved);
-        }
+        self.publish_resolved(settled, AskResolver::Answered, Some(by));
         self.reattend();
     }
 
@@ -2603,13 +2617,13 @@ impl Driver {
         })
     }
 
-    fn raise(
+    /// [`Self::raise`] tells the clients of it.
+    fn park(
         &mut self,
-        ask: Ask,
         origin: Option<Origin>,
         call: Option<ToolCallId>,
         admitted: Admitted,
-    ) {
+    ) -> AskId {
         let Admitted {
             waiter,
             audience,
@@ -2617,25 +2631,28 @@ impl Driver {
         } = admitted;
         let id = AskId(mint());
         self.router
-            .park(id.clone(), origin.clone(), call, audience, waiter, attended);
-        self.log.publish(
-            origin,
-            None,
-            SessionEvent::Ask {
-                id: id.clone(),
-                ask,
-            },
-        );
+            .park(id.clone(), origin, call, audience, waiter, attended);
+        id
+    }
+
+    /// Nobody hears of an ask that was settled while its file was read.
+    fn raise(&mut self, Unraised { id, origin, ask }: Unraised) {
+        let Some(attended) = self.router.raise(&id) else {
+            return;
+        };
+        let raised = SessionEvent::Ask {
+            id: id.clone(),
+            ask,
+        };
+        self.log.publish(origin, None, raised);
         if !attended {
             self.announce_pending(&id);
         }
     }
 
-    async fn ask_permission(
-        &mut self,
-        request: PermissionRequest,
-        subagent: Option<&SubagentInfo>,
-    ) {
+    /// The file it is about is read beside the driver, since a slow disk must hold
+    /// up nothing else.
+    fn ask_permission(&mut self, request: PermissionRequest, subagent: Option<&SubagentInfo>) {
         let origin = subagent
             .and_then(|info| self.projection.origin(&info.parent_tool_use_id))
             .cloned();
@@ -2663,23 +2680,27 @@ impl Driver {
             .unwrap_or_default();
         // Tools go by the folder of the process, whatever the session's is.
         let cwd = env::current_dir().unwrap_or_else(|_| self.cwd.clone());
-        let home = self.home.as_deref();
-        let read = file_context(&request.tool, &raw_input, &cwd, home).await;
-        let (file_context, unread) = match read {
-            Ok(context) => (context, None),
-            Err(why) => (None, Some(why.to_owned())),
-        };
-        let reason: Vec<String> = unread.into_iter().chain(request.reason).collect();
-        let ask = Ask::Permission(Box::new(PermissionAsk {
-            tool_call: call.clone(),
-            tool: request.tool,
-            raw_input,
-            scopes: request.scopes,
-            reason: (!reason.is_empty()).then(|| reason.join(REASON_SEPARATOR)),
-            file_context,
-            project_answers: self.project_answers.clone(),
+        let home = self.home.clone();
+        let project_answers = self.project_answers.clone();
+        let id = self.park(origin.clone(), Some(call.clone()), admitted);
+        self.reads.push_back(Box::pin(async move {
+            let read = file_context(&request.tool, &raw_input, &cwd, home.as_deref()).await;
+            let (file_context, unread) = match read {
+                Ok(context) => (context, None),
+                Err(why) => (None, Some(why.to_owned())),
+            };
+            let reason: Vec<String> = unread.into_iter().chain(request.reason).collect();
+            let ask = Ask::Permission(Box::new(PermissionAsk {
+                tool_call: call,
+                tool: request.tool,
+                raw_input,
+                scopes: request.scopes,
+                reason: (!reason.is_empty()).then(|| reason.join(REASON_SEPARATOR)),
+                file_context,
+                project_answers,
+            }));
+            Unraised { id, origin, ask }
         }));
-        self.raise(ask, origin, Some(call), admitted);
     }
 
     fn on_question(&mut self, raised: RaisedQuestion) {
@@ -2701,7 +2722,9 @@ impl Driver {
                 questions,
                 tool_call: call.clone(),
             };
-            self.raise(ask, None, call, admitted);
+            let id = self.park(None, call, admitted);
+            let origin = None;
+            self.raise(Unraised { id, origin, ask });
         }
     }
 }

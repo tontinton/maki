@@ -1675,7 +1675,9 @@ a tab.
   `take`, `close` and `save_now` read the transcript the agent publishes. They leave one that lost
   turns alone, since only a driver knows what went with them, and then the turns after the cut are
   missing too. A permission ask waits at most 2 s for the file it is about, and says so if it
-  could not read it. A relative path is one under the folder of the process, as for tools.
+  could not read it. The session goes on meanwhile. An ask settled by then, as by an Esc, is
+  never raised, and `deny_after` counts from the raise. A relative path is one under the folder
+  of the process, as for tools.
 - **A disk that hangs through a `/reload`** keeps the writer of the last generation busy, and
   nobody can call off a write that began. So the writers of a TUI process share a `Pen`, and the
   next one touches no file until the last one is done. A number in the claim that makes older

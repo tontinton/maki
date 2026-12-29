@@ -35,7 +35,7 @@ use crate::services::question;
 
 /// The tools whose permission names one file the call would change.
 const FILE_CONTEXT_TOOLS: &[&str] = &["write", "edit"];
-/// The driver reads the file inline, so a giant one would stall the stream.
+/// The text goes into the log and to every client, so a giant one stays out.
 const MAX_FILE_CONTEXT_BYTES: u64 = 256 * 1024;
 /// How long the disk gets to answer about a path somebody named. A mount that is
 /// gone never does.
@@ -394,6 +394,15 @@ impl AskRouter {
             attended,
             deadline: deadline(self.unattended, attended),
         });
+    }
+
+    /// Whether anybody attends a parked ask now that clients hear of it, which is
+    /// when `deny_after` starts to count. `None` once it was settled.
+    pub(crate) fn raise(&mut self, id: &AskId) -> Option<bool> {
+        let mut pending = self.pending.iter_mut();
+        let raised = pending.find(|pending| pending.id == *id)?;
+        raised.deadline = deadline(self.unattended, raised.attended);
+        Some(raised.attended)
     }
 
     /// Delivers `answer` and returns the origin of the ask it resolved.
@@ -1132,7 +1141,7 @@ pub(crate) mod tests {
         release
     }
 
-    /// Its driver waits for the file, and hears and stores nothing meanwhile.
+    /// Its call waits for the ask, and the ask for the file.
     #[test]
     fn a_disk_that_never_answers_gives_no_file_context() {
         with_one_disk_thread(async {
