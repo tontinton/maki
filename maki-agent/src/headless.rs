@@ -1153,7 +1153,6 @@ async fn spawn_with_vars(
             mailbox,
             mcp,
             answers: Arc::new(Mutex::new(answer_rx)),
-            reauth: false,
             interrupts,
             subagent_cancels: Some(session_subagents),
             config: params.config,
@@ -1232,10 +1231,6 @@ pub struct AttachedParams {
     /// the background and a subagent a plugin adopted outlive their run, and
     /// their session too, so what they say must never hang off one session.
     pub events: UnboundedSender<Envelope>,
-    /// Where the session's asks are answered: the frontend still answers
-    /// some itself, so it hands both ends in.
-    pub answer_tx: UnboundedSender<String>,
-    pub answers: UnboundedReceiver<String>,
     pub host_prompt: HostPrompt,
     pub prompt_slots: PromptSlots,
     /// The frontend's id of the session's first run. Once the session
@@ -1300,8 +1295,6 @@ pub fn spawn_attached(
         transcript,
         gauge,
         events,
-        answer_tx,
-        answers,
         host_prompt,
         prompt_slots,
         runs_from,
@@ -1317,6 +1310,7 @@ pub fn spawn_attached(
         },
     ) = input_channel();
     let (feed, session_events) = event_stream();
+    let (answer_tx, answers) = unbounded_channel::<String>();
     let (model_tx, switches) = unbounded_channel::<Model>();
     let (context_cap_tx, context_caps) = watch::channel(context_cap);
     let (live, connection) = watch::channel(None);
@@ -1419,7 +1413,6 @@ pub fn spawn_attached(
             mailbox,
             mcp,
             answers: Arc::new(Mutex::new(answers)),
-            reauth: true,
             interrupts: Some(interrupts),
             subagent_cancels: Some(subagent_cancels),
             config,
@@ -1849,8 +1842,6 @@ struct Driver {
     mailbox: SessionMailbox,
     mcp: Option<McpSession>,
     answers: Arc<Mutex<UnboundedReceiver<String>>>,
-    /// See [`Agent::with_reauth`].
-    reauth: bool,
     interrupts: Option<Arc<dyn InterruptSource>>,
     /// One map for the session when the frontend stops subagents by call
     /// id, emptied as each run ends. `None` gives every run its own.
@@ -1986,7 +1977,6 @@ impl Driver {
         .with_registry(Arc::clone(&self.registry))
         .with_local_tools(Arc::clone(&self.local_tools))
         .with_mcp(self.mcp.clone())
-        .with_reauth(self.reauth)
         .with_user_response_rx(Arc::clone(&self.answers))
         .with_model_sync(Arc::clone(&self.models.slot))
         .with_prompt_key(key);

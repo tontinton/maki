@@ -31,6 +31,9 @@ const MESSAGES_EDITED: &str = "earlier messages were edited between requests";
 /// A status the agent retries after.
 const OVERLOADED: u16 = 529;
 const OVERLOADED_MESSAGE: &str = "overloaded";
+/// A status that a new login fixes.
+const UNAUTHORIZED: u16 = 401;
+const LOGIN_LAPSED: &str = "the token expired";
 
 /// One answer to one model request. Text ends the turn, a tool call asks
 /// for its result.
@@ -52,6 +55,8 @@ pub enum Turn {
     /// Streams the text, then fails as an overloaded provider does, so the
     /// agent drops what streamed and retries with the next turn.
     Flake(&'static str),
+    /// Refuses the request as one of a user whose login expired.
+    LoginLapsed,
     /// Takes the agent down with it.
     Panic(&'static str),
 }
@@ -200,14 +205,9 @@ impl Provider for ScriptedProvider {
                 }),
                 Some(Turn::Flake(text)) => {
                     let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
-                    Err(AgentError::Api {
-                        status: OVERLOADED,
-                        message: OVERLOADED_MESSAGE.into(),
-                        retry_after: None,
-                        retry_refused: false,
-                        uncapped: false,
-                    })
+                    Err(AgentError::api(OVERLOADED, OVERLOADED_MESSAGE))
                 }
+                Some(Turn::LoginLapsed) => Err(AgentError::api(UNAUTHORIZED, LOGIN_LAPSED)),
                 Some(Turn::Panic(message)) => panic!("{message}"),
                 None => Err(AgentError::Tool {
                     tool: SLUG.into(),

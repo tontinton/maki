@@ -1,9 +1,9 @@
 //! What the agent says that no `SessionEvent` carries yet, kept from the
 //! tab's own copy of its events: the final results of moved calls with their
-//! plugin state, a subagent's live handles and lapsed logins. [`App::follow`]
-//! draws all the rest from the host's stream. The two run apart, either ahead
-//! of the other, so what is drawn here waits under its call or thread until
-//! the stream got there.
+//! plugin state and a subagent's live handles. [`App::follow`] draws all the
+//! rest from the host's stream. The two run apart, either ahead of the other,
+//! so what is drawn here waits under its call or thread until the stream got
+//! there.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,7 +11,9 @@ use std::sync::Arc;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolOutput};
 use maki_config::ToolKey;
-use maki_protocol::{Ask, AskId, PermissionAsk, ProjectAnswers as ToldAnswers, SessionId};
+use maki_protocol::{
+    Ask, AskId, PendingAsk, PermissionAsk, ProjectAnswers as ToldAnswers, SessionId,
+};
 #[cfg(test)]
 use maki_protocol::{
     Mode, PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent,
@@ -25,10 +27,9 @@ use maki_server::projection::{Child, Input, Projected, Projection};
 use maki_storage::id::MakiId;
 
 use super::elsewhere::project_answers;
-use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, RESTORE_RUN_ID};
+use super::{App, MAIN_CHAT, RESTORE_RUN_ID};
 #[cfg(test)]
 use crate::agent::Told;
-use crate::chat::is_of_a_run;
 use crate::components::messages::CallFacts;
 use crate::components::permission_prompt::{Asker, ProjectAnswers};
 use crate::components::{DisplayMessage, DisplayRole};
@@ -40,28 +41,16 @@ pub(super) const ANSWER_LOST: &str = "answered elsewhere first, your answer did 
 /// What the tab holds of its agent's own events until the stream got there.
 #[derive(Default)]
 pub(super) struct Tapped {
-    /// By the call that opened it, the session's own by [`MAIN_TASK_ID`].
+    /// By the call that opened it.
     threads: HashMap<String, Thread>,
     /// Final results with a plugin state, by thread and call.
     results: HashMap<(String, String), Arc<ToolOutput>>,
 }
 
 impl Tapped {
-    /// The run of `thread` went on or is over, so it waits on no login.
-    pub(super) fn forget_login(&mut self, thread: &str) {
-        if let Some(thread) = self.threads.get_mut(thread) {
-            thread.lapsed = None;
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn holds_results(&self) -> bool {
         !self.results.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(super) fn awaits_no_login(&self) -> bool {
-        self.threads.values().all(|thread| thread.lapsed.is_none())
     }
 }
 
@@ -69,37 +58,11 @@ impl Tapped {
 struct Thread {
     /// How to reach a subagent that has no chat yet. A chat has its own.
     info: Option<SubagentInfo>,
-    /// The message it committed last.
-    last_commit: Option<String>,
-    /// Its chat cannot be parked while Esc has it swept, only once the receipt
-    /// of its call adopts it.
-    lapsed: Option<LapsedLogin>,
-}
-
-/// A run that waits on expired credentials.
-struct LapsedLogin {
-    /// How to retry it once its chat is taken back.
-    info: Option<SubagentInfo>,
-    /// What its thread committed last, so the row goes below that.
-    after: Option<String>,
-    parked: bool,
-}
-
-/// The message a history ends with after `event` changed it.
-fn last_commit(event: &AgentEvent) -> Option<&String> {
-    match event {
-        AgentEvent::HistoryAppended { message } => message.message_id.as_ref(),
-        AgentEvent::HistoryReplaced { messages } => messages.last()?.message_id.as_ref(),
-        AgentEvent::HistoryCut { keep_through, .. } => keep_through.as_ref(),
-        _ => None,
-    }
 }
 
 /// Whether `known` already has all that `info` brings.
 fn is_known(known: &SubagentInfo, info: &SubagentInfo) -> bool {
-    Arc::ptr_eq(&known.control, &info.control)
-        && (known.answer_tx.is_some() || info.answer_tx.is_none())
-        && (known.opts.is_some() || info.opts.is_none())
+    Arc::ptr_eq(&known.control, &info.control) && (known.opts.is_some() || info.opts.is_none())
 }
 
 /// Turns the agent's events into the session's without a host, for tests that
@@ -278,62 +241,22 @@ impl App {
     /// Keeps what the chats need and no `SessionEvent` has, and gives it to
     /// them when the stream got there first.
     fn keep(&mut self, envelope: &Envelope) {
-        let Envelope {
-            event,
-            subagent,
-            run_id,
-        } = envelope;
+        let subagent = envelope.subagent.as_ref();
         if let AgentEvent::MovedCallEnded {
             id,
             done: Some(done),
             ..
-        } = event
+        } = &envelope.event
         {
-            self.keep_result(subagent.as_ref(), id, &done.output);
+            self.keep_result(subagent, id, &done.output);
         }
-        // Only a thread of its own outlives the run the tab stopped following.
-        if subagent.is_none() && *run_id < self.first_live {
-            return;
-        }
-        let thread = subagent
-            .as_ref()
-            .map_or(MAIN_TASK_ID, |info| info.parent_tool_use_id.as_str());
         if let Some(info) = subagent {
-            self.keep_handles(info, event);
-        }
-        if let Some(message) = last_commit(event) {
-            self.tap(thread).last_commit = Some(message.clone());
-        }
-        // The run went on, or it is gone.
-        if is_of_a_run(event) || matches!(event, AgentEvent::StreamClosed) {
-            self.tapped.forget_login(thread);
-            if let Some(idx) = self.chat_of_thread(thread) {
-                self.chats[idx].unpark(event);
-            }
-        }
-        if matches!(event, AgentEvent::AuthRequired) {
-            let thread = self.tap(thread);
-            thread.lapsed = Some(LapsedLogin {
-                info: subagent.clone(),
-                after: thread.last_commit.clone(),
-                parked: false,
-            });
-            self.park_lapsed();
+            self.keep_handles(info, &envelope.event);
         }
     }
 
     fn tap(&mut self, thread: &str) -> &mut Thread {
         self.tapped.threads.entry(thread.to_owned()).or_default()
-    }
-
-    /// The chat that draws `thread`. `None` for one the tab does not follow, or
-    /// not yet.
-    fn chat_of_thread(&self, thread: &str) -> Option<usize> {
-        if thread == MAIN_TASK_ID {
-            return Some(MAIN_CHAT);
-        }
-        self.tab_of_call(None, thread)
-            .filter(|&idx| self.follows_chat(idx))
     }
 
     /// The subagent session behind `thread`, `None` for the session's own and
@@ -357,7 +280,8 @@ impl App {
     /// Every event of a subagent brings them, so only news is kept.
     fn keep_handles(&mut self, info: &SubagentInfo, event: &AgentEvent) {
         let id = &info.parent_tool_use_id;
-        if let Some(idx) = self.chat_of_thread(id) {
+        let tab = self.tab_of_call(None, id);
+        if let Some(idx) = tab.filter(|&idx| self.follows_chat(idx)) {
             self.chats[idx].take_handles(info);
             return;
         }
@@ -380,14 +304,8 @@ impl App {
 
     /// The chat of the subagent `id` opened was ended, and taken back since.
     pub(super) fn resume_chat(&mut self, idx: usize, id: &str) {
-        let thread = self.tapped.threads.get_mut(id);
-        if let Some(lapsed) = thread.and_then(|thread| thread.lapsed.as_mut()) {
-            lapsed.parked = false;
-            if let Some(info) = &lapsed.info {
-                self.chats[idx].take_handles(info);
-            }
-        }
         self.hand_over(idx, id);
+        self.show_logins(|_, chat| chat == idx);
     }
 
     /// The subagent `id` opened said its last word.
@@ -576,56 +494,40 @@ impl App {
         buffer.insert_text(draft);
     }
 
-    /// Parks the chats whose login lapsed, each once its stream told all that
-    /// came before.
-    pub(super) fn park_lapsed(&mut self) {
-        let due: Vec<(String, usize)> = self
-            .tapped
-            .threads
-            .iter()
-            .filter_map(|(id, thread)| Some((id, thread.lapsed.as_ref()?)))
-            .filter(|(_, lapsed)| !lapsed.parked)
-            .filter_map(|(thread, lapsed)| {
-                let idx = self.chat_of_thread(thread)?;
-                let told = if idx == MAIN_CHAT {
-                    &self.view.root
-                } else {
-                    self.view.children.get(&self.child_of(thread)?)?
-                };
-                let caught_up = lapsed.after.as_ref().is_none_or(|after| {
-                    let mut newest_first = told.transcript.iter().rev();
-                    newest_first.any(|committed| committed.id.0 == *after)
-                });
-                caught_up.then(|| (thread.clone(), idx))
-            })
-            .collect();
-        for (thread, idx) in due {
-            if let Some(lapsed) = &mut self.tap(&thread).lapsed {
-                lapsed.parked = true;
-            }
-            self.park_for_auth(idx);
+    /// The chat whose run waits on `pending`, an expired login. `None` for one the
+    /// user answered, and for a run the tab left: the host withdraws that ask as the
+    /// run ends.
+    fn chat_of_login(&self, pending: &PendingAsk) -> Option<usize> {
+        if !matches!(pending.ask, Ask::Auth { .. }) || self.answered_asks.contains(&pending.id) {
+            return None;
         }
+        let Some(origin) = &pending.origin else {
+            return (!self.root_cut).then_some(MAIN_CHAT);
+        };
+        let idx = self.chat_of_subagent(origin)?;
+        (self.follows_chat(idx) && !self.chats[idx].is_finished()).then_some(idx)
     }
 
-    fn park_for_auth(&mut self, chat_idx: usize) {
-        self.chats[chat_idx].push(DisplayMessage::new(
-            DisplayRole::Error,
-            AUTH_EXPIRED_MSG.into(),
-        ));
-        if self.answer_channel(chat_idx).is_none() {
-            return;
-        }
-        if chat_idx != MAIN_CHAT {
-            self.main_chat().push(DisplayMessage::new(
-                DisplayRole::Error,
-                AUTH_EXPIRED_MSG.into(),
-            ));
-        }
-        let park = |app: &mut Self| app.chats[chat_idx].auth_parked = true;
-        if self.chats[chat_idx].plugin.is_none() {
-            self.open_prompt(park);
-        } else {
-            park(self);
+    /// The logins that wait for the user's Enter, each with the chat of its run.
+    pub(super) fn lapsed_logins(&self) -> impl Iterator<Item = (&AskId, usize)> {
+        let asks = self.view.asks.iter();
+        asks.filter_map(|pending| Some((&pending.id, self.chat_of_login(pending)?)))
+    }
+
+    /// Tells the user what the lapsed logins `picks` names wait for. One of a
+    /// subagent shows in the main chat too, where the user is.
+    pub(super) fn show_logins(&mut self, picks: impl Fn(&AskId, usize) -> bool) {
+        let lapsed = self.lapsed_logins().filter(|&(ask, idx)| picks(ask, idx));
+        let chats: Vec<usize> = lapsed.map(|(_, idx)| idx).collect();
+        for idx in chats {
+            let row = DisplayMessage::new(DisplayRole::Error, self.login_expired());
+            if idx != MAIN_CHAT {
+                self.main_chat().push(row.clone());
+            }
+            self.chats[idx].push(row);
+            if self.chats[idx].plugin.is_none() {
+                self.open_prompt(|_| {});
+            }
         }
     }
 }

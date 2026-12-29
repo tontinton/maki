@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use maki_agent::permissions::{PermissionAnswer as AgentAnswer, TaggedAnswer};
+use maki_agent::permissions::{
+    LOGIN_GIVE_UP, LOGIN_RETRY, PermissionAnswer as AgentAnswer, TaggedAnswer,
+};
 use maki_agent::tools::{
     LocalTool, LocalToolResult, QUESTION_TOOL_NAME, ToolAudience, ToolContext,
 };
@@ -136,6 +138,7 @@ fn answered_call(
 pub(crate) enum AskKind {
     Permission,
     Question,
+    Auth,
 }
 
 impl AskKind {
@@ -143,6 +146,7 @@ impl AskKind {
         match self {
             Self::Permission => kinds.permission,
             Self::Question => kinds.question,
+            Self::Auth => kinds.auth,
         }
     }
 }
@@ -201,6 +205,9 @@ pub(crate) enum Waiter {
         reply: oneshot::Sender<AskAnswer>,
         scope: Option<Arc<CallScope>>,
     },
+    /// The agent that sent `AuthRequired`, listening on `answers` for
+    /// [`LOGIN_RETRY`] or [`LOGIN_GIVE_UP`].
+    Login { answers: UnboundedSender<String> },
 }
 
 impl Waiter {
@@ -211,6 +218,7 @@ impl Waiter {
             Self::Question { .. } => {
                 matches!(answer, AskAnswer::Question { .. } | AskAnswer::Dismissed)
             }
+            Self::Login { .. } => *answer == AskAnswer::Auth,
         }
     }
 
@@ -223,10 +231,18 @@ impl Waiter {
             Self::Question { reply, .. } => {
                 let _ = reply.send(answer);
             }
+            Self::Login { answers } => {
+                // Whoever withdraws it stopped the run, and any word would be
+                // left for the next login that lapses.
+                if answer == AskAnswer::Auth {
+                    let _ = answers.send(LOGIN_RETRY.to_owned());
+                }
+            }
         }
     }
 
-    /// The agent denies an unattended permission with its own reason.
+    /// The agent denies an unattended permission with its own reason, and an
+    /// unattended login fails its run with the login error.
     pub(crate) fn unanswered(self) {
         match self {
             Self::Permission { request, answers } => {
@@ -235,12 +251,15 @@ impl Waiter {
             Self::Question { reply, .. } => {
                 let _ = reply.send(AskAnswer::Dismissed);
             }
+            Self::Login { answers } => {
+                let _ = answers.send(LOGIN_GIVE_UP.to_owned());
+            }
         }
     }
 
     fn gone(&self) -> bool {
         match self {
-            Self::Permission { answers, .. } => answers.is_closed(),
+            Self::Permission { answers, .. } | Self::Login { answers } => answers.is_closed(),
             Self::Question { reply, .. } => reply.is_closed(),
         }
     }
@@ -309,7 +328,7 @@ impl Pending {
 /// and the first one wins. An ask nobody attends waits per
 /// `unattended_asks` (decision 7).
 pub(crate) struct AskRouter {
-    /// Where the main agent waits for permission answers.
+    /// Where the main agent waits for answers.
     root: UnboundedSender<String>,
     unattended: UnattendedAsks,
     pending: Vec<Pending>,
@@ -325,32 +344,38 @@ impl AskRouter {
     }
 
     /// Who waits on `request`: the main agent, or the subagent that sent it.
-    /// A session nested in a subagent has no channel and denies its own asks
-    /// (82baf5d), so one that reaches here anyway is dropped, never parked.
     pub(crate) fn permission_waiter(
         &self,
         request: &str,
         subagent: Option<&SubagentInfo>,
     ) -> Option<Waiter> {
-        let answers = match subagent {
-            None => self.root.clone(),
-            Some(info) => {
-                let Some(answers) = info.answer_tx.clone() else {
-                    warn!(
-                        subagent = info.name,
-                        parent_tool_use_id = info.parent_tool_use_id,
-                        tool_use_id = request,
-                        "dropping a subagent permission with no answer channel"
-                    );
-                    return None;
-                };
-                answers
-            }
-        };
         Some(Waiter::Permission {
             request: request.to_owned(),
-            answers,
+            answers: self.channel_of(subagent)?,
         })
+    }
+
+    /// The main agent waits on a login, or `subagent` does.
+    pub(crate) fn login_waiter(&self, subagent: Option<&SubagentInfo>) -> Option<Waiter> {
+        let answers = self.channel_of(subagent)?;
+        Some(Waiter::Login { answers })
+    }
+
+    /// Where the agent that asks listens. A session nested in a subagent has no
+    /// channel and denies its own asks (82baf5d), so one that reaches here
+    /// anyway is dropped, never parked.
+    fn channel_of(&self, subagent: Option<&SubagentInfo>) -> Option<UnboundedSender<String>> {
+        let Some(info) = subagent else {
+            return Some(self.root.clone());
+        };
+        if info.answer_tx.is_none() {
+            warn!(
+                subagent = info.name,
+                parent_tool_use_id = info.parent_tool_use_id,
+                "dropping an ask of a subagent with no answer channel"
+            );
+        }
+        info.answer_tx.clone()
     }
 
     /// A zero `deny_after` denies an ask nobody attends before anyone sees
@@ -359,9 +384,16 @@ impl AskRouter {
         matches!(self.unattended, UnattendedAsks::DenyAfter(after) if after.is_zero())
     }
 
+    /// Whether an ask that nobody attends ends before anyone sees it: any with a
+    /// zero `deny_after`, and a login whatever `unattended_asks` says. Editors, `-p`
+    /// and the SDK cannot show a login, and would hang on it for good.
+    fn never_waits(&self, waiter: &Waiter) -> bool {
+        self.denies_at_once() || matches!(waiter, Waiter::Login { .. })
+    }
+
     /// Settles what nobody has to see: a permission [`allowed_once`], or an
-    /// ask nobody attends when `deny_after` is zero. Hands the waiter back to
-    /// be parked otherwise.
+    /// unattended ask that [`Self::never_waits`]. Hands the waiter back to be
+    /// parked otherwise.
     pub(crate) fn admit(&self, allowed: bool, attended: bool, waiter: Waiter) -> Option<Waiter> {
         if allowed {
             waiter.settle(AskAnswer::Permission {
@@ -369,7 +401,7 @@ impl AskRouter {
             });
             return None;
         }
-        if !attended && self.denies_at_once() {
+        if !attended && self.never_waits(&waiter) {
             waiter.unanswered();
             return None;
         }
@@ -397,12 +429,17 @@ impl AskRouter {
     }
 
     /// Whether anybody attends a parked ask now that clients hear of it, which is
-    /// when `deny_after` starts to count. `None` once it was settled.
+    /// when `deny_after` starts to count. `None` once it was settled, which one that
+    /// [`Self::never_waits`] is here if its clients left before they heard of it.
     pub(crate) fn raise(&mut self, id: &AskId) -> Option<bool> {
-        let mut pending = self.pending.iter_mut();
-        let raised = pending.find(|pending| pending.id == *id)?;
-        raised.deadline = deadline(self.unattended, raised.attended);
-        Some(raised.attended)
+        let at = self.pending.iter().position(|pending| pending.id == *id)?;
+        let attended = self.pending[at].attended;
+        if !attended && self.never_waits(&self.pending[at].waiter) {
+            self.pending.remove(at).waiter.unanswered();
+            return None;
+        }
+        self.pending[at].deadline = deadline(self.unattended, attended);
+        Some(attended)
     }
 
     /// Delivers `answer` and returns the origin of the ask it resolved.
@@ -916,6 +953,96 @@ pub(crate) mod tests {
             &mut root_rx
         };
         assert_eq!(waiting.try_recv().ok(), Some(tagged(AgentAnswer::Deny)));
+    }
+
+    #[test_case(AskAnswer::Auth, true ; "the_user_signed_in")]
+    #[test_case(AskAnswer::Dismissed, false ; "dismissed")]
+    #[test_case(AskAnswer::Permission { answer: PermissionAnswer::AllowOnce }, false ; "another_kind")]
+    fn a_login_is_tried_again_only_once_somebody_signed_in(answer: AskAnswer, retries: bool) {
+        let (root, mut root_rx) = unbounded_channel();
+        let mut router = router(root);
+        park_login(&mut router, ASK, None, None);
+
+        let result = router.answer(&AskId(ASK.into()), answer);
+
+        assert_eq!(result.is_ok(), retries);
+        let sent = retries.then(|| LOGIN_RETRY.to_owned());
+        assert_eq!(root_rx.try_recv().ok(), sent);
+    }
+
+    /// Whoever waits hears nothing, or a later login of the same agent would take
+    /// that for its own answer.
+    #[test]
+    fn a_withdrawn_login_says_nothing_and_leaves_the_others() {
+        let child = Origin {
+            parent_tool_call: ToolCallId(PARENT_CALL.into()),
+            child: SessionId(SUBAGENT.into()),
+            depth: 1,
+        };
+        let (root, mut root_rx) = unbounded_channel();
+        let (sub, mut sub_rx) = unbounded_channel();
+        let mut router = router(root);
+        park_login(&mut router, ASK, None, None);
+        park_login(&mut router, OTHER_ASK, Some(child.clone()), Some(sub));
+
+        let withdrawn = router.withdraw_thread(None);
+
+        assert_eq!(withdrawn, [(AskId(ASK.into()), None)]);
+        assert!(root_rx.try_recv().is_err());
+        let answered = router.answer(&AskId(OTHER_ASK.into()), AskAnswer::Auth);
+        assert_eq!(answered, Ok(Some(child)));
+        assert_eq!(sub_rx.try_recv().ok().as_deref(), Some(LOGIN_RETRY));
+        assert!(root_rx.try_recv().is_err());
+    }
+
+    /// Where a permission waits for somebody to come, a login never does. One whose
+    /// client left waits as every ask does.
+    #[test]
+    fn a_login_waits_only_if_somebody_saw_it() {
+        let (root, mut root_rx) = unbounded_channel();
+        let mut router = router(root);
+        let unseen = router.login_waiter(None).unwrap();
+        assert!(router.admit(false, false, unseen).is_none());
+        assert_eq!(root_rx.try_recv().ok().as_deref(), Some(LOGIN_GIVE_UP));
+
+        let seen = router.login_waiter(None).unwrap();
+        assert!(router.admit(false, true, seen).is_some());
+        park_login(&mut router, ASK, None, None);
+        assert_eq!(router.reattend(|_| false), [AskId(ASK.into())]);
+        assert!(router.needs_input() && root_rx.try_recv().is_err());
+    }
+
+    /// It had its client as it was made, and then waited behind an ask whose file was
+    /// read.
+    #[test_case(true ; "its_client_is_there")]
+    #[test_case(false ; "its_client_left_meanwhile")]
+    fn a_login_is_raised_only_if_somebody_is_left_to_see_it(attends: bool) {
+        let (root, mut root_rx) = unbounded_channel();
+        let mut router = router(root);
+        park_login(&mut router, ASK, None, None);
+        router.reattend(|_| attends);
+
+        let raised = router.raise(&AskId(ASK.into()));
+
+        assert_eq!(raised, attends.then_some(true));
+        let told = (!attends).then(|| LOGIN_GIVE_UP.to_owned());
+        assert_eq!(root_rx.try_recv().ok(), told);
+        assert!(!router.needs_input());
+    }
+
+    fn park_login(
+        router: &mut AskRouter,
+        id: &str,
+        origin: Option<Origin>,
+        child: Option<UnboundedSender<String>>,
+    ) {
+        let info = child.map(subagent);
+        let waiter = router.login_waiter(info.as_ref()).unwrap();
+        let audience = Audience {
+            kind: AskKind::Auth,
+            given_by: Vec::new(),
+        };
+        router.park(AskId(id.into()), origin, None, audience, waiter, true);
     }
 
     fn park_question(

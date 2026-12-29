@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
@@ -23,8 +22,8 @@ use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::{
-    AgentEvent, BufferSnapshot, DisplayItem, SessionControl, SubagentInfo, ToolDoneEvent,
-    ToolOutput, ToolStartEvent, display_order, observation_detail,
+    BufferSnapshot, DisplayItem, SessionControl, SubagentInfo, ToolDoneEvent, ToolOutput,
+    ToolStartEvent, display_order, observation_detail,
 };
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, LuaCommandInfo, WinView};
@@ -54,26 +53,6 @@ const COMPACT_DEFERRED_PREFIX: &str =
 const COMPACT_CONTINUED_PREFIX: &str = "A plugin told the model after the compaction:";
 pub(crate) const INBOX_DROPPED_SUFFIX: &str =
     " queued message(s) dropped: the subagent finished first";
-
-/// What trails a run or says nothing of one, its transcript, frozen renders
-/// and what its moved calls report, is not the run going on.
-pub(crate) fn is_of_a_run(event: &AgentEvent) -> bool {
-    !matches!(
-        event,
-        AgentEvent::SubagentHistory { .. }
-            | AgentEvent::HistoryAppended { .. }
-            | AgentEvent::HistoryReplaced { .. }
-            | AgentEvent::HistoryCut { .. }
-            | AgentEvent::RewindMissed
-            | AgentEvent::StreamClosed
-            | AgentEvent::MovedCallEnded { .. }
-            | AgentEvent::ToolParts { .. }
-            | AgentEvent::ToolMovable { .. }
-            | AgentEvent::ToolSnapshot { .. }
-            | AgentEvent::ToolHeaderSnapshot { .. }
-            | AgentEvent::LiveToolBuf { .. }
-    )
-}
 
 /// An API error carries the provider's raw response body, sometimes a whole
 /// HTML page from a broken proxy, and the bubble stays for the rest of the
@@ -107,10 +86,6 @@ pub struct Chat {
     pub(crate) plugin: Option<Arc<str>>,
     /// A plugin task between runs: its run ended, its session did not.
     pub(crate) idle: bool,
-    /// Its run waits on expired credentials for the user's Enter. Any later
-    /// event of the run, or the chat's end, lifts it, so it never goes stale.
-    /// Agent events alone set and lift it, until the host raises auth asks.
-    pub(crate) auth_parked: bool,
     /// Shows a call moved off its turn. The call is out until its final
     /// result, whatever its runs do in between, so it never reads idle.
     pub(crate) backs_moved_call: bool,
@@ -140,9 +115,6 @@ pub struct Chat {
     /// Whether its host delivers what is typed here, for a subagent of another
     /// host, which has no `control` on this one.
     has_inbox: bool,
-    /// Where a subagent retries a lapsed login. It lives until the chat
-    /// finishes, not the turn, so a subagent moved off its turn still can.
-    pub(crate) answer_tx: Option<UnboundedSender<String>>,
     /// Parked while another chat is in front, see `App::set_active_chat`.
     pub(crate) draft: Draft,
     pending_turn_usage: Option<String>,
@@ -172,7 +144,6 @@ impl Chat {
             name,
             plugin: None,
             idle: false,
-            auth_parked: false,
             backs_moved_call: false,
             mirrors_body: false,
             parent: None,
@@ -185,7 +156,6 @@ impl Chat {
             opts: None,
             control: None,
             has_inbox: false,
-            answer_tx: None,
             draft: Draft::default(),
             pending_turn_usage: None,
             messages_panel,
@@ -228,19 +198,11 @@ impl Chat {
             && self.messages_panel.session_id() == Some(session)
     }
 
-    /// A run waits on a login only until its own next event.
-    pub(crate) fn unpark(&mut self, event: &AgentEvent) {
-        self.auth_parked &= !is_of_a_run(event);
-    }
-
     /// A chat can open before its session speaks, and an ending takes the
     /// handles along, so each fills in from the first stamp that brings it.
     pub(crate) fn take_handles(&mut self, info: &SubagentInfo) {
         if self.is_finished() {
             return;
-        }
-        if self.answer_tx.is_none() {
-            self.answer_tx.clone_from(&info.answer_tx);
         }
         if self.control.is_none() {
             self.control = Some(Arc::clone(&info.control));
@@ -749,8 +711,6 @@ impl Chat {
             return;
         }
         self.messages_panel.flush();
-        self.answer_tx = None;
-        self.auth_parked = false;
         if let Some(clock) = &mut self.clock {
             clock.stop();
         }
@@ -788,7 +748,7 @@ impl Chat {
 
     /// Takes back an ending the turn wrote for a task that outlived it. Its
     /// bubble stays as the record of that Esc. The next event naming the task
-    /// brings back the senders the ending dropped.
+    /// brings back the inbox the ending dropped.
     pub(crate) fn reopen(&mut self) {
         self.finish = None;
         if let Some(clock) = &mut self.clock {
@@ -2278,20 +2238,6 @@ mod tests {
             id: TASK_ID.into(),
             movable: false,
         }
-    }
-
-    #[test_case(moved_call_ended() ; "a_call_it_moved_ends")]
-    #[test_case(parts_reported() ; "a_call_it_moved_reports_parts")]
-    #[test_case(movable_told() ; "a_call_tells_if_it_can_move")]
-    fn a_task_parked_on_a_login_stays_parked(event: AgentEvent) {
-        let mut sub = subagent_chat();
-        sub.plugin = Some(TASK_PLUGIN.into());
-        sub.auth_parked = true;
-
-        sub.unpark(&event);
-
-        assert!(sub.auth_parked);
-        assert_eq!(sub.task_status(), TaskStatus::Working);
     }
 
     const STEER_TEXT: &str = "keep going";

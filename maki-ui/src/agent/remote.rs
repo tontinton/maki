@@ -714,6 +714,8 @@ mod tests {
     const HOST: &str = "box";
     const REASON: &str = "No route to host";
     const SAID_BY_SSH: &str = "ssh: connect to host box port 22: No route to host";
+    const LOGIN_ON_HOST: &str =
+        "Token expired. Run `maki auth login` on box, then press Enter to retry.";
     const BAD_KEY: &str = "authentication failed, run `maki auth login` or check your API key";
     const HOSTS_IMAGE: &str = "/srv/project/no-such-file-here/shot.png";
     const LINE: &str = "yes, and then";
@@ -1840,6 +1842,34 @@ mod tests {
 
     fn ask() -> AskId {
         AskId(ASK.into())
+    }
+
+    /// It waited since before the tab opened. No login here would help, so the row
+    /// names the machine to sign in on.
+    #[test]
+    fn a_lapsed_login_names_its_host() {
+        let mut view = view_with(config());
+        view.apply(&Sequenced {
+            seq: maki_protocol::Seq(2),
+            origin: None,
+            by: None,
+            event: SessionEvent::Ask {
+                id: ask(),
+                ask: Ask::Auth {
+                    provider: HOSTS_MODEL.into(),
+                },
+            },
+        });
+        let mut there = There::open(view);
+        assert_eq!(there.app.main_chat().last_message_text(), LOGIN_ON_HOST);
+        assert!(there.app.awaiting_input());
+
+        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+        let [Action::AnswerForm { answer, .. }] = &actions[..] else {
+            panic!("{SAYS_NOTHING}");
+        };
+        assert_eq!(*answer, AskAnswer::Auth);
+        assert!(!there.app.awaiting_input());
     }
 
     /// Put aside, a question leaves the keys to the chat and still waits.

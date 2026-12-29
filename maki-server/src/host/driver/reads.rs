@@ -54,7 +54,7 @@ const RAISED_EARLY: &str = "the ask was raised before its file was read";
 const DENIED_EARLY: &str = "the wait for an answer started before anybody heard of the ask";
 
 /// Hangs the disk right before it asks. With `relays` it asks for a subagent, once
-/// about a file and once about none.
+/// about a file, once about none and once to sign in.
 struct Write {
     hung: UnboundedSender<Sender<()>>,
 }
@@ -156,7 +156,8 @@ fn relay(ctx: &ToolContext) -> UnboundedReceiver<String> {
         scopes: Vec::new(),
         reason: None,
     });
-    for event in iter::once(start).chain(asks) {
+    let events = iter::once(start).chain(asks);
+    for event in events.chain([AgentEvent::AuthRequired]) {
         let envelope = Envelope {
             event,
             subagent: Some(subagent.clone()),
@@ -251,6 +252,7 @@ async fn attach(host: &LocalHost, session: &SessionId, attendance: Attendance) -
         attendance,
         asks: AskKinds {
             permission: true,
+            auth: true,
             ..AskKinds::default()
         },
         client: ClientInfo {
@@ -270,6 +272,13 @@ fn raised(told: &Sequenced) -> Option<(AskId, Box<PermissionAsk>)> {
         } => Some((id.clone(), asked.clone())),
         _ => None,
     }
+}
+
+fn asks_to_sign_in(told: &Sequenced) -> Option<()> {
+    let SessionEvent::Ask { ask, .. } = &told.event else {
+        return None;
+    };
+    matches!(ask, Ask::Auth { .. }).then_some(())
 }
 
 fn resolved(told: &Sequenced) -> Option<(AskId, AskResolver)> {
@@ -337,18 +346,22 @@ fn a_run_that_ends_while_the_file_is_read_asks_nobody(closes: bool) {
     });
 }
 
-/// The second is about no file, and still comes second.
+/// The others are about no file, and still come after the one that is.
 #[test]
 fn asks_come_in_the_order_they_were_made() {
     with_one_disk_thread(async {
         let input = json!({ RELAYS_FIELD: true });
         let mut rig = Rig::new(input, UnattendedAsks::Wait).await;
         let _hung = rig.reading().await;
+        rig.watch.ready();
+        assert!(rig.watch.view.asks.is_empty(), "{RAISED_EARLY}");
+
         advance(DISK_LIMIT).await;
         for call in [FILE_CALL, BARE_CALL] {
             let (_, asked) = rig.watch.find(raised).await;
             assert_eq!(asked.tool_call.0, call);
         }
+        rig.watch.find(asks_to_sign_in).await;
     });
 }
 

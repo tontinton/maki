@@ -58,9 +58,9 @@ pub(crate) struct RuntimeParams {
 }
 
 /// A hosted session's agent, as the host's driver runs it. Every
-/// permission ask waits on [`Self::answer_tx`], which the driver's ask router
-/// answers by the policy of whoever attends. It offers only what the driver
-/// uses, so nothing goes around what the runtime owns.
+/// permission ask and lapsed login waits on [`Self::answer_tx`], which the
+/// driver's ask router answers by the policy of whoever attends. It offers only
+/// what the driver uses, so nothing goes around what the runtime owns.
 pub(crate) struct SessionRuntime {
     handle: InteractiveHandle,
     /// Stops the session on close. The stop the frontend handed in
@@ -471,7 +471,7 @@ impl SessionRuntime {
         &self.handle.permissions
     }
 
-    /// Where permission answers of the main agent go.
+    /// Where the answers to the asks of the main agent go.
     pub(crate) fn answer_tx(&self) -> &UnboundedSender<String> {
         &self.handle.answer_tx
     }

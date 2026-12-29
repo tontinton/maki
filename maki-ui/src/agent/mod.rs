@@ -119,10 +119,6 @@ pub(crate) struct TabSession {
     /// All the host tells the tab, in order: every event of the session, and
     /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
-    /// Where the main chat retries a lapsed login, which the agent waits on
-    /// until the host raises auth asks. Permissions are host asks the tab
-    /// answers with a command, see [`HostUpdate::Ask`].
-    pub(crate) answer_tx: UnboundedSender<String>,
     pub(crate) history: SharedMessages,
     pub(crate) deps: AgentDeps,
     /// The tab's intents for the host: prompts, removals, rewinds and Esc,
@@ -159,7 +155,6 @@ impl TabSession {
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
-        app.answer_tx = Some(self.answer_tx.clone());
         app.mailbox = Some(self.mailbox.clone());
         app.shared_history = Some(Arc::clone(&self.history));
         app.show_saved(self.saved.clone());
@@ -339,7 +334,6 @@ fn attach_session(
     publish_live_history(id, &mirror);
     let mailbox = SessionMailbox::register(id);
     let (teardown, stop) = CancelToken::new();
-    let (answer_tx, answers) = unbounded_channel();
     let Attached {
         session,
         events,
@@ -358,8 +352,6 @@ fn attach_session(
         mailbox: mailbox.clone(),
         mirror: Arc::clone(&mirror),
         events: stream.sender(),
-        answer_tx: answer_tx.clone(),
-        answers,
         plugins: lua_handle,
         runs_from,
         stop,
@@ -392,7 +384,6 @@ fn attach_session(
         agent_tx,
         stream,
         host_rx,
-        answer_tx,
         history: mirror,
         deps,
         queue,
@@ -414,7 +405,7 @@ fn tui_subscriber() -> Subscriber {
         asks: AskKinds {
             permission: true,
             question: true,
-            ..AskKinds::default()
+            auth: true,
         },
         client: ClientInfo {
             name: CLIENT_NAME.into(),
@@ -448,7 +439,7 @@ mod tests {
     use maki_agent::channel::try_recv;
     use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
-    use maki_agent::permissions::{PermissionAnswer, PermissionCheck, TaggedAnswer};
+    use maki_agent::permissions::{LOGIN_RETRY, PermissionAnswer, PermissionCheck, TaggedAnswer};
     use maki_agent::{
         AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, BufferSnapshot, CompactTrigger,
         HostPrompt, InputSource, ModelSlot, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
@@ -461,7 +452,7 @@ mod tests {
     };
     use maki_lua::{MoveOutcome, UiAction};
     use maki_protocol::{
-        CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
+        Ask, CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
         PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
         SubscribeRequest, SubscriptionId, ToolCallId,
     };
@@ -669,7 +660,6 @@ maki.api.register_tool({
     const NOT_HEARD: &str = "plugins never heard what the test waits for";
     const NEVER_FELL_BEHIND: &str = "the test needs a tab the host's log left behind";
     const NOT_ASKED_TO_CUT: &str = "the tab asks the host for one cut";
-    const PARKED_EARLY: &str = "the login row must wait for what the agent said before it";
     /// No room for one live event, so every event drops the tab's stream.
     const NO_FEED_ROOM: usize = 0;
 
@@ -2679,7 +2669,6 @@ maki.api.register_tool({
         let id = session.id;
         let mut app = test_app();
         app.state.session = Arc::new(session);
-        let (answer_tx, answers) = unbounded_channel();
         let (_teardown, stop) = CancelToken::new();
         let Attached {
             session,
@@ -2699,8 +2688,6 @@ maki.api.register_tool({
             mailbox: SessionMailbox::register(id),
             mirror: SharedMessages::default(),
             events: unbounded_channel().0,
-            answer_tx,
-            answers,
             plugins: EventHandle::disconnected_for_test(),
             runs_from: 1,
             stop,
@@ -2878,11 +2865,32 @@ maki.api.register_tool({
         assert_eq!(texts(&mut app), expected);
     }
 
-    /// The agent waits for the user, and only its own event says so. The row
-    /// goes below all it said before, whichever the tab read first.
-    #[test_case(Order::TapFirst ; "the_tap_ahead")]
-    #[test_case(Order::HostFirst ; "the_host_ahead")]
-    fn a_lapsed_login_waits_below_what_came_before(order: Order) {
+    fn is_login(update: &HostUpdate) -> bool {
+        is_told(update, |event| {
+            matches!(
+                event,
+                SessionEvent::Ask {
+                    ask: Ask::Auth { .. },
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Enter, as the event loop does it.
+    fn press_enter(app: &mut App, handles: &TabSession) {
+        for action in app.update(Msg::Key(key(KeyCode::Enter))) {
+            let Action::AnswerForm { ask, answer } = action else {
+                panic!("{NOT_ANSWERED}");
+            };
+            handles.queue.answer_form(ask, answer);
+        }
+    }
+
+    /// The run of the session waits on a login, and so does the subagent of a call it
+    /// moved. The rows go below all that was said before, and one Enter is for both.
+    #[test]
+    fn one_enter_retries_every_parked_run() {
         let _runtime = enter_runtime();
         let provider: Arc<dyn Provider> = Arc::new(Replies {
             lapsed: AtomicBool::new(true),
@@ -2895,33 +2903,40 @@ maki.api.register_tool({
         handles.apply_to_app(&mut app);
         submit(&mut app, FIRST_PROMPT, Vec::new());
 
-        let mut said = said_until(&mut handles, |update| {
-            is_told(update, |event| {
-                matches!(event, SessionEvent::MessageCommitted(_))
-            })
-        });
-        while !matches!(
-            said.tapped.last().map(|envelope| &envelope.event),
-            Some(AgentEvent::AuthRequired)
-        ) {
-            let tapped = wait_next(&mut handles.agent_rx, LONG_TIMEOUT).expect(NOT_ASKED);
-            said.tapped.push(tapped);
-        }
-        let ahead = matches!(order, Order::TapFirst);
-        if ahead {
-            said.tapped.drain(..).for_each(|it| app.record(it));
-            assert_eq!(texts(&mut app), [FIRST_PROMPT], "{PARKED_EARLY}");
-        }
-        take(&mut app, &handles, said, order);
+        let said = said_until(&mut handles, is_login);
+        take(&mut app, &handles, said, Order::InTurn);
         assert_eq!(texts(&mut app), [FIRST_PROMPT, AUTH_EXPIRED_MSG]);
         assert!(app.awaiting_input());
 
-        app.update(Msg::Key(key(KeyCode::Enter)));
+        let (answer_tx, mut answers) = unbounded_channel();
+        let asker = SubagentInfo {
+            answer_tx: Some(answer_tx),
+            ..subagent_info(MOVED_ID, RESEARCH_NAME)
+        };
+        for (event, subagent) in [
+            (tool_start(MOVED_ID, SLOW_TOOL), None),
+            (moved_done(MOVED_ID), None),
+            (AgentEvent::AuthRequired, Some(asker)),
+        ] {
+            let envelope = Envelope {
+                event,
+                subagent,
+                run_id: app.run_id,
+            };
+            handles.stream.sender().send(envelope).unwrap();
+        }
+        let said = said_until(&mut handles, is_login);
+        take(&mut app, &handles, said, Order::InTurn);
+        let tab = app.chats.last().unwrap();
+        assert_eq!(tab.last_message_text(), AUTH_EXPIRED_MSG);
+
+        press_enter(&mut app, &handles);
         assert!(!app.awaiting_input());
+        let answer = wait_next(&mut answers, LONG_TIMEOUT);
+        assert_eq!(answer.as_deref(), Some(LOGIN_RETRY), "{NOT_ANSWERED}");
         let said = said_until(&mut handles, is_drained(app.run_id));
-        take(&mut app, &handles, said, order);
-        let expected = [FIRST_PROMPT, AUTH_EXPIRED_MSG, LAST_ANSWER];
-        assert_eq!(texts(&mut app), expected);
+        take(&mut app, &handles, said, Order::InTurn);
+        assert_eq!(texts(&mut app).last().unwrap(), LAST_ANSWER);
         assert!(!app.awaiting_input());
     }
 

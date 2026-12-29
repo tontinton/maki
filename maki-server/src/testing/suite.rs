@@ -23,12 +23,12 @@ use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode, BtwId,
     BtwUpdate, CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
     Cursor, CursorSide, DoneReason, DraftWriters, DropReason, EndReason, EventStream,
-    ExcludedTools, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin,
-    PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode,
-    ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, StopReason,
-    SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
-    TaskEnd, ToolCall, ToolCallId, ToolStatus, feature,
+    ExcludedTools, Failure, FailureKind, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode,
+    OpenSession, Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode,
+    QueueItemId, RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
+    SteerKind, StopReason, SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, feature,
 };
 use maki_providers::{Message, Role};
 use maki_storage::id::MakiId;
@@ -77,6 +77,8 @@ const MCP_COMMAND: &str = "client-tools-server";
 const MCP_URL: &str = "https://mcp.example.com";
 const TARGET: &str = "notes.txt";
 const CLIENT: &str = "api-suite";
+/// Of the scripted model.
+const PROVIDER: &str = "scripted";
 const TYPE_FIELD: &str = "type";
 const FUTURE_COMMAND: &str = "_sh.maki/from_a_newer_client";
 const OPEN_FAILED: &str = "opening a session must succeed";
@@ -190,6 +192,9 @@ pub enum Case {
     UnattendedAskWaits,
     UnrenderedAskWaits,
     UnattendedAskDeniedAfter,
+    LapsedLoginWaitsForAClient,
+    LoginNobodyCanShowFailsTheRun,
+    LoginWithdrawnByEscRetriesNothing,
     DroppedStreamRebinds,
     ResumeFromEverySeq,
     SlowSubscriberResumes,
@@ -278,6 +283,9 @@ macro_rules! every_case {
         #[test_case::test_case(Case::UnattendedAskWaits ; "unattended_ask_waits")]
         #[test_case::test_case(Case::UnrenderedAskWaits ; "unrendered_ask_waits")]
         #[test_case::test_case(Case::UnattendedAskDeniedAfter ; "unattended_ask_denied_after")]
+        #[test_case::test_case(Case::LapsedLoginWaitsForAClient ; "a_lapsed_login_waits_for_a_client_that_shows_it")]
+        #[test_case::test_case(Case::LoginNobodyCanShowFailsTheRun ; "a_login_nobody_can_show_fails_the_run")]
+        #[test_case::test_case(Case::LoginWithdrawnByEscRetriesNothing ; "a_login_withdrawn_by_esc_retries_nothing")]
         #[test_case::test_case(Case::DroppedStreamRebinds ; "dropped_stream_rebinds")]
         #[test_case::test_case(Case::ResumeFromEverySeq ; "resume_from_every_seq")]
         #[test_case::test_case(Case::SlowSubscriberResumes ; "slow_subscriber_resumes")]
@@ -469,6 +477,13 @@ impl Case {
             | Self::ResumeFromEverySeq
             | Self::AttendReroutesAPendingAsk
             | Self::RebindAppliesItsAttendance => guarded_then_reply(GUARDED_CALL).into(),
+            Self::LapsedLoginWaitsForAClient | Self::LoginWithdrawnByEscRetriesNothing => {
+                vec![Turn::LoginLapsed, Turn::Text(REPLY)]
+            }
+            Self::LoginNobodyCanShowFailsTheRun => blind_clients()
+                .iter()
+                .flat_map(|_| [Turn::LoginLapsed, Turn::Text(REPLY)])
+                .collect(),
             Self::AutoAllowAnswersOnlyItsOwnRuns => guarded_then_reply(GUARDED_CALL)
                 .into_iter()
                 .chain(guarded_then_reply(SECOND_GUARDED_CALL))
@@ -528,6 +543,15 @@ impl Case {
                 unattended_ask_waits(api, cwd, renders_nothing).await;
             }
             Self::UnattendedAskDeniedAfter => unattended_ask_denied_after(api, cwd).await,
+            Self::LapsedLoginWaitsForAClient => lapsed_login_waits_for_a_client(api, cwd).await,
+            Self::LoginNobodyCanShowFailsTheRun => {
+                for client in blind_clients() {
+                    unshown_login_fails_the_run(api, cwd, client).await;
+                }
+            }
+            Self::LoginWithdrawnByEscRetriesNothing => {
+                login_withdrawn_by_esc_retries_nothing(api, cwd).await;
+            }
             Self::DroppedStreamRebinds => dropped_stream_rebinds(api, cwd).await,
             Self::ResumeFromEverySeq => resume_from_every_seq(api, cwd).await,
             Self::SlowSubscriberResumes => slow_subscriber_resumes(api, cwd).await,
@@ -886,6 +910,20 @@ impl Watch {
         .expect(NOT_ASKED)
     }
 
+    /// The next ask to sign in, before its run ends, and the provider it is for.
+    async fn login_ask(&mut self) -> (AskId, String) {
+        self.find(|event| match &event.event {
+            SessionEvent::Ask {
+                id,
+                ask: Ask::Auth { provider },
+            } => Some(Some((id.clone(), provider.clone()))),
+            SessionEvent::RunEnded { .. } if event.origin.is_none() => Some(None),
+            _ => None,
+        })
+        .await
+        .expect(NOT_ASKED)
+    }
+
     /// Who answered `id`, once it is resolved.
     async fn resolved(&mut self, id: &AskId) -> (AskResolver, Option<SubscriptionId>) {
         self.find(|event| match &event.event {
@@ -978,6 +1016,25 @@ fn questions() -> AskKinds {
         question: true,
         ..permissions()
     }
+}
+
+/// A client that shows a lapsed login, as the TUI does.
+fn signs_in() -> Subscriber {
+    let asks = AskKinds {
+        auth: true,
+        ..questions()
+    };
+    subscriber(Attendance::Interactive, asks)
+}
+
+/// Every kind of client that shows none: an editor or an SDK with a permission
+/// callback, one that allows all, and `-p`.
+fn blind_clients() -> [Subscriber; 3] {
+    [
+        subscriber(Attendance::Interactive, questions()),
+        subscriber(Attendance::AutoAllow, permissions()),
+        subscriber(Attendance::Unattended, AskKinds::default()),
+    ]
 }
 
 fn subscriber(attendance: Attendance, asks: AskKinds) -> Subscriber {
@@ -1875,6 +1932,114 @@ async fn unattended_ask_denied_after(api: &dyn SessionApi, cwd: &Path) {
     let (outcome, _) = observer.run_ended().await;
     assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
     assert_eq!(observer.call(GUARDED_CALL).status, ToolStatus::Error);
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+fn signed_in(ask: &AskId) -> Command {
+    Command::Answer {
+        ask: ask.clone(),
+        answer: AskAnswer::Auth,
+    }
+}
+
+/// The run waits, also once the client that heard of it left, and takes nothing for a
+/// login but the word of one. Then it goes on where it was.
+async fn lapsed_login_waits_for_a_client(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, signs_in()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (id, provider) = watch.login_ask().await;
+    assert_eq!(provider, PROVIDER);
+    let deny = answer(&id, PermissionAnswer::Deny);
+    let refused = api.send(&watch.id, key(SECOND), deny).await;
+    assert!(
+        matches!(refused, Err(ApiError::Unsupported { .. })),
+        "{refused:?}"
+    );
+    api.detach(&watch.id).await.expect(DETACH_FAILED);
+    assert!(needs_input(api, &session).await);
+
+    let mut returning = Watch::attach(api, &session, signs_in()).await;
+    assert_eq!(returning.pending(), slice::from_ref(&id));
+    api.send(&returning.id, key(THIRD), signed_in(&id))
+        .await
+        .expect(SEND_FAILED);
+    assert_eq!(
+        returning.resolved(&id).await,
+        (AskResolver::Answered, Some(returning.id.clone()))
+    );
+    let (outcome, _) = returning.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// `unattended_asks` is `wait` here, which would park the run for good. It says why it
+/// failed after one request, so the next prompt gets the next reply.
+async fn unshown_login_fails_the_run(api: &dyn SessionApi, cwd: &Path, client: Subscriber) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, client).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    let is_login = matches!(
+        &outcome,
+        RunOutcome::Error(Failure {
+            kind: FailureKind::Auth,
+            ..
+        })
+    );
+    assert!(is_login, "{outcome:?}");
+
+    api.send(&watch.id, key(SECOND), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
+    assert!(!watch.asked());
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// The run is over with its ask. An Enter that comes too late is told so, and the next
+/// prompt gets the reply that a retry would have taken.
+async fn login_withdrawn_by_esc_retries_nothing(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, signs_in()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (id, _) = watch.login_ask().await;
+    api.send(&watch.id, key(SECOND), cancel(CancelTarget::All))
+        .await
+        .expect(SEND_FAILED);
+    let (cut, _) = watch.run_ended().await;
+    assert!(
+        matches!(
+            cut,
+            RunOutcome::Done {
+                reason: DoneReason::Cancelled,
+                ..
+            }
+        ),
+        "{cut:?}"
+    );
+    assert_eq!(watch.resolved(&id).await, (AskResolver::Withdrawn, None));
+    let late = api.send(&watch.id, key(THIRD), signed_in(&id)).await;
+    assert!(
+        rejected_with(&late, &RejectCode::AlreadyResolved),
+        "{late:?}"
+    );
+
+    api.send(&watch.id, key(FOURTH), prompt())
+        .await
+        .expect(SEND_FAILED);
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{outcome:?}");
 
     api.close(session).await.expect(CLOSE_FAILED);
 }

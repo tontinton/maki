@@ -30,7 +30,7 @@ use super::streaming::{OutputBudget, StreamError, StreamRequest, stream_with_ret
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::{McpSession, ToolDeferral};
-use crate::permissions::{PermissionManager, TaggedAnswer};
+use crate::permissions::{LOGIN_GIVE_UP, PermissionManager, TaggedAnswer};
 use crate::prompt::ResolvedPrompts;
 use crate::tools::hook::Verdict;
 use crate::tools::{
@@ -192,7 +192,6 @@ pub struct Agent<'h> {
     mcp: Option<McpSession>,
     config: AgentConfig,
     tool_output_lines: ToolOutputLines,
-    reauth: bool,
     reauth_attempts: u32,
     overflow_recoveries: u32,
     permissions: Arc<PermissionManager>,
@@ -250,7 +249,6 @@ impl<'h> Agent<'h> {
             carry_from: 0,
             defer_pins: false,
             mcp: None,
-            reauth: false,
             reauth_attempts: 0,
             overflow_recoveries: 0,
             opts: RequestOptions::default(),
@@ -298,16 +296,10 @@ impl<'h> Agent<'h> {
         self
     }
 
+    /// Whoever holds the other end answers every ask of the run, a lapsed login
+    /// ([`AgentEvent::AuthRequired`]) included.
     pub fn with_user_response_rx(mut self, rx: Arc<Mutex<UnboundedReceiver<String>>>) -> Self {
         self.user_response_rx = Some(rx);
-        self
-    }
-
-    /// On an auth error, emits [`AgentEvent::AuthRequired`] and waits on the
-    /// user response channel for a re-login instead of failing the run. Only
-    /// a frontend that answers that event may set it, and subagents inherit it.
-    pub fn with_reauth(mut self, reauth: bool) -> Self {
-        self.reauth = reauth;
         self
     }
 
@@ -1182,14 +1174,17 @@ impl<'h> Agent<'h> {
             error!(error = %err, attempts = self.reauth_attempts, "max re-auth attempts reached");
             return Err(err);
         }
-        let Some(rx) = self.user_response_rx.as_ref().filter(|_| self.reauth) else {
+        let Some(rx) = self.user_response_rx.as_ref() else {
             error!(error = %err, model = %self.model.id, self.num_turns, "stream_message failed");
             return Err(err);
         };
         self.reauth_attempts += 1;
         warn!(error = %err, attempt = self.reauth_attempts, "auth error, waiting for re-authentication");
+        // Ahead of the event, or another ask could take its answer.
+        let Ok(mut rx) = self.cancel.race(rx.lock()).await else {
+            return Err(AgentError::Cancelled);
+        };
         self.event_tx.send(AgentEvent::AuthRequired)?;
-        let mut rx = rx.lock().await;
         // A permission answer names its ask, so it is never this one's: a
         // deny for an ask withdrawn meanwhile must not stand for a login.
         loop {
@@ -1199,6 +1194,10 @@ impl<'h> Agent<'h> {
                         answered = %tagged.request_id,
                         "discarding a permission answer while waiting for re-authentication"
                     ),
+                    None if raw == LOGIN_GIVE_UP => {
+                        error!(error = %err, model = %self.model.id, self.num_turns, "stream_message failed");
+                        return Err(err);
+                    }
                     None => {
                         self.provider.refresh_auth().await?;
                         return Ok(TurnOutcome::Continue);
@@ -1310,7 +1309,6 @@ impl<'h> Agent<'h> {
             context_size: self.gauge.size(),
             tool_use_id: None,
             user_response_rx: self.user_response_rx.clone(),
-            reauth: self.reauth,
             loaded_instructions: self.loaded_instructions.clone(),
             instruction_files: self.instruction_files.clone(),
             call_instructions: CallInstructions::default(),
@@ -1703,7 +1701,7 @@ mod tests {
     use crate::agent::streaming::Streamed;
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
-    use crate::permissions::PermissionAnswer;
+    use crate::permissions::{LOGIN_RETRY, PermissionAnswer};
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::{Resumed, StoredSession, store_new};
     use crate::template::Vars;
@@ -5420,24 +5418,31 @@ mod tests {
 
     const UNAUTHORIZED: u16 = 401;
 
-    /// SDK and ACP hold a response channel for questions only, so having one
-    /// must not park a 401 on a re-login nothing will ever send.
+    /// A run nobody can answer never asks, and one that is told to give up asks no
+    /// second time. Either way the user reads why.
+    #[test_case(None, 0 ; "without_a_channel")]
+    #[test_case(Some(LOGIN_GIVE_UP), 1 ; "told_to_give_up")]
     #[tokio::test]
-    async fn auth_error_fails_the_run_without_reauth() {
+    async fn a_login_nobody_renews_fails_the_run_at_once(answer: Option<&str>, auth_asks: usize) {
         let provider = StubStreamProvider {
             fail_status: Some(UNAUTHORIZED),
             ..Default::default()
         };
         let mut history = History::new(Vec::new());
-        let (agent, mut event_rx) = make_agent(provider, &mut history);
-        let answer_rx = unbounded_channel::<String>().1;
-        let mut agent = agent.with_user_response_rx(Arc::new(AsyncMutex::new(answer_rx)));
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        if let Some(answer) = answer {
+            let (answer_tx, answer_rx) = unbounded_channel::<String>();
+            answer_tx.send(answer.to_owned()).unwrap();
+            agent = agent.with_user_response_rx(Arc::new(AsyncMutex::new(answer_rx)));
+        }
 
-        assert!(agent.run(default_input()).await.is_err());
-        assert!(
-            iter::from_fn(|| event_rx.try_recv().ok())
-                .all(|e| !matches!(e.event, AgentEvent::AuthRequired))
-        );
+        let failed = agent.run(default_input()).await;
+
+        assert!(failed.is_err_and(|error| error.is_auth_error()));
+        let asked = iter::from_fn(|| event_rx.try_recv().ok())
+            .filter(|e| matches!(e.event, AgentEvent::AuthRequired))
+            .count();
+        assert_eq!(asked, auth_asks);
     }
 
     const WITHDRAWN_ASK: &str = "toolu_withdrawn";
@@ -5447,7 +5452,7 @@ mod tests {
     /// The deny of an ask withdrawn meanwhile lands on the channel a login
     /// waits on too. Only the login's own answer retries the request.
     #[test_case(&[], 1 ; "a_stray_deny_alone_retries_nothing")]
-    #[test_case(&[""], 2 ; "the_login_after_it_retries")]
+    #[test_case(&[LOGIN_RETRY], 2 ; "the_login_after_it_retries")]
     #[tokio::test]
     async fn a_reauth_waits_past_permission_answers(logins: &[&str], auth_asks: usize) {
         let provider = StubStreamProvider {
@@ -5463,9 +5468,7 @@ mod tests {
             answer_tx.send((*login).to_owned()).unwrap();
         }
         drop(answer_tx);
-        let mut agent = agent
-            .with_user_response_rx(Arc::new(AsyncMutex::new(answer_rx)))
-            .with_reauth(true);
+        let mut agent = agent.with_user_response_rx(Arc::new(AsyncMutex::new(answer_rx)));
 
         let _ = agent.run(default_input()).await;
         let asked = iter::from_fn(|| event_rx.try_recv().ok())

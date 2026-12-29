@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
-use std::future::{Future, pending};
+use std::future::{Future, pending, ready};
 use std::io::{self, Write as _};
 use std::iter;
 use std::mem;
@@ -799,6 +799,7 @@ impl Driver {
             }),
             _ => None,
         };
+        let has_lapsed = matches!(event, AgentEvent::AuthRequired);
         let opens_root_run = subagent.is_none() && matches!(event, AgentEvent::RunStarted { .. });
         if subagent.is_none() {
             if let Some(dispatch) = self
@@ -864,6 +865,9 @@ impl Driver {
         }
         if let Some(permission) = permission {
             self.ask_permission(permission, subagent.as_ref());
+        }
+        if has_lapsed {
+            self.ask_login(run_id, subagent.as_ref());
         }
     }
 
@@ -2635,7 +2639,7 @@ impl Driver {
         id
     }
 
-    /// Nobody hears of an ask that was settled while its file was read.
+    /// Nobody hears of an ask that was settled before its turn came.
     fn raise(&mut self, Unraised { id, origin, ask }: Unraised) {
         let Some(attended) = self.router.raise(&id) else {
             return;
@@ -2653,16 +2657,7 @@ impl Driver {
     /// The file it is about is read beside the driver, since a slow disk must hold
     /// up nothing else.
     fn ask_permission(&mut self, request: PermissionRequest, subagent: Option<&SubagentInfo>) {
-        let origin = subagent
-            .and_then(|info| self.projection.origin(&info.parent_tool_use_id))
-            .cloned();
-        let given_by = match subagent {
-            Some(info) => origin
-                .as_ref()
-                .map(|origin| self.gave_subagent_work(request.run_id, info, origin))
-                .unwrap_or_default(),
-            None => self.gave_run_work(request.run_id),
-        };
+        let (origin, given_by) = self.asker(request.run_id, subagent);
         let Some(admitted) = self
             .router
             .permission_waiter(&request.id, subagent)
@@ -2701,6 +2696,53 @@ impl Driver {
             }));
             Unraised { id, origin, ask }
         }));
+    }
+
+    /// The run of `subagent`, or the one of the session, waits for its user to sign
+    /// in again. With no client attached that shows a login it fails instead. It has no
+    /// file to read, and still takes its turn in `reads`, so it never overtakes a
+    /// permission that was asked before it.
+    fn ask_login(&mut self, run_id: u64, subagent: Option<&SubagentInfo>) {
+        let (origin, given_by) = self.asker(run_id, subagent);
+        let waiter = self.router.login_waiter(subagent);
+        let admitted = waiter.and_then(|waiter| self.admit(AskKind::Auth, given_by, waiter));
+        if let Some(admitted) = admitted {
+            let provider = self.provider_of(origin.as_ref());
+            let ask = Ask::Auth { provider };
+            let id = self.park(origin.clone(), None, admitted);
+            let unraised = Unraised { id, origin, ask };
+            self.reads.push_back(Box::pin(ready(unraised)));
+        }
+    }
+
+    /// The provider that `origin` runs on, or the session. Every model is named
+    /// `provider/model`.
+    fn provider_of(&self, origin: Option<&Origin>) -> String {
+        let view = &self.log.view;
+        let of_subagent =
+            origin.and_then(|origin| view.subagents.get(&origin.child)?.model.as_ref());
+        let of_session = view.config.as_ref().map(|config| &config.model);
+        let model = of_subagent.or(of_session).map_or("", String::as_str);
+        let (provider, _) = model.split_once('/').unwrap_or((model, ""));
+        provider.to_owned()
+    }
+
+    /// The subagent that asks, `None` for the session itself, and every client that
+    /// gave it the work it asks for.
+    fn asker(
+        &self,
+        run_id: u64,
+        subagent: Option<&SubagentInfo>,
+    ) -> (Option<Origin>, Vec<SubscriptionId>) {
+        let Some(info) = subagent else {
+            return (None, self.gave_run_work(run_id));
+        };
+        let origin = self.projection.origin(&info.parent_tool_use_id).cloned();
+        let given_by = origin
+            .as_ref()
+            .map(|origin| self.gave_subagent_work(run_id, info, origin))
+            .unwrap_or_default();
+        (origin, given_by)
     }
 
     fn on_question(&mut self, raised: RaisedQuestion) {

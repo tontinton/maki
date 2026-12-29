@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use maki_agent::agent::{LoadedInstructions, base_tools, live_snapshot, told_mode, tool_dispatch};
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
-use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
+use maki_agent::permissions::{LOGIN_GIVE_UP, PermissionAnswer, TaggedAnswer};
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::registry::ToolRegistry;
 use maki_agent::tools::schema::{normalize_properties, sanitize_tool_input_schema};
@@ -61,7 +61,7 @@ use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
-use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
+use crate::runtime::{CANCELLED_MSG, active_task_cancel};
 
 const INTERRUPT_OPT: &str = "interrupt";
 const ON_EVENT_OPT: &str = "on_event";
@@ -359,8 +359,6 @@ enum Upstream {
     },
     Chat {
         host: Option<EventSender>,
-        /// A UI shows the chat, so a user can retry a lapsed login.
-        watched: bool,
         registry: BackgroundTasks,
         chat: MakiId,
         id: String,
@@ -371,8 +369,6 @@ enum Upstream {
 #[derive(Clone)]
 struct Adoption {
     call: Arc<CallScope>,
-    /// See [`Upstream::Chat`].
-    watched: bool,
     registry: BackgroundTasks,
     /// The session's `ui_id`.
     id: String,
@@ -447,19 +443,12 @@ impl Upstream {
     }
 
     /// Nobody can answer an ask sent here: no stream that carries it to a
-    /// host, no channel the answer comes back on, or for a lapsed login, which
-    /// the host raises no ask for, no UI that retries it.
-    fn unattended(&self, event: &AgentEvent, info: Option<&SubagentInfo>) -> bool {
-        let Self::Chat { host, watched, .. } = self else {
+    /// host, or no channel the answer comes back on.
+    fn unattended(&self, info: Option<&SubagentInfo>) -> bool {
+        let Self::Chat { host, .. } = self else {
             return false;
         };
-        host.is_none()
-            || match event {
-                AgentEvent::PermissionRequest { .. } => {
-                    info.is_none_or(|info| info.answer_tx.is_none())
-                }
-                _ => !watched,
-            }
+        host.is_none() || info.is_none_or(|info| info.answer_tx.is_none())
     }
 
     /// The chat a ctx session's call moved to, once it has. `None` before the
@@ -475,7 +464,6 @@ impl Upstream {
         let home = adoption.call.home()?;
         Some(Self::Chat {
             host: Some(tx.clone()),
-            watched: adoption.watched,
             registry: adoption.registry.clone(),
             chat: home.chat,
             id: adoption.id.clone(),
@@ -671,7 +659,7 @@ async fn relay_session_events(
     let mut stats = SessionStats::default();
     while let Some(envelope) = sub_events.next().await {
         upstream.follow_move();
-        if upstream.unattended(&envelope.event, subagent_info.get())
+        if upstream.unattended(subagent_info.get())
             && let Some(answer) = unattended_answer(&envelope.event)
         {
             if let Some(answers) = subagent_info.get().and_then(|i| i.answer_tx.as_ref()) {
@@ -730,15 +718,14 @@ async fn relay_session_events(
 }
 
 /// The answer to an ask that parks the run until the user replies, given in
-/// place of a user nobody can reach. A permission is refused as unattended.
-/// An auth retry rereads the credentials, and fails the run once the agent's
-/// own retry budget is spent.
+/// place of a user nobody can reach. A permission is refused as unattended, and
+/// a lapsed login fails the run.
 fn unattended_answer(event: &AgentEvent) -> Option<String> {
     match event {
         AgentEvent::PermissionRequest { id, .. } => {
             Some(TaggedAnswer::new(id, PermissionAnswer::Unattended).encode())
         }
-        AgentEvent::AuthRequired => Some(String::new()),
+        AgentEvent::AuthRequired => Some(LOGIN_GIVE_UP.to_owned()),
         _ => None,
     }
 }
@@ -1497,11 +1484,9 @@ async fn session(
         .unwrap_or_else(|| format!("session-{}", MakiId::generate()));
     let name = name.unwrap_or_default();
     let registry = BackgroundTasks::of(&lua);
-    let watched = host_ui(&lua).is_some();
     let adoption = match (&owner, &agent_ctx.call) {
         (None, Some(call)) => Some(Adoption {
             call: Arc::clone(call),
-            watched,
             registry: registry.clone(),
             id: ui_id.clone(),
         }),
@@ -1510,7 +1495,6 @@ async fn session(
     let upstream = match &owner {
         Some((session, ..)) => Upstream::Chat {
             host: AgentSeed::live(*session).map(|seed| seed.events.clone()),
-            watched,
             registry: registry.clone(),
             chat: *session,
             id: ui_id.clone(),
@@ -1662,7 +1646,6 @@ async fn session(
         stream_guard: Some(stream_guard),
         answer_rx,
         answer_tx,
-        reauth: agent_ctx.reauth,
         cancellation: Arc::clone(&cancellation),
         upstream,
         subagent_info,
@@ -1918,7 +1901,6 @@ struct RunState {
     stream_guard: Option<EventStreamGuard>,
     answer_rx: Option<Arc<AsyncMutex<UnboundedReceiver<String>>>>,
     answer_tx: Option<UnboundedSender<String>>,
-    reauth: bool,
     cancellation: Arc<SessionCancellation>,
     upstream: Upstream,
     subagent_info: Arc<OnceLock<SubagentInfo>>,
@@ -2021,7 +2003,6 @@ impl RunState {
                 context: Arc::clone(&self.context),
             },
         )
-        .with_reauth(self.reauth)
         .with_mode(self.mode.clone())
         .with_loaded_instructions(
             self.loaded_instructions.clone(),
@@ -3743,11 +3724,10 @@ mod tests {
         (upstream, parent_rx)
     }
 
-    fn chat_upstream(watched: bool) -> (Upstream, UnboundedReceiver<Envelope>) {
+    fn chat_upstream() -> (Upstream, UnboundedReceiver<Envelope>) {
         let (host_tx, host_rx) = unbounded_channel();
         let upstream = Upstream::Chat {
             host: Some(EventSender::new(host_tx, RUN_ID)),
-            watched,
             registry: BackgroundTasks::default(),
             chat: MakiId::generate(),
             id: PARENT_ID.into(),
@@ -3768,27 +3748,17 @@ mod tests {
         TaggedAnswer::new(REQUEST_ID, PermissionAnswer::Unattended).encode()
     }
 
-    #[derive(Clone, Copy)]
-    enum ChatStream {
-        Gone,
-        Unwatched,
-        Watched,
-    }
-
-    /// An ask parks its run until someone answers. The host raises every
-    /// permission it can answer, and only a UI retries a lapsed login. The
-    /// relay answers the rest in place of a user nobody can reach, so each ask
-    /// is answered by exactly one of them.
-    #[test_case(permission_ask, ChatStream::Gone, Some(unattended_permission()) ; "permission_without_a_stream")]
-    #[test_case(permission_ask, ChatStream::Unwatched, None ; "permission_headless")]
-    #[test_case(permission_ask, ChatStream::Watched, None ; "permission_in_a_ui")]
-    #[test_case(|| AgentEvent::AuthRequired, ChatStream::Gone, Some(String::new()) ; "auth_without_a_stream")]
-    #[test_case(|| AgentEvent::AuthRequired, ChatStream::Unwatched, Some(String::new()) ; "auth_headless")]
-    #[test_case(|| AgentEvent::AuthRequired, ChatStream::Watched, None ; "auth_in_a_ui")]
+    /// An ask parks its run until someone answers. The host raises every one it
+    /// hears of. Without a stream to it the relay answers in place of a user
+    /// nobody can reach, so each ask is answered by exactly one of them.
+    #[test_case(permission_ask, false, Some(unattended_permission()) ; "permission_without_a_stream")]
+    #[test_case(permission_ask, true, None ; "permission_with_a_host")]
+    #[test_case(|| AgentEvent::AuthRequired, false, Some(LOGIN_GIVE_UP.to_owned()) ; "auth_without_a_stream")]
+    #[test_case(|| AgentEvent::AuthRequired, true, None ; "auth_with_a_host")]
     #[tokio::test]
     async fn an_ask_goes_up_or_is_answered_here_but_never_both(
         ask: fn() -> AgentEvent,
-        stream: ChatStream,
+        has_host: bool,
         answered: Option<String>,
     ) {
         let (answer_tx, mut answer_rx) = unbounded_channel();
@@ -3798,8 +3768,8 @@ mod tests {
             ..subagent_info().get().unwrap().clone()
         })
         .unwrap();
-        let (mut upstream, mut host_rx) = chat_upstream(matches!(stream, ChatStream::Watched));
-        if let (ChatStream::Gone, Upstream::Chat { host, .. }) = (stream, &mut upstream) {
+        let (mut upstream, mut host_rx) = chat_upstream();
+        if !has_host && let Upstream::Chat { host, .. } = &mut upstream {
             *host = None;
         }
         let (guard, sub_events) = event_stream();
@@ -3831,7 +3801,7 @@ mod tests {
     /// anyway reaches nobody who could answer it.
     #[tokio::test]
     async fn an_ask_nobody_can_answer_goes_nowhere() {
-        let (upstream, mut host_rx) = chat_upstream(true);
+        let (upstream, mut host_rx) = chat_upstream();
         let (guard, sub_events) = event_stream();
         guard.sender(RUN_ID).send(permission_ask()).unwrap();
         drop(guard);
@@ -3984,12 +3954,11 @@ mod tests {
         }
     }
 
-    /// The stream of the chat hears all a task says, its asks included, with a
-    /// UI or without one. What names no session would read as the chat's own.
-    #[test_case(true ; "in_a_ui")]
-    #[test_case(false ; "headless")]
-    fn a_plugin_task_reports_on_the_stream_of_its_chat(watched: bool) {
-        let (upstream, mut host_rx) = chat_upstream(watched);
+    /// The stream of the chat hears all a task says, its asks included. What
+    /// names no session would read as the chat's own.
+    #[test]
+    fn a_plugin_task_reports_on_the_stream_of_its_chat() {
+        let (upstream, mut host_rx) = chat_upstream();
         let info = subagent_info().get().unwrap().clone();
 
         upstream.open_task(info.clone());
@@ -4025,16 +3994,15 @@ mod tests {
 
     /// Runs a nested session whose call moved inside an outer one, and returns
     /// what the host heard, by name.
-    async fn moved_inside(outer_moved: bool, watched: bool) -> Vec<String> {
+    async fn moved_inside(outer_moved: bool) -> Vec<String> {
         let (outer, mut host_rx) = if outer_moved {
-            chat_upstream(watched)
+            chat_upstream()
         } else {
             parent_upstream()
         };
         let (guard, outer_events) = event_stream();
         let inner = Upstream::Chat {
             host: Some(guard.sender(RUN_ID)),
-            watched,
             registry: BackgroundTasks::default(),
             chat: MakiId::generate(),
             id: NESTED_ID.into(),
@@ -4080,14 +4048,12 @@ mod tests {
 
     /// The nested session goes up under the outer one's stamp, so its ends
     /// must not end the outer one.
-    #[test_case(true, true ; "outer_in_the_background")]
-    #[test_case(false, true ; "outer_in_the_foreground")]
-    #[test_case(true, false ; "outer_in_the_background_headless")]
-    #[test_case(false, false ; "outer_in_the_foreground_headless")]
+    #[test_case(true ; "outer_in_the_background")]
+    #[test_case(false ; "outer_in_the_foreground")]
     #[tokio::test]
-    async fn the_host_hears_a_moved_nested_session(outer_moved: bool, watched: bool) {
+    async fn the_host_hears_a_moved_nested_session(outer_moved: bool) {
         assert_eq!(
-            moved_inside(outer_moved, watched).await,
+            moved_inside(outer_moved).await,
             [
                 "text_delta",
                 "turn_complete",
@@ -4103,7 +4069,7 @@ mod tests {
     #[tokio::test]
     async fn relay_to_chat_forwards_run_ends_and_closes_the_task() {
         let (done_tx, done_rx) = watch::channel((0, SessionStats::default()));
-        let (upstream, mut host_rx) = chat_upstream(true);
+        let (upstream, mut host_rx) = chat_upstream();
 
         relay_session_events(
             relayed_run(),
@@ -4144,7 +4110,6 @@ mod tests {
             tx: EventSender::new(parent_tx, RUN_ID),
             adoption: Some(Adoption {
                 call: Arc::clone(&call),
-                watched: true,
                 registry: registry.clone(),
                 id: PARENT_ID.into(),
             }),
@@ -4207,7 +4172,7 @@ mod tests {
         drop(settle);
         drop(guard);
         let (done_tx, done_rx) = watch::channel((0, SessionStats::default()));
-        let (upstream, mut host_rx) = chat_upstream(true);
+        let (upstream, mut host_rx) = chat_upstream();
 
         relay_session_events(
             sub_events,

@@ -74,7 +74,6 @@ use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, s
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
-use maki_agent::tools::MAIN_TASK_ID;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf, SharedMessages};
@@ -88,7 +87,7 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
-use maki_protocol::{AskId, BtwId, CommandKey, Cursor, SessionView, ToolCallId};
+use maki_protocol::{AskAnswer, AskId, BtwId, CommandKey, Cursor, SessionView, ToolCallId};
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
 use maki_server::PluginFeed;
@@ -643,7 +642,6 @@ pub struct App {
     background_deadline: Option<Instant>,
     pub(crate) queue: MessageQueue,
     recoverable_queue: Vec<Waiting>,
-    pub answer_tx: Option<UnboundedSender<String>>,
     /// Bumped whenever the host opens a prompt, see [`Self::open_prompt`].
     /// The plugin windows that need input count their own, see
     /// [`Self::prompts`].
@@ -832,7 +830,6 @@ impl App {
             background_deadline: None,
             queue: MessageQueue::default(),
             recoverable_queue: Vec::new(),
-            answer_tx: None,
             prompts_opened: 0,
             run_id: 0,
             retry_info: None,
@@ -1463,44 +1460,23 @@ impl App {
         }
     }
 
-    /// Who hears that the user retries a lapsed login of {idx}. A tool task
-    /// without a channel of its own shares its turn's. A plugin task without
-    /// one has nobody to ask, so its run fails rather than park, and its caller
-    /// hears. A finished chat has no run left to answer, and the turn's channel
-    /// is not its to borrow.
-    fn answer_channel(&self, idx: usize) -> Option<&UnboundedSender<String>> {
-        let chat = &self.chats[idx];
-        if chat.is_finished() {
-            return None;
-        }
-        match (&chat.answer_tx, &chat.plugin) {
-            (Some(tx), _) => Some(tx),
-            (None, None) => self.answer_tx.as_ref(),
-            (None, Some(_)) => None,
-        }
-    }
-
     /// The main turn waits on expired credentials: its own run or a
     /// subagent still on it. A task off the turn waits without holding it.
     fn turn_awaits_auth(&self) -> bool {
-        self.chats
-            .iter()
-            .any(|chat| chat.auth_parked && chat.plugin.is_none())
+        self.lapsed_logins()
+            .any(|(_, idx)| self.chats[idx].plugin.is_none())
     }
 
     /// One Enter retries every parked run: a lapsed login fails each of
     /// them, and one left out would wait forever.
-    fn retry_auth(&mut self) {
-        for idx in 0..self.chats.len() {
-            if !mem::take(&mut self.chats[idx].auth_parked) {
-                continue;
-            }
-            if let Some(tx) = self.answer_channel(idx) {
-                let _ = tx.send(String::new());
-            }
-            let thread = self.chats[idx].task_id_or_main();
-            self.tapped.forget_login(&thread);
-        }
+    fn retry_auth(&mut self) -> Vec<Action> {
+        let asks: Vec<AskId> = self.lapsed_logins().map(|(ask, _)| ask.clone()).collect();
+        self.answered_asks.extend(asks.iter().cloned());
+        let answer = |ask| Action::AnswerForm {
+            ask,
+            answer: AskAnswer::Auth,
+        };
+        asks.into_iter().map(answer).collect()
     }
 
     fn scroll_at(&mut self, column: u16, row: u16, delta: i32) -> Option<SelectionZone> {
@@ -2768,14 +2744,15 @@ impl App {
 
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
         let sending = self.sending(&sub.text, !sub.images.is_empty());
-        self.retry_auth();
-        match sending {
+        let mut actions = self.retry_auth();
+        actions.extend(match sending {
             Sending::AuthRetry | Sending::Nothing => vec![],
             Sending::Exit => self.quit(),
             Sending::Shell(prefix) => self.run_shell_line(prefix),
             Sending::Message if self.is_main_chat() => self.submit_or_queue(sub.into()),
             Sending::Message => self.queue_for_subagent(sub.into()),
-        }
+        });
+        actions
     }
 
     fn run_shell_line(&mut self, prefix: ShellPrefix) -> Vec<Action> {
@@ -2809,7 +2786,6 @@ impl App {
         self.retry_info = None;
         self.close_all_overlays();
         self.finish_subagents(TaskOutcome::Cancelled, CANCELLED_TEXT);
-        self.chats[MAIN_CHAT].auth_parked = false;
         self.shell.cancel_all();
         for chat in self.chats.iter_mut().filter(|c| c.plugin.is_none()) {
             chat.flush();
@@ -2832,7 +2808,6 @@ impl App {
         self.run_id = self.run_id.max(through + 1);
         self.first_live = self.first_live.max(through + 1);
         self.root_cut = true;
-        self.tapped.forget_login(MAIN_TASK_ID);
     }
 
     fn handle_subagent_cancel(&mut self) -> Vec<Action> {

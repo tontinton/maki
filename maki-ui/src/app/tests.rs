@@ -68,9 +68,10 @@ use maki_lua::{
     Split, TextEdit, UiAction, WinCommand, WinEvent,
 };
 use maki_protocol::{
-    Ask, AskId, CommandKey, CommittedMessage, Cursor, CursorSide, MessageId, PermissionAsk,
-    ProjectAnswers as HostProjectAnswers, Question, QueueItemId, Seq, Sequenced, SessionConfig,
-    SessionEvent, SessionId, SessionTotals, SessionView, SubagentEnd, SubagentStatus, ToolCallId,
+    Ask, AskAnswer, AskId, AskResolver, CommandKey, CommittedMessage, Cursor, CursorSide,
+    MessageId, PermissionAsk, ProjectAnswers as HostProjectAnswers, Question, QueueItemId, Seq,
+    Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, SubagentEnd,
+    SubagentStatus, ToolCallId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -435,21 +436,13 @@ pub(crate) fn reopen(app: &mut App) {
 }
 
 pub(crate) fn subagent_info(parent_id: &str, name: &str) -> SubagentInfo {
-    subagent_info_with_tx(parent_id, name, None)
-}
-
-fn subagent_info_with_tx(
-    parent_id: &str,
-    name: &str,
-    answer_tx: Option<UnboundedSender<String>>,
-) -> SubagentInfo {
     SubagentInfo {
         parent_tool_use_id: parent_id.into(),
         name: name.into(),
         prompt: None,
         model: None,
         opts: None,
-        answer_tx,
+        answer_tx: None,
         control: Arc::default(),
         parent_call: None,
         plugin: Some(Arc::from(SLOW_TOOL)),
@@ -3172,7 +3165,8 @@ fn compact_during_streaming_queues_item(cmdline: &str) {
 #[test]
 fn cancel_clears_main_auth_park() {
     let mut app = streaming_app();
-    app.chats[MAIN_CHAT].auth_parked = true;
+    login_lapses(&mut app, None);
+    assert!(app.awaiting_input());
     cancel_app(&mut app);
     assert!(!app.awaiting_input());
 }
@@ -5829,7 +5823,7 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Reload, false, false ; "reload_holds_the_wake")]
 #[test_case(exit_once_done, true, true ; "exit_on_done_lets_the_wake_go_first")]
-#[test_case(|app| app.chats[MAIN_CHAT].auth_parked = true, false, false ; "prompt_holds_the_wake")]
+#[test_case(|app| { login_lapses(app, None); }, false, false ; "prompt_holds_the_wake")]
 #[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
 #[test_case(open_pack_review, false, false ; "pack_review_holds_the_wake")]
 fn a_pending_wake_is_work_only_while_it_may_run(
@@ -6647,6 +6641,50 @@ fn retry_clears_subagent_in_progress_tools() {
     assert!(app.retry_info.is_none());
 }
 
+/// The host asks to sign in again, for the session or for the subagent the call
+/// `task` opened, which names the ask then.
+fn login_lapses(app: &mut App, task: Option<&str>) -> AskId {
+    let id = AskId(task.unwrap_or(FIRST_ASK).into());
+    let provider = TEST_MODEL_SPEC.into();
+    let asked = SessionEvent::Ask {
+        id: id.clone(),
+        ask: Ask::Auth { provider },
+    };
+    let mut told = told_alone(asked);
+    let mut subagents = app.view.subagents.values().map(|it| &it.origin);
+    told.event.origin = task.map(|task| {
+        let origin = subagents.find(|it| it.parent_tool_call.0 == *task);
+        origin.unwrap().clone()
+    });
+    app.follow(told, |_| {});
+    id
+}
+
+/// The host settled `ask` without this tab.
+fn login_settles(app: &mut App, ask: &AskId) {
+    app.follow(
+        told_alone(SessionEvent::AskResolved {
+            id: ask.clone(),
+            resolver: AskResolver::Withdrawn,
+        }),
+        |_| {},
+    );
+    app.ask_resolved(ask, None);
+}
+
+/// Enter sent the host the word to try again for each of `asks`, in order.
+#[track_caller]
+fn assert_retries(actions: &[Action], asks: &[AskId]) {
+    let retried = actions.iter().filter_map(|action| match action {
+        Action::AnswerForm {
+            ask,
+            answer: AskAnswer::Auth,
+        } => Some(ask),
+        _ => None,
+    });
+    assert_eq!(retried.collect::<Vec<_>>(), asks.iter().collect::<Vec<_>>());
+}
+
 fn auth_retry_enter(app: &mut App) -> Vec<Action> {
     app.update(Msg::Key(key(KeyCode::Enter)))
 }
@@ -6657,36 +6695,17 @@ fn auth_retry_type_then_enter(app: &mut App) -> Vec<Action> {
 
 #[test_case(auth_retry_enter          ; "bare_enter")]
 #[test_case(auth_retry_type_then_enter ; "typed_text_then_enter")]
-fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    let (tx, mut rx) = unbounded_channel();
-    app.answer_tx = Some(tx);
-
-    app.update(agent_msg(AgentEvent::AuthRequired));
+fn auth_retry_answers_the_host_once(submit: fn(&mut App) -> Vec<Action>) {
+    let mut app = streaming_app();
+    let ask = login_lapses(&mut app, None);
+    assert_eq!(app.chats[0].last_message_text(), AUTH_EXPIRED_MSG);
     assert!(app.awaiting_input());
 
     let actions = submit(&mut app);
-    assert!(actions.is_empty());
+    assert_eq!(actions.len(), 1);
+    assert_retries(&actions, &[ask]);
     assert!(!app.awaiting_input());
-    assert_eq!(rx.try_recv().unwrap(), "");
-}
-
-fn app_with_subagent_tx(id: &str) -> (App, UnboundedReceiver<String>, UnboundedReceiver<String>) {
-    let (sub_tx, sub_rx) = unbounded_channel();
-    let (main_tx, main_rx) = unbounded_channel();
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    app.answer_tx = Some(main_tx);
-    app.update(agent_msg(tool_start(id, TASK_TOOL)));
-    app.update(Msg::Agent(Box::new(Envelope {
-        event: AgentEvent::TextDelta { text: "x".into() },
-        subagent: Some(subagent_info_with_tx(id, "research", Some(sub_tx))),
-        run_id: 1,
-    })));
-    (app, sub_rx, main_rx)
+    assert_retries(&auth_retry_enter(&mut app), &[]);
 }
 
 /// What the host says when it asks about {call} of {tool}.
@@ -6828,65 +6847,41 @@ fn a_rebuilt_catch_up_drops_the_asks_settled_away() {
 }
 
 #[test]
-fn auth_required_in_subagent_shows_in_both_chats() {
-    let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx("sub1");
-    app.update(subagent_msg(
-        AgentEvent::AuthRequired,
-        "sub1",
-        Some("research"),
-    ));
+fn a_login_lapsed_in_a_subagent_shows_in_both_chats() {
+    let mut app = app_with_subagent_id("sub1");
+    let ask = login_lapses(&mut app, Some("sub1"));
 
     assert_eq!(app.chats[1].last_message_text(), AUTH_EXPIRED_MSG);
     assert_eq!(app.chats[0].last_message_text(), AUTH_EXPIRED_MSG);
-    assert!(app.chats[1].auth_parked);
     assert!(app.awaiting_input(), "a subagent on the turn holds it");
-}
 
-#[test]
-fn auth_retry_in_subagent_routes_to_subagent_channel() {
-    let (mut app, mut sub_rx, mut main_rx) = app_with_subagent_tx("sub1");
-    app.update(subagent_msg(
-        AgentEvent::AuthRequired,
-        "sub1",
-        Some("research"),
-    ));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-
-    assert!(actions.is_empty());
-    assert!(!app.chats[1].auth_parked);
-    assert_eq!(sub_rx.try_recv().unwrap(), "");
-    assert!(main_rx.try_recv().is_err());
+    assert_retries(&auth_retry_enter(&mut app), &[ask]);
+    assert!(!app.awaiting_input());
 }
 
 #[test]
 fn cancel_clears_subagent_auth_retry() {
-    let (mut app, mut sub_rx, _main_rx) = app_with_subagent_tx("sub1");
-    app.update(subagent_msg(
-        AgentEvent::AuthRequired,
-        "sub1",
-        Some("research"),
-    ));
+    let mut app = app_with_subagent_id("sub1");
+    login_lapses(&mut app, Some("sub1"));
 
     cancel_app(&mut app);
 
-    assert!(!app.chats[1].auth_parked);
     assert!(!app.awaiting_input());
-    assert!(sub_rx.try_recv().is_err());
+    assert_retries(&auth_retry_enter(&mut app), &[]);
 }
 
+/// The host told of the login before it heard of the Esc.
 #[test]
-fn stale_auth_required_after_cancel_is_dropped() {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 2;
+fn a_login_that_lapsed_as_esc_hit_is_dropped() {
+    let mut app = streaming_app();
+    cancel_app(&mut app);
     let count_before = app.chats[0].message_count();
-    app.update(Msg::Agent(Box::new(Envelope {
-        event: AgentEvent::AuthRequired,
-        subagent: None,
-        run_id: 1,
-    })));
+
+    login_lapses(&mut app, None);
+
     assert!(!app.awaiting_input());
     assert_eq!(app.chats[0].message_count(), count_before);
+    assert_retries(&auth_retry_enter(&mut app), &[]);
 }
 
 /// Output that mutates a segment already on screen, rather than appending a
@@ -8043,13 +8038,9 @@ fn assert_unsent(app: &App, actions: &[Action], left: &str) {
     assert_eq!(app.input_box.buffer.value(), left);
 }
 
-/// Streams a turn on {app}, and returns where its answers to the agent go.
-fn answer_channel(app: &mut App) -> UnboundedReceiver<String> {
+fn start_turn(app: &mut App) {
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answer_rx) = unbounded_channel();
-    app.answer_tx = Some(answer_tx);
-    answer_rx
 }
 
 /// The agent's own request, which the host raises as its ask.
@@ -8106,7 +8097,7 @@ fn held_keys_never_answer_a_prompt_that_opened_while_they_waited(
     let mut app = test_app();
     let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     setup(&mut app);
-    let _answers = answer_channel(&mut app);
+    start_turn(&mut app);
 
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_keys(&mut app, "y");
@@ -8162,7 +8153,7 @@ fn a_modal_toggled_open_counts_as_a_prompt_opened(cmdline: &str) {
 fn held_keys_follow_a_window_the_handler_opened_over_a_prompt() {
     let mut app = test_app();
     let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
-    app.chats[MAIN_CHAT].auth_parked = true;
+    login_lapses(&mut app, None);
 
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_keys(&mut app, "x");
@@ -8229,7 +8220,7 @@ fn ctrl_c_first_drops_the_held_keys(text: &str, streaming: bool) {
     let (mut app, probe) = app_binding(KeyCode::Char('a'));
     type_keys(&mut app, text);
     if streaming {
-        let _answers = answer_channel(&mut app);
+        start_turn(&mut app);
     }
 
     let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
@@ -8266,7 +8257,7 @@ fn ctrl_c_first_drops_the_held_keys(text: &str, streaming: bool) {
 #[test]
 fn a_streaming_esc_waits_its_turn_then_cancels() {
     let (mut app, probe) = app_binding(KeyCode::Tab);
-    let _answers = answer_channel(&mut app);
+    start_turn(&mut app);
 
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_keys(&mut app, "x");
@@ -9927,11 +9918,10 @@ fn a_command_a_plugin_wrote_runs_once_the_user_retypes_it() {
 #[test]
 fn a_login_retry_leaves_the_input_alone() {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
-    app.chats[MAIN_CHAT].auth_parked = true;
+    let ask = login_lapses(&mut app, None);
     write_as(&mut app, SHELL_LINE, named(only(Permission::Input)));
 
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(!app.chats[MAIN_CHAT].auth_parked);
+    assert_retries(&auth_retry_enter(&mut app), &[ask]);
     assert_eq!(app.input_box.buffer.value(), SHELL_LINE);
     assert!(app.input_box.history().is_empty());
 }
@@ -12401,21 +12391,22 @@ fn stop_in_its_tab(app: &mut App) {
     app.update(Msg::Key(key(KeyCode::Esc)));
 }
 
-/// The answer sender lives on the chat, so whatever ends the chat or drops
-/// it lets go of the sender, adopted or not.
+/// The inbox lives on the chat, so whatever ends the chat or drops it lets go
+/// of the inbox, adopted or not.
 #[test_case(|_| {}, stop_in_its_tab         ; "stopped")]
 #[test_case(|_| {}, end_turn                ; "swept_at_turn_end")]
 #[test_case(|_| {}, new_session             ; "dropped_by_new_session")]
 #[test_case(receive_receipt, stop_in_its_tab ; "adopted_then_stopped")]
 #[test_case(receive_receipt, new_session     ; "adopted_then_new_session")]
-fn an_ended_task_lets_go_of_its_answer_sender(setup: fn(&mut App), end: fn(&mut App)) {
-    let (mut app, sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
+fn an_ended_task_lets_go_of_its_inbox(setup: fn(&mut App), end: fn(&mut App)) {
+    let mut app = app_with_subagent_id(TASK_ID);
+    let inbox = Arc::downgrade(app.chats[1].control.as_ref().unwrap());
     setup(&mut app);
-    assert!(!sub_rx.is_closed());
+    assert!(inbox.upgrade().is_some());
 
     end(&mut app);
 
-    assert!(sub_rx.is_closed());
+    assert!(inbox.upgrade().is_none());
 }
 
 #[test]
@@ -12761,7 +12752,7 @@ fn notification_message_and_urgency(
 #[test]
 fn attention_prioritizes_permission_and_normalizes_tool() {
     let mut app = test_app();
-    app.chats[MAIN_CHAT].auth_parked = true;
+    login_lapses(&mut app, None);
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
@@ -12787,10 +12778,10 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
 #[test]
 fn attention_classifies_auth_and_ready_plan() {
     let mut app = test_app();
-    app.chats[MAIN_CHAT].auth_parked = true;
+    let ask = login_lapses(&mut app, None);
     assert_eq!(app.attention(), Some(Attention::Authentication));
 
-    app.chats[MAIN_CHAT].auth_parked = false;
+    login_settles(&mut app, &ask);
     app.state.mode = Mode::Plan;
     app.state.plan = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
@@ -14354,7 +14345,7 @@ fn an_adopted_subagents_events_outlive_its_run() {
 /// the host alone.
 #[test]
 fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
-    let (mut app, sub_rx, main_rx) = app_with_subagent_tx(TASK_ID);
+    let mut app = app_with_subagent_id(TASK_ID);
     receive_receipt(&mut app);
     end_turn(&mut app);
 
@@ -14363,8 +14354,6 @@ fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
 
     assert_allowed(&actions, FIRST_ASK);
     assert!(!app.permission_prompt.is_open());
-    assert!(sub_rx.is_empty(), "the host hands the answer on");
-    assert!(main_rx.is_empty());
 }
 
 /// The agent's own request reaches the tab too, and only the host's ask of it
@@ -14390,7 +14379,7 @@ fn ask_as_the_moved_subagent(app: &mut App) {
 /// on one: the prompt takes the keys first, Esc included.
 #[test]
 fn esc_cannot_cancel_the_turn_over_a_moved_subagents_ask() {
-    let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
+    let mut app = app_with_subagent_id(TASK_ID);
     receive_receipt(&mut app);
     ask_as_the_moved_subagent(&mut app);
 
@@ -14478,16 +14467,15 @@ fn speak_after_the_move(app: &mut App, info: SubagentInfo) {
 
 /// A `task` call that moved before its subagent spoke got a tab copied from
 /// its row. The first event of the session completes the tab: it takes
-/// messages and login retries, and shows the prompt the subagent was given,
-/// once, the way a tab the subagent opened itself does.
+/// messages, and shows the prompt the subagent was given, once, the way a tab
+/// the subagent opened itself does.
 #[test]
 fn a_task_call_moved_before_its_subagent_spoke_gets_a_full_tab() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
     app.update(agent_msg(moved_done(MOVED_ID)));
     let control = Arc::new(SessionControl::default());
-    let (answer_tx, _answer_rx) = unbounded_channel();
-    let mut info = subagent_info_with_tx(MOVED_ID, RESEARCH_NAME, Some(answer_tx));
+    let mut info = subagent_info(MOVED_ID, RESEARCH_NAME);
     info.model = Some(MOVED_MODEL.into());
     info.opts = Some(MOVED_OPTS);
     info.control = Arc::clone(&control);
@@ -14503,7 +14491,6 @@ fn a_task_call_moved_before_its_subagent_spoke_gets_a_full_tab() {
             .as_ref()
             .is_some_and(|tab_control| Arc::ptr_eq(tab_control, &control))
     );
-    assert!(tab.answer_tx.is_some());
     assert_eq!(tab.model_id.as_deref(), Some(MOVED_MODEL));
     assert_eq!(tab.opts, Some(MOVED_OPTS));
     assert_eq!(tab.task_status(), TaskStatus::Working);
@@ -14841,20 +14828,13 @@ fn clicking_a_moved_row_whose_tab_is_gone_takes_the_rows_own_click() {
     assert_eq!(app.active_chat, MAIN_CHAT);
 }
 
-/// A `task` call moved off its turn, whose subagent asks the user through a
-/// channel of its own.
-fn app_with_moved_subagent() -> (App, UnboundedReceiver<String>, UnboundedReceiver<String>) {
+/// A `task` call moved off its turn, whose subagent spoke since.
+fn app_with_moved_subagent() -> App {
     let mut app = streaming_app();
-    let (main_tx, main_rx) = unbounded_channel();
-    app.answer_tx = Some(main_tx);
     app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
     app.update(agent_msg(moved_done(MOVED_ID)));
-    let (answer_tx, answer_rx) = unbounded_channel();
-    speak_after_the_move(
-        &mut app,
-        subagent_info_with_tx(MOVED_ID, RESEARCH_NAME, Some(answer_tx)),
-    );
-    (app, answer_rx, main_rx)
+    speak_after_the_move(&mut app, subagent_info(MOVED_ID, RESEARCH_NAME));
+    app
 }
 
 /// Every run that parked gets the retry: one left out would wait forever.
@@ -14862,75 +14842,57 @@ fn app_with_moved_subagent() -> (App, UnboundedReceiver<String>, UnboundedReceiv
 #[test_case(false ; "enter")]
 #[test_case(true  ; "esc_then_enter")]
 fn one_enter_retries_every_run_parked_on_auth(esc_first: bool) {
-    let (mut app, mut sub_rx, mut main_rx) = app_with_moved_subagent();
-    app.update(agent_msg(AgentEvent::AuthRequired));
-    moved_subagent_event(&mut app, MOVED_ID, AgentEvent::AuthRequired);
-    let tab = app.chat_of_task(MOVED_ID).unwrap();
+    let mut app = app_with_moved_subagent();
+    let of_the_turn = login_lapses(&mut app, None);
+    let of_the_task = login_lapses(&mut app, Some(MOVED_ID));
+    let mut parked = vec![of_the_turn, of_the_task];
 
     if esc_first {
         cancel_app(&mut app);
-        assert!(!app.chats[MAIN_CHAT].auth_parked);
-        assert!(app.chats[tab].auth_parked);
+        parked.remove(0);
     }
-    app.update(Msg::Key(key(KeyCode::Enter)));
 
-    assert_eq!(sub_rx.try_recv(), Ok(String::new()));
-    assert_eq!(main_rx.try_recv().is_ok(), !esc_first);
-    assert!(!app.chats[MAIN_CHAT].auth_parked);
-    assert!(!app.chats[tab].auth_parked);
-}
-
-fn login_lapses() -> AgentEvent {
-    AgentEvent::AuthRequired
-}
-
-fn subagent_goes_on() -> AgentEvent {
-    AgentEvent::TextDelta {
-        text: TOOL_OUTPUT_LINE.into(),
-    }
-}
-
-fn subagent_closes() -> AgentEvent {
-    AgentEvent::StreamClosed
+    assert_retries(&auth_retry_enter(&mut app), &parked);
+    assert_retries(&auth_retry_enter(&mut app), &[]);
 }
 
 /// What happens before the receipt of a call lands.
 enum BeforeReceipt {
     Esc,
-    Says(fn() -> AgentEvent),
+    LoginLapses,
+    LoginSettles,
 }
 
 /// Esc sweeps the chat ahead of the receipt that adopts it, and a chat that was
-/// swept cannot park. The subagent says nothing more until the login is
-/// retried, so the receipt has to park it.
-#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::Says(login_lapses)], true ; "lapsed_after_esc")]
-#[test_case(&[BeforeReceipt::Says(login_lapses), BeforeReceipt::Esc], true ; "lapsed_before_esc")]
-#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::Says(login_lapses), BeforeReceipt::Says(subagent_goes_on)], false ; "went_on")]
-#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::Says(login_lapses), BeforeReceipt::Says(subagent_closes)], false ; "closed")]
+/// swept waits on no login. The subagent says nothing more until the login is
+/// retried, so the receipt has to bring it back.
+#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::LoginLapses], true ; "lapsed_after_esc")]
+#[test_case(&[BeforeReceipt::LoginLapses, BeforeReceipt::Esc], true ; "lapsed_before_esc")]
+#[test_case(&[BeforeReceipt::Esc, BeforeReceipt::LoginLapses, BeforeReceipt::LoginSettles], false ; "settled_by_then")]
 fn a_login_that_lapsed_as_esc_hit_is_retried_once_its_call_moved(
     steps: &[BeforeReceipt],
     parked: bool,
 ) {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
-    let (answer_tx, mut answers) = unbounded_channel();
-    let info = subagent_info_with_tx(MOVED_ID, RESEARCH_NAME, Some(answer_tx));
-    speak_after_the_move(&mut app, info.clone());
+    speak_after_the_move(&mut app, subagent_info(MOVED_ID, RESEARCH_NAME));
+    let ask = AskId(MOVED_ID.into());
     for step in steps {
         match step {
             BeforeReceipt::Esc => cancel_app(&mut app),
-            BeforeReceipt::Says(event) => {
-                task_event(&mut app, info.clone(), SLOW_TOOL, event(), MOVED_RUN);
+            BeforeReceipt::LoginLapses => {
+                login_lapses(&mut app, Some(MOVED_ID));
             }
+            BeforeReceipt::LoginSettles => login_settles(&mut app, &ask),
         }
     }
     app.update(agent_msg(moved_done(MOVED_ID)));
 
-    let tab = app.chat_of_task(MOVED_ID).unwrap();
-    assert_eq!(app.chats[tab].auth_parked, parked);
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    assert_eq!(answers.try_recv().is_ok(), parked);
-    assert!(app.tapped.awaits_no_login());
+    let tab = &app.chats[app.chat_of_task(MOVED_ID).unwrap()];
+    let mut rows = (0..tab.message_count()).filter_map(|row| tab.message_at(row));
+    assert_eq!(rows.any(|row| row.text == AUTH_EXPIRED_MSG), parked);
+    let asks = Vec::from_iter(parked.then_some(ask));
+    assert_retries(&auth_retry_enter(&mut app), &asks);
 }
 
 /// A task off the turn waiting on auth holds nothing of the main session:
@@ -14938,70 +14900,45 @@ fn a_login_that_lapsed_as_esc_hit_is_retried_once_its_call_moved(
 /// user's, sent as usual on top of the retry.
 #[test]
 fn a_task_awaiting_auth_lets_the_main_chat_go_on() {
-    let (mut app, mut sub_rx, _main_rx) = app_with_moved_subagent();
+    let mut app = app_with_moved_subagent();
     end_turn(&mut app);
-    moved_subagent_event(&mut app, MOVED_ID, AgentEvent::AuthRequired);
+    let ask = login_lapses(&mut app, Some(MOVED_ID));
 
     assert!(!app.awaiting_input());
     assert_eq!(app.attention(), None);
 
     let actions = type_and_submit(&mut app, QUEUED_PROMPT);
 
-    assert_eq!(sub_rx.try_recv(), Ok(String::new()));
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == QUEUED_PROMPT));
+    assert_retries(&actions, &[ask]);
+    assert!(matches!(&actions[..], [_, Action::SendMessage(s)] if s.message == QUEUED_PROMPT));
 }
 
-/// A task that ended while parked, or whose run went on, has no retry left
-/// to wait for, and the next message reaches the main chat untouched.
+/// A task that ended while parked, or whose login another client renewed, has no
+/// retry left to wait for, and the next message reaches the main chat untouched.
 #[test_case(|app: &mut App| { app.stop_task(MOVED_ID).unwrap(); } ; "stopped")]
 #[test_case(|app: &mut App| moved_subagent_event(app, MOVED_ID, AgentEvent::StreamClosed) ; "session_closed")]
-#[test_case(|app: &mut App| moved_subagent_event(app, MOVED_ID, AgentEvent::TextDelta { text: TOOL_OUTPUT_LINE.into() }) ; "run_went_on")]
+#[test_case(|app: &mut App| login_settles(app, &AskId(MOVED_ID.into())) ; "renewed_elsewhere")]
 fn a_task_auth_park_never_goes_stale(lift: fn(&mut App)) {
-    let (mut app, sub_rx, _main_rx) = app_with_moved_subagent();
+    let mut app = app_with_moved_subagent();
     end_turn(&mut app);
-    moved_subagent_event(&mut app, MOVED_ID, AgentEvent::AuthRequired);
+    login_lapses(&mut app, Some(MOVED_ID));
 
     lift(&mut app);
     let actions = type_and_submit(&mut app, QUEUED_PROMPT);
 
-    assert!(sub_rx.is_empty());
     assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == QUEUED_PROMPT));
 }
 
-/// An auth ask still in flight when its subagent ended has no run to retry,
-/// and the main run's channel is not its to borrow.
+/// An auth ask still in flight when its subagent ended has no run to retry.
 #[test]
 fn a_finished_subagent_late_auth_ask_never_parks() {
-    let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
+    let mut app = app_with_subagent_id("sub1");
     app.stop_task("sub1").unwrap();
 
-    app.update(subagent_msg(
-        AgentEvent::AuthRequired,
-        "sub1",
-        Some(RESEARCH_NAME),
-    ));
+    login_lapses(&mut app, Some("sub1"));
 
-    assert!(!app.chats[1].auth_parked);
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(sub_rx.is_empty());
-    assert!(main_rx.is_empty());
-}
-
-/// A plugin's own session has nobody to ask, so its run fails instead of
-/// parking, and its plugin hears the error. The main run's channel is not
-/// its to borrow.
-#[test]
-fn a_plugin_task_nobody_can_answer_gets_no_auth_retry() {
-    let mut app = app_with_plugin_task();
-    let (main_tx, main_rx) = unbounded_channel();
-    app.answer_tx = Some(main_tx);
-
-    plugin_event(&mut app, AgentEvent::AuthRequired);
-
-    assert_eq!(app.chats[1].last_message_text(), AUTH_EXPIRED_MSG);
-    assert!(!app.chats[1].auth_parked);
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(main_rx.is_empty());
+    assert!(!app.awaiting_input());
+    assert_retries(&auth_retry_enter(&mut app), &[]);
 }
 
 /// A moved subagent's run can end while its call is out: a woken run follows,
@@ -15009,7 +14946,7 @@ fn a_plugin_task_nobody_can_answer_gets_no_auth_retry() {
 /// quitting warns of it and a rewind stops it.
 #[test]
 fn a_moved_subagent_works_until_its_call_ends() {
-    let (mut app, _sub_rx, _main_rx) = app_with_moved_subagent();
+    let mut app = app_with_moved_subagent();
     let tab = app.chat_of_task(MOVED_ID).unwrap();
 
     moved_subagent_event(&mut app, MOVED_ID, done());

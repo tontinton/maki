@@ -45,8 +45,8 @@ use super::host_lists::HostLists;
 use super::session::FORK_EMPTY_MSG;
 use super::session_events::{counters, subsidised};
 use super::{
-    App, MAIN_CHAT, Msg, PlanState, QueuedMessage, Status, THINKING_UNSUPPORTED_MSG,
-    session_has_content,
+    AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, PlanState, QueuedMessage, Status,
+    THINKING_UNSUPPORTED_MSG, session_has_content,
 };
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
@@ -545,6 +545,14 @@ impl App {
             Some(LinkState::Gone(_)) => GONE_MSG,
             _ => OVER_MSG,
         }
+    }
+
+    /// The row of a run that waits on a login, with where to renew it.
+    pub(super) fn login_expired(&self) -> String {
+        let Some(Elsewhere { host, .. }) = &self.elsewhere else {
+            return AUTH_EXPIRED_MSG.to_owned();
+        };
+        format!("Token expired. Run `maki auth login` on {host}, then press Enter to retry.")
     }
 
     /// `message`, and the machine to log in on if it asks for that.

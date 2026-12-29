@@ -393,9 +393,6 @@ pub struct ToolContext {
     /// backs the context: the interpreter, CLI one-shots, a background seed.
     pub context_size: u32,
     pub user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
-    /// See [`crate::Agent::with_reauth`]. Carried here so a subagent session
-    /// offers a re-login only where its parent does.
-    pub reauth: bool,
     /// Session-wide: a file the model has already seen is never injected again.
     pub loaded_instructions: LoadedInstructions,
     /// The file list resolved at session start, so a subdirectory walk never
@@ -682,7 +679,6 @@ pub fn interpreter_ctx(
         tool_use_id: None,
         context_size: 0,
         user_response_rx,
-        reauth: false,
         loaded_instructions: LoadedInstructions::new(),
         instruction_files: Arc::new(default_instruction_files()),
         call_instructions: CallInstructions::default(),

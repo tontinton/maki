@@ -23,6 +23,8 @@ pub enum Ask {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call: Option<ToolCallId>,
     },
+    /// A run waits for the user to sign in to `provider` on the host again. Raised only
+    /// while a client that renders it is attached, or the run fails.
     Auth {
         provider: String,
     },

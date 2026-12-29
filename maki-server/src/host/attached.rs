@@ -30,7 +30,7 @@ use maki_providers::{ContextGauge, ProviderUsage, Timeouts};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, StoredThinking};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -93,8 +93,6 @@ pub struct AttachRequest {
     pub mirror: SharedMessages,
     /// See [`AttachedParams::events`].
     pub events: UnboundedSender<Envelope>,
-    pub answer_tx: UnboundedSender<String>,
-    pub answers: UnboundedReceiver<String>,
     /// The plugin host, which hears of the session until [`PluginFeed::silence`] and
     /// answers for its prompt slots. The frontend answers what plugins read of it.
     pub plugins: EventHandle,
@@ -184,8 +182,6 @@ impl AttachingHost {
             mailbox,
             mirror,
             events,
-            answer_tx,
-            answers,
             plugins,
             runs_from,
             stop,
@@ -240,8 +236,6 @@ impl AttachingHost {
             transcript: mirror,
             gauge: ContextGauge::restored(stored.meta.context_size),
             events,
-            answer_tx,
-            answers,
             host_prompt: stack.host_prompt.clone(),
             prompt_slots,
             runs_from,
@@ -530,6 +524,7 @@ mod tests {
     use maki_storage::usage::usage_scan;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::task::yield_now;
     use tokio::time::sleep;
 
@@ -597,7 +592,6 @@ mod tests {
         permissions: &Arc<PermissionManager>,
     ) -> (AttachRequest, Ends) {
         let (events, spoken) = unbounded_channel();
-        let (answer_tx, answers) = unbounded_channel();
         let (teardown, stop) = CancelToken::new();
         let model = ScriptedProvider::model();
         let request = AttachRequest {
@@ -625,8 +619,6 @@ mod tests {
             connector: Some(Arc::new(ScriptedProvider::new(script))),
             mirror: Arc::new(ArcSwap::from_pointee(HistorySnapshot::default())),
             events,
-            answer_tx,
-            answers,
             plugins: EventHandle::disconnected_for_test(),
             runs_from: 1,
             stop,

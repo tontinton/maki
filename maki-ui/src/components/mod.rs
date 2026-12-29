@@ -341,7 +341,8 @@ pub enum Action {
         ask: AskId,
         answer: PermissionAnswer,
     },
-    /// The same for an ask of another host that a form drew.
+    /// The same for any other ask: one of another host that a form drew, or a
+    /// lapsed login, for which it means to try again.
     AnswerForm {
         ask: AskId,
         answer: AskAnswer,

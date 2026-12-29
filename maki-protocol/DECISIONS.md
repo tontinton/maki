@@ -174,6 +174,10 @@ progress over waiting can opt into a timed deny.
 - Sessions expose `needs_input`.
 - A bundled `AskPending` notifier hook ships. It fires only for an ask that waits, so a
   zero `deny_after` denies with no notice.
+- **A lapsed login never waits for a client to come** (decision 9). The host raises one only
+  while an attached client shows it, and else the run fails with the login error, whatever
+  `unattended_asks` says. Editors, `-p` and the SDK show none, and the default `wait` would hang
+  them for good. One that was raised waits on after its client left, as every ask does.
 - Nested ctx sessions with no answer channel are still denied, not parked (82baf5d).
 
 ## 8. Which side applies each setting
@@ -232,9 +236,16 @@ third-party client may log.
 **Consequences.**
 - The `login` hook of a plugin provider runs in `maki auth login` alone and talks to its
   terminal.
-- `Ask::Auth` stays in the protocol for a session that waits on a login. It names the
-  provider, with no page or code to sign in with, and `AskAnswer::Auth` only says to try
-  again. No host raises it yet.
+- A run whose login expired says so to its host, which raises `Ask::Auth` for it, the
+  session's own run or the subagent it came from. The ask names the provider, with no page or
+  code to sign in with, and `AskAnswer::Auth` only says to try again: the agent reads the
+  credentials of its machine once more. It tries twice at most.
+- Only a client that says `AskKinds::auth` is asked, which the TUI alone does, local and with
+  `--remote`. It shows the row with the host in it, and one Enter answers every login that
+  waits. For all others the host tells the agent to give up, so a bad key costs one request
+  and ends the run with `FailureKind::Auth`, as it always did (decision 7).
+- An ask that is withdrawn, as by Esc, tells the agent nothing. Any word on its channel would
+  read as the answer to the next login that lapses.
 
 ## 10. Trust
 
@@ -1542,7 +1553,8 @@ waiting for the next prompt.
 - **An empty draft has no writers**, whatever the event says, so a view built from the prefix is
   the same as a live one.
 - **When a result wakes.** Only an idle session, and the user goes first: not while a prompt is
-  queued, an ask waits (but for a login, which only parks the subagent that needs it), a rewind is
+  queued, an ask waits (but for a login, which only parks the background subagent that needs it,
+  as the session is not idle while its own run waits on one), a rewind is
   on its way or a client holds wakes. A compaction a plugin asked for waits for the same, and runs
   before the wake. A result wakes a session once. It leaves the mailbox only as its run reads it,
   and stays owed in the file until the transcript has it (decision 36). So a wake that never runs

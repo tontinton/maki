@@ -169,6 +169,9 @@ impl App {
         let left = self.about_to_replace(&told);
         self.view.apply(&told);
         self.note_told(&told);
+        if let SessionEvent::Ask { id, .. } = &told.event {
+            self.show_logins(|ask, _| ask == id);
+        }
         if reads_saved(&told.event) {
             self.refresh();
         }
@@ -208,7 +211,6 @@ impl App {
             }
             Some(origin) => self.follow_child(&origin, event, left),
         }
-        self.park_lapsed();
     }
 
     /// Whether the tab was told of every run end that plugins heard of, which is ahead
@@ -849,7 +851,7 @@ impl App {
         for call in &calls {
             self.finish_turn_subagent(call);
         }
-        self.park_lapsed();
+        self.show_logins(|_, _| true);
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and
@@ -1165,7 +1167,6 @@ mod tests {
     use proptest::prop_assert_eq;
     use serde_json::json;
     use test_case::test_case;
-    use tokio::sync::mpsc::unbounded_channel;
 
     use super::super::agent_events::{TabProjection, project, projection};
     use super::super::tasks::TaskStatus;
@@ -2082,11 +2083,7 @@ mod tests {
     #[test_case(Ahead::Host ; "the_host_ahead")]
     fn a_subagents_chat_gets_its_handles_and_bodies(ahead: Ahead) {
         let mut app = streaming_app();
-        let (answer_tx, _answers) = unbounded_channel();
-        let info = SubagentInfo {
-            answer_tx: Some(answer_tx),
-            ..subagent_info(CALL, RESEARCH_NAME)
-        };
+        let info = subagent_info(CALL, RESEARCH_NAME);
         let (live, _buf) = live_buf(NESTED_ID);
         let mut envelopes = vec![of_run(tool_start(CALL, SLOW_TOOL))];
         envelopes.extend(
@@ -2099,8 +2096,7 @@ mod tests {
         feed(&mut app, &envelopes, ahead);
 
         let idx = app.chat_of_task(CALL).unwrap();
-        let chat = &app.chats[idx];
-        assert!(chat.takes_messages() && chat.answer_tx.is_some());
+        assert!(app.chats[idx].takes_messages());
         assert_eq!(row_of(&app, idx, NESTED_ID).body.as_deref(), Some(BODY));
     }
 

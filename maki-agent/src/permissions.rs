@@ -51,6 +51,11 @@ const PACKAGE_SITE_DIR: &str = "site";
 /// character cannot appear in a tool-use id, and the answer is the tail, so
 /// deny guidance holding one still round-trips.
 const ANSWER_ID_SEPARATOR: char = '\u{1f}';
+/// What a run that said [`AgentEvent::AuthRequired`] hears where the answers to its
+/// asks come in: the user signed in, so read the credentials again and go on.
+pub const LOGIN_RETRY: &str = "";
+/// The other answer: nobody is there to sign in, so fail with the login error.
+pub const LOGIN_GIVE_UP: &str = "give_up";
 
 /// Words that open a block the bash plugin keeps as one scope. Their first
 /// token names no program, so wildcarding it would cover every command the
