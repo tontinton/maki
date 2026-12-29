@@ -28,6 +28,7 @@ mod stored;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
+use std::io::{self, Write as _};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -792,7 +793,7 @@ impl LocalHost {
         let (warn_tx, mut warnings) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(warning) = warnings.recv().await {
-                eprintln!("{WRITE_WARNING_PREFIX}{warning}");
+                let _ = writeln!(io::stderr(), "{WRITE_WARNING_PREFIX}{warning}");
             }
         });
         let registry = Arc::new(Registry {

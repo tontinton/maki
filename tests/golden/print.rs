@@ -1,12 +1,14 @@
 //! `maki -p`: one prompt, one answer, in every output format.
 
 use std::fs;
+use std::io;
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas, WRITE_TOOL};
-use crate::scripted_provider::{INPUT_TOKENS, ScriptedProvider, Turn};
+use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas, UNWRITTEN, WRITE_TOOL};
+use crate::scripted_provider::{INPUT_TOKENS, ScriptedProvider, Turn, gate};
 
 const PROMPT: &str = "Create hello.txt, then run echo hi";
 const FILE_NAME: &str = "hello.txt";
@@ -25,13 +27,17 @@ const MODEL_FLAG: &str = "-m";
 /// Its provider lists models over the wire, where the script answers a 404.
 const UNLISTED_MODEL: &str = "ollama/some-model";
 const LISTING_FAILED: &str = "warning: ollama:";
+const FORMAT_FLAG: &str = "--output-format";
+const STREAM_JSON: &str = "stream-json";
+const WRITE_CALL: &str = "toolu_write";
+const FAILED_RUN: i32 = 1;
 
 /// A write inside the project, allowed by default, then a command, which an
 /// unattended run denies, then the answer.
 fn tool_run(sandbox: &Sandbox) -> Vec<Turn> {
     vec![
         Turn::tool(
-            "toolu_write",
+            WRITE_CALL,
             WRITE_TOOL,
             json!({"path": sandbox.cwd().join(FILE_NAME), "content": FILE_CONTENT}),
         ),
@@ -69,6 +75,58 @@ fn print_mode(
         format!("print_{name}"),
         sandbox.golden(&provider, run, schemas)
     );
+}
+
+/// `maki -p --output-format stream-json ... | head -1`. The gate holds the
+/// model back until `head` is gone.
+#[test]
+fn a_reader_that_goes_away_leaves_the_session_whole() {
+    let sandbox = Sandbox::new();
+    let mut turns = tool_run(&sandbox).into_iter();
+    let (gate, keeper) = gate();
+    let first = Turn::Gated {
+        gate,
+        then: Box::new(turns.next().unwrap()),
+    };
+    let provider = ScriptedProvider::start([first].into_iter().chain(turns).collect());
+    let mut command = sandbox.command(&provider);
+    command
+        .args([PRINT_FLAG, MODEL_FLAG, MODEL, PROMPT])
+        .args([FORMAT_FLAG, STREAM_JSON]);
+    let mut print = Peer::spawn_until(command, |_| true);
+    print.expect("the init line", |_| true);
+
+    keeper.open();
+    let run = print.ended();
+
+    assert_eq!(run.exit_code(), Some(FAILED_RUN), "{}", run.stderr());
+    assert!(run.stderr().contains(UNWRITTEN), "{}", run.stderr());
+    sandbox.assert_saved(&[PROMPT, WRITE_CALL]);
+}
+
+/// These print once the run is over, so it is whole and only its answer is
+/// lost. With `2>&1` the first word on stderr already finds nobody.
+#[test_case("text", false ; "text")]
+#[test_case("text", true ; "text_with_stderr")]
+#[test_case("json", false ; "json")]
+fn an_answer_nobody_reads_fails_the_run_and_is_saved(format: &str, with_stderr: bool) {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(ANSWER)]);
+    let mut command = sandbox.command(&provider);
+    command
+        .args([PRINT_FLAG, MODEL_FLAG, MODEL, PROMPT])
+        .args([FORMAT_FLAG, format])
+        .stdin(Stdio::null());
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    if with_stderr {
+        command.stderr(writer.try_clone().unwrap());
+    }
+
+    let run = command.stdout(writer).output().unwrap();
+
+    assert_eq!(run.status.code(), Some(FAILED_RUN), "{run:?}");
+    sandbox.assert_saved(&[PROMPT, ANSWER]);
 }
 
 /// Stdout has the answer alone, so what kept the run from the list of its

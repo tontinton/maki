@@ -4,6 +4,8 @@
 //! unchanged. Keep the result's fields a strict subset of theirs. `StreamJson`
 //! is JSONL with the same shape, `Text` prints the raw response only.
 
+use std::fmt::Display;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -95,16 +97,25 @@ enum Verbose {
 }
 
 impl Verbose {
-    fn emit(&mut self, line: Value) {
+    fn emit(&mut self, line: Value) -> io::Result<()> {
         match self {
-            Self::StreamJson => println!("{line}"),
+            Self::StreamJson => write_out(format_args!("{line}\n"))?,
             Self::Json(lines) => lines.push(line),
         }
+        Ok(())
     }
 }
 
+/// `print!` panics once nobody reads any more, like behind `| head -1`.
+fn write_out(text: impl Display) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    write!(out, "{text}")?;
+    out.flush()
+}
+
 /// `false` when the result is an error, which the process exits with, as
-/// Claude Code does.
+/// Claude Code does. A run whose output nobody can read any more is stopped
+/// and saved, and is an error too.
 pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let cli = &boot.launch.cli;
     let Some(prompt) = read_prompt(cli.initial_prompt.clone(), &boot.stop()).await? else {
@@ -124,6 +135,24 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
         unattended_asks: Some(UnattendedAsks::DenyAfter(Duration::ZERO)),
     };
     let mut session = HeadlessSession::start(boot, frontend).await?;
+    let input = PromptInput {
+        text: prompt,
+        images,
+    };
+    let answered = answer(boot, &mut session, input).await;
+    if answered.is_err() {
+        session.end().await;
+    }
+    answered.with_context(|| session.unwritten())
+}
+
+/// Fails only where stdout does.
+async fn answer(
+    boot: &Bootstrap,
+    session: &mut HeadlessSession,
+    input: PromptInput,
+) -> io::Result<bool> {
+    let cli = &boot.launch.cli;
     let id = session.id().clone();
     let mut verbose = match cli.output_format {
         OutputFormat::StreamJson => Some(Verbose::StreamJson),
@@ -131,19 +160,17 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
         _ => None,
     };
     match (&mut verbose, &cli.output_format) {
-        (Some(verbose), _) => verbose.emit(init(session.view(), &boot.launch.cwd, &id)),
+        (Some(verbose), _) => verbose.emit(init(session.view(), &boot.launch.cwd, &id))?,
         // Text mode never says which session it wrote, and a later `-r`
         // needs it. On stderr so a pipe reading the answer is unaffected.
-        (None, OutputFormat::Text) => eprintln!("{SESSION_LINE_PREFIX}{id}"),
+        (None, OutputFormat::Text) => {
+            let _ = writeln!(io::stderr(), "{SESSION_LINE_PREFIX}{id}");
+        }
         (None, _) => {}
     }
 
     let start = Instant::now();
     let mut stream = ClaudeStream::new(false, maki_tool_name);
-    let input = PromptInput {
-        text: prompt,
-        images,
-    };
     stream.prompted(session.send(Command::Prompt { input }).await);
     // A session that cannot take it has already said why on its stream.
     let _ = session.send(Command::EndInput).await;
@@ -159,7 +186,7 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
                     if let Some(verbose) = &mut verbose
                         && let Some(line) = line(output, &id)
                     {
-                        verbose.emit(line);
+                        verbose.emit(line)?;
                     }
                 }
             }
@@ -176,7 +203,7 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let subtype = summary.subtype.unwrap_or(RESULT_ERROR_DURING_EXECUTION);
     let is_error = subtype != RESULT_SUCCESS;
     match cli.output_format {
-        OutputFormat::Text => print!("{}", summary.result),
+        OutputFormat::Text => write_out(&summary.result)?,
         OutputFormat::Json | OutputFormat::StreamJson => {
             let result = json!({
                 "type": "result",
@@ -194,9 +221,9 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
             match verbose {
                 Some(Verbose::Json(mut lines)) => {
                     lines.push(result);
-                    println!("{}", Value::Array(lines));
+                    write_out(format_args!("{}\n", Value::Array(lines)))?;
                 }
-                _ => println!("{result}"),
+                _ => write_out(format_args!("{result}\n"))?,
             }
         }
     }

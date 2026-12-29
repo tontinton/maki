@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::future::{Future, pending};
+use std::io::{self, Write as _};
 use std::iter;
 use std::mem;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -712,7 +713,8 @@ impl Driver {
         Box::pin(async move {
             if let Some(writer) = writer {
                 for unsaved in writer.part(id, WRITER_DRAIN).await {
-                    eprintln!("{SAVE_FAILED}{unsaved}");
+                    // `eprintln!` would panic if whoever read it is gone too.
+                    let _ = writeln!(io::stderr(), "{SAVE_FAILED}{unsaved}");
                 }
             }
             if let Some(flushed) = flushed {

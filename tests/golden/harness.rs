@@ -25,6 +25,8 @@ use crate::scripted_provider::ScriptedProvider;
 pub const MODEL: &str = "anthropic/claude-sonnet-4-5";
 pub const WRITE_TOOL: &str = "write";
 pub const BASH_TOOL: &str = "bash";
+/// What stderr says once nobody reads stdout.
+pub const UNWRITTEN: &str = "cannot write to stdout";
 
 /// Only a guard against a hung binary: every wait ends on a protocol message.
 pub const HANG_GUARD: Duration = Duration::from_secs(120);
@@ -134,6 +136,7 @@ const STDIN_CLOSED: &str = "maki closed its stdin";
 const NEVER_ARRIVED: &str = "maki never sent";
 const NEVER_EXITED: &str = "maki never closed its stdout";
 const MANY_SESSIONS: &str = "a golden run wrote more than one session";
+const NOT_SAVED: &str = "the process left without its session on disk";
 const SESSION_UNREADABLE: &str = "cannot read the session file";
 const SYSTEM_EDITED: &str = "the system prompt changed mid-session";
 const TOOLS_EDITED: &str = "tools were edited mid-session, not appended";
@@ -324,6 +327,15 @@ impl Sandbox {
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == SESSION_EXTENSION))
             .collect()
+    }
+
+    /// The run is over, and its session file holds each of `said`.
+    pub fn assert_saved(&self, said: &[&str]) {
+        let (_, records) = self.session().expect(NOT_SAVED);
+        let records = records.to_string();
+        for said in said {
+            assert!(records.contains(said), "{NOT_SAVED}: {said}: {records}");
+        }
     }
 
     /// The session log and its id, the file stem. At most one per run.
@@ -660,9 +672,19 @@ impl Peer {
         Self::spawn_filtered(command, |_| true)
     }
 
+    /// Reads like `head`: stdout is closed by the time the test gets the line
+    /// `last` accepts.
+    pub fn spawn_until(command: Command, last: fn(&str) -> bool) -> Self {
+        Self::start(command, |_| true, last)
+    }
+
     /// `keep` may normalize a message in place, and drops it from the
     /// transcript and from every wait by answering `false`.
-    pub fn spawn_filtered(mut command: Command, keep: fn(&mut Value) -> bool) -> Self {
+    pub fn spawn_filtered(command: Command, keep: fn(&mut Value) -> bool) -> Self {
+        Self::start(command, keep, |_| false)
+    }
+
+    fn start(mut command: Command, keep: fn(&mut Value) -> bool, last: fn(&str) -> bool) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -673,7 +695,13 @@ impl Peer {
         let mut stderr = child.stderr.take().expect(SPAWN_FAILED);
         let (lines_tx, lines) = channel();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(Ok(line)) = lines.next() {
+                if last(&line) {
+                    drop(lines);
+                    let _ = lines_tx.send(line);
+                    break;
+                }
                 if lines_tx.send(line).is_err() {
                     break;
                 }
@@ -700,6 +728,15 @@ impl Peer {
             .and_then(|()| stdin.flush())
             .expect(STDIN_CLOSED);
         self.transcript.push(Line::Sent(message));
+    }
+
+    /// Sends a line that is no JSON, unrecorded.
+    pub fn send_raw(&mut self, line: &[u8]) {
+        let stdin = self.stdin.as_mut().expect(STDIN_CLOSED);
+        stdin
+            .write_all(line)
+            .and_then(|()| stdin.flush())
+            .expect(STDIN_CLOSED);
     }
 
     /// Records every message up to the first one `wanted` accepts, and
@@ -754,7 +791,8 @@ impl Peer {
         self.ended()
     }
 
-    fn ended(mut self) -> Run {
+    /// Waits until it is gone by itself, with its stdin still open.
+    pub fn ended(mut self) -> Run {
         loop {
             match self.stdout.recv_timeout(HANG_GUARD) {
                 Ok(line) => {

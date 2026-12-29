@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write as _};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,7 +95,9 @@ pub fn sanitize_warnings(warnings: &[String]) -> Vec<String> {
 
 pub fn report_warnings(warnings: impl IntoIterator<Item = String>) {
     for warning in warnings {
-        eprintln!("warning: {}", maki_lua::sanitize_message(&warning));
+        let warning = maki_lua::sanitize_message(&warning);
+        // `eprintln!` panics once nobody reads stderr, in the middle of a run.
+        let _ = writeln!(io::stderr(), "warning: {warning}");
     }
 }
 

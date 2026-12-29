@@ -6,12 +6,13 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::io::{self, Write as _};
 use std::mem;
 use std::path::Path;
 use std::time::Instant;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, eyre};
+use color_eyre::eyre::{Context, bail, eyre};
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, CancelTarget, ClientKind, Command, ConfigChange,
     Encoder, Image, Mode, PermissionAnswer, PermissionAsk, PromptInput, QueueItemId, RejectCode,
@@ -42,6 +43,7 @@ const CLAUDE_MODEL_PREFIX: &str = "claude-";
 const ANTHROPIC_KEY_VAR: &str = "ANTHROPIC_API_KEY";
 const NO_API_KEY_SOURCE: &str = "none";
 const DISALLOWED_MODEL: &str = "invalid or disallowed model";
+const WRITER_CLOSED: &str = "stdout writer closed";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum PermissionMode {
@@ -160,7 +162,7 @@ impl Writer {
         line["uuid"] = wire_uuid().into();
         self.lines
             .send(line.to_string())
-            .map_err(|_| eyre!("stdout writer closed"))
+            .map_err(|_| eyre!(WRITER_CLOSED))
     }
 
     fn control_response(&self, request_id: &str, outcome: Result<Value, String>) -> Result<()> {
@@ -174,14 +176,14 @@ impl Writer {
     }
 }
 
-async fn write_lines(mut lines: UnboundedReceiver<String>) {
+async fn write_lines(mut lines: UnboundedReceiver<String>) -> io::Result<()> {
     let mut out = stdout();
     while let Some(mut line) = lines.recv().await {
         line.push('\n');
-        if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
-            break;
-        }
+        out.write_all(line.as_bytes()).await?;
+        out.flush().await?;
     }
+    Ok(())
 }
 
 struct Sdk {
@@ -204,7 +206,8 @@ struct Sdk {
 }
 
 /// `false` when the stream ended before the session did, which the process
-/// exits with.
+/// exits with. A client that is gone, or whose input cannot be read, ends the
+/// session, and that is an error.
 pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let cli = &boot.launch.cli;
     cli.warn_ignored_flags();
@@ -213,10 +216,26 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let (lines, unwritten) = unbounded_channel();
     let writer_task = tokio::spawn(write_lines(unwritten));
     let mut sdk = Sdk::new(session, lines, mode, cli.include_partial_messages);
-    let view = sdk.session.view();
-    let init = init(view, &boot.launch.cwd, &sdk.startup_model, mode);
-    sdk.writer.emit(init)?;
 
+    let served = serve(&mut sdk, boot).await;
+    if served.is_err() {
+        sdk.session.end().await;
+    }
+    let unwritten = sdk.session.unwritten();
+    drop(sdk);
+    // First, as `served` only knows that the lines went nowhere, not why.
+    writer_task.await?.context(unwritten)?;
+    served
+}
+
+async fn serve(sdk: &mut Sdk, boot: &Bootstrap) -> Result<bool> {
+    let opening = init(
+        sdk.session.view(),
+        &boot.launch.cwd,
+        &sdk.startup_model,
+        sdk.mode,
+    );
+    sdk.writer.emit(opening)?;
     let stop = boot.stop();
     let failure = loop {
         tokio::select! {
@@ -230,13 +249,13 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
                 Some(event) => sdk.on_event(&event).await?,
                 None => break sdk.session.cut_off(),
             },
+            // A run that waits for an answer has no next line that would fail.
+            () = sdk.writer.lines.closed() => bail!(WRITER_CLOSED),
         }
     };
     if let Some(message) = &failure {
         sdk.emit_result(RunResult::unrun(Vec::new(), message.clone(), None))?;
     }
-    drop(sdk);
-    let _ = writer_task.await;
     Ok(failure.is_none())
 }
 
@@ -341,7 +360,7 @@ impl Sdk {
         let inbound = match serde_json::from_str(line) {
             Ok(inbound) => inbound,
             Err(e) => {
-                eprintln!("warning: ignoring malformed input line: {e}");
+                let _ = writeln!(io::stderr(), "warning: ignoring malformed input line: {e}");
                 return Ok(());
             }
         };
@@ -411,7 +430,7 @@ impl Sdk {
                 if let Some(extra) = request.extra.as_object()
                     && (extra.contains_key("hooks") || extra.contains_key("agents"))
                 {
-                    eprintln!("note: hooks/agents payloads are ignored");
+                    let _ = writeln!(io::stderr(), "note: hooks/agents payloads are ignored");
                 }
                 Ok(json!({"commands": initialize_commands(self.session.view())}))
             }

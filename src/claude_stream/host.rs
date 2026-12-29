@@ -29,6 +29,7 @@ use crate::setup;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OPEN_FAILED: &str = "open the session";
 const STREAM_ENDED: &str = "the stream ended before the session did";
+const UNWRITTEN: &str = "cannot write to stdout";
 const NOT_CAUGHT_UP: &str = "the stream ended before the session caught up";
 
 /// Who drives a headless session, and what it starts with.
@@ -144,6 +145,17 @@ impl HeadlessSession {
     /// Why the stream ended before the session did, `None` once it ended.
     pub fn cut_off(&self) -> Option<String> {
         (!self.ended).then(|| format!("{STREAM_ENDED} (session {})", self.id))
+    }
+
+    /// What to say when nobody reads stdout any more.
+    pub fn unwritten(&self) -> String {
+        format!("{UNWRITTEN} (session {})", self.id)
+    }
+
+    /// For a run that leaves before its session ended: stops the work and
+    /// waits until the session is on disk, within the limit of the host.
+    pub async fn end(&self) {
+        self.host.shutdown().await;
     }
 
     /// What this process spent of the session's final `totals`.

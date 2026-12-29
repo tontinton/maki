@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas};
+use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas, UNWRITTEN};
 use crate::scripted_provider::{ScriptedProvider, Turn};
 
 const ASKED_COMMAND: &str = "echo asked";
@@ -32,6 +32,8 @@ const CAN_USE_TOOL: &str = "can_use_tool";
 const SUCCESS: &str = "success";
 const ALLOW: &str = "allow";
 const RESULT: &str = "result";
+const FAILED_RUN: i32 = 1;
+const NOT_UTF8: &[u8] = b"\xff\n";
 pub const SDK_ARGS: [&str; 8] = [
     "-p",
     "--input-format",
@@ -74,6 +76,18 @@ fn spawn(sandbox: &Sandbox, provider: &ScriptedProvider, extra_args: &[&str]) ->
         json!({"subtype": "initialize"}),
     ));
     sdk.expect("the initialize response", answers(INITIALIZE_ID));
+    sdk
+}
+
+/// A run in the middle of an answer. Its reader leaves after the line `last`
+/// accepts.
+fn stalled(sandbox: &Sandbox, last: fn(&str) -> bool) -> Peer {
+    let provider = ScriptedProvider::start(vec![Turn::Stall(STALLED_TEXT)]);
+    let mut command = sandbox.command(&provider);
+    command.args(SDK_ARGS).arg(PARTIAL_MESSAGES_FLAG);
+    let mut sdk = Peer::spawn_until(command, last);
+    sdk.send(user(STALL_PROMPT));
+    sdk.expect("the text streamed so far", is_text_delta);
     sdk
 }
 
@@ -155,4 +169,34 @@ fn sdk_interrupt() {
         "sdk_interrupt",
         sandbox.golden(&provider, run, Schemas::Digest)
     );
+}
+
+/// The model says nothing more, so only the answer to a request finds out that
+/// nobody reads.
+#[test]
+fn a_reader_that_goes_away_leaves_the_session_whole() {
+    let sandbox = Sandbox::new();
+    let mut sdk = stalled(&sandbox, |line| line.contains(TEXT_DELTA));
+
+    sdk.send(control_request(
+        INITIALIZE_ID,
+        json!({"subtype": "initialize"}),
+    ));
+    let run = sdk.ended();
+
+    assert_eq!(run.exit_code(), Some(FAILED_RUN), "{}", run.stderr());
+    assert!(run.stderr().contains(UNWRITTEN), "{}", run.stderr());
+    sandbox.assert_saved(&[STALL_PROMPT, STALLED_TEXT]);
+}
+
+#[test]
+fn a_line_that_is_not_utf8_leaves_the_session_whole() {
+    let sandbox = Sandbox::new();
+    let mut sdk = stalled(&sandbox, |_| false);
+
+    sdk.send_raw(NOT_UTF8);
+    let run = sdk.ended();
+
+    assert_eq!(run.exit_code(), Some(FAILED_RUN), "{}", run.stderr());
+    sandbox.assert_saved(&[STALL_PROMPT, STALLED_TEXT]);
 }

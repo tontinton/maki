@@ -68,11 +68,17 @@ the result last. `stream-json` always has them, and `text` ignores the flag.
 | Code | Meaning |
 |------|---------|
 | 0 | The run finished |
-| 1 | The run failed, was cut by `--max-turns` or `--max-budget-usd`, or could not start |
+| 1 | The run failed, was cut by `--max-turns` or `--max-budget-usd`, could not start, or could not write its output |
 | 130, 143 | [Stopped by a signal](#stopping-a-run) |
 
 SDK mode exits with 0 even after a failed message, so check `is_error` in each
 result.
+
+If the reader of stdout goes away, as in
+`maki -p --output-format stream-json "..." | head -1`, Maki stops the run at the next
+line it cannot write, saves the session and exits with 1. The error on stderr names
+the session. `text` and `json` print only at the end, so there the run is complete and
+only its output is lost.
 
 ## Slash Commands
 

@@ -80,13 +80,13 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
     // the same meaning (`resume::open`), and report the start once it opened
     // the session, under the id it runs as.
     if boot.launch.cli.is_sdk_mode() {
-        let answered = sdk_mode::run(&boot).await.context("run sdk mode")?;
+        let answered = sdk_mode::run(&boot).await.context("run sdk mode");
         finish_headless(boot);
-        exit_unless_answered(answered);
+        exit_unless_answered(answered?);
     } else if boot.launch.cli.print {
-        let answered = print::run(&boot).await.context("run print mode")?;
+        let answered = print::run(&boot).await.context("run print mode");
         finish_headless(boot);
-        exit_unless_answered(answered);
+        exit_unless_answered(answered?);
     } else {
         let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
         let resolved =
