@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use crossterm::event::KeyCode;
-use maki_acp::RemoteHost;
 use maki_acp::testing::{Pipes, REMOTE_LATENCY};
+use maki_acp::{LinkState, RemoteHost};
 use maki_agent::CompactTrigger;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::MAIN_TASK_ID;
@@ -65,6 +65,13 @@ const SCREEN: (u16, u16) = (100, 120);
 const A_MOMENT: Duration = Duration::from_secs(2);
 /// Past the wait ahead of a redial.
 const A_REST: Duration = Duration::from_secs(10);
+const A_FRAME: Duration = Duration::from_millis(16);
+/// So long that the chat of it scrolls on [`SMALL_SCREEN`].
+const LONG_PROMPT: usize = 200;
+const SMALL_SCREEN: (u16, u16) = (100, 30);
+/// Over the chat, a few rows up.
+const SCROLL: (u16, u16, i32) = (1, 1, 3);
+const SCROLLED: &str = "auto-scroll paused";
 const SPINS: &str = "*";
 /// What starts the line over the input box, or in place of it, and the panel of the
 /// prompts this very tab has queued.
@@ -249,7 +256,11 @@ impl Seat {
     }
 
     async fn catch_up(&mut self) {
-        sleep(A_MOMENT).await;
+        self.catch_up_for(A_MOMENT).await;
+    }
+
+    async fn catch_up_for(&mut self, time: Duration) {
+        sleep(time).await;
         while let Ok(update) = try_recv(&mut self.tab.host_rx) {
             let queue = &self.tab.queue;
             let actions = follow_host(&mut self.app, queue, &mut self.notifications, update);
@@ -326,6 +337,19 @@ impl Seat {
     }
 }
 
+/// The rows of a terminal of `size` with the app on it.
+fn drawn(app: &mut App, size: (u16, u16)) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).expect(NO_SCREEN);
+    let _ = app.tick();
+    let drawn = terminal.draw(|frame| {
+        app.view(frame);
+    });
+    let drawn = drawn.expect(NO_SCREEN).buffer;
+    let rows = drawn.content().chunks(usize::from(size.0));
+    rows.map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect()
+}
+
 /// The rows of each tab of the app, and nothing below them.
 fn screens(app: &mut App) -> BTreeMap<String, Vec<String>> {
     let _ = drawn_chats(app);
@@ -334,15 +358,7 @@ fn screens(app: &mut App) -> BTreeMap<String, Vec<String>> {
     let mut screens = BTreeMap::new();
     for tab in tabs {
         app.focus_task(&tab).expect(NO_TASK);
-        let backend = TestBackend::new(SCREEN.0, SCREEN.1);
-        let mut terminal = Terminal::new(backend).expect(NO_SCREEN);
-        let _ = app.tick();
-        let drawn = terminal.draw(|frame| {
-            app.view(frame);
-        });
-        let drawn = drawn.expect(NO_SCREEN).buffer;
-        let rows = drawn.content().chunks(usize::from(SCREEN.0));
-        let rows = rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>());
+        let rows = drawn(app, SCREEN).into_iter();
         let rows = rows.take_while(|row| !BELOW.iter().any(|below| row.starts_with(below)));
         let rows = rows.map(|row| timeless(&row));
         // The local tab wakes its session with a prompt that says nothing, which no tab of
@@ -720,6 +736,42 @@ async fn a_question_is_answered_in_one_of_two_terminals(dismisses: bool) {
     for given in [PICKED, TYPED] {
         assert_eq!(answer.contains(given), !dismisses, "{answer}");
     }
+}
+
+/// What he typed, the form he fills in and what he scrolled to stay as they are, from the
+/// break of the link until the tab is back. Only the status bar speaks of it.
+#[test_case(vec![questions()] ; "over_an_open_form")]
+#[test_case(vec![Turn::tool(CALL, HOLD_TOOL, json!({}))] ; "in_a_run")]
+#[test_case(vec![Turn::Text(REPLY)] ; "between_runs")]
+#[tokio::test(start_paused = true)]
+async fn a_link_that_breaks_for_a_moment_moves_nothing_on_screen(script: Vec<Turn>) {
+    let (_host, pipes, mut there, _state) = seated(script, None).await;
+    there.type_line(&FIRST.repeat(LONG_PROMPT)).await;
+    there.press(KeyCode::Down);
+    for typed in SECOND.chars() {
+        there.press(KeyCode::Char(typed));
+    }
+    let _ = drawn(&mut there.app, SMALL_SCREEN);
+    let (column, row, delta) = SCROLL;
+    let _ = there.app.update(Msg::Scroll { column, row, delta });
+    there.catch_up().await;
+    let look = |app: &mut App| -> (Vec<String>, String) {
+        let mut rows = drawn(app, SMALL_SCREEN);
+        let status = rows.pop().unwrap_or_default();
+        (rows.iter().map(|row| timeless(row)).collect(), status)
+    };
+    let (before, status) = look(&mut there.app);
+    assert!(status.contains(SCROLLED), "{status}");
+
+    pipes.cut();
+    let mut link = there.remote.link();
+    let is_back = Instant::now() + A_REST;
+    while Instant::now() < is_back {
+        there.catch_up_for(A_FRAME).await;
+        assert_eq!(look(&mut there.app).0, before);
+    }
+    assert!(link.has_changed().unwrap());
+    assert_eq!(*link.borrow_and_update(), LinkState::Up);
 }
 
 /// The way to the host is long, and the user sees none of it as he types.

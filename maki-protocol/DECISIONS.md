@@ -143,8 +143,7 @@ answering policies.
   The SDK frontend's rebind-based switch moves to it in WP9 commit 2 or a follow-up.
 - A rebind applies its `Subscriber` on that same path. So a reconnect never undoes an
   `Attend`, nor leaves its own run waiting on a permission it now allows. A
-  reconnecting client sends its current attendance, so `RemoteHost` (WP11) remembers
-  the last `Attend` it sent.
+  reconnecting client sends its current attendance.
 - `Attendance` stays a unit enum (decision 19). A mode that allows only some tools
   unasked, like an SDK `allowedTools`, is a sibling field `auto_allow_tools: Vec<String>`
   (tool keys spelled as in config, empty by default) on `Subscriber` and
@@ -448,6 +447,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   since that may have taken its message. The user is told of both. A session without an answer
   may have no file, so the tab opens it anew under its id. It has a session opened again up to 5
   times a minute. "Not seen to run" is left for a session that is over.
+- **After a lost link** a client subscribes again first, and then sends what has no ack under
+  its keys. So the events of a resend have a stream to come on.
 - A resend is known only while its prompt is in the transcript. Once a compaction or a rewind
   drops the prompt, a resend after a restart runs again. So a client that was away for long
   looks for a summary first, as a tab does. A rewind of another client that it did not hear of
@@ -898,18 +899,14 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   the end of the client's input never attaches. If the host minted its id, the client
   never learned it, so the frontend detaches it rather than let it hold asks for the
   grace period. A rebind that got its own id back is only dropped.
-- **`RemoteHost`** is a thin transport. Per stream it keeps only the resume point and the
-  `Subscriber` it attends with. A lost connection is dialed again with backoff, and each
-  stream rebinds from its resume point. Calls wait for that, and never get a connection
-  that already closed. Calls in flight fail with `ApiError::Transport`, and the caller
-  sends again under the same key.
-- **A rebound stream goes on** only if the host takes the same id back and `resumed`, so
-  the caller has nothing new to fold. Else the stream ends and the caller subscribes again, as after
-  any lost connection. A connection lost again mid-rebind leaves the stream to the next
-  one. A caller that drops its stream cancels its rebind.
-- **Attendance across a rebind.** A rebind sends the last `Attend` asked for, not the
-  last one acked: the host may have applied one whose ack was lost, and `Attend` is
-  idempotent. Only the host's refusal undoes it.
+- **`RemoteHost`** is a thin transport. A lost connection ends every stream at once, and calls
+  in flight fail with `ApiError::Transport`. There is one way back: the caller subscribes again
+  from its resume point, with `rebind`, and sends again under the same keys. A short outage
+  costs it a replay and nothing on screen.
+- **Who dials again.** A client that stays, the TUI, dials with backoff until it is dropped,
+  and its calls wait for that. For an editor on `acp --attach` the connection is a local
+  socket, which breaks only as its host goes. So the host is gone with it, and the next open
+  dials anew.
 - **Open is idempotent.** `RemoteHost` sends every `OpenSession::New` under an id it
   proposes, so an open lost with its connection can go again as it was. If the host
   answers `SessionExists`, the first one made the session, and a `Resume` of that id
@@ -920,17 +917,8 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   `ApiError::Incompatible`, which no resend changes: `RemoteHost` stops dialing, and every
   call fails with that error.
 - A caller that leaves `feed_capacity` live events unread loses its stream, and
-  `RemoteHost` drops it on the host too (decision 21). A catch-up is not live, a
-  rebind's included, so a catch-up's length never costs the stream it rebinds. A rebind
-  that finds the last rebind's catch-up still unread, or `feed_capacity` live events,
-  drops the stream instead, so a caller that never reads on a link that keeps dropping
-  buffers at most `feed_capacity` live events and one catch-up.
-- A catch-up longer than a host's log keeps by default, plus its `ReplayComplete`, drops
-  the stream too, the first one or a rebind's, so a host that never ends its catch-up
-  cannot fill the client. The bound is the log rather than `feed_capacity`, since a
-  rebind after a long drop rightly replays more than a caller may leave unread live.
-- A redial's handshake deadline never runs past the rebind grace left, so a slow ssh
-  login cannot keep dialing after the host let the subscriptions go.
+  `RemoteHost` drops it on the host too (decision 21). A catch-up is not live, so its length
+  never costs the stream.
 - A native connection serves the host of its own process. Relaying a maki peer to another
   folder is nobody's job: each folder has a host of its own (decision 27).
 - Later versions add methods and fields under the same rules as the types. An unknown
@@ -991,7 +979,7 @@ folder, or ssh running `maki attach --stdio -- <folder>` there, a byte bridge to
 
 **Why.** ssh already authenticates, encrypts and reaches hosts behind NAT, so a host never opens a
 network port, and the socket's checks (decision 27) stay the only way in. The native wire already
-redials and rebinds, so the transport only has to carry bytes.
+redials, so the transport only has to carry bytes.
 
 **Consequences.**
 - **Starting.** A client that finds no host starts one, by `$SHELL -l -c "exec maki host ..."` in `/`,
@@ -1009,9 +997,8 @@ redials and rebinds, so the transport only has to carry bytes.
 - **The log** of the last start moves to `.log.1`, so the end a failed start shows is its own.
 - **What travels.** A session starts from its open request alone (decision 24): `-m` and `--yolo` go in
   `StartConfig`. Flags only a local stack reads are refused rather than dropped.
-- **A dropped link** leaves the run in the host. `RemoteHost` dials again, and an editor's until the
-  rebind grace would have run out, since past it no subscription is left to take back. The next
-  open of the editor then dials anew.
+- **A dropped link** leaves the run in the host. The TUI dials again, and an editor with its next
+  open (decision 26).
 - **A host that does not come up** is given up on after five starts in a row.
 - **The trust question.** The bridge has no terminal, since its stdio is the wire. So the
   first dial of a `--remote` whose user has one names the folder of the session and `--ask`:

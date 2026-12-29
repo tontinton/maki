@@ -31,7 +31,7 @@ const CAP: Duration = Duration::from_secs(5);
 const RAMP: usize = 10;
 const NOT_UP: &str = "a fresh connection is not shown as up";
 const NOT_DOWN: &str = "the link is not down since the cut";
-const STREAM_KEPT: &str = "the stream did not end with the grace";
+const STREAM_KEPT: &str = "the stream did not end with its link";
 const NO_END: &str = "the link never came to the state waited for";
 const NOT_GONE: &str = "a host that refuses the client was not given up on";
 const BUSY: &str = "the host was dialed without a pause";
@@ -58,9 +58,37 @@ fn is_gone(state: &LinkState) -> bool {
     matches!(state, LinkState::Gone(_))
 }
 
-/// Past the grace the host let the subscription go, so the stream ends. The
-/// client is told since when it is offline, subscribes while it still is,
-/// and folds to what a client that never left sees.
+/// Whoever reads one subscribes again, however short the outage is.
+#[test_case(false ; "for_a_moment")]
+#[test_case(true ; "for_long")]
+#[tokio::test(start_paused = true)]
+async fn a_lost_link_ends_every_stream_at_once(is_away: bool) {
+    let cwd = TempDir::new().unwrap();
+    let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+    let pipes = Pipes::new(host, NO_LATENCY);
+    let remote = stay(pipes.clone()).await;
+    let opened = remote.open(new_session(cwd.path())).await;
+    let session = opened.expect(OPEN_FAILED).id;
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        let subscribed = remote.subscribe(subscribe_request(&session)).await;
+        streams.push(subscribed.expect(SUBSCRIBE_FAILED).events);
+    }
+
+    let cut = Instant::now();
+    match is_away {
+        true => pipes.unplug(io::ErrorKind::ConnectionRefused),
+        false => pipes.cut(),
+    }
+    for stream in streams {
+        guarded(stream.for_each(|_| async {})).await;
+    }
+    assert_eq!(cut.elapsed(), Duration::ZERO, "{STREAM_KEPT}");
+}
+
+/// Past the grace the host let the subscription go. The client is told since
+/// when it is offline, subscribes while it still is, and folds to what a client
+/// that never left sees.
 #[tokio::test(start_paused = true)]
 async fn a_client_that_stays_comes_back_after_the_grace() {
     let cwd = TempDir::new().unwrap();
@@ -75,16 +103,13 @@ async fn a_client_that_stays_comes_back_after_the_grace() {
         .await
         .expect(OPEN_FAILED)
         .id;
-    let watched = remote
+    let _watched = remote
         .subscribe(subscribe_request(&session))
         .await
         .expect(SUBSCRIBE_FAILED);
 
     let cut = Instant::now();
     pipes.unplug(io::ErrorKind::ConnectionRefused);
-    guarded(watched.events.for_each(|_| async {})).await;
-    let grace = HostSettings::default().rebind_grace;
-    assert_eq!(cut.elapsed(), grace, "{STREAM_KEPT}");
     let mut local = Watch::attach(&*host, &session, subscriber()).await;
     host.send(&local.id, key(FIRST), prompt())
         .await
@@ -143,10 +168,11 @@ async fn a_client_that_stays_gives_up_on_an_incompatible_host() {
     assert!(message.contains(V1_OFFERED), "{message}");
 }
 
-#[test_case(true ; "a_client_that_stays")]
-#[test_case(false ; "a_client_that_does_not")]
+/// A client that does not stay has one connection, and never dials another.
+#[test_case(true, 2 ; "a_client_that_stays")]
+#[test_case(false, 1 ; "a_client_that_does_not")]
 #[tokio::test(start_paused = true)]
-async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool) {
+async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool, dials: usize) {
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let pipes = Pipes::new(host, NO_LATENCY);
     let remote = match stays {
@@ -160,7 +186,7 @@ async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool) {
     pipes.unplug(io::ErrorKind::PermissionDenied);
 
     guarded(until(&mut link, is_gone)).await;
-    assert_eq!(pipes.dials(), 2, "{NOT_GONE}");
+    assert_eq!(pipes.dials(), dials, "{NOT_GONE}");
 }
 
 /// Neither a host that is away nor one that takes each dial and hangs up is

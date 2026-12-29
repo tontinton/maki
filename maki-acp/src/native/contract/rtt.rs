@@ -158,17 +158,19 @@ async fn a_resumed_stream_replays_exactly_what_came_after_its_resume_point(laten
 }
 
 /// A connection cut while a chatty call streams, with frames still on the
-/// wire: the stream rebinds from the last event it took, and never yields
+/// wire: the client subscribes again from the last event it took, and never reads
 /// one at or below it again. What the cut lost comes back from the log, in
 /// a catch-up longer than the feed holds.
 #[test_case(NO_LATENCY ; "no_latency")]
 #[test_case(REMOTE_LATENCY ; "remote_latency")]
 #[tokio::test(start_paused = true)]
-async fn a_rebound_stream_never_goes_back_past_its_resume_point(latency: Duration) {
+async fn a_client_that_comes_back_never_reads_past_events_again(latency: Duration) {
     guarded(async {
         let mut chatty = Chatty::start(latency, REBIND_FEED_CAPACITY).await;
         chatty.read_lines(CUT_AT).await;
         chatty.pipes.cut();
+        let (remote, session) = (&chatty.remote, &chatty.session);
+        chatty.watch.rejoin(remote, session, subscriber()).await;
         chatty.read_lines(CHATTY_LINES).await;
 
         let mut watermark = chatty.watch.replayed_at();

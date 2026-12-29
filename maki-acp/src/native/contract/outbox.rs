@@ -841,8 +841,7 @@ async fn a_rewind_in_flight_as_the_link_drops_is_never_sent_again() {
     drop(first);
     assert_eq!(guarded(rewound).await, Err(transport(UNANSWERED)));
 
-    guarded(greet(&mut second)).await;
-    serve_subscribe(&mut second, &subscription.id).await;
+    let _next = come_back(&remote, &mut second, &outbox).await;
     let (asked, sent) = guarded(take_send(&mut second)).await;
     assert_eq!((sent.key, sent.command), (key(SECOND), prompt()));
     accept(&mut second, &asked).await;
@@ -864,8 +863,7 @@ async fn a_prompt_taken_back_after_a_lost_ack_is_not_sent_again() {
     let _removed = outbox.post(key(SECOND), removal.clone());
     assert_eq!(prompted.now_or_never(), Some(Err(transport(UNANSWERED))));
 
-    guarded(greet(&mut second)).await;
-    serve_subscribe(&mut second, &subscription.id).await;
+    let _next = come_back(&remote, &mut second, &outbox).await;
     let (_, sent) = guarded(take_send(&mut second)).await;
     assert_eq!((sent.key, sent.command), (key(SECOND), removal));
 }
@@ -887,8 +885,7 @@ async fn a_prompt_taken_back_on_its_way_is_not_sent_again(take_back: fn(QueueIte
     drop(first);
     assert_eq!(guarded(prompted).await, Err(transport(UNANSWERED)));
 
-    guarded(greet(&mut second)).await;
-    serve_subscribe(&mut second, &subscription.id).await;
+    let _next = come_back(&remote, &mut second, &outbox).await;
     let (asked, sent) = guarded(take_send(&mut second)).await;
     assert_eq!((sent.key, sent.command), (key(SECOND), removal));
     accept(&mut second, &asked).await;
@@ -927,8 +924,7 @@ async fn a_draft_the_host_may_still_act_on_goes_out_before_the_newest() {
     sleep(TICK).await;
     let _newest = outbox.post(nth_key(1), draft(1));
 
-    guarded(greet(&mut second)).await;
-    serve_subscribe(&mut second, &subscription.id).await;
+    let _next = come_back(&remote, &mut second, &outbox).await;
     for nth in 0..2 {
         let (_, sent) = guarded(take_send(&mut second)).await;
         assert_eq!(sent.key, nth_key(nth), "{NOT_RESENT}");
@@ -938,8 +934,16 @@ async fn a_draft_the_host_may_still_act_on_goes_out_before_the_newest() {
 async fn subscribe_as(remote: &RemoteHost, host: &mut RawPeer, id: &str) -> Subscription {
     let request = subscribe_request(&SessionId(SESSION.into()));
     let id = SubscriptionId(id.into());
-    let (subscription, _) = join(remote.subscribe(request), serve_subscribe(host, &id)).await;
+    let (subscription, ()) = join(remote.subscribe(request), serve_subscribe(host, &id)).await;
     subscription.expect(SUBSCRIBE_FAILED)
+}
+
+/// The next link is up, and the caller subscribed again as it was.
+async fn come_back(remote: &RemoteHost, host: &mut RawPeer, outbox: &Outbox) -> Subscription {
+    guarded(greet(host)).await;
+    let next = subscribe_as(remote, host, SUBSCRIPTION).await;
+    outbox.subscribed(&next);
+    next
 }
 
 /// A host on its way out refuses the commands and ends the stream, and the

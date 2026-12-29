@@ -144,7 +144,7 @@ const DEFAULT_REBIND_GRACE: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_FEED_CAPACITY: usize = 4096;
 /// Many times the feed, so a subscriber dropped for falling behind still
 /// resumes from the log rather than the prefix.
-pub const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
+const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
 /// What one session's log may hold on to, measured on the wire. Under what one line of
 /// the native wire takes, so the log never keeps an event that no client could read.
 pub const DEFAULT_RETAINED_BYTES: usize = 31 * 1024 * 1024;

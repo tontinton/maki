@@ -1,8 +1,7 @@
 //! [`SessionApi`] on a host in another process, through its native wire
 //! (decision 26). Each call is its `maki/*` method, and each `maki/event`
-//! goes to the stream it names. Nothing is mapped. A lost connection is
-//! dialed again, and each stream a caller still reads rebinds its
-//! subscription from where it left off.
+//! goes to the stream it names. Nothing is mapped. A lost connection ends
+//! every stream, and its caller subscribes again from where it left off.
 
 use std::collections::HashMap;
 use std::io;
@@ -14,14 +13,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
-use futures::future::join_all;
 use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, RejectCode,
-    ResumePoint, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary,
-    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals,
+    StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_providers::LOG_FORMAT_VERSION;
-use maki_server::{DEFAULT_RETAINED_EVENTS, HostSettings};
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,7 +26,7 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
@@ -51,21 +48,17 @@ const RECONNECT_MAX: Duration = Duration::from_secs(5);
 /// For the dial, `initialize` and `maki/info` together, unless the
 /// [`Dialer`] sets its own.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const REBIND_TIMEOUT: Duration = Duration::from_secs(10);
 const UNREADABLE: &str = "unreadable answer";
 pub(crate) const HOST_GONE: &str = "the connection to the host is gone";
 pub(crate) const TIMED_OUT: &str = "did not answer in time";
 pub(crate) const NEWER_MESSAGES: &str = "writes messages in a newer format";
-/// The longest catch-up a host of this build sends: the logged events its
-/// log keeps, and its `ReplayComplete`.
-const CATCH_UP_LIMIT: usize = DEFAULT_RETAINED_EVENTS + 1;
 
 pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
 pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// Opens a byte stream to a host that serves the native wire, like a socket
-/// or the pipes of an ssh: once to connect, and again after each lost
-/// connection.
+/// or the pipes of an ssh: once to connect, and for a client that stays again
+/// after each lost connection.
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
     /// [`io::ErrorKind::PermissionDenied`] says that no later dial gets in
@@ -97,7 +90,7 @@ pub trait Dialer: Send + Sync + 'static {
 
 pub struct RemoteHost {
     pub(crate) shared: Arc<Shared>,
-    _redial: AbortOnDropHandle<()>,
+    _link: AbortOnDropHandle<()>,
 }
 
 /// Whether calls reach the host now.
@@ -116,15 +109,6 @@ pub enum LinkState {
     Gone(ApiError),
 }
 
-/// How long a lost host is dialed.
-#[derive(Clone, Copy, PartialEq)]
-enum Patience {
-    /// For as long as the host keeps the subscriptions of a lost link.
-    RebindGrace,
-    /// Until the [`RemoteHost`] is dropped.
-    Forever,
-}
-
 pub(crate) struct Shared {
     link: watch::Sender<Link>,
     /// `link` as a caller sees it, changed with it.
@@ -138,26 +122,8 @@ pub(crate) struct Shared {
 
 enum Link {
     Up(Connection),
-    /// Connected again and taking the subscriptions back. Calls wait, so a
-    /// command's events still reach its stream before its ack.
-    Rejoining(Connection),
     Down,
     Gone(ApiError),
-}
-
-impl Link {
-    fn connected(&self) -> Option<&Connection> {
-        match self {
-            Self::Up(conn) | Self::Rejoining(conn) => Some(conn),
-            Self::Down | Self::Gone(_) => None,
-        }
-    }
-
-    fn hang_up(&self) {
-        if let Some(conn) = self.connected() {
-            conn.close();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -169,221 +135,37 @@ struct Feeds {
 /// One stream, as its caller reads it.
 struct Feed {
     items: UnboundedSender<Item>,
-    unread: Arc<Unread>,
-    /// Its `subscriber` is the attendance the host last took (decision 5).
-    request: SubscribeRequest,
-    /// The last `Attend` sent and not answered yet, under its key. A rebind
-    /// sends it, since the host may have applied it and lost the ack.
-    asked: Option<(CommandKey, Subscriber)>,
+    /// How many live events the caller has yet to read, so one that never reads is let go
+    /// before it buffers without bound.
+    unread: Arc<AtomicUsize>,
     /// Set once the host answered the subscribe.
-    joined: Option<Subscribed>,
-    /// The `seq` of the last event handed over, where a rebind resumes.
-    /// `None` until the first catch-up ends.
-    resume: Option<Seq>,
-    /// Set while a rebind is checked. What the new stream sends waits here
-    /// until it is clear that it goes on from `resume`.
-    rejoining: Option<Rejoining>,
-    /// How many events of the first catch-up came so far.
-    caught: usize,
-}
-
-#[derive(Default)]
-struct Rejoining {
-    held: Vec<Sequenced>,
-    answered: bool,
-    ended: bool,
-}
-
-/// What a caller left on its stream, so a caller that never reads is let
-/// go before it buffers without bound.
-#[derive(Default)]
-struct Unread {
-    /// Live events, which count against the feed's capacity.
-    live: AtomicUsize,
-    /// What rebinds replayed. The next rebind lets the stream go if any of
-    /// it is still unread.
-    replayed: AtomicUsize,
+    subscription: Option<SubscriptionId>,
+    /// The catch-up came through.
+    is_live: bool,
 }
 
 struct Item {
     event: Sequenced,
-    tally: Tally,
-}
-
-/// The count an item stays in until the caller reads it.
-#[derive(Clone, Copy)]
-enum Tally {
-    /// The first catch-up, which came before the caller could read.
-    Uncounted,
-    Live,
-    Replayed,
-}
-
-impl Tally {
-    fn counter(self, unread: &Unread) -> Option<&AtomicUsize> {
-        match self {
-            Self::Uncounted => None,
-            Self::Live => Some(&unread.live),
-            Self::Replayed => Some(&unread.replayed),
-        }
-    }
-}
-
-/// What becomes of a feed.
-enum Fate {
-    Keep,
-    /// The host ended the stream.
-    End,
-    /// This side lets the stream go and tells the host to drop it, which
-    /// leaves its subscription rebindable.
-    Release,
+    is_live: bool,
 }
 
 impl Feed {
-    fn serves(&self, subscription: &SubscriptionId) -> bool {
-        self.joined
-            .as_ref()
-            .is_some_and(|joined| joined.id == *subscription)
-    }
-
-    /// A catch-up past [`CATCH_UP_LIMIT`] lets the stream go, the first one
-    /// or a rebind's, so a host that never ends its catch-up cannot fill
-    /// this process. The caller subscribes again, as after a lost
-    /// connection. The bound is the host's log rather than `capacity`,
-    /// since a rebind after a long drop rightly replays more than a caller
-    /// may leave unread live.
-    fn take(&mut self, event: Sequenced, capacity: usize) -> Fate {
-        if let Some(rejoining) = &mut self.rejoining {
-            if rejoining.held.len() >= CATCH_UP_LIMIT {
-                return Fate::Release;
+    /// `false` lets the stream go. A catch-up counts against no capacity, as
+    /// the host's does not: it came in one burst, so the caller could not have
+    /// read it yet. `SessionEnded` always gets through, so a caller still
+    /// attached at the end reads it (decision 21).
+    fn take(&mut self, event: Sequenced, capacity: usize) -> bool {
+        let is_live = self.is_live;
+        if is_live {
+            let is_last = matches!(event.event, SessionEvent::SessionEnded { .. });
+            if !is_last && self.unread.load(Ordering::Acquire) >= capacity {
+                return false;
             }
-            rejoining.held.push(event);
-            return self.settle(capacity);
+            self.unread.fetch_add(1, Ordering::AcqRel);
         }
-        if self.resume.is_some() {
-            return self.live(event, capacity);
-        }
-        self.caught += 1;
-        if self.caught > CATCH_UP_LIMIT {
-            return Fate::Release;
-        }
-        if matches!(event.event, SessionEvent::ReplayComplete) {
-            self.resume = Some(event.seq);
-        }
-        self.hand(event, Tally::Uncounted)
+        self.is_live |= matches!(event.event, SessionEvent::ReplayComplete);
+        self.items.send(Item { event, is_live }).is_ok()
     }
-
-    /// `SessionEnded` always gets through, so a caller still attached at
-    /// the end reads it (decision 21).
-    fn live(&mut self, event: Sequenced, capacity: usize) -> Fate {
-        let last = matches!(event.event, SessionEvent::SessionEnded { .. });
-        if !last && self.unread.live.load(Ordering::Acquire) >= capacity {
-            return Fate::Release;
-        }
-        self.resume = Some(event.seq);
-        self.hand(event, Tally::Live)
-    }
-
-    /// A rebind's catch-up counts against no capacity, as the host's does
-    /// not: it came in one burst, so the caller could not have read it
-    /// yet. Its length alone never costs the stream it rebinds.
-    fn replayed(&mut self, event: Sequenced) -> Fate {
-        self.resume = Some(event.seq);
-        self.hand(event, Tally::Replayed)
-    }
-
-    fn hand(&self, event: Sequenced, tally: Tally) -> Fate {
-        if let Some(counter) = tally.counter(&self.unread) {
-            counter.fetch_add(1, Ordering::AcqRel);
-        }
-        match self.items.send(Item { event, tally }) {
-            Ok(()) => Fate::Keep,
-            Err(_) => Fate::Release,
-        }
-    }
-
-    fn end(&mut self, capacity: usize) -> Fate {
-        match &mut self.rejoining {
-            Some(rejoining) => {
-                rejoining.ended = true;
-                self.settle(capacity)
-            }
-            None => Fate::End,
-        }
-    }
-
-    fn answered(&mut self, capacity: usize) -> Fate {
-        if let Some(rejoining) = &mut self.rejoining {
-            rejoining.answered = true;
-        }
-        self.settle(capacity)
-    }
-
-    /// The `ReplayComplete` of a rebind tells the caller nothing new.
-    ///
-    /// A caller that left the last rebind's catch-up or a full feed unread
-    /// loses the stream here. Each rebind would otherwise add a catch-up
-    /// on a link that keeps dropping, so this bounds what waits for it to
-    /// `capacity` live events and one catch-up.
-    fn settle(&mut self, capacity: usize) -> Fate {
-        let Some(Rejoining { held, ended, .. }) = self.rejoining.take_if(|rejoining| {
-            rejoining.answered && (rejoining.ended || replay_complete(&rejoining.held).is_some())
-        }) else {
-            return Fate::Keep;
-        };
-        let complete = replay_complete(&held);
-        let replayed = complete.unwrap_or(held.len());
-        let behind = self.unread.replayed.load(Ordering::Acquire) > 0
-            || self.unread.live.load(Ordering::Acquire) >= capacity;
-        if behind {
-            return Fate::Release;
-        }
-        for (index, event) in held.into_iter().enumerate() {
-            let fate = if index < replayed {
-                self.replayed(event)
-            } else if index > replayed {
-                self.live(event, capacity)
-            } else {
-                continue;
-            };
-            if matches!(fate, Fate::Release) {
-                return Fate::Release;
-            }
-        }
-        match ended {
-            true => Fate::End,
-            false => Fate::Keep,
-        }
-    }
-
-    /// The subscribe that takes this stream's subscription back on a new
-    /// connection. `None` before the first catch-up ended, since there is
-    /// no point to resume from.
-    fn rejoin(&mut self, tag: StreamTag) -> Option<Subscribe> {
-        let (Some(joined), Some(seq)) = (&self.joined, self.resume) else {
-            return None;
-        };
-        let mut request = self.request.clone();
-        if let Some((_, asked)) = &self.asked {
-            request.subscriber = asked.clone();
-        }
-        request.resume = Some(ResumePoint {
-            epoch: joined.epoch.clone(),
-            seq,
-        });
-        request.rebind = Some(joined.id.clone());
-        self.rejoining = Some(Rejoining::default());
-        Some(Subscribe {
-            stream: tag,
-            request,
-        })
-    }
-}
-
-fn replay_complete(events: &[Sequenced]) -> Option<usize> {
-    events
-        .iter()
-        .position(|event| matches!(event.event, SessionEvent::ReplayComplete))
 }
 
 /// Why a dial gave no connection.
@@ -452,8 +234,8 @@ impl Shared {
                 let shown = match (&next, &*state) {
                     (Link::Up(_), _) => LinkState::Up,
                     (Link::Gone(error), _) => LinkState::Gone(error.clone()),
-                    (Link::Rejoining(_) | Link::Down, LinkState::Down { .. }) => return false,
-                    (Link::Rejoining(_) | Link::Down, _) => LinkState::Down {
+                    (Link::Down, LinkState::Down { .. }) => return false,
+                    (Link::Down, _) => LinkState::Down {
                         since: Instant::now(),
                         why: None,
                     },
@@ -461,8 +243,8 @@ impl Shared {
                 *state = shown;
                 true
             });
-            if matches!(next, Link::Gone(_)) {
-                link.hang_up();
+            if let (Link::Gone(_), Link::Up(conn)) = (&next, &*link) {
+                conn.close();
             }
             *link = next;
             true
@@ -492,7 +274,7 @@ impl Shared {
             match &*link.borrow_and_update() {
                 Link::Up(conn) if !conn.is_closed() => return Ok(conn.clone()),
                 Link::Gone(error) => return Err(error.clone()),
-                Link::Up(_) | Link::Rejoining(_) | Link::Down => {}
+                Link::Up(_) | Link::Down => {}
             }
             if link.changed().await.is_err() {
                 return Err(transport(HOST_GONE));
@@ -500,14 +282,8 @@ impl Shared {
         }
     }
 
-    /// No later than `give_up`, if one is set.
-    async fn handshake(
-        self: &Arc<Self>,
-        dialer: &dyn Dialer,
-        give_up: Option<Instant>,
-    ) -> Result<Connection, Unreached> {
-        let full = Instant::now() + dialer.handshake_timeout();
-        let deadline = give_up.map_or(full, |give_up| full.min(give_up));
+    async fn handshake(self: &Arc<Self>, dialer: &dyn Dialer) -> Result<Connection, Unreached> {
+        let deadline = Instant::now() + dialer.handshake_timeout();
         let (reader, writer) = timeout_at(deadline, dialer.dial())
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)))
@@ -530,21 +306,17 @@ impl Shared {
         Ok(conn)
     }
 
-    fn open_feed(self: &Arc<Self>, request: &SubscribeRequest) -> (StreamTag, FeedStream) {
+    fn open_feed(self: &Arc<Self>) -> (StreamTag, FeedStream) {
         let (items, received) = unbounded_channel();
-        let unread = Arc::new(Unread::default());
+        let unread = Arc::<AtomicUsize>::default();
         let mut feeds = lock(&self.feeds);
         feeds.last_tag += 1;
         let tag = feeds.last_tag;
         let feed = Feed {
             items,
             unread: Arc::clone(&unread),
-            request: request.clone(),
-            asked: None,
-            joined: None,
-            resume: None,
-            rejoining: None,
-            caught: 0,
+            subscription: None,
+            is_live: false,
         };
         feeds.open.insert(tag, feed);
         let stream = FeedStream {
@@ -558,53 +330,9 @@ impl Shared {
         (tag, stream)
     }
 
-    fn joined(&self, tag: StreamTag, subscribed: &Subscribed) {
+    fn joined(&self, tag: StreamTag, subscription: &SubscriptionId) {
         if let Some(feed) = lock(&self.feeds).open.get_mut(&tag) {
-            feed.joined = Some(subscribed.clone());
-        }
-    }
-
-    /// From the moment an `Attend` goes out, a rebind sends it.
-    pub(crate) fn asked(&self, sent: &SendParams) {
-        let Command::Attend { attendance, asks } = &sent.command else {
-            return;
-        };
-        let mut feeds = lock(&self.feeds);
-        for feed in feeds
-            .open
-            .values_mut()
-            .filter(|feed| feed.serves(&sent.subscription))
-        {
-            let mut subscriber = feed.request.subscriber.clone();
-            subscriber.attendance = attendance.clone();
-            subscriber.asks = asks.clone();
-            feed.asked = Some((sent.key.clone(), subscriber));
-        }
-    }
-
-    /// An ack makes an `Attend` the attendance, also one the host answered
-    /// from its ack cache. A refusal drops it. A lost answer leaves it
-    /// asked, since the host may still have applied it.
-    pub(crate) fn answered(&self, sent: &SendParams, acked: &Result<CommandAck, ApiError>) {
-        let Command::Attend { attendance, asks } = &sent.command else {
-            return;
-        };
-        if matches!(acked, Err(ApiError::Transport { .. })) {
-            return;
-        }
-        let mut feeds = lock(&self.feeds);
-        for feed in feeds
-            .open
-            .values_mut()
-            .filter(|feed| feed.serves(&sent.subscription))
-        {
-            if acked.is_ok() {
-                feed.request.subscriber.attendance = attendance.clone();
-                feed.request.subscriber.asks = asks.clone();
-            }
-            if feed.asked.as_ref().is_some_and(|(key, _)| *key == sent.key) {
-                feed.asked = None;
-            }
+            feed.subscription = Some(subscription.clone());
         }
     }
 
@@ -619,39 +347,34 @@ impl Shared {
                 return;
             }
         };
-        match serde_json::from_value::<Sequenced>(sequenced) {
+        let is_taken = match serde_json::from_value::<Sequenced>(sequenced) {
             Ok(sequenced) => {
-                self.with_feed(stream, |feed, capacity| feed.take(sequenced, capacity))
+                let mut feeds = lock(&self.feeds);
+                let Some(feed) = feeds.open.get_mut(&stream) else {
+                    return;
+                };
+                feed.take(sequenced, self.feed_capacity)
             }
             Err(e) => {
                 warn!(stream, error = %e, "unreadable event");
-                self.with_feed(stream, |_, _| Fate::Release);
+                false
             }
+        };
+        if !is_taken {
+            self.release(stream);
         }
     }
 
-    fn with_feed(&self, tag: StreamTag, act: impl FnOnce(&mut Feed, usize) -> Fate) {
-        let fate = {
-            let mut feeds = lock(&self.feeds);
-            let Some(feed) = feeds.open.get_mut(&tag) else {
-                return;
-            };
-            let fate = act(feed, self.feed_capacity);
-            if !matches!(fate, Fate::Keep) {
-                feeds.open.remove(&tag);
-            }
-            fate
-        };
-        if matches!(fate, Fate::Release) {
-            self.tell(DROP, Tagged { stream: tag });
-        }
+    /// The host ended the stream.
+    fn end(&self, tag: StreamTag) {
+        lock(&self.feeds).open.remove(&tag);
     }
 
     fn end_streams(&self) {
         lock(&self.feeds).open.clear();
     }
 
-    /// The caller let its stream go.
+    /// This side lets the stream go, and tells the host.
     fn release(&self, tag: StreamTag) {
         if lock(&self.feeds).open.remove(&tag).is_some() {
             self.tell(DROP, Tagged { stream: tag });
@@ -667,7 +390,8 @@ impl Shared {
             _ => return None,
         };
         let feeds = lock(&self.feeds);
-        let is_read = feeds.open.values().any(|feed| feed.serves(subscription));
+        let mut read = feeds.open.values();
+        let is_read = read.any(|feed| feed.subscription.as_ref() == Some(subscription));
         is_read.then_some(conn)
     }
 
@@ -675,7 +399,7 @@ impl Shared {
     /// every stream.
     fn tell(&self, method: &str, params: impl Serialize) {
         let link = self.link.borrow();
-        let Some(conn) = link.connected() else {
+        let Link::Up(conn) = &*link else {
             return;
         };
         match serde_json::to_value(params) {
@@ -683,102 +407,45 @@ impl Shared {
             Err(e) => warn!(method, error = %e, "could not encode a notification"),
         }
     }
-
-    /// Takes back the subscription of every stream a caller still reads.
-    async fn rejoin(&self, conn: &Connection) {
-        let mut rebinds = Vec::new();
-        lock(&self.feeds)
-            .open
-            .retain(|tag, feed| match feed.rejoin(*tag) {
-                Some(subscribe) => {
-                    rebinds.push((subscribe, feed.items.clone()));
-                    true
-                }
-                None => false,
-            });
-        let rebinds = rebinds
-            .into_iter()
-            .map(|(subscribe, items)| self.rebind(conn, subscribe, items));
-        join_all(rebinds).await;
-    }
-
-    /// The stream goes on when the host took the same id back and resumed. A
-    /// catch-up that did not is a new view the caller must fold from scratch,
-    /// so the stream ends and the caller subscribes again. Without the id the
-    /// grace period ran out or the host restarted: the stream ends too, and the
-    /// fresh subscription nobody asked for is detached. A connection lost again
-    /// leaves the stream to the next one. A caller that drops the stream
-    /// meanwhile cancels the request, so the host attaches nothing nobody
-    /// reads.
-    async fn rebind(&self, conn: &Connection, subscribe: Subscribe, items: UnboundedSender<Item>) {
-        let answer = tokio::select! {
-            () = items.closed() => return,
-            answer = timeout(REBIND_TIMEOUT, call::<Subscribed>(conn, SUBSCRIBE, &subscribe)) => {
-                answer.unwrap_or_else(|_| Err(timed_out()))
-            }
-        };
-        let Subscribe { stream, request } = subscribe;
-        match answer {
-            Ok(joined) if request.rebind.as_ref() == Some(&joined.id) => {
-                self.with_feed(stream, |feed, capacity| match joined.resumed {
-                    true => feed.answered(capacity),
-                    false => Fate::Release,
-                });
-            }
-            Err(ApiError::Transport { .. }) if conn.is_closed() => {
-                debug!(stream, "lost the host again while rebinding");
-            }
-            answer => {
-                debug!(stream, "the host did not take the subscription back");
-                self.with_feed(stream, |_, _| Fate::End);
-                if let Ok(stray) = answer {
-                    let detach = Detach {
-                        subscription: stray.id,
-                    };
-                    if let Err(e) = call::<Done>(conn, DETACH, &detach).await {
-                        debug!(stream, error = %e, "could not detach a stray subscription");
-                    }
-                }
-            }
-        }
-    }
 }
 
-/// Dials again each time the connection is lost, for as long as `patience`
-/// says, or until the host refuses the native wire.
-async fn redial(
+/// Ends the streams once `conn` is lost. A client that `stays` then dials again each time, until
+/// the host refuses the native wire. For any other the host is gone.
+async fn keep_link(
     shared: Arc<Shared>,
     dialer: Arc<dyn Dialer>,
-    patience: Patience,
+    stays: bool,
     mut conn: Connection,
 ) {
     let mut backoff = Backoff::default();
     loop {
         let connected = Instant::now();
         watch(&conn, dialer.probe_interval()).await;
-        shared.set_link(Link::Down);
+        shared.set_link(match stays {
+            true => Link::Down,
+            false => Link::Gone(transport(HOST_GONE)),
+        });
+        shared.end_streams();
+        if !stays {
+            return;
+        }
         // A host that lets each link go at once would else be dialed without
         // a pause, for as long as this one stays.
-        if patience == Patience::RebindGrace || connected.elapsed() >= RECONNECT_MAX {
+        if connected.elapsed() >= RECONNECT_MAX {
             backoff = Backoff::default();
         }
-        conn = match reconnect(&shared, &*dialer, patience, &mut backoff).await {
+        conn = match reconnect(&shared, &*dialer, &mut backoff).await {
             Ok(conn) => conn,
             Err(e) => {
                 warn!(error = %e, "gave up on the host");
                 shared.set_link(Link::Gone(e));
-                shared.end_streams();
                 return;
             }
         };
         // Dropped meanwhile, and nobody is left to close this one.
-        if !shared.set_link(Link::Rejoining(conn.clone())) {
+        if !shared.set_link(Link::Up(conn.clone())) {
             conn.give_up();
             return;
-        }
-        shared.rejoin(&conn).await;
-        if !conn.is_closed() {
-            shared.set_link(Link::Up(conn.clone()));
         }
     }
 }
@@ -812,48 +479,19 @@ async fn watch(conn: &Connection, probe: Option<Duration>) {
     }
 }
 
-/// Past the host's rebind grace its subscriptions are gone, so a later
-/// connection could not take the streams back. A caller that stays hears of
-/// it by the end of its streams, and subscribes again.
+/// Dials until a host answers or refuses.
 async fn reconnect(
     shared: &Arc<Shared>,
     dialer: &dyn Dialer,
-    patience: Patience,
-    backoff: &mut Backoff,
-) -> Result<Connection, ApiError> {
-    let grace_ends = Instant::now() + HostSettings::default().rebind_grace;
-    if patience == Patience::RebindGrace {
-        return dial_until(shared, dialer, Some(grace_ends), backoff).await;
-    }
-    let mut dialing = pin!(dial_until(shared, dialer, None, backoff));
-    match timeout_at(grace_ends, dialing.as_mut()).await {
-        Ok(reached) => reached,
-        Err(_) => {
-            shared.end_streams();
-            dialing.await
-        }
-    }
-}
-
-/// Dials until a host answers or refuses, no later than `give_up` if one is
-/// set. A dial past it could take nothing back, however long an ssh login
-/// lets it wait.
-async fn dial_until(
-    shared: &Arc<Shared>,
-    dialer: &dyn Dialer,
-    give_up: Option<Instant>,
     backoff: &mut Backoff,
 ) -> Result<Connection, ApiError> {
     let mut attempt = 1;
     loop {
         backoff.wait().await;
-        match shared.handshake(dialer, give_up).await {
+        match shared.handshake(dialer).await {
             Ok(conn) => return Ok(conn),
             Err(Unreached::Refused(e)) => return Err(e),
             Err(Unreached::Lost(e)) => {
-                if give_up.is_some_and(|give_up| Instant::now() >= give_up) {
-                    return Err(e);
-                }
                 debug!(attempt, error = %e, "could not reach the host again");
                 let error = match e {
                     ApiError::Transport { message } => message,
@@ -897,37 +535,35 @@ impl RemoteHost {
     /// one stream before the stream is let go, like
     /// `HostSettings::feed_capacity` on the host.
     ///
-    /// A lost host is dialed for as long as it keeps the subscriptions, and
-    /// then every call fails. One that refuses this client is given up on at
-    /// once.
+    /// This is one connection. Once it is lost every stream ends and every
+    /// call fails.
     pub async fn connect(dialer: Arc<dyn Dialer>, feed_capacity: usize) -> Result<Self, ApiError> {
-        Self::dial(dialer, feed_capacity, Patience::RebindGrace).await
+        Self::dial(dialer, feed_capacity, false).await
     }
 
     /// Like [`RemoteHost::connect`], for a client that goes on without its
-    /// host: a lost one is dialed until this is dropped. Once the host no
-    /// longer keeps the subscriptions every stream ends, and a call, like the
-    /// next subscribe, waits until the host is back. Only one that refuses
-    /// this client is given up on.
+    /// host: a lost one is dialed until this is dropped. The streams end all
+    /// the same, and a call, like the next subscribe, waits until the host is
+    /// back. Only one that refuses this client is given up on.
     pub async fn connect_to_stay(
         dialer: Arc<dyn Dialer>,
         feed_capacity: usize,
     ) -> Result<Self, ApiError> {
-        Self::dial(dialer, feed_capacity, Patience::Forever).await
+        Self::dial(dialer, feed_capacity, true).await
     }
 
     async fn dial(
         dialer: Arc<dyn Dialer>,
         feed_capacity: usize,
-        patience: Patience,
+        stays: bool,
     ) -> Result<Self, ApiError> {
         let shared = Shared::new(feed_capacity);
-        let conn = shared.handshake(&*dialer, None).await?;
+        let conn = shared.handshake(&*dialer).await?;
         shared.set_link(Link::Up(conn.clone()));
-        let redial = tokio::spawn(redial(Arc::clone(&shared), dialer, patience, conn));
+        let link = tokio::spawn(keep_link(Arc::clone(&shared), dialer, stays, conn));
         Ok(Self {
             shared,
-            _redial: AbortOnDropHandle::new(redial),
+            _link: AbortOnDropHandle::new(link),
         })
     }
 
@@ -940,11 +576,6 @@ impl RemoteHost {
     /// Whether it is out of reach for good, so every call fails.
     pub(crate) fn is_gone(&self) -> bool {
         matches!(*self.shared.link.borrow(), Link::Gone(_))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn gone(&self) {
-        self.shared.given_up().await;
     }
 
     async fn call<T: DeserializeOwned>(
@@ -1014,24 +645,20 @@ impl SessionApi for RemoteHost {
             key,
             command: cmd,
         };
-        self.shared.asked(&sent);
-        let acked = self.call(SEND, &sent).await;
-        self.shared.answered(&sent, &acked);
-        acked
+        self.call(SEND, sent).await
     }
 
     /// The stream is registered before the request goes out, so the events
     /// that beat the answer already have a home.
     async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError> {
         let conn = self.shared.connection().await?;
-        let (tag, events) = self.shared.open_feed(&req);
+        let (tag, events) = self.shared.open_feed();
         let subscribe = Subscribe {
             stream: tag,
             request: req,
         };
-        let subscribed: Subscribed = call(&conn, SUBSCRIBE, subscribe).await?;
-        self.shared.joined(tag, &subscribed);
-        let Subscribed { id, epoch, resumed } = subscribed;
+        let Subscribed { id, epoch, resumed } = call(&conn, SUBSCRIBE, subscribe).await?;
+        self.shared.joined(tag, &id);
         Ok(Subscription {
             id,
             epoch,
@@ -1118,7 +745,7 @@ impl Handler for Demux {
         match method.as_str() {
             EVENT => shared.event(params),
             END => match serde_json::from_value::<Tagged>(params) {
-                Ok(Tagged { stream }) => shared.with_feed(stream, Feed::end),
+                Ok(Tagged { stream }) => shared.end(stream),
                 Err(e) => warn!(error = %e, "unreadable stream end"),
             },
             _ => debug!(method = %method, "unknown notification"),
@@ -1128,7 +755,7 @@ impl Handler for Demux {
 
 struct FeedStream {
     received: UnboundedReceiver<Item>,
-    unread: Arc<Unread>,
+    unread: Arc<AtomicUsize>,
     _guard: FeedGuard,
 }
 
@@ -1138,9 +765,9 @@ impl Stream for FeedStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Sequenced>> {
         let this = self.get_mut();
         this.received.poll_recv(cx).map(|item| {
-            item.map(|Item { event, tally }| {
-                if let Some(counter) = tally.counter(&this.unread) {
-                    counter.fetch_sub(1, Ordering::AcqRel);
+            item.map(|Item { event, is_live }| {
+                if is_live {
+                    this.unread.fetch_sub(1, Ordering::AcqRel);
                 }
                 event
             })
@@ -1149,8 +776,7 @@ impl Stream for FeedStream {
 }
 
 /// Dropping a stream lets it go on the host too, which keeps its
-/// subscription rebindable. It also cancels a rebind in flight, which
-/// waits on `received` closing.
+/// subscription rebindable.
 struct FeedGuard {
     shared: Weak<Shared>,
     tag: StreamTag,
@@ -1168,21 +794,17 @@ impl Drop for FeedGuard {
 mod tests {
     use futures::FutureExt;
     use futures::future::join;
-    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind};
-    use maki_server::testing::scripted_host;
     use serde_json::json;
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
+    use tokio::time::timeout;
 
     use super::*;
     use crate::connection::METHOD;
-    use crate::testing::{NO_LATENCY, PIPE_CAPACITY, Pipes, RawPeer, connect, pipe};
+    use crate::testing::{PIPE_CAPACITY, RawPeer, connect, pipe};
 
     const HANDED_OUT: &str = "a call got a connection that closed";
     const NOT_HANDED: &str = "a call never got the new connection";
-    const NOT_CONNECTED: &str = "the host is reached";
-    const GAVE_UP_EARLY: &str = "gave up while the host still kept the subscriptions";
-    const NEVER_GAVE_UP: &str = "kept dialing once the host let the subscriptions go";
     const QUIET_KEPT: &str = "a link whose host stopped answering was kept";
     const SLOW_DROPPED: &str = "a slow link that still moved bytes was given up";
     const OUTLIVED: &str = "a connection outlived the client it was made for";
@@ -1195,69 +817,7 @@ mod tests {
     const SLOW_CHUNK: usize = 1024;
     const SLOW_TICK: Duration = Duration::from_secs(1);
     const SLOW_PAYLOAD: usize = 64 * SLOW_CHUNK;
-    const FEED_CAPACITY: usize = 64;
     const PROBE: Duration = Duration::from_secs(10);
-    const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
-    const CLIENT: &str = "remote-host-test";
-    const DRAFT: &str = "typed";
-    const KEPT_TOO_LONG: &str = "a catch-up past the limit kept its stream";
-    const LET_GO_EARLY: &str = "a catch-up within the limit lost its stream";
-
-    /// A feed whose catch-up is still under way, the first one or a
-    /// rebind's.
-    fn catching_up(rebinding: bool) -> (Feed, UnboundedReceiver<Item>) {
-        let (items, received) = unbounded_channel();
-        let request = SubscribeRequest {
-            session: SessionId(SESSION.into()),
-            subscriber: Subscriber {
-                attendance: Attendance::Interactive,
-                asks: AskKinds::default(),
-                client: ClientInfo {
-                    name: CLIENT.into(),
-                    version: VERSION.into(),
-                    kind: ClientKind::Tui,
-                },
-            },
-            resume: None,
-            rebind: None,
-        };
-        let feed = Feed {
-            items,
-            unread: Arc::default(),
-            request,
-            asked: None,
-            joined: None,
-            resume: rebinding.then_some(Seq(0)),
-            rejoining: rebinding.then(Rejoining::default),
-            caught: 0,
-        };
-        (feed, received)
-    }
-
-    /// A host that never ends its catch-up would fill this process, so the
-    /// stream goes once the catch-up outgrows what a host's log keeps.
-    #[test_case(false ; "first_catch_up")]
-    #[test_case(true ; "rebind_catch_up")]
-    fn a_catch_up_past_the_host_log_lets_the_stream_go(rebinding: bool) {
-        let (mut feed, _received) = catching_up(rebinding);
-        let draft = |seq| Sequenced {
-            seq: Seq(seq),
-            origin: None,
-            by: None,
-            event: SessionEvent::Draft {
-                text: DRAFT.into(),
-                writers: None,
-            },
-        };
-
-        for seq in 1..=CATCH_UP_LIMIT as u64 {
-            let fate = feed.take(draft(seq), FEED_CAPACITY);
-            assert!(matches!(fate, Fate::Keep), "{LET_GO_EARLY}");
-        }
-        let past = feed.take(draft(CATCH_UP_LIMIT as u64 + 1), FEED_CAPACITY);
-
-        assert!(matches!(past, Fate::Release), "{KEPT_TOO_LONG}");
-    }
 
     fn idle(_: &Connection) -> Demux {
         Demux {
@@ -1289,7 +849,7 @@ mod tests {
     async fn a_host_reached_as_the_client_goes_is_hung_up_on() {
         let shared = Shared::new(0);
         let (reached, mut peer) = connect(idle);
-        shared.set_link(Link::Rejoining(reached));
+        shared.set_link(Link::Up(reached));
 
         shared.set_link(Link::Gone(transport(HOST_GONE)));
 
@@ -1363,24 +923,5 @@ mod tests {
 
         assert_eq!(answer, Ok(padded(answered)), "{SLOW_DROPPED}");
         assert!(started.elapsed() > PROBE * 3, "{NOT_SLOW}");
-    }
-
-    /// A host keeps a dropped subscription for its rebind grace, so the
-    /// redial lasts that long, and no longer.
-    #[tokio::test(start_paused = true)]
-    async fn a_lost_host_is_dialed_until_its_rebind_grace_runs_out() {
-        let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-        let pipes = Pipes::new(host, NO_LATENCY);
-        let remote = RemoteHost::connect(pipes.clone(), FEED_CAPACITY)
-            .await
-            .expect(NOT_CONNECTED);
-
-        pipes.unplug(io::ErrorKind::ConnectionRefused);
-
-        let grace = HostSettings::default().rebind_grace;
-        let early = timeout(grace - RECONNECT_MAX, remote.gone()).await;
-        assert!(early.is_err(), "{GAVE_UP_EARLY}");
-        let late = timeout(RECONNECT_MAX * 3, remote.gone()).await;
-        assert!(late.is_ok(), "{NEVER_GAVE_UP}");
     }
 }

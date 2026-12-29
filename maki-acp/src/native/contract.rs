@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::join;
-use futures::{StreamExt, poll};
+use futures::poll;
 use maki_protocol::testing::FakeHost;
 use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
@@ -41,9 +41,9 @@ use tokio::time::timeout;
 
 use super::frontend::OUTPUT_BUDGET;
 use super::{
-    DETACH, DROP, Detach, END, EVENT, Event, INFO, OPEN, PROTOCOL_VERSION, SEND,
-    SESSION_API_VERSION, SUBSCRIBE, StreamTag, Subscribe, Subscribed, Tagged, api_error,
-    check_initialized, initialize, initialize_at, rpc_error,
+    DETACH, DROP, Detach, END, EVENT, Event, INFO, OPEN, PROTOCOL_VERSION, SESSION_API_VERSION,
+    SUBSCRIBE, StreamTag, Subscribe, Subscribed, Tagged, api_error, check_initialized, initialize,
+    initialize_at, rpc_error,
 };
 use crate::connection::{
     ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, PARAMS, RESULT, RpcError, lock,
@@ -97,17 +97,11 @@ const DRAFT_BYTES: usize = 16 * 1024;
 /// Twice what the connection may hold unwritten.
 const FLOOD: usize = 2 * OUTPUT_BUDGET / DRAFT_BYTES;
 const LIVE_EVENTS: u64 = 2;
-/// What each outage leaves to replay, fewer than [`FEED_CAPACITY`], so
-/// only the unread catch-up can cost the stream.
-const OUTAGE_EVENTS: u64 = 3;
 const STREAM_FIELD: &str = "stream";
 const ID_FIELD: &str = "id";
 const WRONG_METHOD: &str = "the client sent another method";
 const UNBOUNDED: &str = "a client that never reads got every event: nothing bounded it";
-const ATTEND_REVERTED: &str = "the rebind reverted an attend the host may have applied";
-const NOT_REBOUND: &str = "the stream was not taken back on the next connection";
-const KEPT_BEHIND: &str = "a stream that left a catch-up unread was kept through a rebind";
-const NOT_CANCELLED: &str = "the rebind of a stream let go was not cancelled";
+const NOT_CANCELLED: &str = "a subscribe nobody waits for was not cancelled";
 const ATTACHED_ANYWAY: &str = "a stream dropped while subscribing was attached";
 const NOT_DETACHED: &str = "the subscription minted for a given-up subscribe was not detached";
 const NOT_RESENT: &str = "the retried open is not the one sent first";
@@ -160,41 +154,21 @@ async fn expect(peer: &mut RawPeer, method: &str) -> Value {
     message
 }
 
-/// Takes a subscribe under `id`, with a catch-up that ends at
-/// [`CAUGHT_UP`]: the resume point of a first one, and nothing to replay
-/// for a rebind from there.
-async fn serve_subscribe(host: &mut RawPeer, id: &SubscriptionId) -> Subscribe {
-    serve_catch_up(host, id, CAUGHT_UP, 0).await
-}
-
-/// Takes a subscribe under `id`, with a catch-up of the `replayed` events
-/// after `after`, then `ReplayComplete` at the last of them.
-async fn serve_catch_up(
-    host: &mut RawPeer,
-    id: &SubscriptionId,
-    after: u64,
-    replayed: u64,
-) -> Subscribe {
+/// Takes a subscribe under `id`, with a catch-up of nothing.
+async fn serve_subscribe(host: &mut RawPeer, id: &SubscriptionId) {
     let asked = expect(host, SUBSCRIBE).await;
     let subscribe: Subscribe = serde_json::from_value(asked[PARAMS].clone()).unwrap();
-    let head = after + replayed;
-    let catch_up = (after + 1..=head)
-        .map(drafted)
-        .chain([replay_complete(head)]);
-    for sequenced in catch_up {
-        let event = Event {
-            stream: subscribe.stream,
-            sequenced,
-        };
-        host.send(&notification(EVENT, to_value(event))).await;
-    }
+    let event = Event {
+        stream: subscribe.stream,
+        sequenced: replay_complete(CAUGHT_UP),
+    };
+    host.send(&notification(EVENT, to_value(event))).await;
     let subscribed = Subscribed {
         id: id.clone(),
         epoch: LogEpoch(EPOCH.into()),
         resumed: subscribe.request.resume.is_some(),
     };
     host.answer(&asked, to_value(subscribed)).await;
-    subscribe
 }
 
 /// A [`RemoteHost`] on scripted hosts, subscribed on the first.
@@ -202,11 +176,12 @@ async fn subscribed_remote(
     first: &mut RawPeer,
     dialer: Arc<dyn Dialer>,
 ) -> (RemoteHost, Subscription) {
-    let (remote, ()) = join(RemoteHost::connect(dialer, FEED_CAPACITY), greet(first)).await;
+    let connect = RemoteHost::connect_to_stay(dialer, FEED_CAPACITY);
+    let (remote, ()) = join(connect, greet(first)).await;
     let remote = remote.expect(CONNECT_FAILED);
     let id = SubscriptionId(SUBSCRIPTION.into());
     let request = subscribe_request(&SessionId(SESSION.into()));
-    let (subscription, _) = join(remote.subscribe(request), serve_subscribe(first, &id)).await;
+    let (subscription, ()) = join(remote.subscribe(request), serve_subscribe(first, &id)).await;
     (remote, subscription.expect(SUBSCRIBE_FAILED))
 }
 
@@ -255,7 +230,7 @@ fn subscribe_params(stream: StreamTag, session: &SessionId) -> Value {
 
 async fn remote_host(pipes: &Arc<Pipes>, feed_capacity: usize) -> RemoteHost {
     let dialer: Arc<dyn Dialer> = pipes.clone();
-    RemoteHost::connect(dialer, feed_capacity)
+    RemoteHost::connect_to_stay(dialer, feed_capacity)
         .await
         .expect(CONNECT_FAILED)
 }
@@ -344,26 +319,9 @@ fn prompt() -> Command {
     }
 }
 
-/// A lost connection fails the calls on it, and the client sends again
-/// under the same key, which the host acts on once (decision 15). The next
-/// try waits for the redial, so this never spins.
-async fn resend(
-    api: &dyn SessionApi,
-    subscription: &SubscriptionId,
-    key: CommandKey,
-    command: Command,
-) -> Result<CommandAck, ApiError> {
-    loop {
-        match api.send(subscription, key.clone(), command.clone()).await {
-            Err(ApiError::Transport { .. }) => {}
-            sent => return sent,
-        }
-    }
-}
-
 /// A connection lost while a run waits on its ask: the client dials again,
-/// takes its subscription back from where it left off, and answers. Its
-/// stream reads every event once, in order, and folds to what a client
+/// takes its subscription back from where it left off, and answers. It
+/// reads every event once, in order, and folds to what a client
 /// that never left sees.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_connection_rebinds_with_nothing_lost_or_repeated() {
@@ -390,13 +348,15 @@ async fn a_dropped_connection_rebinds_with_nothing_lost_or_repeated() {
         .await;
 
     pipes.cut();
+    reader.rejoin(&remote, &session, subscriber()).await;
     let allow = Command::Answer {
         ask,
         answer: AskAnswer::Permission {
             answer: PermissionAnswer::AllowOnce,
         },
     };
-    resend(&remote, &reader.id, key(SECOND), allow)
+    remote
+        .send(&reader.id, key(SECOND), allow)
         .await
         .expect(SEND_FAILED);
     reader.run_ended().await;
@@ -482,7 +442,7 @@ fn future_event(seq: u64) -> Sequenced {
 #[tokio::test(start_paused = true)]
 async fn a_host_of_another_wire_is_refused_for_good(answer: Value, offered: &str, on_redial: bool) {
     let (dialer, [mut first, mut second]) = scripted::<2>();
-    let connect = RemoteHost::connect(dialer, FEED_CAPACITY);
+    let connect = RemoteHost::connect_to_stay(dialer, FEED_CAPACITY);
     let refused = match on_redial {
         false => join(connect, refuse(&mut first, answer)).await.0.err(),
         true => {
@@ -646,119 +606,25 @@ async fn an_ack_that_is_late_holds_up_no_command(late: Command) {
     assert_eq!(guarded(cancel).await, Ok(CommandAck::Accepted));
 }
 
-/// The host applied an `Attend` and the connection took its ack: the
-/// rebind still asks for it, never for the attendance before it.
+/// A caller that gives a subscribe up, as a user who quits while it is on its
+/// way, tells the host, so that attaches no stream nobody reads.
 #[tokio::test(start_paused = true)]
-async fn a_rebind_keeps_an_attend_whose_ack_was_lost() {
-    let (dialer, [mut first, mut second]) = scripted::<2>();
+async fn a_subscribe_given_up_is_cancelled() {
+    let (dialer, [mut host]) = scripted::<1>();
     guarded(async {
-        let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-        let attend = Command::Attend {
-            attendance: Attendance::AutoAllow,
-            asks: subscriber().asks,
-        };
-        let (sent, ()) = join(
-            remote.send(&subscription.id, key(FIRST), attend),
-            async move {
-                expect(&mut first, SEND).await;
-                drop(first);
-            },
-        )
-        .await;
-        assert!(matches!(sent, Err(ApiError::Transport { .. })));
+        let (remote, _subscription) = subscribed_remote(&mut host, dialer).await;
+        let request = subscribe_request(&SessionId(SESSION.into()));
+        let subscribing = tokio::spawn(async move { remote.subscribe(request).await.is_ok() });
+        let asked = expect(&mut host, SUBSCRIBE).await;
+        let stream = asked[PARAMS][STREAM_FIELD].clone();
 
-        greet(&mut second).await;
-        let rebind = serve_subscribe(&mut second, &subscription.id).await;
-        assert_eq!(rebind.request.rebind.as_ref(), Some(&subscription.id));
-        assert_eq!(
-            rebind.request.subscriber.attendance,
-            Attendance::AutoAllow,
-            "{ATTEND_REVERTED}"
-        );
-    })
-    .await;
-}
-
-/// A connection lost again while a stream rebinds leaves the stream to the
-/// next connection, which takes it back and goes on.
-#[tokio::test(start_paused = true)]
-async fn a_connection_lost_mid_rebind_leaves_the_stream_to_the_next() {
-    let (dialer, [mut first, mut second, mut third]) = scripted::<3>();
-    guarded(async {
-        let (_remote, subscription) = subscribed_remote(&mut first, dialer).await;
-        drop(first);
-        greet(&mut second).await;
-        expect(&mut second, SUBSCRIBE).await;
-        drop(second);
-
-        greet(&mut third).await;
-        let rebind = serve_subscribe(&mut third, &subscription.id).await;
-        assert_eq!(
-            rebind.request.rebind.as_ref(),
-            Some(&subscription.id),
-            "{NOT_REBOUND}"
-        );
-        let live = drafted(CAUGHT_UP + 1);
-        let event = Event {
-            stream: rebind.stream,
-            sequenced: live.clone(),
-        };
-        third.send(&notification(EVENT, to_value(event))).await;
-        let mut events = subscription.events;
-        assert_eq!(events.next().await, Some(replay_complete(CAUGHT_UP)));
-        assert_eq!(events.next().await, Some(live), "{NOT_REBOUND}");
-    })
-    .await;
-}
-
-/// A caller that never reads, on a link that keeps dropping: the second
-/// rebind finds the first one's catch-up still unread and lets the stream
-/// go, so what waits for the caller never grows past one catch-up.
-#[tokio::test(start_paused = true)]
-async fn a_caller_that_never_reads_loses_its_stream_to_the_next_cut() {
-    let (dialer, [mut first, mut second, mut third]) = scripted::<3>();
-    guarded(async {
-        let (_remote, subscription) = subscribed_remote(&mut first, dialer).await;
-        drop(first);
-        greet(&mut second).await;
-        serve_catch_up(&mut second, &subscription.id, CAUGHT_UP, OUTAGE_EVENTS).await;
-        drop(second);
-        greet(&mut third).await;
-        let rebound = CAUGHT_UP + OUTAGE_EVENTS;
-        let rebind = serve_catch_up(&mut third, &subscription.id, rebound, OUTAGE_EVENTS).await;
-
-        let released = Tagged {
-            stream: rebind.stream,
-        };
-        let dropped = notification(DROP, to_value(released));
-        assert_eq!(third.recv().await, dropped, "{KEPT_BEHIND}");
-        let buffered: Vec<Seq> = subscription.events.map(|event| event.seq).collect().await;
-        let two_catch_ups: Vec<Seq> = (CAUGHT_UP..=rebound).map(Seq).collect();
-        assert_eq!(buffered, two_catch_ups, "{KEPT_BEHIND}");
-    })
-    .await;
-}
-
-/// A caller that lets its stream go while it rebinds tells the host, and
-/// cancels the rebind, so the host attaches no stream nobody reads.
-#[tokio::test(start_paused = true)]
-async fn letting_a_stream_go_mid_rebind_cancels_the_rebind() {
-    let (dialer, [mut first, mut second]) = scripted::<2>();
-    guarded(async {
-        let (_remote, subscription) = subscribed_remote(&mut first, dialer).await;
-        drop(first);
-        greet(&mut second).await;
-        let rebind = expect(&mut second, SUBSCRIBE).await;
-        let stream = rebind[PARAMS][STREAM_FIELD].clone();
-
-        drop(subscription);
+        subscribing.abort();
         let dropped = notification(DROP, json!({ STREAM_FIELD: stream }));
-        assert_eq!(second.recv().await, dropped);
-        assert_eq!(
-            second.recv().await,
-            cancel_request(rebind[ID].clone()),
-            "{NOT_CANCELLED}"
-        );
+        let cancelled = cancel_request(asked[ID].clone());
+        let told = [host.recv().await, host.recv().await];
+        for expected in [dropped, cancelled] {
+            assert!(told.contains(&expected), "{NOT_CANCELLED}");
+        }
     })
     .await;
 }
@@ -833,7 +699,7 @@ async fn an_open_whose_answer_was_lost_makes_one_session() {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (opened, made) = guarded(async {
         let (remote, ()) = join(
-            RemoteHost::connect(dialer, FEED_CAPACITY),
+            RemoteHost::connect_to_stay(dialer, FEED_CAPACITY),
             greet(&mut first),
         )
         .await;

@@ -120,7 +120,7 @@ impl Rig {
             links: Mutex::default(),
         });
         let dialer: Arc<dyn Dialer> = bridged.clone();
-        let remote = RemoteHost::connect(dialer, FEED_CAPACITY).await;
+        let remote = RemoteHost::connect_to_stay(dialer, FEED_CAPACITY).await;
         (remote.expect(NOT_REACHED), bridged)
     }
 
@@ -212,15 +212,12 @@ async fn a_dropped_link_leaves_the_run_going() {
     let ask = watch.find(|told| asked(&told.event)).await;
 
     lock(&bridged.links).clear();
+    watch.rejoin(&client, &session, subscriber()).await;
     let answer = AskAnswer::Permission {
         answer: PermissionAnswer::AllowOnce,
     };
     let allow = Command::Answer { ask, answer };
-    while client
-        .send(&watch.id, CommandKey("k-2".into()), allow.clone())
-        .await
-        .is_err()
-    {}
+    send(&client, &watch.id, "k-2", allow).await;
     timeout(HANG_GUARD, watch.run_ended()).await.expect(NO_ASK);
 
     let seqs: Vec<u64> = watch.seen.iter().map(|event| event.seq.0).collect();

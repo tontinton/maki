@@ -507,7 +507,6 @@ impl Inner {
             entry.params.subscription = queue.subscription.clone();
             entry.in_flight = true;
             entry.sent = Some(epoch.clone());
-            self.host.asked(&entry.params);
             let answer = request(conn, SEND, &entry.params);
             let key = entry.params.key.clone();
             let answer = async move {
@@ -542,7 +541,6 @@ impl Inner {
         };
         let entry = &mut queue.entries[at];
         entry.in_flight = false;
-        self.host.answered(&entry.params, &acked);
         let again = match &acked {
             Err(ApiError::Transport { .. }) => is_lost || is_refusal,
             // A session that ended is over, which closes this, or its host is on its way

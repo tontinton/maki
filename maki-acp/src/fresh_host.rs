@@ -1,5 +1,5 @@
-//! The host of `maki acp --attach`. An editor keeps its agent for days, and a
-//! [`RemoteHost`] gives up on a host for good once that let the editor's subscriptions go.
+//! The host of `maki acp --attach`. An editor keeps its agent for days, and its
+//! [`RemoteHost`] is gone with the one connection it has, which only ends as the host does.
 //! So the next open dials anew.
 
 use std::sync::{Arc, Mutex};

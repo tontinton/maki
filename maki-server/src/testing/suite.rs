@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::future::ready;
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -95,6 +96,7 @@ const NOT_LISTED: &str = "a live session is listed";
 const NO_END_TIME: &str = "a subagent that ended says when, never before its start";
 const RACE_UNDECIDED: &str = "exactly one answer wins the race";
 const RESUME_DIVERGED: &str = "a resume folds to the view of a client that stayed";
+const NOT_REJOINED: &str = "the host takes a subscription back where it was";
 const STALE_EPOCH: &str = "an epoch of another host";
 const DRAFT_KEY: &str = "draft";
 const SUMMARY: &str = "what happened so far";
@@ -796,6 +798,23 @@ impl Watch {
     fn drop_stream(self) -> (SubscriptionId, ResumePoint, SessionView) {
         let resume = self.resume_point();
         (self.id, resume, self.view)
+    }
+
+    /// The link took the stream. Reads on right behind it under the same subscription, so
+    /// `seen` has all the events of both.
+    pub async fn rejoin(
+        &mut self,
+        api: &dyn SessionApi,
+        session: &SessionId,
+        subscriber: Subscriber,
+    ) {
+        self.rest().await;
+        let (resume, rebind) = (self.resume_point(), self.id.clone());
+        let request = subscribe_request(session, subscriber, Some(resume), Some(rebind));
+        let back = api.subscribe(request).await.expect(SUBSCRIBE_FAILED);
+        assert!(back.resumed && back.id == self.id, "{NOT_REJOINED}");
+        let is_news = |told: &Sequenced| ready(!matches!(told.event, SessionEvent::ReplayComplete));
+        self.events = back.events.filter(is_news).boxed();
     }
 
     pub async fn find<T>(&mut self, pick: impl Fn(&Sequenced) -> Option<T>) -> T {
