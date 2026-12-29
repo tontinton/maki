@@ -4172,7 +4172,6 @@ dependencies = [
  "maki-providers",
  "serde",
  "serde_json",
- "strum",
  "test-case",
  "thiserror 2.0.21",
 ]

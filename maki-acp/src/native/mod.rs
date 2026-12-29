@@ -21,7 +21,7 @@ use maki_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::connection::{METHOD_NOT_FOUND, RpcError};
+use crate::connection::{INVALID_PARAMS, METHOD_NOT_FOUND, RpcError};
 
 /// The capability `_meta` key a maki peer selects the wire with, asked in
 /// `initialize` and answered by a host that serves it. Each side names its
@@ -30,7 +30,7 @@ const CAPABILITY: &str = "sh.maki/session_api";
 /// What this build speaks: the hash of all that crosses between two makis, so
 /// nobody can forget to raise it. Two builds of one wire understand each other,
 /// and no others try. `the_wire_is_the_hash_of_its_schema` says what to set.
-pub(crate) const WIRE: u64 = 0x3822_22ba_8941_78e8;
+pub(crate) const WIRE: u64 = 0xfb14_8def_a872_748e;
 /// The ACP version a maki peer's `initialize` names, so a host that only
 /// speaks ACP still answers it, and says which version it picked.
 const ACP_VERSION: u64 = 2;
@@ -46,6 +46,7 @@ const AGENT_NAME: &str = "maki";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NOT_NATIVE: &str = "not maki's session API (`sh.maki/session_api`): that is a plain `maki acp`, which only serves editors, an older maki, or no maki";
 const NO_VERSION: &str = "no protocol version";
+const NOT_READ: &str = "the host could not read";
 pub(crate) const ANOTHER_WIRE: &str = "speaks another wire than this maki";
 
 pub(crate) const INFO: &str = "maki/info";
@@ -113,8 +114,7 @@ pub(crate) struct Listed {
     pub(crate) sessions: Vec<SessionSummary>,
 }
 
-/// A `Sequenced` of one stream. The client reads `sequenced` as a `Value`
-/// first, so an event it cannot read still names its stream.
+/// A `Sequenced` of one stream.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Event<T> {
     pub(crate) stream: StreamTag,
@@ -200,22 +200,30 @@ pub(crate) fn rpc_error(error: &ApiError) -> RpcError {
 }
 
 /// A peer without `method` is none a resend changes, so it is `Unsupported`
-/// under the method's name. Anything else but a host's
-/// refusal failed on the way, like a lost connection.
+/// under the method's name. Nor does one change what one side cannot read of
+/// the other. Anything else but a host's refusal failed on the way, like a lost
+/// connection.
 pub(crate) fn api_error(method: &str, error: RpcError) -> ApiError {
     let RpcError {
         code,
         message,
         data,
     } = error;
-    if code == METHOD_NOT_FOUND {
-        return ApiError::Unsupported {
+    match code {
+        METHOD_NOT_FOUND => ApiError::Unsupported {
             feature: method.to_owned(),
-        };
+        },
+        API_ERROR => data
+            .and_then(|data| serde_json::from_value(data).ok())
+            .unwrap_or(ApiError::Incompatible { message }),
+        INVALID_PARAMS => {
+            let why = data.as_ref().and_then(Value::as_str).unwrap_or(&message);
+            ApiError::Incompatible {
+                message: format!("{NOT_READ} {method}: {why}"),
+            }
+        }
+        _ => ApiError::Transport { message },
     }
-    data.filter(|_| code == API_ERROR)
-        .and_then(|data| serde_json::from_value(data).ok())
-        .unwrap_or(ApiError::Transport { message })
 }
 
 #[cfg(test)]
@@ -234,7 +242,6 @@ mod tests {
     const FUTURE_CODE: &str = "a_code_from_the_future";
     const PEER: &str = "the host";
     const TYPE_FIELD: &str = "type";
-    const DETAIL_FIELD: &str = "detail";
     const V1_OFFERED: &str = "offered ACP v1";
     const V2_OFFERED: &str = "offered ACP v2";
     const HOST_VERSION: &str = "9.9.9";
@@ -249,10 +256,8 @@ mod tests {
     const LEFT_WITHOUT_A_WORD: &str = "a maki client was taken for an editor";
 
     #[test_case(ApiError::Rejected { code: RejectCode::KeyReused, message: MESSAGE.into() } ; "rejected")]
-    #[test_case(ApiError::Rejected { code: RejectCode::Unknown(json!(FUTURE_CODE)), message: MESSAGE.into() } ; "unknown_reject_code")]
     #[test_case(ApiError::Unsupported { feature: FEATURE.into() } ; "unsupported")]
     #[test_case(ApiError::NotSubscribed { subscription: SubscriptionId(MESSAGE.into()) } ; "not_subscribed")]
-    #[test_case(ApiError::Unknown(json!({ TYPE_FIELD: FUTURE_CODE, DETAIL_FIELD: MESSAGE })) ; "unknown_error")]
     fn a_refusal_crosses_whole(error: ApiError) {
         assert_eq!(api_error(LIST, rpc_error(&error)), error);
     }
@@ -279,6 +284,22 @@ mod tests {
             api_error(LIST, foreign),
             ApiError::Transport { .. }
         ));
+    }
+
+    /// As `Transport` it would be sent again, and get the same answer for ever.
+    #[test_case(API_ERROR, json!({ TYPE_FIELD: FUTURE_CODE }), MESSAGE ; "a_refusal_the_client_cannot_read")]
+    #[test_case(INVALID_PARAMS, json!(FUTURE_CODE), FUTURE_CODE ; "a_call_the_host_cannot_read")]
+    fn what_one_side_cannot_read_is_final(code: i32, data: Value, why: &str) {
+        let refusal = RpcError {
+            code,
+            message: MESSAGE.into(),
+            data: Some(data),
+        };
+        let told = api_error(LIST, refusal);
+        assert!(
+            matches!(&told, ApiError::Incompatible { message } if message.contains(why)),
+            "{told:?}"
+        );
     }
 
     /// A resend never reaches a method the host lacks, so it is no

@@ -2,17 +2,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strum::VariantNames;
 
 use crate::ids::ToolCallId;
-use crate::open_enum::open_enum;
 
 /// A question the session needs a person to answer. The host builds the
 /// whole context, so a frontend never keeps a tool input cache or reads
 /// the disk to render one.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Ask {
     Permission(Box<PermissionAsk>),
     /// The `question` tool. The host formats the answer for the model.
@@ -28,8 +25,6 @@ pub enum Ask {
     Auth {
         provider: String,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// Boxed in [`Ask`] because it is several times larger than the other asks.
@@ -52,9 +47,8 @@ pub struct PermissionAsk {
 }
 
 /// Where a permission's project-wide answers land.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProjectAnswers {
     /// Written to the project's permissions file.
     Saved,
@@ -64,8 +58,6 @@ pub enum ProjectAnswers {
     SessionUntilTrusted,
     /// Kept for the session, and trusting is not offered.
     SessionOnly,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// The file a permission would change, as it is now. `old_text` is `None`
@@ -90,9 +82,8 @@ pub struct QuestionOption {
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AskAnswer {
     Permission {
         answer: PermissionAnswer,
@@ -104,31 +95,23 @@ pub enum AskAnswer {
     /// The user signed in on the host, so try again.
     Auth,
     Dismissed,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum PermissionAnswer {
     AllowOnce,
     AllowSession,
     AllowAlwaysProject,
     AllowAlwaysGlobal,
     Deny,
-    DenyWithGuidance {
-        guidance: String,
-    },
+    DenyWithGuidance { guidance: String },
     DenyAlwaysProject,
     DenyAlwaysGlobal,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum AskResolver {
     /// By the subscriber in `Sequenced::by`. The first answer wins, so every
     /// other subscriber drops the ask, and a later answer is rejected with
@@ -138,8 +121,6 @@ pub enum AskResolver {
     Timeout,
     /// The ask no longer stands, like when its run was cancelled.
     Withdrawn,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// The ask kinds a subscriber can render. An ask goes only to subscribers
@@ -151,11 +132,3 @@ pub struct AskKinds {
     pub question: bool,
     pub auth: bool,
 }
-
-open_enum!(
-    Ask,
-    ProjectAnswers,
-    AskAnswer,
-    PermissionAnswer,
-    AskResolver
-);

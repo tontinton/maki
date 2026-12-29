@@ -224,9 +224,7 @@ fn reason(why: &str) -> &str {
 pub(super) fn project_answers(told: &ToldAnswers) -> ProjectAnswers {
     match told {
         ToldAnswers::Saved => ProjectAnswers::Saved,
-        ToldAnswers::SessionUntilTrusted | ToldAnswers::SessionOnly | ToldAnswers::Unknown(_) => {
-            ProjectAnswers::SessionOnly
-        }
+        ToldAnswers::SessionUntilTrusted | ToldAnswers::SessionOnly => ProjectAnswers::SessionOnly,
     }
 }
 
@@ -244,7 +242,7 @@ pub fn policy() -> Policy {
 pub(crate) fn start_config(told: SessionConfig) -> StartConfig {
     StartConfig {
         model: Some(told.model),
-        mode: Some(told.mode).filter(|mode| !matches!(mode, SessionMode::Unknown(_))),
+        mode: Some(told.mode),
         thinking: told.thinking,
         fast: Some(told.fast),
         yolo: Some(told.yolo),
@@ -389,7 +387,7 @@ impl App {
         }
         let writers = view.draft_writers.as_ref().map(|writers| match writers {
             DraftWriters::Agent => StoredWriters::Agent,
-            DraftWriters::Unvouched | DraftWriters::Unknown(_) => StoredWriters::Unknown,
+            DraftWriters::Unvouched => StoredWriters::Unknown,
         });
         let draft = view.draft.clone();
         self.resync(Resync {

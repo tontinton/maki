@@ -1,7 +1,7 @@
 //! The `SessionApi` contract across the native wire: the API suite on a
 //! [`RemoteHost`] that reaches a [`LocalHost`](maki_server::LocalHost)
 //! over a pipe, served as its socket serves it. Then what only a wire can
-//! break: order, a lost connection, and values one side cannot name.
+//! break: order, a lost connection, and lines one side cannot read.
 //! [`rtt`] runs the same at a far host's latency, and checks the budgets
 //! latency must not break.
 
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::join;
-use futures::poll;
+use futures::{StreamExt, poll};
 use maki_protocol::testing::FakeHost;
 use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
@@ -42,15 +42,17 @@ use tokio::time::timeout;
 
 use super::frontend::OUTPUT_BUDGET;
 use super::{
-    ANOTHER_WIRE, DETACH, DROP, Detach, END, EVENT, Event, INFO, OPEN, PROTOCOL_VERSION, SUBSCRIBE,
-    StreamTag, Subscribe, Subscribed, Tagged, WIRE, api_error, initialize, initialize_at,
-    rpc_error, wire,
+    ANOTHER_WIRE, DETACH, DROP, Detach, END, EVENT, Event, INFO, LIST, OPEN, PROTOCOL_VERSION,
+    SEND, SUBSCRIBE, SendParams, StreamTag, Subscribe, Subscribed, Tagged, WIRE, api_error,
+    initialize, initialize_at, rpc_error, wire,
 };
 use crate::connection::{
     ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, METHOD_NOT_FOUND, PARAMS, RESULT, RpcError, lock,
 };
 use crate::front::{self, INITIALIZE};
-use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost, TIMED_OUT};
+use crate::remote_host::{
+    DialedReader, DialedWriter, Dialer, RemoteHost, TIMED_OUT, UNREADABLE_LINE,
+};
 use crate::testing::{
     NO_LATENCY, Pipes, RawPeer, StuckMoves, cancel_request, notification, pipe, request, serve,
 };
@@ -65,8 +67,10 @@ const REPLY: &str = "done";
 const DRAFT: &str = "half a thought";
 const GUARDED_CALL: &str = "toolu_guarded";
 const TYPE_FIELD: &str = "type";
-const FUTURE_EVENT: &str = "_sh.maki/from_a_newer_host";
-const FUTURE_FIELD: &str = "detail";
+const SEQUENCED_FIELD: &str = "sequenced";
+const EVENT_FIELD: &str = "event";
+const COMMAND_FIELD: &str = "command";
+const FUTURE_TAG: &str = "_sh.maki/from_a_newer_peer";
 const V1_OFFERED: &str = "offered ACP v1";
 const V2_OFFERED: &str = "offered ACP v2";
 /// What a build from before the hash of the wire names.
@@ -366,19 +370,16 @@ async fn a_dropped_connection_rebinds_with_nothing_lost_or_repeated() {
     remote.close(session).await.expect(CLOSE_FAILED);
 }
 
-/// A host newer than the client sends values the client cannot name.
-/// Every recorded event crosses unchanged, and a new variant reads as
-/// `Unknown`, whole, in the catch-up and live.
+/// In the catch-up and live.
 #[test_case(Fixture::BackgroundWake ; "background_wake")]
 #[test_case(Fixture::Subagent ; "subagent")]
 #[test_case(Fixture::RetryMidStream ; "retry_mid_stream")]
 #[test_case(Fixture::Cancel ; "cancel")]
 #[tokio::test(start_paused = true)]
-async fn an_old_fixture_reads_new_variants_as_unknown(fixture: Fixture) {
+async fn a_recorded_session_crosses_unchanged(fixture: Fixture) {
     let cwd = TempDir::new().unwrap();
-    let mut log = load(fixture);
-    let head = log.last().map_or(0, |last| last.seq.0) + 1;
-    log.push(future_event(head));
+    let log = load(fixture);
+    let head = log.last().map_or(0, |last| last.seq.0);
     let info = SessionInfo {
         id: SessionId(SESSION.into()),
         cwd: cwd.path().to_path_buf(),
@@ -390,35 +391,98 @@ async fn an_old_fixture_reads_new_variants_as_unknown(fixture: Fixture) {
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
 
     let mut reader = Watch::attach(&remote, &info.id, subscriber()).await;
-    let complete = Sequenced {
-        seq: Seq(head),
-        origin: None,
-        by: None,
-        event: SessionEvent::ReplayComplete,
-    };
     let mut local = SessionView::default();
     log.into_iter()
         .map(|event| Sequenced {
             seq: Seq(head),
             ..event
         })
-        .chain([complete])
+        .chain([replay_complete(head)])
         .for_each(|event| local.apply(&event));
     assert_eq!(reader.view, local, "{NOT_PASSED_ON}");
 
-    let live = future_event(head + 1);
+    let live = drafted(head + 1);
     fake.push(live.clone());
     let read = reader.find(|event| Some(event.clone())).await;
     assert_eq!(read, live, "{NOT_PASSED_ON}");
 }
 
-fn future_event(seq: u64) -> Sequenced {
-    Sequenced {
-        seq: Seq(seq),
-        origin: None,
-        by: None,
-        event: SessionEvent::Unknown(json!({ TYPE_FIELD: FUTURE_EVENT, FUTURE_FIELD: seq })),
-    }
+/// An event no build of this wire says.
+fn future_event() -> Value {
+    let mut event = to_value(Event {
+        stream: SLOW_STREAM,
+        sequenced: drafted(CAUGHT_UP + 1),
+    });
+    event[SEQUENCED_FIELD][EVENT_FIELD][TYPE_FIELD] = json!(FUTURE_TAG);
+    event
+}
+
+/// Both sides said they speak one wire, so another dial would only bring the line again.
+/// The host here keeps its side open, and the client waits for nothing more of it.
+#[test_case(EVENT, future_event(), FUTURE_TAG ; "an_event")]
+#[test_case(END, json!({}), STREAM_FIELD ; "an_end")]
+#[tokio::test(start_paused = true)]
+async fn a_line_the_client_cannot_read_ends_the_link_for_good(
+    method: &str,
+    params: Value,
+    named: &str,
+) {
+    let (dialer, [mut first, mut second]) = scripted::<2>();
+    let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
+
+    first.send(&notification(method, params)).await;
+
+    guarded(subscription.events.for_each(|_| async {})).await;
+    let refused = guarded(remote.list(ListFilter::default())).await;
+    let Err(ApiError::Transport { message }) = refused else {
+        panic!("{REFUSAL_LOST}: {refused:?}");
+    };
+    assert!(message.contains(UNREADABLE_LINE), "{message}");
+    assert!(message.contains(named), "{message}");
+    drop(first);
+    assert!(guarded(second.ended()).await, "{REFUSAL_LOST}");
+}
+
+/// A `Transport` failure would be asked again for ever.
+#[tokio::test(start_paused = true)]
+async fn an_answer_the_client_cannot_read_fails_its_call_for_good() {
+    let (dialer, [mut host]) = scripted::<1>();
+    let (remote, _subscription) = subscribed_remote(&mut host, dialer).await;
+    let answer = async {
+        let asked = expect(&mut host, LIST).await;
+        host.answer(&asked, json!({})).await;
+    };
+    let (listed, ()) = guarded(join(remote.list(ListFilter::default()), answer)).await;
+    assert!(
+        matches!(listed, Err(ApiError::Incompatible { .. })),
+        "{listed:?}"
+    );
+}
+
+/// Only that command fails, and its sender hears why. The next one is served.
+#[tokio::test(start_paused = true)]
+async fn a_command_the_host_cannot_read_is_refused() {
+    let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+    let mut client = native_client(host).await;
+    let mut sent = to_value(SendParams {
+        subscription: SubscriptionId(SUBSCRIPTION.into()),
+        key: key(FIRST),
+        command: Command::EndInput,
+    });
+    sent[COMMAND_FIELD][TYPE_FIELD] = json!(FUTURE_TAG);
+
+    client.send(&request(json!(1), SEND, sent)).await;
+    let mut answer = guarded(client.recv()).await;
+
+    let refusal: RpcError = serde_json::from_value(answer[ERROR].take()).unwrap();
+    let refused = api_error(SEND, refusal);
+    assert!(
+        matches!(&refused, ApiError::Incompatible { message } if message.contains(FUTURE_TAG)),
+        "{refused:?}"
+    );
+    client.send(&request(json!(2), INFO, json!({}))).await;
+    let answer = guarded(client.recv()).await;
+    assert_eq!(answer[ID], json!(2));
 }
 
 /// A maki that only speaks ACP answers a maki peer's `initialize` with
@@ -645,7 +709,7 @@ async fn a_stream_dropped_while_subscribing_never_attaches() {
     let kept = subscribe_params(KEPT_STREAM, &session);
     client.send(&request(json!(2), SUBSCRIBE, kept)).await;
     for seq in 1..=LIVE_EVENTS {
-        fake.push(future_event(seq));
+        fake.push(drafted(seq));
     }
 
     let mut read = 0;

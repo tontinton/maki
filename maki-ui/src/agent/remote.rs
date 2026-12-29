@@ -364,7 +364,7 @@ fn said(view: &SessionView) -> Said {
         input_draft: Some(view.draft.clone()).filter(|draft| !draft.is_empty()),
         input_draft_writers: view.draft_writers.as_ref().map(|writers| match writers {
             DraftWriters::Agent => StoredWriters::Agent,
-            DraftWriters::Unvouched | DraftWriters::Unknown(_) => StoredWriters::Unknown,
+            DraftWriters::Unvouched => StoredWriters::Unknown,
         }),
         plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
         plan_written: plan.is_some_and(|plan| plan.shown),
@@ -420,7 +420,7 @@ impl RemotePort {
                 EndReason::Deleted => Some(DELETED),
                 EndReason::Failed => Some(FAILED),
                 EndReason::Completed => Some(COMPLETED),
-                EndReason::Shutdown | EndReason::Unknown(_) => None,
+                EndReason::Shutdown => None,
             });
         if let Some(why) = why {
             let _ = self.over.set(why.to_owned());
@@ -1020,7 +1020,6 @@ mod tests {
     #[test_case(|it| it.thinking = Some(HOSTS_LEVEL.into()) ; "a_level_of_a_newer_host")]
     #[test_case(|it| it.mode = Mode::Plan { path: Some(PLAN.into()) } ; "plan_mode")]
     #[test_case(|it| it.mode = Mode::Plan { path: None } ; "plan_mode_without_a_file")]
-    #[test_case(|it| it.mode = Mode::Unknown(PLAN.into()) ; "a_mode_of_a_newer_host")]
     #[test_case(|it| (it.model, it.fast) = (KNOWN_MODEL.into(), true) ; "fast_on_a_model_we_deny_it")]
     #[test_case(|it| it.context_window = Some(CAP) ; "a_cap")]
     #[test_case(|it| (it.yolo, it.workflow) = (true, true) ; "yolo_and_workflow")]

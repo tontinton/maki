@@ -47,6 +47,7 @@ const RECONNECT_MAX: Duration = Duration::from_secs(5);
 /// [`Dialer`] sets its own.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNREADABLE: &str = "unreadable answer";
+pub(crate) const UNREADABLE_LINE: &str = "said something this maki cannot read";
 pub(crate) const HOST_GONE: &str = "the connection to the host is gone";
 pub(crate) const TIMED_OUT: &str = "did not answer in time";
 const UPDATE_THE_OLDER: &str = "Update the older of the two";
@@ -343,33 +344,27 @@ impl Shared {
         }
     }
 
-    /// An event this build cannot read, of a variant it knows, means a
-    /// broken peer. Ending its stream shows that, where skipping it would
-    /// hide a gap.
-    fn event(&self, params: Value) {
-        let Event { stream, sequenced } = match serde_json::from_value::<Event<Value>>(params) {
-            Ok(event) => event,
-            Err(e) => {
-                warn!(error = %e, "unreadable event");
+    fn event(&self, Event { stream, sequenced }: Event<Sequenced>) {
+        let is_taken = {
+            let mut feeds = lock(&self.feeds);
+            let Some(feed) = feeds.open.get_mut(&stream) else {
                 return;
-            }
-        };
-        let is_taken = match serde_json::from_value::<Sequenced>(sequenced) {
-            Ok(sequenced) => {
-                let mut feeds = lock(&self.feeds);
-                let Some(feed) = feeds.open.get_mut(&stream) else {
-                    return;
-                };
-                feed.take(sequenced, self.feed_capacity)
-            }
-            Err(e) => {
-                warn!(stream, error = %e, "unreadable event");
-                false
-            }
+            };
+            feed.take(sequenced, self.feed_capacity)
         };
         if !is_taken {
             self.release(stream);
         }
+    }
+
+    /// Gives the host up over a line this build cannot read, though both speak one wire.
+    /// Skipping it would hide a gap, and a new stream or link would only bring it again.
+    /// It is no `Incompatible`, as the host is no new process and goes on with its work.
+    fn unreadable(&self, error: &serde_json::Error) {
+        warn!(%error, "unreadable line of the host");
+        let why = format!("{PEER} {UNREADABLE_LINE}: {error}");
+        self.set_link(Link::Gone(transport(&why)));
+        self.end_streams();
     }
 
     /// The host ended the stream.
@@ -418,7 +413,7 @@ impl Shared {
 }
 
 /// Ends the streams once `conn` is lost. A client that `stays` then dials again each time, until
-/// the host refuses the native wire. For any other the host is gone.
+/// the host refuses the native wire or says what nobody can read. For any other the host is gone.
 async fn keep_link(
     shared: Arc<Shared>,
     dialer: Arc<dyn Dialer>,
@@ -429,12 +424,12 @@ async fn keep_link(
     loop {
         let connected = Instant::now();
         watch(&conn, dialer.probe_interval()).await;
-        shared.set_link(match stays {
+        let was_up = shared.set_link(match stays {
             true => Link::Down,
             false => Link::Gone(transport(HOST_GONE)),
         });
         shared.end_streams();
-        if !stays {
+        if !stays || !was_up {
             return;
         }
         // A host that lets each link go at once would else be dialed without
@@ -514,14 +509,15 @@ async fn reconnect(
 
 /// Makes sure the peer speaks the wire of this build, and learns who it is.
 async fn introduce(conn: &Connection, dialer: &dyn Dialer) -> Result<HostInfo, Unreached> {
-    let asked = conn.request(INITIALIZE, native::initialize()).await;
-    let answer = asked.map_err(|e| match api_error(INITIALIZE, e) {
-        lost @ ApiError::Transport { .. } => Unreached::Lost(lost),
+    let unreached = |error| match error {
+        ApiError::Transport { .. } => Unreached::Lost(error),
         // It answered, and says the same to every other dial.
-        refused => Unreached::Refused(refused),
-    })?;
+        _ => Unreached::Refused(error),
+    };
+    let asked = conn.request(INITIALIZE, native::initialize()).await;
+    let answer = asked.map_err(|e| unreached(api_error(INITIALIZE, e)))?;
     native::check_initialized(&answer, PEER, &dialer.ways_out()).map_err(Unreached::Refused)?;
-    call(conn, INFO, Map::new()).await.map_err(Unreached::Lost)
+    call(conn, INFO, Map::new()).await.map_err(unreached)
 }
 
 impl RemoteHost {
@@ -710,7 +706,9 @@ pub(crate) fn read<T: DeserializeOwned>(
     answer: Result<Value, RpcError>,
 ) -> Result<T, ApiError> {
     let answer = answer.map_err(|e| api_error(method, e))?;
-    serde_json::from_value(answer).map_err(|e| transport(&format!("{UNREADABLE} to {method}: {e}")))
+    serde_json::from_value(answer).map_err(|e| ApiError::Incompatible {
+        message: format!("{UNREADABLE} to {method}: {e}"),
+    })
 }
 
 pub(crate) fn transport(message: &str) -> ApiError {
@@ -741,10 +739,13 @@ impl Handler for Demux {
         };
         let Notification { method, params } = notification;
         match method.as_str() {
-            EVENT => shared.event(params),
+            EVENT => match serde_json::from_value(params) {
+                Ok(event) => shared.event(event),
+                Err(e) => shared.unreadable(&e),
+            },
             END => match serde_json::from_value::<Tagged>(params) {
                 Ok(Tagged { stream }) => shared.end(stream),
-                Err(e) => warn!(error = %e, "unreadable stream end"),
+                Err(e) => shared.unreadable(&e),
             },
             _ => debug!(method = %method, "unknown notification"),
         }

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strum::VariantNames;
 
 use crate::ask::{Ask, AskResolver};
 use crate::command::{DraftWriters, Image, Mode, PromptInput};
@@ -14,7 +13,6 @@ use crate::ids::{
     AskId, BtwId, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId, SubscriptionId,
     ToolCallId,
 };
-use crate::open_enum::open_enum;
 use crate::session::{SessionTotals, Subscriber};
 use crate::ui::StyledLine;
 
@@ -48,9 +46,8 @@ pub struct Origin {
 /// `RunStarted`/`RunEnded`, waiting on a person from `Ask`/`AskResolved`, and
 /// why a run stopped from its `RunOutcome`. `Ui` is the one exception: a
 /// delivery to one stream, not a fact, so it is never logged or folded.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
     /// Every session of the tree, root or child, runs between a `RunStarted`
     /// and its `RunEnded`, both carrying the session's origin.
@@ -326,13 +323,10 @@ pub enum SessionEvent {
         failure: Option<Failure>,
         totals: SessionTotals,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunCause {
     /// The queue items this run answers, oldest first. Empty for a run no
     /// queue item started, like a subagent's, which its parent prompted.
@@ -342,8 +336,6 @@ pub enum RunCause {
     /// Background work finished and woke the session. The first item that joins
     /// it (`Steered`) makes it a `Prompt` of that item.
     Wake,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 impl RunCause {
@@ -351,27 +343,20 @@ impl RunCause {
         match self {
             Self::Prompt { items } => items,
             Self::Compact { item } => slice::from_ref(item),
-            Self::Wake | Self::Unknown(_) => &[],
+            Self::Wake => &[],
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum RunOutcome {
-    Done {
-        reason: DoneReason,
-        num_turns: u32,
-    },
+    Done { reason: DoneReason, num_turns: u32 },
     Error(Failure),
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DoneReason {
     EndTurn,
     MaxTokens,
@@ -381,20 +366,17 @@ pub enum DoneReason {
     Compact,
     /// Nothing new reached the model.
     Dropped,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// Why a model ended one turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StopReason {
     EndTurn,
     ToolUse,
     MaxTokens,
-    #[serde(skip)]
-    Unknown(Value),
+    /// The provider declined to answer. What it streamed is void.
+    Refusal,
 }
 
 impl From<ProviderStopReason> for StopReason {
@@ -403,16 +385,14 @@ impl From<ProviderStopReason> for StopReason {
             ProviderStopReason::EndTurn => Self::EndTurn,
             ProviderStopReason::ToolUse => Self::ToolUse,
             ProviderStopReason::MaxTokens => Self::MaxTokens,
-            // No variant yet, so it goes by its name like any new tag.
-            ProviderStopReason::Refusal => Self::Unknown(reason.to_string().into()),
+            ProviderStopReason::Refusal => Self::Refusal,
         }
     }
 }
 
 /// Why a queued item left the queue without running.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum DropReason {
     /// `CancelTarget::Item` or `CancelTarget::All`.
     Cancelled,
@@ -422,20 +402,15 @@ pub enum DropReason {
     SessionEnded,
     /// The host could not run it, like a slash command no longer offered.
     Failed { message: String },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChunkKind {
     Text,
     Thinking,
     /// A note the model wrote to the user between tool calls.
     Progress,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -510,9 +485,8 @@ pub struct ToolOutput {
 }
 
 /// What a frontend renders and saves in place of `ToolOutput::text`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolContent {
     Diff {
         path: PathBuf,
@@ -551,8 +525,6 @@ pub enum ToolContent {
     Instructions {
         files: Vec<InstructionFile>,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -588,26 +560,22 @@ pub struct ToolPart {
     pub status: ToolStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
     Pending,
     Running,
     Done,
     Error,
     Cancelled,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// A change to a call's rendered body, the ops of the agent's live tool
 /// buffer. Lines name theme styles, never resolved colors, and carry no
 /// width: each client wraps them for its own screen, and lays out what
 /// [`StyledLine::layout`] asks for (decision 34).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolBodyPatch {
     /// Lines after the body's last one.
     Append { lines: Vec<StyledLine> },
@@ -625,8 +593,6 @@ pub enum ToolBodyPatch {
         end: u32,
         lines: Vec<StyledLine>,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// Puts `lines` in place of `start..end` of `body`. What lies past the end of
@@ -644,9 +610,8 @@ pub fn splice_lines<L>(
     body.splice(start..end, lines);
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SteerKind {
     MessageRewritten,
     MessageDropped,
@@ -659,8 +624,6 @@ pub enum SteerKind {
     /// boundary, so the run answers it. Under a subagent's origin, a message
     /// that subagent read. `text` is the prompt.
     Interrupted,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -685,9 +648,8 @@ pub struct QueueItem {
     pub steer: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueuedWork {
     /// Runs under the mode and workflow it was queued under, and only
     /// shares a run with items that agree on both.
@@ -705,22 +667,17 @@ pub enum QueuedWork {
     Compact {
         instructions: Option<String>,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// How a background task ended.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskEnd {
     Finished,
     Failed,
     /// Stopped by the user or `task_stop`.
     Cancelled,
     Lost,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 impl From<ProviderTaskEnd> for TaskEnd {
@@ -741,27 +698,21 @@ pub struct PlanEntry {
     pub priority: PlanPriority,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
     Pending,
     InProgress,
     Completed,
     Cancelled,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PlanPriority {
     High,
     Medium,
     Low,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -814,9 +765,8 @@ pub struct McpServer {
     pub transport: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpStatus {
     Connecting,
     Connected {
@@ -830,32 +780,19 @@ pub enum McpStatus {
     Disabled,
     /// It waits for a login on the host, like `maki mcp auth <name>`.
     NeedsAuth,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum BtwUpdate {
-    Asked {
-        question: String,
-    },
-    Chunk {
-        kind: ChunkKind,
-        delta: String,
-    },
+    Asked { question: String },
+    Chunk { kind: ChunkKind, delta: String },
     Done,
-    Failed {
-        message: String,
-    },
-    #[serde(skip)]
-    Unknown(Value),
+    Failed { message: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ShellUpdate {
     Started {
         command: String,
@@ -871,8 +808,6 @@ pub enum ShellUpdate {
     Output { delta: String },
     /// Its last update.
     Ended(ShellEnd),
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -891,9 +826,8 @@ pub struct ProviderQuota {
     pub state: QuotaState,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum QuotaState {
     /// The host asked and has no answer yet.
     Loading,
@@ -912,8 +846,6 @@ pub enum QuotaState {
     Failed {
         message: String,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// One window of a quota, like five hours or a week.
@@ -965,27 +897,21 @@ pub struct PermissionRule {
 }
 
 /// Where a rule is kept.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RuleLayer {
     Session,
     /// The project's permissions file.
     Project,
     /// The user's.
     Global,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RuleEffect {
     Allow,
     Deny,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1004,20 +930,16 @@ pub struct SubagentEnd {
     pub ended_at: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SubagentStatus {
     Done,
     Error,
     Cancelled,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CompactionStage {
     Started {
         auto: bool,
@@ -1031,13 +953,10 @@ pub enum CompactionStage {
         /// The plugin whose `agent.compact` layer wrote it, `None` for maki's own.
         plugin: Option<String>,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EndReason {
     /// `SessionApi::close`.
     Closed,
@@ -1048,8 +967,6 @@ pub enum EndReason {
     Shutdown,
     /// An error no run could carry, like a provider that never connected.
     Failed,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// Why a run or a session failed. `RunOutcome::Error` and
@@ -1061,43 +978,12 @@ pub struct Failure {
 }
 
 /// What a client can do about a failure. Only what the agent tells apart
-/// today, so a new kind is a variant an older client reads as `Unknown`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+/// today.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureKind {
     /// The provider rejected the credentials, so a re-login fixes it.
     Auth,
     /// Anything else. `Failure::message` says what.
     Other,
-    #[serde(skip)]
-    Unknown(Value),
 }
-
-open_enum!(
-    SessionEvent,
-    RunCause,
-    RunOutcome,
-    DoneReason,
-    StopReason,
-    DropReason,
-    ChunkKind,
-    ToolStatus,
-    ToolContent,
-    ToolBodyPatch,
-    SteerKind,
-    QueuedWork,
-    TaskEnd,
-    McpStatus,
-    BtwUpdate,
-    ShellUpdate,
-    QuotaState,
-    RuleLayer,
-    RuleEffect,
-    PlanStatus,
-    PlanPriority,
-    SubagentStatus,
-    CompactionStage,
-    EndReason,
-    FailureKind
-);

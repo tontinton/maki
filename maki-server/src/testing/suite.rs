@@ -67,19 +67,16 @@ const MESSAGE_CALL: &str = "toolu_message";
 const COLOR: &str = "red";
 /// What streams before the provider fails and the agent retries.
 const PARTIAL: &str = "half an answer";
-const REFUSAL: &str = "refusal";
 const UNKNOWN_CALL: &str = "toolu_never_made";
 const UNKNOWN_CHILD: &str = "a child nobody announced";
 const UNKNOWN_MESSAGE: &str = "a message nobody committed";
 const MCP_NAME: &str = "client-tools";
 const MCP_COMMAND: &str = "client-tools-server";
-const MCP_URL: &str = "https://mcp.example.com";
+const MCP_TRANSPORT: &str = "sse";
 const TARGET: &str = "notes.txt";
 const CLIENT: &str = "api-suite";
 /// Of the scripted model.
 const PROVIDER: &str = "scripted";
-const TYPE_FIELD: &str = "type";
-const FUTURE_COMMAND: &str = "_sh.maki/from_a_newer_client";
 const OPEN_FAILED: &str = "opening a session must succeed";
 const SUBSCRIBE_FAILED: &str = "subscribing must succeed";
 const SEND_FAILED: &str = "the command must be accepted";
@@ -176,7 +173,6 @@ pub enum Case {
     NestedAskWithoutChannelIsDenied,
     EndInputDrainsTheQueue,
     DetachIsFinal,
-    UnknownCommandIsUnsupported,
     DraftKeepsItsWriters,
     TitleIsTheSessions,
     FolderIsTheSessions,
@@ -255,7 +251,6 @@ macro_rules! every_case {
         #[test_case::test_case(Case::NestedAskWithoutChannelIsDenied ; "nested_ask_without_channel_is_denied")]
         #[test_case::test_case(Case::EndInputDrainsTheQueue ; "end_input_drains_the_queue")]
         #[test_case::test_case(Case::DetachIsFinal ; "detach_is_final")]
-        #[test_case::test_case(Case::UnknownCommandIsUnsupported ; "unknown_command_is_unsupported")]
         #[test_case::test_case(Case::DraftKeepsItsWriters ; "draft_keeps_its_writers")]
         #[test_case::test_case(Case::TitleIsTheSessions ; "title_is_the_sessions")]
         #[test_case::test_case(Case::FolderIsTheSessions ; "folder_is_the_sessions")]
@@ -342,7 +337,6 @@ impl Case {
             Self::NestedAskWithoutChannelIsDenied => delegate_then_reply(false).into(),
             Self::EndInputDrainsTheQueue => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::DetachIsFinal
-            | Self::UnknownCommandIsUnsupported
             | Self::DraftKeepsItsWriters
             | Self::PlanFileIsNoGrant
             | Self::SlowSubscriberResumes
@@ -479,7 +473,6 @@ impl Case {
             }
             Self::EndInputDrainsTheQueue => end_input_drains_the_queue(api, cwd).await,
             Self::DetachIsFinal => detach_is_final(api, cwd).await,
-            Self::UnknownCommandIsUnsupported => unknown_command_is_unsupported(api, cwd).await,
             Self::DraftKeepsItsWriters => draft_keeps_its_writers(api, cwd).await,
             Self::TitleIsTheSessions => title_is_the_sessions(api, cwd).await,
             Self::FolderIsTheSessions => folder_is_the_sessions(api, cwd).await,
@@ -1333,18 +1326,6 @@ async fn detach_is_final(api: &dyn SessionApi, cwd: &Path) {
     assert_ne!(again.id, watch.id);
 
     api.close(session).await.expect(CLOSE_FAILED);
-}
-
-/// A command this build cannot name is refused under its wire name.
-async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
-    let info = opened(api, cwd).await;
-    let watch = Watch::attach(api, &info.id, interactive()).await;
-
-    let future = Command::Unknown(json!({ TYPE_FIELD: FUTURE_COMMAND }));
-    let refused = api.send(&watch.id, key(FIRST), future).await;
-    assert_eq!(refused, Err(unsupported(FUTURE_COMMAND)));
-
-    api.close(info.id).await.expect(CLOSE_FAILED);
 }
 
 /// Else a plugin's draft would come back as the user's, to a client that was
@@ -2412,7 +2393,7 @@ fn terminal_facts(events: &[Sequenced]) -> HashMap<QueueItemId, Vec<Option<DropR
                 let items = match cause {
                     RunCause::Prompt { items } => items.iter().collect(),
                     RunCause::Compact { item } => vec![item],
-                    RunCause::Wake | RunCause::Unknown(_) => Vec::new(),
+                    RunCause::Wake => Vec::new(),
                 };
                 runs.insert(run, items);
                 open = Some(run);
@@ -2932,12 +2913,11 @@ async fn mcp_servers_are_checked_at_open(api: &dyn SessionApi, cwd: &Path) {
         args: Vec::new(),
         env: Vec::new(),
     };
-    let sse = McpServerConfig::Sse {
+    let unspoken = McpServerConfig::Unspoken {
         name: MCP_NAME.into(),
-        url: MCP_URL.into(),
-        headers: Vec::new(),
+        transport: MCP_TRANSPORT.into(),
     };
-    for mcp_servers in [vec![sse], vec![stdio.clone(), stdio]] {
+    for mcp_servers in [vec![unspoken], vec![stdio.clone(), stdio]] {
         let open = OpenSession::New {
             id: None,
             cwd: cwd.to_path_buf(),
@@ -3394,7 +3374,7 @@ async fn declined_reply_is_taken_back(api: &dyn SessionApi, cwd: &Path) {
             _ => None,
         })
         .await;
-    let declined = Some(StopReason::Unknown(json!(REFUSAL)));
+    let declined = Some(StopReason::Refusal);
     watch
         .find(|event| match &event.event {
             SessionEvent::Usage { stop_reason, .. } if *stop_reason == declined => Some(()),

@@ -7,12 +7,9 @@ use maki_agent::mcp::{self, McpHandle, McpSnapshot};
 use maki_agent::{McpServerInfo, McpServerStatus};
 use maki_config::{MAX_SERVER_NAME_LEN, ProjectConfig};
 use maki_protocol::{ApiError, McpServer, McpServerConfig, McpStatus, NameValue, RejectCode};
-use serde_json::Value;
 use tracing::warn;
 
 const MCP_CONFIG_ERROR: &str = "MCP config error";
-const NAME_FIELD: &str = "name";
-const TRANSPORT_FIELD: &str = "type";
 const UNSPOKEN_TRANSPORT: &str = "maki speaks only stdio and http to MCP server";
 /// A server can answer with a whole page, and its error is told to every client
 /// again with each change.
@@ -132,23 +129,18 @@ fn transport(server: &McpServerConfig) -> Result<(String, RawTransport), String>
                 environment: pairs(env),
             }),
         )),
-        McpServerConfig::Sse { .. } | McpServerConfig::Unknown(_) => {
-            Err(format!("{UNSPOKEN_TRANSPORT} {}", configured_name(server)))
+        McpServerConfig::Unspoken { name, transport } => {
+            Err(format!("{UNSPOKEN_TRANSPORT} {name} ({transport})"))
         }
     }
 }
 
-/// The name as the client gave it, with the transport of one this build
-/// cannot read, so a refusal names the server the client knows.
-fn configured_name(server: &McpServerConfig) -> String {
+/// The name as the client gave it, so a refusal names the server it knows.
+fn configured_name(server: &McpServerConfig) -> &str {
     match server {
         McpServerConfig::Http { name, .. }
         | McpServerConfig::Stdio { name, .. }
-        | McpServerConfig::Sse { name, .. } => name.clone(),
-        McpServerConfig::Unknown(raw) => {
-            let field = |key| raw.get(key).and_then(Value::as_str).unwrap_or_default();
-            format!("{} ({})", field(NAME_FIELD), field(TRANSPORT_FIELD))
-        }
+        | McpServerConfig::Unspoken { name, .. } => name,
     }
 }
 
@@ -184,6 +176,7 @@ mod tests {
     const COMMAND: &str = "/usr/bin/server";
     const ARG: &str = "--stdio";
     const URL: &str = "https://mcp.example.com";
+    const TRANSPORT: &str = "sse";
     const DOTTED: &str = "kan.dev";
     const DASHED: &str = "kan-dev";
 
@@ -240,16 +233,15 @@ mod tests {
         }
     }
 
-    fn sse(name: &str) -> McpServerConfig {
-        McpServerConfig::Sse {
-            name: name.into(),
-            url: URL.into(),
-            headers: Vec::new(),
+    fn unspoken() -> McpServerConfig {
+        McpServerConfig::Unspoken {
+            name: NAME.into(),
+            transport: TRANSPORT.into(),
         }
     }
 
-    #[test_case(vec![sse(NAME)], UNSPOKEN_TRANSPORT, NAME ; "unspoken_transport")]
-    #[test_case(vec![McpServerConfig::Unknown(serde_json::json!({"type": "ws", "name": NAME}))], UNSPOKEN_TRANSPORT, NAME ; "unknown_transport")]
+    #[test_case(vec![unspoken()], UNSPOKEN_TRANSPORT, NAME ; "unspoken_transport")]
+    #[test_case(vec![unspoken()], UNSPOKEN_TRANSPORT, TRANSPORT ; "unspoken_transport_by_its_name")]
     #[test_case(vec![stdio(NAME), http(NAME)], NAME_TAKEN, NAME ; "same_name")]
     #[test_case(vec![stdio(DOTTED), http(DASHED)], NAME_TAKEN, DASHED ; "same_mcp_toml_name")]
     fn check_refuses_what_maki_would_not_run(
@@ -279,11 +271,7 @@ mod tests {
                 args: vec![ARG.into()],
                 env: Vec::new(),
             },
-            McpServerConfig::Sse {
-                name: NAME.into(),
-                url: URL.into(),
-                headers: Vec::new(),
-            },
+            unspoken(),
         ];
         let kept = injected(&servers);
         let [(name, RawTransport::Stdio(stdio))] = kept.as_slice() else {

@@ -308,7 +308,7 @@ fn end_part(chat: &mut Chat, id: &str, status: &CallStatus, call_end: Option<Tas
         CallStatus::Done => Some(TaskOutcome::Done),
         CallStatus::Error => Some(TaskOutcome::Error),
         CallStatus::Cancelled => Some(TaskOutcome::Cancelled),
-        CallStatus::Pending | CallStatus::Running | CallStatus::Unknown(_) => call_end,
+        CallStatus::Pending | CallStatus::Running => call_end,
     };
     let Some(outcome) = ending else {
         return;

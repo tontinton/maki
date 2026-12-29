@@ -3491,7 +3491,7 @@ mod tests {
     }
 
     #[test_case(ProviderStopReason::ToolUse, StopReason::ToolUse ; "a_known_one")]
-    #[test_case(ProviderStopReason::Refusal, StopReason::Unknown(json!("refusal")) ; "a_refusal_by_its_name")]
+    #[test_case(ProviderStopReason::Refusal, StopReason::Refusal ; "a_refusal")]
     fn usage_carries_the_turns_stop_reason(reason: ProviderStopReason, told: StopReason) {
         let stopped = TurnCompleteEvent {
             stop_reason: Some(reason),

@@ -243,7 +243,7 @@ impl Chat {
                 self.messages_panel.flush();
                 return match outcome {
                     RunOutcome::Error(failure) => ChatEventResult::Error(failure.message.clone()),
-                    RunOutcome::Done { .. } | RunOutcome::Unknown(_) => ChatEventResult::Done,
+                    RunOutcome::Done { .. } => ChatEventResult::Done,
                 };
             }
             // A failure no run was open to carry.
@@ -294,7 +294,6 @@ impl Chat {
                 self.messages_panel.thinking_delta(delta);
             }
             ChunkKind::Progress => self.messages_panel.progress_update(delta.to_owned()),
-            ChunkKind::Unknown(_) => {}
         }
     }
 
@@ -441,7 +440,6 @@ impl Chat {
                     ),
                 )
             }
-            CompactionStage::Unknown(_) => return,
         };
         self.messages_panel.flush();
         self.messages_panel.push(row);
@@ -457,7 +455,6 @@ impl Chat {
             SteerKind::CompactDeferred => COMPACT_DEFERRED_PREFIX,
             SteerKind::CompactContinued => COMPACT_CONTINUED_PREFIX,
             SteerKind::Interrupted => return self.show_user_message(text, Vec::new()),
-            SteerKind::Unknown(_) => return,
         };
         self.messages_panel.flush();
         self.messages_panel.push(DisplayMessage::new(
@@ -487,7 +484,7 @@ impl Chat {
         self.messages_panel.push(task_notice(
             text,
             detail.map(|text| NoticeDetail { text, markdown }),
-            end.and_then(BackgroundOutcome::told),
+            end.map(BackgroundOutcome::told),
         ));
     }
 

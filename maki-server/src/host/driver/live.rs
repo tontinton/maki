@@ -63,7 +63,6 @@ mod tests {
         PromptInput, QuestionMode, SessionApi, SessionId, StartConfig, Subscriber, ToolCallId,
         ToolStatus,
     };
-    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -79,7 +78,9 @@ mod tests {
     fn ask() -> PendingAsk {
         PendingAsk {
             id: AskId(CLIENT.into()),
-            ask: Ask::Unknown(Value::Null),
+            ask: Ask::Auth {
+                provider: CLIENT.into(),
+            },
             origin: None,
         }
     }

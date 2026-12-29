@@ -18,9 +18,8 @@ const UNTRUSTED_PROJECT_NOTICE: &str = "project rules are read-only until you tr
 const UNTRUSTED_PROJECT_ALERT: &str =
     "maki does not write to an untrusted folder, run /trust or edit .maki/permissions.toml";
 
-/// In the order of the list. One this build does not know comes last.
+/// In the order of the list.
 const LAYERS: [RuleLayer; 3] = [RuleLayer::Session, RuleLayer::Project, RuleLayer::Global];
-const UNKNOWN: &str = "unknown";
 
 fn rank(layer: &RuleLayer) -> usize {
     LAYERS
@@ -34,7 +33,6 @@ fn title(layer: &RuleLayer) -> &'static str {
         RuleLayer::Session => "Session",
         RuleLayer::Project => "Project",
         RuleLayer::Global => "Global",
-        RuleLayer::Unknown(_) => "Other",
     }
 }
 
@@ -57,7 +55,6 @@ impl PermissionEntry {
         match self.rule.effect {
             RuleEffect::Allow => "allow",
             RuleEffect::Deny => "deny",
-            RuleEffect::Unknown(_) => UNKNOWN,
         }
     }
 }
@@ -463,11 +460,9 @@ mod tests {
         assert!(matches!(action, PermissionsPickerAction::Close));
     }
 
-    /// One of a newer host comes last and takes nothing down.
     #[test]
     fn layers_run_session_then_project_then_global() {
         let rows = layout(&[
-            rule("n *", RuleEffect::Allow, RuleLayer::Unknown("team".into())),
             rule("g *", RuleEffect::Allow, RuleLayer::Global),
             rule("p *", RuleEffect::Allow, RuleLayer::Project),
             rule("z *", RuleEffect::Allow, RuleLayer::Session),
@@ -476,7 +471,7 @@ mod tests {
 
         assert_eq!(
             rows.iter().map(PickerItem::label).collect::<Vec<_>>(),
-            ["bash a *", "bash z *", "bash p *", "bash g *", "bash n *"]
+            ["bash a *", "bash z *", "bash p *", "bash g *"]
         );
     }
 

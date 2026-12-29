@@ -30,7 +30,6 @@ use tokio::sync::oneshot;
 const ASK_PERMISSION: &str = "permission";
 const ASK_QUESTION: &str = "question";
 const ASK_AUTH: &str = "auth";
-const ASK_UNKNOWN: &str = "unknown";
 
 /// Hears all a session says, for tests that know it by that alone.
 #[cfg(any(test, feature = "testing"))]
@@ -73,7 +72,6 @@ impl LuaHost {
             Ask::Permission(permission) => (ASK_PERMISSION, Some(permission.tool.as_str())),
             Ask::Question { .. } => (ASK_QUESTION, None),
             Ask::Auth { .. } => (ASK_AUTH, None),
-            Ask::Unknown(_) => (ASK_UNKNOWN, None),
         };
         self.handle.fire(
             Some(session),

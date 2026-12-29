@@ -102,8 +102,6 @@ fn wire_color(color: SpanColor) -> WireColor {
     }
 }
 
-/// A style or layout this build cannot name draws as plain text, so the words
-/// still show.
 pub fn snapshot_line(line: StyledLine) -> SnapshotLine {
     SnapshotLine {
         spans: line
@@ -114,12 +112,12 @@ pub fn snapshot_line(line: StyledLine) -> SnapshotLine {
                 style: local_style(span.style),
             })
             .collect(),
-        layout: line.layout.and_then(local_layout),
+        layout: line.layout.map(local_layout),
     }
 }
 
-fn local_layout(layout: WireLayout) -> Option<LineLayout> {
-    Some(match layout {
+fn local_layout(layout: WireLayout) -> LineLayout {
+    match layout {
         WireLayout::Markdown { lines, max_width } => LineLayout::Markdown {
             lines: lines as usize,
             max_width: max_width.map(|cols| u16::try_from(cols).unwrap_or(u16::MAX)),
@@ -141,8 +139,7 @@ fn local_layout(layout: WireLayout) -> Option<LineLayout> {
             tail: tail as usize,
             flush,
         },
-        WireLayout::Unknown(_) => return None,
-    })
+    }
 }
 
 fn local_style(style: WireStyle) -> SpanStyle {
@@ -158,8 +155,8 @@ fn local_style(style: WireStyle) -> SpanStyle {
             strikethrough,
             reversed,
         } => SpanStyle::Inline(InlineStyle {
-            fg: fg.and_then(local_color),
-            bg: bg.and_then(local_color),
+            fg: fg.map(local_color),
+            bg: bg.map(local_color),
             bold,
             italic,
             underline,
@@ -167,22 +164,20 @@ fn local_style(style: WireStyle) -> SpanStyle {
             strikethrough,
             reversed,
         }),
-        WireStyle::Default | WireStyle::Unknown(_) => SpanStyle::Default,
+        WireStyle::Default => SpanStyle::Default,
     }
 }
 
-fn local_color(color: WireColor) -> Option<SpanColor> {
-    Some(match color {
+fn local_color(color: WireColor) -> SpanColor {
+    match color {
         WireColor::Rgb { r, g, b } => SpanColor::Rgb((r, g, b)),
         WireColor::Ansi { index } => SpanColor::Ansi(index),
         WireColor::Terminal => SpanColor::Default(DefaultColor::Default),
-        WireColor::Unknown(_) => return None,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use test_case::test_case;
 
     use super::*;
@@ -240,17 +235,5 @@ mod tests {
             layout,
         };
         assert_eq!(snapshot_line(styled_line(&line)), line);
-    }
-
-    #[test]
-    fn a_style_from_a_newer_host_draws_plain() {
-        let line = StyledLine {
-            spans: vec![StyledSpan {
-                text: "x".into(),
-                style: WireStyle::Unknown(json!({ "type": "_sh.maki/sparkle" })),
-            }],
-            layout: Some(WireLayout::Unknown(json!({ "type": "_sh.maki/ruby" }))),
-        };
-        assert_eq!(snapshot_line(line), SnapshotLine::plain("x".into()));
     }
 }

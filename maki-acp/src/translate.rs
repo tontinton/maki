@@ -30,6 +30,7 @@ const CONTENT_FIELD: &str = "content";
 const APPEND_FIELD: &str = "append";
 const MCP_SERVERS_FIELD: &str = "mcpServers";
 const TYPE_FIELD: &str = "type";
+const NAME_FIELD: &str = "name";
 /// What separates a cut-off reply from the note history adds after it.
 const CUT_NOTE_SEPARATOR: &str = "\n\n";
 const CUTTERS: [Cutter; 2] = [Cutter::User, Cutter::Parent];
@@ -451,15 +452,14 @@ fn carried_images(call: &HostToolCall) -> impl Iterator<Item = Picture<'_>> {
     content
         .into_iter()
         .chain(output.into_iter().flat_map(|output| &output.images))
-        .filter_map(|image| {
+        .map(|image| {
             let media_type = match image.media_type {
                 PromptMediaType::Png => ImageMediaType::Png,
                 PromptMediaType::Jpeg => ImageMediaType::Jpeg,
                 PromptMediaType::Gif => ImageMediaType::Gif,
                 PromptMediaType::Webp => ImageMediaType::Webp,
-                PromptMediaType::Unknown(_) => return None,
             };
-            Some((image.data.as_str(), media_type.mime()))
+            (image.data.as_str(), media_type.mime())
         })
 }
 
@@ -564,7 +564,6 @@ pub fn stop_reason(reason: &DoneReason) -> StopReason {
         // The prompt never reached the model and stays out of the next one,
         // which is what ACP means by a refusal.
         DoneReason::Dropped => StopReason::Refusal,
-        DoneReason::Unknown(_) => StopReason::EndTurn,
     }
 }
 
@@ -761,7 +760,7 @@ fn image_media_type(mime: &str) -> PromptMediaType {
 }
 
 /// The servers the client brings on `session/new` and `session/load`, as
-/// plain data. The host drops a transport it cannot speak.
+/// plain data. The host refuses one of a transport it cannot speak.
 pub fn mcp_servers(servers: &[McpServer]) -> Vec<McpServerConfig> {
     servers
         .iter()
@@ -771,20 +770,25 @@ pub fn mcp_servers(servers: &[McpServer]) -> Vec<McpServerConfig> {
                 url: http.url.clone(),
                 headers: headers(&http.headers),
             },
-            McpServer::Sse(sse) => McpServerConfig::Sse {
-                name: sse.name.clone(),
-                url: sse.url.clone(),
-                headers: headers(&sse.headers),
-            },
             McpServer::Stdio(stdio) => McpServerConfig::Stdio {
                 name: stdio.name.clone(),
                 command: stdio.command.clone(),
                 args: stdio.args.clone(),
                 env: stdio.env.iter().map(env_variable).collect(),
             },
-            other => McpServerConfig::Unknown(serde_json::to_value(other).unwrap_or_default()),
+            other => unspoken(other),
         })
         .collect()
+}
+
+/// `sse`, and what a later schema adds, which this build knows only as JSON.
+fn unspoken(server: &McpServer) -> McpServerConfig {
+    let raw = serde_json::to_value(server).unwrap_or_default();
+    let field = |key| raw.get(key).and_then(Value::as_str).unwrap_or_default();
+    McpServerConfig::Unspoken {
+        name: field(NAME_FIELD).to_owned(),
+        transport: field(TYPE_FIELD).to_owned(),
+    }
 }
 
 /// Since schema 1.22, a server whose fields don't fit its `type` is refused,
@@ -1592,10 +1596,9 @@ mod tests {
                     args: vec!["--stdio".into()],
                     env: vec![pair("TOKEN", "t")],
                 },
-                McpServerConfig::Sse {
+                McpServerConfig::Unspoken {
                     name: "legacy".into(),
-                    url: "http://127.0.0.1:41013".into(),
-                    headers: Vec::new(),
+                    transport: "sse".into(),
                 },
             ]
         );

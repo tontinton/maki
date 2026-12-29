@@ -565,15 +565,13 @@ pub enum BackgroundOutcome {
 }
 
 impl BackgroundOutcome {
-    /// `None` for an end this build cannot name, whose line then stays plain.
-    pub fn told(end: &WireTaskEnd) -> Option<Self> {
-        Some(match end {
+    pub fn told(end: &WireTaskEnd) -> Self {
+        match end {
             WireTaskEnd::Finished => Self::Done,
             WireTaskEnd::Failed => Self::Error,
             WireTaskEnd::Cancelled => Self::Cancelled,
             WireTaskEnd::Lost => Self::Lost,
-            WireTaskEnd::Unknown(_) => return None,
-        })
+        }
     }
 
     /// The status of a moved call that ended. A lost one reads as failed,

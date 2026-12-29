@@ -133,7 +133,7 @@ fn mark(live: &Live) -> &'static str {
     match live.state {
         LiveState::Running => RUNNING_MARK,
         LiveState::RequiresAction => WAITING_MARK,
-        LiveState::Idle | LiveState::Unknown(_) => LIVE_MARK,
+        LiveState::Idle => LIVE_MARK,
     }
 }
 

@@ -12,15 +12,15 @@ use std::sync::Arc;
 
 use maki_agent::permissions::PermissionManager;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, PermissionRule, RuleEffect, RuleLayer, SessionEvent,
-    SubscriptionId, feature,
+    ApiError, Command, CommandAck, CommandKey, PermissionRule, RuleLayer, SessionEvent,
+    SubscriptionId,
 };
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 
 use super::acks::{Acks, key_reused};
+use super::internal;
 use super::log::EventLog;
-use super::{internal, unknown};
 use crate::services::rules::{SavedRules, read_again, remove_own, told, unreadable};
 
 type Reply = oneshot::Sender<Result<CommandAck, ApiError>>;
@@ -80,18 +80,13 @@ pub(super) enum Heard {
 
 impl Work {
     /// `None` for a command that needs no disk.
-    pub(super) fn of(command: &Command) -> Result<Option<Self>, ApiError> {
-        let rule = match command {
-            Command::ReadPermissionRules => return Ok(Some(Self::List)),
-            Command::RemovePermissionRule { rule } => rule,
-            _ => return Ok(None),
-        };
-        match (&rule.layer, &rule.effect) {
-            (RuleLayer::Unknown(raw), _) | (_, RuleEffect::Unknown(raw)) => {
-                Err(unknown(Some(feature::REMOVE_PERMISSION_RULE), raw))
+    pub(super) fn of(command: &Command) -> Option<Self> {
+        match command {
+            Command::ReadPermissionRules => Some(Self::List),
+            Command::RemovePermissionRule { rule } if rule.layer != RuleLayer::Session => {
+                Some(Self::Remove(rule.clone()))
             }
-            (RuleLayer::Session, _) => Ok(None),
-            (RuleLayer::Project | RuleLayer::Global, _) => Ok(Some(Self::Remove(rule.clone()))),
+            _ => None,
         }
     }
 
@@ -284,19 +279,16 @@ mod tests {
     use maki_protocol::{
         Ask, AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ClientKind, ExcludedTools,
         OpenSession, PermissionAnswer, PermissionRules, Policy, PromptInput, QuestionMode,
-        RejectCode, SessionApi, SessionId, StartConfig, Subscriber, ToolStatus,
+        RejectCode, RuleEffect, SessionApi, SessionId, StartConfig, Subscriber, ToolStatus,
     };
     use maki_providers::test_support::isolated_home;
     use maki_storage::{StateDir, paths};
-    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::asks::tests::{hang_the_disk, with_one_disk_thread};
-    use crate::host::{
-        HostParams, LocalHost, SessionFactory, SetupRequest, mint, rejected, unsupported,
-    };
+    use crate::host::{HostParams, LocalHost, SessionFactory, SetupRequest, mint, rejected};
     use crate::projection::is_open;
     use crate::services::rules::RULE_GONE;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch, guarded_call};
@@ -312,7 +304,6 @@ mod tests {
     const CLIENT: &str = "rules-tests";
     const KEY: &str = "k-1";
     const NOT_TOML: &str = "[guarded\n";
-    const LATER: &str = "later";
     const ALLOWED: &str = "the rule went, and its work still ran unasked";
     const TOO_EARLY: &str = "nobody asked for the rules";
     const CHANGED: &str = "to list the rules changed what counts";
@@ -688,17 +679,6 @@ mod tests {
         assert_eq!(notices, [1, 0]);
         let listed = rig.rules(&mut next).await;
         assert!(listed.error.unwrap().contains(FILE));
-    }
-
-    #[test_case(RuleLayer::Unknown(json!(LATER)), RuleEffect::Deny ; "layer")]
-    #[test_case(RuleLayer::Session, RuleEffect::Unknown(json!(LATER)) ; "effect")]
-    #[tokio::test]
-    async fn what_the_host_cannot_name_is_unsupported(layer: RuleLayer, effect: RuleEffect) {
-        let rig = Rig::new(true);
-        let watch = rig.open().await;
-        let refused = rig.send(&watch, remove(&rule(layer, TARGET, effect))).await;
-        let feature = feature::unknown(Some(feature::REMOVE_PERMISSION_RULE), &json!(LATER));
-        assert_eq!(refused, Err(unsupported(&feature)));
     }
 
     /// A resend is no second removal.

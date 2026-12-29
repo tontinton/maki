@@ -247,7 +247,6 @@ impl App {
                 self.state.mode = Mode::Plan;
             }
             SessionMode::Plan { path: None } => self.enter_plan(),
-            SessionMode::Unknown(_) => {}
         }
         if let Some(thinking) = config
             .thinking

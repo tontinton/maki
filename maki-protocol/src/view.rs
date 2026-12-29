@@ -158,7 +158,6 @@ impl CallBody {
                 self.head = *head;
                 splice_lines(&mut self.lines, *start, *end, lines.iter().cloned());
             }
-            ToolBodyPatch::Unknown(_) => {}
         }
     }
 }
@@ -424,7 +423,7 @@ impl SessionView {
                                 items: vec![item.clone()],
                             };
                         }
-                        RunCause::Compact { .. } | RunCause::Unknown(_) => {}
+                        RunCause::Compact { .. } => {}
                     }
                 }
             }
@@ -514,7 +513,7 @@ impl SessionView {
         match update {
             ShellUpdate::Output { delta } => shell.output.push_str(delta),
             ShellUpdate::Ended(end) => shell.ended = Some(end.clone()),
-            ShellUpdate::Started { .. } | ShellUpdate::Unknown(_) => {}
+            ShellUpdate::Started { .. } => {}
         }
     }
 
@@ -1426,25 +1425,6 @@ mod tests {
     ) -> Option<DraftWriters> {
         let last = drafted(OUTPUT_LINE, Some(DraftWriters::Unvouched));
         fold(&[at(None, last), at(None, drafted(text, writers))]).draft_writers
-    }
-
-    /// An older client reads the event as `Unknown`, folds nothing from it
-    /// and hands it on as it came.
-    #[test_case(started_part(PART) ; "part_body")]
-    #[test_case(SessionEvent::Cwd { cwd: CWD.into() } ; "cwd")]
-    #[test_case(forgotten(Some(PART)) ; "task_forgotten")]
-    #[test_case(plan_file(Some(PLAN), true) ; "plan_file")]
-    #[test_case(shell_ran(None, true).remove(0) ; "shell")]
-    #[test_case(quota() ; "quota")]
-    #[test_case(rules() ; "permission_rules")]
-    fn an_added_event_changes_nothing_for_an_older_client(event: SessionEvent) {
-        let raw = serde_json::to_value(event).unwrap();
-        let mut view = fold(&[at(None, listing(&[PART]))]);
-        let before = view.clone();
-        let read = SessionEvent::Unknown(raw.clone());
-        view.apply(&at(None, read.clone()));
-        assert_eq!(view, before);
-        assert_eq!(serde_json::to_value(read).unwrap(), raw);
     }
 
     #[test]

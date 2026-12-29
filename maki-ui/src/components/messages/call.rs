@@ -93,9 +93,7 @@ fn row_status(status: &WireStatus) -> ToolStatus {
     match status {
         WireStatus::Done => ToolStatus::Success,
         WireStatus::Error | WireStatus::Cancelled => ToolStatus::Error,
-        WireStatus::Pending | WireStatus::Running | WireStatus::Unknown(_) => {
-            ToolStatus::InProgress
-        }
+        WireStatus::Pending | WireStatus::Running => ToolStatus::InProgress,
     }
 }
 
@@ -157,11 +155,12 @@ fn agent_output(output: &WireOutput, state: Option<Value>) -> ToolOutput {
         images: output
             .images
             .iter()
-            .filter_map(|image| ImageSource::try_from(image.clone()).ok())
+            .cloned()
+            .map(ImageSource::from)
             .collect(),
     };
     match &output.content {
-        None | Some(ToolContent::Unknown(_)) => ToolOutput::Plain(beside_text(text)),
+        None => ToolOutput::Plain(beside_text(text)),
         Some(ToolContent::Markdown) => ToolOutput::Markdown(beside_text(text)),
         Some(ToolContent::Diff {
             path,
@@ -202,9 +201,9 @@ fn agent_output(output: &WireOutput, state: Option<Value>) -> ToolOutput {
         Some(ToolContent::GrepResult { files }) => ToolOutput::GrepResult {
             entries: files.iter().map(grep_entry).collect(),
         },
-        Some(ToolContent::Image { image }) => match ImageSource::try_from(image.clone()) {
-            Ok(source) => ToolOutput::Image { source, text },
-            Err(_) => ToolOutput::Plain(beside_text(text)),
+        Some(ToolContent::Image { image }) => ToolOutput::Image {
+            source: image.clone().into(),
+            text,
         },
         Some(ToolContent::Instructions { files }) => ToolOutput::Instructions {
             blocks: blocks(files).unwrap_or_default(),
@@ -232,14 +231,14 @@ fn todo(entry: &PlanEntry) -> TodoItem {
     TodoItem {
         content: entry.content.clone(),
         status: match entry.status {
-            PlanStatus::Pending | PlanStatus::Unknown(_) => TodoStatus::Pending,
+            PlanStatus::Pending => TodoStatus::Pending,
             PlanStatus::InProgress => TodoStatus::InProgress,
             PlanStatus::Completed => TodoStatus::Completed,
             PlanStatus::Cancelled => TodoStatus::Cancelled,
         },
         priority: match entry.priority {
             PlanPriority::High => TodoPriority::High,
-            PlanPriority::Medium | PlanPriority::Unknown(_) => TodoPriority::Medium,
+            PlanPriority::Medium => TodoPriority::Medium,
             PlanPriority::Low => TodoPriority::Low,
         },
     }

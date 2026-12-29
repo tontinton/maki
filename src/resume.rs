@@ -915,7 +915,6 @@ mod tests {
             let id = match &req {
                 HostOpen::New { id, .. } | HostOpen::Fork { id, .. } => id.clone(),
                 HostOpen::Resume { id, .. } => Some(id.clone()),
-                HostOpen::Unknown(_) => None,
             };
             self.opened.lock().unwrap().push(req);
             if let Some(session) = self.busy.clone() {
@@ -1005,7 +1004,6 @@ mod tests {
                 source: source.0,
                 id: id.map(|id| id.0),
             },
-            HostOpen::Unknown(raw) => panic!("{NOTHING_OPENED}: {raw}"),
         }
     }
 

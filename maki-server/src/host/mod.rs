@@ -53,7 +53,7 @@ use maki_protocol::{
     EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mode,
     OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, feature,
+    SubscriptionId,
 };
 use maki_providers::model::Model;
 use maki_providers::{Message, RequestOptions, ThinkingConfig};
@@ -64,7 +64,6 @@ use maki_storage::sessions::{
     SESSIONS_DIR, SessionClaim, SessionError, StoredThinking, StoredTokenUsage,
 };
 use maki_storage::usage::UsageLog;
-use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use tokio::task;
@@ -1177,7 +1176,6 @@ impl SessionApi for LocalHost {
                     mcp_servers,
                 }
             }
-            OpenSession::Unknown(raw) => return Err(unknown(None, &raw)),
         };
         self.spawn(launch).await
     }
@@ -1518,7 +1516,6 @@ fn cut_at<T>(
     let keep = match &at.side {
         CursorSide::Before => index,
         CursorSide::After => index + 1,
-        CursorSide::Unknown(raw) => return Err(unknown(None, raw)),
     };
     if !cuttable(keep) {
         return Err(rejected(RejectCode::CursorNotCuttable, CUT_AT_A_CALL));
@@ -1656,7 +1653,6 @@ fn with_plan_file(mode: Mode, storage: &StateDir) -> Result<Mode, ApiError> {
 /// client named.
 fn runnable_mode(mode: Mode, path: Option<Found>) -> Result<Mode, ApiError> {
     match mode {
-        Mode::Unknown(raw) => Err(unknown(Some(feature::CONFIG_MODE), &raw)),
         Mode::Plan { path: Some(_) } => Ok(Mode::Plan {
             path: Some(looked_up(path)?),
         }),
@@ -1674,7 +1670,6 @@ fn agent_mode(mode: &Mode) -> Result<AgentMode, ApiError> {
         Mode::Build => Ok(AgentMode::Build),
         Mode::Plan { path: Some(path) } => Ok(AgentMode::Plan(path.clone())),
         Mode::Plan { path: None } => Err(internal(&NO_PLAN_FILE)),
-        Mode::Unknown(raw) => Err(unknown(Some(feature::CONFIG_MODE), raw)),
     }
 }
 
@@ -1742,10 +1737,6 @@ fn unsupported(feature: &str) -> ApiError {
     }
 }
 
-fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
-    unsupported(&feature::unknown(parent, raw))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1783,7 +1774,7 @@ mod tests {
     use maki_storage::plans::plans_dir;
     use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent};
     use maki_storage::usage::{flush, usage_scan};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::time;
@@ -1811,7 +1802,6 @@ mod tests {
     const CALLING: &str = "m-calling";
     const NOT_ASKED: &str = "the run asks before it ends";
     const GRACE_MARGIN: Duration = Duration::from_secs(1);
-    const FUTURE_MODE: &str = "_sh.maki/from_a_newer_client";
     const OTHER_MODEL: &str = "scripted/recorded-model";
     const RESTORED_INPUT: u64 = 1234;
     const RESTORED_COST: f64 = 0.5;
@@ -2358,7 +2348,6 @@ maki.api.register_tool({
     }
 
     #[test_case(StartConfig { mode: Some(Mode::Plan { path: Some(PLAN.into()) }), ..StartConfig::default() } ; "a_plan_elsewhere")]
-    #[test_case(StartConfig { mode: Some(Mode::Unknown(json!({ "type": FUTURE_MODE }))), ..StartConfig::default() } ; "a_mode_it_cannot_name")]
     #[test_case(StartConfig { model: Some(EXCLUDED_MODEL.into()), ..StartConfig::default() } ; "a_model_it_may_not_run")]
     #[test_case(StartConfig { thinking: Some(DRAFT.into()), ..StartConfig::default() } ; "a_level_nobody_knows")]
     #[tokio::test]
@@ -3768,17 +3757,9 @@ maki.api.register_tool({
         }
     }
 
-    fn unknown_mode() -> StartConfig {
-        StartConfig {
-            mode: Some(Mode::Unknown(Value::String(FUTURE_MODE.into()))),
-            ..StartConfig::default()
-        }
-    }
-
     /// An open the host refuses fails before the factory runs, so no MCP
     /// server starts and no plan file is made for it.
     #[test_case(refused_model() ; "refused_model")]
-    #[test_case(unknown_mode() ; "unknown_mode")]
     #[tokio::test]
     async fn a_refused_open_sets_nothing_up(config: StartConfig) {
         let state = TempDir::new().unwrap();

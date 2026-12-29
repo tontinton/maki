@@ -231,8 +231,6 @@ fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
         return false;
     };
     match (held, next) {
-        // No fold reads one.
-        (_, ToolBodyPatch::Unknown(_)) => {}
         (
             ToolBodyPatch::Append { lines } | ToolBodyPatch::Replace { lines, .. },
             ToolBodyPatch::Append { lines: more },
@@ -279,9 +277,7 @@ fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
             *end = end.saturating_add(next_end.saturating_sub(lines_end));
             *start = (*start).min(*next_start);
         }
-        (held, next @ ToolBodyPatch::Replace { .. }) | (held @ ToolBodyPatch::Unknown(_), next) => {
-            mem::swap(held, next)
-        }
+        (held, next @ ToolBodyPatch::Replace { .. }) => mem::swap(held, next),
         // An append says nothing of how long the body was.
         _ => return false,
     }
@@ -1174,7 +1170,7 @@ fn described(config: &SessionConfig) -> [String; 7] {
     let toggle = |on: bool| if on { ON } else { OFF };
     let mode = match config.mode {
         Mode::Plan { .. } => PLAN,
-        Mode::Build | Mode::Unknown(_) => BUILD,
+        Mode::Build => BUILD,
     };
     let window = config
         .context_window

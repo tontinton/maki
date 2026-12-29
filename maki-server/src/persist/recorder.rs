@@ -184,8 +184,7 @@ impl Leaving {
                 ConfigChange::Model { .. }
                 | ConfigChange::Thinking { .. }
                 | ConfigChange::Fast { .. }
-                | ConfigChange::Yolo { .. }
-                | ConfigChange::Unknown(_) => {}
+                | ConfigChange::Yolo { .. } => {}
             }
         }
     }
@@ -212,7 +211,7 @@ impl Draft {
             text,
             writers: writers.map(|writers| match writers {
                 DraftWriters::Agent => StoredWriters::Agent,
-                DraftWriters::Unvouched | DraftWriters::Unknown(_) => StoredWriters::Unknown,
+                DraftWriters::Unvouched => StoredWriters::Unknown,
             }),
         }
     }
@@ -1587,7 +1586,7 @@ fn store_permissions(meta: &mut SessionMeta, permissions: &PermissionManager) {
 fn stored_mode(mode: &Mode) -> StoredMode {
     match mode {
         Mode::Plan { .. } => StoredMode::Plan,
-        Mode::Build | Mode::Unknown(_) => StoredMode::Build,
+        Mode::Build => StoredMode::Build,
     }
 }
 
@@ -1605,7 +1604,7 @@ fn is_answered(messages: &[Message]) -> bool {
 fn waiting(item: &QueueItem) -> Option<Waiting> {
     match &item.work {
         QueuedWork::Prompt { input, .. } => Some((item.id.clone(), input.text.clone())),
-        QueuedWork::Compact { .. } | QueuedWork::Unknown(_) => None,
+        QueuedWork::Compact { .. } => None,
     }
 }
 

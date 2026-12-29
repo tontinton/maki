@@ -21,7 +21,7 @@ use maki_config::UnattendedAsks;
 use maki_lua::{RestoreItem, RestoreReason};
 use maki_protocol::{
     ApiError, AskAnswer, AskId, AskKinds, FileContext, Origin, PermissionAnswer, Question,
-    RejectCode, SessionView, ToolCallId, ToolStatus, feature,
+    RejectCode, SessionView, ToolCallId, ToolStatus,
 };
 use serde_json::Value;
 use tokio::fs;
@@ -392,7 +392,7 @@ impl AskRouter {
             })?;
         if !self.pending[index].waiter.takes(&answer) {
             return Err(ApiError::Unsupported {
-                feature: refused(&answer),
+                feature: refused(&answer).into(),
             });
         }
         let pending = self.pending.remove(index);
@@ -490,16 +490,13 @@ fn deadline(unattended: UnattendedAsks, attended: bool) -> Option<Instant> {
     }
 }
 
-/// The feature key of an answer the ask cannot take: its kind, or the
-/// permission answer this build cannot name.
-fn refused(answer: &AskAnswer) -> String {
+/// The feature key of an answer the ask cannot take.
+fn refused(answer: &AskAnswer) -> &'static str {
     match answer {
-        AskAnswer::Permission {
-            answer: PermissionAnswer::Unknown(raw),
-        } => feature::unknown(Some(feature::ANSWER), raw),
-        _ => serde_json::to_value(answer)
-            .map(|raw| feature::unknown(Some(feature::ANSWER), &raw))
-            .unwrap_or_default(),
+        AskAnswer::Permission { .. } => "answer_permission",
+        AskAnswer::Question { .. } => "answer_question",
+        AskAnswer::Auth => "answer_auth",
+        AskAnswer::Dismissed => "answer_dismissed",
     }
 }
 
@@ -521,7 +518,6 @@ fn agent_answer(answer: &AskAnswer) -> Option<AgentAnswer> {
         }
         PermissionAnswer::DenyAlwaysProject => AgentAnswer::DenyAlwaysProject,
         PermissionAnswer::DenyAlwaysGlobal => AgentAnswer::DenyAlwaysGlobal,
-        PermissionAnswer::Unknown(_) => return None,
     })
 }
 
@@ -720,7 +716,6 @@ pub(crate) mod tests {
 
     #[test_case(AskAnswer::Dismissed, Some(AgentAnswer::Deny) ; "dismissed_denies")]
     #[test_case(AskAnswer::Question { answers: Vec::new() }, None ; "another_kind_is_refused")]
-    #[test_case(AskAnswer::Permission { answer: PermissionAnswer::Unknown(json!("later")) }, None ; "an_unknown_answer_is_refused")]
     fn a_permission_takes_only_permission_answers(answer: AskAnswer, sent: Option<AgentAnswer>) {
         let (root, mut root_rx) = unbounded_channel();
         let mut router = router(root);

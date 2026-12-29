@@ -489,7 +489,6 @@ impl MessagesPanel {
                 let lines = lines.iter().cloned().map(snapshot_line);
                 splice_lines(Arc::make_mut(&mut body.lines), *start, *end, lines);
             }
-            ToolBodyPatch::Unknown(_) => return,
         }
         truncate_to_header(&mut msg.text);
         msg.snapshot_theme_gen = theme_generation;

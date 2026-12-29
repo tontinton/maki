@@ -89,9 +89,8 @@ fn must_not_wait(command: &Command) -> bool {
             | Command::RemovePermissionRule { .. }
             | Command::EndInput
             | Command::Cancel {
-                target: CancelTarget::All | CancelTarget::Unknown(_),
+                target: CancelTarget::All,
             }
-            | Command::Unknown(_)
     )
 }
 

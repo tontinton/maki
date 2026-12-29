@@ -57,8 +57,17 @@ snapshot changed in 21 commits in the 12 days the protocol was built.
 - Session files are not touched by this. Only the host writes them, and a client keeps none.
   `Message`, `ContentBlock::Unknown` and `LOG_FORMAT_VERSION` keep their rules, as an older maki
   reads the file of a newer one.
-- Protocol enums still have their `Unknown(Value)` variant, which nothing needs any more. It
-  goes next.
+- No protocol enum has a variant for what it cannot name. A tag nobody knows is an error of its
+  line, as a known tag with a bad body always was. Decision 26 says what the connection does with
+  it. A field nobody knows is still read past, as serde does.
+- What a client passes on from others gets a name of its own. `StopReason::Refusal` is a model
+  that declines, and `McpServerConfig::Unspoken { name, transport }` is an MCP server of an editor
+  that maki does not speak, `sse` above all. No other `Unknown` carried anything.
+- No protocol type is read from a session file, an editor, a plugin or the SDK. Each of these has
+  its own types, which take what they do not know as they always did: `ContentBlock::Unknown` in a
+  session file, `Inbound::Unknown` of the SDK, and the schema crate of ACP.
+- A test reads the variants of each enum out of serde's own error, and wants an example of each.
+  Without one the hash of the schema would not see the variant.
 
 ## 3. Process
 
@@ -556,8 +565,7 @@ cursors and a client can never hold one nobody told it about.
     a `Retry` drops what the last one streamed.
   - A reply the provider refused to finish is void. An empty stand-in commits under its
     id, so it replaces what streamed in every fold, and a `Notice` says why. The `Usage` of
-    that turn has the stop reason `refusal`, which `StopReason` has no variant for yet, so
-    clients read it as `Unknown`. The run ends as `EndTurn`.
+    that turn has the stop reason `refusal`. The run ends as `EndTurn`.
   - A message stored before ids were kept is named at open as `<session>-<index>`, the
     same at every open, and keeps that name once the history is saved again.
     `<session>` is the canonical id, never the client's spelling, since a UUID names the
@@ -601,19 +609,18 @@ copies with `From` the `maki-providers` types. Prompt and queue images are plain
 `Image { media_type, data }`. `Message` is the one foreign type (its own
 `LOG_FORMAT_VERSION` rule).
 
-**Why.** A foreign enum has no `Unknown`, so a new variant upstream would make an old
-client drop the whole event (decision 2). `ImageSource` carries `Arc`/`Mutex` caches that
-mean nothing across a wire.
+**Why.** A foreign enum is no part of our schema, so a new variant upstream would change the
+wire and not its hash (decision 2). `ImageSource` carries `Arc`/`Mutex` caches that mean
+nothing across a wire.
 
-**Consequences.** An image of a media type the host cannot send is refused with
-`ApiError::Unsupported`. Tool results carry `ToolOutput { text, content }`: `text` is
-always there, so a client that cannot read a newer `ToolContent` still shows the result.
+**Consequences.** Tool results carry `ToolOutput { text, content }`: `text` is always there, so a
+client that shows only text still shows the result.
 `ToolContent` has a plain copy of every output kind a frontend renders or saves (diff,
 read, write, todo list, grep, image, markdown, instructions).
 
 ## 19. Unit enums stay unit
 
-**Decision.** An open enum with only unit variants is encoded as a bare string, and gains no
+**Decision.** An enum with only unit variants is encoded as a bare string, and gains no
 data variant. One that may need data later is tagged with `type` from the start, even if every
 variant is unit today (`AskResolver`).
 
@@ -670,7 +677,7 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
 
 **Decision.** `SessionInfo.host` is `HostInfo { version }`, for people. A command the host cannot do
 by its nature gets `ApiError::Unsupported { feature }`. A well-formed command the host refuses
-gets `ApiError::Rejected { code, message }` with an open `RejectCode`. Dec 29: the map of features
+gets `ApiError::Rejected { code, message }` with a `RejectCode`. Dec 29: the map of features
 is gone, since a host of the same wire knows every command, and no client ever read it.
 
 **Why.** A client must tell a lost answer race from a bad cursor without parsing text.
@@ -694,9 +701,9 @@ is gone, since a host of the same wire knows every command, and no client ever r
 - `RejectCode` is a bare string enum and stays one (decision 19). Details go in
   `message`.
 - A run or session that fails says what a client can do about it in
-  `Failure::kind`, an open `FailureKind`: `auth` (a new login fixes it) or `other`.
+  `Failure::kind`, a `FailureKind`: `auth` (a new login fixes it) or `other`.
   A kind joins only once the agent tells it apart. ACP maps `auth` to
-  `auth_required` and anything else, `Unknown` included, to an internal error.
+  `auth_required` and `other` to an internal error.
 
 ## 23. Plugin UI is data the host owns
 
@@ -718,7 +725,7 @@ starts before its config lands runs with the wrong one.
 - A proposed id a session already has (live, claimed or stored) is refused with
   `session_exists`, a malformed one with `invalid_value`.
 - An MCP server the host would not run as given is refused with `invalid_value` naming
-  it: a transport it cannot speak (`sse`, or one this build cannot read), or a name
+  it: a transport it cannot speak (`McpServerConfig::Unspoken`, like `sse`), or a name
   another of the client's servers has once made an `mcp.toml` name. Dropping it would
   leave the client looking for tools that never come.
 - A `StartConfig` value the host refuses fails the open with the code its `ConfigChange`
@@ -860,8 +867,17 @@ the wire at once. `ListFilter` defaults every field, so `{}` lists all.
   rebind that took it over.
 - **Errors.** A refusal of the host is code `-32001` with the whole `ApiError` as `data`,
   so the client gets the very error back. No such method (`-32601`) is no resend's to
-  change, so it reads as `ApiError::Unsupported` named by the method. Anything else (bad params, a lost
-  connection) reads as `ApiError::Transport`, which a caller may send again.
+  change, so it reads as `ApiError::Unsupported` named by the method. Anything else, like a lost
+  connection, reads as `ApiError::Transport`, which a caller may send again.
+- **What one side cannot read**, like an unknown tag, ends with a text and is never asked for again.
+  Two builds of one wire say no such thing, so it is a bug.
+  - A call the host cannot read is refused (`-32602`), and an answer or a refusal the client cannot
+    read counts the same: that call fails with `ApiError::Incompatible`, which says what was wrong.
+    The connection serves the others. If it was a subscribe, the tab ends with that text.
+  - An event or the end of a stream that the client cannot read gives up the link: every stream
+    ends, `LinkState::Gone` says why, and nobody dials again. Skipping it would hide a gap, and a
+    resume would bring the same event for ever. The session goes on on the host. A client that does
+    not stay, like `maki acp --attach`, dials anew at the next open.
 - **Order.** One writer per connection writes all the host side owes. Before it answers
   a call, it writes the events already on the streams the call touched: the
   subscription's for `send` and `detach`, the session's for `close` and `delete`. So a
@@ -1079,8 +1095,7 @@ so a client can draw a call's row, its task tabs and its subagents from the fold
   part of a moved call.
 
 This extends decision 18, whose `ToolOutput` had `text` and `content` alone. All of it is
-additive (decision 2): each field is left out when empty, and an older client reads
-`PartBody` as `Unknown` and folds nothing from it.
+additive: each field is left out when empty.
 
 **Why.** Until now a client had to guess these or go without. A row drawn from the fold
 would have lost its colors, its time, the files its call loaded and the tabs of its parts.
@@ -1359,8 +1374,6 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
 - **An older client** ignores the field and shows the source of the document, whole and
   unfolded, with an empty line where the note would be. That is why the source sits in the
   lines themselves and not in the layout. A plain ACP client reads the same.
-- **An unknown layout** draws its line as it is. So a new one keeps its content in the lines
-  too.
 - **A row** comes longer than a screen, for each client to cut. A flush tail starts with the
   least gap it wants, since a client that knows no rows draws the spans one after the other.
 - **Counts, not positions.** A layout counts lines relative to its own, so a plugin can move
@@ -1397,8 +1410,6 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
 - **A client that writes to a row itself**, as the TUI does with a restore after a theme change
   or a copy of the row in a task tab, may not splice into those lines. It takes the folded body
   at the next patch.
-- **An older client** reads a splice as `Unknown` and keeps the body it had. No released build
-  speaks this protocol without it.
 
 ## 35. What a client sets on a session the host saves
 
@@ -1425,9 +1436,7 @@ waiting for the next prompt.
   another host with `Wake`, without a look at the key, as no released build lacks it. Of a session
   in its own process it still starts the woken runs by itself. A host that can name `Wake` and
   cannot start those runs must refuse the open as `background_wake`, or it would leave a client
-  waiting for runs that never start. An older host cannot name it: it
-  reads `Unknown`, falls back to `Blocking` and says nothing. So a client looks for the key in
-  `SessionApi::info` before it opens with `Wake`.
+  waiting for runs that never start.
 - **What is stored.** A title, a folder and the end of a forgotten task reach the file of any
   session, and so do the draft and the plan file (decision 36). As a session opens, `Draft` and
   `PlanFile` say what its file has.
@@ -1524,10 +1533,9 @@ waiting for the next prompt.
 - **Draft writers.** It is what the TUI stores: not which part of the text a plugin wrote, but
   what its writers were allowed. Any plugin text can turn a line into a command, so Enter weighs
   the whole draft. `agent` means that each writer could send a prompt. `unvouched` means that
-  one could not or that nobody knows, and is what the session file calls `unknown`, a name every
-  open enum reserves. A value this build cannot name reads as `unvouched`. Names and exact
-  grants stay in the client that saw the plugin write, since they may change before the draft
-  comes back.
+  one could not or that nobody knows, and is what the session file calls `unknown`. Names and
+  exact grants stay in the client that saw the plugin write, since they may change before the
+  draft comes back.
 - **The host cannot check** who wrote a draft, and takes the client's word as for any input.
   An older client ignores `writers` and shows the text as the user's. No released build speaks
   this protocol without it.
@@ -1814,7 +1822,7 @@ session is the wrong machine.
 - **Who may remove a rule or run `!`.** Any client, as with every command. A rule goes only if all
   its fields match one the host has, never by its place in the list, so a client with an old list
   removes nothing else. One that is gone is `invalid_value`, and so is one in the file of an
-  untrusted project. A layer or an effect the host cannot name is `Unsupported`.
+  untrusted project.
 - **What keeps others from running `!`.** It takes a subscription, and with it the user's own
   socket, ssh login or pipe (decisions 27 and 28). The host reads no `!` out of the text of a
   prompt, a draft or a command, so neither the model nor a plugin can have it run a line that way.
@@ -1855,8 +1863,7 @@ session is the wrong machine.
   ran ahead of the first message goes once that message does. A command that still runs stays
   until the next reset. The host ends all of them before `SessionEnded`.
 - **The end repeats no output.** `message` says what the output does not, like an exit code, a
-  time limit or a command that never started. `status` is an open enum inside the one last
-  update, so a client that cannot name it still knows that the command ended.
+  time limit or a command that never started.
 - **Quota** is the last answer and replaces the one before. `Loading` says which providers were
   asked. It is not the session's state and gets old, so a client asks each time it shows it. A read
   while another one runs joins it. The host asks the provider of the current model and those of the
@@ -1940,9 +1947,6 @@ session is the wrong machine.
   offered what the session's host told. The ack of `McpToggle` does not wait for the server, and
   the `Mcp` that follows names no sender. A session on its way out says nothing of the servers it
   shuts down.
-- **An older client** reads the new events as `Unknown`, folds nothing from them and hands them on
-  as they came. A server that is `needs_auth` it lists with a status it cannot name. It reads past
-  the new fields.
 
 ## 39. A stored session tells what its earlier turns did
 

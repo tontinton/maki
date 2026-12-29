@@ -30,11 +30,10 @@ use maki_agent::{
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
     ClientKind, Command, CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor,
-    DraftWriters, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk,
-    ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint,
-    RunCause, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
-    ShellId, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo,
-    ToolStatus, feature,
+    DraftWriters, DropReason, EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
+    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind,
+    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -59,7 +58,7 @@ use super::shell::Shells;
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript,
     agent_mode, chat_options, cut_at, ended, internal, looked_up, mint, not_subscribed,
-    parse_thinking, rejected, runnable_mode, session_ref, unknown, unsupported, with_plan_file,
+    parse_thinking, rejected, runnable_mode, session_ref, unsupported, with_plan_file,
 };
 use crate::asks::{AskRouter, RaisedQuestion, Waiter, file_context};
 use crate::clock::{epoch_ms, now_ms, until};
@@ -92,7 +91,6 @@ const PLAN_MODE_LEADS: &str = "in plan mode the plan file is the one the mode na
 const REASON_SEPARATOR: &str = "; ";
 const NO_CONFIG: &str = "the session announced no config";
 const NEVER_STARTED: &str = "the session ended before this work started";
-const UNRUNNABLE_WORK: &str = "this host cannot run the queued work";
 const UNRESOLVED_MODEL: &str = "the host did not resolve the model";
 const BTW_NOT_RUNNING: &str = "no side question of the session runs under this id";
 const BTW_CANCELLED: &str = "the side question was cancelled";
@@ -855,10 +853,7 @@ impl Driver {
             .and_then(|subagent| self.inboxes.get(&subagent.origin.parent_tool_call.0))
             .ok_or_else(not_running)?;
         let PromptInput { text, images } = input;
-        let images = images
-            .into_iter()
-            .filter_map(|image| ImageSource::try_from(image).ok())
-            .collect();
+        let images = images.into_iter().map(ImageSource::from).collect();
         let defaults = SessionDefaults {
             workflow: false,
             ..self.defaults
@@ -1354,12 +1349,8 @@ impl Driver {
                 command,
             } => (input, mode, workflow, command),
             QueuedWork::Compact { instructions } => return Ok(SessionInput::Compact(instructions)),
-            QueuedWork::Unknown(raw) => return Err(format!("{UNRUNNABLE_WORK}: {raw}")),
         };
-        let images: Vec<ImageSource> = images
-            .into_iter()
-            .filter_map(|image| ImageSource::try_from(image).ok())
-            .collect();
+        let images: Vec<ImageSource> = images.into_iter().map(ImageSource::from).collect();
         // A command's expansion already used the whole line, so only the
         // images follow it.
         let content = |attached| match attached {
@@ -1417,9 +1408,7 @@ impl Driver {
         match client.map(|client| &client.subscriber.client.kind) {
             Some(ClientKind::Tui) => InputSource::Tui,
             Some(ClientKind::Acp) => InputSource::Acp,
-            Some(ClientKind::Print | ClientKind::Sdk | ClientKind::Unknown(_)) | None => {
-                InputSource::Headless
-            }
+            Some(ClientKind::Print | ClientKind::Sdk) | None => InputSource::Headless,
         }
     }
 
@@ -1681,7 +1670,7 @@ impl Driver {
         if let Some(waits) = waiting.or_else(|| self.rules.resend(&key, sent)) {
             return waits.map(|()| None);
         }
-        if let Some(work) = Work::of(&command)? {
+        if let Some(work) = Work::of(&command) {
             self.rules.start(work, (key, sent), by);
             return Ok(None);
         }
@@ -1778,7 +1767,6 @@ impl Driver {
                 mcp.send(McpCommand::Toggle { server, enabled });
                 Ok(CommandAck::Accepted)
             }
-            Command::Unknown(raw) => Err(unknown(None, &raw)),
         }
     }
 
@@ -1806,16 +1794,6 @@ impl Driver {
     /// What a prompt queues as: a leading `/compact` is a compaction, and
     /// any other prompt keeps the session's mode and workflow of now.
     fn prompt_work(&self, input: PromptInput) -> Result<QueuedWork, ApiError> {
-        if let Some(raw) = input
-            .images
-            .iter()
-            .find_map(|image| match &image.media_type {
-                ImageMediaType::Unknown(raw) => Some(raw),
-                _ => None,
-            })
-        {
-            return Err(unknown(None, raw));
-        }
         let queued = self
             .commands
             .queued(&input.text)
@@ -1986,7 +1964,6 @@ impl Driver {
                     .publish(None, Some(by.clone()), SessionEvent::Btw { id, update });
             }
             CancelTarget::Shell { id } => return self.shells.cancel(&id, by),
-            CancelTarget::Unknown(raw) => return Err(unknown(Some(feature::CANCEL), &raw)),
         }
         Ok(CommandAck::Accepted)
     }
@@ -2221,7 +2198,6 @@ impl Driver {
                 runtime.cap_context(tokens);
                 config.context_window = tokens;
             }
-            ConfigChange::Unknown(raw) => return Err(unknown(Some(feature::CONFIG), &raw)),
         }
         runtime.set_chat_opts(chat_options(&defaults));
         self.defaults = defaults;

@@ -145,7 +145,7 @@ impl MessageQueue {
         }
         let input = match &queued.work {
             QueuedWork::Prompt { input, .. } => Some(input),
-            QueuedWork::Compact { .. } | QueuedWork::Unknown(_) => None,
+            QueuedWork::Compact { .. } => None,
         };
         self.taken(&queued.id, input);
     }
@@ -161,7 +161,7 @@ impl MessageQueue {
                 .images
                 .iter()
                 .cloned()
-                .filter_map(|image| ImageSource::try_from(image).ok())
+                .map(ImageSource::from)
                 .collect(),
         });
         self.in_flight.push(InFlight {

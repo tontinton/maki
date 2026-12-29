@@ -1,16 +1,15 @@
 //! The contract between a session host and its frontends. It is plain data
-//! that can cross a wire, so no channel, closure or pointer, and every enum
-//! has an `Unknown` an older peer can carry (decision 2). An immutable `Arc`
-//! around our own data is allowed: it saves copies in the process and does
-//! not show on the wire (decision 18). `Message` is the one exception: it is
-//! provider data already on disk, and it follows its own
+//! that can cross a wire, so no channel, closure or pointer. Both sides speak
+//! the same schema, so what one of them cannot read is an error (decision 2).
+//! An immutable `Arc` around our own data is allowed: it saves copies in the
+//! process and does not show on the wire (decision 18). `Message` is the one
+//! exception: it is provider data already on disk, and it follows its own
 //! `LOG_FORMAT_VERSION` rule.
 
 mod ask;
 mod command;
 mod event;
 mod ids;
-mod open_enum;
 mod session;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -60,16 +59,15 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use maki_providers::{ContentBlock, ImageSource, Message};
+    use maki_providers::{ContentBlock, Message};
     use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
-    use strum::VariantNames;
     use test_case::test_case;
 
     use super::*;
-    use crate::open_enum::{TAG, UNKNOWN, tag};
 
+    const TAG: &str = "type";
     const FUTURE_TAG: &str = "_sh.maki/from_a_newer_host";
     const FUTURE_FIELD: &str = "from_a_newer_host";
     /// Where [`committed_image`] holds its image.
@@ -105,7 +103,6 @@ mod tests {
     const URL: &str = "https://mcp.example.com";
     const HEADER: &str = "Authorization";
     const LOGIN_PROVIDER: &str = "openai";
-    const ONE_UNKNOWN: &str = "every open enum has exactly one `unknown` variant";
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     const SOURCE_EXTENSION: &str = "rs";
     const ATTRIBUTE: &str = "#[";
@@ -120,11 +117,10 @@ mod tests {
     const SERDE_IMPLS: [&str; 2] = ["Serialize for ", "Deserialize<'de> for "];
     const OPTIONAL_FIELD_MARKERS: [&str; 2] = ["Option<", "serde(default"];
 
-    trait Examples: Serialize + DeserializeOwned + PartialEq + Debug + VariantNames {
-        /// Each variant in declaration order, `Unknown` left out. One with
-        /// serde defaults may follow its full example with a minimal one.
+    trait Examples: Serialize + DeserializeOwned + PartialEq + Debug {
+        /// Each variant in declaration order. One with serde defaults may
+        /// follow its full example with a minimal one.
         fn examples() -> Vec<Self>;
-        fn unknown(raw: Value) -> Self;
     }
 
     /// One entry per wire type feeds both its round-trip test and the schema
@@ -141,10 +137,6 @@ mod tests {
             $(impl Examples for $enum_ty {
                 fn examples() -> Vec<Self> {
                     vec![$($example),+]
-                }
-
-                fn unknown(raw: Value) -> Self {
-                    Self::Unknown(raw)
                 }
             })+
 
@@ -212,7 +204,7 @@ mod tests {
                 content: vec![
                     ContentBlock::tool_result(CALL, TEXT, false),
                     ContentBlock::Image {
-                        source: image().try_into().unwrap(),
+                        source: image().into(),
                         tool_use_id: Some(CALL.into()),
                     },
                 ],
@@ -758,7 +750,7 @@ mod tests {
                     env: vec![name_value(KEY)],
                 },
                 http_server(),
-                McpServerConfig::Sse { name: PLUGIN.into(), url: URL.into(), headers: Vec::new() },
+                McpServerConfig::Unspoken { name: PLUGIN.into(), transport: TEXT.into() },
             ],
             ClientKind as "client_kind" => [ClientKind::Tui, ClientKind::Acp, ClientKind::Print, ClientKind::Sdk],
             CommandAck as "command_ack" => [CommandAck::Accepted, CommandAck::Queued { item: item() }],
@@ -1000,7 +992,12 @@ mod tests {
                 DoneReason::Compact,
                 DoneReason::Dropped,
             ],
-            StopReason as "stop_reason" => [StopReason::EndTurn, StopReason::ToolUse, StopReason::MaxTokens],
+            StopReason as "stop_reason" => [
+                StopReason::EndTurn,
+                StopReason::ToolUse,
+                StopReason::MaxTokens,
+                StopReason::Refusal,
+            ],
             DropReason as "drop_reason" => [
                 DropReason::Cancelled,
                 DropReason::Removed,
@@ -1304,29 +1301,26 @@ mod tests {
         T::examples().iter().map(round_trip).collect()
     }
 
+    fn tag(raw: &Value) -> &str {
+        raw.as_str().or_else(|| raw[TAG].as_str()).unwrap()
+    }
+
+    /// A tag nobody knows is an error, and serde names all it does know. So a
+    /// variant without an example shows, which the hash of the wire would miss.
     fn wire_round_trip<T: Examples>() {
         let encoded = encoded::<T>();
-        let mut tags: Vec<Option<&str>> = encoded.iter().map(tag).collect();
+        let mut tags: Vec<&str> = encoded.iter().map(tag).collect();
         tags.dedup();
-        let known: Vec<Option<&str>> = T::VARIANTS
-            .iter()
-            .copied()
-            .filter(|name| *name != UNKNOWN)
-            .map(Some)
-            .collect();
-        assert_eq!(known.len() + 1, T::VARIANTS.len(), "{ONE_UNKNOWN}");
-        assert_eq!(tags, known);
+        let raw = match encoded[0].is_string() {
+            true => json!(FUTURE_TAG),
+            false => json!({ TAG: FUTURE_TAG }),
+        };
 
-        for unknown_tag in [FUTURE_TAG, UNKNOWN] {
-            let raw = if encoded[0].is_string() {
-                json!(unknown_tag)
-            } else {
-                json!({ TAG: unknown_tag, "field": TEXT })
-            };
-            let decoded: T = serde_json::from_value(raw.clone()).unwrap();
-            assert_eq!(decoded, T::unknown(raw.clone()));
-            assert_eq!(serde_json::to_value(&decoded).unwrap(), raw);
-        }
+        let refused = serde_json::from_value::<T>(raw).unwrap_err().to_string();
+
+        let mut quoted = refused.split('`').skip(1).step_by(2);
+        assert_eq!(quoted.next(), Some(FUTURE_TAG), "{refused}");
+        assert_eq!(quoted.collect::<Vec<_>>(), tags, "{refused}");
     }
 
     /// The serde types the crate's source declares, each with the examples it
@@ -1462,20 +1456,6 @@ mod tests {
     fn known_tag_with_bad_body_is_an_error() {
         let raw = json!({ TAG: PROMPT_TAG, "input": TEXT });
         assert!(serde_json::from_value::<Command>(raw).is_err());
-    }
-
-    #[test]
-    fn image_of_unknown_type_is_unsupported() {
-        let image = Image {
-            media_type: ImageMediaType::Unknown(json!(FUTURE_TAG)),
-            data: IMAGE_DATA.into(),
-        };
-        assert_eq!(
-            ImageSource::try_from(image).err(),
-            Some(ApiError::Unsupported {
-                feature: FUTURE_TAG.into()
-            })
-        );
     }
 
     /// A person learns which side lacks the feature. A host that never said

@@ -11,7 +11,7 @@ use crate::{
     ApiError, Command, CommandAck, CommandKey, EndReason, HostInfo, ListFilter, LogEpoch,
     OpenSession, QueueItemId, RejectCode, ResumePoint, Seq, Sequenced, SessionApi, SessionEvent,
     SessionId, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
-    SubscriptionId, feature,
+    SubscriptionId,
 };
 
 const SUBSCRIPTION_PREFIX: &str = "fake-";
@@ -172,11 +172,6 @@ impl SessionApi for FakeHost {
             OpenSession::Resume { id, .. } | OpenSession::Fork { source: id, .. } => {
                 self.known(&id)?
             }
-            OpenSession::Unknown(raw) => {
-                return Err(ApiError::Unsupported {
-                    feature: feature::unknown(None, &raw),
-                });
-            }
         }
         Ok(self.info.clone())
     }
@@ -217,11 +212,6 @@ impl SessionApi for FakeHost {
                 CommandAck::Queued {
                     item: QueueItemId(key.0.clone()),
                 }
-            }
-            Command::Unknown(raw) => {
-                return Err(ApiError::Unsupported {
-                    feature: feature::unknown(None, raw),
-                });
             }
             _ => CommandAck::Accepted,
         };

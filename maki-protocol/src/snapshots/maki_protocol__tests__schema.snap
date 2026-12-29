@@ -705,10 +705,9 @@ expression: catalog()
       "url": "https://mcp.example.com"
     },
     {
-      "headers": [],
       "name": "notify",
-      "type": "sse",
-      "url": "https://mcp.example.com"
+      "transport": "hello",
+      "type": "unspoken"
     }
   ],
   "McpStatus": [
@@ -1970,7 +1969,8 @@ expression: catalog()
   "StopReason": [
     "end_turn",
     "tool_use",
-    "max_tokens"
+    "max_tokens",
+    "refusal"
   ],
   "StyledLine": [
     {

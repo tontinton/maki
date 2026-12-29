@@ -456,7 +456,7 @@ impl ClaudeStream {
             items: match cause {
                 RunCause::Prompt { items } => items.clone(),
                 RunCause::Compact { item } => vec![item.clone()],
-                RunCause::Wake | RunCause::Unknown(_) => Vec::new(),
+                RunCause::Wake => Vec::new(),
             },
             plugin_compaction: matches!(cause, RunCause::Compact { item } if !self.is_owed(item)),
             ..Run::default()
@@ -496,7 +496,6 @@ impl ClaudeStream {
                 0,
                 None,
             ),
-            RunOutcome::Unknown(_) => (RESULT_ERROR_DURING_EXECUTION, answer, 0, None),
         };
         self.settle(RunResult {
             subtype,
@@ -563,7 +562,6 @@ impl ClaudeStream {
         let events = match kind {
             ChunkKind::Text => synth.text_delta(model, delta),
             ChunkKind::Thinking | ChunkKind::Progress => synth.thinking_delta(model, delta),
-            ChunkKind::Unknown(_) => return,
         };
         self.partial_events(origin, events);
     }
@@ -736,10 +734,7 @@ fn done_subtype(reason: &DoneReason) -> &'static str {
         DoneReason::Cancelled | DoneReason::Dropped => RESULT_ERROR_DURING_EXECUTION,
         DoneReason::MaxBudget => RESULT_ERROR_MAX_BUDGET_USD,
         DoneReason::MaxTurns => RESULT_ERROR_MAX_TURNS,
-        DoneReason::EndTurn
-        | DoneReason::MaxTokens
-        | DoneReason::Compact
-        | DoneReason::Unknown(_) => RESULT_SUCCESS,
+        DoneReason::EndTurn | DoneReason::MaxTokens | DoneReason::Compact => RESULT_SUCCESS,
     }
 }
 

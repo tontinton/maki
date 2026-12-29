@@ -246,7 +246,7 @@ fn verdict(end: &SubagentEnd) -> (TaskStatus, String) {
     let status = match end.status {
         SubagentStatus::Done => TaskStatus::Completed,
         SubagentStatus::Error => TaskStatus::Failed,
-        SubagentStatus::Cancelled | SubagentStatus::Unknown(_) => TaskStatus::Stopped,
+        SubagentStatus::Cancelled => TaskStatus::Stopped,
     };
     (status, end.summary.clone().unwrap_or_default())
 }

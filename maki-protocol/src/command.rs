@@ -3,22 +3,16 @@ use std::path::PathBuf;
 
 use maki_providers::{ImageMediaType as ProviderImageMediaType, ImageSource};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use strum::VariantNames;
 
 use crate::ask::AskAnswer;
 use crate::event::PermissionRule;
 use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ShellId, ToolCallId};
-use crate::open_enum::open_enum;
-use crate::session::{ApiError, feature};
 
 /// An intent. The host answers with events, never by mutating client state.
 /// The events a command causes carry its sender in `Sequenced::by`. A host
-/// that does not know a variant, or cannot do it by its nature, answers
-/// `ApiError::Unsupported`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+/// that cannot do one by its nature answers `ApiError::Unsupported`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     /// Queued under the command's key. The item keeps the session's mode
     /// and workflow from when it was queued. Text led by one of the
@@ -80,7 +74,7 @@ pub enum Command {
     /// absolute, or names no folder, is `RejectCode::InvalidValue`. The project
     /// config, plugins and trust stay those the session opened with. So does the
     /// root of its permissions, and a write to the new folder still asks. A host
-    /// that runs one process per folder refuses it as [`feature::SET_CWD`].
+    /// that runs one process per folder refuses it as `feature::SET_CWD`.
     ///
     /// Tools run in the cwd of the host's process, which the host leaves alone.
     /// The TUI shares that process, so it changes the cwd itself, for all its
@@ -183,16 +177,13 @@ pub enum Command {
         server: String,
         enabled: bool,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// What the plugins that wrote part of a draft were allowed to do. Their names
 /// and exact grants do not outlive the client that saw them write, so this says
 /// only what still holds. Enter weighs it before it runs or sends the draft.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DraftWriters {
     /// Each of them could send a prompt. Enter may send the text or run a
     /// command that starts turns, and never a shell line.
@@ -200,9 +191,6 @@ pub enum DraftWriters {
     /// At least one could not, or nobody knows. Enter does nothing with the
     /// text until the user typed it anew.
     Unvouched,
-    /// Read as `Unvouched`.
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -229,44 +217,30 @@ impl From<&ImageSource> for Image {
     }
 }
 
-impl TryFrom<Image> for ImageSource {
-    type Error = ApiError;
-
-    fn try_from(image: Image) -> Result<Self, ApiError> {
+impl From<Image> for ImageSource {
+    fn from(image: Image) -> Self {
         let media_type = match image.media_type {
             ImageMediaType::Png => ProviderImageMediaType::Png,
             ImageMediaType::Jpeg => ProviderImageMediaType::Jpeg,
             ImageMediaType::Gif => ProviderImageMediaType::Gif,
             ImageMediaType::Webp => ProviderImageMediaType::Webp,
-            ImageMediaType::Unknown(raw) => {
-                return Err(ApiError::Unsupported {
-                    feature: feature::unknown(None, &raw),
-                });
-            }
         };
-        Ok(ImageSource::new(media_type, image.data.into()))
+        Self::new(media_type, image.data.into())
     }
 }
 
 /// Spelled as MIME types, like `Message` images and ACP.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ImageMediaType {
     #[serde(rename = "image/png")]
-    #[strum(serialize = "image/png")]
     Png,
     #[serde(rename = "image/jpeg")]
-    #[strum(serialize = "image/jpeg")]
     Jpeg,
     #[serde(rename = "image/gif")]
-    #[strum(serialize = "image/gif")]
     Gif,
     #[serde(rename = "image/webp")]
-    #[strum(serialize = "image/webp")]
     Webp,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 impl From<ProviderImageMediaType> for ImageMediaType {
@@ -289,21 +263,17 @@ pub struct Cursor {
     pub side: CursorSide,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CursorSide {
     /// The history before the message, like rewinding to retype a prompt.
     Before,
     /// The history up to and including the message.
     After,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CancelTarget {
     /// Names the run, so a cancel sent before a newer run started misses it.
     Run {
@@ -338,13 +308,10 @@ pub enum CancelTarget {
     /// The run in flight, and every queued item as `DropReason::Cancelled`. No
     /// run holds a side question or a command line, so those go on.
     All,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConfigChange {
     /// `provider/model`. One the host's model policy does not allow, or that
     /// no provider serves, is rejected with `RejectCode::UnknownModel`.
@@ -374,13 +341,10 @@ pub enum ConfigChange {
     ContextWindow {
         tokens: Option<u32>,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Mode {
     Build,
     /// `path` is the plan file, on the host. A client asks for plan mode
@@ -392,16 +356,4 @@ pub enum Mode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<PathBuf>,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
-
-open_enum!(
-    Command,
-    DraftWriters,
-    ImageMediaType,
-    CursorSide,
-    CancelTarget,
-    ConfigChange,
-    Mode
-);

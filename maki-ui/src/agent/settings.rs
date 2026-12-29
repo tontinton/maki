@@ -272,7 +272,6 @@ fn shows(config: &SessionConfig, change: &ConfigChange) -> bool {
         ConfigChange::Yolo { on } => config.yolo == *on,
         ConfigChange::Workflow { on } => config.workflow == *on,
         ConfigChange::ContextWindow { tokens } => config.context_window == *tokens,
-        ConfigChange::Unknown(_) => true,
     }
 }
 
@@ -285,7 +284,6 @@ fn apply(config: &mut SessionConfig, change: &ConfigChange) {
         ConfigChange::Yolo { on } => config.yolo = *on,
         ConfigChange::Workflow { on } => config.workflow = *on,
         ConfigChange::ContextWindow { tokens } => config.context_window = *tokens,
-        ConfigChange::Unknown(_) => {}
     }
 }
 

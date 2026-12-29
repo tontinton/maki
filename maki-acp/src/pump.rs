@@ -215,7 +215,6 @@ impl Pump {
             SessionEvent::MessageChunk { kind, delta, .. } => match kind {
                 ChunkKind::Text | ChunkKind::Progress => Some(translate::text_delta(&delta)),
                 ChunkKind::Thinking => Some(translate::thinking_delta(&delta)),
-                ChunkKind::Unknown(_) => None,
             },
             SessionEvent::ToolCall { call } => {
                 translate::tool_call(&call, before, cwd, home.as_deref())
@@ -469,7 +468,7 @@ pub(crate) fn rpc_error(error: AcpError) -> RpcError {
 fn prompt_error(failure: &Failure) -> RpcError {
     let error = match failure.kind {
         FailureKind::Auth => AcpError::auth_required(),
-        FailureKind::Other | FailureKind::Unknown(_) => {
+        FailureKind::Other => {
             let mut error = AcpError::internal_error();
             error.message.clone_from(&failure.message);
             error
@@ -482,7 +481,6 @@ fn prompt_answer(outcome: &RunOutcome) -> Result<Value, RpcError> {
     let reason = match outcome {
         RunOutcome::Done { reason, .. } => translate::stop_reason(reason),
         RunOutcome::Error(failure) => return Err(prompt_error(failure)),
-        RunOutcome::Unknown(_) => StopReason::EndTurn,
     };
     encode(PromptResponse::new(reason))
 }
@@ -492,7 +490,7 @@ fn runs_item(cause: &RunCause, item: &QueueItemId) -> bool {
     match cause {
         RunCause::Prompt { items } => items.contains(item),
         RunCause::Compact { item: compacted } => compacted == item,
-        RunCause::Wake | RunCause::Unknown(_) => false,
+        RunCause::Wake => false,
     }
 }
 

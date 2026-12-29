@@ -21,7 +21,7 @@ impl App {
             return false;
         };
         let event = match update {
-            BtwUpdate::Asked { .. } | BtwUpdate::Unknown(_) => return true,
+            BtwUpdate::Asked { .. } => return true,
             BtwUpdate::Chunk {
                 kind: ChunkKind::Thinking,
                 delta,

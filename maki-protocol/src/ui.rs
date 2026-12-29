@@ -4,25 +4,20 @@
 use std::ops::Not;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use strum::VariantNames;
-
-use crate::open_enum::open_enum;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
-    /// What the client lays out from here for its own screen. Without it, or
-    /// for one the client cannot name, the line is drawn as it is.
+    /// What the client lays out from here for its own screen. Without it the
+    /// line is drawn as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LineLayout>,
 }
 
 /// The part of a body that needs a width, which only the client that draws it
 /// has. It counts lines, so it holds wherever a plugin moves them.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum LineLayout {
     /// This line and those below it, `lines` in all, are the source of one
     /// markdown document. The last span of each is source. What stands before
@@ -59,8 +54,6 @@ pub enum LineLayout {
         #[serde(default, skip_serializing_if = "Not::not")]
         flush: bool,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -73,9 +66,8 @@ pub struct StyledSpan {
     pub style: SpanStyle,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum SpanStyle {
     Default,
     /// A theme style, like `keyword`.
@@ -92,27 +84,14 @@ pub enum SpanStyle {
         strikethrough: bool,
         reversed: bool,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// `Ansi` and `Terminal` stay symbolic up to the client's renderer, so the
 /// user's palette decides what they look like.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum SpanColor {
-    Rgb {
-        r: u8,
-        g: u8,
-        b: u8,
-    },
-    Ansi {
-        index: u8,
-    },
+    Rgb { r: u8, g: u8, b: u8 },
+    Ansi { index: u8 },
     Terminal,
-    #[serde(skip)]
-    Unknown(Value),
 }
-
-open_enum!(LineLayout, SpanStyle, SpanColor);

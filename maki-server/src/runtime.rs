@@ -34,7 +34,6 @@ use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::warn;
 
 use crate::lua::{LuaHost, LuaSession, PluginFeed};
 
@@ -616,10 +615,6 @@ fn agent_background(mode: &BackgroundMode) -> AgentBackground {
         BackgroundMode::Wake => AgentBackground::Hosted,
         BackgroundMode::KeepAlive { wait_ms } => {
             AgentBackground::KeepAlive(Duration::from_millis(*wait_ms))
-        }
-        BackgroundMode::Unknown(mode) => {
-            warn!(%mode, "unknown background mode, every call blocks its turn");
-            AgentBackground::Blocking
         }
     }
 }

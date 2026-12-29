@@ -5,15 +5,12 @@ use async_trait::async_trait;
 use futures::Stream;
 use maki_providers::TokenUsage as ProviderTokenUsage;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use strum::VariantNames;
 use thiserror::Error;
 
 use crate::ask::AskKinds;
 use crate::command::{Command, Cursor, Mode};
 use crate::event::Sequenced;
 use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, SubscriptionId};
-use crate::open_enum::open_enum;
 
 pub const NOT_SUPPORTED_BY_HOST: &str = "is not supported by host";
 const FILES: &str = "files";
@@ -76,9 +73,8 @@ pub trait SessionApi: Send + Sync {
 /// attaches later never changes the tool set (decision 6). The same goes for
 /// `config` and `mcp_servers`: a `Resume` of a session live in this host
 /// returns it as it runs and ignores the rest of the request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum OpenSession {
     New {
         /// Proposed by the client, like `--session-id`. One a session
@@ -133,8 +129,6 @@ pub enum OpenSession {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mcp_servers: Vec<McpServerConfig>,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// What a session starts with, as `ConfigChange` would set it. Each `None`
@@ -160,9 +154,8 @@ pub struct StartConfig {
 
 /// An MCP server the client brings to one session, as ACP `session/new`
 /// carries it. It runs beside the project's own servers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpServerConfig {
     Stdio {
         name: String,
@@ -175,13 +168,9 @@ pub enum McpServerConfig {
         url: String,
         headers: Vec<NameValue>,
     },
-    Sse {
-        name: String,
-        url: String,
-        headers: Vec<NameValue>,
-    },
-    #[serde(skip)]
-    Unknown(Value),
+    /// Of a transport maki does not speak, like `sse`. The host refuses the
+    /// open and names it.
+    Unspoken { name: String, transport: String },
 }
 
 /// An environment variable or a header. A list of them keeps order and
@@ -248,15 +237,9 @@ pub struct HostInfo {
     pub version: String,
 }
 
-/// What `ApiError::Unsupported` names (decision 22). A command's key is its
-/// wire `type`. A variant of one of its fields joins the command's key with
-/// its own: `cancel_tool`, `config_thinking`.
+/// What `ApiError::Unsupported` names (decision 22): the wire `type` of the
+/// command.
 pub mod feature {
-    use serde_json::Value;
-
-    const TYPE_TAG: &str = "type";
-    const JOINER: &str = "_";
-
     /// Only calls of plugins move, so a host without plugins has none.
     pub const BACKGROUND: &str = "background";
     /// Like [`BACKGROUND`].
@@ -266,26 +249,6 @@ pub mod feature {
     /// A session without MCP servers has none to switch.
     pub const MCP_TOGGLE: &str = "mcp_toggle";
     pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
-    pub const REMOVE_PERMISSION_RULE: &str = "remove_permission_rule";
-    pub const CANCEL: &str = "cancel";
-    pub const CONFIG: &str = "config";
-    pub const CONFIG_MODE: &str = "config_mode";
-    pub const ANSWER: &str = "answer";
-
-    /// The key of a variant this build cannot name, from its wire form: its
-    /// `type` tag, or the string of a unit enum. `parent` is the key of the
-    /// command it is a field of.
-    pub fn unknown(parent: Option<&str>, raw: &Value) -> String {
-        let name = raw
-            .get(TYPE_TAG)
-            .and_then(Value::as_str)
-            .or_else(|| raw.as_str())
-            .unwrap_or_default();
-        match parent {
-            Some(parent) => [parent, name].join(JOINER),
-            None => name.to_owned(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -326,30 +289,24 @@ pub struct FoundFiles {
 }
 
 /// A summary of what the stream says, for a session nobody is subscribed to.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LiveState {
     Idle,
     /// A run is open or on its way, or a command line of the user runs.
     Running,
     /// A run waits on an ask.
     RequiresAction,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CommandAck {
     Accepted,
     /// `item` is the command's key.
     Queued {
         item: QueueItemId,
     },
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -382,9 +339,8 @@ impl From<ProviderTokenUsage> for TokenUsage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiError {
     #[error("no session {session}")]
     NotFound { session: SessionId },
@@ -401,14 +357,12 @@ pub enum ApiError {
     #[error("connection to the host failed: {message}")]
     Transport { message: String },
     /// The peer is no host this build can work with, like one of another
-    /// wire. Unlike `Transport`, no resend changes it.
+    /// wire, or one of the two said what the other cannot read. Unlike
+    /// `Transport`, no resend changes it.
     #[error("incompatible host: {message}")]
     Incompatible { message: String },
     #[error("host error: {message}")]
     Internal { message: String },
-    #[error("host error: {0}")]
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 impl ApiError {
@@ -425,9 +379,8 @@ impl ApiError {
 }
 
 /// Why the host refused a well-formed command. `message` says it for people.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RejectCode {
     /// The ask was resolved first, like by another subscriber's answer.
     AlreadyResolved,
@@ -464,8 +417,6 @@ pub enum RejectCode {
     /// `Command::TaskForget` named a task, or a part of one, that is not
     /// finished.
     StillRunning,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -486,9 +437,8 @@ pub struct ClientInfo {
 
 /// The maki frontend a client speaks through. Plugins read where a prompt
 /// came from by it, since `ClientInfo::name` names the client behind it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ClientKind {
     Tui,
     Acp,
@@ -496,8 +446,6 @@ pub enum ClientKind {
     Print,
     /// The Claude Agent SDK's stream-json.
     Sdk,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -508,9 +456,8 @@ pub struct Policy {
 }
 
 /// What a session does with tool calls that move off their turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum BackgroundMode {
     /// Nothing can move, every call blocks its turn.
     Blocking,
@@ -523,35 +470,18 @@ pub enum BackgroundMode {
     /// session is idle (`RunCause::Wake`), while input may still come.
     /// `Command::HoldWakes` puts that off.
     Wake,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QuestionMode {
     /// The `question` tool is not offered.
     Excluded,
     /// The `question` tool raises `Ask::Question`.
     Ask,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 /// Tool keys, spelled as in config, left out of the frame's tool set.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ExcludedTools(pub Vec<String>);
-
-open_enum!(
-    OpenSession,
-    McpServerConfig,
-    ClientKind,
-    LiveState,
-    CommandAck,
-    ApiError,
-    RejectCode,
-    BackgroundMode,
-    QuestionMode
-);
