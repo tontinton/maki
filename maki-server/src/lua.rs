@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use maki_agent::headless::PromptSlots;
 use maki_agent::prompt::ResolvedPrompts;
-use maki_agent::{AgentMode, Envelope, RunOrigin, SessionEndReason};
+use maki_agent::{AgentMode, Envelope, EventSender, RunOrigin, SessionEndReason};
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
-use maki_lua::{EventHandle, MoveOutcome};
+use maki_lua::{EventHandle, MoveOutcome, RestoreItem};
 use maki_protocol::{Ask, AskId, SessionId, ToolCallId};
 use maki_providers::provider::BoxFuture;
 use maki_storage::id::{MakiId, SessionRef};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
 const ASK_PERMISSION: &str = "permission";
@@ -106,6 +107,18 @@ impl LuaHost {
             plugin,
         };
         self.handle.fire(Some(session), stopped);
+    }
+
+    /// Has the plugin of a call that the host ran itself draw its row, as it does for a
+    /// call of a stored session. Returns once `events` has all of it, and at once when no
+    /// plugin has such a tool.
+    pub(crate) async fn draw(&self, call: RestoreItem, events: &EventSender) {
+        let (reply, mut drawn) = unbounded_channel();
+        let reply = EventSender::new(reply, events.run_id());
+        self.handle.request_restore(call, reply);
+        while let Some(envelope) = drawn.recv().await {
+            let _ = events.send_envelope(envelope);
+        }
     }
 
     /// An install is a queued request, so this never waits on the Lua thread.

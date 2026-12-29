@@ -74,6 +74,16 @@ pub(super) fn subsidised(turn: &SessionTotals) -> Option<f64> {
     turn.list_cost.filter(|_| turn.list_cost != turn.cost)
 }
 
+/// What the main chat spent of the session's `total`, given what each subagent did. Another
+/// host counts what they spent last only with the session's next turn.
+pub(super) fn own_cost(
+    total: Option<f64>,
+    theirs: impl Iterator<Item = Option<f64>>,
+) -> Option<f64> {
+    let theirs: f64 = theirs.flatten().sum();
+    total.map(|total| (total - theirs).max(0.0))
+}
+
 /// The subagent that `call` of the thread `child` opened. Only a call of the
 /// session opens one.
 fn subagent_of<'a>(
@@ -316,7 +326,10 @@ impl App {
             } => {
                 self.show_spend();
                 self.bill_chat(MAIN_CHAT, &turn);
-                if !cut {
+                // One that spent nothing is the host's word on what a rewind left, and the
+                // tab left its run for that rewind.
+                let is_left = context_size.is_some() && turn == SessionTotals::default();
+                if !cut || is_left {
                     self.measure_turn(MAIN_CHAT, &turn, context_size);
                 }
             }
@@ -823,9 +836,8 @@ impl App {
         self.resync_moved_calls(None, &before);
         // The total counts the subagents too, whose chats show their own.
         let children = self.view.children.values();
-        let theirs: f64 = children.filter_map(|child| child.totals.cost).sum();
-        // Another host counts what they spent last only with the session's next turn.
-        self.chats[MAIN_CHAT].cost = self.state.cost.map(|total| (total - theirs).max(0.0));
+        self.chats[MAIN_CHAT].cost =
+            own_cost(self.state.cost, children.map(|child| child.totals.cost));
         let calls: Vec<ToolCall> = self
             .view
             .root

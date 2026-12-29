@@ -8,7 +8,10 @@ use crate::repaint::expect::QUIET;
 use crate::selection::{DocPos, Selection, SelectionZone};
 use crate::theme::Theme;
 use crate::wrap;
-use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
+use maki_agent::tools::test_support::{MOCK_HEADER, mock_tool};
+use maki_agent::tools::{
+    BASH_TOOL_NAME, GREP_TOOL_NAME, ToolAudience, ToolSource, WRITE_TOOL_NAME,
+};
 use maki_agent::{
     AgentEvent, GrepFileEntry, GrepMatchGroup, LineLayout, SnapshotLine, SnapshotSpan, SpanStyle,
     TextOutput, ToolInput, ToolOutput, reveal_style,
@@ -2181,6 +2184,46 @@ fn loaded_restores_wait_until_their_call_nears_the_viewport() {
         sent.len(),
         "a call is restored once"
     );
+}
+
+/// The registry answers with the tool's bare name until its plugin did.
+#[tokio::test]
+async fn a_loaded_diff_gets_its_header_from_its_plugin() {
+    const DIFFS: &str = "diffs";
+    let source = ToolSource {
+        plugin: Arc::from(DIFFS),
+    };
+    let tool = mock_tool(DIFFS, ToolAudience::all());
+    ToolRegistry::global().register(tool, source).unwrap();
+    let row = DisplayMessage {
+        tool_raw_input: Some(Arc::new(serde_json::json!({}))),
+        tool_output: Some(Arc::new(ToolOutput::Diff {
+            path: "main.rs".into(),
+            before: "old\n".into(),
+            after: "new\n".into(),
+            summary: String::new(),
+        })),
+        ..DisplayMessage::new(
+            DisplayRole::Tool(Box::new(ToolRole {
+                id: "t1".into(),
+                status: ToolStatus::Success,
+                name: DIFFS.into(),
+            })),
+            DIFFS.into(),
+        )
+    };
+    let (tx, mut replies) = unbounded_channel();
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    panel.load_messages(vec![row]);
+
+    panel.request_restores();
+
+    let reply = replies.recv().await.unwrap().event;
+    let AgentEvent::ToolHeaderSnapshot { id, snapshot, .. } = reply else {
+        panic!("Rust draws the body, so the header alone is asked for");
+    };
+    assert_eq!((id.as_str(), &*snapshot.text()), ("t1", MOCK_HEADER));
 }
 
 const RAW_INPUT_SET_MSG: &str = "tool_raw_input must be set from event payload";

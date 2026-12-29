@@ -756,7 +756,7 @@ pub(crate) fn follow_host(
         }
         HostUpdate::Rewound { context_size } => {
             notifications.restart(app);
-            return app.rewound(context_size);
+            return app.rewound(context_size.unwrap_or(app.state.context_size));
         }
         HostUpdate::RewindTaken(key) => app.settle_rewind(Some(&key)),
         HostUpdate::RewindSkipped { message } => app.rewind_skipped(message),

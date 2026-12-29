@@ -23,7 +23,9 @@ use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
 use crate::tools::hook::{
     Authority, ChainCut, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict, bounded,
 };
-use crate::tools::registry::{BoxFuture, InstalledHook, RegisteredTool, Tool, ToolInvocation};
+use crate::tools::registry::{
+    BoxFuture, HeaderResult, InstalledHook, RegisteredTool, Tool, ToolInvocation,
+};
 use crate::tools::{
     CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, PermissionScopes,
     ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
@@ -1063,21 +1065,22 @@ fn emit_raw_start(
     origin: CallOrigin,
     id: &str,
     tool: &Arc<str>,
-    summary: String,
+    header: HeaderResult,
     input: &Value,
 ) {
     if !origin.is_model() {
         return;
     }
+    let (summary, render_header, compact_header) = header.into_parts();
     let start = ToolStartEvent {
         id: id.to_owned(),
         tool: Arc::clone(tool),
         summary,
-        render_header: None,
+        render_header,
         annotation: None,
         input: None,
         raw_input: Some(input.clone()),
-        compact_header: None,
+        compact_header,
     };
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }
@@ -1093,7 +1096,8 @@ fn run_tool_search(
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(TOOL_SEARCH_TOOL_NAME);
     let view = RoutedView::tool_search(input);
-    emit_raw_start(ctx, origin, &id, &tool_id, view.summary.clone(), input);
+    let header = HeaderResult::plain(view.summary.clone());
+    emit_raw_start(ctx, origin, &id, &tool_id, header, input);
     let deferral = ToolDeferral::for_model(&ctx.model);
     let (output, is_error) = match mcp.search_tools(search_query(input), origin, deferral) {
         Ok(found) => (found, false),
@@ -1167,7 +1171,13 @@ async fn run_local_tool(
     origin: CallOrigin,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(name);
-    emit_raw_start(ctx, origin, &id, &tool_id, name.to_owned(), input);
+    // One that stands in for a plugin's tool reads as that one does.
+    let shadowed = ctx.registry.start_header(name, input);
+    let header = match shadowed.filter(|_| origin.is_model()) {
+        Some(header) => header.await,
+        None => HeaderResult::plain(name.to_owned()),
+    };
+    emit_raw_start(ctx, origin, &id, &tool_id, header, input);
     let tool_ctx = ToolContext {
         tool_use_id: Some(id.clone()),
         ..ctx.clone()
@@ -1180,10 +1190,10 @@ async fn run_local_tool(
         Ok(output) => (output, false),
         Err(e) => {
             warn!(tool = %name, error = %e, "local tool failed");
-            (e, true)
+            (e.into(), true)
         }
     };
-    ToolDoneEvent::new(id, tool_id, ToolOutput::Plain(output.into()), is_error)
+    ToolDoneEvent::new(id, tool_id, ToolOutput::Plain(output), is_error)
 }
 
 /// Enforce permission for a native tool. MCP tools bypass this — they go
@@ -1333,7 +1343,8 @@ async fn execute_mcp_tool(
     hook: Option<&Hook<'_>>,
 ) -> ToolDoneEvent {
     let view = RoutedView::mcp(&tool);
-    emit_raw_start(ctx, origin, id, &tool, view.summary.clone(), input);
+    let header = HeaderResult::plain(view.summary.clone());
+    emit_raw_start(ctx, origin, id, &tool, header, input);
     let done = |output: TextOutput, is_error: bool| {
         ToolDoneEvent::new(
             id.to_owned(),
@@ -1601,8 +1612,8 @@ mod tests {
     use crate::tools::registry::{ToolRegistry, ToolSource};
     use crate::tools::schema::JsonPath;
     use crate::tools::test_support::{
-        GUARDED_TOOL_NAME, GuardedMock, mock_tool, mock_tool_with_schema, stub_ctx, stub_ctx_with,
-        stub_ctx_with_permissions, stub_seed,
+        GUARDED_TOOL_NAME, GuardedMock, MOCK_HEADER, mock_tool, mock_tool_with_schema, stub_ctx,
+        stub_ctx_with, stub_ctx_with_permissions, stub_seed,
     };
     use crate::tools::{
         BackgroundFor, BoxFuture, Deadline, DescriptionContext, ExecFuture, HeaderFuture,
@@ -3115,6 +3126,23 @@ mod tests {
         assert_eq!(start.tool.as_ref(), "local_echo");
         assert_eq!(start.summary, "local_echo");
         assert_eq!(start.raw_input, Some(input));
+    }
+
+    /// The mock tool of the registry heads its calls so, whoever runs them.
+    #[tokio::test]
+    async fn a_local_tool_takes_the_header_of_the_tool_it_shadows() {
+        let (tx, mut rx) = unbounded_channel::<Envelope>();
+        let mut ctx = local_ctx(SHADOWED_NAME, |_| Ok(String::new()));
+        ctx.event_tx = EventSender::new(tx, 0);
+        ctx.registry = registry_with(&[SHADOWED_NAME]);
+
+        dispatch(&ctx, SHADOWED_NAME, &serde_json::json!({})).await;
+
+        let AgentEvent::ToolStart(start) = rx.try_recv().unwrap().event else {
+            panic!("the start comes ahead of the rest");
+        };
+        assert_eq!(start.tool.as_ref(), SHADOWED_NAME);
+        assert_eq!(start.summary, MOCK_HEADER);
     }
 
     #[tokio::test]

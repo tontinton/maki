@@ -13,9 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_agent::permissions::{PermissionAnswer as AgentAnswer, TaggedAnswer};
-use maki_agent::tools::{LocalTool, ToolAudience, local_tool};
-use maki_agent::{CallScope, SubagentInfo};
+use maki_agent::tools::{
+    LocalTool, LocalToolResult, QUESTION_TOOL_NAME, ToolAudience, ToolContext,
+};
+use maki_agent::{CallScope, SubagentInfo, TextOutput};
 use maki_config::UnattendedAsks;
+use maki_lua::{RestoreItem, RestoreReason};
 use maki_protocol::{
     ApiError, AskAnswer, AskId, AskKinds, Attendance, FileContext, Origin, PermissionAnswer,
     Question, RejectCode, SessionView, Subscriber, SubscriptionId, ToolCallId, ToolStatus, feature,
@@ -27,6 +30,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 use tracing::warn;
 
+use crate::lua::LuaHost;
 use crate::services::question;
 
 /// The tools whose permission names one file the call would change.
@@ -57,21 +61,26 @@ pub(crate) struct RaisedQuestion {
 }
 
 /// Shadows the Lua `question` tool, with its audience, so a session's
-/// questions reach the router. A send fails once the session's driver is
-/// gone, which dismisses the call. A call nobody answers, or one cancelled
-/// while it waited, reads as dismissed.
-pub(crate) fn question_tool(raise: UnboundedSender<RaisedQuestion>) -> LocalTool {
-    local_tool(ToolAudience::MAIN, move |input, ctx| {
-        let raise = raise.clone();
+/// questions reach the router. That tool still draws the row, through `lua`.
+/// A send fails once the session's driver is gone, which dismisses the call.
+/// A call nobody answers, or one cancelled while it waited, reads as
+/// dismissed.
+pub(crate) fn question_tool(
+    raise: UnboundedSender<RaisedQuestion>,
+    lua: Option<LuaHost>,
+) -> LocalTool {
+    let handler = move |input: Value, ctx: ToolContext| -> LocalToolResult {
+        let (raise, lua) = (raise.clone(), lua.clone());
         Box::pin(async move {
             let questions = question::parse_questions(&input)?;
             let (reply, answered) = oneshot::channel();
+            // Batch and code_execution children dispatch with an empty id.
+            let call = ctx.tool_use_id.clone().filter(|id| !id.is_empty());
             let raised = RaisedQuestion {
                 questions: questions.clone(),
-                // Batch and code_execution children dispatch with an empty id.
-                call: ctx.tool_use_id.filter(|id| !id.is_empty()).map(ToolCallId),
+                call: call.clone().map(ToolCallId),
                 run_id: ctx.event_tx.run_id(),
-                scope: ctx.call,
+                scope: ctx.call.clone(),
                 reply,
             };
             let answer = match raise.send(raised) {
@@ -84,9 +93,43 @@ pub(crate) fn question_tool(raise: UnboundedSender<RaisedQuestion>) -> LocalTool
                     .unwrap_or(AskAnswer::Dismissed),
                 Err(_) => AskAnswer::Dismissed,
             };
-            Ok(question::format_answer(&questions, &answer))
+            let output = TextOutput {
+                state: Some(question::answer_state(&questions, &answer)),
+                ..TextOutput::from(question::format_answer(&questions, &answer))
+            };
+            if let (Some(lua), Some(call)) = (lua, call) {
+                let row = lua.draw(answered_call(call, input, &output, &ctx), &ctx.event_tx);
+                let _ = ctx.cancel.race(row).await;
+            }
+            Ok(output)
         })
-    })
+    };
+    LocalTool {
+        handler: Arc::new(handler),
+        audience: ToolAudience::MAIN,
+    }
+}
+
+fn answered_call(
+    call: String,
+    input: Value,
+    output: &TextOutput,
+    ctx: &ToolContext,
+) -> RestoreItem {
+    RestoreItem {
+        tool: Arc::from(QUESTION_TOOL_NAME),
+        tool_use_id: call,
+        output: output.text.clone(),
+        input,
+        is_error: false,
+        tool_output_lines: ctx.tool_output_lines,
+        theme_gen: None,
+        clicks: Vec::new(),
+        state: output.state.clone(),
+        session_id: ctx.session_id.clone(),
+        task_id: ctx.task_id.clone(),
+        reason: RestoreReason::Rerender,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -586,13 +629,18 @@ fn resolve_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::HashMap;
     use std::fs as std_fs;
+    use std::iter;
     use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
     use futures::future::join;
+    use maki_agent::tools::ToolRegistry;
     use maki_agent::tools::test_support::stub_ctx_with;
-    use maki_agent::{AgentMode, CancelToken, EventSender, TaskHome};
+    use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender, TaskHome};
+    use maki_config::PluginsConfig;
+    use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{ClientInfo, ClientKind, SessionId};
     use maki_storage::id::MakiId;
     use serde_json::json;
@@ -621,6 +669,13 @@ pub(crate) mod tests {
     const DENY_AFTER: Duration = Duration::from_secs(600);
     const RUN_ID: u64 = 7;
     const WRONG_RUN: &str = "a question names the run its call started in";
+    const QUESTION_CALL: &str = "toolu_question";
+    const ASKED: &str = "Which color?";
+    const PICKED: &str = "Red";
+    /// As the card of the plugin says it.
+    const DISMISSED: &str = "Dismissed by user";
+    const NOT_DRAWN: &str = "the row shows what the plugin draws";
+    const NOT_STORED: &str = "a reload draws the row from the stored state";
 
     fn interactive() -> AskKinds {
         AskKinds {
@@ -712,11 +767,48 @@ pub(crate) mod tests {
         let ctx = stub_ctx_with(&AgentMode::Build, Some(&events), None);
         let input = json!({ "questions": [{ "question": ASK }] });
 
-        let called = (question_tool(raise).handler)(input, ctx);
+        let called = (question_tool(raise, None).handler)(input, ctx);
         let run = async { raised.recv().await.map(|question| question.run_id) };
         let (_, run) = join(called, run).await;
 
         assert_eq!(run, Some(RUN_ID), "{WRONG_RUN}");
+    }
+
+    /// The row holds the question too, as it does where the plugin asks by itself, and a
+    /// reload can draw it again.
+    #[test_case(AskAnswer::Question { answers: vec![vec![PICKED.into()]] }, PICKED ; "answered")]
+    #[test_case(AskAnswer::Dismissed, DISMISSED ; "dismissed")]
+    #[tokio::test]
+    async fn the_plugin_draws_the_row_of_a_question(answer: AskAnswer, shown: &str) {
+        let registry = Arc::new(ToolRegistry::new());
+        let mut plugins = PluginHost::start(registry, Interaction::None, true).unwrap();
+        let mut bundled = PluginsConfig::from_plugins(HashMap::new());
+        bundled.names.retain(|name| name == QUESTION_TOOL_NAME);
+        plugins.load_builtins(&bundled).unwrap();
+        let (raise, mut raised) = unbounded_channel();
+        let (events, mut heard) = unbounded_channel();
+        let events = EventSender::new(events, RUN_ID);
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&events), Some(QUESTION_CALL));
+        let input = json!({ "questions": [{ "question": ASKED }] });
+
+        let tool = question_tool(raise, Some(LuaHost::shared(plugins.event_handle())));
+        let called = (tool.handler)(input, ctx);
+        let answers = async {
+            let asked = raised.recv().await.unwrap();
+            asked.reply.send(answer).unwrap();
+        };
+        let (output, ()) = join(called, answers).await;
+
+        let state = output.unwrap().state;
+        assert!(state.is_some(), "{NOT_STORED}");
+        let body = iter::from_fn(|| heard.try_recv().ok()).find_map(|envelope| {
+            let AgentEvent::ToolSnapshot { id, snapshot, .. } = envelope.event else {
+                return None;
+            };
+            (id == QUESTION_CALL).then_some(snapshot)
+        });
+        let body = body.expect(NOT_DRAWN).text();
+        assert!(body.contains(ASKED) && body.contains(shown), "{body}");
     }
 
     fn router(root: UnboundedSender<String>) -> AskRouter {

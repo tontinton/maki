@@ -655,7 +655,7 @@ mod tests {
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use maki_agent::permissions::PermissionAnswer;
-    use maki_agent::tools::ToolRegistry;
+    use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
     use maki_agent::{AgentInput, AgentMode, InputSource};
     use maki_config::{
         ModelDefaults, PluginsConfig, SessionDefaults, UiConfig, install_model_settings,
@@ -664,7 +664,7 @@ mod tests {
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CommandInfo, CommittedMessage,
         ConfigChange, ContextFill, Cursor, CursorSide, MessageId, Mode, ModelInfo, OpenSession,
-        PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption, RejectCode,
+        Origin, PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption, RejectCode,
         SessionConfig, SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId,
         ToolStatus,
     };
@@ -682,7 +682,7 @@ mod tests {
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
-    use crate::app::elsewhere::{PLUGIN_COMMANDS, policy};
+    use crate::app::elsewhere::{NO_TASK_MSG, PLUGIN_COMMANDS, policy};
     use crate::app::tests::enter_runtime;
     use crate::app::{Msg, NOT_HERE_MSG};
     use crate::components::command::BUILTIN_COMMANDS;
@@ -707,6 +707,7 @@ mod tests {
     const FIX: &str = "user:fix";
     const BASH: &str = "bash";
     const CALL: &str = "toolu_bash";
+    const CHILD: &str = "child-1";
     const ASK: &str = "ask-1";
     const HOST: &str = "box";
     const REASON: &str = "No route to host";
@@ -1505,7 +1506,9 @@ mod tests {
 
     #[test]
     fn a_command_of_a_bundled_plugin_says_that_it_is_not_there() {
-        for (name, _) in PLUGIN_COMMANDS.iter().skip(1) {
+        let works = ["thinking", "tasks"];
+        let missing = PLUGIN_COMMANDS.iter().map(|(name, _)| name);
+        for name in missing.filter(|name| !works.contains(name)) {
             for args in ["", "more words than one"] {
                 let mut there = There::open(view_with(config()));
                 let actions = there.run(&format!("/{name}"), args);
@@ -1513,6 +1516,48 @@ mod tests {
                 assert_eq!(there.flash(), NOT_HERE_MSG, "{name} {args}");
             }
         }
+    }
+
+    /// The list of `/tasks` is a window of its plugin, and Esc in the tab of a task that
+    /// runs stops it. So the key has to lead in and back, and the command leads in.
+    #[test]
+    fn the_tab_of_a_running_task_has_a_way_in_and_back() {
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let next = |there: &mut There| there.app.update(Msg::Key(ctrl_x));
+        let mut view = running_call();
+        view.apply(&Sequenced {
+            seq: maki_protocol::Seq(2),
+            origin: None,
+            by: None,
+            event: SessionEvent::Subagent {
+                origin: Origin {
+                    parent_tool_call: ToolCallId(CALL.into()),
+                    child: SessionId(CHILD.into()),
+                    depth: 1,
+                },
+                name: PROMPT.into(),
+                prompt: None,
+                model: None,
+                parent_call: None,
+                options: None,
+                started_at: 0,
+                context_tokens: None,
+                ended: None,
+                plugin: None,
+            },
+        });
+        let mut there = There::open(view);
+        for shown in [CALL, MAIN_TASK_ID] {
+            assert!(next(&mut there).is_empty());
+            assert_eq!(&*there.app.active_task_id(), shown);
+        }
+        assert!(there.run("/tasks", "").is_empty());
+        assert_eq!(&*there.app.active_task_id(), CALL);
+
+        let mut alone = There::open(running_call());
+        assert!(next(&mut alone).is_empty());
+        assert_eq!(&*alone.app.active_task_id(), MAIN_TASK_ID);
+        assert_eq!(alone.flash(), NO_TASK_MSG);
     }
 
     /// The host may run one of the same name itself.

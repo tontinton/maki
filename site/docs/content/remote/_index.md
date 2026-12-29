@@ -99,7 +99,8 @@ Maki says so when you try something that does not work on a remote session yet:
 | `!` and `!!` commands | Ask the model, or use a shell on the host |
 | `/login`, `/trust`, `/permissions`, `/mcp`, `/packupdate`, `/packdel` | Run Maki on the host |
 | `/cd`, `/reload` | Quit and open the other folder, or run `maki serve stop` on the host |
-| `/sessions`, `/rename`, `/tasks`, `/memory`, the todo panel and `@` completion | `ssh devbox maki session list -g` lists the sessions. A click on a task opens its tab |
+| `/sessions`, `/rename`, `/memory`, the todo panel and `@` completion | `ssh devbox maki session list -g` lists the sessions |
+| The list of `/tasks` | `Ctrl+X` goes to the tab of the next running task, and after the last one back to the main chat. `/tasks` goes to the first one. A click on the row of a task in the background opens its tab |
 | The plan panel and the file picker | The files are on the host |
 | A click that unfolds the output of a call | Ask the model for the part you need |
 | A run that starts by itself when a background task ends | The model reads the result with your next prompt |

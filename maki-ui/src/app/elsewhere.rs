@@ -43,7 +43,8 @@ use tokio::sync::watch;
 use super::session::FORK_EMPTY_MSG;
 use super::session_events::{counters, subsidised};
 use super::{
-    App, Msg, PlanState, QueuedMessage, Status, THINKING_UNSUPPORTED_MSG, session_has_content,
+    App, MAIN_CHAT, Msg, PlanState, QueuedMessage, Status, THINKING_UNSUPPORTED_MSG,
+    session_has_content,
 };
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
@@ -68,6 +69,8 @@ const OFFLINE_MSG: &str = "offline, try again once the host is back";
 const STILL_OPENING_MSG: &str = "the new session is still on its way";
 const STAYED_MSG: &str = "stayed in this session";
 const THINKING: &str = "thinking";
+const TASKS: &str = "tasks";
+pub(crate) const NO_TASK_MSG: &str = "no task is running";
 const THINKING_PREFIX: &str = "Thinking: ";
 /// The commands of the bundled plugins, by name and description. A worker tells of none,
 /// as it has no window to draw. The tab does `/thinking` itself and says so of the rest.
@@ -75,11 +78,11 @@ pub(crate) const PLUGIN_COMMANDS: [(&str, &str); 5] = [
     (THINKING, "Extended thinking: set an effort level"),
     ("sessions", "Browse and switch sessions"),
     ("rename", "Rename the current session"),
-    ("tasks", "Browse and stop tasks"),
+    (TASKS, "Go to the first running task"),
     ("memory", "View, edit, and delete memory files"),
 ];
-/// Their keys, without those for `/thinking` and `/sessions`.
-const PLUGIN_KEYS: [Bind; 2] = [key::TASKS, key::PLAN_TOGGLE];
+/// Their keys, without those for `/thinking`, `/sessions` and `/tasks`.
+const PLUGIN_KEYS: [Bind; 1] = [key::PLAN_TOGGLE];
 const LEVELS_KEY: char = 't';
 const LESS_KEY: char = ',';
 const MORE_KEY: char = '.';
@@ -636,6 +639,10 @@ impl App {
         if key::SESSIONS.matches(key) {
             return Some(vec![Action::NextSession]);
         }
+        if key::TASKS.matches(key) {
+            self.go_to_next_task();
+            return Some(vec![]);
+        }
         if PLUGIN_KEYS.iter().any(|bind| bind.matches(key)) {
             self.flash(NOT_HERE_MSG.into());
             return Some(vec![]);
@@ -647,6 +654,19 @@ impl App {
             _ => return None,
         }
         Some(vec![])
+    }
+
+    /// `/tasks` without the list of its plugin: the tab of the next task that runs, and
+    /// behind the last one the main chat, where every command starts. Esc is no way back,
+    /// as it stops the task.
+    fn go_to_next_task(&mut self) {
+        let mut behind = self.chats.iter().enumerate().skip(self.active_chat + 1);
+        let next = behind.find(|(_, chat)| !chat.is_finished());
+        let next = next.map_or(MAIN_CHAT, |(idx, _)| idx);
+        if next == self.active_chat {
+            self.flash(NO_TASK_MSG.into());
+        }
+        self.set_active_chat(next);
     }
 
     /// `/thinking`, which the `thinking` plugin draws a window for on this machine.
@@ -761,6 +781,7 @@ impl App {
         if self.is_of_a_plugin(name) {
             match name {
                 THINKING => self.pick_level(&cmd.args),
+                TASKS => self.go_to_next_task(),
                 _ => self.flash(NOT_HERE_MSG.into()),
             }
             return Some(vec![]);

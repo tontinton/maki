@@ -26,6 +26,8 @@ local ELLIPSIS = "…"
 local RULE_CHAR = "─"
 local ANNOTATION_SEP = " · "
 local MARKDOWN_FORMAT = "markdown"
+-- As Markdown, so whoever shows the batch draws it as wide as its own screen.
+local RULE = { { "---" }, layout = { type = MARKDOWN_FORMAT, lines = 1 } }
 -- A frame of the spinner beside a running child.
 local REDRAW_MS = 80
 -- Same floor as the host's plain text path. Errors and tools without a view
@@ -420,11 +422,10 @@ end
 local function render_children(children, moved)
   local board = moved or any_running(children)
   local cols = math.max(maki.ui.terminal_size().cols - ROW_CHROME_COLS, MIN_ROW_COLS)
-  local rule = { { RULE_CHAR:rep(cols), "dim" } }
   local lines, ranges = {}, {}
   for i, c in ipairs(children) do
     if i > 1 then
-      lines[#lines + 1] = rule
+      lines[#lines + 1] = RULE
     end
     local folds = board or is_subagent(c)
     local rows, now, full = child_rows(c, folds, cols)

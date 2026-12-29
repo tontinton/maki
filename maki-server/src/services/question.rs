@@ -3,7 +3,7 @@
 
 use maki_protocol::{AskAnswer, Question, QuestionOption};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Mirrors the Lua question tool's dismiss output so the model sees the same
 /// text regardless of frontend.
@@ -87,6 +87,16 @@ pub fn format_answer(questions: &[Question], answer: &AskAnswer) -> String {
         .join("\n")
 }
 
+/// What the Lua tool stores beside its answer, and draws the row from: the picks of each
+/// question in order, or none of that for a form that was dismissed.
+pub fn answer_state(questions: &[Question], answer: &AskAnswer) -> Value {
+    let AskAnswer::Question { answers } = answer else {
+        return json!({ "dismissed": true });
+    };
+    let picks = (0..questions.len()).map(|at| answers.get(at).map_or(&[][..], Vec::as_slice));
+    json!({ "answers": picks.collect::<Vec<_>>() })
+}
+
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
@@ -149,5 +159,12 @@ mod tests {
     fn answer_reaches_the_model_as_markdown(answer: AskAnswer, expected: &str) {
         let questions = parse_questions(&questions_input()).unwrap();
         assert_eq!(format_answer(&questions, &answer), expected);
+    }
+
+    #[test_case(picked(&[&["axum"], &["auth", "uploads"]]), json!({ "answers": [["axum"], ["auth", "uploads"], []] }) ; "one_entry_for_each_question")]
+    #[test_case(AskAnswer::Dismissed, json!({ "dismissed": true }) ; "dismissed")]
+    fn the_answer_is_stored_as_the_lua_tool_does(answer: AskAnswer, expected: Value) {
+        let questions = parse_questions(&questions_input()).unwrap();
+        assert_eq!(answer_state(&questions, &answer), expected);
     }
 }

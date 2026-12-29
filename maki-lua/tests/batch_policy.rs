@@ -74,8 +74,9 @@ const SUBAGENT_TOOL: &str = "subagent";
 const SUBAGENT_TASK_ID: &str = "t1";
 const SUBAGENT_ANSWER: &str = "s1\ns2\ns3";
 const PLAIN_OUTPUT: &str = "a1\na2";
-/// Mirrors batch's `RULE_CHAR`, repeated into the row between two children.
+/// What fills the row between two children.
 const RULE_CHAR: char = '─';
+const LAID_OUT: &str = "the client draws the rule";
 /// More than a folded failure shows on any terminal.
 const HUGE_ERROR_COLS: usize = 10_000;
 const ELLIPSIS: &str = "…";
@@ -794,8 +795,7 @@ fn snapshot_lines(snapshot: &BufferSnapshot) -> Vec<Vec<(String, SpanStyle)>> {
     }
 }
 
-/// A rule fills the terminal the test happens to run in, so it reads as one
-/// [`RULE_CHAR`] here.
+/// A rule fills the screen, so it reads as one [`RULE_CHAR`] here.
 fn line_texts(lines: &[Vec<(String, SpanStyle)>]) -> Vec<String> {
     lines
         .iter()
@@ -1376,6 +1376,32 @@ fn body_line(text: &str) -> String {
 /// The dim row between two children, as [`line_texts`] shows it.
 fn child_rule() -> String {
     RULE_CHAR.to_string()
+}
+
+/// The host of a remote session has no terminal of its own, so it cannot know how wide
+/// the rule has to be.
+#[test_case(60 ; "narrow")]
+#[test_case(140 ; "wide")]
+fn a_rule_is_as_wide_as_the_screen_of_whoever_shows_it(cols: u16) {
+    let (_reg, host) = load_batch_host();
+    let call = json!({ "tool": OK_TOOL, "parameters": {} });
+    let child = json!({ "tool": OK_TOOL, "status": STATUS_SUCCESS, "output": "a1" });
+    let batch = restore_snapshot(
+        &host,
+        json!({ "tool_calls": [call, call] }),
+        "irrelevant",
+        Some(json!({ "children": [child, child] })),
+        Vec::new(),
+    );
+
+    let mut documents = Documents::default();
+    let drawn = documents.lay_out(&batch.lines, cols).expect(LAID_OUT);
+    let mut spans = drawn.lines.iter().flat_map(|line| &line.spans);
+    let rule = spans.find(|span| span.text.starts_with(RULE_CHAR));
+
+    // The right edge keeps as much free as the gutter takes on the left.
+    let width = rule.expect(LAID_OUT).text.chars().count();
+    assert_eq!(width, usize::from(cols) - 2);
 }
 
 /// A rule parts every pair of children, short ones included, on a

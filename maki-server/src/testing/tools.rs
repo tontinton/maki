@@ -785,7 +785,7 @@ async fn inquire(ctx: ToolContext) -> Result<ToolOutput, String> {
         .ok_or(NO_QUESTIONS)?;
     let input = json!({"questions": [{"question": INQUIRY}]});
     let answer = (question.handler)(input, ctx).await?;
-    Ok(ToolOutput::Plain(answer.into()))
+    Ok(ToolOutput::Plain(answer))
 }
 
 /// Messages the background work of the session in its run's name, as

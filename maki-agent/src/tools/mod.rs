@@ -47,7 +47,7 @@ use crate::live_session::SessionMailbox;
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
-use crate::{AgentConfig, AgentMode, EventSender, RunLedger, SharedBuf};
+use crate::{AgentConfig, AgentMode, EventSender, RunLedger, SharedBuf, TextOutput};
 use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_providers::Model;
 use maki_providers::RequestOptions;
@@ -338,7 +338,8 @@ pub fn is_timeout_annotation(note: &str) -> bool {
     })
 }
 
-pub type LocalToolResult = BoxFuture<'static, Result<String, String>>;
+/// The state in it is what the plugin of that name restores its row from.
+pub type LocalToolResult = BoxFuture<'static, Result<TextOutput, String>>;
 pub type LocalToolFn = Arc<dyn Fn(Value, ToolContext) -> LocalToolResult + Send + Sync>;
 pub type LocalTools = Arc<HashMap<String, LocalTool>>;
 
@@ -352,14 +353,18 @@ pub struct LocalTool {
     pub audience: ToolAudience,
 }
 
-/// Coerces a closure into a [`LocalTool`]; the bound gives the boxed
+/// A [`LocalTool`] that answers with text alone. The bound gives the boxed
 /// future a coercion target that `Arc::new` alone does not.
 pub fn local_tool<F>(audience: ToolAudience, f: F) -> LocalTool
 where
-    F: Fn(Value, ToolContext) -> LocalToolResult + Send + Sync + 'static,
+    F: Fn(Value, ToolContext) -> BoxFuture<'static, Result<String, String>> + Send + Sync + 'static,
 {
+    let handler = move |input: Value, ctx: ToolContext| -> LocalToolResult {
+        let text = f(input, ctx);
+        Box::pin(async move { text.await.map(TextOutput::from) })
+    };
     LocalTool {
-        handler: Arc::new(f),
+        handler: Arc::new(handler),
         audience,
     }
 }
@@ -757,6 +762,8 @@ pub mod test_support {
     };
 
     pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
+    /// What every mock heads its calls with.
+    pub const MOCK_HEADER: &str = "mock";
 
     /// Registry and routing tests care about the name and audience only, never
     /// about what the tool returns.
@@ -790,7 +797,7 @@ pub mod test_support {
 
     impl registry::ToolInvocation for MockInvocation {
         fn start_header(&self) -> registry::HeaderFuture {
-            registry::HeaderFuture::Ready(registry::HeaderResult::plain("mock".into()))
+            registry::HeaderFuture::Ready(registry::HeaderResult::plain(MOCK_HEADER.into()))
         }
         fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> registry::ExecFuture<'a> {
             Box::pin(async { Ok(ToolOutput::Plain(String::new().into())).into() })
@@ -824,7 +831,7 @@ pub mod test_support {
 
     impl registry::ToolInvocation for GuardedInvocation {
         fn start_header(&self) -> registry::HeaderFuture {
-            registry::HeaderFuture::Ready(registry::HeaderResult::plain("mock".into()))
+            registry::HeaderFuture::Ready(registry::HeaderResult::plain(MOCK_HEADER.into()))
         }
         fn permission_scopes(&self) -> registry::BoxFuture<'_, Option<registry::PermissionScopes>> {
             Box::pin(std::future::ready(Some(

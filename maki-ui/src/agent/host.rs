@@ -106,8 +106,9 @@ pub(crate) enum HostUpdate {
     /// A side question of this tab, see [`super::TabQueue::btw`].
     Btw { id: BtwId, update: BtwUpdate },
     /// The host cut the session for the tab's rewind and every client
-    /// heard of it. What the rest measures.
-    Rewound { context_size: u32 },
+    /// heard of it. What the rest measures, `None` for a session whose file is on
+    /// another host, which tells it right behind the cut.
+    Rewound { context_size: Option<u32> },
     /// The host took the tab's rewind. Its word of the cut follows, unless a
     /// catch-up swallowed it.
     RewindTaken(CommandKey),
@@ -1060,7 +1061,7 @@ impl TabHost {
             event @ (SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. }) => {
                 let own = (self.own.as_slice(), self.replaying);
                 // The host measured the cut before it told of it.
-                let left = || self.saved.context_size().unwrap_or_default();
+                let left = || self.saved.context_size();
                 rewind_outcome(own, by, event, left).or_else(|| {
                     let cut = matches!(event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
                     (cut && !self.replaying).then_some(HostUpdate::CutElsewhere)
@@ -1312,7 +1313,7 @@ fn rewind_outcome(
     (own, replaying): (&[SubscriptionId], bool),
     by: Option<&SubscriptionId>,
     event: &SessionEvent,
-    context_size: impl FnOnce() -> u32,
+    context_size: impl FnOnce() -> Option<u32>,
 ) -> Option<HostUpdate> {
     if replaying || !by.is_some_and(|by| own.contains(by)) {
         return None;
@@ -1793,12 +1794,12 @@ mod tests {
             (slice::from_ref(&own), replaying),
             by.as_ref(),
             &event,
-            || MEASURED,
+            || Some(MEASURED),
         );
 
         let heard = match heard {
             Some(HostUpdate::Rewound { context_size }) => {
-                assert_eq!(context_size, MEASURED);
+                assert_eq!(context_size, Some(MEASURED));
                 Heard::Cut
             }
             Some(HostUpdate::RewindSkipped { message }) => {

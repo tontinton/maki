@@ -31,6 +31,7 @@ pub(crate) use maki_server::persist::session_has_content;
 #[cfg(test)]
 use super::agent_events;
 use super::agent_events::Tapped;
+use super::session_events::own_cost;
 use super::session_state::{SessionState, stored_to_rules};
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
 
@@ -310,7 +311,8 @@ impl App {
             self.ui_config.clock_format,
         );
         self.main_chat().load_messages(display_msgs);
-        let cost = self.state.cost;
+        let subagents = self.state.session.subagents().iter();
+        let cost = own_cost(self.state.cost, subagents.map(|subagent| subagent.cost));
         let context_size = self.state.context_size;
         let main = self.main_chat();
         main.cost = cost;
@@ -841,6 +843,7 @@ impl App {
         self.leave_run(through);
         self.queue.leave(through);
 
+        let cost = self.main_chat().cost;
         self.reset_ui_chrome_keeping(stays);
         self.deleted_tasks = deleted;
         self.deleted_tasks
@@ -851,7 +854,7 @@ impl App {
         }
         self.refresh();
         self.set_context_size(MAIN_CHAT, context_size);
-        self.main_chat().cost = self.state.cost;
+        self.main_chat().cost = cost;
         self.redraw();
         self.await_restores();
         for badge in badges {

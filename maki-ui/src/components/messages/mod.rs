@@ -43,10 +43,11 @@ use std::time::{Duration, Instant};
 use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
+use maki_agent::tools::ToolRegistry;
 use maki_agent::types::append_annotation;
 use maki_agent::{
-    BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND, ToolDoneEvent,
-    ToolOutput, ToolStartEvent,
+    AgentEvent, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
+    ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use maki_lua::{
     ChatItem, ChatItemStatus, Documents, EventHandle, LuaCommandInfo, RestoreItem, WinView,
@@ -253,12 +254,41 @@ impl MessagesPanel {
     }
 
     fn send_restore(&self, tool_id: &str) {
-        let (Some(tx), Some(mut item)) = (&self.restore_event_tx, self.lua_restore_item(tool_id))
-        else {
+        let Some(tx) = self.restore_event_tx.clone() else {
             return;
         };
+        let Some(mut item) = self.lua_restore_item(tool_id) else {
+            return self.ask_header(tool_id, tx);
+        };
         item.reason = maki_lua::RestoreReason::Load;
-        self.lua_event_handle.request_restore(item, tx.clone());
+        self.lua_event_handle.request_restore(item, tx);
+    }
+
+    /// Rust draws the body of a diff, so nothing restores it, and its header is still for
+    /// its plugin to say.
+    fn ask_header(&self, tool_id: &str, tx: EventSender) {
+        let Some(msg) = self.find_tool_msg(tool_id) else {
+            return;
+        };
+        let (DisplayRole::Tool(role), Some(input)) = (&msg.role, &msg.tool_raw_input) else {
+            return;
+        };
+        if msg.render_header.is_some() || msg.tool_output.is_none() {
+            return;
+        }
+        let Some(header) = ToolRegistry::global().start_header(&role.name, input) else {
+            return;
+        };
+        let id = role.id.clone();
+        let theme_gen = Some(self.theme_generation);
+        tokio::spawn(async move {
+            let snapshot = header.await.into_snapshot();
+            tx.try_send(AgentEvent::ToolHeaderSnapshot {
+                id,
+                snapshot,
+                theme_gen,
+            });
+        });
     }
 
     /// Hands back the index of the message, which [`Self::replace`] needs to

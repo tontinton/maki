@@ -1044,8 +1044,8 @@ impl LocalHost {
         }
         let (raise, raised) = unbounded_channel();
         if matches!(policy.questions, QuestionMode::Ask) {
-            setup.local_tools =
-                with_tool(&setup.local_tools, QUESTION_TOOL_NAME, question_tool(raise));
+            let tool = question_tool(raise, self.params.lua.clone());
+            setup.local_tools = with_tool(&setup.local_tools, QUESTION_TOOL_NAME, tool);
         }
         let commands = SessionCommands::discover(
             self.params.settings.custom_commands,

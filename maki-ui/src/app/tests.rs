@@ -70,7 +70,7 @@ use maki_lua::{
 use maki_protocol::{
     Ask, AskId, CommandKey, CommittedMessage, Cursor, CursorSide, MessageId, PermissionAsk,
     ProjectAnswers as HostProjectAnswers, Question, QueueItemId, Seq, Sequenced, SessionConfig,
-    SessionEvent, SessionId, SessionView, SubagentEnd, SubagentStatus, ToolCallId,
+    SessionEvent, SessionId, SessionTotals, SessionView, SubagentEnd, SubagentStatus, ToolCallId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -2246,6 +2246,7 @@ fn session_cost_sums_what_each_model_recorded() {
 }
 
 const RESTORED_COST: f64 = 0.42;
+const RESTORED_TASK_COST: f64 = 0.17;
 /// Counters big enough that re-pricing them could never land on
 /// [`RESTORED_COST`], so a total derived from them stands out.
 const RESTORED_TOKENS: TokenUsage = TokenUsage {
@@ -2311,6 +2312,30 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
     app.update(main_turn());
 
     assert_eq!(app.state.cost, Some(RESTORED_COST + MAIN_COST.unwrap()));
+}
+
+/// The stored bill counts the subagents too, whose chats show their own. A rewind
+/// spends nothing, so it moves neither.
+#[test]
+fn a_restored_main_chat_shows_only_what_it_spent_itself() {
+    let mut app = test_app();
+    let mut stored = AppSession::new("test-model", "/tmp");
+    seed_rewind_session(&mut stored);
+    let spent = RESTORED_TOKENS.billed(Some(RESTORED_COST));
+    stored.add_model_usage(RESTORED_MODEL, "anthropic", spent);
+    let task = StoredSubagent {
+        cost: Some(RESTORED_TASK_COST),
+        ..stored_task(RECEIPT_TURN_ID, None, None)
+    };
+    stored.set_subagents(vec![task]);
+    app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
+
+    let own = Some(RESTORED_COST - RESTORED_TASK_COST);
+    assert_eq!(app.state.cost, Some(RESTORED_COST));
+    assert_eq!(app.chats[0].cost, own);
+
+    rewind_confirmed(&mut app, rewind_to_second_turn());
+    assert_eq!(app.chats[0].cost, own);
 }
 
 /// The sigma the status bar draws once subagents split the bill is the session
@@ -6446,6 +6471,29 @@ fn rewind_to_middle_truncates_and_populates_input() {
     assert!(app.state.session.tool_outputs().contains_key("tool-1"));
     assert_eq!(app.input_box.buffer.value(), "second prompt");
     assert_eq!(app.run_id, old_run_id + 1, "{RUN_LEFT_SHOWING}");
+    assert_eq!(app.state.context_size, SMALL_HISTORY);
+    assert_eq!(app.chats[0].context_size, SMALL_HISTORY);
+}
+
+/// A tab without the session's file hears only from its host what a rewind left, once it
+/// has cut the run of before.
+#[test]
+fn the_host_says_what_a_rewind_left() {
+    let mut app = build_rewind_app();
+    app.state.context_size = MEASURED_CONTEXT;
+    rewind_confirmed(&mut app, rewind_to_second_turn());
+
+    let left = SessionEvent::Usage {
+        message: MessageId(FIRST_PROMPT_ID.into()),
+        model: TEST_MODEL_SPEC.into(),
+        turn: SessionTotals::default(),
+        totals: SessionTotals::default(),
+        context_size: Some(SMALL_HISTORY),
+        context_window: MEASURED_CONTEXT,
+        stop_reason: None,
+    };
+    app.follow(told_alone(left), |_| {});
+
     assert_eq!(app.state.context_size, SMALL_HISTORY);
     assert_eq!(app.chats[0].context_size, SMALL_HISTORY);
 }
