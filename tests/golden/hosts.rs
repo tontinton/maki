@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use crate::acp::{answers, prompt, request};
-use crate::harness::{Peer, Sandbox};
-use crate::remote::Remote;
+use crate::harness::{HANG_GUARD, Peer, Sandbox};
+use crate::remote::{Remote, poll};
 use crate::scripted_provider::{ScriptedProvider, Turn, gate};
 
 const ATTACH_ARGS: [&str; 2] = ["acp", "--attach"];
@@ -41,6 +41,7 @@ const SOCKET_MODE: u32 = 0o600;
 const LOCK_FILE: &str = "a.lock";
 const BROKEN_INIT: &str = "error('does not load')";
 const BROKEN: &str = "does not load";
+const NOT_LISTED: &str = "the list never shows the session that runs in the host";
 const NOT_ONE_HOST: &str = "the folder does not have exactly one host";
 const OUTLIVED_TRUST: &str = "a host ran on once its trust was taken back";
 const CUT_OFF: &str = "a trust that was given ended a host at work";
@@ -161,8 +162,9 @@ fn two_clients_at_once_get_one_host() {
     editor.expect("the answer", answers(PROMPT_ID));
     editor.finish();
     other.finish();
-    let listed = machine.says(&LIST_ARGS, None);
-    assert!(listed.contains(LIVE_MARK), "{listed}");
+    // The answer does not wait for the disk (decision 36), which the list is read from.
+    let is_listed = || machine.says(&LIST_ARGS, None).contains(LIVE_MARK);
+    assert!(poll(HANG_GUARD, is_listed), "{NOT_LISTED}");
 }
 
 /// One connection of an editor opens threads in any project. Each runs under the config of
