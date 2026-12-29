@@ -165,10 +165,8 @@ impl CallBody {
 pub struct RunRecord {
     pub run: RunId,
     pub cause: RunCause,
-    /// The `by` of its `RunStarted`: the sender of the item it runs. Its asks
-    /// follow the attendance of that client and of each that steered it, and so
-    /// do those of the work it left in the background (decision 5). `None`
-    /// follows the session default.
+    /// The `by` of its `RunStarted`: the sender of the item it runs. `None` for
+    /// one nobody sent.
     pub by: Option<SubscriptionId>,
     pub ended: Option<RunEnd>,
 }
@@ -743,10 +741,10 @@ mod tests {
     use crate::testing::FakeHost;
     use crate::testing::fixtures::{Fixture, load};
     use crate::{
-        AskKinds, Attendance, ClientInfo, ClientKind, DoneReason, DropReason, EndReason,
-        EventStream, HostInfo, PermissionRule, QueueItemId, QueuedWork, QuotaState, ResumePoint,
-        RuleEffect, RuleLayer, Seq, SessionApi, SessionInfo, SpanStyle, SteerKind, StyledSpan,
-        SubagentStatus, SubscribeRequest, Subscriber, Subscription, TokenUsage, ToolPart,
+        AskKinds, ClientInfo, ClientKind, DoneReason, DropReason, EndReason, EventStream, HostInfo,
+        PermissionRule, QueueItemId, QueuedWork, QuotaState, ResumePoint, RuleEffect, RuleLayer,
+        Seq, SessionApi, SessionInfo, SpanStyle, SteerKind, StyledSpan, SubagentStatus,
+        SubscribeRequest, Subscriber, Subscription, TokenUsage, ToolPart,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -1682,7 +1680,6 @@ mod tests {
         SubscribeRequest {
             session: info().id,
             subscriber: Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),

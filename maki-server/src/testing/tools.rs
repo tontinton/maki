@@ -791,8 +791,7 @@ async fn inquire(ctx: ToolContext) -> Result<ToolOutput, String> {
     Ok(ToolOutput::Plain(answer))
 }
 
-/// Messages the background work of the session in its run's name, as
-/// `task_message` does.
+/// Messages the background work of the session, as `task_message` does.
 struct Message(Waiting);
 
 struct MessageCall(Waiting);
@@ -820,13 +819,13 @@ impl ToolInvocation for MessageCall {
         HeaderFuture::Ready(HeaderResult::plain(MESSAGE_TOOL.into()))
     }
 
-    fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
-        let messaged = message(&self.0, ctx.event_tx.run_id());
+    fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
+        let messaged = message(&self.0);
         Box::pin(ready(ToolExecResult::from(messaged)))
     }
 }
 
-fn message(waiting: &Waiting, run_id: u64) -> Result<ToolOutput, String> {
+fn message(waiting: &Waiting) -> Result<ToolOutput, String> {
     let inbox = waiting
         .get()
         .and_then(Weak::upgrade)
@@ -838,7 +837,6 @@ fn message(waiting: &Waiting, run_id: u64) -> Result<ToolOutput, String> {
         SessionDefaults::default(),
         InputSource::Plugin,
     );
-    inbox.note_sender_run(run_id);
     inbox
         .send(input, Delivery::NextTurn)
         .map_err(|reason| reason.to_string())?;

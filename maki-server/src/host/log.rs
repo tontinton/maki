@@ -222,8 +222,8 @@ impl EventLog {
     /// Catch-up first: the logged events after a resume point of this
     /// epoch, or else the prefix the fold builds (decision 21), then
     /// `ReplayComplete`. A rebind of a subscription in `Clients` takes it
-    /// over, ends the stream it had and applies its `subscriber` as an
-    /// `Attend` does. Any other subscribe gets a fresh id.
+    /// over, ends the stream it had and applies its `subscriber`. Any other
+    /// subscribe gets a fresh id.
     pub(super) fn attach(
         &mut self,
         subscriber: Subscriber,
@@ -314,10 +314,9 @@ impl EventLog {
         true
     }
 
-    /// The one way a subscription's `Subscriber` changes, by a rebind or
-    /// `Attend`. `Clients` announces a change, caused by the subscription
-    /// itself.
-    pub(super) fn resubscribe(&mut self, subscription: &SubscriptionId, subscriber: Subscriber) {
+    /// The one way a subscription's `Subscriber` changes, by a rebind. `Clients`
+    /// announces a change, caused by the subscription itself.
+    fn resubscribe(&mut self, subscription: &SubscriptionId, subscriber: Subscriber) {
         let Some(client) = self
             .clients
             .iter_mut()
@@ -938,10 +937,10 @@ mod tests {
     use futures::StreamExt;
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
-        AskKinds, Attendance, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer,
-        McpStatus, MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause,
-        RunId, SessionId, ShellEnd, ShellId, SpanStyle, SteerKind, StyledLine, StyledSpan,
-        ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus,
+        AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer, McpStatus,
+        MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause, RunId,
+        SessionId, ShellEnd, ShellId, SpanStyle, SteerKind, StyledLine, StyledSpan, ToolCall,
+        ToolCallId, ToolOutput, ToolPart, ToolStatus,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1005,7 +1004,6 @@ mod tests {
 
     fn subscriber() -> Subscriber {
         Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds::default(),
             client: ClientInfo {
                 name: CLIENT.into(),

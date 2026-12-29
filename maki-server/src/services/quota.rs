@@ -206,9 +206,9 @@ mod tests {
     use maki_agent::headless::Connector;
     use maki_agent::tools::ToolRegistry;
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandAck,
-        CommandKey, ExcludedTools, OpenSession, Policy, QuestionMode, SessionApi, SessionEvent,
-        SessionId, StartConfig, Subscriber,
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
+        ExcludedTools, OpenSession, Policy, QuestionMode, SessionApi, SessionEvent, SessionId,
+        StartConfig, Subscriber,
     };
     use maki_providers::{
         AgentError, Message, Model, ModelInfo, ProviderEvent, RequestOptions, StreamResponse,
@@ -343,7 +343,6 @@ mod tests {
 
         async fn watch(&self, session: &SessionId) -> Watch {
             let subscriber = Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),

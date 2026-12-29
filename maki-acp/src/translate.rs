@@ -11,7 +11,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::types::append_instruction_file;
 use maki_agent::{Cutter, DisplayItem, display_order};
 use maki_protocol::{
-    AskKinds, Attendance, CallState, ClientInfo, ClientKind, DoneReason, FileContext, Image,
+    AskKinds, CallState, ClientInfo, ClientKind, DoneReason, FileContext, Image,
     ImageMediaType as PromptMediaType, McpServerConfig, NameValue, PermissionAsk, PromptInput,
     SessionSummary, Subscriber, ThreadView, TokenUsage, ToolCall as HostToolCall,
     ToolCallId as HostToolCallId, ToolContent, ToolOutput, ToolStatus,
@@ -709,7 +709,6 @@ pub fn subscriber(capabilities: &ClientCapabilities, info: Option<&Implementatio
         (info.name.as_str(), info.version.as_str())
     });
     Subscriber {
-        attendance: Attendance::Interactive,
         asks,
         client: ClientInfo {
             name: name.to_owned(),

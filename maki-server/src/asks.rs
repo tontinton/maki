@@ -1,10 +1,8 @@
-//! Who answers a session's asks. Each one follows the attendance of the
-//! subscribers that gave the asking work, which may outlive the run it
-//! started in (decision 5), is answered only by subscribers that render its
-//! kind (decision 6), and waits per `unattended_asks` while nobody attached
-//! does (decision 7). The first answer reaches whoever waits on it: the main
-//! agent, a subagent or a `question` call. A subagent's ask goes to the
-//! root's subscribers, named by its `origin`.
+//! Who answers a session's asks. Any subscriber that renders its kind does
+//! (decision 5), and never the host: while nobody attached does, an ask waits
+//! or is denied, by `unattended_asks` (decision 7). The first answer reaches
+//! whoever waits on it: the main agent, a subagent or a `question` call. A
+//! subagent's ask goes to the root's subscribers, named by its `origin`.
 
 use std::io::ErrorKind;
 use std::mem;
@@ -22,8 +20,8 @@ use maki_agent::{CallScope, SubagentInfo, TextOutput};
 use maki_config::UnattendedAsks;
 use maki_lua::{RestoreItem, RestoreReason};
 use maki_protocol::{
-    ApiError, AskAnswer, AskId, AskKinds, Attendance, FileContext, Origin, PermissionAnswer,
-    Question, RejectCode, SessionView, Subscriber, SubscriptionId, ToolCallId, ToolStatus, feature,
+    ApiError, AskAnswer, AskId, AskKinds, FileContext, Origin, PermissionAnswer, Question,
+    RejectCode, SessionView, ToolCallId, ToolStatus, feature,
 };
 use serde_json::Value;
 use tokio::fs;
@@ -54,9 +52,6 @@ const ALREADY_RESOLVED: &str = "the ask was resolved before this answer arrived"
 pub(crate) struct RaisedQuestion {
     pub(crate) questions: Vec<Question>,
     pub(crate) call: Option<ToolCallId>,
-    /// The agent's name of the run its call started in, which a moved call
-    /// outlives.
-    pub(crate) run_id: u64,
     /// The model's call it was asked in, like the `batch` around it.
     pub(crate) scope: Option<Arc<CallScope>>,
     pub(crate) reply: oneshot::Sender<AskAnswer>,
@@ -81,7 +76,6 @@ pub(crate) fn question_tool(
             let raised = RaisedQuestion {
                 questions: questions.clone(),
                 call: call.clone().map(ToolCallId),
-                run_id: ctx.event_tx.run_id(),
                 scope: ctx.call.clone(),
                 reply,
             };
@@ -134,65 +128,6 @@ fn answered_call(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum AskKind {
-    Permission,
-    Question,
-    Auth,
-}
-
-impl AskKind {
-    fn rendered_by(self, kinds: &AskKinds) -> bool {
-        match self {
-            Self::Permission => kinds.permission,
-            Self::Question => kinds.question,
-            Self::Auth => kinds.auth,
-        }
-    }
-}
-
-/// Who may answer an ask.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Audience {
-    pub(crate) kind: AskKind,
-    /// Every subscription that gave the asking work. Empty when any of it
-    /// came from no subscription (a wake, a plugin), which follows the
-    /// session default.
-    pub(crate) given_by: Vec<SubscriptionId>,
-}
-
-/// Whether the host settles an ask in its subscribers' place: a permission
-/// of work that only `AutoAllow` ones gave. `attendance` knows none for a
-/// subscription that left, so its work waits. Every other ask is raised for
-/// whoever answers it (decision 5).
-pub(crate) fn allowed_once<'a>(
-    audience: &Audience,
-    attendance: impl Fn(&SubscriptionId) -> Option<&'a Attendance>,
-) -> bool {
-    audience.kind == AskKind::Permission
-        && !audience.given_by.is_empty()
-        && audience
-            .given_by
-            .iter()
-            .all(|by| matches!(attendance(by), Some(Attendance::AutoAllow)))
-}
-
-/// Whether subscription `id` answers an ask: it renders the kind
-/// (decision 6) and someone sits behind it. An `AutoAllow` script attends
-/// only the work it alone gave, whose permissions the host already allowed,
-/// so the asks of a TUI's run or a wake still count as unattended while
-/// only scripts are attached. `Unattended` answers nothing.
-pub(crate) fn answers(id: &SubscriptionId, subscriber: &Subscriber, audience: &Audience) -> bool {
-    let attends = match subscriber.attendance {
-        Attendance::Interactive => true,
-        Attendance::AutoAllow => {
-            !audience.given_by.is_empty() && audience.given_by.iter().all(|by| by == id)
-        }
-        Attendance::Unattended | Attendance::Unknown(_) => false,
-    };
-    attends && audience.kind.rendered_by(&subscriber.asks)
-}
-
 /// Whoever is parked on an ask.
 pub(crate) enum Waiter {
     /// The agent that sent `PermissionRequest { id: request }`, listening on
@@ -211,6 +146,15 @@ pub(crate) enum Waiter {
 }
 
 impl Waiter {
+    /// Whether a client that shows `asks` can answer it (decision 5).
+    pub(crate) fn is_shown_by(&self, asks: &AskKinds) -> bool {
+        match self {
+            Self::Permission { .. } => asks.permission,
+            Self::Question { .. } => asks.question,
+            Self::Login { .. } => asks.auth,
+        }
+    }
+
     /// `false` when `answer` is not one this waiter can take.
     fn takes(&self, answer: &AskAnswer) -> bool {
         match self {
@@ -282,9 +226,8 @@ struct Pending {
     origin: Option<Origin>,
     /// The call parked on it, when one is known.
     call: Option<ToolCallId>,
-    audience: Audience,
     waiter: Waiter,
-    /// Whether an attached subscriber answers its kind.
+    /// Whether an attached subscriber renders its kind.
     attended: bool,
     /// When `unattended_asks = { deny_after }` denies it, while nobody
     /// attends it.
@@ -391,16 +334,9 @@ impl AskRouter {
         self.denies_at_once() || matches!(waiter, Waiter::Login { .. })
     }
 
-    /// Settles what nobody has to see: a permission [`allowed_once`], or an
-    /// unattended ask that [`Self::never_waits`]. Hands the waiter back to be
-    /// parked otherwise.
-    pub(crate) fn admit(&self, allowed: bool, attended: bool, waiter: Waiter) -> Option<Waiter> {
-        if allowed {
-            waiter.settle(AskAnswer::Permission {
-                answer: PermissionAnswer::AllowOnce,
-            });
-            return None;
-        }
+    /// Settles an unattended ask that [`Self::never_waits`]. Hands the waiter
+    /// back to be parked otherwise.
+    pub(crate) fn admit(&self, attended: bool, waiter: Waiter) -> Option<Waiter> {
         if !attended && self.never_waits(&waiter) {
             waiter.unanswered();
             return None;
@@ -413,7 +349,6 @@ impl AskRouter {
         id: AskId,
         origin: Option<Origin>,
         call: Option<ToolCallId>,
-        audience: Audience,
         waiter: Waiter,
         attended: bool,
     ) {
@@ -421,7 +356,6 @@ impl AskRouter {
             id,
             origin,
             call,
-            audience,
             waiter,
             attended,
             deadline: deadline(self.unattended, attended),
@@ -470,11 +404,11 @@ impl AskRouter {
     /// answers an ask now. Returns the asks that start to wait with nobody
     /// attending them. With a zero `deny_after` none waits, and the next
     /// deadline denies them.
-    pub(crate) fn reattend(&mut self, attends: impl Fn(&Audience) -> bool) -> Vec<AskId> {
+    pub(crate) fn reattend(&mut self, attends: impl Fn(&Waiter) -> bool) -> Vec<AskId> {
         let waits = !self.denies_at_once();
         let mut deserted = Vec::new();
         for pending in &mut self.pending {
-            let attended = attends(&pending.audience);
+            let attended = attends(&pending.waiter);
             if attended == pending.attended {
                 continue;
             }
@@ -520,19 +454,7 @@ impl AskRouter {
     /// Withdrawing denies or dismisses each, so nothing waits on an ask
     /// nobody can answer any more.
     pub(crate) fn withdraw_settled(&mut self, view: &SessionView) -> Vec<(AskId, Option<Origin>)> {
-        self.take(|pending| !pending.stands(view), &AskAnswer::Dismissed)
-    }
-
-    /// The pending asks that are `allowed` once now that a subscriber attends
-    /// as `AutoAllow`.
-    pub(crate) fn allow_once(
-        &mut self,
-        allowed: impl Fn(&Audience) -> bool,
-    ) -> Vec<(AskId, Option<Origin>)> {
-        let allow = AskAnswer::Permission {
-            answer: PermissionAnswer::AllowOnce,
-        };
-        self.take(|pending| allowed(&pending.audience), &allow)
+        self.withdraw(|pending| !pending.stands(view))
     }
 
     /// A run's end stops the waits of its session, but none of a call that
@@ -541,24 +463,17 @@ impl AskRouter {
         &mut self,
         origin: Option<&Origin>,
     ) -> Vec<(AskId, Option<Origin>)> {
-        self.take(
-            |pending| pending.ends_with_run(origin),
-            &AskAnswer::Dismissed,
-        )
+        self.withdraw(|pending| pending.ends_with_run(origin))
     }
 
-    fn take(
-        &mut self,
-        leaves: impl Fn(&Pending) -> bool,
-        answer: &AskAnswer,
-    ) -> Vec<(AskId, Option<Origin>)> {
+    fn withdraw(&mut self, leaves: impl Fn(&Pending) -> bool) -> Vec<(AskId, Option<Origin>)> {
         let (taken, kept): (Vec<Pending>, Vec<Pending>) =
             mem::take(&mut self.pending).into_iter().partition(leaves);
         self.pending = kept;
         taken
             .into_iter()
             .map(|pending| {
-                pending.waiter.settle(answer.clone());
+                pending.waiter.settle(AskAnswer::Dismissed);
                 (pending.id, pending.origin)
             })
             .collect()
@@ -687,7 +602,7 @@ pub(crate) mod tests {
     use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender, TaskHome};
     use maki_config::PluginsConfig;
     use maki_lua::{Interaction, PluginHost};
-    use maki_protocol::{ClientInfo, ClientKind, SessionId};
+    use maki_protocol::SessionId;
     use maki_storage::id::MakiId;
     use serde_json::json;
     use tempfile::TempDir;
@@ -709,12 +624,8 @@ pub(crate) mod tests {
     const PARENT_CALL: &str = "toolu_task";
     const BATCH_CALL: &str = "toolu_batch";
     const PLUGIN: &str = "batch";
-    const CLIENT: &str = "asks-tests";
-    const ME: &str = "sub-me";
-    const OTHER: &str = "sub-other";
     const DENY_AFTER: Duration = Duration::from_secs(600);
     const RUN_ID: u64 = 7;
-    const WRONG_RUN: &str = "a question names the run its call started in";
     const QUESTION_CALL: &str = "toolu_question";
     const ASKED: &str = "Which color?";
     const PICKED: &str = "Red";
@@ -723,101 +634,24 @@ pub(crate) mod tests {
     const NOT_DRAWN: &str = "the row shows what the plugin draws";
     const NOT_STORED: &str = "a reload draws the row from the stored state";
 
-    fn interactive() -> AskKinds {
-        AskKinds {
-            permission: true,
-            question: true,
-            ..AskKinds::default()
-        }
-    }
-
-    /// `givers` holds the attendance of each client that gave the work, `None`
-    /// for one that left.
-    #[test_case(AskKind::Permission, &[Some(Attendance::AutoAllow)], true ; "auto_allow_allows_a_permission_once")]
-    #[test_case(AskKind::Permission, &[Some(Attendance::AutoAllow), Some(Attendance::AutoAllow)], true ; "only_auto_allow_clients_allow_together")]
-    #[test_case(AskKind::Permission, &[Some(Attendance::AutoAllow), Some(Attendance::Interactive)], false ; "an_interactive_message_is_asked")]
-    #[test_case(AskKind::Permission, &[Some(Attendance::Interactive), Some(Attendance::AutoAllow)], false ; "an_auto_allow_message_loosens_nothing")]
-    #[test_case(AskKind::Permission, &[Some(Attendance::AutoAllow), None], false ; "a_gone_client_allows_nothing")]
-    #[test_case(AskKind::Question, &[Some(Attendance::AutoAllow)], false ; "auto_allow_still_asks_a_question")]
-    #[test_case(AskKind::Permission, &[Some(Attendance::Interactive)], false ; "interactive_is_asked")]
-    #[test_case(AskKind::Permission, &[Some(Attendance::Unattended)], false ; "unattended_is_raised_to_wait")]
-    #[test_case(AskKind::Permission, &[], false ; "host_run_follows_the_session_default")]
-    fn only_work_auto_allow_clients_gave_settles_its_permission(
-        kind: AskKind,
-        givers: &[Option<Attendance>],
-        expected: bool,
-    ) {
-        let given_by: Vec<_> = (0..givers.len())
-            .map(|nth| SubscriptionId(nth.to_string()))
-            .collect();
-        let audience = Audience {
-            kind,
-            given_by: given_by.clone(),
-        };
-
-        let allowed = allowed_once(&audience, |by| {
-            let nth = given_by.iter().position(|giver| giver == by)?;
-            givers[nth].as_ref()
-        });
-
-        assert_eq!(allowed, expected);
-    }
-
-    fn subscriber(attendance: Attendance, asks: AskKinds) -> Subscriber {
-        Subscriber {
-            attendance,
-            asks,
-            client: ClientInfo {
-                name: CLIENT.into(),
-                version: CLIENT.into(),
-                kind: ClientKind::Tui,
+    #[test_case(|_| {}, [false, false, false] ; "none")]
+    #[test_case(|asks| asks.permission = true, [true, false, false] ; "permissions")]
+    #[test_case(|asks| asks.question = true, [false, true, false] ; "questions")]
+    #[test_case(|asks| asks.auth = true, [false, false, true] ; "logins")]
+    fn a_client_attends_the_kinds_it_shows(shows: fn(&mut AskKinds), attends: [bool; 3]) {
+        let mut asks = AskKinds::default();
+        shows(&mut asks);
+        let router = router(unbounded_channel().0);
+        let waiters = [
+            router.permission_waiter(REQUEST, None).unwrap(),
+            Waiter::Question {
+                reply: oneshot::channel().0,
+                scope: None,
             },
-        }
-    }
+            router.login_waiter(None).unwrap(),
+        ];
 
-    fn permission_of(given_by: &[&str]) -> Audience {
-        Audience {
-            kind: AskKind::Permission,
-            given_by: given_by
-                .iter()
-                .map(|id| SubscriptionId((*id).into()))
-                .collect(),
-        }
-    }
-
-    #[test_case(Attendance::Interactive, interactive(), &[OTHER], true ; "interactive_attends_another_run")]
-    #[test_case(Attendance::Interactive, interactive(), &[], true ; "interactive_attends_a_wake")]
-    #[test_case(Attendance::AutoAllow, interactive(), &[ME], true ; "auto_allow_attends_its_own_run")]
-    #[test_case(Attendance::AutoAllow, interactive(), &[OTHER], false ; "auto_allow_leaves_another_run")]
-    #[test_case(Attendance::AutoAllow, interactive(), &[ME, OTHER], false ; "auto_allow_leaves_work_another_client_added_to")]
-    #[test_case(Attendance::AutoAllow, interactive(), &[], false ; "auto_allow_leaves_a_wake")]
-    #[test_case(Attendance::Interactive, AskKinds::default(), &[], false ; "renders_nothing")]
-    #[test_case(Attendance::Unattended, interactive(), &[ME], false ; "unattended_answers_nothing")]
-    #[test_case(Attendance::Unknown(json!("later")), interactive(), &[ME], false ; "unknown_attendance_answers_nothing")]
-    fn who_attends_a_permission(
-        attendance: Attendance,
-        asks: AskKinds,
-        given_by: &[&str],
-        expected: bool,
-    ) {
-        let me = SubscriptionId(ME.into());
-        let attends = answers(&me, &subscriber(attendance, asks), &permission_of(given_by));
-        assert_eq!(attends, expected);
-    }
-
-    /// The run open when the question reaches the driver may be another's.
-    #[tokio::test]
-    async fn a_question_names_the_run_its_call_started_in() {
-        let (raise, mut raised) = unbounded_channel();
-        let events = EventSender::new(unbounded_channel().0, RUN_ID);
-        let ctx = stub_ctx_with(&AgentMode::Build, Some(&events), None);
-        let input = json!({ "questions": [{ "question": ASK }] });
-
-        let called = (question_tool(raise, None).handler)(input, ctx);
-        let run = async { raised.recv().await.map(|question| question.run_id) };
-        let (_, run) = join(called, run).await;
-
-        assert_eq!(run, Some(RUN_ID), "{WRONG_RUN}");
+        assert_eq!(waiters.map(|waiter| waiter.is_shown_by(&asks)), attends);
     }
 
     /// The row holds the question too, as it does where the plugin asks by itself, and a
@@ -863,14 +697,7 @@ pub(crate) mod tests {
 
     fn park_permission(router: &mut AskRouter, id: &str, origin: Option<Origin>, attended: bool) {
         let waiter = router.permission_waiter(REQUEST, None).unwrap();
-        router.park(
-            AskId(id.into()),
-            origin,
-            None,
-            permission_of(&[]),
-            waiter,
-            attended,
-        );
+        router.park(AskId(id.into()), origin, None, waiter, attended);
     }
 
     fn subagent(answer_tx: UnboundedSender<String>) -> SubagentInfo {
@@ -936,14 +763,7 @@ pub(crate) mod tests {
         let mut router = router(root);
         let info = from_subagent.then(|| subagent(child));
         let waiter = router.permission_waiter(REQUEST, info.as_ref()).unwrap();
-        router.park(
-            AskId(ASK.into()),
-            None,
-            None,
-            permission_of(&[]),
-            waiter,
-            true,
-        );
+        router.park(AskId(ASK.into()), None, None, waiter, true);
 
         router.withdraw_thread(None);
 
@@ -1002,11 +822,11 @@ pub(crate) mod tests {
         let (root, mut root_rx) = unbounded_channel();
         let mut router = router(root);
         let unseen = router.login_waiter(None).unwrap();
-        assert!(router.admit(false, false, unseen).is_none());
+        assert!(router.admit(false, unseen).is_none());
         assert_eq!(root_rx.try_recv().ok().as_deref(), Some(LOGIN_GIVE_UP));
 
         let seen = router.login_waiter(None).unwrap();
-        assert!(router.admit(false, true, seen).is_some());
+        assert!(router.admit(true, seen).is_some());
         park_login(&mut router, ASK, None, None);
         assert_eq!(router.reattend(|_| false), [AskId(ASK.into())]);
         assert!(router.needs_input() && root_rx.try_recv().is_err());
@@ -1038,11 +858,7 @@ pub(crate) mod tests {
     ) {
         let info = child.map(subagent);
         let waiter = router.login_waiter(info.as_ref()).unwrap();
-        let audience = Audience {
-            kind: AskKind::Auth,
-            given_by: Vec::new(),
-        };
-        router.park(AskId(id.into()), origin, None, audience, waiter, true);
+        router.park(AskId(id.into()), origin, None, waiter, true);
     }
 
     fn park_question(
@@ -1050,17 +866,8 @@ pub(crate) mod tests {
         scope: Option<Arc<CallScope>>,
     ) -> oneshot::Receiver<AskAnswer> {
         let (reply, answered) = oneshot::channel();
-        router.park(
-            AskId(ASK.into()),
-            None,
-            None,
-            Audience {
-                kind: AskKind::Question,
-                given_by: Vec::new(),
-            },
-            Waiter::Question { reply, scope },
-            true,
-        );
+        let waiter = Waiter::Question { reply, scope };
+        router.park(AskId(ASK.into()), None, None, waiter, true);
         answered
     }
 
@@ -1128,24 +935,20 @@ pub(crate) mod tests {
         assert_eq!(router.expire(), [(AskId(ASK.into()), None)]);
     }
 
-    /// A wake follows the session default: an `Unattended` script attends
-    /// nothing, so `unattended_asks` decides before anyone sees the ask.
+    /// `unattended_asks` decides before anyone sees the ask.
     #[test_case(UnattendedAsks::DenyAfter(Duration::ZERO), Some(AgentAnswer::Unattended) ; "deny_now")]
     #[test_case(UnattendedAsks::Wait, None ; "wait")]
     #[tokio::test(start_paused = true)]
-    async fn a_wake_ask_with_only_a_script_attached_follows_unattended_asks(
+    async fn an_ask_nobody_shows_follows_unattended_asks(
         unattended: UnattendedAsks,
         denied: Option<AgentAnswer>,
     ) {
         let (root, mut root_rx) = unbounded_channel();
         let mut router = AskRouter::new(root, unattended);
-        let script = subscriber(Attendance::Unattended, interactive());
-        let wake = permission_of(&[]);
-        let attended = answers(&SubscriptionId(ME.into()), &script, &wake);
         let waiter = router.permission_waiter(REQUEST, None).unwrap();
 
-        if let Some(waiter) = router.admit(false, attended, waiter) {
-            router.park(AskId(ASK.into()), None, None, wake, waiter, attended);
+        if let Some(waiter) = router.admit(false, waiter) {
+            router.park(AskId(ASK.into()), None, None, waiter, false);
         }
         time::advance(DENY_AFTER * 1000).await;
 

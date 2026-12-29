@@ -26,11 +26,11 @@ use futures::poll;
 use maki_protocol::testing::FakeHost;
 use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
-    ApiError, AskAnswer, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind, Command,
-    CommandAck, CommandKey, HostInfo, ListFilter, LogEpoch, OpenSession, PermissionAnswer,
-    PermissionRule, PromptInput, RejectCode, RuleEffect, RuleLayer, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    Subscription, SubscriptionId, ToolCallId,
+    ApiError, AskAnswer, AskKinds, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
+    CommandKey, HostInfo, ListFilter, LogEpoch, OpenSession, PermissionAnswer, PermissionRule,
+    PromptInput, RejectCode, RuleEffect, RuleLayer, Seq, Sequenced, SessionApi, SessionEvent,
+    SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId, ToolCallId,
 };
 use maki_server::testing::{Case, Turn, Watch, guarded_call, scripted_host};
 use maki_server::{HostSettings, every_case};
@@ -268,7 +268,6 @@ fn older_host() -> Value {
 
 fn subscriber() -> Subscriber {
     Subscriber {
-        attendance: Attendance::Interactive,
         asks: AskKinds {
             permission: true,
             ..AskKinds::default()

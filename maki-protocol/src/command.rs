@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::VariantNames;
 
-use crate::ask::{AskAnswer, AskKinds};
+use crate::ask::AskAnswer;
 use crate::event::PermissionRule;
 use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ShellId, ToolCallId};
 use crate::open_enum::open_enum;
-use crate::session::{ApiError, Attendance, feature};
+use crate::session::{ApiError, feature};
 
 /// An intent. The host answers with events, never by mutating client state.
 /// The events a command causes carry its sender in `Sequenced::by`. A host
@@ -181,15 +181,6 @@ pub enum Command {
     McpToggle {
         server: String,
         enabled: bool,
-    },
-    /// Changes how the sender's own subscription attends asks, as
-    /// `Subscriber` set them at subscribe, with no new subscription and no
-    /// replay. `Clients` announces it, pending asks reroute at once, and an
-    /// `AutoAllow` sender's pending permissions of its own runs are allowed
-    /// once (decision 5). A rebind applies its `Subscriber` the same way.
-    Attend {
-        attendance: Attendance,
-        asks: AskKinds,
     },
     #[serde(skip)]
     Unknown(Value),

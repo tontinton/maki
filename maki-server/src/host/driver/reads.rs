@@ -15,10 +15,10 @@ use maki_agent::tools::{
 use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolOutput, ToolStartEvent};
 use maki_config::{ToolKey, UnattendedAsks};
 use maki_protocol::{
-    Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode, CancelTarget,
-    ClientInfo, ClientKind, Command, CommandKey, ExcludedTools, OpenSession, PermissionAnswer,
-    PermissionAsk, Policy, PromptInput, QuestionMode, Sequenced, SessionApi, SessionEvent,
-    SessionId, StartConfig, Subscriber, SubscriptionId,
+    Ask, AskAnswer, AskId, AskKinds, AskResolver, BackgroundMode, CancelTarget, ClientInfo,
+    ClientKind, Command, CommandKey, ExcludedTools, OpenSession, PermissionAnswer, PermissionAsk,
+    Policy, PromptInput, QuestionMode, Sequenced, SessionApi, SessionEvent, SessionId, StartConfig,
+    Subscriber, SubscriptionId,
 };
 use maki_storage::StateDir;
 use serde_json::{Value, json};
@@ -212,7 +212,7 @@ impl Rig {
             mcp_servers: Vec::new(),
         };
         let session = host.open(open).await.unwrap().id;
-        let watch = attach(&host, &session, Attendance::Interactive).await;
+        let watch = attach(&host, &session, answers()).await;
         Self {
             host,
             session,
@@ -247,14 +247,17 @@ impl Rig {
     }
 }
 
-async fn attach(host: &LocalHost, session: &SessionId, attendance: Attendance) -> Watch {
+fn answers() -> AskKinds {
+    AskKinds {
+        permission: true,
+        auth: true,
+        ..AskKinds::default()
+    }
+}
+
+async fn attach(host: &LocalHost, session: &SessionId, asks: AskKinds) -> Watch {
     let subscriber = Subscriber {
-        attendance,
-        asks: AskKinds {
-            permission: true,
-            auth: true,
-            ..AskKinds::default()
-        },
+        asks,
         client: ClientInfo {
             name: CLIENT.into(),
             version: CLIENT.into(),
@@ -372,7 +375,7 @@ fn a_client_that_left_meanwhile_does_not_attend() {
     with_one_disk_thread(async {
         let input = json!({ PATH_FIELD: FILE });
         let mut rig = Rig::new(input, UnattendedAsks::DenyAfter(DENY_AFTER)).await;
-        let mut left = attach(&rig.host, &rig.session, Attendance::Unattended).await;
+        let mut left = attach(&rig.host, &rig.session, AskKinds::default()).await;
         let _hung = rig.reading().await;
         rig.host.detach(&rig.watch.id).await.unwrap();
         advance(DISK_LIMIT).await;

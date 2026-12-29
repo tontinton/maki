@@ -87,69 +87,23 @@ subscription.
 - A detach is final. The subscription leaves `Clients` at once and cannot be rebound.
 - Nothing but an explicit close ends a hosted session.
 
-## 5. Attendance is per subscriber
+## 5. An ask goes to whoever can show it
 
-**Decision.** Attendance (`Interactive`, `Unattended`, `AutoAllow`) belongs to the
-subscriber, not the session.
+**Decision.** Dec 29. A subscriber says which asks it can show (`AskKinds`), and nothing else
+decides. An ask is attended while an attached client shows its kind, whoever's work it comes from.
+Else it waits or is denied (decision 7). The host never allows anything by itself.
 
-**Why.** A TUI and a `-p --remote` script can watch the same session with different
-answering policies.
+This replaces `Attendance`, `Command::Attend` and the notes on who gave a run its work. They were
+for a script and a person in one session, which `--remote` no longer allows (decision 40).
 
 **Consequences.**
-- An ask follows the policy of the client whose prompt started the run the asking work
-  started in. A call or a subagent keeps that client for life, also once it moved to the
-  background and the run ended, whoever's run is open by then. Else an `AutoAllow` script
-  that starts a run would allow, unseen, what an interactive client's background work
-  asks. A subagent nested in a call or another subagent has the client of what opened it.
-- A client that messages a subagent gave it work too. So a subagent's asks are allowed at
-  once only while every client that gave it work is `AutoAllow`. A message from an
-  `Interactive` client holds for the subagent's life, also once that client left, and for
-  what the subagent opens, which asks under its stamp or not at all. A message from an
-  `AutoAllow` client never loosens the work of an `Interactive` one. An ask that is not
-  allowed goes to whoever may answer it.
-- The `task_message` tool follows the same rule: the message is the work of the client
-  whose run's model sent it. The subagent's control notes that run, and the host reads its
-  sender. A wake has no sender, so once its model messages a subagent, the asks of that
-  subagent follow the session default. With only scripts attached they then wait, as the
-  wake's own asks do.
-- **A steer gives work to the run that reads it.** From its `Steered` on, the asks of that run,
-  of its background work and of its subagents follow every client the run has work from. So
-  they are allowed at once only while each of those is `AutoAllow`, and once an `Interactive`
-  client steered into the run of a script, they go to whoever may answer. That holds for the
-  subagents the run already had too, since no ask says which prompt it comes from. A steer that
-  is still queued changes nothing, nor does it for an ask that is open. A woken run that reads
-  one still follows the session default.
-- The host finds the clients by the agent's id of the run, which every event of the work
-  carries. The sender comes off that run in the fold, and who steered it is noted beside the fold
-  as the steer lands. A question goes the same way.
-- A run's end withdraws the asks of its own calls only. A question from a call that moved
-  to the background waits until it is answered or that call ends.
-- Once a client that gave the work is gone, the asks wait for any `Interactive`
-  subscriber, else `unattended_asks` decides (decision 7). They never pass to an
-  `AutoAllow` client whose run is open.
-- A session a plugin opened by itself, by chat session id (decision 30), never asks: it
-  has no answer channel, so the agent denies what would need one. The host's own check,
-  which gives such an ask no sender, is defensive.
-- Background wakes follow the session default: only `Interactive` subscribers attend
-  their asks. With none attached, `unattended_asks` decides (decision 7).
-- `AutoAllow` answers allow-once. It never writes `session_rules` or `yolo`.
-- `AutoAllow` attends only the runs it started and the work they left behind, while no
-  other client gave to that work. With only such scripts attached, all other asks count
-  as unattended for `needs_input`, `AskPending` and `deny_after`.
-- A subscriber changes its own attendance and `AskKinds` with `Command::Attend`, like
-  an SDK permission-mode switch. It is a command on its subscription, not a new
-  subscribe, so nothing replays and its queued items and asks keep their sender.
-  `Clients` announces the change, pending asks reroute at once as on a detach, and a
-  subscriber that is now `AutoAllow` allows once the pending permissions of runs it
-  started and their background work, unless a client that is not gave to that work too.
-  The SDK frontend's rebind-based switch moves to it in WP9 commit 2 or a follow-up.
-- A rebind applies its `Subscriber` on that same path. So a reconnect never undoes an
-  `Attend`, nor leaves its own run waiting on a permission it now allows. A
-  reconnecting client sends its current attendance.
-- `Attendance` stays a unit enum (decision 19). A mode that allows only some tools
-  unasked, like an SDK `allowedTools`, is a sibling field `auto_allow_tools: Vec<String>`
-  (tool keys spelled as in config, empty by default) on `Subscriber` and
-  `Command::Attend`, never data on `AutoAllow`. It changes what `Attend` means.
+- A client that answers by itself, as the SDK does in `bypassPermissions`, has a session of its
+  own, on a host in its own process. On a shared one it would allow what the work of others asks.
+- A rebind applies its `Subscriber`, and the pending asks follow at once.
+- A run's end withdraws the asks of its own calls only. A question from a call that moved to the
+  background waits until it is answered or that call ends.
+- A session a plugin opened by itself (decision 30) never asks. It has no answer channel, so the
+  agent denies what would need one.
 
 ## 6. Tool set frozen per frame
 
@@ -404,8 +358,7 @@ names the subscription whose command caused an event. A full-replace `Clients` e
 lists every attached subscription with its `Subscriber`.
 `SubscriptionId` is a host-minted string, never reused, even across host restarts.
 
-**Why.** Decision 5 routes an ask by the client whose prompt started the run, and
-"answered on <client>" and "changed by another client" need a source. With a bare
+**Why.** "Answered on <client>" and "changed by another client" need a source. With a bare
 `SessionId` the host cannot tell two clients apart. One envelope field covers every
 event a command causes, so no event grows its own `by`. Likewise any command can be
 resent after a lost ack, so the key sits on the envelope, not on a few variants.
@@ -413,8 +366,7 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 **Consequences.**
 - Every command needs a subscription. A frontend subscribes before it sends.
 - Each `QueueItem` names its sender. `RunStarted` names its items, and its `by` is the
-  first item's sender, so the fold knows whose attendance the run follows (decision 5).
-  Host-queued items have no sender and follow the session default.
+  first item's sender. Host-queued items have no sender.
 - A run opens when the agent starts it, not when the host hands over the work, so a run
   the agent starts first (a compaction a plugin asked for) keeps its own cause. Work that
   fails before its run starts still gets one run, which ends in the error.
@@ -486,11 +438,11 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - A subscription whose stream dropped (connection lost, or the host dropped a slow
   subscriber) stays in `Clients` and rebindable for a grace period. Its length is a host
   setting, not on the wire. `SubscribeRequest::rebind` takes the id over, so the asks
-  routed to it and the items it queued stay live across a reconnect. After the grace
-  period its asks and items follow the session default.
+  routed to it and the items it queued stay live across a reconnect. The end of the
+  grace period counts as a detach.
 - An explicit `detach` is final. The subscription leaves `Clients` at once, its pending
-  asks reroute at once per `unattended_asks` (decision 7) and its items follow the
-  session default. A detached, unknown or expired id gets a fresh one.
+  asks reroute at once per `unattended_asks` (decision 7) and its items still run. A
+  detached, unknown or expired id gets a fresh one.
 
 ## 16. Queue items are the unit of work
 
@@ -508,7 +460,7 @@ later run, which the agent's input-id watermark does today.
 **Consequences.**
 - Mode is a permission boundary and workflow picks the tool catalog, so items only share
   a run when both match, as `shared_queue` batches them today. They must also share a
-  sender and an `InputSource`, since asks follow the sender's attendance and plugins
+  sender and an `InputSource`, since the run goes by the name of its sender and plugins
   read the source. Only an explicit steer crosses these lines.
 - Every queued item ends with exactly one terminal fact: the `RunEnded` of the run that
   names it, or `ItemDropped { item, reason }` when it leaves the queue without running
@@ -537,11 +489,10 @@ later run, which the agent's input-id watermark does today.
   landing it, it drops `Removed` instead of queueing again. Named by a remove and a
   cancel, it drops once, for the first. What was taken and named stays host-only
   (decision 11).
-- What the first interactive client types under the session's own mode and workflow steers a
-  run a result woke, as if that client had sent the run. Its asks follow the session default
-  all the same. Another client's prompt waits for the end of the run, and any client's steer
-  joins. The host picks the client as the run starts, so one that attaches later has to steer
-  too, like a phone that comes back.
+- What the first client that shows permissions types under the session's own mode and workflow
+  steers a run a result woke, as if that client had sent the run. Another client's prompt waits
+  for the end of the run, and any client's steer joins. The host picks the client as the run
+  starts, so one that attaches later has to steer too, like a phone that comes back.
 - Compactions never steer. Prompts that queue up behind a run without steering it go
   out together as one run, as the TUI batched them.
 - Every prompt commits its user message under its item, the one that drives a run and
@@ -1024,7 +975,9 @@ redials, so the transport only has to carry bytes.
   Never the env, the command line, the socket or the state directory.
 - **The log** of the last start moves to `.log.1`, so the end a failed start shows is its own.
 - **What travels.** A session starts from its open request alone (decision 24): `-m` and `--yolo` go in
-  `StartConfig`. Flags only a local stack reads are refused rather than dropped.
+  `StartConfig`. Flags only a local stack reads are refused rather than dropped. A session that is
+  live already ignores the `StartConfig` (decision 6). If yolo is off there, the TUI says that
+  `--yolo` did nothing. The host does not turn it on, since other clients may be on the session.
 - **A dropped link** leaves the run in the host. The TUI dials again, and an editor with its next
   open (decision 26).
 - **A host that does not come up** is given up on after five starts in a row.
@@ -1835,10 +1788,9 @@ session is the wrong machine.
 - **What keeps others from running `!`.** It takes a subscription, and with it the user's own
   socket, ssh login or pipe (decisions 27 and 28). The host reads no `!` out of the text of a
   prompt, a draft or a command, so neither the model nor a plugin can have it run a line that way.
-  No permission rule and no `Attendance` is asked, since the user typed the line: a script that
-  attends as `AutoAllow` may send one too, and a session nobody attends has nobody who could. In a
-  folder the user does not trust it runs, as maki reads nothing of the project for it. Keys of
-  providers are not in its environment.
+  No permission rule is asked, since the user typed the line. In a folder the user does not trust
+  it runs, as maki reads nothing of the project for it. Keys of providers are not in its
+  environment.
 - **Where `!` runs.** In the folder of the session as the command arrives, so in the new one after a
   `SetCwd`, and never in the one of the process.
 - **How `!` ends.** `CancelTarget::Shell` and the end of the session kill its process group. The

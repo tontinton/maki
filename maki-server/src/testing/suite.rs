@@ -20,14 +20,14 @@ use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_agent::{Cutter, EndReason as ControlEnd};
 use maki_config::UnattendedAsks;
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, Attendance, BackgroundMode, BtwId,
-    BtwUpdate, CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
-    Cursor, CursorSide, DoneReason, DraftWriters, DropReason, EndReason, EventStream,
-    ExcludedTools, Failure, FailureKind, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode,
-    OpenSession, Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode,
-    QueueItemId, RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
-    SteerKind, StopReason, SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription,
+    ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, BackgroundMode, BtwId, BtwUpdate,
+    CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange, Cursor,
+    CursorSide, DoneReason, DraftWriters, DropReason, EndReason, EventStream, ExcludedTools,
+    Failure, FailureKind, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession,
+    Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId,
+    RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent,
+    SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind,
+    StopReason, SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription,
     SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, feature,
 };
 use maki_providers::{Message, Role};
@@ -58,7 +58,6 @@ const DRAFT: &str = "half a thought";
 const REPLY: &str = "done";
 const THINKING: &str = "thinking it over";
 const GUARDED_CALL: &str = "toolu_guarded";
-const SECOND_GUARDED_CALL: &str = "toolu_guarded_again";
 const DELEGATE_CALL: &str = "toolu_delegate";
 const HELD_CALL: &str = "toolu_held";
 const LIVE_CALL: &str = "toolu_live";
@@ -123,8 +122,6 @@ const NOT_JOINED: &str = "a steer joins the run in flight whatever its mode";
 const NOT_MARKED: &str = "the fold tells a steer from a prompt";
 const CUT_BY_REMOVE: &str = "a remove never cuts the run that took its item";
 const SPEND_HIDDEN: &str = "a resumed session shows what it spent before from the first event";
-const REPLAYED: &str = "attend changes the subscription without a replay";
-const NOT_REANNOUNCED: &str = "clients announces the sender's new attendance";
 const PROMPT_UNNAMED: &str = "a prompt's message has its queue item's id";
 const IDS_CHANGED: &str = "a reopen announces the ids the session had";
 const RESEND_ACTED: &str = "a prompt resent after a reopen acts no more";
@@ -149,9 +146,7 @@ const NOT_LISTED_WHILE_IT_RAN: &str =
 const BACKGROUND_LOST: &str = "a client that attaches later folds the same background work";
 const NOT_ANNOUNCED: &str = "a subagent is announced as it opens";
 const ENDED_WITH_ITS_RUN: &str = "the run's end leaves this subagent running";
-const WRONG_CLIENT: &str = "an ask follows every client that gave the work, not the open run";
-const LOOSENED: &str = "no later message makes a subagent's asks allowed unseen again";
-const NOT_SWITCHED: &str = "a client that switches settles the asks of its own work alone";
+const NOT_REROUTED: &str = "an ask is attended while a client that shows it is attached";
 const QUESTION_LOST: &str = "a background question outlives the runs that end meanwhile";
 const ANSWER_LOST: &str = "the answer reaches the subagent that asked";
 const NOT_WOKEN: &str = "a result wakes the idle session once, in a run nobody sent";
@@ -175,7 +170,6 @@ pub enum Case {
     KeyActsOnce,
     CancelQueuedItemThenRun,
     PermissionIsForwarded,
-    AutoAllowPersistsNothing,
     SubagentAskCarriesOrigin,
     NestedAskWithoutChannelIsDenied,
     EndInputDrainsTheQueue,
@@ -188,8 +182,6 @@ pub enum Case {
     ForgottenTaskStaysGone,
     SeveralSubscribersShareOneLog,
     AnswerRaceFirstWins,
-    AutoAllowAnswersOnlyItsOwnRuns,
-    UnattendedAskWaits,
     UnrenderedAskWaits,
     UnattendedAskDeniedAfter,
     LapsedLoginWaitsForAClient,
@@ -204,8 +196,7 @@ pub enum Case {
     ModelPolicyIsEnforced,
     SlashCommandsExpandOnTheHost,
     EveryItemEndsOnce,
-    AttendReroutesAPendingAsk,
-    RebindAppliesItsAttendance,
+    RebindWithFewerAsksLeavesThem,
     IdsSurviveAReopen,
     ForkCutsWhereAsked,
     CancelToolStopsOneCall,
@@ -233,20 +224,9 @@ pub enum Case {
     MovedCallEndsWithItsSession,
     CancelSubagentStopsAPluginSession,
     CancelSubagentStopsANestedSession,
-    AutoRunNeverAllowsAMovedSubagent,
-    AutoRunNeverAllowsANestedSubagent,
-    AutoRunNeverAllowsAPluginSession,
-    AutoRunNeverAllowsAGoneClientsSubagent,
-    AutoAllowCoversItsMovedSubagent,
-    AutoAllowCoversItsNestedSubagent,
-    AutoAllowLeavesAPluginSession,
-    GoneAutoAllowAllowsNothing,
-    InteractiveMessageEndsAutoAllow,
-    ModelMessageEndsAutoAllow,
-    AutoAllowMessageLoosensNothing,
-    AttendCoversItsBackgroundAsk,
-    RebindCoversItsBackgroundAsk,
-    BackgroundQuestionFollowsItsClient,
+    MovedSubagentAsksWhoeverShowsIt,
+    NestedSubagentAsksWhoeverShowsIt,
+    PluginSessionAsksWhoeverShowsIt,
     BackgroundQuestionOutlivesAnotherRun,
     ResultWakesAnIdleSession,
     PromptSentFirstTakesTheResultAlong,
@@ -266,7 +246,6 @@ macro_rules! every_case {
         #[test_case::test_case(Case::KeyActsOnce ; "key_acts_once")]
         #[test_case::test_case(Case::CancelQueuedItemThenRun ; "cancel_queued_item_then_run")]
         #[test_case::test_case(Case::PermissionIsForwarded ; "permission_is_forwarded")]
-        #[test_case::test_case(Case::AutoAllowPersistsNothing ; "auto_allow_persists_nothing")]
         #[test_case::test_case(Case::SubagentAskCarriesOrigin ; "subagent_ask_carries_origin")]
         #[test_case::test_case(Case::NestedAskWithoutChannelIsDenied ; "nested_ask_without_channel_is_denied")]
         #[test_case::test_case(Case::EndInputDrainsTheQueue ; "end_input_drains_the_queue")]
@@ -279,8 +258,6 @@ macro_rules! every_case {
         #[test_case::test_case(Case::ForgottenTaskStaysGone ; "forgotten_task_stays_gone")]
         #[test_case::test_case(Case::SeveralSubscribersShareOneLog ; "several_subscribers_share_one_log")]
         #[test_case::test_case(Case::AnswerRaceFirstWins ; "answer_race_first_wins")]
-        #[test_case::test_case(Case::AutoAllowAnswersOnlyItsOwnRuns ; "auto_allow_answers_only_its_own_runs")]
-        #[test_case::test_case(Case::UnattendedAskWaits ; "unattended_ask_waits")]
         #[test_case::test_case(Case::UnrenderedAskWaits ; "unrendered_ask_waits")]
         #[test_case::test_case(Case::UnattendedAskDeniedAfter ; "unattended_ask_denied_after")]
         #[test_case::test_case(Case::LapsedLoginWaitsForAClient ; "a_lapsed_login_waits_for_a_client_that_shows_it")]
@@ -295,8 +272,7 @@ macro_rules! every_case {
         #[test_case::test_case(Case::ModelPolicyIsEnforced ; "model_policy_is_enforced")]
         #[test_case::test_case(Case::SlashCommandsExpandOnTheHost ; "slash_commands_expand_on_the_host")]
         #[test_case::test_case(Case::EveryItemEndsOnce ; "every_item_ends_once")]
-        #[test_case::test_case(Case::AttendReroutesAPendingAsk ; "attend_reroutes_a_pending_ask")]
-        #[test_case::test_case(Case::RebindAppliesItsAttendance ; "rebind_applies_its_attendance")]
+        #[test_case::test_case(Case::RebindWithFewerAsksLeavesThem ; "a_rebind_with_fewer_asks_leaves_them_unattended")]
         #[test_case::test_case(Case::IdsSurviveAReopen ; "ids_survive_a_reopen")]
         #[test_case::test_case(Case::ForkCutsWhereAsked ; "fork_cuts_where_asked")]
         #[test_case::test_case(Case::CancelToolStopsOneCall ; "cancel_tool_stops_one_call")]
@@ -324,20 +300,9 @@ macro_rules! every_case {
         #[test_case::test_case(Case::MovedCallEndsWithItsSession ; "moved_call_ends_with_its_session")]
         #[test_case::test_case(Case::CancelSubagentStopsAPluginSession ; "cancel_subagent_stops_a_plugin_session")]
         #[test_case::test_case(Case::CancelSubagentStopsANestedSession ; "cancel_subagent_stops_a_nested_session")]
-        #[test_case::test_case(Case::AutoRunNeverAllowsAMovedSubagent ; "auto_run_never_allows_a_moved_subagent")]
-        #[test_case::test_case(Case::AutoRunNeverAllowsANestedSubagent ; "auto_run_never_allows_a_nested_subagent")]
-        #[test_case::test_case(Case::AutoRunNeverAllowsAPluginSession ; "auto_run_never_allows_a_plugin_session")]
-        #[test_case::test_case(Case::AutoRunNeverAllowsAGoneClientsSubagent ; "auto_run_never_allows_a_gone_clients_subagent")]
-        #[test_case::test_case(Case::AutoAllowCoversItsMovedSubagent ; "auto_allow_covers_its_moved_subagent")]
-        #[test_case::test_case(Case::AutoAllowCoversItsNestedSubagent ; "auto_allow_covers_its_nested_subagent")]
-        #[test_case::test_case(Case::AutoAllowLeavesAPluginSession ; "auto_allow_leaves_a_plugin_session")]
-        #[test_case::test_case(Case::GoneAutoAllowAllowsNothing ; "gone_auto_allow_allows_nothing")]
-        #[test_case::test_case(Case::InteractiveMessageEndsAutoAllow ; "interactive_message_ends_auto_allow")]
-        #[test_case::test_case(Case::ModelMessageEndsAutoAllow ; "model_message_ends_auto_allow")]
-        #[test_case::test_case(Case::AutoAllowMessageLoosensNothing ; "auto_allow_message_loosens_nothing")]
-        #[test_case::test_case(Case::AttendCoversItsBackgroundAsk ; "attend_covers_its_background_ask")]
-        #[test_case::test_case(Case::RebindCoversItsBackgroundAsk ; "rebind_covers_its_background_ask")]
-        #[test_case::test_case(Case::BackgroundQuestionFollowsItsClient ; "background_question_follows_its_client")]
+        #[test_case::test_case(Case::MovedSubagentAsksWhoeverShowsIt ; "a_moved_subagent_asks_whoever_shows_it")]
+        #[test_case::test_case(Case::NestedSubagentAsksWhoeverShowsIt ; "a_nested_subagent_asks_whoever_shows_it")]
+        #[test_case::test_case(Case::PluginSessionAsksWhoeverShowsIt ; "a_plugin_session_asks_whoever_shows_it")]
         #[test_case::test_case(Case::BackgroundQuestionOutlivesAnotherRun ; "background_question_outlives_another_run")]
         #[test_case::test_case(Case::ResultWakesAnIdleSession ; "result_wakes_an_idle_session")]
         #[test_case::test_case(Case::PromptSentFirstTakesTheResultAlong ; "prompt_sent_first_takes_the_result_along")]
@@ -358,10 +323,6 @@ impl Case {
             Self::PromptRunEndsWithTotals | Self::KeyActsOnce => vec![Turn::Text(REPLY)],
             Self::CancelQueuedItemThenRun => vec![Turn::Stall(THINKING)],
             Self::PermissionIsForwarded => guarded_then_reply(GUARDED_CALL).into(),
-            Self::AutoAllowPersistsNothing => guarded_then_reply(GUARDED_CALL)
-                .into_iter()
-                .chain(guarded_then_reply(SECOND_GUARDED_CALL))
-                .collect(),
             Self::SubagentAskCarriesOrigin => delegate_then_reply(true).into(),
             Self::NestedAskWithoutChannelIsDenied => delegate_then_reply(false).into(),
             Self::EndInputDrainsTheQueue => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
@@ -399,28 +360,17 @@ impl Case {
             Self::CancelToolStopsANestedSubagent | Self::CancelSubagentStopsANestedSession => {
                 outlive_then_reply(Outliving::Nested).into()
             }
-            Self::AutoRunNeverAllowsAMovedSubagent
-            | Self::AutoRunNeverAllowsAGoneClientsSubagent
-            | Self::AutoAllowCoversItsMovedSubagent
-            | Self::GoneAutoAllowAllowsNothing
-            | Self::InteractiveMessageEndsAutoAllow
-            | Self::AutoAllowMessageLoosensNothing
-            | Self::AttendCoversItsBackgroundAsk
-            | Self::RebindCoversItsBackgroundAsk => outlive_then_stall(Outliving::Task),
-            Self::ModelMessageEndsAutoAllow => {
-                messaged_then_stall(outlive_then_reply(Outliving::Task))
-            }
-            Self::BackgroundQuestionFollowsItsClient
-            | Self::BackgroundQuestionOutlivesAnotherRun => messaged_then_stall([
+            Self::MovedSubagentAsksWhoeverShowsIt => outlive_then_stall(Outliving::Task),
+            Self::NestedSubagentAsksWhoeverShowsIt => outlive_then_stall(Outliving::Nested),
+            Self::PluginSessionAsksWhoeverShowsIt => outlive_then_stall(Outliving::PluginSession),
+            // The model of the second run messages the work the first one left
+            // behind, and that run stays open while the work asks.
+            Self::BackgroundQuestionOutlivesAnotherRun => vec![
                 Turn::tool(MOVED_CALL, INQUIRE_TOOL, json!({})),
                 Turn::Text(REPLY),
-            ]),
-            Self::AutoRunNeverAllowsANestedSubagent | Self::AutoAllowCoversItsNestedSubagent => {
-                outlive_then_stall(Outliving::Nested)
-            }
-            Self::AutoRunNeverAllowsAPluginSession | Self::AutoAllowLeavesAPluginSession => {
-                outlive_then_stall(Outliving::PluginSession)
-            }
+                Turn::tool(MESSAGE_CALL, MESSAGE_TOOL, json!({})),
+                Turn::Stall(THINKING),
+            ],
             Self::ResultWakesAnIdleSession | Self::HoldPutsWakesOff => {
                 moved_then(DetachedEnd::Finished, [Turn::Text(REPLY)])
             }
@@ -470,23 +420,17 @@ impl Case {
             Self::EveryItemEndsOnce => vec![Turn::Stall(THINKING)],
             Self::SeveralSubscribersShareOneLog => vec![Turn::Text(REPLY)],
             Self::AnswerRaceFirstWins
-            | Self::UnattendedAskWaits
             | Self::UnrenderedAskWaits
             | Self::UnattendedAskDeniedAfter
             | Self::DroppedStreamRebinds
             | Self::ResumeFromEverySeq
-            | Self::AttendReroutesAPendingAsk
-            | Self::RebindAppliesItsAttendance => guarded_then_reply(GUARDED_CALL).into(),
+            | Self::RebindWithFewerAsksLeavesThem => guarded_then_reply(GUARDED_CALL).into(),
             Self::LapsedLoginWaitsForAClient | Self::LoginWithdrawnByEscRetriesNothing => {
                 vec![Turn::LoginLapsed, Turn::Text(REPLY)]
             }
             Self::LoginNobodyCanShowFailsTheRun => blind_clients()
                 .iter()
                 .flat_map(|_| [Turn::LoginLapsed, Turn::Text(REPLY)])
-                .collect(),
-            Self::AutoAllowAnswersOnlyItsOwnRuns => guarded_then_reply(GUARDED_CALL)
-                .into_iter()
-                .chain(guarded_then_reply(SECOND_GUARDED_CALL))
                 .collect(),
         }
     }
@@ -514,7 +458,6 @@ impl Case {
             Self::KeyActsOnce => key_acts_once(api, cwd).await,
             Self::CancelQueuedItemThenRun => cancel_queued_item_then_run(api, cwd).await,
             Self::PermissionIsForwarded => permission_is_forwarded(api, cwd).await,
-            Self::AutoAllowPersistsNothing => auto_allow_persists_nothing(api, cwd).await,
             Self::SubagentAskCarriesOrigin => subagent_ask_carries_origin(api, cwd).await,
             Self::NestedAskWithoutChannelIsDenied => {
                 nested_ask_without_channel_is_denied(api, cwd).await;
@@ -531,17 +474,7 @@ impl Case {
                 several_subscribers_share_one_log(api, cwd).await;
             }
             Self::AnswerRaceFirstWins => answer_race_first_wins(api, cwd).await,
-            Self::AutoAllowAnswersOnlyItsOwnRuns => {
-                auto_allow_answers_only_its_own_runs(api, cwd).await;
-            }
-            Self::UnattendedAskWaits => {
-                let unattended = subscriber(Attendance::Unattended, permissions());
-                unattended_ask_waits(api, cwd, unattended).await;
-            }
-            Self::UnrenderedAskWaits => {
-                let renders_nothing = subscriber(Attendance::Interactive, AskKinds::default());
-                unattended_ask_waits(api, cwd, renders_nothing).await;
-            }
+            Self::UnrenderedAskWaits => unrendered_ask_waits(api, cwd).await,
             Self::UnattendedAskDeniedAfter => unattended_ask_denied_after(api, cwd).await,
             Self::LapsedLoginWaitsForAClient => lapsed_login_waits_for_a_client(api, cwd).await,
             Self::LoginNobodyCanShowFailsTheRun => {
@@ -563,8 +496,9 @@ impl Case {
                 slash_commands_expand_on_the_host(api, cwd).await;
             }
             Self::EveryItemEndsOnce => every_item_ends_once(api, cwd).await,
-            Self::AttendReroutesAPendingAsk => attend_reroutes_a_pending_ask(api, cwd).await,
-            Self::RebindAppliesItsAttendance => rebind_applies_its_attendance(api, cwd).await,
+            Self::RebindWithFewerAsksLeavesThem => {
+                rebind_with_fewer_asks_leaves_them(api, cwd).await;
+            }
             Self::IdsSurviveAReopen => ids_survive_a_reopen(api, cwd).await,
             Self::ForkCutsWhereAsked => fork_cuts_where_asked(api, cwd).await,
             Self::CancelToolStopsOneCall => cancel_tool_stops_one_call(api, cwd).await,
@@ -609,48 +543,10 @@ impl Case {
             Self::CancelSubagentStopsANestedSession => {
                 cancel_stops_an_outliving_subagent(api, cwd, true).await;
             }
-            Self::AutoRunNeverAllowsAMovedSubagent
-            | Self::AutoRunNeverAllowsANestedSubagent
-            | Self::AutoRunNeverAllowsAPluginSession => {
-                let opener = Attendance::Interactive;
-                outliving_work_asks(api, cwd, opener, Messenger::Opener, false).await;
-            }
-            Self::AutoRunNeverAllowsAGoneClientsSubagent => {
-                let opener = Attendance::Interactive;
-                outliving_work_asks(api, cwd, opener, Messenger::OtherAlone, false).await;
-            }
-            Self::AutoAllowMessageLoosensNothing => {
-                let opener = Attendance::Interactive;
-                outliving_work_asks(api, cwd, opener, Messenger::Other, false).await;
-            }
-            Self::AutoAllowCoversItsMovedSubagent | Self::AutoAllowCoversItsNestedSubagent => {
-                let opener = Attendance::AutoAllow;
-                outliving_work_asks(api, cwd, opener, Messenger::Opener, true).await;
-            }
-            Self::AutoAllowLeavesAPluginSession => {
-                let opener = Attendance::AutoAllow;
-                outliving_work_asks(api, cwd, opener, Messenger::Opener, false).await;
-            }
-            Self::GoneAutoAllowAllowsNothing => {
-                let opener = Attendance::AutoAllow;
-                outliving_work_asks(api, cwd, opener, Messenger::OtherAlone, false).await;
-            }
-            Self::InteractiveMessageEndsAutoAllow => {
-                let opener = Attendance::AutoAllow;
-                outliving_work_asks(api, cwd, opener, Messenger::Other, false).await;
-            }
-            Self::ModelMessageEndsAutoAllow => {
-                let opener = Attendance::AutoAllow;
-                outliving_work_asks(api, cwd, opener, Messenger::OthersModel, false).await;
-            }
-            Self::AttendCoversItsBackgroundAsk => {
-                switch_covers_a_background_ask(api, cwd, false).await;
-            }
-            Self::RebindCoversItsBackgroundAsk => {
-                switch_covers_a_background_ask(api, cwd, true).await;
-            }
-            Self::BackgroundQuestionFollowsItsClient => {
-                background_question_follows_its_client(api, cwd).await;
+            Self::MovedSubagentAsksWhoeverShowsIt
+            | Self::NestedSubagentAsksWhoeverShowsIt
+            | Self::PluginSessionAsksWhoeverShowsIt => {
+                outliving_work_asks_whoever_shows_it(api, cwd).await;
             }
             Self::BackgroundQuestionOutlivesAnotherRun => {
                 background_question_outlives_another_run(api, cwd).await;
@@ -717,18 +613,6 @@ fn outlive_then_stall(under: Outliving) -> Vec<Turn> {
     outlive_then_reply(under)
         .into_iter()
         .chain([Turn::Stall(THINKING)])
-        .collect()
-}
-
-/// The model of the second run messages the work `first` left behind, and
-/// that run stays open while the work asks.
-fn messaged_then_stall(first: [Turn; 2]) -> Vec<Turn> {
-    first
-        .into_iter()
-        .chain([
-            Turn::tool(MESSAGE_CALL, MESSAGE_TOOL, json!({})),
-            Turn::Stall(THINKING),
-        ])
         .collect()
 }
 
@@ -936,13 +820,6 @@ impl Watch {
         .await
     }
 
-    /// Whether this subscription read anything but its own catch-up again.
-    fn replayed(&self) -> bool {
-        self.seen
-            .iter()
-            .any(|event| matches!(event.event, SessionEvent::ReplayComplete))
-    }
-
     /// Reads to the end of the stream.
     async fn rest(&mut self) -> &[Sequenced] {
         while let Some(event) = self.events.next().await {
@@ -952,15 +829,10 @@ impl Watch {
         &self.seen
     }
 
-    fn asks(&self) -> usize {
+    fn asked(&self) -> bool {
         self.seen
             .iter()
-            .filter(|event| matches!(event.event, SessionEvent::Ask { .. }))
-            .count()
-    }
-
-    fn asked(&self) -> bool {
-        self.asks() > 0
+            .any(|event| matches!(event.event, SessionEvent::Ask { .. }))
     }
 
     /// The asks the catch-up raised.
@@ -1024,22 +896,22 @@ fn signs_in() -> Subscriber {
         auth: true,
         ..questions()
     };
-    subscriber(Attendance::Interactive, asks)
+    subscriber(asks)
 }
 
-/// Every kind of client that shows none: an editor or an SDK with a permission
-/// callback, one that allows all, and `-p`.
+/// Every kind of client that shows none: an editor with forms, the SDK or an
+/// editor without, and `-p`.
 fn blind_clients() -> [Subscriber; 3] {
-    [
-        subscriber(Attendance::Interactive, questions()),
-        subscriber(Attendance::AutoAllow, permissions()),
-        subscriber(Attendance::Unattended, AskKinds::default()),
-    ]
+    [subscriber(questions()), interactive(), shows_nothing()]
 }
 
-fn subscriber(attendance: Attendance, asks: AskKinds) -> Subscriber {
+/// A client that only watches, as `-p` does.
+fn shows_nothing() -> Subscriber {
+    subscriber(AskKinds::default())
+}
+
+fn subscriber(asks: AskKinds) -> Subscriber {
     Subscriber {
-        attendance,
         asks,
         client: ClientInfo {
             name: CLIENT.into(),
@@ -1050,7 +922,7 @@ fn subscriber(attendance: Attendance, asks: AskKinds) -> Subscriber {
 }
 
 fn interactive() -> Subscriber {
-    subscriber(Attendance::Interactive, permissions())
+    subscriber(permissions())
 }
 
 fn subscribe_request(
@@ -1111,13 +983,6 @@ fn set_draft(text: String, writers: Option<DraftWriters>) -> Command {
 fn queued(key: &str) -> CommandAck {
     CommandAck::Queued {
         item: QueueItemId(key.into()),
-    }
-}
-
-fn attend(attendance: Attendance) -> Command {
-    Command::Attend {
-        attendance,
-        asks: permissions(),
     }
 }
 
@@ -1314,38 +1179,6 @@ async fn permission_is_forwarded(api: &dyn SessionApi, cwd: &Path) {
     api.close(session).await.expect(CLOSE_FAILED);
 }
 
-/// An allow on the subscriber's behalf saves no rule, so the same call asks
-/// again once someone is there to answer.
-async fn auto_allow_persists_nothing(api: &dyn SessionApi, cwd: &Path) {
-    let session = open(api, cwd).await;
-    let mut auto = Watch::attach(
-        api,
-        &session,
-        subscriber(Attendance::AutoAllow, permissions()),
-    )
-    .await;
-    api.send(&auto.id, key(FIRST), prompt())
-        .await
-        .expect(SEND_FAILED);
-    auto.run_ended().await;
-    assert!(!auto.asked());
-    assert_eq!(auto.call(GUARDED_CALL).status, ToolStatus::Done);
-    api.detach(&auto.id).await.expect(DETACH_FAILED);
-
-    let mut watch = Watch::attach(api, &session, interactive()).await;
-    api.send(&watch.id, key(SECOND), prompt())
-        .await
-        .expect(SEND_FAILED);
-    let (_, id, permission) = watch.ask().await;
-    assert_eq!(permission.tool_call.0, SECOND_GUARDED_CALL);
-    api.send(&watch.id, key(THIRD), answer(&id, PermissionAnswer::Deny))
-        .await
-        .expect(SEND_FAILED);
-    watch.run_ended().await;
-
-    api.close(session).await.expect(CLOSE_FAILED);
-}
-
 /// The ask goes to the root's subscriber, names its subagent, and the
 /// answer reaches the subagent's own channel.
 async fn subagent_ask_carries_origin(api: &dyn SessionApi, cwd: &Path) {
@@ -1418,8 +1251,7 @@ async fn nested_ask_without_channel_is_denied(api: &dyn SessionApi, cwd: &Path) 
 /// queued before that run's turn ended.
 async fn end_input_drains_the_queue(api: &dyn SessionApi, cwd: &Path) {
     let session = open(api, cwd).await;
-    let unattended = subscriber(Attendance::Unattended, AskKinds::default());
-    let mut watch = Watch::attach(api, &session, unattended).await;
+    let mut watch = Watch::attach(api, &session, shows_nothing()).await;
 
     for item in [FIRST, SECOND] {
         let ack = api.send(&watch.id, key(item), prompt()).await;
@@ -1848,46 +1680,12 @@ async fn answer_race_first_wins(api: &dyn SessionApi, cwd: &Path) {
     api.close(session).await.expect(CLOSE_FAILED);
 }
 
-/// An `AutoAllow` subscriber allows the permissions of its own runs only.
-/// A run another subscriber started asks that one (decision 5).
-async fn auto_allow_answers_only_its_own_runs(api: &dyn SessionApi, cwd: &Path) {
-    let session = open(api, cwd).await;
-    let mut tui = Watch::attach(api, &session, interactive()).await;
-    let auto_allow = subscriber(Attendance::AutoAllow, permissions());
-    let mut auto = Watch::attach(api, &session, auto_allow).await;
-
-    api.send(&tui.id, key(FIRST), prompt())
-        .await
-        .expect(SEND_FAILED);
-    let (_, id, permission) = tui.ask().await;
-    assert_eq!(permission.tool_call.0, GUARDED_CALL);
-    api.send(&tui.id, key(SECOND), answer(&id, PermissionAnswer::Deny))
-        .await
-        .expect(SEND_FAILED);
-    assert_eq!(
-        tui.resolved(&id).await,
-        (AskResolver::Answered, Some(tui.id.clone()))
-    );
-    tui.run_ended().await;
-    assert_eq!(tui.call(GUARDED_CALL).status, ToolStatus::Error);
-    auto.run_ended().await;
-
-    api.send(&auto.id, key(THIRD), prompt())
-        .await
-        .expect(SEND_FAILED);
-    auto.run_ended().await;
-    assert_eq!(auto.asks(), 1);
-    assert_eq!(auto.call(SECOND_GUARDED_CALL).status, ToolStatus::Done);
-
-    api.close(session).await.expect(CLOSE_FAILED);
-}
-
 /// An ask nobody attached answers waits, even with nobody attached at all,
 /// and the session says it needs input. Whoever attaches and renders it
 /// finds it in the catch-up and answers it.
-async fn unattended_ask_waits(api: &dyn SessionApi, cwd: &Path, starter: Subscriber) {
+async fn unrendered_ask_waits(api: &dyn SessionApi, cwd: &Path) {
     let session = open(api, cwd).await;
-    let mut started = Watch::attach(api, &session, starter).await;
+    let mut started = Watch::attach(api, &session, shows_nothing()).await;
     api.send(&started.id, key(FIRST), prompt())
         .await
         .expect(SEND_FAILED);
@@ -1913,13 +1711,12 @@ async fn unattended_ask_waits(api: &dyn SessionApi, cwd: &Path, starter: Subscri
 }
 
 /// Once the last subscriber that answers it leaves, `deny_after` runs, and
-/// the ask is denied as unattended. The run goes on. An `AutoAllow` script
-/// still attached attends only its own runs, so it changes none of that.
+/// the ask is denied as unattended. The run goes on. A client still attached
+/// that cannot show the ask changes none of that.
 async fn unattended_ask_denied_after(api: &dyn SessionApi, cwd: &Path) {
     let session = open(api, cwd).await;
     let mut starter = Watch::attach(api, &session, interactive()).await;
-    let script = subscriber(Attendance::AutoAllow, permissions());
-    let mut observer = Watch::attach(api, &session, script).await;
+    let mut observer = Watch::attach(api, &session, shows_nothing()).await;
     api.send(&starter.id, key(FIRST), prompt())
         .await
         .expect(SEND_FAILED);
@@ -2075,8 +1872,7 @@ async fn dropped_stream_rebinds(api: &dyn SessionApi, cwd: &Path) {
     back.run_ended().await;
     assert_eq!(back.call(GUARDED_CALL).status, ToolStatus::Done);
 
-    let watching = subscriber(Attendance::Unattended, AskKinds::default());
-    let fresh = Watch::attach(api, &session, watching).await;
+    let fresh = Watch::attach(api, &session, shows_nothing()).await;
     back.read_to(fresh.replayed_at()).await;
     assert_eq!(back.view, fresh.view, "{RESUME_DIVERGED}");
 
@@ -2102,7 +1898,6 @@ async fn resume_from_every_seq(api: &dyn SessionApi, cwd: &Path) {
     .expect(SEND_FAILED);
     stayed.run_ended().await;
 
-    let watching = subscriber(Attendance::Unattended, AskKinds::default());
     let first = stayed.replayed_at().0;
     let last = stayed.resume_point().seq.0;
     for dropped_at in first..=last {
@@ -2110,7 +1905,7 @@ async fn resume_from_every_seq(api: &dyn SessionApi, cwd: &Path) {
             epoch: stayed.epoch.clone(),
             seq: Seq(dropped_at),
         };
-        let request = subscribe_request(&session, watching.clone(), Some(resume), None);
+        let request = subscribe_request(&session, shows_nothing(), Some(resume), None);
         let resumed = Watch::subscribe(api, request, stayed.view_at(Seq(dropped_at))).await;
         stayed.read_to(resumed.replayed_at()).await;
         assert_eq!(
@@ -2131,7 +1926,7 @@ async fn resume_from_every_seq(api: &dyn SessionApi, cwd: &Path) {
         },
     ];
     for resume in unservable {
-        let request = subscribe_request(&session, watching.clone(), Some(resume), None);
+        let request = subscribe_request(&session, shows_nothing(), Some(resume), None);
         let fresh = Watch::subscribe(api, request, SessionView::default()).await;
         stayed.read_to(fresh.replayed_at()).await;
         assert_eq!(fresh.view, stayed.view, "{RESUME_DIVERGED}");
@@ -2622,52 +2417,9 @@ fn terminal_facts(events: &[Sequenced]) -> HashMap<QueueItemId, Vec<Option<DropR
     ends
 }
 
-/// `Attend` changes the sender's own subscription on its live stream: its
-/// pending ask goes unattended at once, and turning `AutoAllow` allows it
-/// once in its name (decision 5). Nothing replays.
-async fn attend_reroutes_a_pending_ask(api: &dyn SessionApi, cwd: &Path) {
-    let session = open(api, cwd).await;
-    let mut watch = Watch::attach(api, &session, interactive()).await;
-    let me = watch.id.clone();
-    api.send(&me, key(FIRST), prompt())
-        .await
-        .expect(SEND_FAILED);
-    let (_, id, _) = watch.ask().await;
-    assert!(!needs_input(api, &session).await);
-
-    api.send(&me, key(SECOND), attend(Attendance::Unattended))
-        .await
-        .expect(SEND_FAILED);
-    let announced = watch
-        .find(|event| match &event.event {
-            SessionEvent::Clients { clients } if event.by.as_ref() == Some(&me) => clients
-                .iter()
-                .find(|client| client.subscription == me)
-                .map(|client| client.subscriber.attendance.clone()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(announced, Attendance::Unattended, "{NOT_REANNOUNCED}");
-    assert!(needs_input(api, &session).await);
-
-    api.send(&me, key(THIRD), attend(Attendance::AutoAllow))
-        .await
-        .expect(SEND_FAILED);
-    assert_eq!(
-        watch.resolved(&id).await,
-        (AskResolver::Answered, Some(me.clone()))
-    );
-    watch.run_ended().await;
-    assert_eq!(watch.call(GUARDED_CALL).status, ToolStatus::Done);
-    assert!(!watch.replayed(), "{REPLAYED}");
-
-    api.close(session).await.expect(CLOSE_FAILED);
-}
-
-/// A rebind applies its subscriber as `Attend` does, so a client that
-/// comes back as `AutoAllow` gets its pending permission allowed once in
-/// its name rather than leaving its own run waiting (decision 5).
-async fn rebind_applies_its_attendance(api: &dyn SessionApi, cwd: &Path) {
+/// A rebind applies its subscriber, so an ask that the client no longer shows
+/// waits for one that does. Nobody allows it meanwhile.
+async fn rebind_with_fewer_asks_leaves_them(api: &dyn SessionApi, cwd: &Path) {
     let session = open(api, cwd).await;
     let mut watch = Watch::attach(api, &session, interactive()).await;
     api.send(&watch.id, key(FIRST), prompt())
@@ -2675,13 +2427,22 @@ async fn rebind_applies_its_attendance(api: &dyn SessionApi, cwd: &Path) {
         .expect(SEND_FAILED);
     let (_, id, _) = watch.ask().await;
     let (me, resume, view) = watch.drop_stream();
+    assert!(!needs_input(api, &session).await);
 
-    let auto_allow = subscriber(Attendance::AutoAllow, permissions());
-    let request = subscribe_request(&session, auto_allow, Some(resume), Some(me.clone()));
+    let request = subscribe_request(&session, shows_nothing(), Some(resume), Some(me.clone()));
     let mut back = Watch::subscribe(api, request, view).await;
-    assert_eq!(back.resolved(&id).await, (AskResolver::Answered, Some(me)));
+    assert_eq!(back.id, me);
+    assert!(needs_input(api, &session).await, "{NOT_REROUTED}");
+
+    let returning = Watch::attach(api, &session, interactive()).await;
+    assert_eq!(returning.pending(), slice::from_ref(&id));
+    assert!(!needs_input(api, &session).await, "{NOT_REROUTED}");
+    let deny = answer(&id, PermissionAnswer::Deny);
+    api.send(&returning.id, key(SECOND), deny)
+        .await
+        .expect(SEND_FAILED);
     back.run_ended().await;
-    assert_eq!(back.call(GUARDED_CALL).status, ToolStatus::Done);
+    assert_eq!(back.call(GUARDED_CALL).status, ToolStatus::Error);
 
     api.close(session).await.expect(CLOSE_FAILED);
 }
@@ -2955,214 +2716,79 @@ async fn cancel_stops_an_outliving_subagent(api: &dyn SessionApi, cwd: &Path, ne
     api.close(session).await.expect(CLOSE_FAILED);
 }
 
-/// Who sends the message that makes the work a run left behind ask.
-#[derive(Clone, Copy, PartialEq)]
-enum Messenger {
-    /// The client whose run started the work.
-    Opener,
-    /// The client whose run is open.
-    Other,
-    /// `Other`, once the opener left.
-    OtherAlone,
-    /// The model of the open run, as `task_message` does.
-    OthersModel,
-}
-
-/// A subagent that outlived the run it was opened in, as another client's
-/// run starts.
-struct Outlived {
-    session: SessionId,
-    /// Whose run opened it.
-    opener: Watch,
-    /// Whose run starts now.
-    other: Watch,
-    child: SessionId,
-}
-
-impl Outlived {
-    async fn open(api: &dyn SessionApi, cwd: &Path, opener: Attendance, other: Attendance) -> Self {
-        let session = open(api, cwd).await;
-        let opener = Watch::attach(api, &session, subscriber(opener, permissions())).await;
-        let mut other = Watch::attach(api, &session, subscriber(other, permissions())).await;
-        api.send(&opener.id, key(FIRST), prompt())
-            .await
-            .expect(SEND_FAILED);
-        other.run_ended().await;
-        let subagents = &other.view.subagents;
-        let child = subagents.keys().next().expect(NOT_ANNOUNCED).clone();
-        api.send(&other.id, key(SECOND), prompt_text(FOLLOW_UP))
-            .await
-            .expect(SEND_FAILED);
-        Self {
-            session,
-            opener,
-            other,
-            child,
-        }
-    }
-
-    /// What the subagent answers next, or the ask it waits on first.
-    async fn says(&mut self) -> Result<String, AskId> {
-        let child = &self.child;
-        self.other
-            .find(|event| match &event.event {
-                SessionEvent::Ask { id, .. } => Some(Err(id.clone())),
-                SessionEvent::MessageChunk { delta, .. } => {
-                    let origin = event.origin.as_ref()?;
-                    (origin.child == *child).then(|| Ok(delta.clone()))
-                }
-                _ => None,
-            })
-            .await
-    }
+/// What the subagent `child` answers next, or the ask it waits on first.
+async fn child_says(watch: &mut Watch, child: &SessionId) -> Result<String, AskId> {
+    watch
+        .find(|event| match &event.event {
+            SessionEvent::Ask { id, .. } => Some(Err(id.clone())),
+            SessionEvent::MessageChunk { delta, .. } => {
+                let origin = event.origin.as_ref()?;
+                (origin.child == *child).then(|| Ok(delta.clone()))
+            }
+            _ => None,
+        })
+        .await
 }
 
 /// The asks a client that attaches now finds waiting.
 async fn waiting_asks(api: &dyn SessionApi, session: &SessionId) -> Vec<AskId> {
-    let newcomer = subscriber(Attendance::Interactive, questions());
+    let newcomer = subscriber(questions());
     Watch::attach(api, session, newcomer).await.pending()
 }
 
-/// A subagent opened in a run of a client that attends as `opener` asks while
-/// a client of the other attendance runs the session. Only work that
-/// `AutoAllow` clients still there gave has it `allowed` unseen. Any other
-/// ask waits for someone to answer it, whoever's run is open, and so does
-/// the next one, whoever sends the message then (decision 5).
-async fn outliving_work_asks(
-    api: &dyn SessionApi,
-    cwd: &Path,
-    opener: Attendance,
-    messenger: Messenger,
-    allowed: bool,
-) {
-    let opener_left = messenger == Messenger::OtherAlone;
-    let nobody_answers = opener == Attendance::Interactive && opener_left;
-    let other = match opener {
-        Attendance::AutoAllow => Attendance::Interactive,
-        _ => Attendance::AutoAllow,
-    };
-    let mut work = Outlived::open(api, cwd, opener, other).await;
-    if opener_left {
-        api.detach(&work.opener.id).await.expect(DETACH_FAILED);
-    }
-    let sender = match messenger {
-        Messenger::Opener => Some(work.opener.id.clone()),
-        Messenger::Other | Messenger::OtherAlone => Some(work.other.id.clone()),
-        Messenger::OthersModel => None,
-    };
-    if let Some(sender) = sender {
-        streaming_run(&mut work.other).await;
-        api.send(&sender, key(THIRD), send_to_subagent(&work.child))
-            .await
-            .expect(SEND_FAILED);
-    }
-
-    let answered = work.says().await;
-    assert_eq!(answered.is_ok(), allowed, "{WRONG_CLIENT}: {answered:?}");
-    match answered {
-        Ok(answer) => assert_eq!(answer, AgentAnswer::AllowOnce.encode()),
-        Err(ask) => {
-            assert_eq!(
-                needs_input(api, &work.session).await,
-                nobody_answers,
-                "{WRONG_CLIENT}"
-            );
-            let returning = Watch::attach(api, &work.session, interactive()).await;
-            assert_eq!(returning.pending(), slice::from_ref(&ask));
-            api.send(
-                &returning.id,
-                key(FOURTH),
-                answer(&ask, PermissionAnswer::Deny),
-            )
-            .await
-            .expect(SEND_FAILED);
-            let denied = work.says().await;
-            assert_eq!(denied, Ok(AgentAnswer::Deny.encode()), "{ANSWER_LOST}");
-            if !opener_left {
-                let again = send_to_subagent(&work.child);
-                api.send(&work.opener.id, key(FIFTH), again)
-                    .await
-                    .expect(SEND_FAILED);
-                let answered = work.says().await;
-                assert!(answered.is_err(), "{LOOSENED}: {answered:?}");
-            }
-        }
-    }
-
-    api.close(work.session).await.expect(CLOSE_FAILED);
-}
-
-/// A client that turns `AutoAllow`, by `Attend` or as it `rebinds`, allows
-/// once the pending ask of its own background work, though it came up in
-/// another client's run. That other client's own switch leaves it.
-async fn switch_covers_a_background_ask(api: &dyn SessionApi, cwd: &Path, rebinds: bool) {
-    let interactive = Attendance::Interactive;
-    let mut work = Outlived::open(api, cwd, interactive.clone(), interactive).await;
-    streaming_run(&mut work.other).await;
-    api.send(&work.opener.id, key(THIRD), send_to_subagent(&work.child))
+/// A subagent outlives the run it was opened in. The client of that run left, and
+/// the one whose run is open shows no ask. So its ask waits for whoever shows it,
+/// and the answer reaches it.
+async fn outliving_work_asks_whoever_shows_it(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let opener = Watch::attach(api, &session, interactive()).await;
+    let mut other = Watch::attach(api, &session, shows_nothing()).await;
+    api.send(&opener.id, key(FIRST), prompt())
         .await
         .expect(SEND_FAILED);
-    let ask = work.says().await.expect_err(NOT_ASKED);
-
-    api.send(&work.other.id, key(FOURTH), attend(Attendance::AutoAllow))
+    other.run_ended().await;
+    let subagents = &other.view.subagents;
+    let child = subagents.keys().next().expect(NOT_ANNOUNCED).clone();
+    api.send(&other.id, key(SECOND), prompt_text(FOLLOW_UP))
         .await
         .expect(SEND_FAILED);
-    let waiting = waiting_asks(api, &work.session).await;
-    assert_eq!(waiting, slice::from_ref(&ask), "{NOT_SWITCHED}");
+    api.detach(&opener.id).await.expect(DETACH_FAILED);
+    streaming_run(&mut other).await;
+    api.send(&other.id, key(THIRD), send_to_subagent(&child))
+        .await
+        .expect(SEND_FAILED);
 
-    let Outlived {
-        session,
-        opener,
-        mut other,
-        ..
-    } = work;
-    let me = opener.id.clone();
-    // Held to the end, so the client that came back stays attached.
-    let _back = if rebinds {
-        let (_, resume, view) = opener.drop_stream();
-        let auto_allow = subscriber(Attendance::AutoAllow, permissions());
-        let request = subscribe_request(&session, auto_allow, Some(resume), Some(me.clone()));
-        Watch::subscribe(api, request, view).await
-    } else {
-        api.send(&me, key(FIFTH), attend(Attendance::AutoAllow))
-            .await
-            .expect(SEND_FAILED);
-        opener
-    };
-    let waiting = waiting_asks(api, &session).await;
-    assert_eq!(waiting, Vec::<AskId>::new(), "{NOT_SWITCHED}");
-    assert_eq!(
-        other.resolved(&ask).await,
-        (AskResolver::Answered, Some(me))
-    );
+    let ask = child_says(&mut other, &child).await.expect_err(NOT_ASKED);
+    assert!(needs_input(api, &session).await, "{NOT_REROUTED}");
+    let returning = Watch::attach(api, &session, interactive()).await;
+    assert_eq!(returning.pending(), slice::from_ref(&ask));
+    assert!(!needs_input(api, &session).await, "{NOT_REROUTED}");
+    let allow = answer(&ask, PermissionAnswer::AllowOnce);
+    api.send(&returning.id, key(FOURTH), allow)
+        .await
+        .expect(SEND_FAILED);
+    let answered = child_says(&mut other, &child).await;
+    let expected = AgentAnswer::AllowOnce.encode();
+    assert_eq!(answered, Ok(expected), "{ANSWER_LOST}");
 
     api.close(session).await.expect(CLOSE_FAILED);
 }
 
-/// A call one client's run moved to the background asks a question while an
-/// `AutoAllow` client's run is open. Returns the session, the client whose
-/// call it is, unless it `leaves` first, the other one, and the question.
-async fn background_question(
-    api: &dyn SessionApi,
-    cwd: &Path,
-    leaves: bool,
-) -> (SessionId, Watch, Watch, AskId) {
+/// A call one client's run moved to the background asks a question while another
+/// client's run is open. That run ends while the question waits, and the answer
+/// still reaches the call that asked.
+async fn background_question_outlives_another_run(api: &dyn SessionApi, cwd: &Path) {
     let mut asking = new_session(cwd, None, StartConfig::default());
     if let OpenSession::New { policy, .. } = &mut asking {
         policy.questions = QuestionMode::Ask;
     }
     let session = api.open(asking).await.expect(OPEN_FAILED).id;
-    let tui = subscriber(Attendance::Interactive, questions());
-    let opener = Watch::attach(api, &session, tui).await;
-    let script = subscriber(Attendance::AutoAllow, questions());
-    let mut other = Watch::attach(api, &session, script).await;
+    let opener = Watch::attach(api, &session, subscriber(questions())).await;
+    let mut other = Watch::attach(api, &session, subscriber(questions())).await;
     api.send(&opener.id, key(FIRST), prompt())
         .await
         .expect(SEND_FAILED);
     other.run_ended().await;
-    if leaves {
-        api.detach(&opener.id).await.expect(DETACH_FAILED);
-    }
     api.send(&other.id, key(SECOND), prompt_text(FOLLOW_UP))
         .await
         .expect(SEND_FAILED);
@@ -3175,21 +2801,6 @@ async fn background_question(
             _ => None,
         })
         .await;
-    (session, opener, other, ask)
-}
-
-/// The `AutoAllow` client attends the questions of its own runs, so one that
-/// went by the open run would not need input.
-async fn background_question_follows_its_client(api: &dyn SessionApi, cwd: &Path) {
-    let (session, _opener, _other, _) = background_question(api, cwd, true).await;
-    assert!(needs_input(api, &session).await, "{WRONG_CLIENT}");
-    api.close(session).await.expect(CLOSE_FAILED);
-}
-
-/// Another client's run ends while the question waits, and the answer still
-/// reaches the call that asked.
-async fn background_question_outlives_another_run(api: &dyn SessionApi, cwd: &Path) {
-    let (session, opener, mut other, ask) = background_question(api, cwd, false).await;
     api.send(&other.id, key(THIRD), cancel(CancelTarget::All))
         .await
         .expect(SEND_FAILED);
@@ -3941,8 +3552,7 @@ async fn hold_puts_wakes_off(api: &dyn SessionApi, cwd: &Path) {
 /// The result comes long before the ask of other background work times out.
 async fn ask_puts_wakes_off(api: &dyn SessionApi, cwd: &Path) {
     let session = open_waking(api, cwd).await;
-    let renders_nothing = subscriber(Attendance::Interactive, AskKinds::default());
-    let mut watch = Watch::attach(api, &session, renders_nothing).await;
+    let mut watch = Watch::attach(api, &session, shows_nothing()).await;
     api.send(&watch.id, key(FIRST), prompt())
         .await
         .expect(SEND_FAILED);

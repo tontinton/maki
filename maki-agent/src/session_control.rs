@@ -10,7 +10,7 @@
 //!
 //! [`end`]: SessionControl::end
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -101,7 +101,6 @@ struct ControlState {
     /// See [`SessionControl::failure`].
     reason: Option<String>,
     turn: Turn,
-    sender_runs: BTreeSet<u64>,
 }
 
 pub struct SessionControl {
@@ -130,7 +129,6 @@ impl SessionControl {
                 result: None,
                 reason: None,
                 turn: Turn::under(&cancel),
-                sender_runs: BTreeSet::new(),
             }),
             pushed: Notify::new(),
             cancel,
@@ -155,18 +153,6 @@ impl SessionControl {
         drop(state);
         self.pushed.notify_waiters();
         Ok(())
-    }
-
-    /// Notes that the model of run {run_id} is about to message the session.
-    /// Called ahead of the send, so no ask the message leads to comes first.
-    pub fn note_sender_run(&self, run_id: u64) {
-        self.lock().sender_runs.insert(run_id);
-    }
-
-    /// The runs whose model messaged the session. A host reads whose work the
-    /// session does off them, as off the run that opened it.
-    pub fn sender_runs(&self) -> BTreeSet<u64> {
-        self.lock().sender_runs.clone()
     }
 
     /// The first reason sticks, whoever ends the session after it. Says

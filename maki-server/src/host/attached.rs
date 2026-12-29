@@ -516,9 +516,9 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_lua::test_support::{RequestProbe, probed_event_handle};
     use maki_protocol::{
-        ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
-        SessionApi, SessionEvent, SessionView, SubscribeRequest,
+        ApiError, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
+        PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq, SessionApi,
+        SessionEvent, SessionView, SubscribeRequest,
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ThinkingConfig};
@@ -573,7 +573,6 @@ mod tests {
 
     fn subscriber() -> Subscriber {
         Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds::default(),
             client: ClientInfo {
                 name: CLIENT.into(),

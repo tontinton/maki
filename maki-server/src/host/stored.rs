@@ -53,9 +53,9 @@ mod tests {
     use std::sync::Arc;
 
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
-        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionConfig,
-        SessionEvent, SessionId, StartConfig, Subscriber,
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ExcludedTools,
+        OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionConfig, SessionEvent,
+        SessionId, StartConfig, Subscriber,
     };
     use maki_providers::Message;
     use maki_storage::StateDir;
@@ -129,7 +129,6 @@ mod tests {
 
         async fn watch(&self, session: &SessionId, asks: AskKinds) -> Watch {
             let subscriber = Subscriber {
-                attendance: Attendance::Interactive,
                 asks,
                 client: ClientInfo {
                     name: CLIENT.into(),

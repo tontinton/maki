@@ -92,9 +92,9 @@ mod tests {
     use maki_config::ModelPolicy;
     use maki_config::project::{TrustMode, resolve_noninteractive};
     use maki_protocol::{
-        ApiError, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command,
-        CommandKey, ExcludedTools, McpStatus, OpenSession, Policy, QuestionMode, Sequenced,
-        SessionApi, SessionId, SessionView, StartConfig, Subscriber,
+        ApiError, AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
+        ExcludedTools, McpStatus, OpenSession, Policy, QuestionMode, Sequenced, SessionApi,
+        SessionId, SessionView, StartConfig, Subscriber,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -191,7 +191,6 @@ command = ["/nonexistent/mcp-server"]
 
         async fn watch(&self) -> Watch {
             let subscriber = Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),

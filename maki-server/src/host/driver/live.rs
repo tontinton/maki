@@ -58,10 +58,10 @@ fn has_work(view: &SessionView) -> bool {
 mod tests {
     use futures::future::join;
     use maki_protocol::{
-        Ask, AskId, AskKinds, Attendance, BackgroundMode, BackgroundTask, ClientInfo, ClientKind,
-        Command, CommandKey, Cursor, CursorSide, ExcludedTools, ListFilter, OpenSession,
-        PendingAsk, Policy, PromptInput, QuestionMode, SessionApi, SessionId, StartConfig,
-        Subscriber, ToolCallId, ToolStatus,
+        Ask, AskId, AskKinds, BackgroundMode, BackgroundTask, ClientInfo, ClientKind, Command,
+        CommandKey, Cursor, CursorSide, ExcludedTools, ListFilter, OpenSession, PendingAsk, Policy,
+        PromptInput, QuestionMode, SessionApi, SessionId, StartConfig, Subscriber, ToolCallId,
+        ToolStatus,
     };
     use serde_json::Value;
     use tempfile::TempDir;
@@ -127,7 +127,6 @@ mod tests {
         };
         let session = host.open(open).await.unwrap().id;
         let subscriber = Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds::default(),
             client: ClientInfo {
                 name: CLIENT.into(),

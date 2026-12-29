@@ -16,9 +16,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use maki_agent::{CancelToken, CancelTrigger};
 use maki_protocol::{
-    ApiError, AskAnswer, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command,
-    CommandKey, ExcludedTools, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
-    SessionApi, SessionEvent, SessionId, StartConfig, Subscriber, SubscriptionId,
+    ApiError, AskAnswer, AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
+    ExcludedTools, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode, SessionApi,
+    SessionEvent, SessionId, StartConfig, Subscriber, SubscriptionId,
 };
 use maki_server::testing::{ScriptedProvider, Turn, Watch, guarded_call, local_host};
 use maki_server::{ENDED_LOG_BYTES, HostSettings, LocalHost};
@@ -175,7 +175,6 @@ impl Dialer for Bridged {
 
 fn subscriber() -> Subscriber {
     Subscriber {
-        attendance: Attendance::Interactive,
         asks: AskKinds {
             permission: true,
             ..AskKinds::default()

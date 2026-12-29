@@ -2,7 +2,7 @@
 //! folds them into the log and answers the host's requests. It is the only
 //! writer of the session's view, queue and asks.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::future::{Future, pending, ready};
 use std::io::{self, Write as _};
@@ -28,13 +28,12 @@ use maki_agent::{
     SessionEndReason, SessionSpend, SubagentInfo,
 };
 use maki_protocol::{
-    ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, BackgroundTask, BtwId, BtwUpdate,
-    CancelTarget, ClientKind, Command, CommandAck, CommandKey, CommittedMessage, ConfigChange,
-    Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk,
-    ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint,
-    RunCause, RunId, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
-    ShellId, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo,
-    ToolStatus, feature,
+    ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
+    ClientKind, Command, CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor,
+    DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
+    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind,
+    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
@@ -60,9 +59,7 @@ use super::{
     agent_mode, chat_options, cut_at, ended, internal, looked_up, mint, not_subscribed,
     parse_thinking, rejected, runnable_mode, session_ref, unknown, unsupported, with_plan_file,
 };
-use crate::asks::{
-    AskKind, AskRouter, Audience, RaisedQuestion, Waiter, allowed_once, answers, file_context,
-};
+use crate::asks::{AskRouter, RaisedQuestion, Waiter, file_context};
 use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
 use crate::persist::{Recorder, StorageWriter};
@@ -328,19 +325,9 @@ pub(super) struct Driver {
     /// Each subagent's inbox, by the call that opened it, as its stamped
     /// events name it. `SubagentSend` finds it through the fold's `Origin`.
     inboxes: HashMap<String, Inbox>,
-    /// Who sent each subagent a message. Kept past its inbox, which several
-    /// sessions of one call can take turns in.
-    messaged_by: HashMap<SessionId, HashSet<SubscriptionId>>,
-    /// The fold's name of each root run, by the agent's, which everything a
-    /// run started carries for good. So an ask of work that outlived its run
-    /// still finds whose work it is.
-    root_runs: HashMap<u64, RunId>,
     /// The prompts the open run has yet to draw. It draws its own before any it takes, and
     /// may have taken one by the time the host hears of its own.
     unshown: usize,
-    /// Whose prompts each root run read on its way, `None` for one that came
-    /// from no client.
-    steered_by: HashMap<RunId, HashSet<Option<SubscriptionId>>>,
     /// See [`Opening::wakes`].
     wakes: bool,
     /// What an in-process frontend built for the items it queued, kept
@@ -390,7 +377,6 @@ impl Default for Btws {
 /// An ask the router left for someone to answer.
 struct Admitted {
     waiter: Waiter,
-    audience: Audience,
     attended: bool,
 }
 
@@ -413,8 +399,6 @@ struct PermissionRequest {
     tool: String,
     scopes: Vec<String>,
     reason: Option<String>,
-    /// The agent's name of the root run the asking work started in.
-    run_id: u64,
 }
 
 impl Driver {
@@ -577,10 +561,7 @@ impl Driver {
             dispatched: None,
             rewinds: VecDeque::new(),
             inboxes: HashMap::new(),
-            messaged_by: HashMap::new(),
-            root_runs: HashMap::new(),
             unshown: 0,
-            steered_by: HashMap::new(),
             wakes,
             local: HashMap::new(),
             joining: Joining::Closed,
@@ -767,9 +748,7 @@ impl Driver {
     /// one takes.
     fn on_envelope(&mut self, envelope: Envelope) {
         let Envelope {
-            event,
-            subagent,
-            run_id,
+            event, subagent, ..
         } = envelope;
         let running = self.root_running();
         let waiting = self.dispatched.as_ref();
@@ -788,20 +767,17 @@ impl Driver {
                 tool: tool.to_string(),
                 scopes: scopes.clone(),
                 reason: reason.clone(),
-                run_id,
             }),
             _ => None,
         };
         let has_lapsed = matches!(event, AgentEvent::AuthRequired);
-        let opens_root_run = subagent.is_none() && matches!(event, AgentEvent::RunStarted { .. });
         if subagent.is_none() {
             if let Some(dispatch) = self
                 .dispatched
                 .take_if(|dispatch| dispatch.opened_by(&event, running))
             {
                 self.start(dispatch);
-                if opens_root_run {
-                    self.name_root_run(run_id);
+                if matches!(event, AgentEvent::RunStarted { .. }) {
                     return;
                 }
             }
@@ -847,9 +823,6 @@ impl Driver {
             at: now_ms(),
         });
         self.publish_projected(projected, by.as_ref());
-        if opens_root_run {
-            self.name_root_run(run_id);
-        }
         if let Some((emptied, context_size)) = cut {
             self.rewound(emptied, context_size);
         }
@@ -860,7 +833,7 @@ impl Driver {
             self.ask_permission(permission, subagent.as_ref());
         }
         if has_lapsed {
-            self.ask_login(run_id, subagent.as_ref());
+            self.ask_login(subagent.as_ref());
         }
     }
 
@@ -888,7 +861,7 @@ impl Driver {
     /// Hands `input` to the inbox of the running subagent `child`, read at
     /// its next turn boundary under the subagent's own settings, the way a
     /// message typed in its tab always went. A subagent that ended, or was
-    /// never announced, is not running. Its asks follow `by` too from then on.
+    /// never announced, is not running.
     fn send_to_subagent(
         &mut self,
         child: &SessionId,
@@ -928,10 +901,6 @@ impl Driver {
         control
             .send(message, Delivery::NextTurn)
             .map_err(|reason| rejected(RejectCode::NotRunning, &reason.to_string()))?;
-        self.messaged_by
-            .entry(child.clone())
-            .or_default()
-            .insert(by.clone());
         Ok(CommandAck::Accepted)
     }
 
@@ -955,13 +924,6 @@ impl Driver {
         self.publish_projected(projected, dispatch.by.as_ref());
     }
 
-    fn name_root_run(&mut self, run_id: u64) {
-        if let Some(record) = self.open_root_run() {
-            let run = record.run.clone();
-            self.root_runs.insert(run_id, run);
-        }
-    }
-
     /// The run landed the oldest item it took, so the item joins it.
     fn steered(&mut self, text: &str) {
         let Some(item) = self.steering.landed() else {
@@ -970,9 +932,6 @@ impl Driver {
         let queued = self.log.view.queue.iter().find(|queued| queued.id == item);
         let by = queued.and_then(|queued| queued.by.clone());
         self.recorder.hand_over(queued);
-        if let Some(run) = self.open_root_run().map(|record| record.run.clone()) {
-            self.steered_by.entry(run).or_default().insert(by.clone());
-        }
         let steered = SessionEvent::Steered {
             kind: SteerKind::Interrupted,
             text: text.to_owned(),
@@ -1657,7 +1616,7 @@ impl Driver {
         let subscription = self.log.attach(subscriber, resume, rebind);
         self.registration
             .subscribed(&self.session, &subscription.id);
-        self.follow_attendance(&subscription.id);
+        self.reattend();
         if has_user {
             for text in mem::take(&mut self.notices) {
                 self.log.publish(None, None, SessionEvent::Notice { text });
@@ -1667,7 +1626,7 @@ impl Driver {
     }
 
     /// Final: its asks reroute at once per `unattended_asks`, and its items
-    /// follow the session default.
+    /// still run.
     fn detach(&mut self, subscription: &SubscriptionId) -> Result<(), ApiError> {
         if !self.log.detach(subscription) {
             return Err(not_subscribed(subscription));
@@ -1701,47 +1660,11 @@ impl Driver {
         self.dispatch();
     }
 
-    /// The sender's own subscription attends as `attendance` and `asks` say
-    /// from now on (decision 5), on the path a rebind takes too.
-    fn attend(
-        &mut self,
-        by: &SubscriptionId,
-        attendance: Attendance,
-        asks: AskKinds,
-    ) -> Result<CommandAck, ApiError> {
-        if let Attendance::Unknown(raw) = &attendance {
-            return Err(unknown(Some(feature::ATTEND), raw));
-        }
-        let Some(client) = self.log.client(by) else {
-            return Err(not_subscribed(by));
-        };
-        let subscriber = Subscriber {
-            attendance,
-            asks,
-            ..client.subscriber.clone()
-        };
-        self.log.resubscribe(by, subscriber);
-        self.follow_attendance(by);
-        Ok(CommandAck::Accepted)
-    }
-
-    /// Follows what `by` attends now, after a subscribe, a rebind or an
-    /// `Attend`, so each way in ends the same. One that is now `AutoAllow`
-    /// allows once the pending permissions of the work it gave, in its name,
-    /// as if it had attended so from the start. A reconnect can then never
-    /// leave its own run waiting on it.
-    fn follow_attendance(&mut self, by: &SubscriptionId) {
-        let log = &self.log;
-        let settled = self.router.allow_once(|audience| allowed(log, audience));
-        self.publish_resolved(settled, AskResolver::Answered, Some(by));
-        self.reattend();
-    }
-
     /// Follows a change of `Clients`. An ask nobody attends any more starts
     /// its wait, and plugins hear of it.
     fn reattend(&mut self) {
         let log = &self.log;
-        let deserted = self.router.reattend(|audience| attended(log, audience));
+        let deserted = self.router.reattend(|waiter| attended(log, waiter));
         for id in deserted {
             self.announce_pending(&id);
         }
@@ -1887,7 +1810,6 @@ impl Driver {
                 mcp.send(McpCommand::Toggle { server, enabled });
                 Ok(CommandAck::Accepted)
             }
-            Command::Attend { attendance, asks } => self.attend(by, attendance, asks),
             Command::Unknown(raw) => Err(unknown(None, &raw)),
         }
     }
@@ -2517,68 +2439,11 @@ impl Driver {
         }
     }
 
-    /// Every client that gave a subagent work (decision 5): those of the root run
-    /// it started in, which it may outlive, whoever messaged it, and those of the
-    /// runs whose model did. Never those of the run open now. Empty, which
-    /// follows the session default, when some of it came from no client.
-    fn gave_subagent_work(
-        &self,
-        run_id: u64,
-        info: &SubagentInfo,
-        origin: &Origin,
-    ) -> Vec<SubscriptionId> {
-        // Defensive: such a session has no answer channel, so its asks are
-        // denied before they get here. It runs under no run, though its
-        // stream can carry the id of the first.
-        if self.log.view.is_plugin_session(&origin.child) {
-            return Vec::new();
-        }
-        let messaged_by = self.messaged_by.get(&origin.child).into_iter().flatten();
-        iter::once(run_id)
-            .chain(info.control.sender_runs())
-            .flat_map(|run_id| self.run_givers(run_id))
-            .chain(messaged_by.map(|by| Some(by.clone())))
-            .collect::<Option<_>>()
-            .unwrap_or_default()
-    }
-
-    /// Every client that gave the root run the agent names `run_id` work, as it
-    /// is now. Empty when some of it came from no client.
-    fn gave_run_work(&self, run_id: u64) -> Vec<SubscriptionId> {
-        let givers = self.run_givers(run_id).into_iter();
-        givers.collect::<Option<_>>().unwrap_or_default()
-    }
-
-    /// Who sent the root run, open or not, and whose prompts it read since. A run
-    /// nobody knows came from no client.
-    fn run_givers(&self, run_id: u64) -> Vec<Option<SubscriptionId>> {
-        let Some(run) = self.root_runs.get(&run_id) else {
-            return vec![None];
-        };
-        let mut newest_first = self.log.view.root.runs.iter().rev();
-        let sender = newest_first
-            .find(|record| record.run == *run)
-            .and_then(|record| record.by.clone());
-        let steered_by = self.steered_by.get(run).into_iter().flatten().cloned();
-        iter::once(sender).chain(steered_by).collect()
-    }
-
-    /// The waiter the router did not settle, with who may answer it.
-    fn admit(
-        &self,
-        kind: AskKind,
-        given_by: Vec<SubscriptionId>,
-        waiter: Waiter,
-    ) -> Option<Admitted> {
-        let audience = Audience { kind, given_by };
-        let attended = attended(&self.log, &audience);
-        let allowed = allowed(&self.log, &audience);
-        let waiter = self.router.admit(allowed, attended, waiter)?;
-        Some(Admitted {
-            waiter,
-            audience,
-            attended,
-        })
+    /// The waiter, unless the router settled it.
+    fn admit(&self, waiter: Waiter) -> Option<Admitted> {
+        let attended = attended(&self.log, &waiter);
+        let waiter = self.router.admit(attended, waiter)?;
+        Some(Admitted { waiter, attended })
     }
 
     /// [`Self::raise`] tells the clients of it.
@@ -2588,14 +2453,9 @@ impl Driver {
         call: Option<ToolCallId>,
         admitted: Admitted,
     ) -> AskId {
-        let Admitted {
-            waiter,
-            audience,
-            attended,
-        } = admitted;
+        let Admitted { waiter, attended } = admitted;
         let id = AskId(mint());
-        self.router
-            .park(id.clone(), origin, call, audience, waiter, attended);
+        self.router.park(id.clone(), origin, call, waiter, attended);
         id
     }
 
@@ -2617,11 +2477,11 @@ impl Driver {
     /// The file it is about is read beside the driver, since a slow disk must hold
     /// up nothing else.
     fn ask_permission(&mut self, request: PermissionRequest, subagent: Option<&SubagentInfo>) {
-        let (origin, given_by) = self.asker(request.run_id, subagent);
+        let origin = self.asker(subagent);
         let Some(admitted) = self
             .router
             .permission_waiter(&request.id, subagent)
-            .and_then(|waiter| self.admit(AskKind::Permission, given_by, waiter))
+            .and_then(|waiter| self.admit(waiter))
         else {
             return;
         };
@@ -2662,10 +2522,10 @@ impl Driver {
     /// in again. With no client attached that shows a login it fails instead. It has no
     /// file to read, and still takes its turn in `reads`, so it never overtakes a
     /// permission that was asked before it.
-    fn ask_login(&mut self, run_id: u64, subagent: Option<&SubagentInfo>) {
-        let (origin, given_by) = self.asker(run_id, subagent);
+    fn ask_login(&mut self, subagent: Option<&SubagentInfo>) {
+        let origin = self.asker(subagent);
         let waiter = self.router.login_waiter(subagent);
-        let admitted = waiter.and_then(|waiter| self.admit(AskKind::Auth, given_by, waiter));
+        let admitted = waiter.and_then(|waiter| self.admit(waiter));
         if let Some(admitted) = admitted {
             let provider = self.provider_of(origin.as_ref());
             let ask = Ask::Auth { provider };
@@ -2687,29 +2547,16 @@ impl Driver {
         provider.to_owned()
     }
 
-    /// The subagent that asks, `None` for the session itself, and every client that
-    /// gave it the work it asks for.
-    fn asker(
-        &self,
-        run_id: u64,
-        subagent: Option<&SubagentInfo>,
-    ) -> (Option<Origin>, Vec<SubscriptionId>) {
-        let Some(info) = subagent else {
-            return (None, self.gave_run_work(run_id));
-        };
-        let origin = self.projection.origin(&info.parent_tool_use_id).cloned();
-        let given_by = origin
-            .as_ref()
-            .map(|origin| self.gave_subagent_work(run_id, info, origin))
-            .unwrap_or_default();
-        (origin, given_by)
+    /// The subagent that asks, `None` for the session itself.
+    fn asker(&self, subagent: Option<&SubagentInfo>) -> Option<Origin> {
+        let call = &subagent?.parent_tool_use_id;
+        self.projection.origin(call).cloned()
     }
 
     fn on_question(&mut self, raised: RaisedQuestion) {
         let RaisedQuestion {
             questions,
             call,
-            run_id,
             scope,
             reply,
         } = raised;
@@ -2717,9 +2564,8 @@ impl Driver {
         if reply.is_closed() {
             return;
         }
-        let given_by = self.gave_run_work(run_id);
         let waiter = Waiter::Question { reply, scope };
-        if let Some(admitted) = self.admit(AskKind::Question, given_by, waiter) {
+        if let Some(admitted) = self.admit(waiter) {
             let ask = Ask::Question {
                 questions,
                 tool_call: call.clone(),
@@ -2731,16 +2577,10 @@ impl Driver {
     }
 }
 
-fn allowed(log: &EventLog, audience: &Audience) -> bool {
-    allowed_once(audience, |by| {
-        log.client(by).map(|client| &client.subscriber.attendance)
-    })
-}
-
-fn attended(log: &EventLog, audience: &Audience) -> bool {
-    log.clients()
-        .iter()
-        .any(|client| answers(&client.id, &client.subscriber, audience))
+/// Whether a client that shows the ask is attached (decision 5).
+fn attended(log: &EventLog, waiter: &Waiter) -> bool {
+    let mut clients = log.clients().iter();
+    clients.any(|client| waiter.is_shown_by(&client.subscriber.asks))
 }
 
 /// Resolves once the servers' first connect pass published, never without

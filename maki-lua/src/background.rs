@@ -440,12 +440,10 @@ impl BackgroundTasks {
 
     /// Sends to every live subagent `asker` reaches by `id`: its own id, or
     /// the moved call it is nested in, so a batch's id reaches each session
-    /// in it. Returns the names of those it reached, which note that run
-    /// {run_id} messaged them.
+    /// in it. Returns the names of those it reached.
     pub(crate) fn send(
         &self,
         asker: Option<MakiId>,
-        run_id: u64,
         id: &str,
         input: impl Fn() -> AgentInput,
         delivery: Delivery,
@@ -458,7 +456,6 @@ impl BackgroundTasks {
             .collect();
         let mut names = Vec::with_capacity(targets.len());
         for (control, name) in targets {
-            control.note_sender_run(run_id);
             if control.send(input(), delivery).is_ok() {
                 names.push(name);
             }
@@ -842,7 +839,6 @@ pub(crate) mod tests {
     use maki_agent::tools::test_support::stub_seed;
     use maki_agent::{SessionStub, ToolOutput};
     use maki_providers::{RequestOptions, TaskSettled};
-    use std::collections::BTreeSet;
     use std::iter;
     use test_case::test_case;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -860,7 +856,6 @@ pub(crate) mod tests {
     const NESTED_ID: &str = "session-a";
     const OTHER_NESTED_ID: &str = "session-b";
     const MESSAGE: &str = "wrap up now";
-    const RUN_ID: u64 = 7;
     const SUMMARY: &str = "cargo build";
     const OUTPUT: &str = "compiled";
     const NOTICE_HEAD: &str = "Background";
@@ -1416,7 +1411,7 @@ pub(crate) mod tests {
         let _live = live(chat);
         let (registry, controls) = registry_with_nested(chat);
 
-        let names = registry.send(Some(chat), RUN_ID, id, message, Delivery::NextTurn);
+        let names = registry.send(Some(chat), id, message, Delivery::NextTurn);
 
         assert_eq!(names, Ok(want.iter().map(ToString::to_string).collect()));
         for (name, control) in [NESTED_ID, OTHER_NESTED_ID].iter().zip(&controls) {
@@ -1424,10 +1419,6 @@ pub(crate) mod tests {
             assert_eq!(
                 control.texts(),
                 Vec::from_iter(sent.then(|| MESSAGE.to_owned()))
-            );
-            assert_eq!(
-                control.sender_runs(),
-                BTreeSet::from_iter(sent.then_some(RUN_ID))
             );
         }
     }
@@ -1450,7 +1441,7 @@ pub(crate) mod tests {
         let missed = match lookup {
             Lookup::Messages => registry.subagent(Some(chat), id).map(|_| ()),
             Lookup::Send => registry
-                .send(Some(chat), RUN_ID, id, message, Delivery::NextTurn)
+                .send(Some(chat), id, message, Delivery::NextTurn)
                 .map(|_| ()),
         };
 

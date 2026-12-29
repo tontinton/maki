@@ -70,6 +70,8 @@ const GONE_MSG: &str = "the host is gone for good, quit and start maki again";
 const OFFLINE_MSG: &str = "offline, try again once the host is back";
 const STILL_OPENING_MSG: &str = "the new session is still on its way";
 const STAYED_MSG: &str = "stayed in this session";
+pub(crate) const YOLO_NOT_TAKEN_MSG: &str =
+    "--yolo did nothing, the session was already open. /yolo turns it on";
 const THINKING: &str = "thinking";
 const TASKS: &str = "tasks";
 pub(crate) const NO_TASK_MSG: &str = "no task is running";
@@ -530,6 +532,15 @@ impl App {
     pub(crate) fn show_lost(&mut self, note: &str) {
         let row = DisplayMessage::new(DisplayRole::Error, note.to_owned());
         self.main_chat().push(row);
+    }
+
+    /// The user passed `--yolo`, and a host goes on with a session that is open as it is.
+    /// Unsaid, he would believe that nothing asks him.
+    pub(crate) fn check_yolo_taken(&mut self) {
+        if !self.permissions.is_yolo() {
+            let row = DisplayMessage::new(DisplayRole::Notice, YOLO_NOT_TAKEN_MSG.into());
+            self.main_chat().push(row);
+        }
     }
 
     /// Nobody is there to do what the user asked for.

@@ -221,9 +221,7 @@ async fn send(
     let agent = try_pair!(ctx.agent().ok_or_else(|| ctx.cap_err("maki.task.send")));
     // A sent message never picks the run's settings, so these are inert.
     let input = || plugin_input(text.clone(), RequestOptions::default());
-    let run_id = agent.event_tx.run_id();
-    let names =
-        try_pair!(BackgroundTasks::of(&lua).send(mailbox_of(agent), run_id, &id, input, delivery));
+    let names = try_pair!(BackgroundTasks::of(&lua).send(mailbox_of(agent), &id, input, delivery));
     let sent = lua.create_table()?;
     sent.set(NAME_KEY, names.join(NAMES_SEP))?;
     Ok((Some(sent), None))

@@ -51,9 +51,9 @@ mod tests {
     #[cfg(unix)]
     use maki_protocol::ShellUpdate;
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
-        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent,
-        SessionId, StartConfig, Subscriber, SubscriptionId,
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ExcludedTools,
+        OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent, SessionId,
+        StartConfig, Subscriber, SubscriptionId,
     };
     use tempfile::TempDir;
     use test_case::test_case;
@@ -97,7 +97,6 @@ mod tests {
         };
         let session = host.open(open).await.unwrap().id;
         let subscriber = Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds {
                 permission: true,
                 ..AskKinds::default()

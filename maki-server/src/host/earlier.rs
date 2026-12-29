@@ -461,10 +461,10 @@ mod tests {
     };
     use maki_agent::types::tool_results;
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, Cursor,
-        CursorSide, ExcludedTools, LiveState, OpenSession, Policy, PromptInput, QuestionMode,
-        Sequenced, SessionApi, SessionView, StartConfig, SubscribeRequest, Subscriber,
-        Subscription, ThreadView, ToolStatus,
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide,
+        ExcludedTools, LiveState, OpenSession, Policy, PromptInput, QuestionMode, Sequenced,
+        SessionApi, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
+        ThreadView, ToolStatus,
     };
     use maki_providers::{ImageMediaType, Role, TaskAnswer, TaskSettled};
     use maki_storage::StateDir;
@@ -715,7 +715,6 @@ mod tests {
             let request = SubscribeRequest {
                 session: self.session.clone(),
                 subscriber: Subscriber {
-                    attendance: Attendance::Interactive,
                     asks: AskKinds::default(),
                     client: ClientInfo {
                         name: CLIENT.into(),

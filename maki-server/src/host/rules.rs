@@ -275,9 +275,9 @@ mod tests {
     use maki_config::project::{TrustMode, resolve_noninteractive};
     use maki_config::{ModelPolicy, PROJECT_DIR, ProjectConfig, ToolKey, load_permissions};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
-        ExcludedTools, OpenSession, PermissionAnswer, PermissionRules, Policy, PromptInput,
-        QuestionMode, RejectCode, SessionApi, SessionId, StartConfig, Subscriber, ToolStatus,
+        Ask, AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ClientKind, ExcludedTools,
+        OpenSession, PermissionAnswer, PermissionRules, Policy, PromptInput, QuestionMode,
+        RejectCode, SessionApi, SessionId, StartConfig, Subscriber, ToolStatus,
     };
     use maki_providers::test_support::isolated_home;
     use maki_storage::{StateDir, paths};
@@ -403,7 +403,6 @@ mod tests {
 
         async fn watch(&self, session: &SessionId) -> Watch {
             let subscriber = Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds {
                     permission: true,
                     ..AskKinds::default()

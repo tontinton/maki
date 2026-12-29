@@ -213,10 +213,10 @@ mod tests {
     use maki_lua::agent_autocmd::HostEvent;
     use maki_lua::{EventHandle, Interaction, PluginHost};
     use maki_protocol::{
-        AskAnswer, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
-        Command, ExcludedTools, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput,
-        QuestionMode, Sequenced, SessionApi, SessionEvent, StartConfig, SubagentStatus, Subscriber,
-        ToolCall, ToolStatus,
+        AskAnswer, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
+        ExcludedTools, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
+        Sequenced, SessionApi, SessionEvent, StartConfig, SubagentStatus, Subscriber, ToolCall,
+        ToolStatus,
     };
     use maki_storage::StateDir;
     use serde_json::json;
@@ -418,7 +418,6 @@ maki.api.register_tool({
 
         async fn watch(&self) -> Watch {
             let subscriber = Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds {
                     permission: true,
                     ..AskKinds::default()

@@ -78,8 +78,8 @@ pub(crate) struct SessionRuntime {
     named: InputId,
 }
 
-/// What prompts must agree on to share a run: the sender, whose attendance
-/// its asks follow, and the agent's [`BatchKey`].
+/// What prompts must agree on to share a run: the sender, whose name the run
+/// goes by, and the agent's [`BatchKey`].
 pub(crate) type JoinKey = (Option<SubscriptionId>, BatchKey);
 
 /// What the run in flight may take at a turn boundary: the prompts the host

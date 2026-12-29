@@ -301,10 +301,10 @@ mod tests {
     use futures::future::join;
     use maki_agent::{AgentMode, InputSource, SessionDefaults, SessionMailbox};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
-        ClientKind, Command, CommandKey, CommittedMessage, Cursor, CursorSide, ExcludedTools,
-        ListFilter, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
-        Seq, Sequenced, SessionApi, SessionId, StartConfig, Subscriber,
+        AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
+        CommandKey, CommittedMessage, Cursor, CursorSide, ExcludedTools, ListFilter, LiveState,
+        OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode, Seq, Sequenced,
+        SessionApi, SessionId, StartConfig, Subscriber,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -419,7 +419,6 @@ mod tests {
 
         async fn watch(&self) -> Watch {
             let subscriber = Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds {
                     permission: true,
                     ..AskKinds::default()

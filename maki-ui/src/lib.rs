@@ -258,6 +258,8 @@ pub struct RemoteParams {
     pub name: String,
     /// The first tab's. The host opened it under [`remote_policy`].
     pub session: SessionInfo,
+    /// The user passed `--yolo`, which the host ignores for a session that was open.
+    pub asked_yolo: bool,
     /// Of this machine, for what is of no session, like the theme.
     pub storage: StateDir,
     pub ui_config: UiConfig,

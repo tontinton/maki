@@ -10,10 +10,9 @@ use futures::StreamExt;
 use maki_agent::agent::FYI_NOTICES;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
-    ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-    EventStream, ExcludedTools, HostInfo, Policy, QuestionMode, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    SubscriptionId,
+    ApiError, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey, EventStream,
+    ExcludedTools, HostInfo, Policy, QuestionMode, Sequenced, SessionApi, SessionEvent, SessionId,
+    SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber, SubscriptionId,
 };
 use maki_providers::Role;
 use maki_server::services::mcp::McpStartup;
@@ -91,7 +90,6 @@ impl HeadlessSession {
             .subscribe(SubscribeRequest {
                 session: info.id.clone(),
                 subscriber: Subscriber {
-                    attendance: Attendance::Interactive,
                     asks: frontend.asks,
                     client,
                 },

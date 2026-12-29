@@ -70,7 +70,7 @@ When a [background task](/docs/background-tasks/) ends, its result starts a run 
 
 If a woken run needs a permission while nobody is attached, it waits, and the results of all other tasks wait with it. `deny_after` in [`unattended_asks`](/docs/configuration/#top-level) limits that.
 
-`-c` and `-r` open a session with the model, thinking level, fast mode, mode and plan file it had. `-m` picks another model. If the host can no longer use the model, the chat says so and the session goes on with the default model of the host. `--yolo` never comes back by itself, so pass it again.
+`-c` and `-r` open a session with the model, thinking level, fast mode, mode and plan file it had. `-m` picks another model. If the host can no longer use the model, the chat says so and the session goes on with the default model of the host. `--yolo` never comes back by itself, so pass it again. It counts only where the host has to open the session first. On one that is already open there it changes nothing, and Maki says so. `/yolo` turns it on.
 
 A session runs in one place at a time. If the host of another folder has the one you name with `-r`, Maki refuses and prints the command that opens it there. A plain `maki -r` does the same for a session that a host of this machine has.
 

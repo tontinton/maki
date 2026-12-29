@@ -31,7 +31,7 @@ pub trait SessionApi: Send + Sync {
     async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError>;
     async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError>;
     /// Commands go through a subscription, which names the session and the
-    /// sender, so the host knows whose policy a run follows. The host keeps
+    /// sender, whom the events it causes name. The host keeps
     /// the ack of each recent `key` and answers a resend with it, without
     /// acting again. The same key with a different command is rejected with
     /// `RejectCode::KeyReused`. Keys do not outlive the `LogEpoch`, and a host
@@ -54,9 +54,8 @@ pub trait SessionApi: Send + Sync {
     async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError>;
     /// Ends one subscription for good and leaves the session running. It
     /// leaves `Clients` at once and cannot be rebound. Its pending asks
-    /// reroute at once per `unattended_asks`, and its queued items follow the
-    /// session default. Only `close` stops the work, so a dropped connection
-    /// never kills a run.
+    /// reroute at once per `unattended_asks`, and its queued items still run.
+    /// Only `close` stops the work, so a dropped connection never kills a run.
     async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError>;
     async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError>;
     async fn delete(&self, id: SessionId) -> Result<(), ApiError>;
@@ -205,9 +204,8 @@ pub struct SubscribeRequest {
     /// stay live across a reconnect. A still-attached one has its stream
     /// ended and is taken over. A detached, expired or unknown id gets a
     /// fresh one. Once the grace period ends, the dropped subscription's asks
-    /// and items follow the session default. A rebind applies `subscriber`
-    /// as `Command::Attend` does, so a client sends its current attendance,
-    /// not the one it first subscribed with.
+    /// go like those of one that detached. A rebind applies `subscriber`, so
+    /// a client that shows other asks by now says so.
     pub rebind: Option<SubscriptionId>,
 }
 
@@ -269,7 +267,6 @@ pub mod feature {
     pub const MCP_TOGGLE: &str = "mcp_toggle";
     pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
     pub const REMOVE_PERMISSION_RULE: &str = "remove_permission_rule";
-    pub const ATTEND: &str = "attend";
     pub const CANCEL: &str = "cancel";
     pub const CONFIG: &str = "config";
     pub const CONFIG_MODE: &str = "config_mode";
@@ -473,24 +470,10 @@ pub enum RejectCode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subscriber {
-    /// This and `asks` change by `Command::Attend`, or by a rebind.
-    pub attendance: Attendance,
+    /// The asks it can show. One that no attached client shows waits or is
+    /// denied, per `unattended_asks`. A rebind changes this.
     pub asks: AskKinds,
     pub client: ClientInfo,
-}
-
-/// How a subscriber takes the asks of runs its own prompts started.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
-#[serde(remote = "Self", rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum Attendance {
-    Interactive,
-    /// Nobody answers. Asks wait per `unattended_asks`.
-    Unattended,
-    /// Allows each permission once. It never saves a rule or turns on yolo.
-    AutoAllow,
-    #[serde(skip)]
-    Unknown(Value),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -569,7 +552,6 @@ open_enum!(
     CommandAck,
     ApiError,
     RejectCode,
-    Attendance,
     BackgroundMode,
     QuestionMode
 );

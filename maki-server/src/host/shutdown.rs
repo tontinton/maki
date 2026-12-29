@@ -53,9 +53,9 @@ mod tests {
     use maki_agent::tools::ToolRegistry;
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
-        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent,
-        StartConfig, Subscriber,
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ExcludedTools,
+        OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent, StartConfig,
+        Subscriber,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -95,7 +95,6 @@ mod tests {
         };
         let session = host.open(open).await.unwrap().id;
         let subscriber = Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds::default(),
             client: ClientInfo {
                 name: CLIENT.into(),

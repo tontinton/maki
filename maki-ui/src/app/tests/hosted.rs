@@ -10,9 +10,9 @@ use maki_agent::tools::{
 };
 use maki_agent::{EventSender, RunLedger, TextOutput};
 use maki_protocol::{
-    AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
-    ExcludedTools, OpenSession as HostOpen, Policy, PromptInput, QuestionMode, SessionApi,
-    SessionEvent, StartConfig, SubscribeRequest, Subscriber,
+    AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ExcludedTools,
+    OpenSession as HostOpen, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent,
+    StartConfig, SubscribeRequest, Subscriber,
 };
 use maki_server::testing::{ScriptedProvider, ScriptedStack, Turn};
 use maki_server::{HostParams, LocalHost};
@@ -159,7 +159,6 @@ async fn print(dir: &StateDir) -> MakiId {
     let request = SubscribeRequest {
         session: session.clone(),
         subscriber: Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds::default(),
             client: ClientInfo {
                 name: PRINT.into(),

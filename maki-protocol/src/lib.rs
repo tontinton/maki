@@ -40,8 +40,8 @@ pub use ids::{
     SubscriptionId, ToolCallId,
 };
 pub use session::{
-    ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
-    ExcludedTools, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,
+    ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream, ExcludedTools,
+    FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,
     NOT_SUPPORTED_BY_HOST, NameValue, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint,
     SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
     Subscriber, Subscription, TokenUsage, feature,
@@ -429,7 +429,6 @@ mod tests {
 
     fn subscriber() -> Subscriber {
         Subscriber {
-            attendance: Attendance::AutoAllow,
             asks: ask_kinds(),
             client: ClientInfo {
                 name: CLIENT_NAME.into(),
@@ -793,7 +792,6 @@ mod tests {
                 LiveState::Running,
                 LiveState::RequiresAction,
             ],
-            Attendance as "attendance" => [Attendance::Interactive, Attendance::Unattended, Attendance::AutoAllow],
             BackgroundMode as "background_mode" => [
                 BackgroundMode::Blocking,
                 BackgroundMode::Detached,
@@ -881,7 +879,6 @@ mod tests {
                 Command::ReadPermissionRules,
                 Command::RemovePermissionRule { rule: Box::new(permission_rule()) },
                 Command::McpToggle { server: PLUGIN.into(), enabled: false },
-                Command::Attend { attendance: Attendance::Unattended, asks: ask_kinds() },
             ],
             DraftWriters as "draft_writers" => [DraftWriters::Agent, DraftWriters::Unvouched],
             ImageMediaType as "image_media_type" => [

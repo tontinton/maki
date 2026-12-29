@@ -593,8 +593,8 @@ mod tests {
     use futures::{StreamExt, stream};
     use maki_protocol::testing::FakeHost;
     use maki_protocol::{
-        AskKinds, Attendance, ClientInfo, ClientKind, HostInfo, Seq, Sequenced, SessionApi,
-        SessionEvent, SessionId, SessionInfo, SubscribeRequest, Subscriber,
+        AskKinds, ClientInfo, ClientKind, HostInfo, Seq, Sequenced, SessionApi, SessionEvent,
+        SessionId, SessionInfo, SubscribeRequest, Subscriber,
     };
     use serde_json::json;
     use test_case::test_case;
@@ -636,7 +636,6 @@ mod tests {
         let subscribe = SubscribeRequest {
             session: session.clone(),
             subscriber: Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
                 client: ClientInfo {
                     name: NAME.into(),

@@ -22,8 +22,6 @@ mod paths;
 mod rules;
 mod shell;
 mod shutdown;
-#[cfg(test)]
-mod steers;
 mod stored;
 
 use std::collections::{HashMap, HashSet};
@@ -1752,10 +1750,10 @@ mod tests {
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind,
-        DraftWriters, ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile,
-        PromptInput, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall,
-        ToolCallId, ToolStatus,
+        Ask, AskAnswer, AskId, AskKinds, CancelTarget, ClientInfo, ClientKind, DraftWriters,
+        ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
+        Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
+        ToolStatus,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -2525,9 +2523,8 @@ maki.api.register_tool({
         }
     }
 
-    fn subscriber(attendance: Attendance, asks: AskKinds) -> Subscriber {
+    fn subscriber(asks: AskKinds) -> Subscriber {
         Subscriber {
-            attendance,
             asks,
             client: ClientInfo {
                 name: CLIENT.into(),
@@ -2538,13 +2535,10 @@ maki.api.register_tool({
     }
 
     fn interactive() -> Subscriber {
-        subscriber(
-            Attendance::Interactive,
-            AskKinds {
-                permission: true,
-                ..AskKinds::default()
-            },
-        )
+        subscriber(AskKinds {
+            permission: true,
+            ..AskKinds::default()
+        })
     }
 
     async fn attach(host: &LocalHost, session: &SessionId, subscriber: Subscriber) -> Subscription {
@@ -3600,9 +3594,8 @@ maki.api.register_tool({
         host.close(session).await.unwrap();
     }
 
-    /// A client that renders more and answers otherwise attaches mid-run. The
-    /// tool set and every earlier message stay as they were, so the prompt
-    /// cache holds (decision 6).
+    /// A client that renders more attaches mid-run. The tool set and every
+    /// earlier message stay as they were, so the prompt cache holds (decision 6).
     #[tokio::test(start_paused = true)]
     async fn attaching_another_client_keeps_requests_append_only() {
         let state = TempDir::new().unwrap();
@@ -3616,7 +3609,6 @@ maki.api.register_tool({
         let ask = next_ask(&mut first).await;
 
         let richer = Subscriber {
-            attendance: Attendance::AutoAllow,
             asks: AskKinds {
                 permission: true,
                 question: true,

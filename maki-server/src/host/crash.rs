@@ -64,11 +64,11 @@ use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_config::ModelPolicy;
 use maki_protocol::{
-    ApiError, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
-    CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters,
-    ExcludedTools, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, RunCause,
-    Sequenced, SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent,
-    SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
+    ApiError, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
+    CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters, ExcludedTools,
+    Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, RunCause, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent, SubscribeRequest,
+    Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
 use maki_providers::{
@@ -1872,8 +1872,10 @@ async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
     let request = SubscribeRequest {
         session: session.clone(),
         subscriber: Subscriber {
-            attendance: Attendance::Interactive,
-            asks: AskKinds::default(),
+            asks: AskKinds {
+                permission: true,
+                ..AskKinds::default()
+            },
             client: ClientInfo {
                 name: WORK.into(),
                 version: String::new(),

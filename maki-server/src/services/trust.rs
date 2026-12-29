@@ -61,8 +61,8 @@ mod tests {
     use maki_config::project::TrustQuestion;
     use maki_config::{Effect, PermissionRule, ToolKey, TrustFileConfig};
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, ExcludedTools, OpenSession,
-        Policy, QuestionMode, SessionApi, SessionEvent, StartConfig, Subscriber,
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, ExcludedTools, OpenSession, Policy,
+        QuestionMode, SessionApi, SessionEvent, StartConfig, Subscriber,
     };
     use maki_storage::trusted_folders::{CanonicalFolder, TrustStatus, TrustedFolders};
     use tempfile::TempDir;
@@ -299,7 +299,6 @@ mod tests {
         let mut told = Vec::new();
         for permission in [false, true, true] {
             let subscriber = Subscriber {
-                attendance: Attendance::Interactive,
                 asks: AskKinds {
                     permission,
                     ..AskKinds::default()

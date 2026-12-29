@@ -682,7 +682,7 @@ mod tests {
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
-    use crate::app::elsewhere::{NO_TASK_MSG, PLUGIN_COMMANDS, policy};
+    use crate::app::elsewhere::{NO_TASK_MSG, PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, policy};
     use crate::app::tests::{enter_runtime, open_pack_review};
     use crate::app::{Msg, NOT_HERE_MSG};
     use crate::components::command::BUILTIN_COMMANDS;
@@ -1032,6 +1032,16 @@ mod tests {
         let mut there = There::open(view_with(config()));
         assert!(!there.run(name, args).iter().any(acts_here));
         assert_eq!(there.changes(), [change]);
+        assert_eq!(there.changes(), []);
+    }
+
+    /// Only told. It would change the session of whoever else is on it.
+    #[test_case(false, YOLO_NOT_TAKEN_MSG ; "off_on_the_host")]
+    #[test_case(true, "" ; "on_there")]
+    fn a_yolo_the_host_did_not_take_is_told(yolo: bool, told: &str) {
+        let mut there = There::open(view_with(SessionConfig { yolo, ..config() }));
+        there.app.check_yolo_taken();
+        assert_eq!(there.app.main_chat().last_message_text(), told);
         assert_eq!(there.changes(), []);
     }
 

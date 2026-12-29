@@ -397,6 +397,7 @@ async fn open_tui(
         host: Arc::new(host),
         name: target.host().to_owned(),
         session: session.info,
+        asked_yolo: cli.yolo,
         storage: StateDir::resolve().context(NO_STATE_DIR)?,
         ui_config: ui.clone(),
         max_log_bytes: storage.max_log_bytes,

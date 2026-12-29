@@ -220,7 +220,7 @@ pub(crate) fn api_error(method: &str, error: RpcError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, RejectCode, Subscriber};
+    use maki_protocol::{AskKinds, ClientInfo, ClientKind, RejectCode, Subscriber};
     use maki_providers::LOG_FORMAT_VERSION;
     use maki_storage::paths::fnv1a_64;
     use serde_json::to_string;
@@ -342,7 +342,6 @@ mod tests {
     fn samples() -> Vec<serde_json::Result<String>> {
         let subscription = || SubscriptionId(MESSAGE.into());
         let subscriber = Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds::default(),
             client: ClientInfo {
                 name: AGENT_NAME.into(),

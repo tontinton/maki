@@ -6,7 +6,7 @@ use std::future::pending;
 
 use maki_agent::headless::{SessionInput, batch_key};
 use maki_agent::{AgentInput, CompactTrigger, InputId, SessionMailbox};
-use maki_protocol::{Ask, Attendance, QueueItemId, RunCause, SessionEvent};
+use maki_protocol::{Ask, QueueItemId, RunCause, SessionEvent};
 
 use super::{Dispatch, Driver, Joining};
 use crate::host::{agent_mode, mint};
@@ -74,7 +74,7 @@ impl Driver {
         // What its user types joins the run, as if the user had sent it.
         let mut clients = self.log.clients().iter();
         let user = clients
-            .find(|client| matches!(client.subscriber.attendance, Attendance::Interactive))
+            .find(|client| client.subscriber.asks.permission)
             .map(|client| client.id.clone());
         let source = self.source(user.as_ref());
         let input =
@@ -216,12 +216,12 @@ mod tests {
 
         async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
             let asks = AskKinds {
+                permission: true,
                 ..AskKinds::default()
             };
             let request = SubscribeRequest {
                 session: session.clone(),
                 subscriber: Subscriber {
-                    attendance: Attendance::Interactive,
                     asks,
                     client: ClientInfo {
                         name: CLIENT.into(),

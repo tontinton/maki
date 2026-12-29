@@ -123,8 +123,8 @@ mod tests {
     use std::time::Duration;
 
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
-        CommandKey, ConfigChange, Cursor, CursorSide, ExcludedTools, OpenSession, PlanFile, Policy,
+        AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandKey,
+        ConfigChange, Cursor, CursorSide, ExcludedTools, OpenSession, PlanFile, Policy,
         PromptInput, QuestionMode, Sequenced, SessionApi, SessionId, StartConfig, Subscriber,
     };
     use tempfile::TempDir;
@@ -267,7 +267,6 @@ mod tests {
 
     async fn watch(host: &LocalHost, session: &SessionId) -> Watch {
         let subscriber = Subscriber {
-            attendance: Attendance::Interactive,
             asks: AskKinds::default(),
             client: ClientInfo {
                 name: CLIENT.into(),

@@ -266,7 +266,7 @@ pub enum SessionEvent {
     /// host says it again when the rules change, once a client asked.
     PermissionRules(PermissionRules),
     /// The subscriptions attached now, replacing the last list. It names the
-    /// `by` of later events, and asks are routed by it (decision 5).
+    /// `by` of later events, and which asks somebody can show (decision 5).
     Clients {
         clients: Vec<AttachedClient>,
     },
@@ -333,15 +333,13 @@ pub enum SessionEvent {
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum RunCause {
-    /// The queue items this run answers, oldest first. Its asks follow the
-    /// attendance of the first item's sender (decision 5). Empty for a run
-    /// no queue item started, like a subagent's, which its parent prompted.
+    /// The queue items this run answers, oldest first. Empty for a run no
+    /// queue item started, like a subagent's, which its parent prompted.
     Prompt { items: Vec<QueueItemId> },
     /// A queued compaction. A plugin's request is an item with no sender.
     Compact { item: QueueItemId },
-    /// Background work finished and woke the session. Its asks follow the
-    /// session default. The first item that joins it (`Steered`) makes it a
-    /// `Prompt` of that item, and its asks go on as they did.
+    /// Background work finished and woke the session. The first item that joins
+    /// it (`Steered`) makes it a `Prompt` of that item.
     Wake,
     #[serde(skip)]
     Unknown(Value),

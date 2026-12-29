@@ -23,9 +23,7 @@ use maki_agent::{
 #[cfg(test)]
 use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_lua::EventHandle;
-use maki_protocol::{
-    AskKinds, Attendance, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber,
-};
+use maki_protocol::{AskKinds, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber};
 use maki_providers::Model;
 use maki_server::persist::{Asked, Recorder};
 use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
@@ -401,7 +399,6 @@ fn attach_session(
 /// `unattended_asks` while the user is there to answer it.
 fn tui_subscriber() -> Subscriber {
     Subscriber {
-        attendance: Attendance::Interactive,
         asks: AskKinds {
             permission: true,
             question: true,
