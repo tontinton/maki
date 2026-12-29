@@ -104,7 +104,11 @@ allow = ["search", "fetch"]
 
 Each tool gets its own section with `allow` and `deny` lists of [scope patterns](#scope-patterns). To cover every call of a tool, write `allow = true` or `deny = true`. MCP sections take [tool names](#mcp-tool-permissions) instead.
 
-> **Check your deny rules with `/permissions`.** A file with a syntax error is skipped as a whole, deny rules included, and only the log says so. A tool section with a wrong value type, such as `deny = "rm *"` without the brackets, is dropped without a warning.
+> **Check your deny rules with `/permissions`.** When Maki starts or reloads, it names each file and key it cannot use. The UI shows a dialog, and `maki -p`, the SDK mode and ACP print to stderr.
+>
+> - A file with a syntax error is skipped as a whole, deny rules included.
+> - In a section with a wrong value, such as `deny = "rm *"` without the brackets, only the deny rules Maki can read apply. Maki does not change such a section, so correct it by hand.
+> - A misspelled key, such as `denny`, is ignored. Maki does not check the names of tools, so `[Bash]` applies to no built-in tool, without a warning.
 
 ### The `default` key
 
@@ -153,7 +157,7 @@ allow = ["*"]                   # every tool on this server
 
 `default` works here too, for the tools no list names.
 
-Server names may hold letters, digits and hyphens. Tool names may also hold underscores. Maki skips a rule with any other name and logs a warning.
+Server names may hold letters, digits and hyphens. Tool names may also hold underscores. Maki skips a rule with any other name and shows a warning, while the other rules of the section still apply. `allow = true` and `deny = true` do not work here, so write `["*"]`.
 
 ## Permission Prompts
 

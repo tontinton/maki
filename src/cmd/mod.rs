@@ -193,6 +193,7 @@ async fn cli_stack(
                 .into_config(&names(host)?)
                 .context("invalid config")?;
             config.permissions = load_permissions(&trust.project_config);
+            warnings.extend(config.permissions.faults.iter().cloned());
             config.validate()?;
             install_model_settings(
                 config.context_window,

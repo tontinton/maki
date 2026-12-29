@@ -390,6 +390,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     if cli.is_sdk_mode() || cli.print {
         for warning in startup_warnings
             .iter()
+            .chain(&stack.config.permissions.faults)
             .chain(&provider_scripts::startup_warning())
         {
             eprintln!("warning: {warning}");
@@ -515,11 +516,12 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 startup_notice: notice.take(),
                 // The scripts are read per run: plugins have just (re)loaded,
                 // and a script one of them now replaces is no longer worth a
-                // word. An alert, not a status-bar flash: both say where the
-                // user's files are, and a 1.5s flash is too short to read.
+                // word. An alert, not a status-bar flash: all of them say where
+                // the user's files are, and a 1.5s flash is too short to read.
                 startup_alert: [legacy_notice.take(), provider_scripts::startup_warning()]
                     .into_iter()
                     .flatten()
+                    .chain(stack.config.permissions.faults.iter().cloned())
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
                 pick_session: std::mem::take(&mut pick_session),
                 storage: storage.clone(),

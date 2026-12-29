@@ -38,6 +38,11 @@ impl Modal<'_> {
             .min(screen)
     }
 
+    /// The most rows of content the popup has room for.
+    pub fn max_content_height(&self, screen: u16) -> u16 {
+        percent_of(screen, self.max_height_percent).saturating_sub(BORDER)
+    }
+
     pub fn render(&self, frame: &mut Frame, area: Rect, content_height: u16) -> (Rect, Rect) {
         self.render_with_footer(frame, area, content_height, None)
     }
