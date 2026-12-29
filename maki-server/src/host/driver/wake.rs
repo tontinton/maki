@@ -95,10 +95,15 @@ impl Driver {
     /// The session ends, maybe under a run that has yet to read the result it was woken
     /// for, as while it waits for an MCP server. Then whoever takes the mailbox over
     /// starts one again. Not for a run that a client stopped, which [`Self::cut_run`]
-    /// closed. Where the host starts no woken runs, whoever does gives them back.
+    /// closed. Where the host starts no woken runs, whoever does gives them back. So does a
+    /// frontend that [withdrew] from the session: by the time this host hears of the end,
+    /// the next one may have claimed the wake.
+    ///
+    /// [withdrew]: crate::host::LocalSession::withdraw
     pub(super) fn give_back_wake(&self) {
         let is_under_a_run = matches!(self.joining, Joining::Open(_));
-        let runtime = self.runtime().filter(|_| self.wakes && is_under_a_run);
+        let is_mine = self.wakes && !self.steering.closed();
+        let runtime = self.runtime().filter(|_| is_mine && is_under_a_run);
         if let Some(runtime) = runtime {
             runtime.mailbox().give_back_wake();
         }

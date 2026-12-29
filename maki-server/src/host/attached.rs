@@ -502,6 +502,7 @@ async fn authenticate_mcp(mcp: McpHandle) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
     use std::time::Duration;
     use std::{fs, iter, mem};
 
@@ -519,7 +520,8 @@ mod tests {
         ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
         SessionApi, SessionEvent, SessionView, SubscribeRequest,
     };
-    use maki_providers::ThinkingConfig;
+    use maki_providers::provider::BoxFuture;
+    use maki_providers::{AgentError, ThinkingConfig};
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
     use maki_storage::usage::usage_scan;
     use tempfile::TempDir;
@@ -547,6 +549,7 @@ mod tests {
     const A_WHILE: Duration = Duration::from_secs(1);
     const ONCE: &str = "a round is billed once, where the session was by then";
     const TAKEN_BY_THE_OLD: &str = "a host that lets go of its session starts no more runs";
+    const GIVEN_TWICE: &str = "a host that was left gave out a wake the next one has";
     const HELD_ON: &str = "nobody but the frontend holds on to a session that is over";
     const WROTE_LATE: &str = "a session taken back is nobody else's to write";
     const PICKED: StoredThinking = StoredThinking::Effort {
@@ -772,6 +775,46 @@ mod tests {
         }
         assert!(old_view.root.runs.is_empty(), "{TAKEN_BY_THE_OLD}");
         drop(ends.teardown);
+    }
+
+    /// A session that connects through it takes no input, so it reads no result.
+    struct Hangs;
+
+    impl Connector for Hangs {
+        fn connect<'a>(
+            &'a self,
+            _: &'a mut Model,
+            _: Timeouts,
+        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            Box::pin(pending())
+        }
+    }
+
+    /// The frontend gives the wake back as it leaves. The old host hears of its end only
+    /// once the new one claimed that wake, and must not have it run again.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_was_left_gives_no_wake_back() {
+        let rig = rig(Vec::new());
+        let Taken { session, claim, .. } = rig.attached.saved.take().unwrap();
+        let (request, _ends) = request(claim, session, Vec::new(), &rig.permissions);
+        let mailbox = request.mailbox.clone();
+        let request = AttachRequest {
+            connector: Some(Arc::new(Hangs)),
+            ..request
+        };
+        let left = rig.host.attach_with(request, true);
+        notify(rig.id);
+        sleep(A_WHILE).await;
+        assert!(mailbox.has_notices());
+        assert!(!mailbox.backlog().wake, "the run claimed it");
+
+        left.session.withdraw();
+        mailbox.give_back_wake();
+        assert!(mailbox.claim_wake());
+        drop(left.feed);
+        sleep(A_WHILE).await;
+
+        assert!(!mailbox.backlog().wake, "{GIVEN_TWICE}");
     }
 
     impl Rig {

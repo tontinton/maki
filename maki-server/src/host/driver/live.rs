@@ -32,6 +32,15 @@ impl Driver {
             || !self.shells.is_idle()
             || has_work(&self.log.view)
             || self.has_wake()
+            || self.has_unread_result()
+    }
+
+    /// One that waits for a prompt is lost with the process. It counts while a client is
+    /// there to send one, or `maki trust add` would end the host under an open editor.
+    fn has_unread_result(&self) -> bool {
+        let is_attended = !self.log.clients().is_empty();
+        let runtime = self.runtime().filter(|_| is_attended);
+        runtime.is_some_and(|runtime| runtime.mailbox().backlog().wake)
     }
 }
 

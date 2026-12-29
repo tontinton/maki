@@ -32,7 +32,7 @@ maki serve stop /srv/app # stop the host of one folder
 maki session list -g     # every session, with a mark on those that run in a host
 ```
 
-A host ends by itself 30 minutes after it was last needed. It stays while a client is connected, and while a session has a run, a queued prompt, an open question, a `!` command, a background task or a result that is about to start a run. So a dev server that the model started in the background keeps its host up until the task ends or you run `maki serve stop`. In a session of an editor a result waits for your next prompt, and does not keep the host up.
+A host ends by itself 30 minutes after it was last needed. It stays while a client is connected, and while a session has a run, a queued prompt, an open question, a `!` command, a background task or a result that is about to start a run. So a dev server that the model started in the background keeps its host up until the task ends or you run `maki serve stop`. In a session of an editor a result waits for your next prompt, and does not keep the host up once the editor is gone.
 
 `maki serve stop` cuts off a run. A TUI or an editor that is still open connects again and starts a new host, which reads the config anew.
 

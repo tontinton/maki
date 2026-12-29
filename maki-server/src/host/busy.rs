@@ -6,9 +6,9 @@ use super::{COMMANDS_MAX, LocalHost, Request, request};
 
 impl LocalHost {
     /// Whether any session has a run, a prompt that waits, an ask, a `!`, a background task
-    /// or a result that is about to start a run. A result that waits for a prompt does not
-    /// count, or a host nobody comes back to would stay for good. One that does not answer
-    /// keeps the caller waiting, so a session that hangs never looks idle.
+    /// or a result that is about to start a run. A result that waits for a prompt counts only
+    /// while a client is there, or a host nobody comes back to would stay for good. One that
+    /// does not answer keeps the caller waiting, so a session that hangs never looks idle.
     pub async fn is_busy(&self) -> bool {
         let sessions: Vec<_> = {
             let sessions = self.registry.sessions();
@@ -216,15 +216,17 @@ mod tests {
         assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
     }
 
-    /// The next prompt may never come. The model hears at the next open that the result is
-    /// lost.
+    /// Once the client left the next prompt may never come. The model hears at the next open
+    /// that the result is lost.
     #[tokio::test]
-    async fn a_result_that_waits_for_a_prompt_does_not() {
+    async fn a_result_that_waits_for_a_prompt_keeps_the_host_up_for_a_client() {
         let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
         let cwd = TempDir::new().unwrap();
-        let (session, _watch) = open_with(&host, cwd.path(), BackgroundMode::Detached).await;
+        let (session, watch) = open_with(&host, cwd.path(), BackgroundMode::Detached).await;
         let id = session_ref(&session).unwrap().id();
         SessionMailbox::notify(id, RESULT.into(), None, true).unwrap();
+        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+        host.detach(&watch.id).await.unwrap();
         assert!(!host.is_busy().await, "{NEVER_IDLE}");
     }
 

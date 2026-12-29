@@ -971,8 +971,10 @@ runs, to move queues and settings from one to the next. The client that sent the
   `maki/list` and names the command that opens it there.
 - **Idle.** It ends after 30 minutes without a client, a run, a prompt that waits, an ask, a `!`, a
   task in the background or a result that is about to start a run (decision 35). A result that
-  waits for a prompt, as in a session of an editor, does not count, or a host nobody comes back to
-  would stay for good. The model hears at the next open that such a result is lost.
+  waits for a prompt, as in a session of an editor, counts only while a client is there. Without
+  one it does not, or a host nobody comes back to would stay for good, and the model hears at the
+  next open that the result is lost. With one it does, or `maki trust add` would end the host and
+  lose the result under an open editor.
   `LocalHost::is_busy` is the whole list. A session that does not answer counts as busy. Since it
   runs as long as a dev server does, `maki serve status` says which host works.
 - **Trust** is fixed for a process (decision 10). `maki trust remove` ends the hosts under the
@@ -1565,7 +1567,10 @@ waiting for the next prompt.
   or not. A session that closes hands no run over, so after a reload the new host takes what is
   left. If it closes under a woken run that has yet to read its result, as while that waits for an
   MCP server, the host gives the wake back (`SessionMailbox::give_back_wake`), and the new one starts
-  the run again. Not so for a run a client stopped.
+  the run again. Not so for a run a client stopped. A frontend in the process of the host gives the
+  wake back itself, right after it told the host to take nothing more (`LocalSession::withdraw`)
+  and before another can attach. The old host hears of its end later, when the next one may have
+  claimed the wake, so it gives none back.
 - **With nobody there.** A result wakes the session also once every client left, as it does in a TUI
   left open in `tmux`. The user pays for work he started. A woken run can start a task whose end
   wakes the next one, and nothing limits how often, since any number would stop somebody who has
