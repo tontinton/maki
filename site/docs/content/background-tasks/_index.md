@@ -98,6 +98,9 @@ Other moved calls cannot prompt. A tool they call after the move is denied unles
 | `Enter` | Open the task. |
 | `Ctrl+S` | Stop the task. A call inside a batch stops the whole batch, so the first press asks. A subagent inside a batch stops alone. |
 | `Ctrl+D` | Delete a finished task from the list. |
+| `Ctrl+R` | Show only the running jobs of plugins. |
+
+Jobs that a plugin [shares](/docs/lua-api/#maki-fn-jobstart), such as a dev server, are listed below the tasks.
 
 You can type to a moved subagent in its tab. Other task tabs have no input box, and what you type there goes to the main chat.
 
@@ -137,6 +140,8 @@ maki.setup({
     },
 })
 ```
+
+While a background subagent runs, the model can send it new facts or tell it to wrap up with `task_message`. The subagent reads the message after its current step.
 
 Inside `batch`, a `background = true` call cannot move by itself. Once only such calls are still running, the whole batch moves.
 

@@ -25,7 +25,7 @@ const PROVIDER_MODEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str("none"),
         min: None,
         env: None,
-        description: "Level the session opens with: true/\"adaptive\", false/\"off\", \"minimal\" to \"max\", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left",
+        description: "Thinking level, with the same values as `always_thinking`",
     },
     ConfigField {
         name: "context_window",
@@ -33,7 +33,7 @@ const PROVIDER_MODEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Str("none"),
         min: None,
         env: None,
-        description: "Window for that model in tokens. Beats a `context_window` in `providers.toml`. Under a provider key it only ever lowers, so name the model to raise one",
+        description: "Context window in tokens. Under a provider key it can only lower a model's window. See [window size](/docs/context/#window-size)",
     },
 ];
 
@@ -84,13 +84,23 @@ fn write_section(out: &mut String, section: &str, fields: &[ConfigField]) {
     writeln!(out).unwrap();
 }
 
+fn write_model_filter(out: &mut String) {
+    writeln!(
+        out,
+        "`allowed_models` and `excluded_models` apply everywhere a model can be \
+         picked, subagents included. `*` also matches `/`, so `opencode/*` \
+         covers nested model ids. A project list replaces the global one, and \
+         `{{}}` clears it.\n"
+    )
+    .unwrap();
+}
+
 fn write_provider_models_section(out: &mut String) {
     writeln!(out, "### `provider.models`\n").unwrap();
     writeln!(
         out,
-        "A default for one model or for every model of one provider. A key is \
-         a provider slug or a qualified `provider/model-id` spec, and an exact \
-         spec wins over the slug for its provider:\n"
+        "Settings for one model, or for every model of a provider. The key is \
+         a `provider/model-id` or a provider slug:\n"
     )
     .unwrap();
     writeln!(
@@ -101,7 +111,7 @@ maki.setup({{
     provider = {{
         models = {{
             anthropic = {{ thinking = \"high\" }},
-            [\"anthropic/claude-opus-4-5\"] = {{ thinking = \"xhigh\", context_window = 400000 }},
+            [\"anthropic/claude-sonnet-4-6\"] = {{ thinking = \"medium\", context_window = 100000 }},
         }},
     }},
 }})
@@ -113,26 +123,17 @@ maki.setup({{
     writeln!(out).unwrap();
     writeln!(
         out,
-        "`thinking` sets the level a session opens with. It beats \
-         `always_thinking` and the level a previous `/thinking` left, and a \
-         `/thinking` you run in that session beats it.\n"
+        "The thinking level comes from the first of these that is set:\n\n\
+         1. `/thinking` in the current session\n\
+         2. The entry for the model\n\
+         3. The entry for its provider\n\
+         4. `always_thinking`\n\
+         5. The last `/thinking` level from an earlier session\n"
     )
     .unwrap();
     writeln!(
         out,
-        "`context_window` states the window for that model. A `providers.toml` \
-         model row beats the entry for the provider, so `/context model` keeps \
-         working beside a slug entry. Under a provider key the window only ever \
-         lowers, since a number written for one large model must not hand a \
-         smaller one a limit it cannot serve. Name the model to raise one. A \
-         session cap from `/context` lowers further still. See [window \
-         size](/docs/context/#window-size).\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "A project `init.lua` adds its own models beside the global ones, and \
-         an entry for a key both files set fills in only the fields it names.\n"
+        "Global and project entries for the same key are merged field by field.\n"
     )
     .unwrap();
 }
@@ -207,65 +208,41 @@ fn write_theme_section(out: &mut String) {
     .unwrap();
     writeln!(
         out,
-        "User messages use `user` for the `you> ` prefix, `user_text` for the \
-         body, and `user_bg` for the full-width background behind both. \
-         `user_text` defaults to `assistant`, and `user_bg` to no background.\n\n\
+        "A theme that leaves these `[ui]` keys out gets the default:\n\n\
+         | Key | Styles | Default |\n\
+         |-----|--------|---------|\n\
+         | `user_text` | Body of your messages | `assistant` |\n\
+         | `user_bg` | Full-width background behind your messages | none |\n\
+         | `diff_old_sign`, `diff_new_sign` | Diff signs | `diff_old`, `diff_new` |\n\
+         | `diff_old_line_nr`, `diff_new_line_nr` | Diff gutters | `diff_line_nr` |\n\n\
          ```toml\n\
          # themes/<name>.toml\n\
          [ui]\n\
          user = {{ fg = \"blue\" }}\n\
          user_text = {{ fg = \"foreground\" }}\n\
          user_bg = {{ bg = \"#1d2021\" }}\n\
-         ```\n"
+         ```\n\n\
+         `user` is the `you> ` prefix. `cursor` colors the caret in pickers, \
+         while the chat input uses your terminal's own cursor.\n"
     )
     .unwrap();
     writeln!(
         out,
-        "Diff signs use `diff_old_sign` and `diff_new_sign`, which default to \
-         `diff_old` and `diff_new`. These styles are applied after `code_block`, \
-         so their properties take precedence. Diff gutters use \
-         `diff_old_line_nr` and `diff_new_line_nr`, which default to \
-         `diff_line_nr`.\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "The chat input uses your terminal's own cursor, in its shape and \
-         colors. The search, file, list and login pickers paint their caret \
-         with `cursor`.\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Themes use 24-bit colors by default, but not every terminal can show \
-         them. Maki checks the environment, terminfo, and the terminal itself, \
-         and when truecolor is missing it quietly falls back to the closest of \
-         the 256 classic terminal colors. If detection gets it wrong, set \
-         `MAKI_TRUECOLOR=1` to force truecolor or `MAKI_TRUECOLOR=0` to force \
-         the fallback.\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Theme files can also name terminal colors instead of giving hex \
-         values, using the same names as Helix: `default`, `black`, `red`, \
-         `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `light-red`, \
+        "A color can be a hex value, a number from `0` to `255` for a palette \
+         entry, or one of these names: `default`, `black`, `red`, `green`, \
+         `yellow`, `blue`, `magenta`, `cyan`, `gray`, `light-red`, \
          `light-green`, `light-yellow`, `light-blue`, `light-magenta`, \
-         `light-cyan`, `light-gray`, and `white`. Write them exactly as \
-         listed. `lightgray`, `light_gray` and `LIGHT-GRAY` are all rejected. \
-         `default` means the terminal default. Maki also takes a number from \
-         `0` to `255` to pick a palette entry by index, which Helix does \
-         not.\n"
+         `light-cyan`, `light-gray`, and `white`. `default` is the terminal \
+         default. Names and numbers follow the palette your terminal defines, \
+         so they stay correct where hex colors do not, such as nested tmux \
+         over SSH.\n"
     )
     .unwrap();
     writeln!(
         out,
-        "These work everywhere a hex value does, including syntax \
-         highlighting scopes, so a theme can be written entirely against the \
-         palette your terminal already defines. Maki passes them through as \
-         palette references rather than resolving them to RGB, so the colors \
-         stay correct in terminals that mangle truecolor, such as nested tmux \
-         over ssh.\n"
+        "In a terminal without 24-bit color, Maki uses the closest of the 256 \
+         classic colors. If it detects your terminal wrong, set \
+         `MAKI_TRUECOLOR=1` or `MAKI_TRUECOLOR=0`.\n"
     )
     .unwrap();
 }
@@ -293,10 +270,8 @@ maki.setup({{
     writeln!(
         out,
         "An entry with no port covers every port. A name you list is allowed \
-         whatever it resolves to. A name you did not list stays blocked when \
-         DNS lands it on a private address, unless that address falls in a \
-         range you allowed, so keep ranges as small as the service needs. \
-         Every redirect hop is checked against the same list. \
+         whatever it resolves to. A range also lets through every name that \
+         resolves into it, so keep ranges as small as the service needs. \
          [Permissions](/docs/permissions/#network-addresses) covers what the \
          guard protects.\n"
     )
@@ -333,9 +308,8 @@ fn write_serve_section(out: &mut String) {
     writeln!(out, "### `serve`\n").unwrap();
     writeln!(
         out,
-        "Where `maki serve` listens and when it stops by itself. Read from \
-         the global `~/.config/maki/init.lua` only, since a project file that \
-         could move the socket would send clients to a daemon of its choosing:\n"
+        "Where [`maki serve`](/docs/remote/) listens and when it stops by \
+         itself. Read from the global `~/.config/maki/init.lua` only:\n"
     )
     .unwrap();
     writeln!(
@@ -345,21 +319,12 @@ fn write_serve_section(out: &mut String) {
     .unwrap();
     writeln!(
         out,
-        "`socket` is an absolute path, `~/` allowed. Unset, it is \
-         `$XDG_RUNTIME_DIR/maki/serve.sock`. Maki never falls back to a shared \
-         directory like `/tmp`, so where `XDG_RUNTIME_DIR` is unset, as on \
-         macOS, `maki serve` needs this. The directory must be yours and closed \
-         to everyone else (mode `700`), and Maki creates it that way if it is \
-         missing. `idle_timeout` is a duration like `\"30m\"` or `\"8h\"`. Once \
-         the daemon has had no client and no session for that long, it stops. \
-         Unset, it runs until `maki serve stop`. While it runs, the daemon \
-         holds a lock file beside the socket, `serve.sock.lock` for `serve.sock`. \
-         The daemon, `maki serve status|stop|restart`, `maki session list` and \
-         every client of the daemon (`maki attach`, `--remote` and `maki acp \
-         --attach`) run only the global `init.lua` to read this, with no \
-         plugins and with `--no-plugins` too, so they always agree on the \
-         socket. A client starts the daemon on this socket when none runs. \
-         See [Remote Sessions](/docs/remote/).\n"
+        "| Key | Default | Meaning |\n\
+         |-----|---------|---------|\n\
+         | `socket` | `$XDG_RUNTIME_DIR/maki/serve.sock` | Absolute path, `~/` allowed. Set it where `XDG_RUNTIME_DIR` is unset, as on macOS. The directory must be yours with mode `700`, and Maki creates it if it is missing |\n\
+         | `idle_timeout` | none | How long the daemon stays up with no client and no session, like `\"30m\"`. Unset, it runs until `maki serve stop` |\n\n\
+         The daemon and all its clients read this from the global `init.lua` \
+         without loading plugins, so they agree on the socket.\n"
     )
     .unwrap();
 }
@@ -371,17 +336,16 @@ fn write_instructions_section(out: &mut String) {
     writeln!(out, "### `instructions`\n").unwrap();
     writeln!(
         out,
-        "Which instruction files Maki loads from each project directory. Read \
-         from the global `~/.config/maki/init.lua` only, since a project file \
-         that could pick its own instructions would be trusting itself.\n"
+        "Which [instruction files](/docs/context/#instruction-files) Maki loads \
+         from each project directory. Read from the global \
+         `~/.config/maki/init.lua` only.\n"
     )
     .unwrap();
     writeln!(
         out,
-        "`files` replaces the built-in list (`AGENTS.md`, `CLAUDE.md`, \
-         `.github/copilot-instructions.md`, and friends) with your own, in \
-         priority order. An empty list loads no project instruction files at \
-         all, and `AGENTS.local.md` still loads:\n"
+        "`files` replaces the built-in list with your own, in priority order. \
+         With an empty list only `AGENTS.local.md` still loads from the \
+         project:\n"
     )
     .unwrap();
     writeln!(
@@ -391,20 +355,24 @@ fn write_instructions_section(out: &mut String) {
     .unwrap();
     writeln!(
         out,
-        "`overrides` narrows it per checkout, for when one repository wants a \
-         different answer. Each entry matches a checkout by `path` (a glob \
-          against the project root, `~` included, like `trust.paths`) or by \
-          `remote` (a glob against every git remote URL of the project, \
-          normalized to `host/path`: `https://host/a/b.git` and \
-          `git@host:a/b.git` both become `host/a/b`). When both are set, both \
-          must match; an entry with neither matches every project. The first \
-          matching entry wins, and one that sets no `files` still ends the \
-          search, keeping the global `files`:\n"
+        "`overrides` sets another list for some checkouts. The first entry that \
+         matches wins:\n"
     )
     .unwrap();
     writeln!(
         out,
         "```lua\nmaki.setup({{\n    instructions = {{\n        overrides = {{\n            {{ remote = \"github.com/example/*\", files = {{}} }},\n            {{ path = \"~/src/secret\", files = {{ \"CLAUDE.md\" }} }},\n        }},\n    }},\n}})\n```\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "| Key | Matches |\n\
+         |-----|---------|\n\
+         | `path` | Glob against the project root, `~` included |\n\
+         | `remote` | Glob against every git remote, written as `host/path`. `git@host:a/b.git` and `https://host/a/b.git` both become `host/a/b` |\n\n\
+         An entry with both keys must match both, and an entry with neither \
+         matches every project. A matching entry without `files` keeps the \
+         global list.\n"
     )
     .unwrap();
 }
@@ -417,8 +385,7 @@ fn write_telemetry_section(out: &mut String) {
          `enabled`, the exporters, `metrics_include_*`, \
          `log_user_prompts`, `log_tool_details` and `content_max_length`, \
          the variable wins. Every other field is passed to the OpenTelemetry SDK and wins \
-         over its variable. See [Telemetry](/docs/telemetry/) for the full \
-         picture.\n"
+         over its variable. See [Telemetry](/docs/telemetry/).\n"
     )
     .unwrap();
 }
@@ -473,17 +440,14 @@ group = \"Getting Started\"
 
 # Configuration
 
-Settings go in `init.lua`, a Lua script that calls `maki.setup()`. Same language as plugins.
-
-Two places, both optional:
+Settings go in `init.lua`, a Lua script that calls `maki.setup()` once. Two files are read, both optional:
 
 - **Global**: `~/.config/maki/init.lua`
 - **Project**: `.maki/init.lua` in the active Git checkout, or in the working
   directory outside Git
 
-When both exist, project settings override global ones. Neither file is required.
-A project `init.lua` runs only once you trust that folder, see
-[Folder Trust](/docs/folder-trust/).
+Project settings override global ones. A project `init.lua` runs only once you
+trust that folder, see [Folder Trust](/docs/folder-trust/).
 
 ## Example
 
@@ -517,11 +481,7 @@ maki.setup({{
 }})
 ```
 
-All fields are optional. Typos in field names cause an error right away.
-
-`provider.allowed_models` is a list of glob patterns for qualified `provider/model-id` specs. `*` also matches `/`, so `opencode/*` includes nested model IDs. When the list is empty or omitted, every model is allowed. `provider.excluded_models` removes matching models after that, so exclusions always win. A project list replaces the matching global list; omit it to inherit or use `{{}}` to clear it. The policy applies to selectors, CLI and API model changes, delegation, and `maki models`.
-
-`maki.setup()` can only be called once per init.lua.
+All fields are optional. A typo in a field name is an error at startup.
 
 ## Full Reference
 ",
@@ -542,6 +502,7 @@ All fields are optional. Typos in field names cause an error right away.
     write_tool_output_section(&mut out);
     write_section(&mut out, "agent", AgentConfig::FIELDS);
     write_section(&mut out, "provider", ProviderConfig::FIELDS);
+    write_model_filter(&mut out);
     write_provider_models_section(&mut out);
     write_section(&mut out, "storage", StorageConfig::FIELDS);
     write_net_section(&mut out);
@@ -553,24 +514,10 @@ All fields are optional. Typos in field names cause an error right away.
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(
         out,
-        "The `plugins` table turns plugins on or off and passes options to \
-         them. All bundled plugins are on by default. Set \
-         `enabled = false` to turn one off.\n\n\
-         A plugin that is off never loads, so its tool name is free for one \
-         of your own plugins to take. Permission rules are keyed by the tool \
-         name alone, and names such as `bash`, `write`, and `task` already \
-         have rules in maki. A plugin that takes one of them inherits those \
-         rules, together with any \"always allow\" you saved. Maki warns you \
-         at load when this happens.\n\n\
-         Each plugin checks its own options at startup. A typo, a wrong \
-         type, or an unknown plugin name gives you a clear error right \
-         away.\n\n\
-         The edit plugin's extra tools are options too: \
-         `plugins.edit = {{ multiedit = false, insert_lines = true }}`. \
-         The old `tools` table is gone. If your config still uses it, \
-         Maki stops at startup and shows you the new form.\n\n\
-         This table is for bundled plugins only. Your own plugins go in \
-         `~/.config/maki/lua/`, see [Plugins](/docs/plugins/).\n"
+        "The `plugins` table passes options to bundled plugins and installed \
+         [packages](/docs/packages/), and turns them on or off. All are on by \
+         default. Your own plugins go in `~/.config/maki/lua/`, see \
+         [Plugins](/docs/plugins/).\n"
     )
     .unwrap();
     writeln!(
@@ -587,42 +534,40 @@ maki.setup({{
     )
     .unwrap();
 
-    write_plugin_options(&mut out, &collect_plugin_options());
-
-    writeln!(out, "## Validation\n").unwrap();
     writeln!(
         out,
-        "If a value is below its minimum, Maki shows a `ConfigError` with the field name, \
-         value, and minimum."
+        "When you turn a plugin off, one of your own plugins can take its tool \
+         name. Permission rules are keyed by that name, so your tool inherits \
+         the built-in rules for names such as `bash` and `write`, and any \
+         \"always allow\" you saved. Maki warns you at load.\n"
     )
     .unwrap();
 
+    write_plugin_options(&mut out, &collect_plugin_options());
+
     writeln!(
         out,
-        "
+        "\
 ## Directory layout
 
-Maki follows platform directory conventions. On Linux and macOS that is XDG. On Windows, config, data, state, and logs all live under Roaming AppData (Windows has no separate state dir in this layout).
-
-| Purpose | Linux / macOS | Windows |
-|---------|---------------|---------|
-| Config | `~/.config/maki/` | `%APPDATA%\\maki\\` |
-| Data | `~/.local/share/maki/` | `%APPDATA%\\maki\\` |
-| State | `~/.local/state/maki/` | `%APPDATA%\\maki\\` |
-| Logs | `~/.local/logs/maki/` | `%APPDATA%\\maki\\` |
-| Cache | `~/.cache/maki/` | `%LOCALAPPDATA%\\maki\\` |
-
-Config holds `init.lua`, `permissions.toml`, `mcp.toml`, `providers.toml`, and `commands/`. State holds sessions, auth tokens, memories, plans, folder trust, and model-tier overrides. The install script puts the binary under `%LOCALAPPDATA%\\maki` on Windows; that is separate from these runtime dirs.
-
-`~/.maki/` (or `%USERPROFILE%\\.maki\\`) is the layout older versions used. Maki does not read it anymore.
+| Purpose | Linux / macOS | Windows | Holds |
+|---------|---------------|---------|-------|
+| Config | `~/.config/maki/` | `%APPDATA%\\maki\\` | `init.lua`, `permissions.toml`, `mcp.toml`, `providers.toml`, `AGENTS.md`, `commands/`, `skills/`, `themes/`, `lua/` |
+| Data | `~/.local/share/maki/` | `%APPDATA%\\maki\\` | |
+| State | `~/.local/state/maki/` | `%APPDATA%\\maki\\` | Sessions, auth tokens, memories, plans, folder trust, model tiers |
+| Logs | `~/.local/logs/maki/` | `%APPDATA%\\maki\\` | |
+| Cache | `~/.cache/maki/` | `%LOCALAPPDATA%\\maki\\` | |
 
 ### Moving from ~/.maki/
 
-Maki moves `~/.maki/` into the locations above on the first start that finds it, before it reads or writes anything else, and shows where the files went. Files maki writes go to state. Your own files (`init.lua`, `lua/`, `permissions.toml`, `mcp.toml`, `providers.toml`, `.env`, `AGENTS.md`, `pack-lock.json`, `commands/`, `skills/`, `themes/` and `providers/`) go to config. Logs go to logs. Caches are rebuilt.
+Older versions kept everything in `~/.maki/` (`%USERPROFILE%\\.maki\\` on Windows). Maki moves it into the locations above on the first start that finds it, and shows where the files went.
 
-When both places hold the same file, folder trust and recent models are merged. For any other file maki keeps the copy written last and moves the other one to `~/.maki.bak/`. The exception is `permissions.toml`: older versions applied the one in `~/.config/maki/`, so that one stays.
+When both places hold the same file, Maki keeps the copy written last and moves the other one to `~/.maki.bak/`, with two exceptions:
 
-Maki does not move a `~/.maki/` that is a symlink, because it most likely points into a dotfiles repository. Run the move yourself, or retry one that failed, with:
+- Folder trust and recent models are merged.
+- The `permissions.toml` in `~/.config/maki/` always stays.
+
+A `~/.maki/` that is a symlink is left alone, because it most likely points into a dotfiles repository. To move it, or to retry a move that failed:
 
 ```
 maki migrate xdg
@@ -630,21 +575,11 @@ maki migrate xdg
 
 ## Personal Instructions
 
-On top of the project instruction files Maki loads from the git root down to the cwd (`AGENTS.md`, `CLAUDE.md`, and friends; see [Context](/docs/context/#instruction-files)), you can add:
-
-- `AGENTS.local.md` in any of those project directories for per-directory preferences (gitignored)
-- `~/.config/maki/AGENTS.md` for preferences that apply to all projects
-- `instructions.files` in the global `init.lua` to replace the project file list, scoped per checkout with `instructions.overrides` (see [`instructions`](#instructions))
-
-All of these are added to the system prompt at the start of every session.
+For preferences that apply to all projects, write `~/.config/maki/AGENTS.md`. For one project, use a gitignored `AGENTS.local.md`. [Context](/docs/context/#instruction-files) covers which files load and when.
 
 ## Memory
 
-The `memory` tool and `/memory` command store small Markdown notes under the state directory, scoped per project:
-
-`…/state/maki/projects/<project-id>/memories/`
-
-(Linux/macOS: `~/.local/state/maki/…`; Windows: `%APPDATA%\\maki\\…`). Use them for non-obvious gotchas and decisions that should survive across sessions. They are separate from skills and from `AGENTS.md`.
+The `memory` tool and `/memory` keep small Markdown notes per project, in `projects/<project-id>/memories/` under the state directory.
 
 Related pages: [Skills](/docs/skills/), [CLI](/docs/cli/), [Providers](/docs/providers/#providers-toml)."
     )

@@ -51,23 +51,23 @@ local opts = maki.api.register_options({
   live_lines = {
     default = 3,
     min = 1,
-    desc = "Rows of the newest steps (tool calls, thoughts and the text the model wrote) the card shows while the subagent runs, in a batch too, plus a stats row once they fill it. Click a row to expand it. At most 12.",
+    desc = "Rows of the newest steps shown while a subagent runs, at most 12. Click a row to expand it.",
   },
   allow_background = {
     default = true,
-    desc = "Expose a `background` input that pushes subagent results to the chat when they finish.",
+    desc = "Let the model run subagents in the [background](/docs/background-tasks/).",
   },
   allow_model = {
     default = false,
-    desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
+    desc = "Let the model name the exact model a subagent runs on. It can pick one that costs more than the session model.",
   },
   allow_model_tier = {
     default = true,
-    desc = "Let the model pick the subagent's model tier. Off, the subagent runs on the session model, or the tier `default_tier` names.",
+    desc = "Let the model pick the tier of a subagent. When off, `default_tier` decides.",
   },
   default_tier = {
     type = "string",
-    desc = "Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model.",
+    desc = "Tier of a subagent when the model picks none: `strong`, `medium` or `weak`, capped at the session model's tier. Unset, it runs on the session model.",
   },
 })
 

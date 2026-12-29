@@ -28,21 +28,19 @@ const DISCOVERY_NOTE: &str = "This provider talks the OpenAI-compatible `/v1` AP
      (e.g. `http://localhost:8080` for llama.cpp).";
 
 const CONTEXT_WINDOW_NOTE: &str = "#### Context window\n\n\
-     Ollama picks the context window when it loads a model, from available VRAM unless a Modelfile \
-     `num_ctx` or `OLLAMA_CONTEXT_LENGTH` sets it. That is often less than the model supports. \
-     Before every request maki reads the window from `/api/ps` and compacts to fit, so Ollama does not \
-     cut the start of a long chat. A model that is not loaded yet starts from its Modelfile `num_ctx`, \
-     or from the trained length without one.\n\n\
-     For more room, raise the window on the server, where the memory is: `OLLAMA_CONTEXT_LENGTH` \
-     or a Modelfile `num_ctx`. maki does not set it per request, because a larger window reloads \
-     the model and can run out of VRAM mid-session.";
+     Ollama picks the context window when it loads a model, and it is often smaller than the model \
+     supports. Maki reads it before every request and compacts to fit.\n\n\
+     For more room, set `OLLAMA_CONTEXT_LENGTH` or a Modelfile `num_ctx` on the server. Maki does not \
+     change the window itself, because a larger one reloads the model and can run out of VRAM.";
 
 const THINKING_NOTE: &str = "#### Thinking\n\n\
-     maki reads from `/api/show` whether each model thinks and which levels it takes. \
-     `/thinking` lists every level, and a level the model does not take is dimmed and names the \
-     level it sends instead: the closest one below, or else the lowest. A model that can only turn \
-     thinking on or off shows `medium`, the level Ollama reads any request as. `adaptive` sends \
-     `medium`, snapped the same way, and `off` sends `none` to a model that can turn thinking off.";
+     Maki asks Ollama whether a model thinks and which levels it takes. In `/thinking`, a level the \
+     model does not take is dimmed and names the one it sends instead. A model that can only turn \
+     thinking on or off shows `medium`. `adaptive` also sends `medium`, or the closest level the \
+     model takes.\n\n\
+     To send something else, add `[[ollama.models]]` rows with \
+     [`thinking_fields`](#servers-that-expect-something-else). An `off` or `adaptive` you leave out \
+     keeps the default.";
 
 pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     slug: OLLAMA.slug,

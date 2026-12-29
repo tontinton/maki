@@ -251,7 +251,7 @@ local opts = maki.api.register_options({
   responses_api = {
     default = false,
     type = "boolean",
-    desc = "Use the Responses API (/v1/responses) instead of chat completions (/v1/chat/completions). Off by default while the path is still being tested.",
+    desc = "Use the Responses API instead of chat completions. Still being tested.",
   },
 })
 

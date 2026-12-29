@@ -150,9 +150,10 @@ pub struct ContextGauge {
     /// for the `appended` estimate in place of the built-in constant. None
     /// until the first measurement.
     chars_per_token: Option<f64>,
-    /// Whether `agent.compact.before` deferred a compaction since the last
-    /// reset. A landing compaction, or any other reset, renews it.
-    deferred: bool,
+    /// The `usable` budget an `agent.compact.before` defer was spent under, or
+    /// `None` when no defer is pending. A landing compaction, or any other
+    /// reset, renews it.
+    deferred_under: Option<u32>,
 }
 
 impl ContextGauge {
@@ -163,7 +164,7 @@ impl ContextGauge {
             measured,
             appended: 0,
             chars_per_token: None,
-            deferred: false,
+            deferred_under: None,
         }
     }
 
@@ -229,17 +230,25 @@ impl ContextGauge {
         let ratio = self.ratio();
         self.measured = 0;
         self.appended = estimate_prompt_tokens_at(messages, system, tools, ratio);
-        self.deferred = false;
+        self.deferred_under = None;
     }
 
     /// Whether a deferral of compaction is already owed to this transcript.
     pub fn defer_used(&self) -> bool {
-        self.deferred
+        self.deferred_under.is_some()
     }
 
-    /// Spends the one deferral a transcript may buy between two compactions.
-    pub fn mark_deferred(&mut self) {
-        self.deferred = true;
+    /// Spends the one deferral a transcript may buy between two compactions,
+    /// recording the `usable` budget it was spent under.
+    pub fn mark_deferred(&mut self, usable: u32) {
+        self.deferred_under = Some(usable);
+    }
+
+    /// Whether a deferred compaction is still owed at this `usable` budget.
+    /// A defer is honored only while the budget is no larger than the one it
+    /// was spent under. A bigger window already has the room the defer protected.
+    pub fn defer_owed(&self, usable: u32) -> bool {
+        self.deferred_under.is_some_and(|under| usable <= under)
     }
 
     /// A resumed session can already fill the window, and the gauge only learns
@@ -263,6 +272,7 @@ mod tests {
     const MEASURED: u32 = 10_000;
     const TEXT_BYTES: usize = 4_000;
     const TEXT_TOKENS: u32 = (TEXT_BYTES / CHARS_PER_TOKEN) as u32;
+    const DEFER_USABLE: u32 = 50_000;
 
     fn text_message(len: usize) -> Message {
         Message {
@@ -325,9 +335,29 @@ mod tests {
     #[test]
     fn a_deferral_is_spent_once_and_renewed_by_reset() {
         let mut gauge = ContextGauge::restored(MEASURED);
-        gauge.mark_deferred();
+        gauge.mark_deferred(DEFER_USABLE);
         gauge.reset(&[], "", &json!([]));
         assert!(!gauge.defer_used(), "the next crossing may defer again");
+    }
+
+    /// A defer is honored only while the budget it was spent under holds. Once
+    /// the window grows past it, the session has the room the defer protected.
+    #[test]
+    fn a_defer_is_owed_only_until_the_window_grows() {
+        let mut gauge = ContextGauge::restored(MEASURED);
+        gauge.mark_deferred(DEFER_USABLE);
+        assert!(
+            gauge.defer_owed(DEFER_USABLE),
+            "the same budget still owes it"
+        );
+        assert!(
+            gauge.defer_owed(DEFER_USABLE - 1),
+            "a smaller budget still owes it"
+        );
+        assert!(
+            !gauge.defer_owed(DEFER_USABLE + 1),
+            "a bigger window retires the defer"
+        );
     }
 
     /// Compaction shrinks the transcript and nothing else, so a gauge that

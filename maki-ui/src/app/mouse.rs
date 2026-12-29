@@ -48,6 +48,7 @@ impl App {
                     return;
                 }
                 if let Some(target) = self.scrollbar_at(event.row, event.column).cloned() {
+                    self.selection_state = None;
                     self.scrollbar_drag = Some(ScrollDrag {
                         grab: target.grab_offset(event.row),
                         owner: target.owner,

@@ -22,9 +22,9 @@ const DEFAULT_MODEL: &str = "openai/gpt-5.5";
 const LOGIN_URL: &str = "https://platform.openai.com/api-keys";
 const AUTH_NOTE: &str = "(also supports OAuth via `maki auth login openai`)";
 
-const OAUTH_NOTE: &str = r#"`maki auth login openai` offers browser login (PKCE, callback on `localhost:1455`) and device code login. Browser is the desktop default; device code is recommended over SSH or in a container. Tokens refresh automatically.
+const OAUTH_NOTE: &str = r#"`maki auth login openai` offers browser login (PKCE, callback on `localhost:1455`) and device code login. Use device code over SSH or in a container. Tokens refresh automatically.
 
-With ChatGPT OAuth the model list comes from the Codex backend's `/models` endpoint. A model your plan gains shows up without a Maki update, with the context window and reasoning levels the backend reports. When that request fails, the picker falls back to the table above. A model missing from the list still works if you type its id into `/model` or pass it to `--model`."#;
+With a ChatGPT login, the model list, context windows and reasoning levels come from your plan. If that request fails, the picker shows the table above."#;
 
 /// Routing to the native OpenAI provider would take its Codex responses-API
 /// path for `gpt-*-codex` models and bypass the gateway, so Aperture has no

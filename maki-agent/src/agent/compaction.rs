@@ -184,11 +184,16 @@ impl CompactTrigger {
                 <= u64::from(model.context_window)
     }
 
-    /// Auto spends the gauge's one defer. Requested goes back to `requeue`
-    /// with `deferred` set.
-    pub(super) fn defer(self, gauge: &mut ContextGauge, requeue: Option<&SessionMailbox>) {
+    /// Auto spends the gauge's one defer, recording the `usable` budget it was
+    /// spent under. Requested goes back to `requeue` with `deferred` set.
+    pub(super) fn defer(
+        self,
+        gauge: &mut ContextGauge,
+        requeue: Option<&SessionMailbox>,
+        usable: u32,
+    ) {
         match self {
-            Self::Auto => gauge.mark_deferred(),
+            Self::Auto => gauge.mark_deferred(usable),
             Self::Requested(request) => {
                 if let Some(mailbox) = requeue {
                     mailbox.requeue_compact(CompactRequest {

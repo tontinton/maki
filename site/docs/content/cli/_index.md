@@ -14,7 +14,7 @@ maki [OPTIONS] [PROMPT]
 maki <COMMAND>
 ```
 
-If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and that text is the first message. With `--print`, Maki runs non-interactively and exits when done.
+A prompt argument or piped stdin becomes the first message in the TUI. With `--print`, Maki runs it without the TUI and exits when done. If you give both, Maki ignores stdin.
 
 ## Flags by run path
 
@@ -24,9 +24,9 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--yolo` | yes | yes | yes (or `--permission-mode bypassPermissions`) |
 | `--no-plugins` / `--no-commands` / `--no-jit` | yes | yes | yes |
 | `--allowed-tools` / `--disallowed-tools` | yes | yes | yes |
-| `-c` / `--continue`, `-r` / `--resume` | yes | yes (`-r` needs an ID) | yes (`-r` needs an ID) |
+| `-c` / `--continue`, `-r` / `--resume` | yes | yes | yes |
 | `--exit-on-done` | yes | n/a (always exits) | n/a |
-| `--background-timeout` | with `--exit-on-done` | yes (turns moves on) | yes (turns moves on) |
+| `--background-timeout` | with `--exit-on-done` | yes | yes |
 | `--image` | error (use Ctrl+V paste) | yes | error (send images over the wire protocol) |
 | `--verbose`, `--output-format` | no | yes | stream only |
 | `--system-prompt`, `--append-system-prompt` | yes | yes | yes |
@@ -34,9 +34,9 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--max-turns`, `--max-budget-usd` | error | yes | yes |
 | `--permission-mode` | error | error | yes |
 | `--include-partial-messages` | no | no | yes |
-| `--remote` | yes (preview) | yes | yes |
+| `--remote` | yes (preview) | error | error |
 
-`no` means the flag is ignored. `error` means Maki exits before the run starts. Subcommands reject `--image`, `--max-turns`, `--max-budget-usd`, `--permission-mode`, `--remote` and the system prompt flags, except that [`maki acp`](#maki-acp) and [`maki prompt`](#maki-prompt) take the system prompt flags.
+`no` means the flag is ignored. `error` means Maki exits before the run starts.
 
 ### Shared flags (detail)
 
@@ -44,80 +44,61 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 |------|-------------|
 | `-p`, `--print` | Non-interactive run. See [Headless Mode](/docs/headless/) |
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
-| `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used (skipped when its provider is gone, has no key, or the model policy excludes it) → `provider.default_model` in config → auto-detect from available providers |
-| `--verbose` | Full turn-by-turn messages in `--print` output |
+| `-m`, `--model <SPEC>` | Model as `provider/model-id`. Default: the last used model if it is still available, then `provider.default_model` from the config, then the first provider Maki finds |
+| `--verbose` | Add every message of the run to `--print --output-format json` |
 | `-c`, `--continue` | Resume the most recent session in this directory |
-| `-r`, `--resume [ID]` | Resume a specific session, or open the session picker when no ID is given (aliases: `-s`, `--session`). `--print` and `--fork-session` need the ID |
+| `-r`, `--resume [ID]` | Resume a session by ID, or pick one from a list when you give no ID (aliases: `-s`, `--session`). `--print` and `--fork-session` need the ID |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | With `--print`, `stream-json` enters SDK mode |
 | `--no-commands` | Skip custom commands from `.maki/commands`, `.claude/commands`, etc. |
-| `--no-plugins` | Skip user `init.lua` (global and project); keep the Lua host and builtin plugins so tools and the default keymap still load |
+| `--no-plugins` | Skip user `init.lua` (global and project). Builtin plugins still load, so tools and the default keymap work |
 | `--no-jit` | Run plugin Lua on the interpreter with full debug info |
 | `--yolo` | Skip permission prompts on gated tools (alias: `--dangerously-skip-permissions`). Deny rules still apply |
 | `--trust` | Load the project's `.maki` config for this run without asking, recording no decision. See [Folder Trust](/docs/folder-trust/#containers-and-ci) |
-| `--exit-on-done` | Exit when the agent finishes (TUI automation wrappers). Waits for running background tasks, bounded by `--background-timeout` |
-| `--background-timeout <SECS>` | How long a run waits for [background tasks](/docs/background-tasks/#headless-sdk-and-acp) after it ends, at most a week. Unset, moves are off in `-p` and SDK mode, on in ACP, and `--exit-on-done` waits `600`. `0` turns moves off everywhere. Global, so it goes before a subcommand |
-| `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |
-| `--disallowed-tools <LIST>` | Comma-separated deny list |
-| `--session-id <ID>` | Write this run under a chosen id. Errors if a session already exists under it, unless `-r` / `-c` is continuing that same session |
-| `--fork-session` | Copy the resumed session's history under a new id, leaving the original untouched. See [Sessions](/docs/headless/#sessions) |
-| `--max-turns <N>` | Cap agent turns (`--print` and SDK). The result is then `error_max_turns` |
-| `--max-budget-usd <USD>` | Stop the session once its spend, subagents included, reaches this many dollars (`--print` and SDK). The request that crosses the cap finishes, the next one does not start, and the result is `error_max_budget_usd`. Sessions a plugin opens by chat session id with [`maki.agent.session`](/docs/lua-api/#maki-agent-session) are not capped, though the cost `--print` reports includes them. A model Maki has no price for never counts toward the cap, and Maki warns once when that happens |
-| `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
+| `--exit-on-done` | Exit the TUI when the agent finishes, for automation. Waits for background tasks, up to `--background-timeout` |
+| `--background-timeout <SECS>` | How long a run waits for [background tasks](/docs/background-tasks/#headless-sdk-and-acp) after it ends, at most a week. Default: `600` with `--exit-on-done`, and no background tasks in `--print` and SDK mode. `0` turns them off in ACP too |
+| `--allowed-tools <LIST>` | Comma-separated [tool names](#tool-name-lists) to keep |
+| `--disallowed-tools <LIST>` | Comma-separated [tool names](#tool-name-lists) to remove |
+| `--session-id <ID>` | Store the session under an id you choose. Fails if the id is taken |
+| `--fork-session` | With `-c` or `-r <id>`, work on a copy and leave the original untouched. See [Sessions](/docs/headless/#sessions) |
+| `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
+| `--max-budget-usd <USD>` | Stop once this run has spent this much, subagents included (`--print` and SDK). The request that crosses the cap still finishes. Spend from before a resume does not count, and neither do models Maki has no price for or [background sessions](/docs/lua-api/#maki-agent-session) of plugins |
+| `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, project instructions included. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-| `--remote <TARGET>` | Run the session in a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. Flags that only shape this machine's stack, like `--max-turns` and `--system-prompt`, are refused with it. See [Remote Sessions](/docs/remote/#run-headless-on-a-host), and [the TUI on a host](/docs/remote/#the-tui-on-a-host-preview), a preview |
+| `--remote <TARGET>` | Open the TUI on a session of a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview) |
 
-Pass the system prompt flags again when you resume a session. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
+### Resume a session
 
-### Resume after a terminal restart
-
-A terminal that supports OSC 7577, the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume), can reopen your session after the terminal itself restarts. From the first message on, Maki tells it to run `maki -r <id>` in the directory Maki is in. That is the session on screen, or another open one while the one on screen is still empty. Quitting takes it back, and so does `/new` when nothing else is open.
-
-`--allowed-tools` and `--disallowed-tools` are added after the id, so a tool you turned off stays off. All other flags and environment variables of the first start are left out. So a session with its own system prompt comes back with the default one. To get yours again, quit and run `maki -r <id>` with your flags. A session started with `--yolo` asks for permission again. `/yolo` is stored with the session and comes back.
-
-Whenever the TUI starts on a stored session, also with `-c` or `-r`, prompts that were still queued go into the input box, after your draft, and Enter sends them. With `--exit-on-done` they are still sent. Only their text is stored, so attach their images again.
-
-The terminal decides what it runs. Rex needs a [resume rule](https://www.superlogical.com/rex/docs/customize/resume-rules) in its config:
-
-```lua
-rex.set("resume.trust.maki", { command = { "maki", "-r", rex.match.id } })
-```
-
-This rule accepts nothing after the id, so a session with one of these flags leaves you in a shell. To bring it back too, list the flags:
-
-```lua
-rex.set("resume.trust.maki", {
-  command = { "maki", "-r", rex.match.id },
-  flags = {
-    ["--allowed-tools"] = { "keep", values = 1 },
-    ["--disallowed-tools"] = { "keep", values = 1 },
-    ["--yolo"] = "drop",
-  },
-})
-```
-
-With `flags`, Rex also refuses a Maki that was started with a flag the rule does not list, so add the ones you use as `"drop"`.
-
-There is nothing to set in Maki. It reports when the terminal sets `OSC7577_TOKEN`, and no process it starts gets to see that variable. tmux, GNU screen and Zellij do not support the protocol, so sessions inside them do not come back.
+- `-r <id>` in another directory moves the session there.
+- The system prompt flags are not stored, so pass them again. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
+- In the TUI, prompts that were still queued wait in the input box until you press Enter. Their images are gone, so attach them again. With `--exit-on-done` Maki sends them itself.
 
 ### Tool name lists
 
-`--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Maki lowercases PascalCase to snake_case and checks the result against the built-in tool names, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. Unknown names in `--allowed-tools` error out with the list of valid names. `--disallowed-tools` skips them. The edit plugin's sub-tools (`multiedit`, `edit_lines`, `insert_lines`) are valid names here even when disabled. Listing a disabled tool has no effect until you enable it in config.
+`--allowed-tools` and `--disallowed-tools` take built-in tool names, in Claude Code style (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). They choose which tools the model gets. [Permission rules](/docs/permissions/) still apply to those tools.
+
+- `--allowed-tools` removes every other built-in and plugin tool. An unknown name is an error that lists the valid ones.
+- `--disallowed-tools` skips unknown names without a warning, so check the spelling.
+- Write `multiedit`, `webfetch` and `websearch` in lowercase. `MultiEdit`, `WebFetch` and `WebSearch` are unknown names.
+- MCP tools stay available with both flags. Block them with [deny rules](/docs/permissions/#mcp-tool-permissions).
+- A tool that is disabled in the config stays off even when you allow it here.
 
 ### Permission modes (SDK)
 
 | Mode | Effect |
 |------|--------|
 | `default` | Normal permission prompts |
-| `acceptEdits` | Accepted for Claude Code compatibility. Works as `default` |
-| `plan` | Plan mode, with the plan file in the state directory as in the TUI |
-| `bypassPermissions` | Allow every permission prompt once without asking the client, saving no rule. The default with `--yolo` |
+| `acceptEdits` | Same as `default`, accepted for Claude Code compatibility |
+| `plan` | Plan mode, with the plan file in the state directory, as in the TUI |
+| `bypassPermissions` | Allow each call that would prompt, without asking the client or saving a rule. The default with `--yolo` |
 
-If both `--yolo` and `--permission-mode` are set, the explicit mode wins. Unknown mode names warn and fall back to `default`.
+If both `--yolo` and `--permission-mode` are set, the mode wins. An unknown mode prints a warning and falls back to `default`.
 
-Several other Claude Code flags are accepted and ignored so existing scripts keep parsing. Maki prints a warning when you pass one of them.
+### Ignored Claude Code flags
+
+Maki accepts these flags so existing scripts keep running, but they do nothing: `--add-dir`, `--betas`, `--effort`, `--fallback-model`, `--include-hook-events`, `--json-schema`, `--max-thinking-tokens`, `--mcp-config`, `--setting-sources`, `--settings`, `--strict-mcp-config`, `--thinking`, `--thinking-display` and `--tools`. Only SDK mode prints a warning.
 
 ## Subcommands
 
@@ -129,7 +110,7 @@ maki auth logout <provider>
 maki auth status
 ```
 
-`login` stores credentials under the state directory and can write plan / base URL choices into `providers.toml` (see [Configuration](/docs/configuration/#directory-layout) for the platform path). OpenAI and Copilot have dedicated flows; other providers prompt for a key (and a plan when the provider has more than one). Custom providers can be created from the interactive picker.
+`login` stores credentials under the state directory and can write plan / base URL choices into `providers.toml` (see [Configuration](/docs/configuration/#directory-layout) for the platform path). OpenAI and Copilot have dedicated flows, and other providers prompt for a key (and a plan when the provider has more than one). Custom providers can be created from the interactive picker.
 
 `status` shows each provider as configured (key on disk), env-only, or missing.
 
@@ -140,43 +121,52 @@ maki models
 maki models --refresh    # refetch the models.dev catalog
 ```
 
-One spec per line, warnings on stderr. Built-in and script providers are listed live, catalog-backed providers from the models.dev cache, which expires after 24 hours and supplies model pricing and context windows. `--refresh` refetches it. When the refetch fails, the cached catalog stays in place, the list still prints, and the command exits non-zero.
+Prints one spec per line, and warnings on stderr.
+
+Prices, context windows and the models of many providers come from the models.dev catalog, which Maki caches for 24 hours. `--refresh` fetches it again. If that fails, the list still prints from the old cache and the command exits non-zero.
 
 ### `maki session`
 
 ```bash
-maki session list            # sessions for the current directory
+maki session list            # sessions of this directory, newest first
 maki session list --global   # sessions from all projects
-maki session list --json     # machine-readable JSON array
+maki session list --json     # JSON array for scripts
 maki session delete <id>     # asks first, -f skips
 maki session export <id>     # JSON transcript to stdout
 maki session import [FILE|-] # store a transcript, print the new id
 ```
 
-Prints stored sessions as a table (id, title, project directory with `$HOME` collapsed to `~`, last update as a relative age), newest first. `--json` prints one JSON array of the same summaries instead, for scripts. A listed id works with `maki -r <id>` to resume it. `delete` removes the session log along with its archives and index entries, and asks for confirmation first unless you pass `-f` / `--force`. Without a terminal to ask on, it refuses outright. A maki that already has the session open will not notice the delete and will lose the rest of that conversation, so close it first. Inside the TUI the same data lives behind `/sessions` (`Ctrl+P`), where `Ctrl+D` deletes. `maki -r` without an ID opens that picker directly.
+Resume a listed session with `maki -r <id>`. In the TUI, `/sessions` (`Ctrl+P`) shows the same list, and `Ctrl+D` deletes.
+
+`delete` also removes the session's archives. It fails while another maki has the session open. In a script, pass `-f`, because without a terminal to confirm on it refuses.
 
 #### Export and import
 
-`export <SESSION_ID>` prints one JSON document to stdout. It reads the session without claiming it, so it also works for a session whose model this machine cannot run. When another maki has the session open, you get the session as last saved, and a notice on stderr says so.
+`export` prints the session as one JSON document. If another maki has the session open, you get the last saved state. The document holds everything the model saw, tool output included, so check it for secrets before you share it.
 
-`import` reads the document from `FILE`, or from stdin when `FILE` is omitted or `-`. It stores the result as a new session in the current directory's project. It prints only the new id on stdout, so `id=$(maki session import < file.json)` works. Continue it with `maki -r <id>`.
+`import` reads a document from a file, or from stdin when the file is omitted or `-`. It stores a new session in the current directory's project and prints only the new id on stdout, so `id=$(maki session import < file.json)` works.
 
-On failure, `import` stores nothing and exits non-zero. The error names the place in the document, such as `messages[12].content[2]`. Indexes start at 0, as in the JSON. A document with no messages left after repair is refused, such as one whose only message holds an orphan tool result.
+On failure, `import` stores nothing and exits non-zero. The error names the place, such as `messages[12].content[2]`, counted from 0.
 
-The document has these fields:
+Only `messages` is required:
 
 | Field | Meaning |
 |-------|---------|
+| `messages` | The conversation, in the shape [`maki.session.messages`](/docs/lua-api/#maki-session-messages) returns |
 | `format` | Version of the document format, currently `1` |
-| `model` | Model spec as stored. Import keeps any string and resolves it when the session opens. When it is missing or blank, no model is stored and the session opens on the default model. In the TUI, `maki.session.new` uses the focused tab's model instead |
+| `model` | Model spec. Import does not check it. If it is missing or not available here, the session opens on the default model |
 | `mode` | `build` or `plan` |
 | `thinking` | Thinking setting, spelled as in `/thinking` |
 | `fast` | Fast mode on or off. Off when missing |
-| `title` | Session title. Import keeps a given title and only collapses its whitespace to single spaces. When it is missing or blank, import generates one from the history |
-| `facts` | The date, working directory, model, instructions and hints the model was last told. On import the model is told what changed |
-| `messages` | The conversation in the same shape [`maki.session.messages`](/docs/lua-api/#maki-session-messages) returns |
+| `title` | Session title. Generated from the conversation when missing |
+| `facts` | The date, working directory, model, instructions and hints the model was last told. After an import, the model is told what changed |
 
-Import drops top-level fields it does not know, so keep your own metadata outside the document. A `format` newer than the importer supports fails with "exported by a newer maki". Thinking blocks and their signatures are dropped on import, because they are bound to a system prompt the new session will not have. Orphan tool results and a dangling final tool call are repaired the way a resume repairs them. A content block of a known type that does not parse, or one without a `type`, is refused. A block of a type this maki does not know is kept as it is.
+Import does not take everything over:
+
+- Thinking blocks are dropped, because they only work with the original system prompt.
+- Top-level fields it does not know are dropped, so keep your own metadata outside the document.
+- Tool calls without a result at the end, and results without a call, are repaired as on resume.
+- A content block with no `type`, or a known type that does not parse, fails the import. A block of an unknown type is kept.
 
 #### Move a session
 
@@ -188,25 +178,9 @@ scp session.json server:
 ssh -t server 'cd ~/code/my-app && id=$(maki session import ~/session.json) && maki -r "$id"'
 ```
 
-The import stores the session under the directory you run it in, with a new id. The first run there tells the model the new working directory and date, so it does not keep acting on the old ones. If the `model` in the file is not available on the target machine, the session opens with a warning and falls back like any other resume.
+The session gets a new id and belongs to the directory you import it in. Its next run tells the model the new working directory and date.
 
-A plugin can do the same without the CLI. `maki.session.export` returns the document as a table, and `maki.session.new` takes it back. This sends the focused session to a server and pulls it back later, with the `upload` and `download` helpers left to you:
-
-```lua
--- hand off from the focused session
-local id = maki.session.current()
-local doc = assert(maki.session.export({ session = id }))
-doc.messages = redact(doc.messages)
-local url = assert(upload(maki.json.encode(doc)))
-maki.notify("continued at " .. url)
-
--- pull it back
-local back = maki.json.decode(assert(download(url)))
-back.focus = true
-assert(maki.session.new(back))
-```
-
-`export` needs the `session_read` permission and `new` needs `session_write`. Let `redact` edit a copy made with [`maki.deepcopy`](/docs/lua-api/#maki-deepcopy), which keeps `maki.NIL` and empty arrays intact. Without `prompt` or `focus`, `new` only stores the session. Where settings come from and which frontends can open it are in the [`maki.session.new` reference](/docs/lua-api/#maki-session-new).
+A plugin can do the same with [`maki.session.export`](/docs/lua-api/#maki-session-export) and [`maki.session.new`](/docs/lua-api/#maki-session-new).
 
 ### `maki usage`
 
@@ -214,11 +188,11 @@ assert(maki.session.new(back))
 maki usage                     # monthly table for the current project
 maki usage --by week --global  # weekly table across all projects
 maki usage --model sonnet      # only models whose spec contains "sonnet"
-maki usage --since 2026-10-01  # only rounds billed from October on
+maki usage --since 2026-10-01  # only usage from October on
 maki usage --json              # machine-readable JSON
 ```
 
-Reports token usage and cost per model and provider, bucketed by day, week, month (default), or year. It reads the stored session logs and the usage ledger beside them under the state directory (see [Configuration](/docs/configuration/#directory-layout)) and writes nothing. It only knows the runs of this machine. A run with `--remote` is recorded on its [host](/docs/remote/), so run `maki usage` there for those.
+Reports token usage and cost per model for the sessions of this machine. A [remote session](/docs/remote/) is recorded on its host, so run `maki usage` there.
 
 | Flag | Effect |
 |------|--------|
@@ -227,15 +201,15 @@ Reports token usage and cost per model and provider, bucketed by day, week, mont
 | `--project <DIR>` | One specific project directory. Conflicts with `--global` |
 | `--model <SUBSTR>` | Keep model specs containing this substring, case-insensitive |
 | `--provider <PROVIDER>` | Keep models from this provider, the part before the first `/` |
-| `--since <DATE>` | Only rounds billed on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
-| `--before <DATE>` | Only rounds billed before DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--since <DATE>` | Only usage on or after DATE (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) |
+| `--before <DATE>` | Only usage before DATE, in the same formats |
 | `--json` | Print a JSON object instead of the table |
 
-The table has one row per period and model, a TOTAL row for each period, and a grand TOTAL row. Models with no known price show `-` under COST. The JSON output carries the model rows under `rows` and the per-period sums under `subtotals`.
+Models with no known price show `-` under COST. In the JSON output, `rows` holds the usage per model and `subtotals` the sum per period.
 
-Rounds are recorded in a ledger beside each session, so a round counts toward the period it was billed in and keeps the model it ran on. A session that crossed a month boundary splits across both months.
+Each model request counts toward the day it ran and the model it ran on, so one session can show up in several periods. Deleted sessions still count.
 
-Sessions written before that ledger existed recorded no rounds. Those count entirely toward the period they began in, and one without a per-model breakdown prices its whole total against the model it recorded.
+Maki 0.8.2 and older did not record the date of each request. That usage counts toward the day its session started.
 
 ### `maki mcp`
 
@@ -308,7 +282,7 @@ Lists live and stored sessions, newest first, marked as in `maki session list`, 
 maki index path/to/file.rs
 ```
 
-Runs the `index` tool on a file and prints the skeleton, so you can see what the agent will get before a session. Builtin plugins always load here; `--no-plugins` only skips user `init.lua`.
+Runs the `index` tool on a file and prints the skeleton, so you can see what the agent will get before a session. Builtin plugins always load here, and `--no-plugins` only skips user `init.lua`.
 
 ### `maki prompt`
 
@@ -369,4 +343,27 @@ maki auth login
 maki prompt --tools --names
 ```
 
-For JSON / stream-json output, stdin prompts, and SDK wire mode, see [Headless Mode](/docs/headless/).
+For JSON output, stdin prompts and the SDK wire format, see [Headless Mode](/docs/headless/).
+
+## Resume after a terminal restart
+
+Some terminals can reopen your session after the terminal itself restarts. They need to support the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577). tmux, GNU screen and Zellij do not.
+
+Maki has nothing to configure. The terminal runs `maki -r <id>` in the same directory and keeps `--allowed-tools` and `--disallowed-tools`. All other flags are lost, so a session started with `--yolo` asks for permission again, and one with its own system prompt comes back with the default prompt.
+
+Rex also needs a [resume rule](https://www.superlogical.com/rex/docs/customize/resume-rules) in its config:
+
+```lua
+rex.set("resume.trust.maki", {
+  command = { "maki", "-r", rex.match.id },
+  flags = {
+    ["--allowed-tools"] = { "keep", values = 1 },
+    ["--disallowed-tools"] = { "keep", values = 1 },
+    ["--yolo"] = "drop",
+    ["-c"] = "drop",
+    ["-m"] = { "drop", values = 1 },
+  },
+})
+```
+
+Rex does not resume a Maki that was started with a flag missing from this list, so add the ones you use as `"drop"`.

@@ -7,17 +7,14 @@ group = "Getting Started"
 
 # Configuration
 
-Settings go in `init.lua`, a Lua script that calls `maki.setup()`. Same language as plugins.
-
-Two places, both optional:
+Settings go in `init.lua`, a Lua script that calls `maki.setup()` once. Two files are read, both optional:
 
 - **Global**: `~/.config/maki/init.lua`
 - **Project**: `.maki/init.lua` in the active Git checkout, or in the working
   directory outside Git
 
-When both exist, project settings override global ones. Neither file is required.
-A project `init.lua` runs only once you trust that folder, see
-[Folder Trust](/docs/folder-trust/).
+Project settings override global ones. A project `init.lua` runs only once you
+trust that folder, see [Folder Trust](/docs/folder-trust/).
 
 ## Example
 
@@ -51,11 +48,7 @@ maki.setup({
 })
 ```
 
-All fields are optional. Typos in field names cause an error right away.
-
-`provider.allowed_models` is a list of glob patterns for qualified `provider/model-id` specs. `*` also matches `/`, so `opencode/*` includes nested model IDs. When the list is empty or omitted, every model is allowed. `provider.excluded_models` removes matching models after that, so exclusions always win. A project list replaces the matching global list; omit it to inherit or use `{}` to clear it. The policy applies to selectors, CLI and API model changes, delegation, and `maki models`.
-
-`maki.setup()` can only be called once per init.lua.
+All fields are optional. A typo in a field name is an error at startup.
 
 ## Full Reference
 
@@ -66,9 +59,9 @@ All fields are optional. Typos in field names cause an error right away.
 | `always_yolo` | bool | `false` | Start every session with YOLO mode (skip permission prompts, deny rules still apply) |
 | `always_fast` | bool | `false` | Start every session with fast mode (Anthropic Opus or eligible Codex subscription models, ignored elsewhere) |
 | `always_workflow` | bool | `false` | Start every session with workflow mode (task callable inside code_execution) |
-| `always_thinking` | bool \| string | `none` | Pin the thinking level of every new session: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Unset, new sessions start at the last `/thinking` level |
+| `always_thinking` | bool \| string | `none` | Thinking level of every new session: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Unset, new sessions start at the last `/thinking` level. [`provider.models`](#provider-models) can override it per model |
 | `context_window` | u32 | `none` | Ceiling in tokens for every provider that sets no `context_window` of its own. See [window size](/docs/context/#window-size) |
-| `unattended_asks` | string \| table | `wait` | What a session does with a permission prompt or question that no attached client can answer. `"wait"` keeps it open until a client that can answer attaches. `{ deny_after = "10m" }` denies it after that long, at most `168h`. `maki -p` denies at once, with or without `--remote`. The bundled [`ask_notify`](/docs/configuration/#plugins-ask-notify) plugin can notify you while it waits |
+| `unattended_asks` | string \| table | `wait` | What a session does with a permission prompt or question that no attached client can answer. `"wait"` keeps it open until a client that can answer attaches. `{ deny_after = "10m" }` denies it after that long, at most `168h`. `maki -p` denies at once. The bundled [`ask_notify`](/docs/configuration/#plugins-ask-notify) plugin can notify you while it waits |
 
 ### `ui`
 
@@ -76,7 +69,7 @@ All fields are optional. Typos in field names cause an error right away.
 |-------|------|---------|-----|-------------|
 | `splash_animation` | bool | `true` | - | Show splash animation on startup |
 | `scrollbar` | bool | `true` | - | Show vertical scrollbar in scrollable areas |
-| `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support, falling back to an [image] line where nothing else names the image |
+| `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support |
 | `notifications` | string | `auto` | - | Notification method: auto, osc9, bell, notify, or off |
 | `program_status` | bool | `true` | - | Report session state (idle, working, blocked, done, error) to the terminal with OSC 7501 |
 | `flash_duration_ms` | u64 | `1500` | - | Duration of flash messages (ms) |
@@ -84,7 +77,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `mouse_scroll_lines` | u32 | `1 on macOS, 3 elsewhere` | 1 | Lines per mouse wheel scroll. Use 1 when your terminal runs on a Mac and Maki runs remotely, e.g. over SSH |
 | `max_input_lines` | u32 | `20` | 1 | Maximum visible input lines |
 | `thinking_lines` | integer | `3` | - | Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses |
-| `transparent_background` | bool | `false` | - | When true, paint the terminal's own background instead of the theme's. Use it when your terminal theme already sets a background you want Maki to blend into |
+| `transparent_background` | bool | `false` | - | Show your terminal's background instead of the theme's |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
 
 ### `ui.theme`
@@ -103,7 +96,14 @@ Available themes: `ayu_dark`, `ayu_light`, `ayu_mirage`, `carbonfox`, `catppucci
 
 You can add your own themes too. Drop a `<name>.toml` file into `themes/` inside your Maki config directory, for example `~/.config/maki/themes/`. If it reuses a built-in name, yours wins.
 
-User messages use `user` for the `you> ` prefix, `user_text` for the body, and `user_bg` for the full-width background behind both. `user_text` defaults to `assistant`, and `user_bg` to no background.
+A theme that leaves these `[ui]` keys out gets the default:
+
+| Key | Styles | Default |
+|-----|--------|---------|
+| `user_text` | Body of your messages | `assistant` |
+| `user_bg` | Full-width background behind your messages | none |
+| `diff_old_sign`, `diff_new_sign` | Diff signs | `diff_old`, `diff_new` |
+| `diff_old_line_nr`, `diff_new_line_nr` | Diff gutters | `diff_line_nr` |
 
 ```toml
 # themes/<name>.toml
@@ -113,15 +113,11 @@ user_text = { fg = "foreground" }
 user_bg = { bg = "#1d2021" }
 ```
 
-Diff signs use `diff_old_sign` and `diff_new_sign`, which default to `diff_old` and `diff_new`. These styles are applied after `code_block`, so their properties take precedence. Diff gutters use `diff_old_line_nr` and `diff_new_line_nr`, which default to `diff_line_nr`.
+`user` is the `you> ` prefix. `cursor` colors the caret in pickers, while the chat input uses your terminal's own cursor.
 
-The chat input uses your terminal's own cursor, in its shape and colors. The search, file, list and login pickers paint their caret with `cursor`.
+A color can be a hex value, a number from `0` to `255` for a palette entry, or one of these names: `default`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `light-red`, `light-green`, `light-yellow`, `light-blue`, `light-magenta`, `light-cyan`, `light-gray`, and `white`. `default` is the terminal default. Names and numbers follow the palette your terminal defines, so they stay correct where hex colors do not, such as nested tmux over SSH.
 
-Themes use 24-bit colors by default, but not every terminal can show them. Maki checks the environment, terminfo, and the terminal itself, and when truecolor is missing it quietly falls back to the closest of the 256 classic terminal colors. If detection gets it wrong, set `MAKI_TRUECOLOR=1` to force truecolor or `MAKI_TRUECOLOR=0` to force the fallback.
-
-Theme files can also name terminal colors instead of giving hex values, using the same names as Helix: `default`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `light-red`, `light-green`, `light-yellow`, `light-blue`, `light-magenta`, `light-cyan`, `light-gray`, and `white`. Write them exactly as listed. `lightgray`, `light_gray` and `LIGHT-GRAY` are all rejected. `default` means the terminal default. Maki also takes a number from `0` to `255` to pick a palette entry by index, which Helix does not.
-
-These work everywhere a hex value does, including syntax highlighting scopes, so a theme can be written entirely against the palette your terminal already defines. Maki passes them through as palette references rather than resolving them to RGB, so the colors stay correct in terminals that mangle truecolor, such as nested tmux over ssh.
+In a terminal without 24-bit color, Maki uses the closest of the 256 classic colors. If it detects your terminal wrong, set `MAKI_TRUECOLOR=1` or `MAKI_TRUECOLOR=0`.
 
 ### `ui.tool_output_lines`
 
@@ -147,42 +143,44 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 |-------|------|---------|-----|-------------|
 | `max_output_bytes` | usize | `51200` | 1024 | Max bytes of tool output the model sees |
 | `max_output_lines` | usize | `2000` | 10 | Max lines of tool output the model sees |
-| `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuations in a row when the output limit cuts a turn |
-| `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
-| `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
-| `compaction_keep_recent` | u32 | `0` | - | Tokens of recent conversation kept verbatim after a compaction summary, newest first, so the model keeps the last messages. 0 disables |
+| `max_continuation_turns` | u32 | `3` | 1 | Times in a row Maki asks the model to continue after the output limit cuts its reply |
+| `max_turn_output` | u32 | `32768` | 1024 | Output tokens requested per turn. A high thinking level can raise it, and the model's own limit caps it |
+| `compaction_buffer` | u32 \| string | `20%` | - | Room kept free in the context window, in tokens or percent. Compaction starts when the conversation reaches it. Capped at half the window |
+| `compaction_keep_recent` | u32 | `0` | - | Tokens of recent messages kept word for word after a compaction summary. 0 keeps none. See [the tradeoff](/docs/context/#keep-the-last-messages) |
 | `compaction_instructions` | String | `none` | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | `none` | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
-| `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models stay on `summarized`, and so does a model whose API refuses `updates`, until restart |
+| `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send short notes between tool calls instead of reasoning summaries. Other models ignore it |
 
 ### `provider`
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `default_model` | String | `none` | - | Default model identifier (e.g. `anthropic/claude-sonnet-4-6`) |
-| `allowed_models` | string[] | `[]` | - | Glob patterns for permitted qualified model specs; empty permits all models |
-| `excluded_models` | string[] | `[]` | - | Glob patterns for excluded qualified model specs; exclusions take precedence |
+| `allowed_models` | string[] | `[]` | - | Globs of the `provider/model-id` specs you can use. Empty allows all |
+| `excluded_models` | string[] | `[]` | - | Globs of specs to exclude. Wins over `allowed_models` |
 | `connect_timeout_secs` | u64 | `10` | 1 | HTTP connect timeout (seconds) |
-| `low_speed_timeout_secs` | u64 | `120` | 1 | Low speed timeout (seconds with less than 1 byte received) |
+| `low_speed_timeout_secs` | u64 | `120` | 1 | Give up on a connection that sends no data for this long (seconds) |
 | `stream_timeout_secs` | u64 | `300` | 10 | Streaming response timeout (seconds) |
 | `retry_base_ms` | u64 | `2000` | 1 | Base delay between retries (milliseconds, grows per attempt) |
-| `retry_max_ms` | u64 | `60000` | 1 | Cap on the guessed retry backoff (milliseconds) |
-| `max_retries` | u32 | `5` | - | Max retries on a rate limit the server sent no Retry-After for, 0 to never retry them |
+| `retry_max_ms` | u64 | `60000` | 1 | Longest delay between retries, unless the server names its own (milliseconds) |
+| `max_retries` | u32 | `5` | - | Max retries on a failed connection, and on a rate limit without a Retry-After header. 0 never retries either |
 | `max_timeout_retries` | u32 | `10` | - | Max retries on stream timeouts |
+
+`allowed_models` and `excluded_models` apply everywhere a model can be picked, subagents included. `*` also matches `/`, so `opencode/*` covers nested model ids. A project list replaces the global one, and `{}` clears it.
 
 ### `provider.models`
 
-A default for one model or for every model of one provider. A key is a provider slug or a qualified `provider/model-id` spec, and an exact spec wins over the slug for its provider:
+Settings for one model, or for every model of a provider. The key is a `provider/model-id` or a provider slug:
 
 ```lua
 maki.setup({
     provider = {
         models = {
             anthropic = { thinking = "high" },
-            ["anthropic/claude-opus-4-5"] = { thinking = "xhigh", context_window = 400000 },
+            ["anthropic/claude-sonnet-4-6"] = { thinking = "medium", context_window = 100000 },
         },
     },
 })
@@ -190,14 +188,18 @@ maki.setup({
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `thinking` | bool \| string | `none` | Level the session opens with: true/"adaptive", false/"off", "minimal" to "max", or a token budget. Beats `always_thinking` and the level a previous `/thinking` left |
-| `context_window` | u32 | `none` | Window for that model in tokens. Beats a `context_window` in `providers.toml`. Under a provider key it only ever lowers, so name the model to raise one |
+| `thinking` | bool \| string | `none` | Thinking level, with the same values as `always_thinking` |
+| `context_window` | u32 | `none` | Context window in tokens. Under a provider key it can only lower a model's window. See [window size](/docs/context/#window-size) |
 
-`thinking` sets the level a session opens with. It beats `always_thinking` and the level a previous `/thinking` left, and a `/thinking` you run in that session beats it.
+The thinking level comes from the first of these that is set:
 
-`context_window` states the window for that model. A `providers.toml` model row beats the entry for the provider, so `/context model` keeps working beside a slug entry. Under a provider key the window only ever lowers, since a number written for one large model must not hand a smaller one a limit it cannot serve. Name the model to raise one. A session cap from `/context` lowers further still. See [window size](/docs/context/#window-size).
+1. `/thinking` in the current session
+2. The entry for the model
+3. The entry for its provider
+4. `always_thinking`
+5. The last `/thinking` level from an earlier session
 
-A project `init.lua` adds its own models beside the global ones, and an entry for a key both files set fills in only the fields it names.
+Global and project entries for the same key are merged field by field.
 
 ### `storage`
 
@@ -223,7 +225,7 @@ maki.setup({
 })
 ```
 
-An entry with no port covers every port. A name you list is allowed whatever it resolves to. A name you did not list stays blocked when DNS lands it on a private address, unless that address falls in a range you allowed, so keep ranges as small as the service needs. Every redirect hop is checked against the same list. [Permissions](/docs/permissions/#network-addresses) covers what the guard protects.
+An entry with no port covers every port. A name you list is allowed whatever it resolves to. A range also lets through every name that resolves into it, so keep ranges as small as the service needs. [Permissions](/docs/permissions/#network-addresses) covers what the guard protects.
 
 ### `trust`
 
@@ -242,7 +244,7 @@ maki.setup({
 
 ### `serve`
 
-Where `maki serve` listens and when it stops by itself. Read from the global `~/.config/maki/init.lua` only, since a project file that could move the socket would send clients to a daemon of its choosing:
+Where [`maki serve`](/docs/remote/) listens and when it stops by itself. Read from the global `~/.config/maki/init.lua` only:
 
 ```lua
 maki.setup({
@@ -253,13 +255,18 @@ maki.setup({
 })
 ```
 
-`socket` is an absolute path, `~/` allowed. Unset, it is `$XDG_RUNTIME_DIR/maki/serve.sock`. Maki never falls back to a shared directory like `/tmp`, so where `XDG_RUNTIME_DIR` is unset, as on macOS, `maki serve` needs this. The directory must be yours and closed to everyone else (mode `700`), and Maki creates it that way if it is missing. `idle_timeout` is a duration like `"30m"` or `"8h"`. Once the daemon has had no client and no session for that long, it stops. Unset, it runs until `maki serve stop`. While it runs, the daemon holds a lock file beside the socket, `serve.sock.lock` for `serve.sock`. The daemon, `maki serve status|stop|restart`, `maki session list` and every client of the daemon (`maki attach`, `--remote` and `maki acp --attach`) run only the global `init.lua` to read this, with no plugins and with `--no-plugins` too, so they always agree on the socket. A client starts the daemon on this socket when none runs. See [Remote Sessions](/docs/remote/).
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `socket` | `$XDG_RUNTIME_DIR/maki/serve.sock` | Absolute path, `~/` allowed. Set it where `XDG_RUNTIME_DIR` is unset, as on macOS. The directory must be yours with mode `700`, and Maki creates it if it is missing |
+| `idle_timeout` | none | How long the daemon stays up with no client and no session, like `"30m"`. Unset, it runs until `maki serve stop` |
+
+The daemon and all its clients read this from the global `init.lua` without loading plugins, so they agree on the socket.
 
 ### `instructions`
 
-Which instruction files Maki loads from each project directory. Read from the global `~/.config/maki/init.lua` only, since a project file that could pick its own instructions would be trusting itself.
+Which [instruction files](/docs/context/#instruction-files) Maki loads from each project directory. Read from the global `~/.config/maki/init.lua` only.
 
-`files` replaces the built-in list (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, and friends) with your own, in priority order. An empty list loads no project instruction files at all, and `AGENTS.local.md` still loads:
+`files` replaces the built-in list with your own, in priority order. With an empty list only `AGENTS.local.md` still loads from the project:
 
 ```lua
 maki.setup({
@@ -267,7 +274,7 @@ maki.setup({
 })
 ```
 
-`overrides` narrows it per checkout, for when one repository wants a different answer. Each entry matches a checkout by `path` (a glob against the project root, `~` included, like `trust.paths`) or by `remote` (a glob against every git remote URL of the project, normalized to `host/path`: `https://host/a/b.git` and `git@host:a/b.git` both become `host/a/b`). When both are set, both must match; an entry with neither matches every project. The first matching entry wins, and one that sets no `files` still ends the search, keeping the global `files`:
+`overrides` sets another list for some checkouts. The first entry that matches wins:
 
 ```lua
 maki.setup({
@@ -279,6 +286,13 @@ maki.setup({
     },
 })
 ```
+
+| Key | Matches |
+|-----|---------|
+| `path` | Glob against the project root, `~` included |
+| `remote` | Glob against every git remote, written as `host/path`. `git@host:a/b.git` and `https://host/a/b.git` both become `host/a/b` |
+
+An entry with both keys must match both, and an entry with neither matches every project. A matching entry without `files` keeps the global list.
 
 ### `telemetry`
 
@@ -313,19 +327,11 @@ maki.setup({
 | `log_tool_details` | bool | `false` | `OTEL_LOG_TOOL_DETAILS` | Include tool input in `maki.tool_result` events. Off by default |
 | `content_max_length` | integer | `10240` | `MAKI_OTEL_CONTENT_MAX_LENGTH` | Character cap on any logged prompt or tool input |
 
-The Env column names the matching environment variable. For `enabled`, the exporters, `metrics_include_*`, `log_user_prompts`, `log_tool_details` and `content_max_length`, the variable wins. Every other field is passed to the OpenTelemetry SDK and wins over its variable. See [Telemetry](/docs/telemetry/) for the full picture.
+The Env column names the matching environment variable. For `enabled`, the exporters, `metrics_include_*`, `log_user_prompts`, `log_tool_details` and `content_max_length`, the variable wins. Every other field is passed to the OpenTelemetry SDK and wins over its variable. See [Telemetry](/docs/telemetry/).
 
 ## Plugins
 
-The `plugins` table turns plugins on or off and passes options to them. All bundled plugins are on by default. Set `enabled = false` to turn one off.
-
-A plugin that is off never loads, so its tool name is free for one of your own plugins to take. Permission rules are keyed by the tool name alone, and names such as `bash`, `write`, and `task` already have rules in maki. A plugin that takes one of them inherits those rules, together with any "always allow" you saved. Maki warns you at load when this happens.
-
-Each plugin checks its own options at startup. A typo, a wrong type, or an unknown plugin name gives you a clear error right away.
-
-The edit plugin's extra tools are options too: `plugins.edit = { multiedit = false, insert_lines = true }`. The old `tools` table is gone. If your config still uses it, Maki stops at startup and shows you the new form.
-
-This table is for bundled plugins only. Your own plugins go in `~/.config/maki/lua/`, see [Plugins](/docs/plugins/).
+The `plugins` table passes options to bundled plugins and installed [packages](/docs/packages/), and turns them on or off. All are on by default. Your own plugins go in `~/.config/maki/lua/`, see [Plugins](/docs/plugins/).
 
 ```lua
 maki.setup({
@@ -335,6 +341,8 @@ maki.setup({
     },
 })
 ```
+
+When you turn a plugin off, one of your own plugins can take its tool name. Permission rules are keyed by that name, so your tool inherits the built-in rules for names such as `bash` and `write`, and any "always allow" you saved. Maki warns you at load.
 
 ### `plugins.ask_notify`
 
@@ -347,9 +355,9 @@ maki.setup({
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `background_log_bytes` | integer | `33554432` | 1024 | Size at which the output log of a command rotates to `.log.1`. A command gets a log once its output outgrows the reply or it moves to the background. Values above 1 GiB count as 1 GiB. |
-| `background_on_timeout` | boolean | `false` | - | Move a command that hits its timeout to the background instead of killing it. Applies to the main agent while background tasks are on; elsewhere the command is killed. |
-| `file_tool_note` | boolean | `false` | - | Start the reply with a note naming the file tool when a plain `cat`, `head`, `tail`, `sed -n`, `grep`, `rg`, `find` or `ls` did what that tool does, so the model stops using bash to read and search files. The command still runs. The note also shows under the command's output. |
+| `background_log_bytes` | integer | `33554432` | 1024 | Size at which the [output log](/docs/background-tasks/#bash-logs) of a command rotates to `.log.1`, at most 1 GiB. |
+| `background_on_timeout` | boolean | `false` | - | Move a command that hits its timeout to the background instead of killing it. Main agent only, and only while background tasks are on. |
+| `file_tool_note` | boolean | `false` | - | When the model reads or searches files with a plain `cat`, `grep`, `ls` or similar, add a note that names the file tool to use. The command still runs. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 | `timeout_secs` | integer | `120` | 5 | Kill the command after this many seconds. A call's `timeout` param overrides it. |
@@ -361,7 +369,7 @@ maki.setup({
 | `max_memory_mb` | integer | `50` | 10 | Memory limit for the Python sandbox (MB). |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
-| `timeout_secs` | integer | `30` | 5 | Script execution time budget in seconds; waiting on tool calls does not count. A call's `timeout` param overrides it. |
+| `timeout_secs` | integer | `30` | 5 | Time budget of a script in seconds. Waiting on tool calls does not count. A call's `timeout` param overrides it. |
 
 ### `plugins.completion`
 
@@ -404,7 +412,7 @@ maki.setup({
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `responses_api` | boolean | `false` | - | Use the Responses API (/v1/responses) instead of chat completions (/v1/chat/completions). Off by default while the path is still being tested. |
+| `responses_api` | boolean | `false` | - | Use the Responses API instead of chat completions. Still being tested. |
 
 ### `plugins.read`
 
@@ -424,13 +432,13 @@ maki.setup({
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
-| `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
-| `allow_model_tier` | boolean | `true` | - | Let the model pick the subagent's model tier. Off, the subagent runs on the session model, or the tier `default_tier` names. |
-| `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
+| `allow_background` | boolean | `true` | - | Let the model run subagents in the [background](/docs/background-tasks/). |
+| `allow_model` | boolean | `false` | - | Let the model name the exact model a subagent runs on. It can pick one that costs more than the session model. |
+| `allow_model_tier` | boolean | `true` | - | Let the model pick the tier of a subagent. When off, `default_tier` decides. |
+| `default_tier` | string | - | - | Tier of a subagent when the model picks none: `strong`, `medium` or `weak`, capped at the session model's tier. Unset, it runs on the session model. |
 | `keep_days` | integer | `7` | -1 | Days to keep the saved conversation of a failed or interrupted subagent, so it can be resumed. -1 keeps it forever. |
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
-| `live_lines` | integer | `3` | 1 | Rows of the newest steps (tool calls, thoughts and the text the model wrote) the card shows while the subagent runs, in a batch too, plus a stats row once they fill it. Click a row to expand it. At most 12. |
+| `live_lines` | integer | `3` | 1 | Rows of the newest steps shown while a subagent runs, at most 12. Click a row to expand it. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |
 
 ### `plugins.webfetch`
@@ -450,35 +458,28 @@ maki.setup({
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 | `max_response_bytes` | integer | `5242880` | 1024 | Stop reading a response after this many bytes, at most 64 MiB. |
 | `provider` | string | `"exa"` | - | Search backend: "exa" (default), "youcom" (You.com MCP), "kagi" (Kagi Search API, needs KAGI_API_KEY), or "searxng" (self-hosted). |
-| `searxng_base_url` | string | `""` | - | SearXNG instance URL; falls back to the `SEARXNG_BASE_URL` env var. A LAN instance also needs its host in `net.allowed_private_hosts`. Only this backend accepts websearch's `time_range` (day, week, month, or year); its `num_results` is capped by the instance page size. |
-
-## Validation
-
-If a value is below its minimum, Maki shows a `ConfigError` with the field name, value, and minimum.
+| `searxng_base_url` | string | `""` | - | SearXNG instance URL. Falls back to the `SEARXNG_BASE_URL` env var. A LAN instance also needs its host in `net.allowed_private_hosts`. |
 
 ## Directory layout
 
-Maki follows platform directory conventions. On Linux and macOS that is XDG. On Windows, config, data, state, and logs all live under Roaming AppData (Windows has no separate state dir in this layout).
-
-| Purpose | Linux / macOS | Windows |
-|---------|---------------|---------|
-| Config | `~/.config/maki/` | `%APPDATA%\maki\` |
-| Data | `~/.local/share/maki/` | `%APPDATA%\maki\` |
-| State | `~/.local/state/maki/` | `%APPDATA%\maki\` |
-| Logs | `~/.local/logs/maki/` | `%APPDATA%\maki\` |
-| Cache | `~/.cache/maki/` | `%LOCALAPPDATA%\maki\` |
-
-Config holds `init.lua`, `permissions.toml`, `mcp.toml`, `providers.toml`, and `commands/`. State holds sessions, auth tokens, memories, plans, folder trust, and model-tier overrides. The install script puts the binary under `%LOCALAPPDATA%\maki` on Windows; that is separate from these runtime dirs.
-
-`~/.maki/` (or `%USERPROFILE%\.maki\`) is the layout older versions used. Maki does not read it anymore.
+| Purpose | Linux / macOS | Windows | Holds |
+|---------|---------------|---------|-------|
+| Config | `~/.config/maki/` | `%APPDATA%\maki\` | `init.lua`, `permissions.toml`, `mcp.toml`, `providers.toml`, `AGENTS.md`, `commands/`, `skills/`, `themes/`, `lua/` |
+| Data | `~/.local/share/maki/` | `%APPDATA%\maki\` | |
+| State | `~/.local/state/maki/` | `%APPDATA%\maki\` | Sessions, auth tokens, memories, plans, folder trust, model tiers |
+| Logs | `~/.local/logs/maki/` | `%APPDATA%\maki\` | |
+| Cache | `~/.cache/maki/` | `%LOCALAPPDATA%\maki\` | |
 
 ### Moving from ~/.maki/
 
-Maki moves `~/.maki/` into the locations above on the first start that finds it, before it reads or writes anything else, and shows where the files went. Files maki writes go to state. Your own files (`init.lua`, `lua/`, `permissions.toml`, `mcp.toml`, `providers.toml`, `.env`, `AGENTS.md`, `pack-lock.json`, `commands/`, `skills/`, `themes/` and `providers/`) go to config. Logs go to logs. Caches are rebuilt.
+Older versions kept everything in `~/.maki/` (`%USERPROFILE%\.maki\` on Windows). Maki moves it into the locations above on the first start that finds it, and shows where the files went.
 
-When both places hold the same file, folder trust and recent models are merged. For any other file maki keeps the copy written last and moves the other one to `~/.maki.bak/`. The exception is `permissions.toml`: older versions applied the one in `~/.config/maki/`, so that one stays.
+When both places hold the same file, Maki keeps the copy written last and moves the other one to `~/.maki.bak/`, with two exceptions:
 
-Maki does not move a `~/.maki/` that is a symlink, because it most likely points into a dotfiles repository. Run the move yourself, or retry one that failed, with:
+- Folder trust and recent models are merged.
+- The `permissions.toml` in `~/.config/maki/` always stays.
+
+A `~/.maki/` that is a symlink is left alone, because it most likely points into a dotfiles repository. To move it, or to retry a move that failed:
 
 ```
 maki migrate xdg
@@ -486,20 +487,10 @@ maki migrate xdg
 
 ## Personal Instructions
 
-On top of the project instruction files Maki loads from the git root down to the cwd (`AGENTS.md`, `CLAUDE.md`, and friends; see [Context](/docs/context/#instruction-files)), you can add:
-
-- `AGENTS.local.md` in any of those project directories for per-directory preferences (gitignored)
-- `~/.config/maki/AGENTS.md` for preferences that apply to all projects
-- `instructions.files` in the global `init.lua` to replace the project file list, scoped per checkout with `instructions.overrides` (see [`instructions`](#instructions))
-
-All of these are added to the system prompt at the start of every session.
+For preferences that apply to all projects, write `~/.config/maki/AGENTS.md`. For one project, use a gitignored `AGENTS.local.md`. [Context](/docs/context/#instruction-files) covers which files load and when.
 
 ## Memory
 
-The `memory` tool and `/memory` command store small Markdown notes under the state directory, scoped per project:
-
-`…/state/maki/projects/<project-id>/memories/`
-
-(Linux/macOS: `~/.local/state/maki/…`; Windows: `%APPDATA%\maki\…`). Use them for non-obvious gotchas and decisions that should survive across sessions. They are separate from skills and from `AGENTS.md`.
+The `memory` tool and `/memory` keep small Markdown notes per project, in `projects/<project-id>/memories/` under the state directory.
 
 Related pages: [Skills](/docs/skills/), [CLI](/docs/cli/), [Providers](/docs/providers/#providers-toml).

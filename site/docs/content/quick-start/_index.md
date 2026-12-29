@@ -78,7 +78,7 @@ maki auth login              # interactive picker (OAuth or API key)
 export ANTHROPIC_API_KEY=... # or just export a key
 ```
 
-Anthropic, OpenAI, Google, Ollama, and friends all work; multiple keys in one var rotate on rate limits. Every env var and model catalog is in [Providers](/docs/providers/).
+Anthropic, OpenAI, Google, Ollama and many others work. [Providers](/docs/providers/) lists every env var and model.
 
 ## First session
 
@@ -93,11 +93,11 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 - **Permissions.** File edits inside the repo run freely. `bash` and web tools ask first: `y` allows once, `s` for the session, `a` for the project. Deny rules always win, and `/yolo` skips the prompts. Details in [Permissions](/docs/permissions/).
 - **Plan mode.** `Tab` toggles it. The agent may only write the plan file. When a turn ends with a changed plan, you review it, and approving goes back to build mode. `Ctrl+T` reopens the review.
 - **Models.** `/model` switches mid-session.
-- **Sessions.** `Ctrl+N` in `/sessions` starts a second session while the first keeps working, and `/sessions` jumps between them. `/new` replaces the current one. Tomorrow, `maki --continue` resumes where you left off.
-- **Slow commands.** `Ctrl+B` moves a running build or subagent to the background and the agent carries on. See [Background Tasks](/docs/background-tasks/).
+- **Sessions.** `/sessions` switches between sessions, and `Ctrl+N` in that list starts another while the first keeps working. `/new` replaces the current one. Tomorrow, `maki --continue` resumes where you left off.
+- **Slow commands.** `Ctrl+B` moves a running build or subagent to the background and the agent carries on. In tmux, press it twice. See [Background Tasks](/docs/background-tasks/).
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
 - **Escape hatch.** `Esc Esc` cancels a streaming response. When idle, it rewinds instead.
-- **Help.** `/help` lists every keybinding, and so does `Ctrl+H` on terminals that can tell it from Backspace. Or see [Keybindings](/docs/keybindings/).
+- **Help.** `/help` lists every keybinding.
 
 ## Default model (optional)
 

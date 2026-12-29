@@ -3552,6 +3552,29 @@ mod tests {
         assert!(session.tool_outputs().contains_key("live-tool"));
     }
 
+    fn said_ids(message: &Value) -> Vec<String> {
+        message.as_str().into_iter().map(str::to_owned).collect()
+    }
+
+    /// A fork of the chat starts with the chat's messages, and when it goes the
+    /// chat keeps its outputs.
+    #[test_case(|session| session.remove_subagent("fork", said_ids) ; "forgotten")]
+    #[test_case(|session| session.set_subagent_messages("fork".into(), Vec::new(), said_ids) ; "compacted")]
+    fn a_fork_that_goes_leaves_the_outputs_of_its_chat(lose: fn(&mut TestSession)) {
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message("of-the-chat".into());
+        let forked = vec!["of-the-chat".into(), "of-the-fork".into()];
+        session.set_subagent_messages("fork".into(), forked, said_ids);
+        for call in ["of-the-chat", "of-the-fork"] {
+            session.insert_tool_output(call.into(), Arc::new(Value::Null));
+        }
+
+        lose(&mut session);
+
+        let left: Vec<&String> = session.tool_outputs().keys().collect();
+        assert_eq!(left, ["of-the-chat"]);
+    }
+
     /// A subagent that compacts on its own replaces its transcript, and
     /// nothing reads a replaced copy again, so the outputs only it used go
     /// with it instead of riding every later archive.
@@ -4735,29 +4758,6 @@ mod tests {
             ];
             assert_eq!(found, [true; 4], "{task}");
         }
-    }
-
-    /// A fork of the chat starts with the chat's messages, and going it takes none
-    /// of the chat's outputs along.
-    #[test_case(|session| session.remove_subagent("fork", said_ids) ; "forgotten")]
-    #[test_case(|session| session.set_subagent_messages("fork".into(), Vec::new(), said_ids) ; "compacted")]
-    fn a_fork_that_goes_leaves_the_outputs_of_its_chat(lose: fn(&mut TestSession)) {
-        let mut session: TestSession = Session::new("model", "/p");
-        session.push_message("of-the-chat".into());
-        let forked = vec!["of-the-chat".into(), "of-the-fork".into()];
-        session.set_subagent_messages("fork".into(), forked, said_ids);
-        for call in ["of-the-chat", "of-the-fork"] {
-            session.insert_tool_output(call.into(), Arc::new(Value::Null));
-        }
-
-        lose(&mut session);
-
-        let left: Vec<&String> = session.tool_outputs().keys().collect();
-        assert_eq!(left, ["of-the-chat"]);
-    }
-
-    fn said_ids(message: &Value) -> Vec<String> {
-        message.as_str().into_iter().map(str::to_owned).collect()
     }
 
     /// The first checkpoint after an open brings the names the open gave, and

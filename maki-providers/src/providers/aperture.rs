@@ -38,14 +38,13 @@ const DISPLAY_NAME: &str = "Aperture";
 /// Tailscale handles auth, so there is no key and no login URL.
 const NO_ENV_VAR: &str = "";
 const DOC_API_URL: &str = "Aperture gateway (set APERTURE_HOST)";
-const FEATURES: &str =
-    "Tailscale Aperture LLM gateway; set APERTURE_HOST or configure in providers.toml";
+const FEATURES: &str = "Tailscale Aperture LLM gateway, no API key needed";
 const AUTH_DOC: &str = "`APERTURE_HOST` (e.g. `https://your-host.tailnet.ts.net`)";
 /// The generic route speaks chat completions, so a model pinned to think
 /// spells it as chat's `reasoning_effort`, whatever row it borrows from.
 const GENERIC_DIALECT: &EffortDialect<'static> = &dialect::STANDARD;
-const DISCOVERY_NOTE: &str = "Aperture discovers models from your gateway. Set `APERTURE_HOST` to your Tailscale Aperture \
-     endpoint (e.g. `https://your-host.tailnet.ts.net`). No API key needed, Tailscale handles auth.";
+const DISCOVERY_NOTE: &str = "The model list comes from your gateway, and Tailscale handles auth. To correct the limits or \
+     the protocol of a model, see [Aperture overrides](#aperture-overrides).";
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: Cow::Borrowed(SLUG),

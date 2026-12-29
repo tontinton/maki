@@ -25,9 +25,9 @@ const FEATURES: &str =
     "OAuth login, account-specific model catalog, Grok reasoning (low/medium/high/xhigh)";
 const AUTH_NOTE: &str = "(also supports OAuth via `maki auth login xai`)";
 
-const OAUTH_NOTE: &str = r#"OAuth uses the same first-party xAI client as the official Grok CLI (`maki auth login xai`). Browser login (PKCE) is the desktop default; device code is recommended over SSH or in a container. Tokens refresh automatically. After login, Maki fetches your account catalog from `GET /v1/models-v2` on the Grok CLI proxy and caches it for 15 minutes. `XAI_BASE_URL` only redirects the public API-key endpoint, never the OAuth proxy.
+const OAUTH_NOTE: &str = r#"`maki auth login xai` offers browser login (PKCE) and device code login. Use device code over SSH or in a container. Tokens refresh automatically. After login, the model list comes from your account.
 
-If `~/.grok/auth.json` already exists, login offers to reuse it without writing that file."#;
+If `~/.grok/auth.json` already exists, login offers to reuse it."#;
 
 /// No Aperture route: the OAuth CLI proxy is not a clean gateway target.
 pub(crate) const SPEC: ProviderSpec = ProviderSpec {
