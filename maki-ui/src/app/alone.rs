@@ -2,10 +2,13 @@
 //! of the host runs all the same, on what the tab hears and what the test puts into
 //! its session, so what a test reads back is what a host stores.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 
-use maki_agent::{AgentEvent, Envelope, HistorySnapshot, SessionMailbox, SessionSpend};
-use maki_agent::{SharedMessages, SubagentInfo};
+use maki_agent::{
+    AgentEvent, AgentInput, AgentMode, Delivery, Envelope, HistorySnapshot, InputSource,
+    SessionControl, SessionDefaults, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
+};
 use maki_protocol::{
     CommittedMessage, DraftWriters, MessageId, Mode, PromptInput, QueueItem, QueueItemId,
     QueuedWork, Seq, Sequenced, SessionEvent, SessionView, ToolCallId,
@@ -25,8 +28,25 @@ pub(crate) struct Alone {
     pub(crate) claimed: Option<Claimed>,
     /// What the agent published, as the recorder reads it.
     transcript: SharedMessages,
+    /// The inbox of each subagent, by the call that opened it.
+    inboxes: HashMap<String, Weak<SessionControl>>,
     /// A real host has the session.
     pub(crate) is_hosted: bool,
+}
+
+impl Alone {
+    /// Tests give each event a control of its own, so the first that lives on stays.
+    fn note_inbox(&mut self, info: &SubagentInfo) {
+        let inbox = self.inboxes.entry(info.parent_tool_use_id.clone());
+        let inbox = inbox.or_default();
+        if inbox.strong_count() == 0 {
+            *inbox = Arc::downgrade(&info.control);
+        }
+    }
+
+    pub(super) fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
+        self.inboxes.get(call)?.upgrade()
+    }
 }
 
 impl App {
@@ -146,9 +166,31 @@ impl App {
     /// What the host stores of an event, ahead of telling it.
     pub(super) fn store_alone(&mut self, event: &AgentEvent, subagent: Option<&SubagentInfo>) {
         self.keep_alone();
+        if let Some(info) = subagent {
+            self.alone.note_inbox(info);
+        }
         if !self.alone.is_hosted {
             self.saved.record(event, subagent, &self.view, &[]);
         }
+    }
+
+    /// Hands what the user typed to the subagent the call `call` opened, as a host does.
+    /// `false` for one of a real host.
+    pub(super) fn deliver_alone(&mut self, call: &str, text: &str) -> bool {
+        let Some(inbox) = self.alone.inbox(call) else {
+            return false;
+        };
+        let message = AgentInput::from_defaults(
+            text.to_owned(),
+            AgentMode::Build,
+            Vec::new(),
+            SessionDefaults::default(),
+            InputSource::Tui,
+        );
+        if let Err(reason) = inbox.send(message, Delivery::NextTurn) {
+            self.subagent_refused(&reason.to_string());
+        }
+        true
     }
 
     /// What the host did about the subagents it told of and the tasks the tab had it

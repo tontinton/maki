@@ -22,8 +22,8 @@ use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::{
-    BufferSnapshot, DisplayItem, SessionControl, SubagentInfo, ToolDoneEvent, ToolOutput,
-    ToolStartEvent, display_order, observation_detail,
+    BufferSnapshot, DisplayItem, SessionControl, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    display_order, observation_detail,
 };
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, LuaCommandInfo, WinView};
@@ -107,13 +107,11 @@ pub struct Chat {
     /// A subagent's own settings; `None` on the main chat, which reads the
     /// session's.
     pub opts: Option<RequestOptions>,
-    /// A running subagent's control, whose inbox the queue panel shows. The
-    /// host delivers what is typed for a subagent it announced, see
-    /// `App::queue_for_subagent`. Taken when the chat finishes, since nothing
-    /// would drain it after that.
+    /// The inbox of a running subagent of this process, for the queue panel. The
+    /// host delivers what is typed for one, see `App::queue_for_subagent`. Taken
+    /// when the chat finishes, since nothing would drain it after that.
     pub(crate) control: Option<Arc<SessionControl>>,
-    /// Whether its host delivers what is typed here, for a subagent of another
-    /// host, which has no `control` on this one.
+    /// Whether a subagent speaks here, so its host delivers what is typed.
     has_inbox: bool,
     /// Parked while another chat is in front, see `App::set_active_chat`.
     pub(crate) draft: Draft,
@@ -198,20 +196,15 @@ impl Chat {
             && self.messages_panel.session_id() == Some(session)
     }
 
-    /// A chat can open before its session speaks, and an ending takes the
-    /// handles along, so each fills in from the first stamp that brings it.
-    pub(crate) fn take_handles(&mut self, info: &SubagentInfo) {
-        if self.is_finished() {
-            return;
+    /// An ending takes the inbox along. A chat that has one keeps it.
+    pub(crate) fn show_inbox(&mut self, inbox: Option<Arc<SessionControl>>) {
+        if self.control.is_none() && !self.is_finished() {
+            self.control = inbox;
         }
-        if self.control.is_none() {
-            self.control = Some(Arc::clone(&info.control));
-        }
-        self.opts = self.opts.or(info.opts);
     }
 
-    /// What [`Self::take_handles`] does, for a subagent only its host can reach.
-    pub(crate) fn takes_input_elsewhere(&mut self, subagent: &Subagent) {
+    /// `subagent` speaks here, and its host delivers what is typed.
+    pub(crate) fn takes_input(&mut self, subagent: &Subagent) {
         self.has_inbox = true;
         self.opts = self.opts.or_else(|| {
             let told = subagent.options.as_ref()?;
@@ -752,8 +745,8 @@ impl Chat {
     }
 
     /// Takes back an ending the turn wrote for a task that outlived it. Its
-    /// bubble stays as the record of that Esc. The next event naming the task
-    /// brings back the inbox the ending dropped.
+    /// bubble stays as the record of that Esc. The inbox the ending dropped is
+    /// for [`Self::show_inbox`].
     pub(crate) fn reopen(&mut self) {
         self.finish = None;
         if let Some(clock) = &mut self.clock {
@@ -767,7 +760,7 @@ impl Chat {
 
     /// A moved call's task has no inbox, a finished one nothing to read it.
     pub(crate) fn takes_messages(&self) -> bool {
-        (self.control.is_some() || self.has_inbox) && !self.is_finished()
+        self.has_inbox && !self.is_finished()
     }
 
     /// A plugin-owned transcript item: `running` creates or re-titles a

@@ -11,7 +11,7 @@ use std::mem;
 use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -24,8 +24,8 @@ use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, CompactTrigger, Cutter, Delivery, EndReason as ControlEnd,
-    Envelope, InputId, InputSource, McpCommand, RunTotals, SessionControl, SessionDefaults,
-    SessionEndReason, SessionSpend, SubagentInfo,
+    Envelope, InputId, InputSource, McpCommand, RunTotals, SessionDefaults, SessionEndReason,
+    SessionSpend, SubagentInfo,
 };
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
@@ -36,7 +36,7 @@ use maki_protocol::{
     Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
-use maki_providers::{ImageSource, Message, RequestOptions, Role};
+use maki_providers::{ImageSource, Message, Role};
 use maki_storage::sessions::{SAVE_FAILED, StoredThinking, normalize_title};
 use maki_storage::{StateDir, paths};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -48,6 +48,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use self::plan::PlanText;
 use self::wake::due;
 use super::acks::{Acks, digest};
+use super::inboxes::Inboxes;
 use super::lists::Lists;
 use super::log::{EventLog, Gone};
 use super::moves::Moves;
@@ -322,9 +323,8 @@ pub(super) struct Driver {
     /// Who asked for each rewind the agent has yet to take, oldest first,
     /// so its cut or its miss names the client that asked.
     rewinds: VecDeque<SubscriptionId>,
-    /// Each subagent's inbox, by the call that opened it, as its stamped
-    /// events name it. `SubagentSend` finds it through the fold's `Origin`.
-    inboxes: HashMap<String, Inbox>,
+    /// `SubagentSend` finds one through the fold's `Origin`.
+    inboxes: Inboxes,
     /// The prompts the open run has yet to draw. It draws its own before any it takes, and
     /// may have taken one by the time the host hears of its own.
     unshown: usize,
@@ -340,13 +340,6 @@ pub(super) struct Driver {
     input_ended: bool,
     end_reason: Option<EndReason>,
     closers: Vec<oneshot::Sender<SessionTotals>>,
-}
-
-/// Where a subagent takes messages typed for it, and the settings they run
-/// under. Weak, so a subagent that ended is not kept alive for its inbox.
-struct Inbox {
-    control: Weak<SessionControl>,
-    opts: Option<RequestOptions>,
 }
 
 /// The side questions in flight. Each runs as its own task and hands its
@@ -560,7 +553,7 @@ impl Driver {
             draft_acks: Acks::default(),
             dispatched: None,
             rewinds: VecDeque::new(),
-            inboxes: HashMap::new(),
+            inboxes: Inboxes::default(),
             unshown: 0,
             wakes,
             local: HashMap::new(),
@@ -789,7 +782,7 @@ impl Driver {
             }
         }
         if let Some(info) = &subagent {
-            self.note_inbox(info);
+            self.inboxes.note(info);
         }
         let ends_rewind = subagent.is_none()
             && matches!(
@@ -837,25 +830,10 @@ impl Driver {
         }
     }
 
-    /// Every event of a subagent names its control, so the first one keeps
-    /// it and a later stamp fills in the settings the first lacked. Runs per
-    /// event, so a known inbox costs no allocation.
-    fn note_inbox(&mut self, info: &SubagentInfo) {
-        if let Some(inbox) = self.inboxes.get_mut(&info.parent_tool_use_id)
-            && Weak::as_ptr(&inbox.control) == Arc::as_ptr(&info.control)
-        {
-            inbox.opts = info.opts.or(inbox.opts);
-            return;
-        }
-        self.inboxes
-            .retain(|_, inbox| inbox.control.strong_count() > 0);
-        self.inboxes.insert(
-            info.parent_tool_use_id.clone(),
-            Inbox {
-                control: Arc::downgrade(&info.control),
-                opts: info.opts,
-            },
-        );
+    /// For a frontend in this process. It holds a subagent by the time the log tells of
+    /// it.
+    pub(super) fn inboxes(&self) -> Inboxes {
+        self.inboxes.clone()
     }
 
     /// Hands `input` to the inbox of the running subagent `child`, read at
@@ -869,7 +847,7 @@ impl Driver {
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         let not_running = || rejected(RejectCode::NotRunning, SUBAGENT_NOT_RUNNING);
-        let inbox = self
+        let (control, opts) = self
             .log
             .view
             .subagents
@@ -877,7 +855,6 @@ impl Driver {
             .filter(|subagent| subagent.ended.is_none())
             .and_then(|subagent| self.inboxes.get(&subagent.origin.parent_tool_call.0))
             .ok_or_else(not_running)?;
-        let control = inbox.control.upgrade().ok_or_else(not_running)?;
         let PromptInput { text, images } = input;
         let images = images
             .into_iter()
@@ -894,7 +871,7 @@ impl Driver {
             defaults,
             self.source(Some(by)),
         );
-        if let Some(opts) = inbox.opts {
+        if let Some(opts) = opts {
             message.thinking = opts.thinking;
             message.fast = opts.fast;
         }
@@ -911,8 +888,7 @@ impl Driver {
     fn end_subagent(&self, call: &str) -> bool {
         self.inboxes
             .get(call)
-            .and_then(|inbox| inbox.control.upgrade())
-            .is_some_and(|control| control.end(ControlEnd::Stopped(Cutter::User)))
+            .is_some_and(|(control, _)| control.end(ControlEnd::Stopped(Cutter::User)))
     }
 
     /// Opens the run of dispatched work, as its sender's.

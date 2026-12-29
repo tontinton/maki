@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
-use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
+use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
@@ -746,10 +746,9 @@ impl TabQueue {
         answer
     }
 
-    /// The running subagent the call {call} opened, as the host announced
-    /// it. `None` for one of a session the host does not run.
-    pub(crate) fn subagent(&self, call: &str) -> Option<SessionId> {
-        self.shared.entries().subagents.get(call).cloned()
+    /// See [`SessionPort::inbox`].
+    pub(crate) fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
+        self.shared.host()?.inbox(call)
     }
 
     /// A message typed in a subagent's tab, for its inbox.

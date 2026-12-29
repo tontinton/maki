@@ -69,7 +69,7 @@ use maki_lua::{
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, CommandKey, CommittedMessage, Cursor, CursorSide,
     MessageId, PermissionAsk, ProjectAnswers as HostProjectAnswers, Question, QueueItemId, Seq,
-    Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, SubagentEnd,
+    Sequenced, SessionConfig, SessionEvent, SessionTotals, SessionView, SubagentEnd,
     SubagentStatus, ToolCallId,
 };
 use maki_providers::provider::ProviderStatus;
@@ -115,8 +115,6 @@ const NATIVE_OUTPUT_CAP: u32 = 8192;
 const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
 const TASK_ID: &str = "task1";
 /// The child session the host runs for the subagent of [`TASK_ID`].
-const TASK_CHILD: &str = "child-1";
-const FOR_THE_SUBAGENT: &str = "look there too";
 const HELD_INPUT: &str = "hi";
 const COMPACT_INSTRUCTIONS: &str = "keep tests";
 pub(crate) const STARTED_AT_KEY: &str = "started_at";
@@ -2998,6 +2996,29 @@ fn an_error_the_host_reports_ends_the_tab() {
         ended_at: None,
     };
     app.end_subagent(1, Some(&ended));
+    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
+    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
+}
+
+/// It was over before the tab heard of it, so there was no control left to read. The
+/// host stored why it failed, without the partial answer that comes with its end.
+#[test]
+fn a_subagent_that_failed_at_once_says_why() {
+    let mut app = app_with_subagent();
+    let reply = format!("{FAILED_REASON}\npartial answer");
+    let info = subagent_info(TASK_ID, RESEARCH_NAME);
+    let report = Err(reply.clone());
+    info.control.report(report, Some(FAILED_REASON.into()));
+    app.store_alone(&AgentEvent::StreamClosed, Some(&info));
+    app.chats[1].control = None;
+
+    let ended = SubagentEnd {
+        status: SubagentStatus::Error,
+        summary: Some(reply),
+        ended_at: None,
+    };
+    app.end_subagent(1, Some(&ended));
+
     assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
     assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
 }
@@ -12499,25 +12520,6 @@ fn ended_subagent_refuses_typed_message_with_its_reason() {
     );
 }
 
-/// A subagent the host announced takes a typed message as a host command,
-/// past its chat's control. One the host never announced, like a plugin
-/// session's, takes it on that control.
-#[test_case(true, 0 ; "announced_by_the_host")]
-#[test_case(false, 1 ; "unknown_to_the_host")]
-fn a_message_for_a_subagent_goes_the_way_its_host_knows_it(announced: bool, on_control: usize) {
-    let (mut app, control) = app_with_subagent_inbox();
-    let (shared, feed, _posted) = shared_queue::queue(None);
-    app.queue.set_shared(shared);
-    if announced {
-        feed.subagent(TASK_ID.into(), Some(SessionId(TASK_CHILD.into())));
-    }
-
-    type_and_submit(&mut app, FOR_THE_SUBAGENT);
-
-    assert_eq!(control.len(), on_control);
-    assert_eq!(app.status_bar.flash_text(), None);
-}
-
 /// A finished subagent's chat is a transcript: no box to type into, and
 /// Enter sends nothing.
 #[test]
@@ -14520,9 +14522,9 @@ fn a_receipt_landing_after_esc_still_opens_its_task(start: fn(&mut App) -> Optio
     );
 }
 
-/// Esc's ending took the tab's inbox, and the receipt reopened the tab. The
-/// subagent's next word brings the inbox back without showing the prompt a
-/// second time: the transcript already opens with it.
+/// Esc's ending took the tab's inbox, and the receipt that reopened the tab brought
+/// it back. The subagent's next word does not show the prompt a second time: the
+/// transcript already opens with it.
 #[test]
 fn a_reopened_tab_does_not_show_its_prompt_again() {
     let mut app = streaming_app();

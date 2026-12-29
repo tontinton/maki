@@ -3,19 +3,16 @@
 //! still on screen. It is read for the call, the part or the subagent an event
 //! is about, and never while painting. Only a resync draws the chats from it.
 
-use std::collections::HashSet;
 use std::mem;
 use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_agent::ToolOutput;
-use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    BackgroundTask, CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin,
-    PromptInput, QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
-    Subagent, SubagentEnd, SubagentStatus, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId,
-    ToolStatus,
+    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin, PromptInput,
+    QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subagent,
+    SubagentEnd, SubagentStatus, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
 use maki_providers::{Message, TokenUsage, add_cost};
 
@@ -36,24 +33,26 @@ pub(super) enum EndOutput {
     /// It left no result, so this is still the receipt the model got when it
     /// moved.
     Receipt,
-    /// With what no event carries of it, see [`App::take_result`].
+    /// With what no event carries of it, see [`Recorder::late_result`].
+    ///
+    /// [`Recorder::late_result`]: maki_server::persist::Recorder::late_result
     Result(Option<Arc<ToolOutput>>),
 }
 
 impl EndOutput {
-    /// What `ended` has left, given the call as it was known. `None` unless
-    /// the call ends right here.
+    /// What `ended` has left, given the call as it was known, with what the host has
+    /// `stored` of it. `None` unless the call ends right here.
     fn of(
         known: Option<&CallState>,
         ended: &ToolCall,
-        stored: Option<Arc<ToolOutput>>,
+        stored: impl FnOnce() -> Option<Arc<ToolOutput>>,
     ) -> Option<Self> {
         let known = known.filter(|known| known.call.backgrounded)?;
         ended.ended_at?;
         Some(if known.call.output == ended.output {
             Self::Receipt
         } else {
-            Self::Result(stored)
+            Self::Result(stored())
         })
     }
 }
@@ -254,21 +253,10 @@ impl App {
             SessionEvent::ToolCall { call } => {
                 let origin = told.origin.as_ref();
                 let opened_by = origin.map(|origin| origin.parent_tool_call.0.as_str());
-                // Taken whoever still shows the call, or it stays for good.
-                let stored = call
-                    .ended_at
-                    .and_then(|_| self.take_result(opened_by.unwrap_or(MAIN_TASK_ID), &call.id.0));
                 let thread = self.view.thread(origin);
                 let known = thread.and_then(|thread| thread.calls.get(&call.id));
+                let stored = || self.saved.late_result(opened_by, &call.id.0);
                 return EndOutput::of(known, call, stored);
-            }
-            // The end of a call comes ahead of the list without it.
-            SessionEvent::Background { tasks, .. } if told.origin.is_none() => {
-                let is_listed = |list: &[BackgroundTask], call: &str| {
-                    list.iter().any(|task| task.call.0 == call)
-                };
-                let known = self.view.background.clone();
-                self.drop_results(|call| !is_listed(&known, call) || is_listed(tasks, call));
             }
             // Only a cut sends no messages.
             SessionEvent::HistoryReset {
@@ -339,9 +327,6 @@ impl App {
                 let is_left = cut || self.outlives_its_call(&origin.child);
                 if let Some(idx) = self.follow_subagent(&origin.child, is_left) {
                     self.end_subagent(idx, ended.as_ref());
-                }
-                if ended.is_some() {
-                    self.forget_subagent(&origin.parent_tool_call.0);
                 }
             }
             SessionEvent::ToolBody { call, body } => {
@@ -597,14 +582,12 @@ impl App {
         if !self.follows_chat(idx) {
             return None;
         }
-        self.hand_over(idx, id);
+        self.show_inbox(idx, id);
         let chat = &mut self.chats[idx];
         if chat.mirrors_body {
             chat.taken_by_subagent(id);
         }
-        if self.elsewhere.is_some() {
-            chat.takes_input_elsewhere(&subagent);
-        }
+        chat.takes_input(&subagent);
         if chat.parent.is_none() {
             chat.parent = subagent
                 .parent_call
@@ -724,11 +707,14 @@ impl App {
         if chat.is_finished() {
             return;
         }
-        match ended.map(|ended| (&ended.status, &ended.summary)) {
-            Some((SubagentStatus::Error, Some(error))) => {
-                chat.mark_finished(TaskOutcome::Error, error);
-            }
-            _ => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
+        let failed = ended.filter(|ended| ended.status != SubagentStatus::Done);
+        // Its control says why too, but can be gone before the chat got hold of it.
+        let why = chat.task_id().filter(|_| failed.is_some());
+        let why = why.and_then(|call| self.saved.failure(call));
+        let told = failed.filter(|failed| failed.status == SubagentStatus::Error);
+        match why.or_else(|| told?.summary.clone()) {
+            Some(error) => chat.mark_finished(TaskOutcome::Error, &error),
+            None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
         }
         let badge = match chat.finish_outcome() {
             Some(TaskOutcome::Error) => BackgroundOutcome::Error,
@@ -760,10 +746,6 @@ impl App {
         self.note_resync();
         self.refresh();
         self.forget_ended_tasks();
-        let at_work = self.view.background.iter().map(|task| task.call.0.clone());
-        let known = self.view.root.calls.keys().map(|call| call.0.clone());
-        let known: HashSet<String> = at_work.chain(known).collect();
-        self.drop_results(|call| known.contains(call));
         if let Some(asked) = &self.pending_rewind {
             // The word of its cut may be in the gap, and what it took is in the fold
             // from before.
@@ -990,16 +972,16 @@ impl App {
                 self.set_badge_outcome(tab, BackgroundOutcome::Done);
             }
         }
-        let opened_by = self.thread_of(child).to_owned();
+        let opened_by = child.and_then(|child| self.view.subagents.get(child));
+        let opened_by = opened_by.map(|subagent| subagent.origin.parent_tool_call.0.clone());
         for state in moved {
             let id = &state.call.id;
-            let ended = state.call.ended_at;
-            let stored = ended.and_then(|_| self.take_result(&opened_by, &id.0));
+            let stored = || self.saved.late_result(opened_by.as_deref(), &id.0);
             let known = known.and_then(|thread| thread.calls.get(id));
             // One that moved and ended unheard left its result.
             let is_news = known.is_none_or(|known| known.call.moved_at.is_none());
-            let left = if is_news && ended.is_some() {
-                Some(EndOutput::Result(stored))
+            let left = if is_news && state.call.ended_at.is_some() {
+                Some(EndOutput::Result(stored()))
             } else {
                 EndOutput::of(known, &state.call, stored)
             };
@@ -1646,7 +1628,7 @@ mod tests {
     }
 
     /// The session keeps only the receipt of a moved call.
-    #[test_case(Ahead::Tap ; "the_tap_ahead")]
+    #[test_case(Ahead::Nobody ; "in_step")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
     fn the_tab_of_a_moved_call_shows_its_result_not_the_receipt(ahead: Ahead) {
         let mut app = streaming_app();
@@ -1680,7 +1662,6 @@ mod tests {
         let mut view = Box::<SessionView>::default();
         for envelope in envelopes.map(of_run) {
             app.store_alone(&envelope.event, None);
-            app.record(envelope.duplicate());
             for told in project(&mut projection, envelope) {
                 view.apply(&told.event);
             }
@@ -2017,12 +1998,12 @@ mod tests {
         assert_eq!(app.chats[1].message_count() > before, moved);
     }
 
-    /// Which the tab reads first: all of its agent's own events, or what the
-    /// host made of each. The host is never further ahead than that.
+    /// The host stored all there is before the tab hears of any, or the tab hears of
+    /// each event as it is stored. It has nothing but the host's stream either way.
     #[derive(Clone, Copy)]
     enum Ahead {
-        Tap,
         Host,
+        Nobody,
     }
 
     fn feed(app: &mut App, envelopes: &[Envelope], ahead: Ahead) {
@@ -2040,18 +2021,18 @@ mod tests {
             .iter()
             .map(|envelope| project(projection, envelope.duplicate()))
             .collect();
-        if matches!(ahead, Ahead::Tap) {
-            for envelope in envelopes {
-                app.record(envelope.duplicate());
-            }
+        let store = |app: &mut App, envelope: &Envelope| {
+            app.store_alone(&envelope.event, envelope.subagent.as_ref());
+        };
+        if matches!(ahead, Ahead::Host) {
+            envelopes.iter().for_each(|envelope| store(app, envelope));
         }
         for (envelope, told) in envelopes.iter().zip(told) {
-            app.store_alone(&envelope.event, envelope.subagent.as_ref());
+            if matches!(ahead, Ahead::Nobody) {
+                store(app, envelope);
+            }
             for told in told {
                 app.follow(told, |_| {});
-            }
-            if matches!(ahead, Ahead::Host) {
-                app.record(envelope.duplicate());
             }
         }
         app.refresh();
@@ -2082,9 +2063,8 @@ mod tests {
         (event, buf)
     }
 
-    /// The subagent speaks before it has a chat, or its chat opens before the
-    /// tab heard how to reach it.
-    #[test_case(Ahead::Tap ; "the_tap_ahead")]
+    /// The subagent speaks before it has a chat, and the tab reaches it all the same.
+    #[test_case(Ahead::Nobody ; "in_step")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
     fn a_subagents_chat_gets_its_handles_and_bodies(ahead: Ahead) {
         let mut app = streaming_app();
@@ -2102,12 +2082,47 @@ mod tests {
 
         let idx = app.chat_of_task(CALL).unwrap();
         assert!(app.chats[idx].takes_messages());
+        let inbox = app.chats[idx].control.as_ref().unwrap();
+        assert!(Arc::ptr_eq(inbox, &info.control));
         assert_eq!(row_of(&app, idx, NESTED_ID).body.as_deref(), Some(BODY));
+    }
+
+    /// No event carries the state, so the tab asks what its host stored, which is there
+    /// by then. A catch-up tells of an end just as well.
+    #[test_case(false ; "told")]
+    #[test_case(true ; "missed")]
+    fn a_moved_calls_state_is_there_as_its_end_is_told(is_missed: bool) {
+        let mut app = streaming_app();
+        let mut projection = projection();
+        let moved = [tool_start(MOVED_ID, SLOW_TOOL), receipt_with_state()];
+        feed_on(&mut app, &mut projection, &moved.map(of_run), Ahead::Host);
+        let end = of_run(end_with_state());
+        app.store_alone(&end.event, None);
+
+        let told = project(&mut projection, end);
+        if is_missed {
+            let mut view = Box::new(app.told().clone());
+            told.iter().for_each(|told| view.apply(&told.event));
+            app.resync(Resync {
+                view,
+                run: Some(1),
+                attached: false,
+                missed_end: false,
+                rewind_taken: None,
+            });
+        } else {
+            told.into_iter().for_each(|told| app.follow(told, |_| {}));
+        }
+
+        let tab = app.tab_of_call(None, MOVED_ID).unwrap();
+        let row = app.chats[tab].tool_message(MOVED_ID).unwrap();
+        let output = row.tool_output.unwrap();
+        assert_eq!(output.state(), Some(&json!(FINAL_STATE)));
     }
 
     /// Both rows of a moved call show the plugin state of what they show, and
     /// the tab goes on with the body its row had.
-    #[test_case(Ahead::Tap ; "the_tap_ahead")]
+    #[test_case(Ahead::Nobody ; "in_step")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
     fn a_moved_call_keeps_its_state_and_body(ahead: Ahead) {
         let mut app = streaming_app();
@@ -2133,7 +2148,7 @@ mod tests {
     }
 
     /// The tab starts as a copy of the row, which no patch of the host made.
-    #[test_case(Ahead::Tap ; "the_tap_ahead")]
+    #[test_case(Ahead::Nobody ; "in_step")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
     fn a_line_changed_after_the_move_changes_in_both_rows(ahead: Ahead) {
         let lines = |texts: [&str; 3]| texts.map(|text| SnapshotLine::plain(text.into())).to_vec();
@@ -2203,30 +2218,24 @@ mod tests {
         outcome.unwrap();
     }
 
-    /// No tab shows the call, so nothing would ever come for its result.
-    #[test_case(Ahead::Tap ; "the_tap_ahead")]
-    #[test_case(Ahead::Host ; "the_host_ahead")]
-    fn the_result_of_a_call_whose_tab_is_gone_is_let_go(ahead: Ahead) {
+    /// No tab shows the call, so nothing asks for its result any more.
+    #[test]
+    fn the_result_of_a_call_whose_tab_is_gone_is_let_go() {
         let mut app = streaming_app();
-        let mut projection = projection();
-        let moved = [tool_start(MOVED_ID, SLOW_TOOL), receipt_with_state()];
-        feed_on(&mut app, &mut projection, &moved.map(of_run), ahead);
+        for event in [tool_start(MOVED_ID, SLOW_TOOL), receipt_with_state()] {
+            from_run(&mut app, 1, event);
+        }
         app.stop_task(MOVED_ID).unwrap();
         app.remove_task(MOVED_ID).unwrap();
 
-        feed_on(
-            &mut app,
-            &mut projection,
-            &[of_run(end_with_state())],
-            ahead,
-        );
+        from_run(&mut app, 1, end_with_state());
 
-        assert!(!app.tapped.holds_results());
+        assert!(app.saved.late_result(None, MOVED_ID).is_none());
     }
 
     /// Esc hit as the batch moved. Its subagent runs on under the old run id,
     /// and its transcript has to reach the session file.
-    #[test_case(Ahead::Tap ; "the_tap_ahead")]
+    #[test_case(Ahead::Nobody ; "in_step")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
     fn work_moved_as_esc_hit_is_recorded(ahead: Ahead) {
         let mut app = streaming_app();
@@ -2382,9 +2391,6 @@ mod tests {
         let tab = |heard: usize| {
             let mut app = test_app();
             submit(&mut app, PROMPT);
-            for envelope in &envelopes {
-                app.record(envelope.duplicate());
-            }
             for event in &told[..heard] {
                 let event = event.clone();
                 let run = Some(1);

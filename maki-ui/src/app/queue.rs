@@ -4,11 +4,10 @@
 use std::borrow::Cow;
 use std::mem;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use maki_agent::{
-    AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, SessionMailbox,
-};
+use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl, SessionMailbox};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem, QueueItemId,
@@ -538,9 +537,9 @@ impl MessageQueue {
         }
     }
 
-    /// See [`TabQueue::subagent`].
-    pub(crate) fn subagent(&self, call: &str) -> Option<SessionId> {
-        self.shared.as_ref()?.subagent(call)
+    /// See [`TabQueue::inbox`].
+    pub(super) fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
+        self.shared.as_ref()?.inbox(call)
     }
 
     pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) {
@@ -622,45 +621,20 @@ impl App {
     /// `App::chat_accepts_input`. A session can end before its chat hears
     /// about it, so a refused message flashes the reason instead of
     /// vanishing, see [`Self::subagent_refused`].
-    ///
-    /// A plugin's own session runs off the host, and a subagent the host has
-    /// not announced yet is not its to name, so those take the message from
-    /// the chat's own control.
     pub(super) fn queue_for_subagent(&mut self, msg: QueuedMessage) -> Vec<Action> {
-        let chat = &self.chats[self.active_chat];
-        if let Some(child) = chat.task_id().and_then(|call| self.queue.subagent(call)) {
+        let Some(call) = self.chats[self.active_chat].task_id().cloned() else {
+            return vec![];
+        };
+        #[cfg(test)]
+        if self.deliver_alone(&call, &msg.text) {
+            return vec![];
+        }
+        if let Some(child) = self.child_of(&call) {
             let input = PromptInput {
                 images: msg.images.iter().map(Image::from).collect(),
                 text: msg.text,
             };
             self.queue.send_to_subagent(child, input);
-            return vec![];
-        }
-        let Some(control) = chat.control.as_ref() else {
-            return vec![];
-        };
-        let (thinking, fast) = chat
-            .opts
-            .map_or((self.state.thinking, self.state.fast), |o| {
-                (o.thinking, o.fast)
-            });
-        let sent = control.send(
-            AgentInput {
-                message: msg.text,
-                mode: AgentMode::Build,
-                images: msg.images,
-                preamble: Vec::new(),
-                earlier: Vec::new(),
-                thinking,
-                fast,
-                workflow: false,
-                prompt: None,
-                source: InputSource::Tui,
-            },
-            Delivery::NextTurn,
-        );
-        if let Err(reason) = sent {
-            self.subagent_refused(&reason.to_string());
         }
         vec![]
     }

@@ -15,6 +15,7 @@ mod driver;
 mod earlier;
 mod files;
 mod folder;
+mod inboxes;
 mod lists;
 mod log;
 mod moves;
@@ -40,8 +41,8 @@ use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{
-    AgentInput, AgentMode, CompactTrigger, History, InputId, SessionDefaults, SessionEndReason,
-    cut_size, owe_cut_answers,
+    AgentInput, AgentMode, CompactTrigger, History, InputId, SessionControl, SessionDefaults,
+    SessionEndReason, cut_size, owe_cut_answers,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
@@ -69,6 +70,7 @@ use tokio::time::sleep_until;
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 use self::driver::{Carried, Driver, Opening, PendingCost};
 pub use self::driver::{WRITER_DRAIN, stored_title};
+use self::inboxes::Inboxes;
 use self::lists::Lists;
 use self::log::{Ended, EndedLogs};
 use self::paths::{Found, Plans, named_plan};
@@ -218,6 +220,7 @@ pub struct LocalSession {
     /// among the commands.
     model_policy: Arc<ModelPolicy>,
     plans: Arc<Plans>,
+    inboxes: Inboxes,
 }
 
 /// The input an in-process frontend built for an item it queues, as the
@@ -340,6 +343,13 @@ impl LocalSession {
     /// has a say in it, since there the host settles the level (decision 24).
     pub fn ask_for(&self, asked: Asked) {
         let _ = self.requests.send(Request::Asked(asked));
+    }
+
+    /// The inbox of the running subagent the call `call` opened, for the frontend to
+    /// show what waits there. The host has it by the time it tells of the subagent.
+    /// What is typed for the subagent goes through [`Command::SubagentSend`].
+    pub fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
+        self.inboxes.get(call).map(|(control, _)| control)
     }
 
     /// The frontend is stopping the session: the host takes nothing more

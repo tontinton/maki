@@ -315,6 +315,7 @@ impl AttachingHost {
         host.registry.sessions().insert(session, hosted);
         let mut driver = Driver::new(opening, runtime, events, raised, inbox, registration);
         let subscription = driver.subscribe_frontend(subscriber.clone());
+        let inboxes = driver.inboxes();
         tokio::spawn(driver.run());
         Attached {
             session: LocalSession {
@@ -325,6 +326,7 @@ impl AttachingHost {
                 steering,
                 model_policy: Arc::clone(&stack.model_policy),
                 plans,
+                inboxes,
             },
             events: subscription,
             saved,

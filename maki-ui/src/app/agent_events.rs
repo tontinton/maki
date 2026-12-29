@@ -1,15 +1,7 @@
-//! What the agent says that no `SessionEvent` carries yet, kept from the
-//! tab's own copy of its events: the final results of moved calls with their
-//! plugin state and a subagent's live handles. [`App::follow`] draws all the
-//! rest from the host's stream. The two run apart, either ahead of the other,
-//! so what is drawn here waits under its call or thread until the stream got
-//! there.
+//! What the tab gets beside the stream of its host, which [`App::follow`] draws: the
+//! restored rows of plugins and the inboxes of subagents. Then the asks of the host.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use maki_agent::tools::MAIN_TASK_ID;
-use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolOutput};
+use maki_agent::{AgentEvent, Envelope};
 use maki_config::ToolKey;
 use maki_protocol::{
     Ask, AskId, PendingAsk, PermissionAsk, ProjectAnswers as ToldAnswers, SessionId,
@@ -30,40 +22,12 @@ use super::elsewhere::project_answers;
 use super::{App, MAIN_CHAT, RESTORE_RUNS_FROM};
 #[cfg(test)]
 use crate::agent::Told;
-use crate::components::messages::CallFacts;
 use crate::components::permission_prompt::{Asker, ProjectAnswers};
 use crate::components::{DisplayMessage, DisplayRole};
 #[cfg(test)]
 use crate::repaint::Dirty;
 
 pub(super) const ANSWER_LOST: &str = "answered elsewhere first, your answer did not count";
-
-/// What the tab holds of its agent's own events until the stream got there.
-#[derive(Default)]
-pub(super) struct Tapped {
-    /// By the call that opened it.
-    threads: HashMap<String, Thread>,
-    /// Final results with a plugin state, by thread and call.
-    results: HashMap<(String, String), Arc<ToolOutput>>,
-}
-
-impl Tapped {
-    #[cfg(test)]
-    pub(super) fn holds_results(&self) -> bool {
-        !self.results.is_empty()
-    }
-}
-
-#[derive(Default)]
-struct Thread {
-    /// How to reach a subagent that has no chat yet. A chat has its own.
-    info: Option<SubagentInfo>,
-}
-
-/// Whether `known` already has all that `info` brings.
-fn is_known(known: &SubagentInfo, info: &SubagentInfo) -> bool {
-    Arc::ptr_eq(&known.control, &info.control) && (known.opts.is_some() || info.opts.is_none())
-}
 
 /// Turns the agent's events into the session's without a host, for tests that
 /// feed the tab nothing else.
@@ -150,7 +114,6 @@ impl App {
     /// What the tab still waits to hear, by the field that holds it.
     pub(crate) fn tracked(&self) -> Vec<&'static str> {
         [
-            ("results", !self.tapped.results.is_empty()),
             ("pending_rewind", self.pending_rewind.is_some()),
             ("unforgotten", !self.unforgotten.is_empty()),
             ("retry_info", self.retry_info.is_some()),
@@ -169,6 +132,8 @@ impl App {
         if !is_restore && envelope.run_id >= self.runs_from {
             self.store_alone(&envelope.event, envelope.subagent.as_ref());
         }
+        // As the host does, whose subagents live on as it tells of them.
+        let _speaker = envelope.subagent.clone();
         self.record(envelope.duplicate());
         // The host tells a missed rewind to the client that asked alone.
         if is_restore
@@ -230,127 +195,32 @@ impl App {
             self.restored(envelope.run_id, envelope.event);
             return;
         }
-        if envelope.run_id < self.runs_from {
-            return;
-        }
-        if envelope.subagent.is_none() {
+        if envelope.run_id >= self.runs_from && envelope.subagent.is_none() {
             self.least_run = self.least_run.max(envelope.run_id);
         }
-        self.keep(&envelope);
     }
 
-    /// Keeps what the chats need and no `SessionEvent` has, and gives it to
-    /// them when the stream got there first.
-    fn keep(&mut self, envelope: &Envelope) {
-        let subagent = envelope.subagent.as_ref();
-        if let AgentEvent::MovedCallEnded {
-            id,
-            done: Some(done),
-            ..
-        } = &envelope.event
-        {
-            self.keep_result(subagent, id, &done.output);
-        }
-        if let Some(info) = subagent {
-            self.keep_handles(info, &envelope.event);
-        }
-    }
-
-    fn tap(&mut self, thread: &str) -> &mut Thread {
-        self.tapped.threads.entry(thread.to_owned()).or_default()
-    }
-
-    /// The subagent session behind `thread`, `None` for the session's own and
-    /// one the stream has yet to name.
-    fn child_of(&self, thread: &str) -> Option<SessionId> {
-        let mut subagents = self.view.subagents.values();
+    /// The subagent the call `call` opened, the running one of several.
+    pub(super) fn child_of(&self, call: &str) -> Option<SessionId> {
+        let subagents = self.view.subagents.values();
         subagents
-            .find(|subagent| subagent.origin.parent_tool_call.0 == *thread)
+            .filter(|subagent| subagent.origin.parent_tool_call.0 == *call)
+            .max_by_key(|subagent| subagent.ended.is_none())
             .map(|subagent| subagent.origin.child.clone())
     }
 
-    /// The thread `child` is, the reverse of [`Self::child_of`].
-    pub(super) fn thread_of(&self, child: Option<&SessionId>) -> &str {
-        child
-            .and_then(|child| self.view.subagents.get(child))
-            .map_or(MAIN_TASK_ID, |subagent| {
-                subagent.origin.parent_tool_call.0.as_str()
-            })
+    /// Has the queue panel of chat `idx` show what waits for the subagent `call` opened.
+    pub(super) fn show_inbox(&mut self, idx: usize, call: &str) {
+        let inbox = self.queue.inbox(call);
+        #[cfg(test)]
+        let inbox = inbox.or_else(|| self.alone.inbox(call));
+        self.chats[idx].show_inbox(inbox);
     }
 
-    /// Every event of a subagent brings them, so only news is kept.
-    fn keep_handles(&mut self, info: &SubagentInfo, event: &AgentEvent) {
-        let id = &info.parent_tool_use_id;
-        let tab = self.tab_of_call(None, id);
-        if let Some(idx) = tab.filter(|&idx| self.follows_chat(idx)) {
-            self.chats[idx].take_handles(info);
-            return;
-        }
-        if matches!(event, AgentEvent::StreamClosed) {
-            return;
-        }
-        let kept = &mut self.tap(id).info;
-        if kept.as_ref().is_none_or(|known| !is_known(known, info)) {
-            *kept = Some(info.clone());
-        }
-    }
-
-    /// Gives the chat of the subagent `id` opened what was kept for it.
-    pub(super) fn hand_over(&mut self, idx: usize, id: &str) {
-        let thread = self.tapped.threads.get_mut(id);
-        if let Some(info) = thread.and_then(|thread| thread.info.take()) {
-            self.chats[idx].take_handles(&info);
-        }
-    }
-
-    /// The chat of the subagent `id` opened was ended, and taken back since.
-    pub(super) fn resume_chat(&mut self, idx: usize, id: &str) {
-        self.hand_over(idx, id);
+    /// The chat of the subagent `call` opened was ended, and taken back since.
+    pub(super) fn resume_chat(&mut self, idx: usize, call: &str) {
+        self.show_inbox(idx, call);
         self.show_logins(|_, chat| chat == idx);
-    }
-
-    /// The subagent `id` opened said its last word.
-    pub(super) fn forget_subagent(&mut self, id: &str) {
-        self.tapped.threads.remove(id);
-    }
-
-    /// The final result of a moved call, for the plugin state in it.
-    fn keep_result(&mut self, subagent: Option<&SubagentInfo>, id: &str, output: &Arc<ToolOutput>) {
-        if output.state().is_none() {
-            return;
-        }
-        let thread = subagent.map_or(MAIN_TASK_ID, |info| info.parent_tool_use_id.as_str());
-        let child = self.child_of(thread);
-        let ended = self
-            .call_in(child.as_ref(), id)
-            .filter(|state| state.call.ended_at.is_some())
-            .map(|state| state.call.clone());
-        let Some(call) = ended else {
-            let key = (thread.to_owned(), id.to_owned());
-            self.tapped.results.insert(key, Arc::clone(output));
-            return;
-        };
-        if let Some(tab) = self.tab_of_call(child.as_ref(), id) {
-            let facts = CallFacts {
-                stored: Some(output),
-                ..CallFacts::default()
-            };
-            self.chats[tab].moved_call_ended(&call, facts);
-        }
-    }
-
-    /// See [`Self::keep_result`].
-    pub(super) fn take_result(&mut self, thread: &str, call: &str) -> Option<Arc<ToolOutput>> {
-        let key = (thread.to_owned(), call.to_owned());
-        self.tapped.results.remove(&key)
-    }
-
-    /// Lets go of the results of the session's calls that are over, but for those `waits`
-    /// names. A call a rewind cut goes on until its work ends, and nothing tells of that
-    /// end, so nobody else would take what it left.
-    pub(super) fn drop_results(&mut self, waits: impl Fn(&str) -> bool) {
-        let results = &mut self.tapped.results;
-        results.retain(|(thread, call), _| thread != MAIN_TASK_ID || waits(call));
     }
 
     /// What Lua drew goes to the chat that asked under `run` alone. Another one

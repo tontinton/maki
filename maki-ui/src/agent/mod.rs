@@ -440,7 +440,8 @@ mod tests {
     use maki_agent::permissions::{LOGIN_RETRY, PermissionAnswer, PermissionCheck, TaggedAnswer};
     use maki_agent::{
         AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, BufferSnapshot, CompactTrigger,
-        HostPrompt, InputSource, ModelSlot, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
+        HostPrompt, InputSource, ModelSlot, SessionControl, SubagentInfo, ToolOutputLines,
+        TurnCompleteEvent,
     };
     use maki_config::project::{self, TrustMode};
     use maki_config::{
@@ -477,6 +478,7 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
+    use tokio::time::timeout;
 
     use self::harness::{Step, World, answer, call};
     use super::shared_queue::{QueueItem, QueuedInput, mint_key};
@@ -632,6 +634,7 @@ maki.api.register_tool({
     const RUN_ID_NOT_BUMPED_ONCE: &str = "each attach must bump run_id exactly once";
     const FIRST_SENDER_CLOSED: &str = "a sender from before two attaches must still deliver";
     const NOT_DELIVERED: &str = "the probe or the restored item never reached the tab channel";
+    const NEVER_REACHED_IT: &str = "what the user typed never reached the subagent";
     const RESTORED_NOT_ONCE: &str = "the restored item must run in the new session exactly once";
     const MIRROR_NOT_WIRED: &str = "attach wires the live mirror into the app";
     const SEED_SNAPSHOT_SEEN: &str =
@@ -2722,6 +2725,45 @@ maki.api.register_tool({
         take(&mut app, &handles, said, Order::InTurn);
         assert!(app.told().is_forgotten(&call, None));
         assert!(app.tracked().is_empty());
+    }
+
+    /// The host has the inbox of a session a plugin opened beside the chat like that of
+    /// any subagent. The tab hears of it from the host's stream alone, takes a message for
+    /// it to the host, and shows what waits there.
+    #[test]
+    fn a_message_for_a_plugins_own_session_goes_through_its_host() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        load_blank(&mut app, &mut handles);
+        let control = Arc::new(SessionControl::default());
+        let info = SubagentInfo {
+            control: Arc::clone(&control),
+            ..subagent_info(HELPER_CALL, RESEARCH_NAME)
+        };
+        let envelope = Envelope {
+            event: text(HELPER_ANSWER),
+            subagent: Some(info),
+            run_id: app.run_id,
+        };
+        handles.stream.sender().send(envelope).unwrap();
+        let opened = |event: &SessionEvent| matches!(event, SessionEvent::Subagent { .. });
+        let said = said_until(&mut handles, |update| is_told(update, opened));
+        let from_host = Said {
+            tapped: Vec::new(),
+            ..said
+        };
+        take(&mut app, &handles, from_host, Order::InTurn);
+
+        app.focus_task(HELPER_CALL).unwrap();
+        type_line(&mut app, SECOND_PROMPT);
+
+        // A timeout needs the runtime as it is made.
+        let arrived = async { timeout(LONG_TIMEOUT, control.wait_nonempty()).await };
+        runtime().block_on(arrived).expect(NEVER_REACHED_IT);
+        assert_eq!(control.texts(), [SECOND_PROMPT]);
+        let shown = app.chats[1].control.as_ref().unwrap();
+        assert!(Arc::ptr_eq(shown, &control));
     }
 
     /// Every round of the tab's session has one row in its ledger: its runs', its

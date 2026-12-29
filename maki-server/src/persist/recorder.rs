@@ -23,7 +23,7 @@ use std::time::Duration;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::{StoredSession, tool_use_ids};
 use maki_agent::{
-    AgentEvent, RunTotals, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
+    AgentEvent, RunTotals, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo, ToolOutput,
     owe_cut_answers,
 };
 use maki_protocol::{
@@ -422,6 +422,9 @@ struct Record {
     outlived: Vec<String>,
     /// Why the subagents of this process failed, by the call that opened them.
     failures: HashMap<String, String>,
+    /// See [`Recorder::late_result`]. By the call that opened the subagent whose call it
+    /// was, `None` for one of the session itself, and the call. Each goes with its call.
+    late: HashMap<(Option<String>, String), Arc<ToolOutput>>,
     /// The host's queue at the last checkpoint.
     queued: Vec<Waiting>,
     /// The items a run took off the queue, until the transcript has them.
@@ -572,6 +575,7 @@ impl Recorder {
             cut: HashSet::new(),
             outlived: Vec::new(),
             failures: HashMap::new(),
+            late: HashMap::new(),
             queued: Vec::new(),
             handed: Vec::new(),
             left: Vec::new(),
@@ -710,6 +714,21 @@ impl Recorder {
     /// fold remembers it from here on, see [`Self::record`].
     pub fn forget(&self, call: &str) -> bool {
         self.with(|record| record.forget(call)).unwrap_or_default()
+    }
+
+    /// What `call` of the session, or of the subagent the call `under` opened, ended with
+    /// after it moved to the background, if its plugin draws from a state in there. No
+    /// event carries that, and the file has only the receipt. For a tab alone.
+    pub fn late_result(&self, under: Option<&str>, call: &str) -> Option<Arc<ToolOutput>> {
+        let key = (under.map(str::to_owned), call.to_owned());
+        self.with(|record| record.late.get(&key).cloned()).flatten()
+    }
+
+    /// Why the subagent `call` opened failed, for whoever has its transcript. The word of
+    /// the fold can go on with the partial answer.
+    pub fn failure(&self, call: &str) -> Option<String> {
+        self.with(|record| record.failures.get(call).cloned())
+            .flatten()
     }
 
     /// Takes in one event of the agent, ahead of the fold hearing of it, so
@@ -969,6 +988,20 @@ impl Record {
                 self.edit()
                     .insert_tool_output(done.id.clone(), Arc::clone(&done.output));
             }
+            AgentEvent::MovedCallEnded {
+                id,
+                done: Some(done),
+                ..
+            } if self.keep == Keep::Tab
+                && done.output.state().is_some()
+                && !from_gone
+                && !self.cut.contains(id) =>
+            {
+                let under = subagent.map(|info| info.parent_tool_use_id.clone());
+                // Only the first end of a call is told.
+                let late = self.late.entry((under, id.clone()));
+                late.or_insert_with(|| Arc::clone(&done.output));
+            }
             AgentEvent::SubagentHistory {
                 tool_use_id,
                 messages,
@@ -1107,6 +1140,9 @@ impl Record {
             self.outlived.clear();
         }
         self.cut_what_ran_under(told);
+        let is_cut = |id: &String| self.cut.contains(id);
+        self.late
+            .retain(|(under, call), _| !is_cut(call) && !under.as_ref().is_some_and(is_cut));
 
         let named = |message: &Message, id: &str| message.message_id.as_deref() == Some(id);
         let messages = Arc::clone(self.session.shared_messages());
@@ -1189,6 +1225,8 @@ impl Record {
     /// Its transcript, its calls' outputs and its entry go. The call that opened
     /// it stays in the chat.
     fn forget(&mut self, call: &str) -> bool {
+        self.late
+            .retain(|(under, id), _| under.as_deref().unwrap_or(id) != call);
         let mut subagents = self.session.subagents().iter();
         let is_known = subagents.any(|kept| kept.tool_use_id == call)
             || self.session.subagent_messages().contains_key(call);
@@ -1700,6 +1738,7 @@ mod tests {
     const NOT_FORGOTTEN: &str = "what a forgotten task still says must not be stored";
     const TOLD_ONCE: &str = "a disk that keeps failing is told once";
     const OWED: &str = "a receipt whose answer is on its way is still owed";
+    const HELD_LATE: &str = "a result nobody asks for any more must go";
     const CUT_CAME_BACK: &str = "what a cut call still says must not come back";
     const NOT_A_REWIND: &str = "the archive of a rewind must say so";
     const LOST_TOO_MUCH: &str = "a crash must lose no more than the gap between two writes";
@@ -2184,6 +2223,17 @@ mod tests {
                 false,
             )
         }))
+    }
+
+    fn moved_call_ended(id: &str) -> AgentEvent {
+        let AgentEvent::ToolDone(done) = tool_done(id) else {
+            unreachable!("`tool_done` is one");
+        };
+        AgentEvent::MovedCallEnded {
+            id: id.into(),
+            end: TaskEnd::Finished,
+            done: Some(done),
+        }
     }
 
     fn done() -> AgentEvent {
@@ -2674,6 +2724,57 @@ mod tests {
         assert!(stored.tool_outputs().is_empty());
         assert!(stored.subagents().is_empty());
         assert!(stored.subagent_messages().is_empty());
+    }
+
+    /// The file has the receipt of a moved call. What it ended with is for the tab of this
+    /// process, which draws from the state in there, and nobody asks another host for it.
+    #[test_case(Keep::Tab, None ; "of_the_session")]
+    #[test_case(Keep::Tab, Some(OTHER_TASK) ; "of_a_subagent")]
+    #[test_case(Keep::Headless, None ; "without_a_tab")]
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_has_what_a_moved_call_ended_with(keep: Keep, under: Option<&str>) {
+        let mut rig = rig(keep);
+        rig.prompt(PROMPT);
+        let task = under.map(|under| subagent(under, None, Some(HELPER)));
+        rig.tell(moved_call(CALL), task.as_ref());
+        assert!(rig.recorder.late_result(under, CALL).is_none());
+
+        rig.tell(moved_call_ended(CALL), task.as_ref());
+
+        let late = rig.recorder.late_result(under, CALL);
+        assert_eq!(late.is_some(), keep == Keep::Tab);
+        assert!(late.is_none_or(|late| late.state() == output().state()));
+        let elsewhere = under.xor(Some(OTHER_TASK));
+        assert!(rig.recorder.late_result(elsewhere, CALL).is_none());
+        let stored = rig.recorder.session().unwrap();
+        assert!(stored.tool_outputs()[CALL].state().is_none());
+    }
+
+    /// The work of a call a rewind cut goes on until it ends, and no tab asks for what it
+    /// left.
+    #[test_case(|rig, end| { rig.rewind(Some(PROMPT)); rig.say(end) } ; "cut_before_its_end")]
+    #[test_case(|rig, end| { rig.say(end); rig.rewind(Some(PROMPT)) } ; "cut_after_its_end")]
+    #[test_case(|rig, end| { rig.say(end); rig.recorder.forget(CALL); } ; "forgotten")]
+    #[test_case(|rig, end| { rig.say(end); rig.recorder.close() } ; "the_session_ended")]
+    #[tokio::test(start_paused = true)]
+    async fn a_late_result_goes_with_its_call(lose: fn(&mut Rig, AgentEvent)) {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        rig.push(calling(CALL));
+        rig.say(moved_call(CALL));
+        rig.push(result_of(CALL));
+        let end = moved_call_ended(CALL);
+        let AgentEvent::MovedCallEnded {
+            done: Some(done), ..
+        } = &end
+        else {
+            unreachable!("it left a result");
+        };
+        let left = Arc::downgrade(&done.output);
+
+        lose(&mut rig, end);
+
+        assert!(left.upgrade().is_none(), "{HELD_LATE}");
     }
 
     /// A rewind on its way holds the summary back, and a task can end until it is

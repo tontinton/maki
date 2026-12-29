@@ -1,8 +1,9 @@
 //! A session as its tab reaches it, whichever process runs it.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use maki_agent::InputId;
+use maki_agent::{InputId, SessionControl};
 use maki_protocol::{ApiError, Command, CommandAck, CommandKey, ResumePoint, Subscription};
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::Asked;
@@ -38,6 +39,11 @@ pub(crate) trait SessionPort: Send + Sync {
 
     /// See [`LocalSession::ask_for`].
     fn ask_for(&self, _asked: Asked) {}
+
+    /// See [`LocalSession::inbox`].
+    fn inbox(&self, _call: &str) -> Option<Arc<SessionControl>> {
+        None
+    }
 
     /// The tab goes and posts no prompt any more. Returns the newest run of the session,
     /// if the tab and its host number them alike.
@@ -84,6 +90,10 @@ impl SessionPort for LocalSession {
 
     fn ask_for(&self, asked: Asked) {
         self.ask_for(asked);
+    }
+
+    fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
+        self.inbox(call)
     }
 
     fn leave(&self) -> Option<InputId> {

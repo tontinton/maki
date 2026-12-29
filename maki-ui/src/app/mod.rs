@@ -103,7 +103,6 @@ use tokio::sync::oneshot;
 pub(crate) use crate::agent::QueuedMessage;
 #[cfg(test)]
 use agent_events::TabProjection;
-use agent_events::Tapped;
 pub(crate) use elsewhere::Client;
 use elsewhere::Elsewhere;
 pub(crate) use elsewhere::NOT_HERE_MSG;
@@ -675,8 +674,6 @@ pub struct App {
     /// The first run of the session on screen. A session swap keeps the
     /// stream, on which the one before may go on speaking.
     pub(crate) runs_from: u64,
-    /// What the agent's own events say ahead of the host's stream.
-    tapped: Tapped,
 
     pub(crate) storage: StateDir,
     /// The folder trust state this run was started with. Frozen at startup on
@@ -845,7 +842,6 @@ impl App {
             alone: alone::Alone::default(),
             #[cfg(test)]
             projection: agent_events::projection(),
-            tapped: Tapped::default(),
             runs_from: 0,
             storage,
             trust: TrustState::Inert,

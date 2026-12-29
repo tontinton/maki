@@ -30,7 +30,6 @@ pub(crate) use maki_server::persist::session_has_content;
 
 #[cfg(test)]
 use super::agent_events;
-use super::agent_events::Tapped;
 use super::session_events::own_cost;
 use super::session_state::{SessionState, stored_to_rules};
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
@@ -536,7 +535,6 @@ impl App {
             self.projection = agent_events::projection();
         }
         self.root_cut = false;
-        self.tapped = Tapped::default();
     }
 
     /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab
