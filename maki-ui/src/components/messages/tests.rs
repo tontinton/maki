@@ -410,36 +410,15 @@ fn a_wrapped_link_is_clickable_on_every_row() {
 }
 
 #[test]
-fn clicking_a_link_opens_its_url() {
+fn a_plain_click_on_a_link_keeps_the_transcript_actions() {
     let mut panel = link_panel("see [the docs](https://docs.example.com) now");
     render(&mut panel, 80, 10);
     let hit = panel.link_hitmap()[0].clone();
     let area = ratatui::layout::Rect::new(0, 0, 80, 10);
+    // Opening a link is the app's Ctrl/Cmd-click; the panel's own click
+    // path must not open anything.
     let outcome = panel.handle_click(hit.y, hit.x, area);
-    assert_eq!(
-        outcome,
-        ClickOutcome::OpenUrl("https://docs.example.com".to_owned())
-    );
-    // A click off the link keeps the old behavior.
-    let outcome = panel.handle_click(hit.y, 0, area);
     assert_eq!(outcome, ClickOutcome::None);
-}
-
-#[test]
-fn hyperlinks_disabled_suppresses_click_to_open() {
-    let config = UiConfig {
-        hyperlinks: false,
-        ..UiConfig::default()
-    };
-    let mut panel = MessagesPanel::new(config, EventHandle::disconnected_for_test());
-    panel.push(DisplayMessage::new(
-        DisplayRole::Assistant,
-        "see [the docs](https://docs.example.com) now".to_owned(),
-    ));
-    render(&mut panel, 80, 10);
-    let hit = panel.link_hitmap()[0].clone();
-    let area = ratatui::layout::Rect::new(0, 0, 80, 10);
-    assert_eq!(panel.handle_click(hit.y, hit.x, area), ClickOutcome::None);
 }
 
 fn rebuild(panel: &mut MessagesPanel) {

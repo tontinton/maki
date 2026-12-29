@@ -7,7 +7,7 @@ use crate::selection::{
     self, ContentRegion, DocPos, EdgeScroll, RowPos, ScreenSelection, Selection, SelectionState,
     SelectionZone,
 };
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
 use crate::components::Action;
@@ -95,7 +95,7 @@ impl App {
                         let zone = sel.zone;
                         self.selection_state = None;
                         if zone == SelectionZone::Messages {
-                            self.click_messages(event.row, event.column);
+                            self.click_messages(event.row, event.column, event.modifiers);
                         }
                     }
                 }
@@ -137,9 +137,22 @@ impl App {
 
     /// A moved row whose task tab was deleted, or never restored, has no task
     /// to open, so it takes the click any row would.
-    fn click_messages(&mut self, row: u16, col: u16) {
+    fn click_messages(&mut self, row: u16, col: u16, modifiers: KeyModifiers) {
         let area = self.msg_area();
         let chat = self.active_chat;
+        // Ctrl/Cmd-click on a link opens it, the way terminals and editors do
+        // it; a plain click keeps the transcript's own click actions.
+        if self.ui_config.hyperlinks
+            && modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+            && let Some(url) = self.chats[chat]
+                .link_hitmap()
+                .iter()
+                .find(|l| l.contains(row, col))
+                .map(|l| l.url.clone())
+        {
+            self.handle_click_outcome(ClickOutcome::OpenUrl(url));
+            return;
+        }
         let outcome = self.chats[chat].handle_click(row, col, area);
         let outcome = match outcome {
             ClickOutcome::OpenTask(id) if self.chat_of_task(&id).is_err() => {

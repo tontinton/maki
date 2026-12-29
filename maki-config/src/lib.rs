@@ -1389,7 +1389,7 @@ pub struct UiConfig {
 
     #[config(
         default = true,
-        desc = "Make links in the transcript clickable OSC 8 terminal hyperlinks and open them on click; terminals without hyperlink support ignore the escapes"
+        desc = "Make links in the transcript clickable OSC 8 terminal hyperlinks and open them on Ctrl/Cmd-click; terminals without hyperlink support ignore the escapes"
     )]
     pub hyperlinks: bool,
 

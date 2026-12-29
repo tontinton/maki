@@ -100,7 +100,6 @@ pub struct MessagesPanel {
     hl_worker: RenderWorker,
     image_picker: Option<Picker>,
     inline_images: bool,
-    hyperlinks: bool,
     /// Screen rects of the links painted in the last frame, for the OSC 8
     /// mark pass and click hit-testing.
     link_hitmap: Vec<ScreenLink>,
@@ -174,7 +173,6 @@ impl MessagesPanel {
             hl_worker: RenderWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
             inline_images: ui_config.inline_images,
-            hyperlinks: ui_config.hyperlinks,
             link_hitmap: Vec::new(),
             image_generation: terminal_image::generation(),
             theme_generation: theme::generation(),
@@ -831,15 +829,6 @@ impl MessagesPanel {
 
     /// {col} is the screen column, for the right-aligned move hint.
     pub fn handle_click(&mut self, row: u16, col: u16, area: Rect) -> ClickOutcome {
-        if self.hyperlinks
-            && let Some(url) = self
-                .link_hitmap
-                .iter()
-                .find(|l| l.contains(row, col))
-                .map(|l| l.url.clone())
-        {
-            return ClickOutcome::OpenUrl(url);
-        }
         self.tool_target_at(row, col, area)
             .unwrap_or_else(|| self.toggle_click(row, area))
     }
