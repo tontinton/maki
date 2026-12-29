@@ -9,7 +9,6 @@ testing = []
 
 [dependencies]
 maki-agent = { workspace = true }
-maki-config = { workspace = true }
 maki-otel = { workspace = true }
 maki-protocol = { workspace = true }
 maki-providers = { workspace = true }

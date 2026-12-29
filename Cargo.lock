@@ -3901,7 +3901,6 @@ dependencies = [
  "insta",
  "jiff 1.1.0",
  "maki-agent",
- "maki-config",
  "maki-otel",
  "maki-protocol",
  "maki-providers",
