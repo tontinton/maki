@@ -58,7 +58,7 @@ use maki_config::{
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, buf_id, hint_writer_pair, keymap_reader_from,
-    probed_event_handle, runtime, set_mode,
+    move_probed_event_handle, probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
@@ -13657,6 +13657,23 @@ fn background_key_asks_the_main_chats_running_calls_from_any_tab() {
         app.status_bar.flash_text(),
         Some(tasks::NOTHING_TO_MOVE_MSG),
         "a host that went away moved nothing"
+    );
+}
+
+/// One plugin host serves every tab, and another tab can run a call of the
+/// same id.
+#[test]
+fn background_key_names_its_own_session() {
+    let mut app = streaming_app();
+    let (handle, mut probe) = move_probed_event_handle();
+    app.lua_event_handle = handle;
+    app.update(agent_msg(tool_start(TASK_ID, SLOW_TOOL)));
+
+    press_background(&mut app);
+
+    assert_eq!(
+        probe.try_recv(),
+        Some((Some(app.state.session.id), TASK_ID.to_owned()))
     );
 }
 

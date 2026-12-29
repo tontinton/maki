@@ -28,6 +28,10 @@ const SUBAGENT_TASK_ID: &str = "toolu_subagent";
 const MOVABLE: &str = "movable";
 const PLAIN: &str = "plain";
 const RACING: &str = "racing";
+const SELF_MOVING: &str = "self_moving";
+const REPORTING: &str = "reporting";
+/// What `reporting` ends with when its part reached the chat.
+const PART_REPORTED: &str = "true";
 const OUTER: &str = "outer";
 const NESTING: &str = "nesting";
 const CHILD: &str = "child";
@@ -174,6 +178,19 @@ tool("racing", function(_, ctx)
   park("racing")
   finished = true
   return "finished first"
+end)
+
+-- Asks for its own move once released, so another call can start before.
+tool("self_moving", function(_, ctx)
+  ctx:on_background(function() return "self moved" end)
+  park("self_moving")
+  return tostring(ctx:background())
+end)
+
+tool("reporting", function(_, ctx)
+  ctx:on_background(function() return "reporting moved" end)
+  park("reporting")
+  return tostring(ctx:report_part({ tool = "child", output = "part done" }))
 end)
 
 tool("inner", function(input, ctx)
@@ -376,6 +393,102 @@ fn a_host_moves_and_stops_only_what_its_chat_runs() {
     assert_eq!(handle.stop_task(chat.id, CALL_ID).as_deref(), Some(PLUGIN));
     assert_eq!(handle.stop_task(chat.id, CALL_ID), None);
     host.task_done();
+}
+
+/// Two chats run a call of the same id at once, and each move reaches the call
+/// of the chat it names, whichever started last.
+#[test_case(true ; "the_first")]
+#[test_case(false ; "the_last")]
+fn a_move_reaches_its_own_chat_while_both_run(first: bool) {
+    let mut host = Host::new();
+    let chats = [Chat::live(), Chat::live()];
+    let [mut target, mut other] = chats.each_ref().map(|chat| {
+        let mut running = Running::start(&host, chat.id, MOVABLE, movable_input());
+        running.wait_movable();
+        (chat, running)
+    });
+    if !first {
+        (target, other) = (other, target);
+    }
+
+    let asked = host
+        .host
+        .event_handle()
+        .request_background_in(target.0.id, CALL_ID.to_owned());
+    assert_eq!(wait_reply(asked, WAIT), Some(MoveOutcome::Moved));
+
+    assert!(target.1.result().backgrounded);
+    assert_eq!(target.0.mailbox.unsettled(), [CALL_ID]);
+    assert!(other.0.mailbox.unsettled().is_empty());
+    host.release(MOVABLE);
+    assert!(!other.1.result().backgrounded);
+    host.task_done();
+}
+
+/// The end of a call takes only its own entry, or the call of the same id in
+/// the other chat could no longer move.
+#[test_case(true ; "that_started_before")]
+#[test_case(false ; "that_started_after")]
+fn a_call_can_move_after_its_namesake_ended(namesake_first: bool) {
+    let mut host = Host::new();
+    let (chat, other) = (Chat::live(), Chat::live());
+    let start_namesake = || {
+        let mut running = Running::start(&host, other.id, PLAIN, json!({}));
+        running.wait_live_buf();
+        running
+    };
+    let early = namesake_first.then(start_namesake);
+    let mut running = Running::start(&host, chat.id, MOVABLE, movable_input());
+    running.wait_movable();
+    let namesake = early.unwrap_or_else(start_namesake);
+
+    host.release(PLAIN);
+    assert!(!namesake.result().backgrounded);
+
+    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert!(running.result().backgrounded);
+    host.release(MOVABLE);
+    host.task_done();
+}
+
+#[test]
+fn a_call_that_moves_itself_leaves_its_namesake_alone() {
+    let mut host = Host::new();
+    let (chat, other) = (Chat::live(), Chat::live());
+    let mut moving = Running::start(&host, chat.id, SELF_MOVING, json!({}));
+    moving.wait_movable();
+    let mut namesake = Running::start(&host, other.id, MOVABLE, movable_input());
+    namesake.wait_movable();
+
+    host.release(SELF_MOVING);
+
+    assert!(moving.result().backgrounded);
+    host.task_done();
+    host.release(MOVABLE);
+    assert!(!namesake.result().backgrounded);
+}
+
+/// A final reply closes a moved call to parts, and the reply of a call that
+/// never moved must not do that to its namesake.
+#[test]
+fn a_moved_call_still_reports_parts_after_its_namesake_ended() {
+    let mut host = Host::new();
+    let (chat, other) = (Chat::live(), Chat::live());
+    let mut moving = Running::start(&host, chat.id, REPORTING, json!({}));
+    moving.wait_movable();
+    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert!(moving.result().backgrounded);
+
+    let mut namesake = Running::start(&host, other.id, PLAIN, json!({}));
+    namesake.wait_live_buf();
+    host.release(PLAIN);
+    assert!(!namesake.result().backgrounded);
+
+    host.release(REPORTING);
+    assert_eq!(
+        done_text(&host.task_done()),
+        (PART_REPORTED.to_owned(), false)
+    );
 }
 
 /// A moved call is settled by its id alone, so the end of one would settle and

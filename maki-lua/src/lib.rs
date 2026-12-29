@@ -101,7 +101,7 @@ pub mod test_support {
     use crate::loader::bundled_plugin;
     pub use crate::plugin_permissions::PERMISSION_DENIED;
     pub use crate::runtime::layer_skipped_message;
-    use crate::runtime::{LoadChunk, LoadContext, Request};
+    use crate::runtime::{LoadChunk, LoadContext, MoveRequest, Request};
     use crate::{
         CallReply, EventHandle, KeybindTicket, KeymapReader, PluginError, PluginHost,
         PluginPermissions, SessionEndReason,
@@ -330,6 +330,24 @@ pub mod test_support {
             EventHandle::probed_for_test(tx),
             RequestProbe(Mutex::new(rx)),
         )
+    }
+
+    /// Observes which calls an [`EventHandle`] asks to move.
+    pub struct MoveProbe(UnboundedReceiver<MoveRequest>);
+
+    impl MoveProbe {
+        /// Next request as `(chat, call id)`.
+        pub fn try_recv(&mut self) -> Option<(Option<MakiId>, String)> {
+            let request = self.0.try_recv().ok()?;
+            Some((request.chat, request.tool_use_id))
+        }
+    }
+
+    pub fn move_probed_event_handle() -> (EventHandle, MoveProbe) {
+        let (moves, rx) = unbounded_channel();
+        let mut handle = EventHandle::disconnected_for_test();
+        handle.moves = moves;
+        (handle, MoveProbe(rx))
     }
 
     /// [`probed_event_handle`] for a host with a plugin layering the plan

@@ -1045,7 +1045,9 @@ impl TaskCell {
 
 pub(crate) type TaskHandle = Arc<Mutex<TaskCell>>;
 
-type LiveTasks = Rc<RefCell<HashMap<String, Rc<LiveTask>>>>;
+/// Oldest first, and a list because one runtime serves every chat: two of them
+/// can run a call of the same id at once.
+type LiveTasks = Rc<RefCell<Vec<Rc<LiveTask>>>>;
 type WarmTools = Rc<RefCell<VecDeque<WarmTool>>>;
 
 /// What put a call in the background, worded into its receipt.
@@ -1109,12 +1111,13 @@ impl CallAnswer {
     /// The final reply goes to the dispatcher, or once the call moved, to
     /// the tail dispatch runs it through before it reaches the chat. A tail
     /// that went away took the call's [`MovedEnd`] with it, which abandoned
-    /// the call.
-    fn finish(&self, lua: &Lua, id: Option<&str>, reply: ToolCallReply) {
+    /// the call. {moved_id} is `None` for a call that never moved, because a
+    /// background task of its id is then a call of another chat.
+    fn finish(&self, lua: &Lua, moved_id: Option<&str>, reply: ToolCallReply) {
         drop(self.slot.take());
         if let Some(tx) = self.reply.take()
             && tx.send(reply).is_ok()
-            && let Some(id) = id
+            && let Some(id) = moved_id
         {
             BackgroundTasks::of(lua).final_ready(id);
         }
@@ -1396,9 +1399,9 @@ impl LiveTask {
 
 /// A press of `Ctrl+B` on a call, or the call's own `ctx:background()`.
 pub(crate) struct MoveRequest {
-    /// Whose call it has to be, `None` for whichever runs under the id.
-    chat: Option<MakiId>,
-    tool_use_id: String,
+    /// Whose call it has to be, `None` for the newest that runs under the id.
+    pub(crate) chat: Option<MakiId>,
+    pub(crate) tool_use_id: String,
     trigger: MoveTrigger,
     reply: oneshot::Sender<MoveOutcome>,
 }
@@ -1457,8 +1460,9 @@ async fn serve_move(lua: Lua, live_tasks: LiveTasks, plugins: PluginMap, request
     } = request;
     let task = live_tasks
         .borrow()
-        .get(&tool_use_id)
-        .filter(|task| chat.is_none() || task.chat == chat)
+        .iter()
+        .rev()
+        .find(|task| task.id == tool_use_id && (chat.is_none() || task.chat == chat))
         .map(Rc::clone);
     let outcome = match (task, trigger) {
         (None, MoveTrigger::User) => MoveOutcome::NoHook,
@@ -1470,11 +1474,14 @@ async fn serve_move(lua: Lua, live_tasks: LiveTasks, plugins: PluginMap, request
 
 /// `ctx:background()`, waiting on the call's own task while
 /// [`serve_moves`] runs the hook.
-pub(crate) async fn move_self(lua: &Lua, tool_use_id: &str) -> MoveOutcome {
+pub(crate) async fn move_self(lua: &Lua, chat: Option<MakiId>, tool_use_id: String) -> MoveOutcome {
+    if chat.is_none() {
+        return not_movable(NO_LIVE_CHAT_MSG);
+    }
     let Some(tx) = lua.app_data_ref::<Moves>().map(|own| own.0.clone()) else {
         return not_movable(NOT_LIVE_CALL_MSG);
     };
-    let (request, rx) = MoveRequest::new(None, tool_use_id.to_owned(), MoveTrigger::Model);
+    let (request, rx) = MoveRequest::new(chat, tool_use_id, MoveTrigger::Model);
     if tx.send(request).is_err() {
         return not_movable(NOT_LIVE_CALL_MSG);
     }
@@ -4075,7 +4082,7 @@ impl LuaRuntime {
             });
         }
 
-        let live_tasks: LiveTasks = Rc::new(RefCell::new(HashMap::new()));
+        let live_tasks: LiveTasks = Rc::default();
         Ok(Self {
             _watchdog: watchdog,
             lua,
@@ -4858,7 +4865,9 @@ impl LuaRuntime {
         let handle = self
             .live_tasks
             .borrow()
-            .get(&tool_use_id)
+            .iter()
+            .rev()
+            .find(|task| task.id == tool_use_id)
             .map(|task| Arc::clone(&task.handle))
             .or_else(|| {
                 self.warm_tools
@@ -5843,7 +5852,7 @@ async fn run_tool_call(
     let handle = Arc::clone(scope.handle());
 
     let async_thread = handler.call_async::<LuaValue>((input_lua, ctx_ud));
-    let task = live_id.clone().map(|id| {
+    let task = live_id.map(|id| {
         Rc::new(LiveTask {
             id,
             handle: Arc::clone(&handle),
@@ -5859,9 +5868,7 @@ async fn run_tool_call(
         })
     });
     if let Some(task) = &task {
-        live_tasks
-            .borrow_mut()
-            .insert(task.id.clone(), Rc::clone(task));
+        live_tasks.borrow_mut().push(Rc::clone(task));
     }
 
     let call_future = scope.scope_future(async {
@@ -5928,8 +5935,10 @@ async fn run_tool_call(
         reply = call_future => reply,
         reply = expired => reply,
     };
-    if let Some(id) = &live_id {
-        live_tasks.borrow_mut().remove(id);
+    if let Some(task) = &task {
+        live_tasks
+            .borrow_mut()
+            .retain(|live| !Rc::ptr_eq(live, task));
         // Best-effort cache: any tool with a root buf can serve clicks.
         // Warming a tool the UI never watches is harmless because its
         // clicks arrive as restore requests, which evict the entry.
@@ -5941,7 +5950,7 @@ async fn run_tool_call(
             cell.root_buf = Some(root);
             let mut warm = warm_tools.borrow_mut();
             warm.push_back(WarmTool {
-                id: id.clone(),
+                id: task.id.clone(),
                 handle: Arc::new(Mutex::new(cell)),
                 _claim: scope.bufs_claim(),
             });
@@ -6234,7 +6243,7 @@ pub fn spawn(
                             let cancel = ctx.cancel.clone();
                             let call = ctx.agent().and_then(|agent| agent.call.clone());
                             spawn_local(async move {
-                                let _hold = nested.then(|| DrainHold::under(&g, call));
+                                let _hold = nested.then(|| DrainHold::under(&g, call.clone()));
                                 let slot = if nested {
                                     None
                                 } else {
@@ -6266,7 +6275,8 @@ pub fn spawn(
                                     ),
                                 )
                                 .await;
-                                answer.finish(&lua, live_id.as_deref(), res);
+                                let moved = call.is_some_and(|call| call.home().is_some());
+                                answer.finish(&lua, live_id.as_deref().filter(|_| moved), res);
                             });
                         }
                         Request::TakePackOps { reply } => {

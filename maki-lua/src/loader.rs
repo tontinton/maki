@@ -1100,7 +1100,7 @@ pub struct EventHandle {
     pub(crate) tx: UnboundedSender<Request>,
     /// User-initiated requests bypass queued bulk work (session restores).
     prio_tx: UnboundedSender<Request>,
-    moves: UnboundedSender<MoveRequest>,
+    pub(crate) moves: UnboundedSender<MoveRequest>,
     /// Published by the Lua thread and read without touching it: whether
     /// asking a chain can change the answer at all.
     layered: Arc<LayeredTools>,
@@ -1311,8 +1311,9 @@ impl EventHandle {
         });
     }
 
-    /// Asks the call to move to the background. The answer arrives once its
-    /// `ctx:on_background` hook ran.
+    /// Asks the newest call of the id to move to the background, for a host
+    /// that runs one chat. The answer arrives once its `ctx:on_background` hook
+    /// ran.
     pub fn request_background(&self, tool_use_id: String) -> oneshot::Receiver<MoveOutcome> {
         self.request_move(None, tool_use_id)
     }
