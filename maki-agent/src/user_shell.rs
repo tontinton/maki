@@ -13,7 +13,7 @@ use maki_config::ShellPreference;
 use maki_providers::{shell_command, strip_provider_keys};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{ChildStderr, ChildStdout, Command};
-use tokio::sync::mpsc::{Sender, UnboundedSender, channel};
+use tokio::sync::mpsc::{Sender, channel};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -25,25 +25,6 @@ const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
 /// without end waits for it, or it would fill the memory.
 const LINES_AHEAD: usize = 16;
 const CANCELLED: &str = "cancelled";
-const TRUNCATED: &str = "[truncated]";
-
-pub enum ShellEvent {
-    Start {
-        id: String,
-        command: String,
-    },
-    Output {
-        id: String,
-        content: String,
-    },
-    Done {
-        id: String,
-        command: String,
-        output: String,
-        is_error: bool,
-        visible: bool,
-    },
-}
 
 /// How a command line went.
 pub struct Finished {
@@ -87,52 +68,12 @@ pub fn told_as(command: &str, output: &str, is_error: bool) -> String {
     format!("I ran: $ {command}\n\n{label}:\n{output}")
 }
 
-/// `visible` rides along to `Done`, which says whether the model reads the
-/// result with the next prompt. It runs in the folder of the process.
-pub fn spawn(
-    command: String,
-    id: String,
-    visible: bool,
-    tx: UnboundedSender<ShellEvent>,
-    cancel: CancelToken,
-    config: AgentConfig,
-) {
-    tokio::spawn(async move {
-        let _ = tx.send(ShellEvent::Start {
-            id: id.clone(),
-            command: command.clone(),
-        });
-
-        let report = |output: &str| {
-            let _ = tx.send(ShellEvent::Output {
-                id: id.clone(),
-                content: output.to_owned(),
-            });
-        };
-        let finished = run(&command, None, &cancel, &config, report).await;
-
-        let is_error = finished.end.is_error();
-        let _ = tx.send(ShellEvent::Done {
-            output: finished.shown(),
-            id,
-            command,
-            is_error,
-            visible,
-        });
-    });
-}
-
-impl Finished {
-    /// The one text a tab shows: what it printed, unless only its end says why
-    /// it failed.
-    fn shown(self) -> String {
-        let has_run = matches!(self.end, ShellEnd::Exited(_));
-        match self.end.message() {
-            Some(message) if !has_run || self.output.is_empty() => message,
-            _ if self.is_cut => format!("{}\n{TRUNCATED}", self.output),
-            _ => self.output,
-        }
-    }
+/// What [`told_as`] made `told` of: the output of `command`, and whether it failed.
+pub fn read_told<'a>(command: &str, told: &'a str) -> Option<(&'a str, bool)> {
+    [false, true].into_iter().find_map(|is_error| {
+        let output = told.strip_prefix(told_as(command, "", is_error).as_str())?;
+        Some((output, is_error))
+    })
 }
 
 /// Runs `command` in `cwd`, `None` for the folder of the process. `report` gets
@@ -365,12 +306,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Notify;
-    use tokio::sync::mpsc::unbounded_channel;
     use tokio::time::{advance, pause, resume, timeout};
 
     use super::*;
 
-    const ID: &str = "shell-1";
     const LIMIT: usize = 100;
     const LINE_LIMIT: usize = 3;
     /// A pipe that ends once nothing of the command is alive to hold it.
@@ -397,35 +336,40 @@ mod tests {
         finished
     }
 
-    /// What it printed, unless only its end says why it failed.
-    #[test_case("echo out", "out", false ; "output")]
-    #[test_case("true", "", false ; "nothing")]
-    #[test_case("echo out; echo err >&2; exit 3", "out\nerr", true ; "output_of_a_failure")]
-    #[test_case("exit 3", "exited with code 3", true ; "failure_without_output")]
-    #[test_case("printf 'a\nb\nc\nd\n'", "a\nb\nc\n[truncated]", false ; "too_many_lines")]
-    #[test_case("printf 'a\nb\nc\n'", "a\nb\nc", false ; "as_many_lines_as_fit")]
+    /// The two streams are read side by side.
+    #[test_case("echo out", "out", None ; "output")]
+    #[test_case("true", "", None ; "nothing")]
+    #[test_case("echo out; echo err >&2; exit 3", "err\nout", Some("exited with code 3") ; "output_of_a_failure")]
+    #[test_case("exit 3", "", Some("exited with code 3") ; "failure_without_output")]
     #[tokio::test]
-    async fn a_tab_shows_one_text(command: &str, expected: &str, fails: bool) {
-        let (tx, mut events) = unbounded_channel();
-        let cancel = CancelToken::none();
-        spawn(command.into(), ID.into(), true, tx, cancel, limits());
-        while let Some(event) = events.recv().await {
-            if let ShellEvent::Done {
-                output, is_error, ..
-            } = event
-            {
-                // The two streams are read side by side.
-                let mut lines: Vec<&str> = output.lines().collect();
-                let mut expected: Vec<&str> = expected.lines().collect();
-                if fails {
-                    lines.sort_unstable();
-                    expected.sort_unstable();
-                }
-                assert_eq!((lines, is_error), (expected, fails));
-                return;
-            }
-        }
-        panic!("the command ended without a word");
+    async fn the_end_says_what_the_output_does_not(
+        command: &str,
+        output: &str,
+        message: Option<&str>,
+    ) {
+        let finished = finished(command).await;
+        let mut lines: Vec<&str> = finished.output.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines.join("\n"), output);
+        assert_eq!(finished.end.message().as_deref(), message);
+        assert_eq!(finished.end.is_error(), message.is_some());
+    }
+
+    #[test_case("printf 'a\nb\nc\nd\n'", true ; "too_many")]
+    #[test_case("printf 'a\nb\nc\n'", false ; "as_many_as_fit")]
+    #[tokio::test]
+    async fn lines_are_cut_at_their_limit(command: &str, is_cut: bool) {
+        let finished = finished(command).await;
+        assert_eq!(finished.output, "a\nb\nc");
+        assert_eq!(finished.is_cut, is_cut);
+    }
+
+    #[test_case("ls", "a\n\nOutput:\nb", false ; "output_that_looks_like_it")]
+    #[test_case("cat <<E\n\nError:\nE", "", true ; "a_command_that_looks_like_it")]
+    fn what_the_model_read_is_taken_apart_again(command: &str, output: &str, is_error: bool) {
+        let told = told_as(command, output, is_error);
+        assert_eq!(read_told(command, &told), Some((output, is_error)));
+        assert_eq!(read_told("other", &told), None);
     }
 
     /// One line longer than the memory would take the whole process down.
@@ -476,7 +420,10 @@ mod tests {
     async fn the_time_limit_stays() {
         let finished = finished("sleep 1000").await;
         assert!(matches!(finished.end, ShellEnd::TimedOut));
-        assert_eq!(finished.shown(), "timed out after 300s");
+        assert_eq!(
+            finished.end.message().as_deref(),
+            Some("timed out after 300s")
+        );
     }
 
     enum Stop {

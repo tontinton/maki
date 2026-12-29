@@ -14,10 +14,11 @@ use maki_protocol::{
     QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subagent,
     SubagentEnd, SubagentStatus, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
-use maki_providers::{Message, TokenUsage, add_cost};
+use maki_providers::{TokenUsage, add_cost};
 
 use super::queue::Bubble;
 use super::session::cut_calls;
+use super::shell::{show_again, with_shells};
 use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
 use crate::agent::{Resync, Told};
@@ -352,6 +353,7 @@ impl App {
                 }
             }
             SessionEvent::PermissionRules(rules) => self.permissions_picker.show(&rules),
+            SessionEvent::Shell { id, update } => self.follow_shell(&id, &update),
             _ if cut => {}
             SessionEvent::Retry {
                 attempt,
@@ -879,6 +881,7 @@ impl App {
     pub(crate) fn redraw(&mut self) {
         self.draw_thread(MAIN_CHAT, None);
         self.show_untold_prompts();
+        self.show_sent_lines();
         self.chats[MAIN_CHAT].request_restores();
     }
 
@@ -1007,11 +1010,11 @@ impl App {
         let Some(thread) = thread.cloned() else {
             return;
         };
-        let messages: Vec<Message> = thread
-            .transcript
-            .into_iter()
-            .map(|committed| committed.message)
-            .collect();
+        let shells = match child {
+            None => self.view.shells.clone(),
+            Some(_) => Vec::new(),
+        };
+        let messages = with_shells(thread.transcript, &shells);
         let mut rows = history_to_display(
             &messages,
             self.state.session.tool_outputs(),
@@ -1067,6 +1070,9 @@ impl App {
         }
         if is_cut {
             self.chats[idx].cancel_in_progress();
+        }
+        for shell in &shells {
+            show_again(&mut self.chats[idx], shell);
         }
     }
 

@@ -16,7 +16,7 @@ use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
     DropReason, Image, PermissionAnswer, PermissionRule, PlanFile, PromptInput, QueueItemId,
-    RunCause, RunId, RunRecord, SessionConfig, SessionId, SubscriptionId, ToolCallId,
+    RunCause, RunId, RunRecord, SessionConfig, SessionId, ShellId, SubscriptionId, ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::{Leaving, Waiting};
@@ -143,6 +143,8 @@ pub(crate) enum Asked {
     Rewind(CommandKey),
     /// A message typed in a subagent's tab, which then never reaches it.
     SubagentSend,
+    /// The command `line` as it was typed, which then never runs, or nobody can tell.
+    Shell { id: ShellId, line: String },
     /// The tab's answer to a host ask, which then did not count.
     Answer(AskId),
     /// The folder the user went to. The process is there all the same.
@@ -757,6 +759,21 @@ impl TabQueue {
         self.ask(mint_key(), command, Asked::SubagentSend);
     }
 
+    /// Has the host run what the user typed as `line`, with `!` or `!!`.
+    pub(crate) fn run_shell(&self, id: ShellId, line: String, command: String, visible: bool) {
+        let key = CommandKey(id.0.clone());
+        let command = Command::Shell {
+            command,
+            hide_from_model: !visible,
+        };
+        self.ask(key, command, Asked::Shell { id, line });
+    }
+
+    pub(crate) fn stop_shell(&self, id: ShellId) {
+        let target = CancelTarget::Shell { id };
+        self.stop(Command::Cancel { target });
+    }
+
     /// The user's answer to the host's permission ask {ask}. A refusal
     /// means another answer won, see [`super::HostUpdate::AnswerLost`].
     pub(crate) fn answer(&self, ask: AskId, answer: AgentAnswer) {
@@ -1341,7 +1358,7 @@ impl QueueFeed {
 
 /// Keys name commands, so none is ever reused, across processes too: the
 /// host knows a prompt by the key it was queued under, after a reopen.
-pub(super) fn mint_key() -> CommandKey {
+pub(crate) fn mint_key() -> CommandKey {
     CommandKey(MakiId::generate().to_string())
 }
 

@@ -86,11 +86,13 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input while it works, and `Ctrl+T` hides it.
 
+A `!` or `!!` command runs on the host, as the user of the host, in the folder of the session. It gets the env of the host and not that of your terminal here, without the API keys of the providers. Maki asks for no permission, since you typed the command. Every terminal on the session shows it with its output. `Esc Esc` during a run stops it too. If you quit, it goes on, and it ends by itself after 5 minutes. When the session ends, as with `maki serve stop`, the command ends with it.
+
 When the host was stopped or crashed, the TUI starts it again and opens the session by itself. A run that was going is cut off. Prompts that waited are sent again and run once, but a queued `/compact` is not.
 
 ### When the link drops
 
-The run goes on in the host. The status bar, which names the host before the folder, shows how long the host has been away and the last error from ssh. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new` and `/fork` are refused until then, since the session may have moved on.
+The run goes on in the host. The status bar, which names the host before the folder, shows how long the host has been away and the last error from ssh. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new`, `/fork` and `!` commands are refused until then, since the session may have moved on. A `!` command that was on its way as the link dropped is not sent again, because a late `git push` is worse than a missing one. If the host does not show it, the chat says that it may have run.
 
 A link can also go silent while it stays open, like when ssh stalls. So Maki asks the host for a sign of life every 10 seconds. If no answer comes and nothing moves on the link for 10 seconds, Maki treats it as dropped.
 
@@ -104,7 +106,6 @@ Maki says so when you try something that does not work on a remote session yet:
 
 | Missing | Instead |
 |---------|---------|
-| `!` and `!!` commands | Ask the model, or use a shell on the host |
 | `/login`, `/trust`, `/mcp`, `/packupdate`, `/packdel` | Run Maki on the host |
 | `/cd`, `/reload` | Quit and open the other folder, or run `maki serve stop` on the host |
 | `/rename`, `/memory` | Run Maki on the host |

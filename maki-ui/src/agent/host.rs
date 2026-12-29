@@ -22,7 +22,7 @@ use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandKey, ConfigChange,
     DropReason, Failure, FailureKind, LogEpoch, MessageId, Mode, Origin, PermissionAsk,
     QueueItemId, RejectCode, ResumePoint, RunEnd, RunOutcome, RunRecord, Seq, Sequenced,
-    SessionConfig, SessionEvent, SessionTotals, SessionView, Subscription, SubscriptionId,
+    SessionConfig, SessionEvent, SessionTotals, SessionView, ShellId, Subscription, SubscriptionId,
     ToolBodyPatch, splice_lines,
 };
 use maki_providers::Role;
@@ -133,6 +133,9 @@ pub(crate) enum HostUpdate {
     /// Why the host refused a message typed for a subagent, which then
     /// never reaches it.
     SubagentRefused { reason: String },
+    /// The host refused a command line of the user, or nobody can tell whether it got
+    /// there. Then what the tab was told since says whether it ran.
+    ShellRefused { id: ShellId, note: String },
     /// The host refused the tab's answer to the ask, which another answer
     /// settled first.
     AnswerLost { id: AskId },
@@ -986,6 +989,11 @@ impl TabHost {
             Asked::SubagentSend => {
                 let reason = refusal(error);
                 Some(HostUpdate::SubagentRefused { reason })
+            }
+            Asked::Shell { id, line } => {
+                let why = if is_lost { message } else { refusal(error) };
+                let note = format!("{line}: {why}");
+                Some(HostUpdate::ShellRefused { id, note })
             }
             Asked::Move(told) => {
                 let _ = told.send(MoveOutcome::NotMovable(refusal(error)));

@@ -281,6 +281,7 @@ impl RemoteTab {
                 | HostUpdate::RewindSkipped { message }
                 | HostUpdate::RewindLost { message, .. } => Some(message),
                 HostUpdate::SubagentRefused { reason } => Some(reason),
+                HostUpdate::ShellRefused { note, .. } => Some(note),
                 _ => None,
             });
         }
@@ -656,17 +657,18 @@ mod tests {
     };
     use maki_agent::permissions::PermissionAnswer;
     use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
+    use maki_agent::user_shell::told_as;
     use maki_agent::{AgentInput, AgentMode, InputSource};
     use maki_config::{
         ModelDefaults, PluginsConfig, SessionDefaults, UiConfig, install_model_settings,
     };
     use maki_lua::{PackCommand, PluginHost};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CommandInfo, CommittedMessage,
-        ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId, Mode, ModelInfo,
-        OpenSession, Origin, PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption,
-        RejectCode, SessionConfig, SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall,
-        ToolCallId, ToolStatus,
+        Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CancelTarget, CommandInfo,
+        CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
+        Mode, ModelInfo, OpenSession, Origin, PermissionAsk, PlanFile, ProjectAnswers, Question,
+        QuestionOption, RejectCode, SessionConfig, ShellEnd, ShellId, ShellUpdate, SpanStyle,
+        StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -684,11 +686,13 @@ mod tests {
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
     use crate::app::elsewhere::{NO_TASK_MSG, PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, policy};
-    use crate::app::tests::{enter_runtime, open_pack_review};
+    use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes};
     use crate::app::{Msg, NOT_HERE_MSG};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
-    use crate::components::{Action, ActionDiscriminants, Reach, Status, buffer_text, key};
+    use crate::components::{
+        Action, ActionDiscriminants, DisplayRole, Reach, Status, buffer_text, key,
+    };
     use crate::storage_writer::StorageWriter;
     use crate::{Claimed, OpenSession as StoredTab};
 
@@ -729,6 +733,10 @@ mod tests {
     const SAYS_NOTHING: &str = "a tab must not tell its host what nobody asked for";
     const WRONG_MACHINE: &str = "acts on the machine of the tab";
     const BLANK: &str = "the test opens a new app on it";
+    const NOT_RUN: &str = "the user typed a shell line";
+    const SHOWN_LINE: &str = "! make";
+    const HIDDEN_LINE: &str = "!! make";
+    const MAKE: &str = "make";
 
     /// The host's end, which takes note and refuses what `refuses` says.
     #[derive(Default)]
@@ -887,6 +895,55 @@ mod tests {
             self.app.update(Msg::Key(key(KeyCode::Enter)))
         }
 
+        /// Enter on `line`, and what the event loop does about it.
+        fn run_line(&mut self, line: &str) -> ShellId {
+            self.app.input_box.set_input(line);
+            let mut actions = self.app.update(Msg::Key(key(KeyCode::Enter)));
+            let Some(Action::ShellCommand {
+                id,
+                line,
+                command,
+                visible,
+            }) = actions.pop()
+            else {
+                panic!("{NOT_RUN}");
+            };
+            self.queue.run_shell(id.clone(), line, command, visible);
+            id
+        }
+
+        fn tell(&mut self, event: SessionEvent) {
+            let event = Sequenced {
+                seq: maki_protocol::Seq(2),
+                origin: None,
+                by: None,
+                event,
+            };
+            self.app.follow(Told { event, run: None }, |_| {});
+        }
+
+        fn tell_shell(&mut self, id: &ShellId, update: ShellUpdate) {
+            let id = id.clone();
+            self.tell(SessionEvent::Shell { id, update });
+        }
+
+        fn start_shell(&mut self, id: &ShellId, hide_from_model: bool) {
+            let transcript = &self.app.told().root.transcript;
+            let started = ShellUpdate::Started {
+                command: MAKE.into(),
+                hide_from_model,
+                after: transcript.last().map(|last| last.id.clone()),
+            };
+            self.tell_shell(id, started);
+        }
+
+        fn rows(&mut self) -> Vec<(DisplayRole, String, Option<String>)> {
+            let chat = self.app.main_chat();
+            let rows = (0..chat.message_count()).filter_map(|at| chat.message_at(at));
+            rows.map(|row| (row.role.clone(), row.text.clone(), row.annotation.clone()))
+                .collect()
+        }
+
         fn flash(&self) -> &str {
             self.app.flash_text().unwrap_or_default()
         }
@@ -908,8 +965,7 @@ mod tests {
     /// No wildcard, so a new one has to pick.
     fn acts_here(action: &Action) -> bool {
         match action {
-            Action::ShellCommand { .. }
-            | Action::CancelPluginTask { .. }
+            Action::CancelPluginTask { .. }
             | Action::NewSession(_)
             | Action::OpenFork(_)
             | Action::ChangeModel(_)
@@ -926,6 +982,7 @@ mod tests {
             // The editor gets the text of the input box, which is of this machine.
             Action::EditInputInEditor
             | Action::SendMessage(_)
+            | Action::ShellCommand { .. }
             | Action::ManualExit
             | Action::CancelAgent { .. }
             | Action::CancelSubagent { .. }
@@ -1230,16 +1287,119 @@ mod tests {
         }
     }
 
-    /// The line would run on the laptop. It is not lost either.
-    #[test_case("! rm -rf build" ; "shown_to_the_model")]
-    #[test_case("!! rm -rf build" ; "hidden_from_it")]
-    fn a_shell_line_goes_back_to_the_box(line: &str) {
+    #[test_case(SHOWN_LINE, false ; "shown_to_the_model")]
+    #[test_case(HIDDEN_LINE, true ; "hidden_from_it")]
+    fn a_shell_line_goes_to_the_host(line: &str, hide_from_model: bool) {
         let mut there = There::open(view_with(config()));
-        there.app.input_box.set_input(line);
-        assert!(there.app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
-        assert_eq!(there.flash(), NOT_HERE_MSG);
-        assert_eq!(there.app.input_box.buffer.value(), line);
+        there.run_line(line);
+        let command = MAKE.into();
+        let sent = Command::Shell {
+            command,
+            hide_from_model,
+        };
+        assert_eq!(there.posts(), [sent]);
+        assert_eq!(there.rows(), [(DisplayRole::User, line.into(), None)]);
+        assert_eq!(there.app.input_box.buffer.value(), "");
+    }
+
+    /// The host never asks about a `!`, so what the tab checks is all there is.
+    #[test]
+    fn a_plugins_shell_line_is_refused_on_a_remote_tab() {
+        let mut there = There::open(view_with(config()));
+        plugin_writes(&mut there.app, SHOWN_LINE);
+        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+        assert!(actions.is_empty());
+        assert_eq!(there.app.input_box.buffer.value(), SHOWN_LINE);
         assert_eq!(there.app.main_chat().message_count(), 0);
+    }
+
+    /// No cancel of a run stops a command, so the tab names each: one that runs and one the
+    /// host has yet to tell of, but none that ended.
+    #[test]
+    fn esc_stops_a_shell_line_too() {
+        let mut there = There::open(running_call());
+        let lines = [SHOWN_LINE, SHOWN_LINE, HIDDEN_LINE];
+        let [running, ended, sent] = lines.map(|line| there.run_line(line));
+        for id in [&running, &ended] {
+            there.start_shell(id, false);
+        }
+        let end = ShellEnd {
+            status: ToolStatus::Done,
+            message: None,
+        };
+        there.tell_shell(&ended, ShellUpdate::Ended(end));
+        there.posts();
+
+        for _ in 0..2 {
+            there.app.update(Msg::Key(key(KeyCode::Esc)));
+        }
+        let posts = there.posts().into_iter();
+        let cancels = posts.filter(|it| matches!(it, Command::Cancel { .. }));
+        let stop = |id| Command::Cancel {
+            target: CancelTarget::Shell { id },
+        };
+        let expected = [running, sent].map(stop);
+        assert_eq!(cancels.collect::<Vec<_>>(), expected);
+    }
+
+    /// What the tab was told since may say that it ran, and then its row is all there is.
+    #[test_case(false ; "that_never_ran")]
+    #[test_case(true ; "that_ran_all_the_same")]
+    fn a_refused_shell_line_is_told(has_run: bool) {
+        let mut there = There::open(view_with(config()));
+        let id = there.run_line(SHOWN_LINE);
+        if has_run {
+            there.start_shell(&id, false);
+        }
+        there.app.shell_refused(&id, REASON);
+        let is_told = there.rows().iter().any(|(_, text, _)| text == REASON);
+        assert_eq!(is_told, !has_run);
+        there.app.redraw();
+        let rows = there.rows();
+        let lines = rows.iter().filter(|(_, text, _)| text == SHOWN_LINE);
+        assert_eq!(lines.count(), usize::from(has_run));
+    }
+
+    /// The message that tells the model comes later, and the chat reads the same whether it
+    /// was drawn as things happened or from the fold.
+    #[test]
+    fn a_shell_line_shows_once_where_it_ran() {
+        let mut there = There::open(SessionView {
+            root: maki_protocol::ThreadView {
+                transcript: said(&[PROMPT]),
+                ..Default::default()
+            },
+            ..view_with(config())
+        });
+        let failed = there.run_line(SHOWN_LINE);
+        there.start_shell(&failed, false);
+        let running = there.run_line(HIDDEN_LINE);
+        there.start_shell(&running, true);
+        for id in [&failed, &running] {
+            let delta = NEXT_PROMPT.into();
+            there.tell_shell(id, ShellUpdate::Output { delta });
+        }
+        let end = ShellEnd {
+            status: ToolStatus::Error,
+            message: Some(REASON.into()),
+        };
+        there.tell_shell(&failed, ShellUpdate::Ended(end));
+        let told = told_as(MAKE, NEXT_PROMPT, true);
+        there.tell(SessionEvent::MessageCommitted(CommittedMessage {
+            id: MessageId(failed.0),
+            message: Message::user_display(told, SHOWN_LINE.into()),
+        }));
+
+        let live = there.rows();
+        let texts: Vec<&str> = live.iter().map(|(_, text, _)| text.as_str()).collect();
+        let body = format!("{MAKE}\n{NEXT_PROMPT}");
+        let body = body.as_str();
+        assert_eq!(texts, [PROMPT, SHOWN_LINE, body, HIDDEN_LINE, body]);
+        assert_eq!(live[2].2.as_deref(), Some(REASON));
+        assert_eq!(there.app.main_chat().in_progress_count(), 1);
+        there.app.redraw();
+        assert_eq!(there.rows(), live);
+        assert_eq!(there.app.main_chat().in_progress_count(), 1);
     }
 
     /// The host expands them, so they go out as they were typed.
@@ -1507,7 +1667,8 @@ mod tests {
             ))),
             Action::ManualExit,
             Action::ShellCommand {
-                id: name(),
+                id: ShellId(name()),
+                line: name(),
                 command: name(),
                 visible: true,
             },

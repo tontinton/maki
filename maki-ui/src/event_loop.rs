@@ -27,7 +27,6 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use maki_acp::{LinkState, RemoteHost};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
-use maki_agent::user_shell::ShellEvent;
 use maki_agent::{
     AgentInput, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox, Transcript,
     UiWaker,
@@ -50,7 +49,7 @@ use maki_protocol::{
 };
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
-use maki_providers::{Message, Model, ModelTier, Role};
+use maki_providers::{Model, ModelTier, Role};
 use maki_server::{AttachingHost, stored_title};
 use maki_storage::id::{MakiId, MakiIdParseError};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
@@ -369,11 +368,6 @@ fn live_entry(app: &App, focused: bool) -> serde_json::Value {
     })
 }
 
-fn prepend_preamble(preamble: &mut Vec<Message>, mut leading: Vec<Message>) {
-    leading.append(preamble);
-    *preamble = leading;
-}
-
 fn select_notification(
     selected: Option<Notification>,
     candidate: Option<Notification>,
@@ -565,8 +559,6 @@ pub(crate) struct SessionTab {
     /// The prompts another host never got. The user sees them in the chat, and once the
     /// session is over also as maki exits.
     unsent: Vec<String>,
-    shell_tx: UnboundedSender<ShellEvent>,
-    shell_rx: UnboundedReceiver<ShellEvent>,
     last_status: SessionStatus,
     last_title: String,
     last_tasks: TaskWatch,
@@ -581,14 +573,11 @@ impl SessionTab {
     }
 
     fn on(app: App, end: TabEnd) -> Self {
-        let (shell_tx, shell_rx) = unbounded_channel::<ShellEvent>();
         let last_title = app.state.session.title.clone();
         Self {
             app,
             end,
             unsent: Vec::new(),
-            shell_tx,
-            shell_rx,
             last_status: SessionStatus::Idle,
             last_title,
             last_tasks: TaskWatch::default(),
@@ -660,9 +649,8 @@ impl SessionTab {
     }
 
     /// Sends the run the app just started.
-    pub(crate) fn send(&mut self, mut input: AgentInput) {
+    pub(crate) fn send(&mut self, input: AgentInput) {
         self.reset_run_notifications();
-        prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
         self.app.send_prompt(QueuedInput {
             text: input.message.clone(),
             input,
@@ -766,6 +754,7 @@ pub(crate) fn follow_host(
         HostUpdate::Form { id, ask } => app.host_form(id, ask),
         HostUpdate::AskResolved { id, note } => app.ask_resolved(&id, note),
         HostUpdate::SubagentRefused { reason } => app.subagent_refused(&reason),
+        HostUpdate::ShellRefused { id, note } => app.shell_refused(&id, &note),
         HostUpdate::AnswerLost { id } => app.answer_lost(&id),
         HostUpdate::AsksStanding { asks } => app.asks_standing(&asks),
     }
@@ -1038,7 +1027,6 @@ enum Wake {
     /// Lua drew a row the tab asked for.
     Restored(usize, Box<Envelope>),
     Host(usize, HostUpdate),
-    Shell(usize, ShellEvent),
     Warn(String),
     Pack(Box<PackPreparation>),
     /// `None` when the read panicked, which dropped its reply.
@@ -1174,13 +1162,12 @@ async fn delete_stored(
     }
 }
 
-/// The first host update, restored row or shell event from any session.
+/// The first host update or restored row from any session.
 async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
     let waits: Vec<LocalBoxFuture<'_, Wake>> = sessions
         .iter_mut()
         .enumerate()
         .flat_map(|(i, rt)| {
-            let shell_rx = &mut rt.shell_rx;
             let (restored_rx, host_rx) = match &mut rt.end {
                 TabEnd::Here(session) => (Some(&mut session.restored.rx), &mut session.host_rx),
                 TabEnd::There(tab) => (None, &mut tab.host_rx),
@@ -1193,12 +1180,6 @@ async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
                     }
                 }) as LocalBoxFuture<'_, Wake>,
                 Box::pin(async move { Wake::Host(i, next_or_pending(host_rx).await) }),
-                Box::pin(async move {
-                    match shell_rx.recv().await {
-                        Some(event) => Wake::Shell(i, event),
-                        None => pending().await,
-                    }
-                }),
             ]
         })
         .collect();
@@ -1714,7 +1695,6 @@ impl<'t> EventLoop<'t> {
             Wake::PluginWindow | Wake::Decor => {}
             Wake::Restored(i, envelope) => self.sessions[i].app.restored(*envelope),
             Wake::Host(i, update) => self.handle_host(i, update),
-            Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
@@ -2969,16 +2949,12 @@ impl<'t> EventLoop<'t> {
             }
             Action::ShellCommand {
                 id,
+                line,
                 command,
                 visible,
             } => {
-                let Some(host) = self.ctx.here() else {
-                    return;
-                };
-                let rt = &mut self.sessions[idx];
-                let (trigger, cancel) = CancelToken::new();
-                rt.app.shell.add_trigger(trigger);
-                host.shell(command, id, visible, rt.shell_tx.clone(), cancel);
+                let queue = self.sessions[idx].end.queue();
+                queue.run_shell(id, line, command, visible);
             }
             Action::OpenEditor(path) => {
                 self.open_editor(idx, &path);
@@ -3507,6 +3483,7 @@ mod tests {
         CommittedMessage, DoneReason, EndReason, Failure, FailureKind, MessageId, RunId,
         SessionTotals,
     };
+    use maki_providers::Message;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::oneshot;
@@ -3782,19 +3759,6 @@ mod tests {
         let selected = select_notification(selected, Some(second_prompt));
 
         assert_eq!(selected, Some(first_prompt));
-    }
-
-    #[test]
-    fn shell_results_do_not_replace_existing_preamble() {
-        let mut preamble = vec![Message::observation(OBSERVATION.into())];
-
-        prepend_preamble(
-            &mut preamble,
-            vec![Message::observation(SHELL_RESULT.into())],
-        );
-
-        let text = preamble.iter().map(Message::user_text).collect::<Vec<_>>();
-        assert_eq!(text, [Some(SHELL_RESULT), Some(OBSERVATION)]);
     }
 
     /// A turn that moved a call out is not over for the user: the session

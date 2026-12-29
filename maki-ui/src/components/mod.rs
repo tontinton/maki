@@ -46,7 +46,7 @@ use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
 use maki_protocol::{
     AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession, SessionSummary,
-    TaskEnd as WireTaskEnd, ToolCallId, ToolStatus as WireToolStatus,
+    ShellId, TaskEnd as WireTaskEnd, ToolCallId, ToolStatus as WireToolStatus,
 };
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
@@ -315,8 +315,10 @@ pub type Reply<T> = oneshot::Sender<Result<T, String>>;
 pub enum Action {
     SendMessage(Box<AgentInput>),
     ManualExit,
+    /// The user typed `line`.
     ShellCommand {
-        id: String,
+        id: ShellId,
+        line: String,
         command: String,
         visible: bool,
     },
@@ -409,6 +411,7 @@ impl Action {
         match self {
             Self::ManualExit | Self::EditInputInEditor | Self::Suspend => Reach::Same,
             Self::SendMessage(_)
+            | Self::ShellCommand { .. }
             | Self::CancelAgent { .. }
             | Self::CancelSubagent { .. }
             | Self::StopTask(_)
@@ -421,8 +424,7 @@ impl Action {
             | Self::Compact(_)
             | Self::ToggleMcp(..)
             | Self::Btw(_) => Reach::Host,
-            Self::ShellCommand { .. }
-            | Self::CancelPluginTask { .. }
+            Self::CancelPluginTask { .. }
             | Self::NewSession(_)
             | Self::OpenFork(_)
             | Self::ChangeModel(_)

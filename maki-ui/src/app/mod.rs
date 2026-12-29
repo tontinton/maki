@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::AppSession;
+use crate::agent::shared_queue::mint_key;
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
@@ -86,7 +87,9 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
-use maki_protocol::{AskAnswer, AskId, BtwId, CommandKey, Cursor, SessionView, ToolCallId};
+use maki_protocol::{
+    AskAnswer, AskId, BtwId, CommandKey, Cursor, SessionView, ShellId, ToolCallId,
+};
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
 use maki_server::PluginFeed;
@@ -118,7 +121,7 @@ use plan_form::PlanAnswers;
 pub(crate) use queue::{MessageQueue, SubmitOutcome};
 pub(crate) use session::session_has_content;
 use session_state::SessionState;
-use shell::ShellPrefix;
+use shell::{SentLine, ShellPrefix, typed_as};
 use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -690,7 +693,7 @@ pub struct App {
     pub(super) elsewhere: Option<Elsewhere>,
     /// For what is of no session.
     storage_writer: Arc<StorageWriter>,
-    pub(crate) shell: shell::ShellState,
+    sent_lines: Vec<SentLine>,
     pub(crate) ui_config: UiConfig,
     /// What the config asks a new session to run with, which a tab keeps so a
     /// loaded session resolves its level the same way.
@@ -848,7 +851,7 @@ impl App {
             saved: Recorder::default(),
             elsewhere: None,
             storage_writer,
-            shell: shell::ShellState::default(),
+            sent_lines: Vec::new(),
             ui_config,
             session_defaults,
             permissions,
@@ -1247,7 +1250,7 @@ impl App {
         sight: Sight,
         caller: Option<&PluginReach>,
     ) -> Result<Vec<Action>, String> {
-        if matches!(sending, Sending::Message) && self.is_over() {
+        if matches!(sending, Sending::Message | Sending::Shell(_)) && self.is_over() {
             return Err(self.why_over().to_owned());
         }
         if !matches!(sending, Sending::Nothing) {
@@ -2741,14 +2744,6 @@ impl App {
     }
 
     fn run_shell_line(&mut self, prefix: ShellPrefix) -> Vec<Action> {
-        let sigil = if prefix.visible { "!" } else { "!!" };
-        let display = format!("{sigil} {}", prefix.command);
-        if self.elsewhere.is_some() {
-            // It would run on this machine, so it goes back to where it was typed.
-            self.restore_input(&display, None);
-            self.flash(NOT_HERE_MSG.into());
-            return vec![];
-        }
         // The shell belongs to the session, not to the subagent being watched,
         // so the main chat comes to front where the output lands.
         self.set_active_chat(MAIN_CHAT);
@@ -2756,10 +2751,12 @@ impl App {
         if cmd == "cd" || cmd.starts_with("cd ") {
             self.flash(SHELL_CD_REFUSED_MSG.into());
         }
-        let id = self.shell.reserve_id();
-        self.main_chat().show_user_message(display, Vec::new());
+        let id = ShellId(mint_key().0);
+        let line = typed_as(&prefix.command, prefix.visible);
+        self.send_line(id.clone(), line.clone());
         vec![Action::ShellCommand {
             id,
+            line,
             command: prefix.command,
             visible: prefix.visible,
         }]
@@ -2771,7 +2768,7 @@ impl App {
         self.retry_info = None;
         self.close_all_overlays();
         self.finish_subagents(TaskOutcome::Cancelled, CANCELLED_TEXT);
-        self.shell.cancel_all();
+        self.stop_shells();
         for chat in self.chats.iter_mut().filter(|c| c.plugin.is_none()) {
             chat.flush();
             chat.cancel_in_progress();
@@ -3053,7 +3050,8 @@ impl App {
     /// shell commands that outlive the agent.
     fn terminalize_turn(&mut self, message: &str) {
         self.finish_subagents(TaskOutcome::Error, ERROR_TEXT);
-        self.chats[MAIN_CHAT].fail_in_progress_except(message.into(), self.shell.active_ids());
+        let shells = self.running_shell_rows();
+        self.chats[MAIN_CHAT].fail_in_progress_except(message.into(), &shells);
         for chat in self.chats.iter_mut().skip(1).filter(|c| c.plugin.is_none()) {
             chat.fail_in_progress_with_message(message.into());
         }

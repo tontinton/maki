@@ -169,7 +169,7 @@ impl App {
             && self.queue.text_messages().is_empty()
             && self.recoverable_queue.is_empty()
             && self.state.mode == Mode::Build
-            && self.shell.is_idle()
+            && self.has_idle_shells()
     }
 
     /// The host has the session from here on, and `saved` is how it stores it. It
@@ -269,7 +269,7 @@ impl App {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
         self.queue.clear();
-        self.shell.forget();
+        self.sent_lines.clear();
     }
 
     /// [`Self::reset_ui_chrome`] that keeps the queue and every task tab

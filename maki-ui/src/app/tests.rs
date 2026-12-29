@@ -69,8 +69,8 @@ use maki_lua::{
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, CommandKey, CommittedMessage, Cursor, CursorSide,
     MessageId, PermissionAsk, ProjectAnswers as HostProjectAnswers, Question, QueueItemId, Seq,
-    Sequenced, SessionConfig, SessionEvent, SessionTotals, SessionView, SubagentEnd,
-    SubagentStatus, ToolCallId,
+    Sequenced, SessionConfig, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate,
+    SubagentEnd, SubagentStatus, ToolCallId, ToolStatus as WireToolStatus,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -5164,33 +5164,51 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
     let mut shelled = test_app();
     shelled.checkpoint();
     assert!(shelled.is_blank());
-    let id = shelled.shell.reserve_id();
+    type_and_submit(&mut shelled, SHELL_LINE);
     assert!(!shelled.is_blank());
-    shelled.handle_shell_event(shell_done(&id));
-    assert!(!shelled.is_blank());
+
+    let mut ran = test_app();
+    start_shell(&mut ran);
+    assert!(!ran.is_blank());
+    end_shell(&mut ran);
+    assert!(!ran.is_blank());
 }
 
-fn shell_done(id: &str) -> shell::ShellEvent {
-    shell::ShellEvent::Done {
-        id: id.to_owned(),
+const SHELL_ID: &str = "shell-key";
+
+fn tell_shell(app: &mut App, update: ShellUpdate) {
+    let id = ShellId(SHELL_ID.into());
+    app.follow(told_alone(SessionEvent::Shell { id, update }), |_| {});
+}
+
+fn start_shell(app: &mut App) {
+    let started = ShellUpdate::Started {
         command: "true".into(),
-        output: String::new(),
-        is_error: false,
-        visible: true,
-    }
+        hide_from_model: false,
+        after: None,
+    };
+    tell_shell(app, started);
+}
+
+fn end_shell(app: &mut App) {
+    let end = ShellEnd {
+        status: WireToolStatus::Done,
+        message: None,
+    };
+    tell_shell(app, ShellUpdate::Ended(end));
 }
 
 #[test]
-fn shell_output_does_not_follow_into_a_new_session() {
+fn a_shell_line_stays_with_its_session() {
     let mut app = test_app();
-    let finished = app.shell.reserve_id();
-    let running = app.shell.reserve_id();
-    app.handle_shell_event(shell_done(&finished));
+    start_shell(&mut app);
+    type_and_submit(&mut app, SHELL_LINE);
 
     app.reset_session();
-    app.handle_shell_event(shell_done(&running));
+    app.redraw();
 
-    assert!(app.shell.drain_results().is_empty());
+    assert_eq!(app.chats[0].message_count(), 0);
+    assert!(app.is_blank());
 }
 
 #[test]
@@ -7323,27 +7341,15 @@ fn parent_error_refreshes_picker_and_persists_every_child() {
 }
 
 #[test]
-fn reserved_shell_survives_parent_done_until_shell_done() {
+fn a_shell_line_outlives_the_run_beside_it() {
     let mut app = streaming_app_with_history();
-    let id = app.shell.reserve_id();
+    start_shell(&mut app);
 
     app.update(done_event());
-    assert!(app.shell.active_ids().contains(&id));
-
-    app.handle_shell_event(shell::ShellEvent::Start {
-        id: id.clone(),
-        command: "true".into(),
-    });
     assert_eq!(app.chats[0].in_progress_count(), 1);
-    app.handle_shell_event(shell::ShellEvent::Done {
-        id: id.clone(),
-        command: "true".into(),
-        output: String::new(),
-        is_error: false,
-        visible: false,
-    });
+
+    end_shell(&mut app);
     assert_eq!(app.chats[0].in_progress_count(), 0);
-    assert!(!app.shell.active_ids().contains(&id));
 }
 
 const PLUGIN_ITEM_ID: &str = "monitor:1";
@@ -7444,11 +7450,7 @@ fn a_chat_item_draws_its_own_row() {
 #[test]
 fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
     let mut app = streaming_app_with_history();
-    let shell_id = app.shell.reserve_id();
-    app.handle_shell_event(shell::ShellEvent::Start {
-        id: shell_id.clone(),
-        command: "true".into(),
-    });
+    start_shell(&mut app);
     app.update(agent_msg(tool_start("agent-tool", "read")));
     start_subagent(&mut app, "task1", "research");
     app.update(subagent_msg(
@@ -7463,28 +7465,17 @@ fn active_shell_survives_agent_error_while_agent_and_child_tools_fail() {
     assert_eq!(app.chats[1].in_progress_count(), 0);
     assert!(app.chats[1].is_finished());
 
-    app.handle_shell_event(shell::ShellEvent::Done {
-        id: shell_id.clone(),
-        command: "true".into(),
-        output: String::new(),
-        is_error: false,
-        visible: false,
-    });
+    end_shell(&mut app);
     assert_eq!(app.chats[0].in_progress_count(), 0);
-    assert!(!app.shell.active_ids().contains(&shell_id));
 }
 
 #[test]
 fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
     let mut app = streaming_app_with_history();
-    let id = app.shell.reserve_id();
-    app.handle_shell_event(shell::ShellEvent::Start {
-        id: id.clone(),
-        command: "true".into(),
-    });
+    start_shell(&mut app);
     start_subagent(&mut app, "task1", "research");
     app.update(subagent_msg(
-        tool_start(&id, "read"),
+        tool_start(SHELL_ID, "read"),
         "task1",
         Some("research"),
     ));
@@ -9712,6 +9703,11 @@ fn write_as(app: &mut App, text: &str, writer: PluginReach) {
         ..planned_edit(app, 0, len, text)
     };
     apply_edit(app, edit).unwrap();
+}
+
+/// A plugin that may run nothing.
+pub(crate) fn plugin_writes(app: &mut App, text: &str) {
+    write_as(app, text, named(only(Permission::Input)));
 }
 
 /// Enter, and the flash when it left the input as it was.

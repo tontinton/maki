@@ -2,7 +2,7 @@
 //! commands without an ack, oldest first. The caller posts and goes on, in or out of reach
 //! of the host. A command goes out at once if there is a stream, and with all the others
 //! again on each new one, in order and under its key, which the host acts on once
-//! (decision 15).
+//! (decision 15). Only a command line of the user goes out once.
 
 use std::collections::HashSet;
 use std::future::ready;
@@ -35,8 +35,8 @@ pub(crate) const RESTARTED: &str =
 pub(crate) const TAKEN_BACK: &str = "taken back before it went out";
 pub(crate) const CLOSED: &str = "the session was left before the host answered";
 
-/// Whether `error` is about a prompt that was taken back with its answer lost, and what the
-/// host tells next says whether it ran.
+/// Whether `error` is about a prompt that was taken back or a command line, with its answer
+/// lost, and what the host tells next says whether it ran.
 pub fn is_unanswered(error: &ApiError) -> bool {
     matches!(error, ApiError::Transport { message } if message == UNANSWERED)
 }
@@ -313,6 +313,11 @@ impl Inner {
         let Some(live) = live else {
             return;
         };
+        // A `git push` that comes late is worse than one that is missing.
+        queue.settle(&Err(transport(UNANSWERED)), |entry| {
+            let is_lost = entry.sent.is_some() && !is_on_its_way(entry);
+            is_lost && matches!(entry.params.command, Command::Shell { .. })
+        });
         let waiting = queue.entries.iter_mut();
         for entry in waiting.filter(|entry| !is_on_its_way(entry)) {
             entry.params.subscription = queue.subscription.clone();

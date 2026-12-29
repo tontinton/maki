@@ -11,7 +11,7 @@ use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl, Sessio
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem, QueueItemId,
-    QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, ToolCallId,
+    QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, ShellId, ToolCallId,
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
@@ -543,6 +543,12 @@ impl MessageQueue {
     pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) {
         if let Some(shared) = &self.shared {
             shared.send_to_subagent(child, input);
+        }
+    }
+
+    pub(super) fn stop_shell(&self, id: ShellId) {
+        if let Some(shared) = &self.shared {
+            shared.stop_shell(id);
         }
     }
 

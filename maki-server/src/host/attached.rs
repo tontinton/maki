@@ -16,7 +16,6 @@ use maki_agent::mcp;
 use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::StoredSession;
-use maki_agent::user_shell::{self, ShellEvent};
 use maki_agent::{
     AgentConfig, AgentMode, CallIds, CancelToken, History, HostPrompt, McpCommand, McpHandle,
     McpServerStatus, McpSnapshotReader, SessionDefaults, SessionMailbox, SharedMessages,
@@ -425,26 +424,6 @@ impl AttachingHost {
         if let Some(mcp) = &self.stack.mcp {
             mcp.shutdown().await;
         }
-    }
-
-    /// Runs a command the user typed with `!`, under the process's shell
-    /// settings, reporting on `events`.
-    pub fn shell(
-        &self,
-        command: String,
-        id: String,
-        visible: bool,
-        events: UnboundedSender<ShellEvent>,
-        cancel: CancelToken,
-    ) {
-        user_shell::spawn(
-            command,
-            id,
-            visible,
-            events,
-            cancel,
-            self.stack.config.clone(),
-        );
     }
 
     /// The provider a live session runs `slug` on, else a fresh one.

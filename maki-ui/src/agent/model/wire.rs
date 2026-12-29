@@ -99,6 +99,7 @@ use crate::storage_writer::StorageWriter;
 const CASES: u32 = 100;
 const SEED: u64 = 17;
 const COMPACT_COMMAND: &str = "/compact";
+const SHELL_LINE: &str = "! true";
 const LEVELS: [&str; 2] = ["off", "high"];
 const PHONE_DRAFT: &str = "typed on the phone";
 const REFUSED: &str = "the model refused";
@@ -423,6 +424,12 @@ impl Wire {
                     self.tab.queue.cancel_subagent(tool_use_id);
                 }
                 Action::StopTask(call) => self.tab.queue.stop_task(call),
+                Action::ShellCommand {
+                    id,
+                    line,
+                    command,
+                    visible,
+                } => self.tab.queue.run_shell(id, line, command, visible),
                 Action::Rewind(cursor) => self.app.send_rewind(cursor),
                 Action::Compact(extra) => {
                     self.notifications = RunNotificationState::default();
@@ -1691,6 +1698,27 @@ fn a_rewind_the_link_swallowed_cuts_once_the_host_is_back() {
                 format!("{typed} is lost: {said:?}")
             })?;
             ensure(!said.contains(&cut), || format!("{cut} is still there"))
+        },
+    );
+}
+
+/// The link broke with a command on its way there. One that comes late is worse than none, so
+/// it never runs, and the user hears that nobody knew.
+#[test]
+fn a_shell_line_on_a_lost_link_is_told() {
+    wired(
+        REMOTE_LATENCY,
+        &[Type, Rest, Finish, Rest],
+        async |mut wire| {
+            wire.type_command(SHELL_LINE);
+            for step in [Tick, Unplug, Rest, PlugIn, Rest] {
+                wire.take(step).await?;
+            }
+            let ran = wire.phone.fold().await.shells;
+            ensure(ran.is_empty(), || format!("it ran late: {ran:?}"))?;
+            let told = wire.app.main_chat().last_message_text().to_owned();
+            let is_told = told.starts_with(SHELL_LINE) && told.contains(MAY_HAVE_RUN);
+            ensure(is_told, || format!("the user is told {told:?}"))
         },
     );
 }

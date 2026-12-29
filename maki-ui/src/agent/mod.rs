@@ -418,6 +418,8 @@ mod tests {
     mod background_e2e;
     mod driver_e2e;
     mod harness;
+    #[cfg(unix)]
+    mod shell_e2e;
 
     use std::cell::Cell;
     use std::collections::VecDeque;

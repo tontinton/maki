@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::app::shell::{SHELL_TOOL, command_of, shell_code};
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{
@@ -21,6 +22,7 @@ use crate::selection::{DocPos, RowPos, Selection};
 use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::append_annotation;
+use maki_agent::user_shell::read_told;
 use maki_agent::{
     BufferSnapshot, DisplayItem, SessionControl, ToolDoneEvent, ToolOutput, ToolStartEvent,
     display_order, observation_detail,
@@ -968,6 +970,7 @@ pub fn history_to_display(
                         images,
                     ));
                 }
+                display.extend(shell_row(msg, tool_output_lines));
             }
             Role::Assistant => {
                 for block in &msg.content {
@@ -1062,6 +1065,31 @@ pub fn history_to_display(
         }
     }
     display
+}
+
+/// The row below the line of a command the user ran, from what the model read of it.
+fn shell_row(msg: &Message, tool_output_lines: &ToolOutputLines) -> Option<DisplayMessage> {
+    let id = msg.message_id.clone()?;
+    let command = command_of(msg.display_text.as_deref()?)?;
+    let (output, is_error) = read_told(command, msg.first_text_content()?)?;
+    let (text, truncated_lines, tool_output, annotation) =
+        build_loaded_tool(SHELL_TOOL, command, None, Some(output), tool_output_lines);
+    let status = match is_error {
+        true => ToolStatus::Error,
+        false => ToolStatus::Success,
+    };
+    let role = DisplayRole::Tool(Box::new(ToolRole {
+        id,
+        status,
+        name: SHELL_TOOL.into(),
+    }));
+    Some(DisplayMessage {
+        tool_input: Some(Arc::new(shell_code(command.to_owned()))),
+        tool_output,
+        annotation,
+        truncated_lines,
+        ..DisplayMessage::new(role, text)
+    })
 }
 
 fn task_notice(
@@ -1199,6 +1227,7 @@ mod tests {
     use super::*;
     use crate::components::{IMAGE_PLACEHOLDER, PluginItemRole};
     use maki_agent::types::{ALLOWED_BY, TodoItem, TodoPriority, TodoStatus, tool_results};
+    use maki_agent::user_shell::told_as;
     use maki_agent::{
         AgentEvent, DoneReason, GrepFileEntry, GrepMatchGroup, InstructionBlock, RunTotals,
         SharedBuf, SnapshotLine, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolOutput,
@@ -1510,6 +1539,32 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// The model read the output, and the message has it for the user too.
+    #[test_case(false, ToolStatus::Success ; "that_worked")]
+    #[test_case(true, ToolStatus::Error ; "that_failed")]
+    fn a_restored_shell_line_shows_its_output(is_error: bool, status: ToolStatus) {
+        let msgs = vec![Message {
+            message_id: Some(CALL.into()),
+            ..Message::user_display(told_as("make", "built", is_error), "! make".into())
+        }];
+        let display = history_to_display(
+            &msgs,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
+        let [line, row] = &display[..] else {
+            panic!("a line and its row: {display:?}");
+        };
+        assert_eq!(line.role, DisplayRole::User);
+        assert_eq!(line.text, "! make");
+        assert_eq!(row.text, "make\nbuilt");
+        let DisplayRole::Tool(tool) = &row.role else {
+            panic!("the output has a row: {row:?}");
+        };
+        assert_eq!((tool.id.as_str(), tool.status), (CALL, status));
     }
 
     #[test_case(Message::observation("build failed".into()) ; "observation")]

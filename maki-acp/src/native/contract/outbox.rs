@@ -1023,6 +1023,31 @@ async fn a_prompt_taken_back_on_its_way_is_not_sent_again(take_back: fn(QueueIte
     assert_eq!(guarded(removed).await, Ok(CommandAck::Accepted));
 }
 
+/// The host may have run it. The user hears so once there is a stream that can tell, and what
+/// he sent behind it goes on.
+#[tokio::test(start_paused = true)]
+async fn a_shell_line_on_its_way_as_the_link_drops_is_not_sent_again() {
+    let (dialer, [mut first, mut second]) = scripted::<2>();
+    let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
+    let outbox = Outbox::new(&remote, &subscription);
+    let line = Command::Shell {
+        command: PROMPT.into(),
+        hide_from_model: false,
+    };
+    let mut ran = outbox.post(key(FIRST), line);
+    take_send(&mut first).await;
+    let _prompted = outbox.post(key(SECOND), prompt());
+    take_send(&mut first).await;
+    drop(first);
+    sleep(TICK).await;
+    assert_eq!((&mut ran).now_or_never(), None);
+
+    let _next = come_back(&remote, &mut second, &outbox).await;
+    assert_eq!(guarded(ran).await, Err(transport(UNANSWERED)));
+    let (_, sent) = guarded(take_send(&mut second)).await;
+    assert_eq!((sent.key, sent.command), (key(SECOND), prompt()));
+}
+
 /// A tab that leaves waits for the answers, and gives up on the rest.
 #[tokio::test(start_paused = true)]
 async fn a_closed_outbox_refuses_what_is_left() {

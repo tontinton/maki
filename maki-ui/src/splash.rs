@@ -86,7 +86,7 @@ const TIPS: &[Tip] = &[
 ];
 
 /// The tips a session of another host cannot follow yet, beside those of the plugins.
-const NOT_ELSEWHERE: [&str; 4] = ["!cmd", "!!cmd", "/cd", "/reload"];
+const NOT_ELSEWHERE: [&str; 2] = ["/cd", "/reload"];
 
 const COLOR_TRANSITION_SECS: f32 = 0.4;
 

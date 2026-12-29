@@ -416,6 +416,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   times a minute. "Not seen to run" is left for a session that is over.
 - **After a lost link** a client subscribes again first, and then sends all that has no ack, in
   order and under its keys, a rewind too. So the events of a resend have a stream to come on.
+  A `Shell` that was on its way goes out no second time, since a late `git push` is worse than a
+  missing one. If the catch-up does not tell of it, the user hears that it may have run.
   Nothing else sends a command again: a host that refuses one with `Ended` or `NotSubscribed`
   ends the stream too, and that leads to the next subscription. A prompt that was taken back
   meanwhile stays away, and only its removal goes. Out of reach of the host a command waits, but
@@ -1780,8 +1782,8 @@ session is the wrong machine.
 
 **Consequences.**
 - **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
-  cancel and `ReadQuota`, that of a TUI too. The `!` and the `/usage` of the TUI itself do not use
-  them yet. Every host but that of a TUI sends the text of a plan. The keys are the wire
+  cancel and `ReadQuota`, that of a TUI too. The `/usage` of a local tab does not use it yet. The
+  `!` of every tab goes this way. Every host but that of a TUI sends the text of a plan. The keys are the wire
   `type`s and `cancel_shell`. `shell` was never served before its field came, so `hide_from_model`
   needs no key of its own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
@@ -1824,7 +1826,8 @@ session is the wrong machine.
   a reset drops calls that no message names. A command of the user has none of these ties.
 - **The id of a command** is its key, as a queue item's is. Once the model is told of the result,
   that message has the `ShellId` as its `MessageId`. So a client shows the command or the message,
-  not both, and a resend after a host restart finds it and runs nothing again.
+  not both, and a resend after a host restart finds it and runs nothing again. Maki's own client
+  sends none again (decision 15).
 - **Hidden from the model only.** `hide_from_model` is `!!`. Every client still sees the command,
   which the name `private` would have denied.
 - **What the fold keeps of it.** The command, its whole output and its end, in the order they
