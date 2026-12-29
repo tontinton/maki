@@ -466,6 +466,58 @@ fn multiedit_batch_child_shows_full_numbered_diff() {
     );
 }
 
+/// A successful edit child restores its diff from the raw params, before
+/// schema alias resolution. The path alias must still number the lines, and
+/// the old/new aliases must still fill the diff.
+#[test]
+fn edit_batch_child_diff_reads_the_input_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.rs");
+    std::fs::write(&path, "top\nb\nbottom\n").unwrap();
+
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let input = json!({ "tool_calls": [{ "tool": "edit", "parameters": {
+        "file_path": path.to_str().unwrap(),
+        "old": "a",
+        "new": "b",
+    }}]});
+    let state = json!({ "children": [
+        { "tool": "edit", "status": "success", "output": "edited f.rs" },
+    ]});
+    let r = restore(&host, "batch", input, "whatever", Some(state), Vec::new());
+
+    assert!(
+        r.body.contains("2 - a") && r.body.contains("+ b"),
+        "aliases must reach the diff: {}",
+        r.body
+    );
+}
+
+/// Batch draws a child header from the raw params, before schema alias
+/// resolution. The edit header must still name the file when the model sent
+/// the `file_path` alias instead of `path`.
+#[test_case::test_case("edit", json!({ "file_path": "src/main.rs", "old_string": "a", "new_string": "b" }) ; "edit")]
+#[test_case::test_case("edit_lines", json!({ "file_path": "src/main.rs", "start": 1, "end": 1, "expect": "a", "new_string": "b" }) ; "edit_lines")]
+fn edit_batch_child_header_reads_the_file_path_alias(tool: &str, params: Value) {
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let input = json!({ "tool_calls": [{ "tool": tool, "parameters": params }] });
+    let state = json!({ "children": [
+        { "tool": tool, "status": "error", "output": "old_string not found" },
+    ]});
+    let r = restore(&host, "batch", input, "whatever", Some(state), Vec::new());
+    assert!(
+        r.body.contains("src/main.rs"),
+        "alias must reach the edit header: {}",
+        r.body
+    );
+    let row = r.body.lines().next().unwrap_or("");
+    assert!(
+        row.contains("src/main.rs"),
+        "the path must sit on the header row, not only in the body: {row:?}\n{}",
+        r.body
+    );
+}
+
 const INDEX_TOOL: &str = "index";
 const LIVE_TOOL_USE_ID: &str = "live_id";
 /// More than the index view cap, exactly the read view cap, so a listing
@@ -648,6 +700,26 @@ fn todo_write_restore_shows_the_list_once_clicked(clicks: Vec<usize>) -> bool {
     let item = in_subagent_load(restore_item(TODO_TOOL, input, "", None, clicks));
 
     run_restore(&host, item).body.contains(TODO_ITEM)
+}
+
+/// `done` is a value alias for `completed`. A batch child restores from the
+/// raw params, so the alias has to be renamed before the marker lookup or the
+/// row renders as pending.
+#[test]
+fn todo_write_batch_child_resolves_the_status_alias() {
+    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let input = json!({ "tool_calls": [{ "tool": TODO_TOOL, "parameters": {
+        "todos": [{ "content": TODO_ITEM, "status": "done" }],
+    }}]});
+    let state = json!({ "children": [
+        { "tool": TODO_TOOL, "status": "success", "output": "Todos updated" },
+    ]});
+    let r = restore(&host, "batch", input, "whatever", Some(state), vec![0]);
+    assert!(
+        r.body.contains("[✓]"),
+        "done must render as completed: {}",
+        r.body
+    );
 }
 
 #[test]

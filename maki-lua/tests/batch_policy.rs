@@ -205,7 +205,7 @@ maki.api.register_tool({
 maki.api.register_tool({
   name = "hdrtool",
   description = "child with custom header",
-  schema = { type = "object", properties = {} },
+  schema = { type = "object", properties = { x = { type = "string" } } },
   audiences = { "main" },
   header = function(input)
     return "H:" .. tostring(input.x)
