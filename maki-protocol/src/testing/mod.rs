@@ -9,9 +9,9 @@ use futures::{StreamExt, stream};
 
 use crate::{
     ApiError, Command, CommandAck, CommandKey, EndReason, HostInfo, ListFilter, LogEpoch,
-    LoginFlow, LoginRequest, LoginSite, OpenSession, QueueItemId, RejectCode, ResumePoint, Seq,
-    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals,
-    SubscribeRequest, Subscription, SubscriptionId, feature,
+    OpenSession, QueueItemId, RejectCode, ResumePoint, Seq, Sequenced, SessionApi, SessionEvent,
+    SessionId, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
+    SubscriptionId, feature,
 };
 
 const SUBSCRIPTION_PREFIX: &str = "fake-";
@@ -268,20 +268,6 @@ impl SessionApi for FakeHost {
     fn info(&self) -> HostInfo {
         self.info.host.clone()
     }
-
-    async fn login(&self, _req: LoginRequest, _site: LoginSite) -> Result<LoginFlow, ApiError> {
-        Err(no_login())
-    }
-
-    async fn logout(&self, _provider: &str) -> Result<(), ApiError> {
-        Err(no_login())
-    }
-}
-
-fn no_login() -> ApiError {
-    ApiError::Unsupported {
-        feature: feature::LOGIN.into(),
-    }
 }
 
 #[cfg(test)]
@@ -430,8 +416,7 @@ mod tests {
             assert_eq!(host.send(&subscription.id, key(), prompt()).await, queued);
             assert_eq!(host.send(&subscription.id, key(), prompt()).await, queued);
             assert_eq!(
-                host.send(&subscription.id, key(), Command::Reload { force: false })
-                    .await,
+                host.send(&subscription.id, key(), Command::ReadQuota).await,
                 Err(ApiError::Rejected {
                     code: RejectCode::KeyReused,
                     message: KEY_REUSED.into(),

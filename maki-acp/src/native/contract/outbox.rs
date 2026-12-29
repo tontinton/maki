@@ -24,7 +24,7 @@ use maki_server::{HostSettings, LocalHost};
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy};
 use proptest::{bool, prop_oneof};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -34,10 +34,10 @@ use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    CONNECT_FAILED, FEED_CAPACITY, FIRST, OPEN_FAILED, PROMPT, REPLY, RESUME_DIVERGED, SECOND,
-    SEND_FAILED, SESSION, SUBSCRIBE_FAILED, SUBSCRIPTION, acp, expect, front, greet, guarded, key,
-    new_session, prompt, refuse, scripted, serve_subscribe, subscribe_request, subscribed_remote,
-    subscriber, to_value,
+    CONNECT_FAILED, FEED_CAPACITY, FIRST, FUTURE_EVENT, OPEN_FAILED, PROMPT, REPLY,
+    RESUME_DIVERGED, SECOND, SEND_FAILED, SESSION, SUBSCRIBE_FAILED, SUBSCRIPTION, TYPE_FIELD, acp,
+    expect, front, greet, guarded, key, new_session, prompt, refuse, scripted, serve_subscribe,
+    subscribe_request, subscribed_remote, subscriber, to_value,
 };
 use crate::connection::{
     ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, MAX_LINE_BYTES, PARAMS, RpcError,
@@ -512,7 +512,7 @@ enum Posted {
     Window,
     Draft,
     /// Refused by this host, and offline by the client.
-    Reload,
+    Unknown,
 }
 
 impl Posted {
@@ -522,7 +522,7 @@ impl Posted {
             Self::Title => title(nth),
             Self::Window => capped(nth),
             Self::Draft => draft(nth),
-            Self::Reload => Command::Reload { force: false },
+            Self::Unknown => Command::Unknown(json!({ TYPE_FIELD: FUTURE_EVENT })),
         }
     }
 }
@@ -544,7 +544,7 @@ fn act() -> impl Strategy<Value = Act> {
         2 => Just(Posted::Title),
         2 => Just(Posted::Window),
         2 => Just(Posted::Draft),
-        1 => Just(Posted::Reload),
+        1 => Just(Posted::Unknown),
     ];
     let wait = prop_oneof![
         4 => Just(Duration::ZERO),
@@ -616,7 +616,7 @@ async fn play(acts: &[Act], latency: Duration) {
         let acked = guarded(ack).await;
         assert_eq!(
             acked.is_ok(),
-            kind != Posted::Reload,
+            kind != Posted::Unknown,
             "{NOT_ACKED}: {acked:?}"
         );
         if acked.is_ok() {
@@ -698,7 +698,6 @@ async fn an_ack_lost_to_a_restart(command: Command, expected: Acked) {
 /// the host never hears of it.
 #[test_case(rewind() ; "rewind")]
 #[test_case(Command::Shell { command: PROMPT.into(), hide_from_model: false } ; "shell")]
-#[test_case(Command::Reload { force: true } ; "reload")]
 #[test_case(Command::EndInput ; "end_input")]
 #[test_case(cancel(CancelTarget::All) ; "cancel_all")]
 #[test_case(keystroke() ; "keystroke")]

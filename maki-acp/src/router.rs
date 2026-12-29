@@ -30,7 +30,6 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures::future::{AbortHandle, Abortable, BoxFuture, join, join_all};
-use maki_protocol::LoginSite;
 use maki_server::WRITER_DRAIN;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -49,42 +48,17 @@ use crate::connection::{
 /// Set in every child's env. A process that sees it runs every session itself.
 pub const RELAYED_ENV: &str = "MAKI_ACP_RELAYED";
 pub(crate) const RELAYED_VALUE: &str = "1";
-/// Tells a child where its clients sit, which only the process that spawned
-/// it knows (decision 9). Hidden from users, and named by the parent last,
-/// so it wins over any copy among the arguments the child inherits.
-pub const LOGIN_SITE_FLAG: &str = "--login-site";
-pub const LOCAL_SITE: &str = "local";
-pub const REMOTE_SITE: &str = "remote";
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
 const SESSION_LOAD: &str = "session/load";
-const SESSION_RESUME: &str = "session/resume";
-const SESSION_FORK: &str = "session/fork";
 const SESSION_CLOSE: &str = "session/close";
-const SESSION_DELETE: &str = "session/delete";
 const SESSION_LIST: &str = "session/list";
-const SESSION_UPDATE: &str = "session/update";
-const SUBAGENT_UPDATE: &str = "subagent_update";
 const SESSION_ID: &str = "sessionId";
 const CWD: &str = "cwd";
-const UPDATE: &str = "update";
-const UPDATE_KIND: &str = "sessionUpdate";
 const SESSIONS: &str = "sessions";
 const UPDATED_AT: &str = "updatedAt";
 const CURSOR: &str = "cursor";
 const NEXT_CURSOR: &str = "nextCursor";
-const V1_METHODS: &[(&str, Effect)] = &[
-    (SESSION_NEW, Effect::BindAnswer),
-    (SESSION_LOAD, Effect::BindNamed),
-    (SESSION_CLOSE, Effect::Unbind),
-];
-const V2_METHODS: &[(&str, Effect)] = &[
-    (SESSION_NEW, Effect::BindAnswer),
-    (SESSION_RESUME, Effect::BindNamed),
-    (SESSION_FORK, Effect::BindAnswer),
-    (SESSION_CLOSE, Effect::Unbind),
-    (SESSION_DELETE, Effect::Unbind),
-];
 /// How long a child that closed its output gets to report its exit status.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// A child that died at startup closes its stderr with it. Anything it
@@ -108,32 +82,19 @@ const PIPES_MISSING: &str = "child stdio was not piped";
 const WORKER_GONE: &str = "the maki agent for this session is gone";
 const BAD_CWD: &str = "cwd is not a usable folder";
 
-/// Which methods open or end a session, per ACP version. Every other request
-/// or notification naming a `sessionId` goes to the worker that runs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Protocol {
-    V1,
-    V2,
+/// Which methods open or end a session. Every other request or notification
+/// naming a `sessionId` goes to the worker that runs it.
+fn effect(method: &str) -> Option<Effect> {
+    match method {
+        SESSION_NEW => Some(Effect::BindAnswer),
+        SESSION_LOAD => Some(Effect::BindNamed),
+        SESSION_CLOSE => Some(Effect::Unbind),
+        _ => None,
+    }
 }
 
-impl Protocol {
-    fn effect(self, method: &str) -> Option<Effect> {
-        let table = match self {
-            Self::V1 => V1_METHODS,
-            Self::V2 => V2_METHODS,
-        };
-        table
-            .iter()
-            .find(|(name, _)| *name == method)
-            .map(|&(_, effect)| effect)
-    }
-
-    fn opens(self, method: &str) -> bool {
-        matches!(
-            self.effect(method),
-            Some(Effect::BindAnswer | Effect::BindNamed)
-        )
-    }
+fn opens(method: &str) -> bool {
+    matches!(effect(method), Some(Effect::BindAnswer | Effect::BindNamed))
 }
 
 /// What a successful answer does to the session table.
@@ -143,7 +104,7 @@ enum Effect {
     BindAnswer,
     /// Binds the `sessionId` the request names.
     BindNamed,
-    /// Forgets the named session and every subagent under it.
+    /// Forgets the named session.
     Unbind,
 }
 
@@ -197,52 +158,28 @@ enum Route {
     Lost(Arc<RpcError>),
 }
 
-struct Binding {
-    route: Route,
-    /// The session that announced this subagent, `None` for a top-level one.
-    parent: Option<Box<str>>,
-}
-
 #[derive(Default)]
 struct State {
     initialize: Value,
     workers: HashMap<WorkerId, Worker>,
     /// A session stays here as [`Route::Lost`] after its worker dies, until
     /// it is opened again, ended, or the router shuts down.
-    sessions: HashMap<Box<str>, Binding>,
+    sessions: HashMap<Box<str>, Route>,
     last_worker: u64,
 }
 
 impl State {
     fn route(&self, params: &Value) -> Option<Route> {
         let sid = named_session(params)?;
-        self.sessions.get(sid).map(|binding| binding.route.clone())
+        self.sessions.get(sid).cloned()
     }
 
-    fn bind(&mut self, sid: Box<str>, worker: WorkerId, parent: Option<Box<str>>) {
-        let route = Route::Live(worker);
-        self.sessions.insert(sid, Binding { route, parent });
-    }
-
-    /// Forgets `sid` and every subagent under it, however deep.
-    fn unbind(&mut self, sid: &str) {
-        let mut doomed: Vec<Box<str>> = vec![sid.into()];
-        while let Some(sid) = doomed.pop() {
-            if self.sessions.remove(&sid).is_none() {
-                continue;
-            }
-            doomed.extend(
-                self.sessions
-                    .iter()
-                    .filter(|(_, binding)| binding.parent.as_ref() == Some(&sid))
-                    .map(|(child, _)| child.clone()),
-            );
-        }
+    fn bind(&mut self, sid: Box<str>, worker: WorkerId) {
+        self.sessions.insert(sid, Route::Live(worker));
     }
 }
 
 struct Shared {
-    protocol: Protocol,
     spawner: Spawner,
     client: Connection,
     state: Mutex<State>,
@@ -256,19 +193,10 @@ pub struct Router {
 
 impl Router {
     /// Workers run the current executable with this process's arguments and
-    /// exactly `child_env`, and serve their clients from `login_site` as
-    /// this process does.
-    pub fn new(
-        protocol: Protocol,
-        client: Connection,
-        child_env: Vec<(OsString, OsString)>,
-        login_site: LoginSite,
-    ) -> Self {
+    /// exactly `child_env`.
+    pub fn new(client: Connection, child_env: Vec<(OsString, OsString)>) -> Self {
         let spawner = Box::new(move |folder: &Path| {
-            let args: Vec<OsString> = env::args_os()
-                .skip(1)
-                .chain([LOGIN_SITE_FLAG.into(), site_arg(login_site).into()])
-                .collect();
+            let args: Vec<OsString> = env::args_os().skip(1).collect();
             spawn(child_command(
                 &env::current_exe()?,
                 &args,
@@ -276,13 +204,12 @@ impl Router {
                 &child_env,
             ))
         });
-        Self::with_spawner(protocol, client, spawner)
+        Self::with_spawner(client, spawner)
     }
 
-    pub fn with_spawner(protocol: Protocol, client: Connection, spawner: Spawner) -> Self {
+    pub fn with_spawner(client: Connection, spawner: Spawner) -> Self {
         Self {
             shared: Arc::new(Shared {
-                protocol,
                 spawner,
                 client,
                 state: Mutex::default(),
@@ -309,7 +236,7 @@ impl Router {
     #[cfg(test)]
     fn session_folder(&self, sid: &str) -> Option<PathBuf> {
         let state = lock(&self.shared.state);
-        let Route::Live(worker) = state.sessions.get(sid)?.route else {
+        let Route::Live(worker) = *state.sessions.get(sid)? else {
             return None;
         };
         state
@@ -345,12 +272,12 @@ impl Router {
         let route = state.route(&request.params);
         match route {
             None => Some(request),
-            Some(Route::Lost(_)) if self.shared.protocol.opens(&request.method) => Some(request),
+            Some(Route::Lost(_)) if opens(&request.method) => Some(request),
             Some(Route::Lost(error)) => {
-                if let Some(Effect::Unbind) = self.shared.protocol.effect(&request.method)
+                if let Some(Effect::Unbind) = effect(&request.method)
                     && let Some(sid) = named_session(&request.params)
                 {
-                    state.unbind(sid);
+                    state.sessions.remove(sid);
                 }
                 drop(state);
                 request.respond(Err(RpcError::clone(&error)));
@@ -551,7 +478,7 @@ impl Shared {
     }
 
     fn forwarding(self: &Arc<Self>, worker: WorkerId, request: Request) -> Deferred {
-        let effect = self.protocol.effect(&request.method);
+        let effect = effect(&request.method);
         let named: Option<Box<str>> = named_session(&request.params).map(Into::into);
         let shared = Arc::downgrade(self);
         let on_response = move |answer: &Result<Value, RpcError>| {
@@ -595,48 +522,14 @@ impl Shared {
         match (effect, named) {
             (Effect::BindAnswer, _) => {
                 if let Some(sid) = named_session(answer) {
-                    state.bind(sid.into(), worker, None);
+                    state.bind(sid.into(), worker);
                 }
             }
-            (Effect::BindNamed, Some(sid)) => state.bind(sid, worker, None),
-            (Effect::Unbind, Some(sid)) => state.unbind(&sid),
+            (Effect::BindNamed, Some(sid)) => state.bind(sid, worker),
+            (Effect::Unbind, Some(sid)) => {
+                state.sessions.remove(&sid);
+            }
             (_, None) => {}
-        }
-    }
-
-    /// A `subagent_update` announces a child session before anything names
-    /// it, so the child routes to its parent's worker from then on. Only a
-    /// live worker's announcement under a parent it runs binds.
-    fn bind_subagent(&self, worker: WorkerId, notification: &Notification) {
-        if notification.method != SESSION_UPDATE {
-            return;
-        }
-        let update = &notification.params[UPDATE];
-        if update[UPDATE_KIND] != SUBAGENT_UPDATE {
-            return;
-        }
-        let (Some(parent), Some(child)) =
-            (named_session(&notification.params), named_session(update))
-        else {
-            return;
-        };
-        let mut state = lock(&self.state);
-        let live = state.workers.get(&worker).is_some_and(|w| !w.dead);
-        let parent_here = state
-            .sessions
-            .get(parent)
-            .is_some_and(|binding| matches!(binding.route, Route::Live(id) if id == worker));
-        if !(live && parent_here) {
-            debug!(
-                worker = worker.0,
-                parent_session = parent,
-                subagent = child,
-                "subagent of an unknown parent, not bound"
-            );
-            return;
-        }
-        if !state.sessions.contains_key(child) {
-            state.bind(child.into(), worker, Some(parent.into()));
         }
     }
 
@@ -659,9 +552,9 @@ impl Shared {
         let removed = {
             let mut state = lock(&self.state);
             let lost = Arc::new(error.clone());
-            for binding in state.sessions.values_mut() {
-                if matches!(binding.route, Route::Live(id) if id == worker) {
-                    binding.route = Route::Lost(Arc::clone(&lost));
+            for route in state.sessions.values_mut() {
+                if matches!(route, Route::Live(id) if *id == worker) {
+                    *route = Route::Lost(Arc::clone(&lost));
                 }
             }
             state.workers.remove(&worker)
@@ -705,13 +598,11 @@ impl Handler for WorkerHandler {
     }
 
     fn notification(&self, notification: Notification) {
-        let Some(shared) = self.shared.upgrade() else {
-            return;
-        };
-        shared.bind_subagent(self.worker, &notification);
-        shared
-            .client
-            .notify(&notification.method, notification.params);
+        if let Some(shared) = self.shared.upgrade() {
+            shared
+                .client
+                .notify(&notification.method, notification.params);
+        }
     }
 
     fn output_ended(&self) {
@@ -895,13 +786,6 @@ pub struct ChildIo {
     pub stderr: Box<dyn AsyncRead + Send + Unpin>,
     /// Waited on for the exit status, killed when dropped.
     pub process: Option<Process>,
-}
-
-fn site_arg(site: LoginSite) -> &'static str {
-    match site {
-        LoginSite::Local => LOCAL_SITE,
-        LoginSite::Remote => REMOTE_SITE,
-    }
 }
 
 pub(crate) fn spawn(mut command: Command) -> io::Result<ChildIo> {
@@ -1095,8 +979,7 @@ mod router_tests {
 
     use super::test_support::{FakeChild, fake_spawner};
     use super::{
-        INITIALIZE, Owner, Protocol, Router, SESSION_CLOSE, SESSION_DELETE, SESSION_FORK,
-        SESSION_LIST, SESSION_LOAD, SESSION_NEW, SESSION_RESUME, SESSION_UPDATE, SUBAGENT_UPDATE,
+        INITIALIZE, Owner, Router, SESSION_CLOSE, SESSION_LIST, SESSION_LOAD, SESSION_NEW,
     };
     use crate::connection::JSONRPC_VERSION;
     use crate::connection::{CLOSED_OUTPUT, METHOD_NOT_FOUND, REQUEST_CANCELLED, RpcError};
@@ -1106,14 +989,11 @@ mod router_tests {
     const FOLDER_B: &str = "/router-test/beta";
     const SESSION: &str = "sess-relayed";
     const OTHER_SESSION: &str = "sess-other";
-    const SOURCE_SESSION: &str = "sess-source";
-    const SUBAGENT: &str = "sess-subagent";
-    const GRANDCHILD: &str = "sess-grandchild";
-    const UNKNOWN_PARENT: &str = "sess-unknown";
     const SHARED_SESSION: &str = "sess-shared";
     const STORED_SESSION: &str = "sess-stored";
     const SESSION_PROMPT: &str = "session/prompt";
     const SESSION_CANCEL: &str = "session/cancel";
+    const OTHER_METHOD: &str = "session/set_mode";
     const REQUEST_PERMISSION: &str = "session/request_permission";
     const CLIENT_NAME: &str = "router-test-client";
     const INIT_REJECTED: &str = "unsupported protocol version";
@@ -1146,11 +1026,6 @@ mod router_tests {
         Crashed,
     }
 
-    enum Announcer {
-        ParentsWorker,
-        OtherWorker,
-    }
-
     /// Answers `initialize` with `{}`, lists `stored` and takes every cwd as
     /// canonical.
     struct TestOwner {
@@ -1181,15 +1056,15 @@ mod router_tests {
     }
 
     impl Harness {
-        async fn new(protocol: Protocol) -> Self {
-            Self::with_stored(protocol, Vec::new()).await
+        async fn new() -> Self {
+            Self::with_stored(Vec::new()).await
         }
 
-        async fn with_stored(protocol: Protocol, stored: Vec<Value>) -> Self {
+        async fn with_stored(stored: Vec<Value>) -> Self {
             let (spawner, spawned_rx) = fake_spawner();
             let mut router = None;
             let (_, mut client) = connect(|conn| {
-                let relay = Router::with_spawner(protocol, conn.clone(), spawner);
+                let relay = Router::with_spawner(conn.clone(), spawner);
                 router = Some(relay.clone());
                 relay.handler(TestOwner { stored })
             });
@@ -1251,15 +1126,6 @@ mod router_tests {
         async fn assert_unrouted(&mut self, sid: &str) {
             let answer = self.prompt(sid).await;
             assert_eq!(answer["error"]["code"], METHOD_NOT_FOUND);
-        }
-
-        async fn announce(&mut self, child: &mut FakeChild, parent: &str, sid: &str) {
-            let announced = notification(
-                SESSION_UPDATE,
-                json!({"sessionId": parent, "update": {"sessionUpdate": SUBAGENT_UPDATE, "sessionId": sid}}),
-            );
-            child.send(&announced).await;
-            assert_eq!(self.client.recv().await, announced);
         }
 
         async fn list(&mut self) {
@@ -1328,7 +1194,7 @@ mod router_tests {
     #[test_case(Startup::Crashed, CRASH_REASON ; "crash_names_its_error")]
     #[tokio::test]
     async fn failed_startup_fails_queued_requests(startup: Startup, reason: &str) {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         h.client
             .send(&new_session(json!(CLIENT_ID), FOLDER_A))
             .await;
@@ -1362,7 +1228,7 @@ mod router_tests {
     #[test_case(json!(CLIENT_STRING_ID) ; "string_id")]
     #[tokio::test]
     async fn answers_return_under_the_client_id(client_id: Value) {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         let mut child = h
             .ready_worker(&new_session(client_id.clone(), FOLDER_A))
             .await;
@@ -1376,22 +1242,12 @@ mod router_tests {
         assert_eq!(answer["result"]["sessionId"], SESSION);
     }
 
-    #[test_case(Protocol::V1, SESSION_NEW, None, json!({"sessionId": SESSION}), true ; "v1_new_binds_the_answered_id")]
-    #[test_case(Protocol::V1, SESSION_LOAD, Some(SESSION), json!({}), true ; "v1_load_binds_the_named_id")]
-    #[test_case(Protocol::V1, SESSION_RESUME, Some(SESSION), json!({}), false ; "v1_has_no_resume")]
-    #[test_case(Protocol::V2, SESSION_NEW, None, json!({"sessionId": SESSION}), true ; "v2_new_binds_the_answered_id")]
-    #[test_case(Protocol::V2, SESSION_RESUME, Some(SESSION), json!({}), true ; "v2_resume_binds_the_named_id")]
-    #[test_case(Protocol::V2, SESSION_FORK, Some(SOURCE_SESSION), json!({"sessionId": SESSION}), true ; "v2_fork_binds_the_answered_id")]
-    #[test_case(Protocol::V2, SESSION_LOAD, Some(SESSION), json!({}), false ; "v2_has_no_load")]
+    #[test_case(SESSION_NEW, None, json!({"sessionId": SESSION}), true ; "new_binds_the_answered_id")]
+    #[test_case(SESSION_LOAD, Some(SESSION), json!({}), true ; "load_binds_the_named_id")]
+    #[test_case(OTHER_METHOD, Some(SESSION), json!({}), false ; "another_method_binds_nothing")]
     #[tokio::test]
-    async fn opening_methods_bind_per_protocol(
-        protocol: Protocol,
-        method: &str,
-        named: Option<&str>,
-        answer: Value,
-        binds: bool,
-    ) {
-        let mut h = Harness::new(protocol).await;
+    async fn opening_methods_bind(method: &str, named: Option<&str>, answer: Value, binds: bool) {
+        let mut h = Harness::new().await;
         let mut params = json!({"cwd": FOLDER_A});
         if let Some(sid) = named {
             params["sessionId"] = json!(sid);
@@ -1421,13 +1277,11 @@ mod router_tests {
         }
     }
 
-    #[test_case(Protocol::V1, SESSION_CLOSE, true ; "v1_close_unbinds")]
-    #[test_case(Protocol::V1, SESSION_DELETE, false ; "v1_has_no_delete")]
-    #[test_case(Protocol::V2, SESSION_CLOSE, true ; "v2_close_unbinds")]
-    #[test_case(Protocol::V2, SESSION_DELETE, true ; "v2_delete_unbinds")]
+    #[test_case(SESSION_CLOSE, true ; "close_unbinds")]
+    #[test_case(OTHER_METHOD, false ; "another_method_does_not")]
     #[tokio::test]
-    async fn ending_methods_unbind_once_answered(protocol: Protocol, method: &str, unbinds: bool) {
-        let mut h = Harness::new(protocol).await;
+    async fn ending_methods_unbind_once_answered(method: &str, unbinds: bool) {
+        let mut h = Harness::new().await;
         let mut child = h.open_session(FOLDER_A, SESSION).await;
         let cancel = notification(SESSION_CANCEL, json!({"sessionId": SESSION}));
         h.client.send(&cancel).await;
@@ -1444,11 +1298,9 @@ mod router_tests {
         assert_eq!(h.router.session_folder(SESSION).is_none(), unbinds);
     }
 
-    #[test_case(Protocol::V1 ; "v1")]
-    #[test_case(Protocol::V2 ; "v2")]
     #[tokio::test]
-    async fn cancel_request_ids_are_rewritten_both_ways(protocol: Protocol) {
-        let mut h = Harness::new(protocol).await;
+    async fn cancel_request_ids_are_rewritten_both_ways() {
+        let mut h = Harness::new().await;
         let mut child = h.open_session(FOLDER_A, SESSION).await;
 
         h.client
@@ -1479,7 +1331,7 @@ mod router_tests {
 
     #[tokio::test]
     async fn asks_of_different_workers_never_collide() {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         let mut alpha = h.open_session(FOLDER_A, SESSION).await;
         let mut beta = h.open_session(FOLDER_B, OTHER_SESSION).await;
 
@@ -1497,51 +1349,10 @@ mod router_tests {
         assert_eq!(alpha.recv().await["result"]["for"], SESSION);
     }
 
-    #[test_case(Protocol::V1 ; "v1")]
-    #[test_case(Protocol::V2 ; "v2")]
-    #[tokio::test]
-    async fn subagents_route_to_their_parents_worker_until_an_ancestor_ends(protocol: Protocol) {
-        let mut h = Harness::new(protocol).await;
-        let mut child = h.open_session(FOLDER_A, SESSION).await;
-        h.announce(&mut child, SESSION, SUBAGENT).await;
-        h.announce(&mut child, SUBAGENT, GRANDCHILD).await;
-        h.assert_routed(&mut child, SUBAGENT).await;
-        h.assert_routed(&mut child, GRANDCHILD).await;
-
-        h.client
-            .send(&session_request(CLOSE_ID, SESSION_CLOSE, SESSION))
-            .await;
-        let close = child.recv().await;
-        child.answer(&close, json!({})).await;
-        assert_eq!(h.client.recv().await["id"], CLOSE_ID);
-        h.assert_unrouted(SUBAGENT).await;
-        h.assert_unrouted(GRANDCHILD).await;
-    }
-
-    #[test_case(Announcer::ParentsWorker, UNKNOWN_PARENT ; "unknown_parent")]
-    #[test_case(Announcer::OtherWorker, SESSION ; "parent_of_another_worker")]
-    #[tokio::test]
-    async fn subagent_binds_only_under_a_parent_its_worker_runs(
-        announcer: Announcer,
-        parent: &str,
-    ) {
-        let mut h = Harness::new(Protocol::V2).await;
-        let mut alpha = h.open_session(FOLDER_A, SESSION).await;
-        let mut beta = h.open_session(FOLDER_B, OTHER_SESSION).await;
-        let child = match announcer {
-            Announcer::ParentsWorker => &mut alpha,
-            Announcer::OtherWorker => &mut beta,
-        };
-        h.announce(child, parent, SUBAGENT).await;
-
-        h.assert_unrouted(SUBAGENT).await;
-    }
-
     #[tokio::test]
     async fn crash_fails_requests_naming_the_folder_until_the_session_ends() {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         let mut child = h.open_session(FOLDER_A, SESSION).await;
-        h.announce(&mut child, SESSION, SUBAGENT).await;
         h.client
             .send(&session_request(PROMPT_ID, SESSION_PROMPT, SESSION))
             .await;
@@ -1560,10 +1371,8 @@ mod router_tests {
             "the dead worker's ask is withdrawn"
         );
         assert!(h.router.session_folder(SESSION).is_none());
-        for sid in [SESSION, SUBAGENT] {
-            let later = h.prompt(sid).await;
-            assert_names(&later, FOLDER_A, CLOSED_OUTPUT);
-        }
+        let later = h.prompt(SESSION).await;
+        assert_names(&later, FOLDER_A, CLOSED_OUTPUT);
 
         h.client
             .send(&session_request(CLOSE_ID, SESSION_CLOSE, SESSION))
@@ -1572,21 +1381,18 @@ mod router_tests {
         assert_eq!(closed["id"], CLOSE_ID);
         assert_names(&closed, FOLDER_A, CLOSED_OUTPUT);
         h.assert_unrouted(SESSION).await;
-        h.assert_unrouted(SUBAGENT).await;
     }
 
-    #[test_case(Protocol::V1, SESSION_LOAD ; "v1_load")]
-    #[test_case(Protocol::V2, SESSION_RESUME ; "v2_resume")]
     #[tokio::test]
-    async fn session_of_a_dead_worker_reopens_in_a_new_one(protocol: Protocol, method: &str) {
-        let mut h = Harness::new(protocol).await;
+    async fn session_of_a_dead_worker_reopens_in_a_new_one() {
+        let mut h = Harness::new().await;
         drop(h.open_session(FOLDER_A, SESSION).await);
         let gone = h.prompt(SESSION).await;
         assert_names(&gone, FOLDER_A, CLOSED_OUTPUT);
 
         let reopen = request(
             json!(CLIENT_ID),
-            method,
+            SESSION_LOAD,
             json!({"sessionId": SESSION, "cwd": FOLDER_A}),
         );
         let mut child = h.ready_worker(&reopen).await;
@@ -1599,7 +1405,7 @@ mod router_tests {
 
     #[tokio::test]
     async fn worker_whose_output_ended_takes_no_new_session() {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         let FakeChild {
             mut input,
             output,
@@ -1622,7 +1428,7 @@ mod router_tests {
             titled(SHARED_SESSION, NEWEST, STORED_TITLE),
             listed(STORED_SESSION, OLDEST),
         ];
-        let mut h = Harness::with_stored(Protocol::V2, stored).await;
+        let mut h = Harness::with_stored(stored).await;
         let mut alpha = h.open_session(FOLDER_A, SESSION).await;
         let mut beta = h.open_session(FOLDER_B, OTHER_SESSION).await;
 
@@ -1667,7 +1473,7 @@ mod router_tests {
     #[tokio::test]
     async fn list_with_no_worker_answers_the_store() {
         let stored = vec![listed(STORED_SESSION, OLDEST)];
-        let mut h = Harness::with_stored(Protocol::V1, stored.clone()).await;
+        let mut h = Harness::with_stored(stored.clone()).await;
 
         h.list().await;
 
@@ -1676,7 +1482,7 @@ mod router_tests {
 
     #[tokio::test(start_paused = true)]
     async fn list_leaves_out_a_worker_that_does_not_answer() {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         let mut alpha = h.open_session(FOLDER_A, SESSION).await;
         let mut silent = h.open_session(FOLDER_B, OTHER_SESSION).await;
 
@@ -1695,7 +1501,7 @@ mod router_tests {
 
     #[tokio::test]
     async fn list_cancel_reaches_every_worker() {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         let mut alpha = h.open_session(FOLDER_A, SESSION).await;
         let mut beta = h.open_session(FOLDER_B, OTHER_SESSION).await;
         h.list().await;
@@ -1713,7 +1519,7 @@ mod router_tests {
 
     #[tokio::test]
     async fn one_worker_per_folder_gets_initialize_before_queued_requests() {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         for (n, folder) in [FOLDER_A, FOLDER_B, FOLDER_A].into_iter().enumerate() {
             h.client.send(&new_session(json!(n), folder)).await;
         }
@@ -1736,7 +1542,7 @@ mod router_tests {
 
     #[tokio::test]
     async fn shutdown_closes_worker_input() {
-        let mut h = Harness::new(Protocol::V2).await;
+        let mut h = Harness::new().await;
         let FakeChild {
             mut input, output, ..
         } = h.open_session(FOLDER_A, SESSION).await;

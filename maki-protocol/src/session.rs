@@ -4,8 +4,6 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures::Stream;
-use futures::channel::mpsc::UnboundedSender;
-use futures::future::BoxFuture;
 use maki_providers::{LOG_FORMAT_VERSION, TokenUsage as ProviderTokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,71 +68,6 @@ pub trait SessionApi: Send + Sync {
     /// What the host does before any session opens, as every
     /// `SessionInfo::host` says it again.
     fn info(&self) -> HostInfo;
-    /// Signs the user in to one of `HostInfo::logins` on the host, which
-    /// keeps the credentials (decision 9). Answers once the user has a page
-    /// to go to, or once the login ended when it needed nobody. A host with
-    /// no logins answers `ApiError::Unsupported` with [`feature::LOGIN`].
-    /// One login per provider runs at a time, a second is
-    /// `RejectCode::LoginInProgress`. `site` comes from the transport the
-    /// host serves the client on, never from the client.
-    async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError>;
-    /// Forgets what logging in to `provider` saved on the host.
-    async fn logout(&self, provider: &str) -> Result<(), ApiError>;
-}
-
-/// A provider the user can sign in to through the host.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LoginProvider {
-    pub id: String,
-    /// For people, like `OpenAI`.
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LoginRequest {
-    /// A `LoginProvider::id`. Any other is `RejectCode::InvalidValue`.
-    pub provider: String,
-    /// The folder whose plugins sign in to `provider`, for a host that runs
-    /// several folders' plugins apart, like `maki serve`. `None` leaves it
-    /// to the host, which refuses when more than one folder offers it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<PathBuf>,
-}
-
-/// Where the user signing in sits, which decides how the provider reaches
-/// them. Not serde, so no client can claim one over the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginSite {
-    /// On the host's machine, whose browser may reach the host's loopback.
-    Local,
-    /// On another machine. A login never waits there for a loopback
-    /// callback, which the user's browser cannot reach: it shows a device
-    /// code or reads a paste instead.
-    Remote,
-}
-
-/// What the user does to sign in, as `Ask::Auth` asks it within a session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LoginPage {
-    pub url: String,
-    /// The code a device flow has the user enter on the page.
-    pub code: Option<String>,
-    /// The login also reads what the user pastes, like a redirect URL that
-    /// could not reach the host.
-    pub paste: bool,
-}
-
-/// A login the host runs. Like a `Subscription`, it is a handle, not data.
-pub struct LoginFlow {
-    /// `None` when the login needed nobody, and `done` is ready.
-    pub page: Option<LoginPage>,
-    /// Takes each paste, for a page that reads them. Never a secret of the
-    /// client's: what the provider showed the user, typed back.
-    pub paste: UnboundedSender<String>,
-    /// Ends with the login, the credentials saved on the host. A login the
-    /// provider refused, or that ran out of time, is
-    /// `RejectCode::LoginFailed`. Dropping it gives the login up.
-    pub done: BoxFuture<'static, Result<(), ApiError>>,
 }
 
 /// The policy holds for the whole frame this open starts, so a client that
@@ -307,13 +240,9 @@ pub struct SessionInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub version: String,
-    /// [`feature`] key to version, as ACP capability `_meta` carries
-    /// `"sh.maki/<feature>": version`. A command whose feature is missing
-    /// gets `ApiError::Unsupported` with its key.
+    /// [`feature`] key to version. A command whose feature is missing gets
+    /// `ApiError::Unsupported` with its key.
     pub features: BTreeMap<String, u32>,
-    /// What `SessionApi::login` signs in to, as ACP `authMethods` offers it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub logins: Vec<LoginProvider>,
     /// The `LOG_FORMAT_VERSION` of the `Message`s the host sends. `Role` and
     /// `MessageKind` have no `Unknown`, and a new variant of either bumps it,
     /// so a client refuses a host newer than itself instead of dropping
@@ -332,7 +261,6 @@ impl Default for HostInfo {
         Self {
             version: String::new(),
             features: BTreeMap::new(),
-            logins: Vec::new(),
             message_format: message_format(),
             trusted: None,
         }
@@ -373,7 +301,6 @@ pub mod feature {
     pub const SUBAGENT_SEND: &str = "subagent_send";
     pub const BTW: &str = "btw";
     pub const SHELL: &str = "shell";
-    pub const RELOAD: &str = "reload";
     pub const READ_QUOTA: &str = "read_quota";
     pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
     pub const REMOVE_PERMISSION_RULE: &str = "remove_permission_rule";
@@ -381,8 +308,6 @@ pub mod feature {
     /// `Command::Ui`: the host serves plugin UI.
     pub const UI: &str = "ui";
     pub const ATTEND: &str = "attend";
-    /// `SessionApi::login`: the host signs users in to providers.
-    pub const LOGIN: &str = "login";
     pub const CANCEL: &str = "cancel";
     pub const CANCEL_SUBAGENT: &str = "cancel_subagent";
     pub const CANCEL_TOOL: &str = "cancel_tool";
@@ -448,9 +373,9 @@ pub enum LiveState {
     /// A run waits on an ask.
     RequiresAction,
     /// The host that owns the session stopped answering, like a crashed
-    /// worker. ACP v2 calls this `unknown`, but it is not our `Unknown`,
-    /// which is a state this build cannot name. The relay (WP13) says it
-    /// for a session whose worker died, never the owning host.
+    /// worker. It is not our `Unknown`, which is a state this build cannot
+    /// name. The relay (WP13) says it for a session whose worker died, never
+    /// the owning host.
     Unreachable,
     #[serde(skip)]
     Unknown(Value),
@@ -579,12 +504,8 @@ pub enum RejectCode {
     /// running: unknown, or already finished.
     NotRunning,
     /// `Command::TaskForget` named a task, or a part of one, that is not
-    /// finished, or a `Command::Reload` without `force` would cut work.
+    /// finished.
     StillRunning,
-    /// The provider refused a login, or it ran out of time.
-    LoginFailed,
-    /// A login to the provider is already running on the host.
-    LoginInProgress,
     #[serde(skip)]
     Unknown(Value),
 }

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::join;
-use maki_protocol::{LoginSite, SessionApi};
+use maki_protocol::SessionApi;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, copy_bidirectional, duplex,
     split,
@@ -96,7 +96,6 @@ impl Pipes {
             relay: false,
             background: false,
             home: None,
-            login_site: LoginSite::Remote,
         }
     }
 }
@@ -177,9 +176,9 @@ mod stuck_moves {
     use async_trait::async_trait;
     use maki_protocol::testing::FakeHost;
     use maki_protocol::{
-        ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, LoginFlow, LoginRequest,
-        LoginSite, OpenSession, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals,
-        SubscribeRequest, Subscription, SubscriptionId,
+        ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
+        SessionId, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
+        SubscriptionId,
     };
 
     /// The fake, whose plugins never answer a move and whose disk never says
@@ -232,14 +231,6 @@ mod stuck_moves {
 
         fn info(&self) -> HostInfo {
             self.0.info()
-        }
-
-        async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
-            self.0.login(req, site).await
-        }
-
-        async fn logout(&self, provider: &str) -> Result<(), ApiError> {
-            self.0.logout(provider).await
         }
     }
 }

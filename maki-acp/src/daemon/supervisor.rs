@@ -23,13 +23,11 @@ use maki_agent::session::StoredSession;
 use maki_config::project::{self, TrustMode};
 use maki_protocol::{
     ApiError, AskAnswer, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck,
-    CommandKey, DropReason, EventStream, HostInfo, ListFilter, LiveState, LoginFlow, LoginProvider,
-    LoginRequest, LoginSite, McpServerConfig, OpenSession, Policy, QueueItem, QueuedWork,
-    RejectCode, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary,
-    SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, UiSupport, feature,
+    CommandKey, DropReason, EventStream, HostInfo, ListFilter, LiveState, McpServerConfig,
+    OpenSession, Policy, QueueItem, QueuedWork, RejectCode, Sequenced, SessionApi, SessionEvent,
+    SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiSupport, feature,
 };
-use maki_server::services::login::{HostLogins, OAuthLogins};
 use maki_server::{HostSettings, host_info};
 use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
@@ -43,14 +41,12 @@ use tokio::time::{Instant, interval, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
-use self::reload::{served, with_reload};
 use super::VERSION;
 use crate::connection::lock;
 use crate::native::acks_late;
 use crate::remote_host::RemoteHost;
 use crate::router::{SHUTDOWN_GRACE, Spawner, Supervised, agent_name, supervise};
 
-mod reload;
 mod settings;
 
 /// A first start may install plugins before the worker answers.
@@ -80,13 +76,9 @@ const SPAWN_FAILED: &str = "could not start";
 const DRAINING: &str = "maki serve is stopping, so it opens no session";
 const BAD_CWD: &str = "cwd is not a usable folder";
 const BAD_SESSION_ID: &str = "not a session id";
-const NO_LOGIN: &str = "no login for this provider";
-const AMBIGUOUS_LOGIN: &str =
-    "more than one project offers this provider, name the folder to sign in from";
 const SHUT_DOWN: &str = "maki serve shut down";
 const WENT_AWAY: &str = "the worker went away as it started";
 const RESTARTING: &str = "the folder's worker is restarting, subscribe again and resend";
-const TRUST_CHANGED: &str = "the folder's trust changed";
 const NOT_CAUGHT_UP: &str = "the worker went away before the session caught up";
 const QUEUE_KEPT: &str = "the worker did not give up the session's queue in time";
 const UNWATCHED: &str = "no client watches the session, dropping what its last worker queued";
@@ -117,8 +109,8 @@ struct Worker {
     /// Let go for a new worker of the folder. Its sessions move there, so
     /// their streams end without the `SessionEnded` its wind down sends.
     retiring: Arc<AtomicBool>,
-    /// Calls that may leave a session or a login on it, which keep it
-    /// from being let go as idle.
+    /// Calls that may leave a session on it, which keep it from being let go
+    /// as idle.
     in_use: AtomicUsize,
     /// Read by each command on its way to the worker, so a restart waits
     /// those out before it takes the queues.
@@ -129,14 +121,6 @@ struct Worker {
 impl Worker {
     fn is_retiring(&self) -> bool {
         self.retiring.load(Ordering::Acquire)
-    }
-
-    fn offers(&self, provider: &str) -> bool {
-        self.host
-            .info()
-            .logins
-            .iter()
-            .any(|offered| offered.id == provider)
     }
 
     /// The sessions it runs now, `None` when it did not say in time.
@@ -254,9 +238,6 @@ struct Placed {
     config: StartConfig,
     /// What a client set, `None` for what the config says.
     workflow: Option<bool>,
-    /// The key of each acked reload, and whether it was forced. The worker that
-    /// took the command is gone when a client sends it again.
-    reloads: HashMap<CommandKey, bool>,
     /// What the daemon took out of its last worker's queue when it was let
     /// go. A worker keeps no queue across a restart, so these are sent
     /// again in the next one.
@@ -289,11 +270,6 @@ struct State {
     draining: bool,
     /// Set by a shutdown, after which not even held work starts a worker.
     stopped: bool,
-    /// Every folder that offered each plugin provider while the daemon
-    /// ran. A login that names no folder is refused once there were two,
-    /// even if one is gone since, so it never lands on whichever folder
-    /// happens to run.
-    offered: HashMap<String, HashSet<PathBuf>>,
     /// Folders whose worker ran another version, refused until a restart
     /// rather than started and refused again on each call.
     skewed: HashMap<PathBuf, ApiError>,
@@ -314,15 +290,14 @@ impl State {
 
     /// Marks `worker` as on its way out and takes it off its folder, so nothing
     /// new reaches it. Whoever gets `true` has to [`Inner::wind_down`] it.
-    fn let_go(&mut self, worker: &Worker, why: &str) -> bool {
+    fn let_go(&mut self, worker: &Worker) -> bool {
         if worker.retiring.swap(true, Ordering::AcqRel) {
             return false;
         }
         info!(
             worker = worker.id.0,
             folder = %worker.folder.display(),
-            why,
-            "restarting the folder's worker"
+            "the folder's trust changed, restarting its worker"
         );
         self.unlist(&worker.folder, worker.id);
         true
@@ -468,10 +443,6 @@ struct Inner {
     spawn: Spawner,
     storage: StateDir,
     feed_capacity: usize,
-    /// The built-in providers, signed in to here. The daemon loads no
-    /// plugin, so a plugin's provider is signed in to by the worker of a
-    /// folder that loaded it.
-    logins: HostLogins,
     state: Mutex<State>,
     /// Resends of held work under way, which keep the daemon busy until
     /// the new worker queued it.
@@ -513,12 +484,10 @@ impl Supervisor {
     /// `spawn` starts the worker of a folder. `feed_capacity` is how far a
     /// client may fall behind on a stream, as on any host.
     pub fn new(spawn: Spawner, storage: StateDir, feed_capacity: usize) -> Self {
-        let logins = HostLogins::new(Arc::new(OAuthLogins::builtin(storage.clone())));
         let inner = Arc::new(Inner {
             spawn,
             storage,
             feed_capacity,
-            logins,
             state: Mutex::default(),
             in_transit: AtomicUsize::new(0),
         });
@@ -777,9 +746,9 @@ impl Inner {
 
     /// For a trust that changed, unless the worker is on its way out already.
     async fn retire(self: &Arc<Self>, worker: &Arc<Worker>) {
-        let is_first = lock(&self.state).let_go(worker, TRUST_CHANGED);
+        let is_first = lock(&self.state).let_go(worker);
         if is_first {
-            Arc::clone(self).wind_down(Arc::clone(worker)).await;
+            self.wind_down(worker).await;
         }
     }
 
@@ -787,7 +756,7 @@ impl Inner {
     /// saving its sessions, which the new one resumes. Their queues are
     /// taken first, since the worker saves none. What a client watches is
     /// sent to the new one at once, and the rest is dropped.
-    async fn wind_down(self: Arc<Self>, worker: Arc<Worker>) {
+    async fn wind_down(self: &Arc<Self>, worker: &Arc<Worker>) {
         let _in_transit = InTransit::new(&self.in_transit);
         // A send that passed its check before the swap may still be queueing
         // an item, which must be in the queue taken below.
@@ -810,7 +779,7 @@ impl Inner {
         };
         // At once, so a worker that hangs costs one wait and not one per session.
         let takes = sessions.into_iter().map(async |(id, watched)| {
-            let Taken { queue, view } = take_queue(&worker, &id).await;
+            let Taken { queue, view } = take_queue(worker, &id).await;
             let mut state = lock(&self.state);
             let Some(placed) = state.sessions.get_mut(&id) else {
                 return;
@@ -824,7 +793,7 @@ impl Inner {
         });
         join_all(takes).await;
         worker.host.hang_up();
-        tokio::spawn(Arc::clone(&self).carry_held(worker));
+        tokio::spawn(Arc::clone(self).carry_held(Arc::clone(worker)));
     }
 
     /// Makes sure that `retired` goes, or its clients would read streams that
@@ -950,10 +919,10 @@ impl Inner {
             placed.opened = opened;
             return;
         }
-        let (held, reloads) = state
+        let held = state
             .sessions
             .remove(id)
-            .map(|placed| (placed.held, placed.reloads))
+            .map(|placed| placed.held)
             .unwrap_or_default();
         let placed = Placed {
             folder: worker.folder.clone(),
@@ -963,7 +932,6 @@ impl Inner {
             mcp_servers,
             config,
             workflow: None,
-            reloads,
             held,
         };
         state.sessions.insert(id.clone(), placed);
@@ -974,8 +942,8 @@ impl Inner {
     /// session. That worker's subscriptions went with it, so whoever comes
     /// first, the daemon or a client, takes them.
     async fn resend_held(&self, worker: &Worker, session: &SessionId, sub: &SubscriptionId) {
-        // A worker on its way out leaves them for the next one, and a reload that
-        // finds nothing at work waits for what is sent here.
+        // A worker on its way out leaves them for the next one, and one let go
+        // from now on waits for what is sent here.
         let _sending = worker.sends.read().await;
         if worker.is_retiring() || !self.keep_held_if_watched(session) {
             return;
@@ -1316,64 +1284,6 @@ impl Inner {
             .collect()
     }
 
-    fn providers(&self) -> Vec<LoginProvider> {
-        let mut providers = self.logins.providers();
-        for worker in self.running() {
-            for provider in worker.host.info().logins {
-                if providers.iter().all(|known| known.id != provider.id) {
-                    providers.push(provider);
-                }
-            }
-        }
-        providers
-    }
-
-    /// `None` signs in here. A plugin's provider signs in on the worker of
-    /// the folder `cwd` names, started if need be. Without one it goes to
-    /// the one folder that ever offered it, if that runs now. Folders load
-    /// plugins of their own, so one folder's provider never answers a
-    /// login meant for another's.
-    async fn login_host(
-        self: &Arc<Self>,
-        provider: &str,
-        cwd: Option<&Path>,
-    ) -> Result<Option<InUse>, ApiError> {
-        if self.logins.providers().iter().any(|own| own.id == provider) {
-            return Ok(None);
-        }
-        if let Some(cwd) = cwd {
-            let worker = self
-                .current_worker(&folder_of(cwd)?, Caller::Client)
-                .await?;
-            return match worker.offers(provider) {
-                true => Ok(Some(worker)),
-                false => Err(no_login(provider)),
-            };
-        }
-        let state = lock(&self.state);
-        if let Some(folders) = state.offered.get(provider)
-            && folders.len() > 1
-        {
-            return Err(ambiguous_login(provider, folders));
-        }
-        // The listed workers only: one taken off its folder is being let go.
-        let offering: Vec<&Arc<Worker>> = state
-            .folders
-            .values()
-            .filter_map(|(id, _)| state.workers.get(id))
-            .filter(|worker| !worker.host.is_gone() && !worker.is_retiring())
-            .filter(|worker| worker.offers(provider))
-            .collect();
-        match offering.as_slice() {
-            [] => Err(no_login(provider)),
-            [worker] => Ok(Some(InUse::new(Arc::clone(worker)))),
-            several => Err(ambiguous_login(
-                provider,
-                several.iter().map(|worker| &worker.folder),
-            )),
-        }
-    }
-
     async fn stored(&self, cwd: Option<PathBuf>) -> Result<Vec<SessionSummary>, ApiError> {
         let storage = self.storage.clone();
         let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
@@ -1430,7 +1340,6 @@ async fn start(inner: Weak<Inner>, id: WorkerId, folder: PathBuf) -> Result<Arc<
         lock(&inner.state).skewed.insert(folder, refused.clone());
         return Err(refused);
     }
-    let own = inner.logins.providers();
     // What the worker chose, not what the store says now: an answer given
     // while it started must still restart it.
     let trusted = info.trusted.unwrap_or_default();
@@ -1447,14 +1356,6 @@ async fn start(inner: Weak<Inner>, id: WorkerId, folder: PathBuf) -> Result<Arc<
     });
     {
         let mut state = lock(&inner.state);
-        let plugins = info
-            .logins
-            .iter()
-            .filter(|provider| own.iter().all(|built_in| built_in.id != provider.id));
-        for provider in plugins {
-            let folders = state.offered.entry(provider.id.clone()).or_default();
-            folders.insert(worker.folder.clone());
-        }
         state.workers.insert(id, Arc::clone(&worker));
     }
     tokio::spawn(watch(Arc::downgrade(&inner), Arc::clone(&worker)));
@@ -1775,7 +1676,7 @@ impl SessionApi for Supervisor {
                 };
                 let info = worker.host.open(request).await?;
                 inner.place(&info.id, &worker, policy, mcp_servers, config);
-                Ok(served(info))
+                Ok(info)
             }
             OpenSession::Resume {
                 id,
@@ -1804,7 +1705,7 @@ impl SessionApi for Supervisor {
                     };
                     let info = worker.host.open(request).await?;
                     inner.place(&info.id, &worker, policy, mcp_servers, config);
-                    return Ok(served(info));
+                    return Ok(info);
                 }
                 let folder = match &cwd {
                     Some(cwd) => folder_of(cwd)?,
@@ -1820,7 +1721,7 @@ impl SessionApi for Supervisor {
                 };
                 let info = worker.host.open(request).await?;
                 inner.place(&info.id, &worker, policy, mcp_servers, config);
-                Ok(served(info))
+                Ok(info)
             }
             // A source live in another folder's worker forks from storage
             // here: the fork must run on its own folder's stack.
@@ -1849,7 +1750,7 @@ impl SessionApi for Supervisor {
                 };
                 let info = worker.host.open(request).await?;
                 inner.place(&info.id, &worker, policy, mcp_servers, config);
-                Ok(served(info))
+                Ok(info)
             }
             OpenSession::Unknown(raw) => Err(ApiError::Unsupported {
                 feature: feature::unknown(None, &raw),
@@ -1909,7 +1810,7 @@ impl SessionApi for Supervisor {
     /// A trust answer that changed the folder's trust restarts the worker
     /// once acked (decision 10). A worker being let go takes no command, as
     /// its queue is taken for the next one, and the restart waits for the
-    /// commands already on their way. [`Command::Reload`] is the daemon's own.
+    /// commands already on their way.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -1918,9 +1819,6 @@ impl SessionApi for Supervisor {
     ) -> Result<CommandAck, ApiError> {
         let (session, worker) = self.inner.subscribed(sub)?;
         let worker = worker.ok_or_else(|| not_subscribed(sub))?;
-        if let Command::Reload { force } = cmd {
-            return self.inner.reload(&worker, &session, key, force).await;
-        }
         // A `maki trust` change since the worker started reaches it at its
         // next prompt at the latest, which must not run under the old trust.
         let starts_work = matches!(&cmd, Command::Prompt { .. } | Command::Steer { .. });
@@ -2065,40 +1963,9 @@ impl SessionApi for Supervisor {
     }
 
     /// The same as a worker says, since every worker is this build's `maki
-    /// acp`, with the plugin providers of the workers running now, and what the
-    /// daemon does itself.
+    /// acp`.
     fn info(&self) -> HostInfo {
-        with_reload(host_info(true, false, self.inner.providers()))
-    }
-
-    /// `site` is the daemon's transport's. A worker serves its own clients
-    /// as remote too, so one that signs in does it the same way. The worker
-    /// is held until the login ends, however long the user takes.
-    async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
-        let cwd = req.cwd.clone();
-        match self.inner.login_host(&req.provider, cwd.as_deref()).await? {
-            None => self.inner.logins.start(req, site).await,
-            Some(worker) => {
-                let flow = worker.host.login(req, site).await?;
-                let done = flow.done;
-                Ok(LoginFlow {
-                    done: Box::pin(async move {
-                        let _held = worker;
-                        done.await
-                    }),
-                    ..flow
-                })
-            }
-        }
-    }
-
-    /// A logout names no folder, so a provider several folders offer is
-    /// refused.
-    async fn logout(&self, provider: &str) -> Result<(), ApiError> {
-        match self.inner.login_host(provider, None).await? {
-            None => self.inner.logins.logout(provider).await,
-            Some(worker) => worker.host.logout(provider).await,
-        }
+        host_info(true, false)
     }
 }
 
@@ -2192,18 +2059,6 @@ fn transport(message: &str) -> ApiError {
     }
 }
 
-fn ambiguous_login<'a>(provider: &str, folders: impl IntoIterator<Item = &'a PathBuf>) -> ApiError {
-    let mut folders: Vec<String> = folders
-        .into_iter()
-        .map(|folder| folder.display().to_string())
-        .collect();
-    folders.sort();
-    ApiError::Rejected {
-        code: RejectCode::InvalidValue,
-        message: format!("{AMBIGUOUS_LOGIN}: {provider} ({})", folders.join(", ")),
-    }
-}
-
 /// A worker of another build may read the wire differently.
 fn skewed(folder: &Path, version: &str) -> ApiError {
     ApiError::Incompatible {
@@ -2211,13 +2066,6 @@ fn skewed(folder: &Path, version: &str) -> ApiError {
             "{} runs maki {version}, but maki serve runs {VERSION}: {RESTART_HINT}",
             agent_name(folder)
         ),
-    }
-}
-
-fn no_login(provider: &str) -> ApiError {
-    ApiError::Rejected {
-        code: RejectCode::InvalidValue,
-        message: format!("{NO_LOGIN}: {provider}"),
     }
 }
 

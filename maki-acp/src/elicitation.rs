@@ -98,13 +98,6 @@ pub fn form_request(
     CreateElicitationRequest::new(ElicitationFormMode::new(scope, schema), message)
 }
 
-/// Whether the user went to a sign-in page. That answers nothing: the
-/// provider tells the host once the login went through, or the user pastes
-/// a code back through `_sh.maki/auth/code` (decision 9).
-pub fn accepted(result: Option<Value>) -> bool {
-    result.is_some_and(|response| response["action"] == ACCEPT_ACTION)
-}
-
 fn answer_values(value: Option<ElicitationContentValue>) -> Vec<String> {
     match value {
         Some(ElicitationContentValue::String(s)) if !s.trim().is_empty() => {
@@ -246,13 +239,6 @@ mod tests {
     fn typed_text_is_sent_along_with_the_pick(content: Value, expected: AskAnswer) {
         let result = serde_json::json!({ "action": "accept", "content": content });
         assert_eq!(answer(Some(result), QUESTION_COUNT), expected);
-    }
-
-    #[test_case(Some(serde_json::json!({ "action": "accept" })), true ; "went_to_the_page")]
-    #[test_case(Some(serde_json::json!({ "action": "decline" })), false ; "decline")]
-    #[test_case(None, false ; "error_response")]
-    fn only_an_accept_says_the_user_went_to_the_page(result: Option<Value>, expected: bool) {
-        assert_eq!(accepted(result), expected);
     }
 
     #[test]

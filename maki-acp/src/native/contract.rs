@@ -1,7 +1,7 @@
 //! The `SessionApi` contract across the native wire: the API suite on a
 //! [`RemoteHost`] that reaches a [`LocalHost`](maki_server::LocalHost)
 //! through `maki acp` over a pipe. Then what only a wire can break: order,
-//! a lost connection, values one side cannot name, and where a login runs.
+//! a lost connection, and values one side cannot name.
 //! [`rtt`] runs the same at a far host's latency, and checks the budgets
 //! latency must not break.
 
@@ -23,16 +23,13 @@ use maki_protocol::testing::FakeHost;
 use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
     ApiError, AskAnswer, AskKinds, Attendance, CancelTarget, ClientInfo, ClientKind, Command,
-    CommandAck, CommandKey, HostInfo, ListFilter, LogEpoch, LoginFlow, LoginPage, LoginRequest,
-    LoginSite, OpenSession, PermissionAnswer, PermissionRule, PromptInput, RejectCode, RuleEffect,
-    RuleLayer, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionView,
-    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, ToolCallId, UiSupport,
+    CommandAck, CommandKey, HostInfo, ListFilter, LogEpoch, OpenSession, PermissionAnswer,
+    PermissionRule, PromptInput, RejectCode, RuleEffect, RuleLayer, Seq, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
+    Subscription, SubscriptionId, ToolCallId, UiSupport,
 };
 use maki_providers::LOG_FORMAT_VERSION;
-use maki_server::testing::{
-    Case, LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL, Turn, Watch, guarded_call,
-    scripted_host,
-};
+use maki_server::testing::{Case, Turn, Watch, guarded_call, scripted_host};
 use maki_server::{HostSettings, every_case};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -79,7 +76,6 @@ const OPEN_FAILED: &str = "the session opens";
 const SUBSCRIBE_FAILED: &str = "the subscription is made";
 const SEND_FAILED: &str = "the command is sent";
 const CLOSE_FAILED: &str = "the session closes";
-const LOGIN_FAILED: &str = "the login starts";
 const STREAM_ENDED: &str = "the stream ends only when told to";
 const NO_PIPE: &str = "dialed only once";
 const RESUME_DIVERGED: &str = "the rebound stream folds to another view";
@@ -470,41 +466,6 @@ fn future_event(seq: u64) -> Sequenced {
         by: None,
         event: SessionEvent::Unknown(json!({ TYPE_FIELD: FUTURE_EVENT, FUTURE_FIELD: seq })),
     }
-}
-
-/// Where the user sits is the transport's to say, never the client's: a
-/// client that claims to sit by the host still gets the device code a
-/// remote one does (decision 9). Its paste signs it in on the host.
-#[tokio::test(start_paused = true)]
-async fn a_login_runs_where_the_transport_says() {
-    let cwd = TempDir::new().unwrap();
-    let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-    let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
-    let remote = remote_host(&pipes, FEED_CAPACITY).await;
-    assert!(
-        remote
-            .info()
-            .logins
-            .iter()
-            .any(|login| login.id == LOGIN_PROVIDER)
-    );
-
-    let request = LoginRequest {
-        provider: LOGIN_PROVIDER.into(),
-        cwd: None,
-    };
-    let LoginFlow { page, paste, done } = remote
-        .login(request, LoginSite::Local)
-        .await
-        .expect(LOGIN_FAILED);
-    let shown = LoginPage {
-        url: LOGIN_URL.into(),
-        code: Some(LOGIN_CODE.into()),
-        paste: true,
-    };
-    assert_eq!(page, Some(shown));
-    paste.unbounded_send(LOGIN_PASTE.into()).unwrap();
-    assert_eq!(done.await, Ok(()));
 }
 
 /// A maki that only speaks ACP answers a maki peer's `initialize` with

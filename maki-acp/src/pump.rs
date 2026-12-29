@@ -90,21 +90,16 @@ struct Pump {
 }
 
 /// How the client's answer to an ask reads.
-pub(crate) enum Reading {
+enum Reading {
     Permission,
     Question { count: usize },
-    Login,
 }
 
 impl Reading {
-    /// `None` leaves the ask open: a sign-in page the user went to is
-    /// answered by their paste, or resolved by the host once the provider
-    /// signed them in.
-    fn answer(self, result: Result<Value, RpcError>) -> Option<AskAnswer> {
+    fn answer(self, result: Result<Value, RpcError>) -> AskAnswer {
         match self {
-            Self::Permission => Some(permissions::answer(result.ok())),
-            Self::Question { count } => Some(elicitation::answer(result.ok(), count)),
-            Self::Login => (!elicitation::accepted(result.ok())).then_some(AskAnswer::Dismissed),
+            Self::Permission => permissions::answer(result.ok()),
+            Self::Question { count } => elicitation::answer(result.ok(), count),
         }
     }
 }
@@ -380,7 +375,7 @@ impl Pump {
 /// `$/cancel_request`. A client that went away answered nothing: leaving
 /// only detaches (decision 4), so the ask waits for another client or for
 /// `unattended_asks` (decision 7), never denied for it.
-pub(crate) fn put_ask(
+fn put_ask(
     conn: &Connection,
     method: &str,
     params: Value,
@@ -396,10 +391,13 @@ pub(crate) fn put_ask(
         if response.is_err() && conn.is_closed() {
             return;
         }
-        let (Some(answer), Some(host)) = (reading.answer(response), host.upgrade()) else {
+        let Some(host) = host.upgrade() else {
             return;
         };
-        let command = Command::Answer { ask, answer };
+        let command = Command::Answer {
+            ask,
+            answer: reading.answer(response),
+        };
         if let Err(e) = host.send(&subscription, command_key(), command).await {
             debug!(error = %e, "the host took no answer");
         }
@@ -456,7 +454,7 @@ pub(crate) fn rpc_error(error: AcpError) -> RpcError {
 
 /// Clients show `message`, not `data`, so a failure other than auth puts
 /// its own message there.
-pub(crate) fn prompt_error(failure: &Failure) -> RpcError {
+fn prompt_error(failure: &Failure) -> RpcError {
     let error = match failure.kind {
         FailureKind::Auth => AcpError::auth_required(),
         FailureKind::Other | FailureKind::Unknown(_) => {
@@ -478,7 +476,7 @@ fn prompt_answer(outcome: &RunOutcome) -> Result<Value, RpcError> {
 }
 
 /// Whether a run of `cause` took `item`.
-pub(crate) fn runs_item(cause: &RunCause, item: &QueueItemId) -> bool {
+fn runs_item(cause: &RunCause, item: &QueueItemId) -> bool {
     match cause {
         RunCause::Prompt { items } => items.contains(item),
         RunCause::Compact { item: compacted } => compacted == item,

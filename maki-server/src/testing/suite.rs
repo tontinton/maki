@@ -55,7 +55,6 @@ const FOURTH: &str = "k-4";
 const FIFTH: &str = "k-5";
 const SIXTH: &str = "k-6";
 const SEVENTH: &str = "k-7";
-const NEVER_QUEUED: &str = "k-never-queued";
 const PROMPT: &str = "do the thing";
 const FOLLOW_UP: &str = "and the docs too";
 const DRAFT: &str = "half a thought";
@@ -118,7 +117,6 @@ const WRITE_FAILED: &str = "the case sets up its folder";
 const NO_CONFIG: &str = "a session announces its config";
 const NOT_EXPANDED: &str = "the host expands the command before the model reads it";
 const NOT_ONE_END: &str = "each queued item ends with exactly one terminal fact";
-const NOT_MOVED: &str = "a moved item lands right before the one it names, or last";
 const NOT_STEERED: &str = "a prompt queued behind a run joins it at its next turn boundary";
 const NOT_READ: &str = "the model reads a prompt that joined its run, under its key";
 const NOT_BATCHED: &str = "prompts that queued up behind a run go out as one run";
@@ -208,7 +206,6 @@ pub enum Case {
     ModelPolicyIsEnforced,
     SlashCommandsExpandOnTheHost,
     EveryItemEndsOnce,
-    QueueMoveNamesItsPlace,
     UiGoesToItsAudience,
     PluginListsSurviveAReconnect,
     AttendReroutesAPendingAsk,
@@ -298,7 +295,6 @@ macro_rules! every_case {
         #[test_case::test_case(Case::ModelPolicyIsEnforced ; "model_policy_is_enforced")]
         #[test_case::test_case(Case::SlashCommandsExpandOnTheHost ; "slash_commands_expand_on_the_host")]
         #[test_case::test_case(Case::EveryItemEndsOnce ; "every_item_ends_once")]
-        #[test_case::test_case(Case::QueueMoveNamesItsPlace ; "queue_move_names_its_place")]
         #[test_case::test_case(Case::UiGoesToItsAudience ; "ui_goes_to_its_audience")]
         #[test_case::test_case(Case::PluginListsSurviveAReconnect ; "plugin_lists_survive_a_reconnect")]
         #[test_case::test_case(Case::AttendReroutesAPendingAsk ; "attend_reroutes_a_pending_ask")]
@@ -473,7 +469,7 @@ impl Case {
             Self::DeclinedReplyIsTakenBack => vec![Turn::Decline(PARTIAL)],
             Self::ResumeRunsWhereTheClientIs => vec![Turn::Text(REPLY), Turn::Text(REPLY)],
             Self::SlashCommandsExpandOnTheHost => vec![Turn::Text(REPLY), Turn::Text(SUMMARY)],
-            Self::EveryItemEndsOnce | Self::QueueMoveNamesItsPlace => vec![Turn::Stall(THINKING)],
+            Self::EveryItemEndsOnce => vec![Turn::Stall(THINKING)],
             Self::SeveralSubscribersShareOneLog => vec![Turn::Text(REPLY)],
             Self::AnswerRaceFirstWins
             | Self::UnattendedAskWaits
@@ -553,7 +549,6 @@ impl Case {
                 slash_commands_expand_on_the_host(api, cwd).await;
             }
             Self::EveryItemEndsOnce => every_item_ends_once(api, cwd).await,
-            Self::QueueMoveNamesItsPlace => queue_move_names_its_place(api, cwd).await,
             Self::UiGoesToItsAudience => ui_goes_to_its_audience(api, cwd).await,
             Self::PluginListsSurviveAReconnect => {
                 plugin_lists_survive_a_reconnect(api, cwd).await;
@@ -1498,7 +1493,6 @@ async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
         (feature::TASK_FORGET, forget),
         (feature::HOLD_WAKES, Command::HoldWakes { on: true }),
         (feature::CANCEL_SHELL, cancel_shell),
-        (feature::RELOAD, Command::Reload { force: true }),
         (feature::READ_QUOTA, Command::ReadQuota),
         (feature::READ_PERMISSION_RULES, Command::ReadPermissionRules),
         (feature::REMOVE_PERMISSION_RULE, remove_rule),
@@ -2472,65 +2466,6 @@ async fn every_item_ends_once(api: &dyn SessionApi, cwd: &Path) {
         ),
     ]);
     assert_eq!(ends, expected, "{NOT_ONE_END}");
-}
-
-/// A move names the item it goes before, or none for the end, so it lands
-/// where asked however the queue changed meanwhile. Naming an item that is
-/// not queued is refused like moving one, and changes nothing.
-async fn queue_move_names_its_place(api: &dyn SessionApi, cwd: &Path) {
-    let session = open(api, cwd).await;
-    let mut watch = Watch::attach(api, &session, interactive()).await;
-    api.send(&watch.id, key(FIRST), prompt())
-        .await
-        .expect(SEND_FAILED);
-    watch
-        .find(|event| matches!(event.event, SessionEvent::MessageChunk { .. }).then_some(()))
-        .await;
-    let queued = [SECOND, THIRD, FOURTH];
-    for item in queued {
-        api.send(&watch.id, key(item), prompt())
-            .await
-            .expect(SEND_FAILED);
-    }
-    let queue_changed = |event: &Sequenced| match &event.event {
-        SessionEvent::Queue { items } => Some(items.len()),
-        _ => None,
-    };
-    while watch.find(queue_changed).await < queued.len() {}
-    let move_item = |item: &str, before: Option<&str>| Command::QueueMove {
-        item: QueueItemId(item.into()),
-        before: before.map(|before| QueueItemId(before.into())),
-    };
-    let order = |watch: &Watch| -> Vec<String> {
-        watch
-            .view
-            .queue
-            .iter()
-            .map(|item| item.id.0.clone())
-            .collect()
-    };
-
-    api.send(&watch.id, key(FIFTH), move_item(FOURTH, Some(SECOND)))
-        .await
-        .expect(SEND_FAILED);
-    watch.find(queue_changed).await;
-    assert_eq!(order(&watch), [FOURTH, SECOND, THIRD], "{NOT_MOVED}");
-
-    let unknown = api
-        .send(&watch.id, key(SIXTH), move_item(SECOND, Some(NEVER_QUEUED)))
-        .await;
-    assert!(
-        rejected_with(&unknown, &RejectCode::ItemNotQueued),
-        "{unknown:?}"
-    );
-
-    api.send(&watch.id, key(SEVENTH), move_item(FOURTH, None))
-        .await
-        .expect(SEND_FAILED);
-    watch.find(queue_changed).await;
-    assert_eq!(order(&watch), [SECOND, THIRD, FOURTH], "{NOT_MOVED}");
-
-    api.close(session).await.expect(CLOSE_FAILED);
 }
 
 /// Per item, each fact that ended it: `None` for its run's end, the reason

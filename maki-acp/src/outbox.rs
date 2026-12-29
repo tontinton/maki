@@ -108,7 +108,6 @@ impl Offline {
             Command::SetDraft { .. } => Self::KeepNewest,
             Command::Rewind { .. }
             | Command::Shell { .. }
-            | Command::Reload { .. }
             | Command::RemovePermissionRule { .. }
             | Command::EndInput
             | Command::Ui { .. }
@@ -118,7 +117,6 @@ impl Offline {
             | Command::Unknown(_) => Self::Refuse,
             Command::Prompt { .. }
             | Command::QueueRemove { .. }
-            | Command::QueueMove { .. }
             | Command::Steer { .. }
             | Command::Cancel {
                 target:

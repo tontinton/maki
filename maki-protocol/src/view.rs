@@ -10,9 +10,9 @@ use crate::ask::Ask;
 use crate::command::{DraftWriters, Mode};
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
-    McpServer, ModelInfo, Origin, PermissionRules, PlanEntry, ProviderQuota, QueueItem, RunCause,
-    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd,
-    SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
+    McpServer, ModelInfo, Origin, PermissionRules, ProviderQuota, QueueItem, RunCause, RunOutcome,
+    Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd, SubagentOptions,
+    ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
 };
 use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
@@ -47,8 +47,6 @@ pub struct SessionView {
     /// `calls`, since a reset can drop the call while its subagent or a late
     /// report would still list the task. Read with [`Self::is_forgotten`].
     pub forgotten: BTreeSet<(ToolCallId, Option<String>)>,
-    /// The todo list.
-    pub plan: Vec<PlanEntry>,
     /// In plan mode always the file `config` names.
     pub plan_file: Option<PlanFile>,
     pub config: Option<SessionConfig>,
@@ -422,7 +420,6 @@ impl SessionView {
                 }
             }
             SessionEvent::Background { tasks } => self.background.clone_from(tasks),
-            SessionEvent::Plan { entries } => self.plan.clone_from(entries),
             SessionEvent::PlanFile {
                 path,
                 shown,

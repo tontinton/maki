@@ -17,7 +17,6 @@ use maki_providers::model::Model;
 use maki_storage::StateDir;
 
 use crate::host::{SessionFactory, SetupRequest, TrustGate};
-use crate::services::login::{Logins, OAuthLogins};
 use crate::services::mcp::{self, McpStartup};
 use crate::services::trust::{self, AskTrust};
 
@@ -88,10 +87,6 @@ impl SessionFactory for StackFactory {
 
     fn model_policy(&self) -> Arc<ModelPolicy> {
         Arc::clone(&self.model_policy)
-    }
-
-    fn logins(&self) -> Option<Arc<dyn Logins>> {
-        Some(Arc::new(OAuthLogins::new(self.storage.clone())))
     }
 
     fn trust_gate(&self, cwd: &Path) -> Option<TrustGate> {

@@ -719,7 +719,6 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     if let Some(rules) = &view.permission_rules {
         prefix.push(None, SessionEvent::PermissionRules(rules.clone()));
     }
-    prefix.replace(&view.plan, |entries| SessionEvent::Plan { entries });
     prefix.replace(&view.queue, |items| SessionEvent::Queue { items });
     prefix.replace(&view.clients, |clients| SessionEvent::Clients { clients });
     let model = view

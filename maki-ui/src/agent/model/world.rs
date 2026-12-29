@@ -38,10 +38,9 @@ use tokio::time::sleep;
 use super::Step::{
     Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
     Finish, ForgetTask, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
-    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
-    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove,
-    Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode,
-    UnblockDisk, Wait,
+    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt,
+    PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest,
+    Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
 };
 use super::disk::Disk;
 use super::overheard::Overheard;
@@ -762,15 +761,6 @@ impl World {
                 };
                 self.doom(&item, Fate::Dropped);
                 self.phone.send(Command::QueueRemove { item });
-            }
-            PhoneMove(nth) => {
-                let Some(item) = self.phone_item(nth, false).await else {
-                    return Ok(());
-                };
-                let first = self.phone.view.queue.first().map(|it| it.id.clone());
-                let before = first.filter(|first| *first != item);
-                self.is_reordered = true;
-                self.phone.send(Command::QueueMove { item, before });
             }
             PhoneRewind(nth) => {
                 let prompts: Vec<MessageId> = self

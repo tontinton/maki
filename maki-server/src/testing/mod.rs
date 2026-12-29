@@ -4,7 +4,6 @@
 //! `RemoteHost`.
 
 mod bodies;
-mod login;
 mod provider;
 pub mod sessions;
 mod suite;
@@ -26,16 +25,11 @@ use maki_storage::StateDir;
 use tempfile::TempDir;
 
 pub use bodies::{BodyEdit, LiveBody, body_edit, body_runner};
-pub use login::{
-    LOGIN_CODE, LOGIN_PASTE, LOGIN_PROVIDER, LOGIN_URL, SIGNED_IN_PROVIDER, ScriptedLogins,
-    WRONG_PASTE,
-};
 pub use provider::{ScriptedProvider, Turn};
 pub use suite::{Case, Watch, body_lines, chatty_call, guarded_call};
 pub use tools::{CHATTY_LINE_GAP, chatty_line};
 
 use crate::host::{HostParams, HostSettings, LocalHost, SessionFactory, SetupRequest, TrustGate};
-use crate::services::login::Logins;
 use crate::services::trust::{self, AskTrust};
 
 /// The one model spec the scripted policy refuses.
@@ -85,8 +79,7 @@ pub fn asking_trust_host(provider: ScriptedProvider, storage: StateDir, cwd: &Pa
 }
 
 /// Every session on the scripted model with default config, trusted for
-/// the session only. Its model policy refuses [`EXCLUDED_MODEL`], and it
-/// signs in through [`ScriptedLogins`].
+/// the session only. Its model policy refuses [`EXCLUDED_MODEL`].
 pub struct ScriptedStack {
     connector: Arc<dyn Connector>,
     registry: Arc<ToolRegistry>,
@@ -159,10 +152,6 @@ impl SessionFactory for ScriptedStack {
 
     fn connector(&self) -> Option<Arc<dyn Connector>> {
         Some(Arc::clone(&self.connector))
-    }
-
-    fn logins(&self) -> Option<Arc<dyn Logins>> {
-        Some(Arc::new(ScriptedLogins))
     }
 
     fn trust_gate(&self, cwd: &Path) -> Option<TrustGate> {

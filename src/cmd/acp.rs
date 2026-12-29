@@ -7,7 +7,6 @@ use color_eyre::eyre::bail;
 
 use maki_acp::{AcpParams, RELAYED_ENV};
 use maki_agent::CancelToken;
-use maki_protocol::LoginSite;
 use maki_server::services::mcp::McpStartup;
 use maki_server::services::trust::AskTrust;
 use maki_server::{ENDED_LOG_BYTES, HostParams, HostSettings, LuaHost, StackFactory};
@@ -15,14 +14,11 @@ use maki_server::{ENDED_LOG_BYTES, HostParams, HostSettings, LuaHost, StackFacto
 use crate::bootstrap::{Bootstrap, Mode};
 use crate::cli::Cli;
 
-/// `login_site` is where the clients sit, as the process that spawned this
-/// one says: over stdio the user sits at this machine or reached it over
-/// ssh, which the provider's login tells by itself, and a daemon's worker
-/// serves remote clients. `ask_trust` is set by the daemon, which restarts
-/// the worker once an answer changed the folder's trust, and reads the
-/// trust it started with from its `HostInfo`. `attach` serves the client
-/// from this machine's `maki serve` instead, with no stack of its own.
-pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool, attach: bool) -> Result<()> {
+/// `ask_trust` is set by the daemon, which restarts the worker once an answer
+/// changed the folder's trust, and reads the trust it started with from its
+/// `HostInfo`. `attach` serves the client from this machine's `maki serve`
+/// instead, with no stack of its own.
+pub async fn run(cli: Cli, ask_trust: bool, attach: bool) -> Result<()> {
     if attach {
         return attached(cli).await;
     }
@@ -64,7 +60,6 @@ pub async fn run(cli: Cli, login_site: LoginSite, ask_trust: bool, attach: bool)
         child_env,
         relay,
         background: launch.cli.background_wait().is_some(),
-        login_site,
         stop: interrupt.stop(),
     })
     .await?;

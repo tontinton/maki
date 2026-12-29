@@ -1,9 +1,8 @@
 //! ACP v1 on stdio, as a client of the process's own [`LocalHost`]. Sessions
 //! of the launch folder run here, those of other folders in a worker per
 //! folder through the [`Router`]. What the client sees of a session is its
-//! pump's translation of the host's events. A client whose `initialize` asks
-//! for v2 is served by [`crate::v2`] instead, and a maki peer by the native
-//! wire.
+//! pump's translation of the host's events. A maki peer is served by the native
+//! wire instead.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -21,15 +20,15 @@ use agent_client_protocol_schema::v1::{
     SetSessionModeResponse,
 };
 use color_eyre::eyre::eyre;
-use futures::future::{BoxFuture, join, join_all, join3};
+use futures::future::{BoxFuture, join, join_all};
 use futures::{StreamExt, stream};
 use maki_agent::CancelToken;
 use maki_otel::emit::{START_FRESH, START_RESUME, session_started};
 use maki_protocol::{
-    ApiError, CancelTarget, Command, ConfigChange, EventStream, ListFilter, LoginSite, OpenSession,
-    Policy, QueueItemId, RejectCode, SessionApi, SessionEvent, SessionId as HostSessionId,
-    SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, TokenUsage,
+    ApiError, CancelTarget, Command, ConfigChange, EventStream, ListFilter, OpenSession, Policy,
+    QueueItemId, RejectCode, SessionApi, SessionEvent, SessionId as HostSessionId, SessionInfo,
+    SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    TokenUsage,
 };
 use maki_server::services::models;
 use maki_server::{HostParams, LocalHost};
@@ -44,15 +43,13 @@ use tracing::{debug, info, warn};
 
 use crate::connection::{Connection, INVALID_PARAMS, Request, Responder, RpcError, lock};
 use crate::front::{
-    self, ByPeer, Front, Held, Incoming, Leftover, Methods, api_error, invalid_params, not_found,
-    parse,
+    self, ByPeer, Front, Incoming, Leftover, api_error, invalid_params, not_found, parse,
 };
 use crate::pump::{
     self, Offer, PendingPrompt, PumpParams, SharedOffer, SharedPrompt, command_key, encode,
     rpc_error,
 };
-use crate::router::{Owner, Protocol, Router};
-use crate::v2::{self, Negotiated};
+use crate::router::{Owner, Router};
 use crate::{AcpParams, AttachParams, methods, native, translate};
 
 const CLIENT_PEER: &str = "the ACP client";
@@ -60,7 +57,7 @@ const PROMPT_RUNNING: &str = "a prompt is already running";
 const UNKNOWN_MODE: &str = "unknown mode";
 const UNKNOWN_CONFIG: &str = "unknown config option";
 const MODEL_NOT_VALUE_ID: &str = "model must be a value id";
-pub(crate) const SHUTTING_DOWN: &str = "the agent is shutting down";
+const SHUTTING_DOWN: &str = "the agent is shutting down";
 const NO_ROUTER: &str = "the client connection built no router";
 const SESSION_NEW: &str = AGENT_METHOD_NAMES.session_new;
 const SESSION_LOAD: &str = AGENT_METHOD_NAMES.session_load;
@@ -68,22 +65,23 @@ const SESSION_PROMPT: &str = AGENT_METHOD_NAMES.session_prompt;
 const SESSION_SET_MODE: &str = AGENT_METHOD_NAMES.session_set_mode;
 const SESSION_SET_CONFIG_OPTION: &str = AGENT_METHOD_NAMES.session_set_config_option;
 const SESSION_CLOSE: &str = AGENT_METHOD_NAMES.session_close;
-const METHODS: Methods = Methods {
-    opens: &[SESSION_NEW, SESSION_LOAD],
-    served: &[
-        SESSION_NEW,
-        SESSION_LOAD,
-        SESSION_PROMPT,
-        SESSION_SET_MODE,
-        SESSION_SET_CONFIG_OPTION,
-        SESSION_CLOSE,
-    ],
-};
+/// The methods that open a session, which may run in another folder's worker.
+pub(crate) const OPENS: [&str; 2] = [SESSION_NEW, SESSION_LOAD];
+/// The methods the dispatch loop answers. The router and the owner answer the
+/// rest.
+pub(crate) const SERVED: [&str; 6] = [
+    SESSION_NEW,
+    SESSION_LOAD,
+    SESSION_PROMPT,
+    SESSION_SET_MODE,
+    SESSION_SET_CONFIG_OPTION,
+    SESSION_CLOSE,
+];
 
 /// Keyed by the id the client names the session with, the host's own.
-type Sessions = Arc<Mutex<HashMap<SessionId, Session>>>;
+pub(crate) type Sessions = Arc<Mutex<HashMap<SessionId, Session>>>;
 
-struct Session {
+pub(crate) struct Session {
     subscription: SubscriptionId,
     /// The live pump last. Before it, any that a reload left draining what
     /// its stream still held.
@@ -113,12 +111,6 @@ struct Opened {
     events: EventStream,
     /// The pumps a reload replaced, still telling what their stream held.
     draining: Vec<AbortOnDropHandle<()>>,
-}
-
-impl Held for Sessions {
-    fn holds(&self, sid: &str) -> bool {
-        lock(self).contains_key(&SessionId::from(sid.to_owned()))
-    }
 }
 
 /// What the router asks of this process: the `initialize` answer and the
@@ -169,8 +161,6 @@ pub(crate) struct Service {
     /// `false` keeps every tool call blocking.
     pub(crate) background: bool,
     pub(crate) home: Option<PathBuf>,
-    /// Where the client sits, as only the transport knows.
-    pub(crate) login_site: LoginSite,
 }
 
 /// Owned by the dispatch loop, which takes one request at a time like the
@@ -194,7 +184,6 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         child_env,
         relay,
         background,
-        login_site,
         stop,
     } = params;
     let host = HostParams {
@@ -208,7 +197,6 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         relay,
         background,
         home: paths::home(),
-        login_site,
     };
     serve_on(service, client_input(stop), stdout()).await
 }
@@ -228,8 +216,6 @@ pub async fn attach(params: AttachParams) -> color_eyre::Result<()> {
 
 /// Nothing is relayed, since the host puts each folder's sessions in that
 /// folder's process. The models each session offers come from its host.
-/// The host's transport decides where a login reaches the user (decision
-/// 9), so the site here goes no further.
 pub(crate) fn attached(
     host: Arc<dyn SessionApi>,
     launch_dir: PathBuf,
@@ -243,7 +229,6 @@ pub(crate) fn attached(
         relay: false,
         background,
         home,
-        login_site: LoginSite::Remote,
     }
 }
 
@@ -261,46 +246,33 @@ pub(crate) async fn serve_on(
         relay,
         background,
         home,
-        login_site,
     } = service;
     let subscriber = Arc::new(Mutex::new(translate::subscriber(
         &ClientCapabilities::default(),
         None,
     )));
     let sessions = Sessions::default();
-    let v2 = v2::Frontend::new(
-        Arc::clone(&host),
-        launch_dir.clone(),
-        home.clone(),
-        background,
-        login_site,
-    );
     let (inbox, incoming) = unbounded_channel();
-    let (v2_inbox, v2_incoming) = unbounded_channel();
     let mut built = None;
     let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
-        let v1_router = Router::new(Protocol::V1, conn.clone(), child_env.clone(), login_site);
-        let v2_router = Router::new(Protocol::V2, conn.clone(), child_env, login_site);
-        let (native_front, native_writer) =
-            native::frontend(Arc::clone(&host), login_site, conn.clone());
-        built = Some((v1_router.clone(), v2_router.clone(), native_writer));
+        let router = Router::new(conn.clone(), child_env);
+        let (native_front, native_writer) = native::frontend(Arc::clone(&host), conn.clone());
+        built = Some((router.clone(), native_writer));
         let local = Local {
             host: Arc::downgrade(&host),
             subscriber: Arc::clone(&subscriber),
         };
-        let v1_front = Front {
-            relay: v1_router.handler(local),
-            router: v1_router,
+        let acp_front = Front {
+            relay: router.handler(local),
+            router,
             inbox,
-            held: Arc::clone(&sessions),
+            sessions: Arc::clone(&sessions),
             launch_dir,
             relay_enabled: relay,
-            methods: &METHODS,
         };
-        let v2_front = v2.front(v2_router, v2_inbox, relay);
-        ByPeer::new(native_front, Negotiated::new(v1_front, v2_front))
+        ByPeer::new(native_front, acp_front)
     });
-    let (v1_router, v2_router, native_writer) = built.ok_or_else(|| eyre!(NO_ROUTER))?;
+    let (router, native_writer) = built.ok_or_else(|| eyre!(NO_ROUTER))?;
     let weak_host = Arc::downgrade(&host);
     let server = Server {
         conn: conn.clone(),
@@ -311,14 +283,9 @@ pub(crate) async fn serve_on(
         sessions,
         closing: HashMap::new(),
     };
-    let (v1_left, v2_left, ()) = join3(
-        server.run(incoming),
-        v2.run(conn.clone(), v2_incoming),
-        native_writer.run(),
-    )
-    .await;
-    front::wind_down(weak_host, vec![v1_left, v2_left]).await;
-    join(v1_router.shutdown(), v2_router.shutdown()).await;
+    let (left, ()) = join(server.run(incoming), native_writer.run()).await;
+    front::wind_down(weak_host, left).await;
+    router.shutdown().await;
     conn.close_and_flush().await;
     Ok(())
 }
@@ -753,9 +720,7 @@ mod tests {
     /// The first request the agent makes of this client.
     const FIRST_AGENT_REQUEST: u64 = 0;
     const PROTOCOL_VERSION: u64 = 1;
-    const V2_PROTOCOL_VERSION: u64 = 2;
-    const CLIENT_NAME: &str = "test-client";
-    const CLIENT_VERSION: &str = "0.1.0";
+    const NEWER_PROTOCOL_VERSION: u64 = 2;
     const USER_TEXT: &str = "Tidy up the notes";
     const OTHER_TEXT: &str = "Another client's prompt";
     const REPLY: &str = "Tidied.";
@@ -842,7 +807,6 @@ mod tests {
                 relay: false,
                 background: false,
                 home: None,
-                login_site: LoginSite::Local,
             };
             Self::serve(service, Arc::downgrade(&host), cwd, state)
         }
@@ -1052,18 +1016,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_initialize_asking_for_v2_is_answered_in_v2() {
+    async fn a_client_asking_for_a_newer_acp_is_answered_in_v1() {
         let mut agent = Agent::spawn(Vec::new());
-        let initialize = json!({
-            "protocolVersion": V2_PROTOCOL_VERSION,
-            "info": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
-        });
+        let initialize = json!({ "protocolVersion": NEWER_PROTOCOL_VERSION });
 
         let seen = agent.call(INITIALIZE_ID, INITIALIZE, initialize).await;
 
         assert_eq!(
             answer(&seen).pointer(RESULT_VERSION),
-            Some(&json!(V2_PROTOCOL_VERSION))
+            Some(&json!(PROTOCOL_VERSION))
         );
         agent.finish().await;
     }
@@ -1281,6 +1242,46 @@ mod tests {
         let seen = agent.through_answer(SECOND_PROMPT_ID).await;
         assert!(answer(&seen).pointer(ERROR_CODE).is_some());
         agent.finish().await;
+    }
+
+    /// Only `session/close` ends a session, and a host that lives on keeps the
+    /// ones a client leaves.
+    #[tokio::test]
+    async fn closing_ends_the_session_and_leaving_only_detaches() {
+        let mut agent = Agent::start(Vec::new()).await;
+        let closed = agent.open().await;
+        let left = agent.open().await;
+        let host = agent.host.upgrade().expect(HOST_GONE);
+        agent
+            .call(CLOSE_ID, SESSION_CLOSE, json!({"sessionId": closed}))
+            .await;
+
+        agent.finish().await;
+
+        let live = ListFilter {
+            live_only: true,
+            ..ListFilter::default()
+        };
+        let live = host.list(live).await.unwrap();
+        let ids: Vec<&str> = live.iter().map(|summary| summary.id.0.as_str()).collect();
+        assert_eq!(ids, [left.as_str().unwrap()]);
+    }
+
+    /// So the ask waits on, for another client or `unattended_asks` (decision 4).
+    #[tokio::test]
+    async fn a_client_that_leaves_never_answers_its_asks() {
+        let mut agent = Agent::start(vec![guarded_call(GUARDED_CALL)]).await;
+        let session = agent.open().await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        assert_eq!(agent.next_request().await[METHOD], REQUEST_PERMISSION);
+        let host = agent.host.upgrade().expect(HOST_GONE);
+
+        agent.finish().await;
+
+        let session = HostSessionId(session.as_str().unwrap().into());
+        let subscriber = translate::subscriber(&ClientCapabilities::default(), None);
+        let other = Watch::attach(&*host, &session, subscriber).await;
+        assert_eq!(other.view.asks.len(), 1);
     }
 
     #[tokio::test]

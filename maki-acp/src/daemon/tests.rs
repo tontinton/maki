@@ -21,17 +21,16 @@ use maki_config::project::{self, TrustQuestion};
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
     Command, CommandAck, CommandKey, EventStream, ExcludedTools, HostInfo, ListFilter, LiveState,
-    LogEpoch, LoginSite, McpServerConfig, Mode, NameValue, OpenSession, PermissionAnswer, Policy,
-    PromptInput, QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, Seq,
-    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionView,
-    StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId, TrustAnswer,
-    UiSupport,
+    LogEpoch, McpServerConfig, Mode, NameValue, OpenSession, PermissionAnswer, Policy, PromptInput,
+    QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, Seq, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionView, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TrustAnswer, UiSupport,
 };
 use maki_providers::Role;
 use maki_server::testing::{self, ScriptedProvider, Turn, guarded_call};
 use maki_server::{ENDED_LOG_BYTES, HostSettings};
 use maki_storage::StateDir;
-use maki_storage::trusted_folders::CanonicalFolder;
+use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -58,7 +57,7 @@ use crate::router::{ChildIo, RELAYED_ENV, RELAYED_VALUE, Spawner};
 use crate::server::{Service, serve_on};
 use crate::testing::{NO_LATENCY, PIPE_CAPACITY, Pipes, RawPeer, notification, pipe};
 
-mod reload;
+mod restart;
 
 const FEED_CAPACITY: usize = 64;
 const CLIENT: &str = "daemon-test";
@@ -231,7 +230,6 @@ impl Workers {
             relay: false,
             background: false,
             home: None,
-            login_site: LoginSite::Remote,
         };
         let (supervisor_side, mut near) = duplex(PIPE_CAPACITY);
         let (mut far, served) = duplex(PIPE_CAPACITY);
@@ -663,6 +661,11 @@ fn trust_folder(state: &TempDir, folder: &Path) {
     project::grant(&storage(state), &TrustQuestion::for_folder(&canonical)).unwrap();
 }
 
+/// As `maki trust remove` does.
+fn distrust_folder(state: &TempDir, folder: &Path) {
+    TrustedFolders::new(&storage(state)).remove(folder).unwrap();
+}
+
 /// Answers the client's yes, then serves the restart it starts.
 async fn serve_restart(worker: &mut RawPeer, queue: Vec<QueueItem>, give: bool) {
     let (answer, _) = take_send(worker).await;
@@ -730,9 +733,10 @@ async fn held_by_restart(
 async fn serve_carry_and_client(
     workers: &mut UnboundedReceiver<(PathBuf, RawPeer)>,
     session: &SessionId,
+    trusted: bool,
 ) -> Vec<(CommandKey, Command)> {
     let (folder, mut worker) = workers.recv().await.expect(NO_WORKER);
-    greet_as(&mut worker, this_build(Some(true))).await;
+    greet_as(&mut worker, this_build(Some(trusted))).await;
     let open = expect(&mut worker, OPEN).await;
     assert!(
         timeout(QUIET, worker.recv()).await.is_err(),
@@ -1396,7 +1400,7 @@ async fn a_prompt_in_flight_as_the_worker_is_let_go_moves_with_it() {
 
     let (subscribed, sent) = join(
         supervisor.subscribe(subscribe_request(&session)),
-        serve_carry_and_client(&mut workers, &session),
+        serve_carry_and_client(&mut workers, &session, true),
     )
     .await;
 
@@ -1498,7 +1502,7 @@ async fn a_client_back_during_the_carry_joins_its_revive() {
 
     let (subscribed, sent) = join(
         supervisor.subscribe(subscribe_request(&session)),
-        serve_carry_and_client(&mut workers, &session),
+        serve_carry_and_client(&mut workers, &session, true),
     )
     .await;
 

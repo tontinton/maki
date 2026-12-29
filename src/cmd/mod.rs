@@ -145,14 +145,13 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Acp {
             model,
             yolo,
-            login_site,
             ask_trust,
             attach,
         }) => {
             // ACP reads its own `--model` and `--yolo`, never the top-level ones.
             cli.model = model;
             cli.yolo = yolo;
-            acp::run(cli, login_site.into(), ask_trust, attach).await?;
+            acp::run(cli, ask_trust, attach).await?;
         }
         Some(Command::Attach {
             target,

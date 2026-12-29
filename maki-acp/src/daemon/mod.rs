@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use color_eyre::eyre::Context;
 use maki_agent::{CancelToken, ChildGuard};
-use maki_protocol::{ApiError, LoginSite, SessionApi};
+use maki_protocol::{ApiError, SessionApi};
 use maki_storage::StateDir;
 use rustix::process::setsid;
 use serde::{Deserialize, Serialize};
@@ -52,16 +52,15 @@ use crate::front::{INITIALIZE, parse};
 use crate::native;
 use crate::pump::encode;
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
-use crate::router::{LOGIN_SITE_FLAG, REMOTE_SITE, Spawner, child_command, spawn};
+use crate::router::{Spawner, child_command, spawn};
 use socket::Bound;
 use supervisor::rebind_grace;
 
 /// The `maki acp` flag that has a worker's sessions ask their client
 /// whether to trust the folder (decision 10).
 const ASK_TRUST_FLAG: &str = "--ask-trust";
-/// What every worker runs, whoever asked for it. Its clients are remote,
-/// and its sessions ask for trust.
-pub const WORKER_ARGS: [&str; 4] = ["acp", LOGIN_SITE_FLAG, REMOTE_SITE, ASK_TRUST_FLAG];
+/// What every worker runs, whoever asked for it.
+pub const WORKER_ARGS: [&str; 2] = ["acp", ASK_TRUST_FLAG];
 pub const STATUS: &str = "maki/serve/status";
 pub const STOP: &str = "maki/serve/stop";
 const CLIENT_PEER: &str = "a maki serve client";
@@ -317,7 +316,7 @@ impl Daemon {
         let daemon = Arc::downgrade(&self);
         let mut native_writer = None;
         let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
-            let (native, writer) = native::frontend(host, LoginSite::Remote, conn.clone());
+            let (native, writer) = native::frontend(host, conn.clone());
             native_writer = Some(writer);
             Front { native, daemon }
         });

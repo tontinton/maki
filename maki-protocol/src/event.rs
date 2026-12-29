@@ -194,10 +194,6 @@ pub enum SessionEvent {
     Notice {
         text: String,
     },
-    /// The whole todo list, replacing the last one.
-    Plan {
-        entries: Vec<PlanEntry>,
-    },
     /// The plan file the session keeps, replacing the last one. It outlives a
     /// switch to build mode. A `Config` in plan mode names the file too and
     /// leads, so none of these follows it. If that is another file than the

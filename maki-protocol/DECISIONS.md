@@ -1,8 +1,9 @@
 # Remote maki: decision record
 
-Internal record for the remote maki work (one session host, thin frontends, ACP v2 for
-other clients and the `SessionApi` itself between maki processes). Recorded in WP1. Until WP11 (decision 2) a decision is edited in place. From
-then on it changes only by a new entry here that names the one it replaces.
+Internal record for the remote maki work (one session host, thin frontends, ACP v1 for
+other clients and the `SessionApi` itself between maki processes). Recorded in WP1. Until
+WP11 (decision 2) a decision is edited in place. From then on it changes only by a new entry
+here that names the one it replaces.
 
 ## Background
 
@@ -23,43 +24,24 @@ then on it changes only by a new entry here that names the one it replaces.
 
 ## 1. Wire
 
-**Decision.** Clients of other makers (Zed, JetBrains, web, phone) speak ACP v2. Between
-maki processes the wire is the `SessionApi` itself (decision 26), which a maki peer asks
-for at `initialize`. Either way the in-memory model is `maki-protocol::SessionEvent`, and
-v2 is one lossless codec of it. (Rev 8, WP11: maki peers spoke v2 before.)
+**Decision.** Clients of other makers (Zed, JetBrains) speak ACP v1. ACP v2 is parked
+(decision 41). Between maki processes the wire is the `SessionApi` itself (decision 26),
+which a maki peer asks for at `initialize`. Either way the in-memory model is
+`maki-protocol::SessionEvent`.
 
-**Why.** On v2, other clients see the same stream as the TUI, minus maki extensions.
-`SessionEvent` is not a v2 mirror, because a mirror loses the committed provider
-`Message`s that `-p --verbose` and the SDK print. Between maki processes v2 could not
+**Why.** `SessionEvent` is no ACP mirror, because a mirror loses the committed provider
+`Message`s that `-p --verbose` and the SDK print. Between maki processes ACP v2 could not
 keep a remote fold equal to a local one: it carried no subscription id, flattened error
 codes, answered before the events of a command, served one subscriber per connection,
-could not rebind, and had no method for many commands. Fixing that took a `_sh.maki/*`
-method for every `SessionApi` call, and the tripwire of decision 12 fired.
+could not rebind, and had no method for many commands (decision 12).
 
 **Consequences.**
 - `SessionEvent` is `AgentEvent` minus pointers, plus ids, run lifecycle and origin.
 - Both wires share the `Connection`, the daemon and the relay. `initialize` picks the
   frontend of each connection: `"sh.maki/session_api"` in the client's capability
-  `_meta` gets the native wire, a protocol version gets ACP v1 or v2.
+  `_meta` gets the native wire, any other gets ACP v1.
 - `RemoteHost` speaks only the native wire. A host that answers with ACP is refused,
   and the error names the version it offered, so an older maki reads as one.
-- On v2, `_meta` carries what v2 has no field for.
-- Extension names:
-  - methods: `_sh.maki/<area>/<verb>`
-  - enum values: `_sh.maki/<name>`
-  - `_meta` keys: `sh.maki/<name>`
-  - capabilities: capability `_meta` entry `"sh.maki/<feature>": {version}`, the same map
-    as `HostInfo.features` (decision 22)
-- Extensions move to standard fields as v2 adds them (steering, queueing, seq cursors).
-- An extension method's capability key is the host feature its command needs, or its
-  own name when every host does it (`queue_move`, `auth_code`). A connection is served
-  one only when the client is a maki peer that advertised its key, and the host does
-  the command, so a command the host lacks is never offered. Everyone else gets
-  `-32601`. The extensions serve v2 clients that know maki, never a maki peer.
-- `_sh.maki/queue/move` breaks v2's rule that held prompts run in the order received.
-  A client that sends it asked for that.
-- Rewind is v2's `session/rewind` with `session_rewound`, never an extension, and is
-  not served until the host rewinds.
 
 ## 2. Serde
 
@@ -90,7 +72,7 @@ one session would mean two writers of one session file.
 
 ## 4. Close versus detach
 
-**Decision.** `close` stops the work (v2 `session/close`). `detach` only ends a
+**Decision.** `close` stops the work (ACP's `session/close`). `detach` only ends a
 subscription.
 
 **Why.** A dropped connection or a closed laptop must never kill a run.
@@ -240,38 +222,18 @@ not a dead end.
 
 ## 9. Remote login
 
-**Decision.** Credentials live on the server. Login uses standard ACP `auth/login` plus a
-URL elicitation scoped by `requestId`.
+**Decision.** Credentials live on the server, and the user signs in there, with
+`maki auth login` at a terminal or `/login` in a TUI on that machine. No wire carries a
+login (decision 41).
 
 **Why.** The server makes the provider calls. Secrets must never sit in a generic form a
 third-party client may log.
 
 **Consequences.**
-- Code paste only through `_sh.maki/auth/code`, for maki clients. Form mode must not
-  carry secrets.
-- Loopback-callback flows are disabled for remote clients.
-- Login is host-level, outside sessions: `SessionApi::login(LoginRequest { provider },
-  site)` answers a `LoginFlow` once the user has a page (`LoginPage { url, code,
-  paste }`, what `Ask::Auth` carries in a session), with a paste channel and a `done`
-  future. `HostInfo::logins` lists the providers, which ACP v2 offers as `authMethods`
-  to a client that opens URL elicitations. `logout(provider)` forgets one.
-- One login per provider runs on the host at a time. A second is `login_in_progress`,
-  so one client cannot flood a provider or hold its callback port.
-- `LoginSite` comes from the transport's config, never from the client, and is not
-  serde, so no relay can read a claim of one. `maki acp` over stdio is `Local`, a
-  daemon's transport `Remote`. Providers
-  pick the flow in one place (`oauth_loopback::select_login_method`): `Remote` gets a
-  device code, `Local` a browser with a loopback unless the machine is reached over
-  ssh or runs in a container, and only `maki auth login` at a terminal is asked.
-- The v2 page is a URL elicitation scoped by the `auth/login` `requestId`, and
-  `elicitation/complete` follows the login. A declined page gives the login up.
-- Accepting a session's `Ask::Auth` page answers nothing. A pasted code
-  (`_sh.maki/auth/code`) answers the ask, or the host resolves it once the provider
-  signed the user in.
-- `auth/logout` names no provider in v2. A maki client names one in `_meta`
-  (`sh.maki/provider`). Any other signs out only of what it signed in to on that
-  connection.
-- Plugin providers' login hooks talk to a terminal, so they stay with `maki auth login`.
+- A plugin provider's `login` hook reaches the user only through the `LoginUi` it is
+  handed.
+- `Ask::Auth` stays in the protocol for a session that waits on a login. No host
+  raises it yet.
 
 ## 10. Trust
 
@@ -361,19 +323,16 @@ Mutable host state kept beside the log drifts from what clients see.
 ## 12. Tripwire for a native wire
 
 **Decision.** The tripwire fired in WP11 (rev 8), so maki processes speak the native wire
-(decision 26) and other clients stay on ACP v2. Clients of other makers move off v2 only
-if v2 breaks things faster than both ends can be upgraded together.
+(decision 26) and other clients stay on ACP.
 
 **Why.** The tripwire was maki-only extensions dominating the traffic between maki
-processes. Keeping a remote fold equal to a local one on v2 needed a `_sh.maki/*` method
+processes. Keeping a remote fold equal to a local one on ACP v2 needed a `_sh.maki/*` method
 for each `SessionApi` call, which is that. The native wire costs nothing to keep
 lossless, because the `maki-protocol` types are its schema.
 
 **Consequences.**
-- Pin the v2 schema and upgrade host and client together. WP9's round trip and acp-tck
-  catch drift. acp-tck is experimental, so its failures get triaged first.
-- `SessionEvent` stays wire-independent: the native wire carries it as it is, and v2
-  through its codec.
+- `SessionEvent` stays wire-independent: the native wire carries it as it is, and ACP
+  through its translation.
 - The native wire changes only as the protocol types do, append-only from WP11
   (decision 2). An older peer reads a newer one, with `Unknown` for what it cannot name.
 
@@ -455,9 +414,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - The host puts the events a command caused on the streams before it returns the
   command's ack. So a frontend that holds the ack finds those events in its stream
   already, and once it read what its stream holds, its fold tells what the command did.
-  Frontends rely on this: the v2 pump settles a resent prompt key this way (the prompt
-  waits, runs, ran, or left the queue before this client heard of it). Any
-  `RemoteHost` must keep the order, so it hands over a command's events before its ack.
+  Frontends rely on this, so `RemoteHost` keeps the order and hands over a command's
+  events before its ack.
 - **The ack of `Command::Background`** can take seconds, as the hook of a plugin decides and
   the receipt is told after that. No other command waits for it, or an Esc sent right after
   would. So its ack can come after those of later commands. The host asks the plugin in the
@@ -532,19 +490,13 @@ later run, which the agent's input-id watermark does today.
   the run, but one that waits for the prompt hears its end. Until an item lands the fold
   still lists it. One the agent took but never landed (its run was cut first) stays queued.
 - Only a `CancelTarget::Item` of a taken item cuts the run, as it cuts the run of any
-  item that run holds. `QueueRemove` and `QueueMove` never cut a run: ACP's
-  `$/cancel_request` is a remove, and must never stop a run. From the take on they are
+  item that run holds. `QueueRemove` never cuts a run. From the take on it is
   refused with `ItemNotQueued`, since the run reads the item unless something else cuts
   it first. The ack is due before the host knows which, so it says what is true then:
   the run has the item. A refused remove still names it, so if the run is cut before
   landing it, it drops `Removed` instead of queueing again. Named by a remove and a
   cancel, it drops once, for the first. What was taken and named stays host-only
   (decision 11).
-- `QueueMove` names the item to go before, `None` for the end, never an index: an
-  index lands wrong once another client changed the queue in flight. Both items must
-  be queued in the same session, or it is refused with `ItemNotQueued`, as an unknown
-  item is. The run may have taken the one named `before`, since that still sits in the
-  queue until it lands.
 - What the first interactive client types under the session's own mode and workflow steers a
   run a result woke, as if that client had sent the run. Its asks follow the session default
   all the same. Another client's prompt waits for the end of the run, and any client's steer
@@ -582,8 +534,7 @@ later run, which the agent's input-id watermark does today.
 `Rewind` and `Fork` take one. This replaces WP1's opaque `CursorId`.
 
 **Why.** Every committed message already has an id, so no event has to announce
-cursors and a client can never hold one nobody told it about. ACP v2 cursors are
-anchored next to a message, so the codec maps `cursorId` and `anchor` one to one.
+cursors and a client can never hold one nobody told it about.
 
 **Consequences.**
 - A message id is stable for the life of the session, across replays, reopens and host
@@ -671,9 +622,8 @@ enum. Reviewers check new unit enums against this when they land.
 ## 20. An unreachable host is a summary state
 
 **Decision.** `LiveState::Unreachable` in `SessionSummary.state` means the host owning
-the session stopped answering, like a crashed worker. It is ACP v2's `unknown` state,
-named apart from the open-enum `Unknown(Value)`, which is a state this build cannot
-name. The event stream has no state event.
+the session stopped answering, like a crashed worker. It is named
+apart from the open-enum `Unknown(Value)`, which is a state this build cannot name. The event stream has no state event.
 
 **Why.** WP13 must report a worker crash in the session list without a client guessing.
 Inside a stream the connection says it already: a stream that ends without
@@ -718,9 +668,8 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
 
 ## 22. Capabilities and refusals
 
-**Decision.** `SessionInfo.host` is `HostInfo { version, features, logins, message_format }`.
-`features` is a map of feature name to version that mirrors the ACP capability `_meta` entries
-`"sh.maki/<feature>": version`. A command the host does not know, or whose feature it
+**Decision.** `SessionInfo.host` is `HostInfo { version, features, message_format }`.
+`features` is a map of feature name to version. A command the host does not know, or whose feature it
 lacks, gets `ApiError::Unsupported { feature }`. A well-formed command the host refuses
 gets `ApiError::Rejected { code, message }` with an open `RejectCode`.
 
@@ -732,9 +681,7 @@ tell a lost answer race from a bad cursor without parsing text.
   `invalid_cursor` (the cursor names no message of the session), `key_reused`,
   `item_not_queued`, `not_movable`, `unknown_model` (no provider serves it, or the
   host's model policy refuses it), `session_exists`, `invalid_value`, `command_usage` and
-  `not_running` (a cancel named a call or subagent that is unknown or finished),
-  `login_failed` (the provider refused a login, or it ran out of time) and
-  `login_in_progress` (a login to the provider is already running).
+  `not_running` (a cancel named a call or subagent that is unknown or finished).
 - `feature` is always a key from `maki_protocol::feature`, never prose. A command's key
   is its wire `type`. A variant of one of its fields adds its own name (`cancel_tool`,
   `config_thinking`). A variant the host cannot name is refused under its wire name,
@@ -910,8 +857,7 @@ was announced under. The run goes on with what the stopped part answers. A targe
 is unknown or finished gets `RejectCode::NotRunning`. A host that runs them advertises
 `cancel_tool` and `cancel_subagent`.
 
-**Why.** ACP v2's `tool_call/cancel` and a child session's `cancel` stop one part, and
-the TUI already stops a subagent by its call. Stopping the run for them loses the work
+**Why.** The TUI already stops a subagent by its call. Stopping the run for them loses the work
 around it. A silent no-op on a stale target would leave a client waiting for an end
 that already came.
 
@@ -974,13 +920,9 @@ and result are the `maki-protocol` types:
 | `maki/detach` | `{ subscription }` | `{}` |
 | `maki/close` | `{ session }` | `SessionTotals` |
 | `maki/delete` | `{ session }` | `{}` |
-| `maki/login` | `LoginRequest` | `{ login, page: LoginPage? }` |
-| `maki/login/done` | `{ login }` | `{}`, once the login ended |
-| `maki/logout` | `{ provider }` | `{}` |
 
-The client also sends the notifications `maki/login/paste { login, text }` and
-`maki/drop { stream }`. The host sends `maki/event { stream, sequenced }` and
-`maki/end { stream }`.
+The client also sends the notification `maki/drop { stream }`. The host
+sends `maki/event { stream, sequenced }` and `maki/end { stream }`.
 
 **Why.** Nothing is mapped, so nothing is lost, and a type added to the protocol is on
 the wire at once. Open enums keep what one side cannot name (decision 2).
@@ -1028,9 +970,6 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   the end of the client's input never attaches. If the host minted its id, the client
   never learned it, so the frontend detaches it rather than let it hold asks for the
   grace period. A rebind that got its own id back is only dropped.
-- **Login.** The site is the transport's (decision 9), so `maki/login` carries none.
-  Pastes go as notifications. Cancelling `maki/login/done`, or losing the connection,
-  gives the login up, as dropping `LoginFlow::done` does.
 - **`RemoteHost`** is a thin transport. Per stream it keeps only the resume point and the
   `Subscriber` it attends with. A lost connection is dialed again with backoff, and each
   stream rebinds from its resume point. Calls wait for that, and never get a connection
@@ -1108,11 +1047,10 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   `--no-plugins` too, in a Lua VM that loads no plugin and is gone before the daemon
   serves. No project file, `.env` or plugin decides where clients connect or what the
   daemon's env holds, and `maki session list` loads no plugin to find the socket.
-- **Workers.** A worker runs a fixed command line (`acp --login-site remote
-  --ask-trust`) in its folder, in a process group of its own, with the env `maki serve`
-  started with, taken before it read any config. That is the user's login env when
-  maki started the daemon (decision 28), and whatever a service manager or shell gave
-  `maki serve --foreground`. A worker then reads its own folder's `.env`, so a key for
+- **Workers.** A worker runs a fixed command line (`acp --ask-trust`) in its folder, in a
+  process group of its own, with the env `maki serve` started with, taken before it read any
+  config. That is the user's login env when maki started the daemon (decision 28), and
+  whatever a service manager or shell gave `maki serve --foreground`. A worker then reads its own folder's `.env`, so a key for
   one project belongs there. What a client sends reaches only the session it opens.
 - **Stopping a worker.** One that outlives its grace at a shutdown or a restart gets
   SIGTERM first. The MCP servers, jobs and shells it started each called `setsid`, so
@@ -1134,19 +1072,6 @@ clients, subscriptions, ordering and backpressure from the native frontend and
   rebind grace. A client that was sent `SessionEnded`, or detached, holds nothing up. One
   that was sent the end may still rebind while the daemon runs, since a silent link can
   lose it.
-- **Logins.** Every daemon client's login site is `Remote`, and a relay passes its own
-  site to the children it spawns. The daemon loads no plugin, so it signs in only to
-  the built-in providers. A plugin provider's login goes to the worker of the folder
-  `LoginRequest::cwd` names, started if need be. ACP's `auth/login` names no session,
-  so the v2 frontend sends the folder its connection's sessions share, if they share
-  one. Without a folder a login is refused, naming the folders, once two folders ever
-  offered the provider while the daemon ran, so it never lands on whichever happens to
-  run. Otherwise it goes to the one listed folder that offers it now, never one being
-  let go. A logout names no folder and follows the same rule.
-- **Plugin login hooks.** This replaces the last consequence of decision 9. A plugin
-  provider's `login` hook reaches the user only through the `LoginUi` it is handed, the
-  terminal at `maki auth login` or a client's page and pastes, so a host offers it like
-  a built-in login.
 - **Trust ask.** A worker says in `HostInfo::trusted` the trust it chose at its start.
   Its session in a folder that ships gated files nobody answered for raises
   `Ask::Trust` before anything else and runs nothing until it is answered, so an
@@ -1312,10 +1237,7 @@ carry bytes.
   the client ends with exit code 1 and the run goes on on the host.
 - **Editors.** `maki acp --attach` takes the folders the editor sends as they are, so it
   only reaches this machine's daemon. A project on another machine runs its agent there,
-  as Zed's remote projects do. A login before any session names the folder the process
-  started in (`LoginRequest::cwd`) only while a session runs there. Otherwise it names
-  none, and the daemon picks the one folder that offers the provider, so a sign-in never
-  starts a worker in whatever folder the editor started in.
+  as Zed's remote projects do.
 - **Versions.** A refusal at `initialize` names the maki version of both sides and which
   one to upgrade. A client shows `ApiError::Unsupported` as "`<feature>` is not
   supported by host v`<version>`" (`ApiError::describe`), keeping the error itself
@@ -1352,7 +1274,7 @@ would have lost its colors, its time, the files its call loaded and the tabs of 
   never something wrong. Only text outputs (plain, markdown, a folder listing) use the
   field. `ToolContent::ReadCode` keeps its own `instructions`, and there `text` still ends
   with them, since a client that reads the content never shows `text`.
-- On ACP, v1 and v2, the standard fields join the two again in the words the model read
+- On ACP the standard fields join the two again in the words the model read
   (`maki_agent::types::append_instruction_file`), so what other clients see does not change.
 - **Images.** Images beside a text output are not on the call. A client reads them from the
   committed message, where each names its call (decision 31). A copy on the call would put
@@ -1384,9 +1306,6 @@ would have lost its colors, its time, the files its call loaded and the tabs of 
   stays the owner after that call ended.
 - **Nudge.** The host's push after a stalled turn is a `Notice`, since the prompt it adds to
   the history is the model's alone.
-- On v2, `title` stays the plain `summary`. A maki client reads the header, the times and
-  the plugin in the event its update's `_meta` already carries, and gets each `PartBody` as
-  `_sh.maki/part_body`. Any other client gets neither, since v2 has no parts of a call.
 
 ## 30. Background work ends on the log
 
@@ -1426,8 +1345,7 @@ and without a UI the model's notice was the one trace of it, or nothing was when
   `Running` since its `moved_at`. A child's moved calls stay in the child's thread, since
   ids repeat across the tree.
 - **It restates the calls**, the one exception to "no event restates what others imply"
-  (decision 11). v2 tells an idle session's background work as one whole list, and a
-  client that keeps no calls still shows what runs. It cannot drift from the calls, since
+  (decision 11). A client that keeps no calls still shows what runs. It cannot drift from the calls, since
   the host derives it from the fold right after the upsert that changed it. A maki client
   has the calls and draws from those.
 - **A plugin's own sessions**, opened by chat session id, have no call to name, so the list
@@ -1436,7 +1354,7 @@ and without a UI the model's notice was the one trace of it, or nothing was when
   a running session, whose call would still be in the fold however many settled ones are
   let go. A reader that needs the answer after the session ended keeps it.
 - **In the prefix** `Background` follows the root's calls, unlike the other full-replace
-  state, so it never names a call the client was not told of, which v2 asks for.
+  state, so it never names a call the client was not told of.
 - **Memory.** The projection forgets a call once it ended, except the 16 newest with parts
   (decision 29).
 - **Sessions plugins open by chat session id** are announced as they open, before any
@@ -1494,11 +1412,9 @@ ran, also after a resync, and a long session would keep every call it ever made.
   not. The committed result of one that did not move holds it too, and names the call. So a
   client draws the images on the call when it has any, and the linked ones otherwise, and
   shows each once. After a reload only the linked ones are left.
-- **ACP**, v1 and v2, shows a tool's images as content of its call, live and on replay, and
-  never as a user message, so v2 offers no fork there. Content is replaced whole, so the
-  output goes along with the images. v2 sends them once per result of a call, and a later
-  upsert leaves the content out. A stored session has no calls in the fold, so v2 tells a
-  call with images from the transcript. A v1 load tells the ends of the moved calls after
+- **ACP** shows a tool's images as content of its call, live and on replay, and never as a
+  user message. Content is replaced whole, so the output goes along with the images. A load
+  tells the ends of the moved calls after
   it, since the transcript has only their receipts. An image with no link stays a user
   message. A maki peer has the images in the events, and gets them nowhere else.
 - **A subagent's end** has one place in the projection, whether its stream closed or the
@@ -1509,15 +1425,13 @@ ran, also after a resync, and a long session would keep every call it ever made.
   of it: it is open, it runs in the background, a subagent runs under it, or its `tool_use`
   has no result yet. The next reset asks again, so none stays for good.
 - **Turns a compaction kept** (`agent.compaction_keep_recent`) come again in its reset, under
-  the ids they had. So the fold keeps their calls, and v2 tells a plain client nothing of a
-  message it has as it is, its cursor and its images included.
+  the ids they had. So the fold keeps their calls.
 - **What stays.** Pruning a `task` call leaves the thread of its subagent in the fold, since
   the TUI keeps those chats. So a long session still gathers child threads.
 - **Prefix.** The rule reads the view and the event alone, so a client folded from the prefix
   drops the same calls as one that stayed connected.
 - **Readers.** None needs a dropped call. An ask stands only on an open one. Plugin sessions
-  are told from a call's subagents while they run, and that keeps the call. ACP offers to
-  cancel, and lists as background, only open and moved ones. `-p` and the SDK keep their own
+  are told from a call's subagents while they run, and that keeps the call. `-p` and the SDK keep their own
   record of the calls they started.
 - **A late report** of a dropped call's parts (decision 29) brings it back until the next
   reset. No `tool_use` names it, so it has no row, but its task tab may still be open. The
@@ -1589,7 +1503,7 @@ under the stamp of the subagent above it, so its prompts would read as the user'
 - It is no fold state, like any `Steered`. After a rebuilt catch-up a client reads the
   subagent's messages from its transcript.
 - Images sent with the message are only in the committed message.
-- ACP v1 and v2 show it to no plain client, and neither `-p` nor the SDK prints it.
+- ACP shows it to no client, and neither `-p` nor the SDK prints it.
 
 ## 34. The client lays out what needs a width
 
@@ -1661,10 +1575,6 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
   at the next patch.
 - **An older client** reads a splice as `Unknown` and keeps the body it had. No released build
   speaks this protocol without it.
-- **On ACP v2** content can be added to but not changed in part, and an added item would be a
-  fence of its own. So a splice sends the whole text, or the whole output of a terminal, as a
-  `Replace` did. One that moves the head alone sends no text, except to a terminal, which shows
-  what is below the head. A maki client reads the splice in the `_meta`.
 
 ## 35. What a client sets on a session the host saves
 
@@ -1752,7 +1662,7 @@ waiting for the next prompt.
 - **Plan file.** It is what the TUI stores as `plan_path` and `plan_written`: the file, and
   whether the user was shown the finished plan. The event tells other clients, also after a
   reconnect, that there is a plan to offer, and that there is none once one of them implemented
-  it. It is named after the file, since `SessionEvent::Plan` is the todo list.
+  it.
 - **The mode leads.** `Mode::Plan` names the file too, but the plan outlives a switch to build
   mode. So in plan mode the path in `Config` leads and no `PlanFile` repeats it. The fold sets
   `SessionView::plan_file` from it, as not shown if it is another file than before, and a
@@ -1825,10 +1735,6 @@ waiting for the next prompt.
   the queue and the open run, so nobody holds for those. A prompt runs all the same and takes the
   results along. A `KeepAlive` wait runs on under a hold.
 - **On ACP** `still_running` is invalid params, as `not_running` is.
-- **On ACP v2** a maki client gets the events as `_sh.maki/cwd`, `_sh.maki/plan_file` and
-  `_sh.maki/task_forgotten`, and `writers` in `_sh.maki/draft`. A plain client gets none of them.
-  The commands have no extension method yet. Their keys are in the agent's capability `_meta`,
-  like any host feature.
 
 ## 36. A host saves a session as it goes
 
@@ -2004,7 +1910,7 @@ and none has asked for it.
 ## 38. What the pickers and `!` need of the host
 
 **Decision.** A client that shares no process with the host needs these for `/mcp`,
-`/usage`, `/permissions`, `/reload`, `!` and the plan form:
+`/usage`, `/permissions`, `!` and the plan form:
 - `Command::Shell { command, hide_from_model }`, told as
   `SessionEvent::Shell { id: ShellId, update: ShellUpdate }` with `Started { command,
   hide_from_model, after }`, `Output { delta }` and `Ended { status, message }`.
@@ -2012,7 +1918,6 @@ and none has asked for it.
 - `Command::ReadQuota`, told as `SessionEvent::Quota { providers }`.
 - `Command::ReadPermissionRules` and `Command::RemovePermissionRule { rule }`, told as
   `SessionEvent::PermissionRules { rules, project_read_only, error }`.
-- `Command::Reload { force }`.
 - `content` on `SessionEvent::PlanFile`, `error` on `SessionEvent::Mcp`, `transport` on
   `McpServer`, `prompts` on `McpStatus::Connected`, and `McpStatus::NeedsAuth`.
 
@@ -2024,11 +1929,9 @@ session is the wrong machine.
 **Consequences.**
 - **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
   cancel and `ReadQuota`, that of a TUI too. The `!` and the `/usage` of the TUI itself do not use
-  them yet. Only the daemon does `Reload`. A worker and any other host refuse it as `Unsupported`
-  under its key, since a process cannot replace itself. The daemon adds the key to what its workers
-  say of themselves. Every host but that of a TUI sends the text of a plan. The keys are the wire
-  `type`s and `cancel_shell`. `shell` and `reload` were never served before their fields came, so
-  `hide_from_model` and `force` need no keys of their own.
+  them yet. Every host but that of a TUI sends the text of a plan. The keys are the wire
+  `type`s and `cancel_shell`. `shell` was never served before its field came, so `hide_from_model`
+  needs no key of its own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
   session that reads maki's events, also one that attaches later. Both say more than the session
   does: what the account spent everywhere, and which commands and paths the user allowed. But
@@ -2040,7 +1943,7 @@ session is the wrong machine.
   removes nothing else. One that is gone is `invalid_value`, and so is one in the file of an
   untrusted project. A layer or an effect the host cannot name is `Unsupported`.
 - **What keeps others from running `!`.** It takes a subscription, and with it the user's own
-  socket, ssh login or pipe (decisions 27 and 28). A plain ACP client is served no `_sh.maki/shell`.
+  socket, ssh login or pipe (decisions 27 and 28).
   The host reads no `!` out of the text of a prompt, a draft or a command, so neither the model nor a
   plugin can have it run a line that way. No permission rule and no `Attendance` is asked, since the
   user typed the line: a script that attends as `AutoAllow` may send one too, and a session nobody
@@ -2056,7 +1959,7 @@ session is the wrong machine.
   Esc should has to name it. It ends by itself after 300 s. What a command left running in the
   background with its output closed lives on, as after a `bash` call.
 - **`!` is work.** While one runs `SessionView::state` is never `Idle`, so a drain of the daemon
-  waits for it. A `Reload` without `force` counts it as it counts a run. After `EndInput` the
+  waits for it. After `EndInput` the
   session ends only once it did, and takes no new one. It holds no wake and no prompt back.
 - **When the model hears of `!`.** With the next prompt of the root that a run reads, also one that
   joins a run on its way, ahead of the oldest message of it. A woken run leaves it, and so does a
@@ -2114,39 +2017,13 @@ session is the wrong machine.
 - **An "always" answer that cannot be saved**, as its file is broken or busy, holds for the session.
   A `Notice` says why, and the file stays as it is.
 - **A rewind** changes neither the quota nor the rules.
-- **Reload** ends the work of every session in the folder, and a client sees only its own. So
-  without `force` the host refuses with `still_running` while any of them has a run or background
-  work, the sender's included, and `message` says how many. The client asks its user and sends it
-  again with `force`.
-- **What a reload counts.** Runs, also one that waits for an answer, prompts and rewinds that were
-  acked and wait for their turn, `!`, calls that moved to the background, those of subagents too, and
-  subagents that run on or that a plugin keeps open. It is refused in the same way, without a number,
-  while a session of the folder is being opened, while a login runs in its worker and when the worker
-  does not say in time what it runs. A prompt held for the trust ask cuts nothing and goes along. A
-  side question (`Btw`) is cut and not counted, and so is the result of a `!` that the model has yet
-  to hear.
-- **Nothing starts while the daemon looks.** It keeps back all commands of the folder, has every
-  session hold its wakes, asks the worker what it runs, and lets it go only then. A command that came
-  meanwhile goes to the worker that stays, or is refused as after a trust change. A folder that is at
-  work at the first look keeps nobody waiting. The daemon waits for the commands already on their way,
-  but not for one whose ack waits for a plugin or a disk (decision 15), as that may never come.
-- **How it reloads.** As a trust change does (decision 27): the streams end without `SessionEnded`,
-  each session resumes at its next subscribe, and a prompt that was queued runs in the new worker
-  while a client watches. The ack comes once no session can open in the old worker any more. The new
-  one starts at the next use. It reads `init.lua`, plugins, `.env`, commands, MCP servers and
-  credentials anew, on the env the daemon started with (decision 28). A client's own env never goes
-  there. The servers a client brought with its open go back to its session, with the env it gave
-  them. If the new config does not load, the subscribe says why, and the next one tries again. A
-  prompt that was queued is dropped then, so its client has to send it again.
-- **A worker that hangs** goes only by `force`. The daemon gives it 10 seconds to finish the commands on
-  their way, 10 to give up its queues and 40 to end, and then kills it. Until then the streams stay
-  open, so a client waits about a minute for the end of its own. What the worker had queued is lost.
-- **Two reloads at once** are one. Whoever sends it while the worker is on its way out gets the ack,
-  as long as the next one has yet to start. After that the command is refused as any other of the old
-  worker is, and the client subscribes again. The daemon keeps the key of each reload with the
-  session, so one sent again after a lost ack does nothing, also on the new subscription. A daemon
-  that drains refuses it, since no session could come back.
-- **What a session keeps over a reload,** or another change of its worker: its history and title, its
+- **A worker that hangs** as it is let go gets 10 seconds to finish the commands on their way, though
+  the daemon waits for none whose ack waits for a plugin or a disk (decision 15). Then it gets 10 to
+  give up its queues and 40 to end, and is killed. Until then the streams stay open, so a client
+  waits about a minute for the end of its own. What the worker had queued is lost.
+- **If the config of the new worker does not load**, the subscribe says why, and the next one tries
+  again. A prompt that was queued is dropped then, so its client has to send it again.
+- **What a session keeps over a change of its worker:** its history and title, its
   mode with the plan file, its model once it answered or a client picked it, and what a client set of
   `yolo`, `fast`, `workflow` and the thinking level. The rest follows the new config. If that has the
   model no more, the session goes on with the model of the config, and `Config` says so. Its runs, the
@@ -2181,16 +2058,13 @@ session is the wrong machine.
 - **Who tells `Models` and `Mcp`.** A host says each as a session opens and when it changed, and
   nothing when it is as it was. `Mcp` comes from every host. `Models` comes from the one that looks
   for models anyway, `maki acp`, which the workers of `maki serve` are too. `-p`, the SDK and the
-  TUI tell none, so they ask no provider for more than today. An ACP client of either version is
+  TUI tell none, so they ask no provider for more than today. An ACP client is
   offered what the session's host told. The ack of `McpToggle` does not wait for the server, and
   the `Mcp` that follows names no sender. A session on its way out says nothing of the servers it
   shuts down.
 - **An older client** reads the new events as `Unknown`, folds nothing from them and hands them on
   as they came. A server that is `needs_auth` it lists with a status it cannot name. It reads past
   the new fields.
-- **On ACP v2** a maki client gets the events as `_sh.maki/shell`, `_sh.maki/quota`,
-  `_sh.maki/permission_rules` and `_sh.maki/mcp`. `_sh.maki/shell` takes `hideFromModel` and
-  `_sh.maki/reload` takes `force`. The other commands have no extension method.
 
 ## 39. A stored session tells what its earlier turns did
 
@@ -2256,3 +2130,24 @@ the same script on the host without any of that, and nothing needed more.
 - What stays refused with `--remote` and `maki acp --attach` is one list, for one reason: the flag
   does not reach a session of `maki serve`. `--session-id`, `--fork-session` and `--exit-on-done` are
   on it for the editor too, which dropped them before.
+
+## 41. ACP v2 is parked
+
+**Decision.** Dec 29. maki serves other makers' clients ACP v1 alone. ACP v2, its version
+negotiation and its `_sh.maki/*` extensions are deleted, and so is what only they used: the
+login over the wire (`SessionApi::login`, `HostInfo::logins`, `--login-site`),
+`Command::Reload`, `Command::QueueMove` and `SessionEvent::Plan`. The git tag `keep/acp-v2`
+is the last tree that has them. This replaces the v2 half of decision 1, the login of
+decisions 9, 26 and 27 and the reload of decision 38.
+
+**Why.** v2 is a preview that no editor turns on, and it cost a second codec, pump and
+server for every change of the protocol. maki processes speak the native wire.
+
+**Consequences.**
+- Once an editor ships v2, port it back from the tag in one go, against the schema of then.
+- A client that asks for v2 or later at `initialize` is answered with v1, and decides whether
+  it speaks that.
+- `/reload` and `/login` in the TUI of a remote session say that they are not there.
+  `maki serve restart` on the host reads config and plugins anew. The new worker of a folder
+  does too, after a trust change, a crash or 30 seconds without a session.
+- The todo list is in the last `todo_write` call (`ToolContent::TodoList`).

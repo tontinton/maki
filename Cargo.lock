@@ -3896,7 +3896,6 @@ version = "0.8.3"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
- "base64 0.23.1",
  "color-eyre",
  "futures",
  "insta",
@@ -3912,8 +3911,6 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
- "similar 3.2.1",
- "strum",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

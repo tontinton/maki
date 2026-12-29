@@ -79,7 +79,6 @@ mod wake;
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
 const ITEM_TAKEN: &str = "the run in flight already took the item";
-const BEFORE_NOT_QUEUED: &str = "the item to move before is not queued";
 const CALL_NOT_RUNNING: &str = "no call of the session runs under this id";
 const SUBAGENT_NOT_RUNNING: &str = "no subagent of the session runs under this id";
 const TASK_RUNNING: &str = "the task still runs";
@@ -1921,7 +1920,6 @@ impl Driver {
                 self.unqueue(item, DropReason::Removed, by)?;
                 Ok(CommandAck::Accepted)
             }
-            Command::QueueMove { item, before } => self.requeue(&item, before.as_ref(), by),
             Command::EndInput => {
                 self.input_ended = true;
                 self.end_if_drained();
@@ -1962,7 +1960,6 @@ impl Driver {
                 command,
                 hide_from_model,
             } => self.run_shell(key, command, hide_from_model, by),
-            Command::Reload { .. } => Err(unsupported(feature::RELOAD)),
             Command::ReadQuota => self.read_quota(by),
             Command::ReadPermissionRules => Err(unsupported(feature::READ_PERMISSION_RULES)),
             Command::RemovePermissionRule { rule } => {
@@ -2119,36 +2116,6 @@ impl Driver {
         };
         self.offer_steering();
         unqueued
-    }
-
-    /// An item the run in flight took cannot move any more. It is refused,
-    /// and the run keeps it. One the run took may still be `before`, since
-    /// it stays in the queue until it lands.
-    fn requeue(
-        &mut self,
-        item: &QueueItemId,
-        before: Option<&QueueItemId>,
-        by: &SubscriptionId,
-    ) -> Result<CommandAck, ApiError> {
-        self.steering.withdraw();
-        let mut items = self.log.view.queue.clone();
-        let at = |id: &QueueItemId| items.iter().position(|queued| queued.id == *id);
-        let from = at(item);
-        let to = before.map_or(Some(items.len()), at);
-        let moved = match (from, to) {
-            _ if self.steering.holds(item) => Err(rejected(RejectCode::ItemNotQueued, ITEM_TAKEN)),
-            (Some(from), Some(to)) => {
-                let moved = items.remove(from);
-                items.insert(if to > from { to - 1 } else { to }, moved);
-                self.log
-                    .publish(None, Some(by.clone()), SessionEvent::Queue { items });
-                Ok(CommandAck::Accepted)
-            }
-            (None, _) => Err(rejected(RejectCode::ItemNotQueued, ITEM_NOT_QUEUED)),
-            (Some(_), None) => Err(rejected(RejectCode::ItemNotQueued, BEFORE_NOT_QUEUED)),
-        };
-        self.offer_steering();
-        moved
     }
 
     /// `All` stops the work in flight and drops every queued item. No run holds a

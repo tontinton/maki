@@ -44,11 +44,10 @@ use maki_agent::{
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_protocol::{
     ApiError, Ask, AskAnswer, BackgroundMode, CancelTarget, Command, CommandAck, CommandKey,
-    ConfigChange, Cursor, CursorSide, EndReason, HostInfo, ListFilter, LiveState, LoginFlow,
-    LoginProvider, LoginRequest, LoginSite, McpServerConfig, Mode, OpenSession, Policy,
-    QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, UiRequest, feature,
+    ConfigChange, Cursor, CursorSide, EndReason, HostInfo, ListFilter, LiveState, McpServerConfig,
+    Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi,
+    SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
+    Subscriber, Subscription, SubscriptionId, UiRequest, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig};
@@ -81,7 +80,6 @@ use crate::persist::{
 };
 use crate::runtime::{Posted, RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
-use crate::services::login::{HostLogins, Logins};
 use crate::services::models::ModelCatalog;
 use crate::services::quota::Quotas;
 use crate::services::rules::SavedRules;
@@ -180,11 +178,6 @@ pub trait SessionFactory: Send + Sync {
         None
     }
 
-    /// The providers users sign in to through the host, `None` for none.
-    fn logins(&self) -> Option<Arc<dyn Logins>> {
-        None
-    }
-
     /// How a session opened in `cwd` waits on its folder's trust, `None` in
     /// a process that never asks (decision 10). It reads the trust store, so
     /// the host calls it off the runtime.
@@ -218,22 +211,19 @@ pub struct TrustAsk {
 
 /// What a host with these parts does, as [`LocalHost`] says it. A relay
 /// of such hosts says the same.
-pub fn host_info(plugins: bool, plugin_ui: bool, logins: Vec<LoginProvider>) -> HostInfo {
+pub fn host_info(plugins: bool, plugin_ui: bool) -> HostInfo {
     let with_plugins = if plugins { PLUGIN_FEATURES } else { &[] };
     let ui = plugin_ui.then_some(feature::UI);
-    let login = (!logins.is_empty()).then_some(feature::LOGIN);
     let features: BTreeMap<String, u32> = FEATURES
         .iter()
         .chain(with_plugins)
         .copied()
         .chain(ui)
-        .chain(login)
         .map(|key| (key.to_owned(), FEATURE_VERSION))
         .collect();
     HostInfo {
         version: VERSION.into(),
         features,
-        logins,
         message_format: LOG_FORMAT_VERSION,
         trusted: None,
     }
@@ -560,7 +550,6 @@ pub struct LocalHost {
     /// driver's `save_last`), and the next one to open spawns another.
     writer: Mutex<Weak<StorageWriter>>,
     warn_tx: UnboundedSender<String>,
-    logins: Option<HostLogins>,
 }
 
 /// Which sessions and subscriptions a host serves. Each driver removes its
@@ -855,13 +844,8 @@ impl LocalHost {
             ui.hub
                 .bind(Arc::downgrade(&registry), Arc::downgrade(&ui.events));
         }
-        let logins = params.factory.logins().map(HostLogins::new);
-        let providers = logins
-            .as_ref()
-            .map(HostLogins::providers)
-            .unwrap_or_default();
         let (plugins, plugin_ui) = (params.lua.is_some(), params.plugin_ui.is_some());
-        let mut info = host_info(plugins, plugin_ui, providers);
+        let mut info = host_info(plugins, plugin_ui);
         info.trusted = params.trusted;
         // The process of a tab goes where its user goes. Any other stays in the
         // folder it loaded its config for.
@@ -875,7 +859,6 @@ impl LocalHost {
             registry,
             writer: Mutex::default(),
             warn_tx,
-            logins,
         }
     }
 
@@ -929,12 +912,6 @@ impl LocalHost {
             .get(sub)
             .cloned()
             .ok_or_else(|| not_subscribed(sub))
-    }
-
-    fn logins(&self) -> Result<&HostLogins, ApiError> {
-        self.logins
-            .as_ref()
-            .ok_or_else(|| unsupported(feature::LOGIN))
     }
 
     fn session_info(&self, id: SessionId, hosted: &Hosted) -> SessionInfo {
@@ -1499,14 +1476,6 @@ impl SessionApi for LocalHost {
 
     fn info(&self) -> HostInfo {
         self.info.clone()
-    }
-
-    async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
-        self.logins()?.start(req, site).await
-    }
-
-    async fn logout(&self, provider: &str) -> Result<(), ApiError> {
-        self.logins()?.logout(provider).await
     }
 }
 

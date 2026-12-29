@@ -15,8 +15,8 @@ pub(crate) use frontend::frontend;
 pub(crate) use frontend::{Native, acks_late};
 
 use maki_protocol::{
-    ApiError, Command, CommandKey, LogEpoch, LoginPage, SessionId, SessionSummary,
-    SubscribeRequest, SubscriptionId,
+    ApiError, Command, CommandKey, LogEpoch, SessionId, SessionSummary, SubscribeRequest,
+    SubscriptionId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,11 +58,7 @@ pub(crate) const SUBSCRIBE: &str = "maki/subscribe";
 pub(crate) const DETACH: &str = "maki/detach";
 pub(crate) const CLOSE: &str = "maki/close";
 pub(crate) const DELETE: &str = "maki/delete";
-pub(crate) const LOGIN: &str = "maki/login";
-pub(crate) const LOGIN_DONE: &str = "maki/login/done";
-pub(crate) const LOGOUT: &str = "maki/logout";
-/// Notifications of the client.
-pub(crate) const LOGIN_PASTE: &str = "maki/login/paste";
+/// The notification of the client.
 pub(crate) const DROP: &str = "maki/drop";
 /// Notifications of the host.
 pub(crate) const EVENT: &str = "maki/event";
@@ -107,11 +103,6 @@ pub(crate) struct Session {
     pub(crate) session: SessionId,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Logout {
-    pub(crate) provider: String,
-}
-
 /// The answer of a call that only ends, like `detach`. An object, so a
 /// later version can add to it and an older client still reads it.
 #[derive(Serialize, Deserialize)]
@@ -121,25 +112,6 @@ pub(crate) struct Done {}
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Listed {
     pub(crate) sessions: Vec<SessionSummary>,
-}
-
-/// `LoginFlow` without its handles: `login` names it in [`LOGIN_PASTE`] and
-/// [`LOGIN_DONE`].
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Login {
-    pub(crate) login: u64,
-    pub(crate) page: Option<LoginPage>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct LoginId {
-    pub(crate) login: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Paste {
-    pub(crate) login: u64,
-    pub(crate) text: String,
 }
 
 /// A `Sequenced` of one stream. The client reads `sequenced` as a `Value`
@@ -172,7 +144,7 @@ pub(crate) fn offered(initialize: &Value) -> bool {
     session_api(initialize).is_some_and(|version| version >= FIRST_SESSION_API_VERSION)
 }
 
-/// What a maki peer's `initialize` asks. Shaped as v2's, so an older maki
+/// What a maki peer's `initialize` asks. Shaped as ACP v2's, so an older maki
 /// serves it as ACP and answers with the version it picked.
 pub(crate) fn initialize() -> Value {
     initialize_at(SESSION_API_VERSION)

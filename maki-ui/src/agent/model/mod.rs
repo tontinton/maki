@@ -113,10 +113,9 @@ use tokio::runtime::Builder;
 use self::Step::{
     Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
     Finish, ForgetTask, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
-    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhoneMove,
-    PhonePrompt, PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove,
-    Rename, Rest, Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode,
-    UnblockDisk, Wait,
+    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt,
+    PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest,
+    Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
 };
 use self::world::{CWD, DRAFT_KEY, World};
 use super::HostUpdate;
@@ -186,7 +185,6 @@ enum Step {
     PhoneCancelItem(u8),
     PhoneCancelAll,
     PhoneRemove(u8),
-    PhoneMove(u8),
     PhoneRewind(u8),
     /// The model streams a word of its reply.
     Say,
@@ -242,7 +240,6 @@ impl Step {
                 | PhoneCancelItem(_)
                 | PhoneCancelAll
                 | PhoneRemove(_)
-                | PhoneMove(_)
                 | PhoneRewind(_)
                 | Allow(_)
                 | Wait
@@ -404,7 +401,6 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => PICKS.prop_map(PhoneCancelItem),
         1 => Just(PhoneCancelAll),
         1 => PICKS.prop_map(PhoneRemove),
-        1 => PICKS.prop_map(PhoneMove),
         1 => PICKS.prop_map(PhoneRewind),
         5 => Just(Say),
         8 => Just(Finish),
@@ -492,7 +488,6 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Wait, Tap, Cancel] ; "plugins_hear_the_end_of_a_turn_esc_cut")]
 #[test_case(Feed::Kept, &[Type, Type, Wait, PhoneCancelRun] ; "a_cancel_spares_what_is_queued_under_the_same_run_id")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, Type] ; "a_prompt_typed_behind_an_unheard_run_shows_below_it")]
-#[test_case(Feed::Kept, &[Type, Cancel, Type, Wait, PhoneMove(0), Type] ; "prompts_moved_within_a_run_show_in_its_order")]
 #[test_case(Feed::Kept, &[Type, Type, Type, PhoneCancelAll, Type] ; "the_user_hears_that_a_client_dropped_a_prompt")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, New] ; "a_new_session_hears_no_unheard_run_of_the_old")]
 #[test_case(Feed::Kept, &[PhonePrompt, Run(4), HearAll, RunAll, Finish, Type, RunAll, New] ; "run_ids_never_go_down")]
@@ -505,7 +500,6 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Cancel, PhonePrompt, Type, PhoneCancelAll] ; "a_prompt_dropped_in_a_cut_run_leaves_the_tab_idle")]
 #[test_case(Feed::Kept, &[Type, Wait, Wait, PhonePrompt, HearAll, Cancel, RunAll, Type, Rewind(0)] ; "a_prompt_on_screen_goes_with_the_rewind")]
 #[test_case(Feed::Kept, &[PhoneCompact, Type, RunAll, Type, Wait, HearAll, PhoneRewind(0), PhoneRewind(0), RunAll, Run(2), Rewind(0)] ; "a_refused_rewind_runs_no_prompt_twice")]
-#[test_case(Feed::Kept, &[Type, Wait, Wait, PhoneRewind(0), TypeInPlanMode, RunAll, TypeInPlanMode, HearAll, Wait, PhoneMove(0), Type] ; "a_run_moved_ahead_hides_none_behind_it")]
 #[test_case(Feed::Kept, &[Type, Type, Type, Remove(1)] ; "the_panel_removes_the_prompt_it_shows")]
 #[test_case(Feed::Kept, &[PhoneCompact, Wait, Type, Wait, Cancel] ; "the_drain_of_a_cut_run_ends_the_turn_before")]
 #[test_case(Feed::Kept, &[Type, Wait, Wait, Overload, RunAll, HearAll, New] ; "a_new_session_shows_no_retry")]
@@ -539,7 +533,6 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Rewind(0), PhoneCompact] ; "a_rewind_keeps_the_spend_of_a_subagent")]
 #[test_case(Feed::Kept, &[TypeInPlanMode, Type, Wait, Reload] ; "a_tab_says_that_its_plan_file_is_gone")]
 #[test_case(Feed::Blind, &[Type, Run(3), New, Load(0)] ; "a_session_left_as_a_run_took_a_prompt_runs_it_once")]
-#[test_case(Feed::Kept, &[Type, Type, RunAll, PhoneMove(0), Type, New, Load(0), New] ; "a_queue_another_client_reordered")]
 #[test_case(Feed::Kept, &[Type, Cancel, Rest, PickThinking(0)] ; "a_pick_of_the_level_in_use_is_stored")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Finish, Rest, EndWork(0), Rest] ; "a_wake_is_no_prompt_to_send_again")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, TypeInPlanMode, Type, New, Load(0), New, Load(1), Type, New] ; "a_session_loaded_twice_keeps_what_was_typed_last")]

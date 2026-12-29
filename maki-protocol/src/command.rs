@@ -43,15 +43,6 @@ pub enum Command {
     QueueRemove {
         item: QueueItemId,
     },
-    /// Puts `item` right before `before`, another item of this session's
-    /// queue, or last when `None`. Named by id, not index, so a move never
-    /// lands wrong when the queue changed in flight. Rejected like
-    /// `QueueRemove` when either item is not queued, an item the run took
-    /// included. It never cuts a run.
-    QueueMove {
-        item: QueueItemId,
-        before: Option<QueueItemId>,
-    },
     /// Like `Prompt`, and it reaches the model now: the item queues behind
     /// earlier steers and ahead of the rest (`QueueItem::steer`), and joins
     /// the run in flight at its next turn boundary (`Steered`), even under
@@ -174,16 +165,6 @@ pub enum Command {
         /// the session's next prompt. Every client is told of it either way.
         #[serde(default, skip_serializing_if = "Not::not")]
         hide_from_model: bool,
-    },
-    /// Starts the process that runs the session's folder anew, so config,
-    /// plugins and credentials are read again. Every session of the folder
-    /// resumes in the new one, and their streams end without `SessionEnded`.
-    Reload {
-        /// Also when that cuts a run or background work. Without it the host
-        /// refuses with `RejectCode::StillRunning` while any session of the
-        /// folder has some, the sender's included.
-        #[serde(default, skip_serializing_if = "Not::not")]
-        force: bool,
     },
     /// Asks the providers the session used what is left of the user's quota.
     /// Every client is told, as `SessionEvent::Quota`.
@@ -317,9 +298,8 @@ impl From<ProviderImageMediaType> for ImageMediaType {
 }
 
 /// A position next to a committed message. Every message has one on each
-/// side, so no event has to announce a cursor, and ACP v2 cursors (an
-/// `anchor` message plus a side) map onto it one to one. One the host cannot
-/// cut at is rejected with `RejectCode::CursorNotCuttable`.
+/// side, so no event has to announce a cursor. One the host cannot cut at is
+/// rejected with `RejectCode::CursorNotCuttable`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cursor {
     pub message: MessageId,

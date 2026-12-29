@@ -41,10 +41,10 @@ pub use ids::{
 };
 pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
-    ExcludedTools, HostInfo, ListFilter, LiveState, LoginFlow, LoginPage, LoginProvider,
-    LoginRequest, LoginSite, McpServerConfig, NOT_SUPPORTED_BY_HOST, NameValue, OpenSession,
-    Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionInfo, SessionSummary,
-    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, TokenUsage, feature,
+    ExcludedTools, HostInfo, ListFilter, LiveState, McpServerConfig, NOT_SUPPORTED_BY_HOST,
+    NameValue, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
+    TokenUsage, feature,
 };
 pub use ui::{
     FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
@@ -84,7 +84,6 @@ mod tests {
     const MESSAGE: &str = "m-1";
     const CALL: &str = "toolu_01";
     const ITEM: &str = "q-1";
-    const SECOND_ITEM: &str = "q-2";
     const ASK: &str = "a-1";
     const BTW: &str = "b-1";
     const SHELL: &str = "k-1";
@@ -112,7 +111,6 @@ mod tests {
     const URL: &str = "https://mcp.example.com";
     const HEADER: &str = "Authorization";
     const LOGIN_PROVIDER: &str = "openai";
-    const LOGIN_NAME: &str = "OpenAI";
     const ONE_UNKNOWN: &str = "every open enum has exactly one `unknown` variant";
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     const SOURCE_EXTENSION: &str = "rs";
@@ -263,10 +261,6 @@ mod tests {
             command: TEXT.into(),
             hide_from_model: true,
         }
-    }
-
-    fn reload() -> Command {
-        Command::Reload { force: true }
     }
 
     fn shell_started() -> ShellUpdate {
@@ -741,21 +735,6 @@ mod tests {
         }
     }
 
-    fn login_provider() -> LoginProvider {
-        LoginProvider {
-            id: LOGIN_PROVIDER.into(),
-            name: LOGIN_NAME.into(),
-        }
-    }
-
-    fn login_page() -> LoginPage {
-        LoginPage {
-            url: URL.into(),
-            code: Some(TEXT.into()),
-            paste: true,
-        }
-    }
-
     fn resume_point() -> ResumePoint {
         ResumePoint {
             epoch: LogEpoch(EPOCH.into()),
@@ -776,7 +755,6 @@ mod tests {
         HostInfo {
             version: CLIENT_VERSION.into(),
             features: BTreeMap::from([(FEATURE.into(), 1)]),
-            logins: vec![login_provider()],
             message_format: 3,
             trusted: Some(true),
         }
@@ -901,8 +879,6 @@ mod tests {
                 RejectCode::CommandUsage,
                 RejectCode::NotRunning,
                 RejectCode::StillRunning,
-                RejectCode::LoginFailed,
-                RejectCode::LoginInProgress,
             ],
             LiveState as "live_state" => [
                 LiveState::Idle,
@@ -1033,7 +1009,6 @@ mod tests {
             Command as "command" => [
                 Command::Prompt { input: input() },
                 Command::QueueRemove { item: item() },
-                Command::QueueMove { item: item(), before: Some(QueueItemId(SECOND_ITEM.into())) },
                 Command::Steer { input: input() },
                 Command::EndInput,
                 Command::Cancel { target: CancelTarget::All },
@@ -1056,8 +1031,6 @@ mod tests {
                 Command::Btw { id: btw_id(), question: TEXT.into() },
                 shell_command(),
                 Command::Shell { command: TEXT.into(), hide_from_model: false },
-                reload(),
-                Command::Reload { force: false },
                 Command::ReadQuota,
                 Command::ReadPermissionRules,
                 Command::RemovePermissionRule { rule: Box::new(permission_rule()) },
@@ -1138,7 +1111,6 @@ mod tests {
                     stop_reason: Some(StopReason::ToolUse),
                 },
                 SessionEvent::Notice { text: TEXT.into() },
-                SessionEvent::Plan { entries: vec![plan_entry()] },
                 plan_file(),
                 SessionEvent::PlanFile { path: None, shown: false, content: None },
                 SessionEvent::Config { config: session_config() },
@@ -1384,12 +1356,6 @@ mod tests {
             SubagentOptions => [subagent_options()],
             SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ended_at: None, ..subagent_end() }],
             Failure => [failure()],
-            LoginProvider => [login_provider()],
-            LoginRequest => [
-                LoginRequest { provider: LOGIN_PROVIDER.into(), cwd: Some(CWD.into()) },
-                LoginRequest { provider: LOGIN_PROVIDER.into(), cwd: None },
-            ],
-            LoginPage => [login_page(), LoginPage { code: None, ..login_page() }],
             StartConfig => [start_config(), StartConfig::default()],
             NameValue => [name_value(KEY)],
             SubscribeRequest => [
@@ -1400,7 +1366,7 @@ mod tests {
             SessionInfo => [session_info(), SessionInfo { history_cwd: None, ..session_info() }],
             HostInfo => [
                 host_info(),
-                HostInfo { logins: Vec::new(), trusted: None, ..host_info() },
+                HostInfo { trusted: None, ..host_info() },
             ],
             ListFilter => [list_filter(), ListFilter::default()],
             SessionSummary => [
@@ -1476,7 +1442,6 @@ mod tests {
     #[test_case(|| reads_without(&mcp_server(), &["transport"]) ; "mcp_server")]
     #[test_case(|| reads_without(&mcp_servers(), &["error"]) ; "mcp")]
     #[test_case(|| reads_without(&shell_command(), &["hide_from_model"]) ; "shell")]
-    #[test_case(|| reads_without(&reload(), &["force"]) ; "reload")]
     fn an_older_host_leaves_added_fields_out(check: fn()) {
         check();
     }

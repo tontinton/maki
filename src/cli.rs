@@ -10,7 +10,6 @@ use thiserror::Error;
 use maki_agent::HostPrompt;
 use maki_agent::tools::{all_builtin_tool_names, is_builtin_tool};
 use maki_config::AgentConfig;
-use maki_protocol::LoginSite;
 
 use crate::print::OutputFormat;
 use crate::remote::Target;
@@ -70,24 +69,6 @@ pub enum PromptVariant {
     System,
     Research,
     General,
-}
-
-/// Where a `maki acp`'s clients sit. Only the process that spawns it knows,
-/// so it is a hidden flag that process sets.
-#[derive(Clone, Copy, ValueEnum, Default, PartialEq, Eq, Debug)]
-pub enum LoginSiteArg {
-    #[default]
-    Local,
-    Remote,
-}
-
-impl From<LoginSiteArg> for LoginSite {
-    fn from(site: LoginSiteArg) -> Self {
-        match site {
-            LoginSiteArg::Local => Self::Local,
-            LoginSiteArg::Remote => Self::Remote,
-        }
-    }
 }
 
 #[derive(Clone, ValueEnum, Default)]
@@ -552,16 +533,6 @@ pub enum Command {
         /// Skip all permission prompts
         #[arg(long)]
         yolo: bool,
-        /// Where the clients sit, set by the process that spawned this one.
-        /// The last one given wins, so a relay's own copy never clashes.
-        #[arg(
-            long,
-            hide = true,
-            value_enum,
-            default_value_t,
-            overrides_with = "login_site"
-        )]
-        login_site: LoginSiteArg,
         /// Each session asks its client whether to trust a folder nobody
         /// answered for, as `maki serve`'s workers do
         #[arg(long, hide = true)]
@@ -767,7 +738,6 @@ mod tests {
     use clap::{ArgAction, Command as ClapCommand, CommandFactory};
     #[cfg(unix)]
     use maki_acp::daemon::WORKER_ARGS;
-    use maki_acp::router::{LOCAL_SITE, LOGIN_SITE_FLAG, REMOTE_SITE};
     use test_case::test_case;
 
     use super::*;
@@ -874,30 +844,14 @@ mod tests {
         );
     }
 
-    #[test_case(&["acp"], LoginSiteArg::Local ; "stdio_is_local")]
-    #[test_case(&["acp", LOGIN_SITE_FLAG, REMOTE_SITE], LoginSiteArg::Remote ; "set_by_the_parent")]
-    #[test_case(&["acp", LOGIN_SITE_FLAG, REMOTE_SITE, LOGIN_SITE_FLAG, LOCAL_SITE], LoginSiteArg::Local ; "the_parent_names_it_last")]
-    fn a_child_takes_its_parent_login_site(args: &[&str], expected: LoginSiteArg) {
-        let Some(Command::Acp { login_site, .. }) = parse(args).command else {
-            panic!("{NOT_ACP}");
-        };
-        assert_eq!(login_site, expected);
-    }
-
     /// The daemon spawns its workers with this command line, so it must
     /// stay one this build reads.
     #[cfg(unix)]
     #[test]
     fn the_daemon_worker_command_line_parses() {
-        let Some(Command::Acp {
-            login_site,
-            ask_trust,
-            ..
-        }) = parse(&WORKER_ARGS).command
-        else {
+        let Some(Command::Acp { ask_trust, .. }) = parse(&WORKER_ARGS).command else {
             panic!("{NOT_ACP}");
         };
-        assert_eq!(login_site, LoginSiteArg::Remote);
         assert!(ask_trust);
     }
 

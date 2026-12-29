@@ -432,9 +432,8 @@ mod tests {
     use async_trait::async_trait;
     use clap::Parser;
     use maki_protocol::{
-        BackgroundMode, Command, CommandAck, CommandKey, ExcludedTools, HostInfo, LoginFlow,
-        LoginRequest, LoginSite, QuestionMode, SessionSummary, SessionTotals, SubscribeRequest,
-        Subscription, SubscriptionId,
+        BackgroundMode, Command, CommandAck, CommandKey, ExcludedTools, HostInfo, QuestionMode,
+        SessionSummary, SessionTotals, SubscribeRequest, Subscription, SubscriptionId,
     };
     use maki_providers::{Message, TokenUsage};
     use maki_storage::sessions::SESSIONS_DIR;
@@ -888,14 +887,6 @@ mod tests {
 
         fn info(&self) -> HostInfo {
             HostInfo::default()
-        }
-
-        async fn login(&self, _req: LoginRequest, _site: LoginSite) -> Result<LoginFlow, ApiError> {
-            Err(unused())
-        }
-
-        async fn logout(&self, _provider: &str) -> Result<(), ApiError> {
-            Err(unused())
         }
     }
 

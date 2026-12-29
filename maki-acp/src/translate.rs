@@ -53,7 +53,7 @@ const FILE_TOOLS: &[&str] = &[
 /// Zed renders tool output as markdown, so bare text loses its newlines.
 /// We wrap it in a backtick fence (longer than any run inside the text)
 /// to keep the original formatting.
-pub(crate) fn fenced(text: &str) -> String {
+fn fenced(text: &str) -> String {
     let longest_backtick_run = text
         .split(|c: char| c != '`')
         .map(str::len)
@@ -218,18 +218,18 @@ fn proposed_diff(tool: &str, raw_input: &Value, file: Option<&FileContext>) -> O
 }
 
 /// Where in a file a call is at, as its input says.
-pub(crate) struct FileSpot {
-    pub path: PathBuf,
+struct FileSpot {
+    path: PathBuf,
     /// 1-based.
-    pub line: Option<u32>,
+    line: Option<u32>,
 }
 
 /// A file change a finished call reports.
-pub(crate) struct FileChange<'a> {
-    pub path: &'a Path,
+struct FileChange<'a> {
+    path: &'a Path,
     /// `None` when the call created the file.
-    pub old_text: Option<&'a str>,
-    pub new_text: &'a str,
+    old_text: Option<&'a str>,
+    new_text: &'a str,
 }
 
 /// File locations the tool call touches, per ACP "Following the Agent". v1
@@ -249,7 +249,7 @@ fn tool_locations(
 /// The file a file tool's input names. The client expects absolute paths,
 /// so `~` and relative paths are resolved against the session's home and
 /// cwd.
-pub(crate) fn input_spot(
+fn input_spot(
     tool: &str,
     raw_input: Option<&serde_json::Value>,
     cwd: &Path,
@@ -295,8 +295,8 @@ fn resolve_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
     })
 }
 
-/// The 1-based line a tool call focuses on, when its input says so. v1
-/// `line` is 0-based (Zed uses it as a buffer row), v2's is 1-based.
+/// The 1-based line a tool call focuses on, when its input says so. ACP's
+/// `line` is 0-based (Zed uses it as a buffer row).
 fn input_line(tool: &str, raw_input: &serde_json::Value) -> Option<u32> {
     let key = match tool {
         "read" => "offset",
@@ -344,7 +344,7 @@ fn done_locations(
 }
 
 /// What a finished call other than a file tool wrote.
-pub(crate) fn written_path(
+fn written_path(
     call: &HostToolCall,
     failed: bool,
     cwd: &Path,
@@ -360,7 +360,7 @@ pub(crate) fn written_path(
 }
 
 /// An empty old text reads as a file the call created.
-pub(crate) fn file_change(content: Option<&ToolContent>) -> Option<FileChange<'_>> {
+fn file_change(content: Option<&ToolContent>) -> Option<FileChange<'_>> {
     let Some(ToolContent::Diff {
         path,
         old_text,
@@ -379,7 +379,7 @@ pub(crate) fn file_change(content: Option<&ToolContent>) -> Option<FileChange<'_
 
 /// The output as the model read it. A client that reads no maki extension
 /// has no other place for the instruction files.
-pub(crate) fn output_text(output: &ToolOutput) -> Cow<'_, str> {
+fn output_text(output: &ToolOutput) -> Cow<'_, str> {
     if output.instructions.is_empty() {
         return Cow::Borrowed(&output.text);
     }
@@ -391,20 +391,20 @@ pub(crate) fn output_text(output: &ToolOutput) -> Cow<'_, str> {
 }
 
 /// An image's base64 and its mime type.
-pub(crate) type Picture<'a> = (&'a str, &'static str);
+type Picture<'a> = (&'a str, &'static str);
 
 /// What a message commits of one call.
-pub(crate) struct CallResult<'a> {
-    pub id: &'a str,
-    pub text: &'a str,
-    pub is_error: bool,
-    pub images: Vec<Picture<'a>>,
+struct CallResult<'a> {
+    id: &'a str,
+    text: &'a str,
+    is_error: bool,
+    images: Vec<Picture<'a>>,
 }
 
 /// The results in `message`, each with the images its call returned, and the
 /// images left over. A link to a call whose result is not in the message is no
 /// link.
-pub(crate) fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Picture<'_>>) {
+fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Picture<'_>>) {
     let mut results: Vec<CallResult<'_>> = message
         .content
         .iter()
@@ -442,7 +442,7 @@ pub(crate) fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Pictu
 
 /// The images on the call itself: an image output's own, or those a moved
 /// call ended with.
-pub(crate) fn carried_images(call: &HostToolCall) -> impl Iterator<Item = Picture<'_>> {
+fn carried_images(call: &HostToolCall) -> impl Iterator<Item = Picture<'_>> {
     let output = call.output.as_deref();
     let content = output.and_then(|output| match &output.content {
         Some(ToolContent::Image { image }) => Some(image),
@@ -654,7 +654,7 @@ fn replay_assistant(
 
 /// The reply as the user saw it stream. The note telling the model its reply
 /// was cut short stays in history for the model and out of the replay.
-pub(crate) fn as_streamed(text: &str) -> &str {
+fn as_streamed(text: &str) -> &str {
     CUTTERS
         .into_iter()
         .find_map(|cutter| {
@@ -705,16 +705,9 @@ pub fn subscriber(capabilities: &ClientCapabilities, info: Option<&Implementatio
         question: elicitation::supports_form(capabilities),
         ..AskKinds::default()
     };
-    acp_subscriber(
-        asks,
-        info.map(|info| (info.name.as_str(), info.version.as_str())),
-    )
-}
-
-/// An ACP client, interactive, taking `asks`. `info` is the name and
-/// version it gave, if it did.
-pub(crate) fn acp_subscriber(asks: AskKinds, info: Option<(&str, &str)>) -> Subscriber {
-    let (name, version) = info.unwrap_or((UNNAMED_CLIENT, ""));
+    let (name, version) = info.map_or((UNNAMED_CLIENT, ""), |info| {
+        (info.name.as_str(), info.version.as_str())
+    });
     Subscriber {
         attendance: Attendance::Interactive,
         asks,
@@ -753,14 +746,14 @@ pub fn prompt_input(blocks: &[ContentBlock]) -> PromptInput {
     PromptInput { text, images }
 }
 
-pub(crate) fn append(text: &mut String, part: &str) {
+fn append(text: &mut String, part: &str) {
     if !text.is_empty() {
         text.push('\n');
     }
     text.push_str(part);
 }
 
-pub(crate) fn image_media_type(mime: &str) -> PromptMediaType {
+fn image_media_type(mime: &str) -> PromptMediaType {
     match mime {
         "image/png" => PromptMediaType::Png,
         "image/gif" => PromptMediaType::Gif,
@@ -849,7 +842,7 @@ pub fn listed(summary: SessionSummary) -> ListedSession {
 /// ACP requires an ISO 8601 string. The store writes 0 when a transcript's
 /// tail meta could not be read, meaning "unknown", which must not be
 /// rendered as 1970-01-01.
-pub(crate) fn iso_from_epoch_ms(ms: u64) -> Option<String> {
+fn iso_from_epoch_ms(ms: u64) -> Option<String> {
     if ms == 0 {
         return None;
     }
@@ -1355,7 +1348,26 @@ mod tests {
         assert_eq!(json.get("locations").cloned(), expected);
     }
 
-    /// A v1 client knows no `instructions`, so its output reads as it did
+    #[test]
+    fn a_finished_edit_is_a_diff() {
+        let mut done = done_call(READ_TOOL, REPLY, false, None);
+        if let Some(output) = &mut done.output {
+            Arc::make_mut(output).content = Some(ToolContent::Diff {
+                path: ABS_PATH.into(),
+                old_text: Some(OLD_TEXT.into()),
+                new_text: NEW_TEXT.into(),
+                summary: REPLY.into(),
+            });
+        }
+        let update = update_json(&done, Some(&ToolStatus::Running)).unwrap();
+        assert_eq!(
+            update["content"],
+            json!([{"type": "diff", "path": ABS_PATH, "oldText": OLD_TEXT, "newText": NEW_TEXT}])
+        );
+        assert_eq!(update["rawOutput"], REPLY);
+    }
+
+    /// An ACP client knows no `instructions`, so its output reads as it did
     /// when `text` held them.
     #[test]
     fn done_output_ends_with_the_instructions_it_loaded() {

@@ -1,8 +1,7 @@
-//! What the frontends of every ACP version share: how a client connection's
-//! messages split between the relay and the version's dispatch loop, how
-//! the host's refusals read on the wire, and how serving winds down. And
-//! which frontend a connection gets: a maki peer the native wire, everyone
-//! else ACP.
+//! How an ACP client connection's messages split between the relay and the
+//! dispatch loop, how the host's refusals read on the wire, and how serving
+//! winds down. And which frontend a connection gets: a maki peer the native
+//! wire, everyone else ACP.
 
 use std::fmt::Display;
 use std::fs;
@@ -25,8 +24,8 @@ use crate::connection::{Handler, INVALID_PARAMS, Notification, Request, RpcError
 use crate::native;
 use crate::pump::rpc_error;
 use crate::router::{ClientHandler, Owner, Router};
+use crate::server::{OPENS, SERVED, Sessions};
 
-/// Named so in every ACP version.
 pub(crate) const INITIALIZE: &str = "initialize";
 pub(crate) const SESSION_LIST: &str = "session/list";
 pub(crate) const SESSION_CANCEL: &str = "session/cancel";
@@ -39,34 +38,19 @@ pub(crate) enum Incoming {
     Cancel(Value),
 }
 
-/// The methods of one ACP version that the frontend splits.
-pub(crate) struct Methods {
-    /// Those that open a session, which may run in another folder's worker.
-    pub(crate) opens: &'static [&'static str],
-    /// Those its dispatch loop answers. The router and the owner answer the
-    /// rest.
-    pub(crate) served: &'static [&'static str],
-}
-
-/// The sessions a dispatch loop serves, by the id the client names them with.
-pub(crate) trait Held: Send + 'static {
-    fn holds(&self, sid: &str) -> bool;
-}
-
 /// A client connection's handler. It runs on the reader, so it decides
 /// where each message goes and leaves the work to the dispatch loop, which
 /// takes them in arrival order.
-pub(crate) struct Front<O: Owner, H: Held> {
+pub(crate) struct Front<O: Owner> {
     pub(crate) relay: ClientHandler<O>,
     pub(crate) router: Router,
     pub(crate) inbox: UnboundedSender<Incoming>,
-    pub(crate) held: H,
+    pub(crate) sessions: Sessions,
     pub(crate) launch_dir: PathBuf,
     pub(crate) relay_enabled: bool,
-    pub(crate) methods: &'static Methods,
 }
 
-impl<O: Owner, H: Held> Front<O, H> {
+impl<O: Owner> Front<O> {
     /// A session open here stays here, whatever cwd the request names: a
     /// worker could not take its claim. With no cwd it stays, and parsing
     /// reports the error.
@@ -75,7 +59,9 @@ impl<O: Owner, H: Held> Front<O, H> {
             return false;
         }
         let named = params.get(SESSION_ID_FIELD).and_then(Value::as_str);
-        if named.is_some_and(|sid| self.held.holds(sid)) {
+        if named.is_some_and(|sid| {
+            lock(&self.sessions).contains_key(&AcpSessionId::from(sid.to_owned()))
+        }) {
             return false;
         }
         let Some(cwd) = params.get(CWD_FIELD).and_then(Value::as_str) else {
@@ -85,17 +71,17 @@ impl<O: Owner, H: Held> Front<O, H> {
     }
 }
 
-impl<O: Owner, H: Held> Handler for Front<O, H> {
+impl<O: Owner> Handler for Front<O> {
     fn request(&self, request: Request) -> Option<Request> {
         if matches!(request.method.as_str(), INITIALIZE | SESSION_LIST) {
             return self.relay.request(request);
         }
         let request = self.router.route(request)?;
         let method = request.method.as_str();
-        if self.methods.opens.contains(&method) && self.runs_elsewhere(&request.params) {
+        if OPENS.contains(&method) && self.runs_elsewhere(&request.params) {
             return self.relay.request(request);
         }
-        if !self.methods.served.contains(&method) {
+        if !SERVED.contains(&method) {
             return Some(request);
         }
         let _ = self.inbox.send(Incoming::Request(request));
@@ -116,11 +102,11 @@ impl<O: Owner, H: Held> Handler for Front<O, H> {
 }
 
 /// Serves the native wire to a maki peer that asks for it in `initialize`
-/// (decision 26), and ACP to everyone else. As with the ACP versions, each
-/// `initialize` picks again, until another request fixes the last pick.
+/// (decision 26), and ACP to everyone else. Each `initialize` picks again,
+/// until another request fixes the last pick.
 pub(crate) struct ByPeer<N, A> {
     /// Dropped before `acp`, so the host it holds is let go before the ACP
-    /// dispatch loops see their input end and serving winds down.
+    /// dispatch loop sees its input end and serving winds down.
     native: N,
     acp: A,
     choice: Mutex<PeerChoice>,
@@ -193,19 +179,19 @@ pub(crate) struct Leftover {
 /// `SessionEnded`, so every transcript is saved before this returns. A host
 /// that lives on, like a daemon's, keeps the sessions running: the
 /// connection only detaches from them, and never closes one.
-pub(crate) async fn wind_down(host: Weak<dyn SessionApi>, leftovers: Vec<Leftover>) {
-    let (subscriptions, pumps): (Vec<_>, Vec<_>) = leftovers
-        .into_iter()
-        .map(|leftover| (leftover.subscriptions, leftover.pumps))
-        .unzip();
+pub(crate) async fn wind_down(host: Weak<dyn SessionApi>, leftover: Leftover) {
+    let Leftover {
+        subscriptions,
+        pumps,
+    } = leftover;
     if let Some(host) = host.upgrade() {
-        for subscription in subscriptions.iter().flatten() {
+        for subscription in &subscriptions {
             if let Err(e) = host.detach(subscription).await {
                 debug!(error = %e, "detached from a session that had already ended");
             }
         }
     }
-    join_all(pumps.into_iter().flatten()).await;
+    join_all(pumps).await;
 }
 
 /// The policy a client's sessions run under for the whole frame (decision
@@ -227,8 +213,8 @@ pub(crate) fn policy(background: bool, questions: bool) -> Policy {
     }
 }
 
-/// The same codes and data in ACP v1 and v2. A feature `host` lacks names
-/// its version, so the editor shows which maki to upgrade.
+/// A feature `host` lacks names its version, so the editor shows which maki
+/// to upgrade.
 pub(crate) fn api_error(error: &ApiError, host: &HostInfo) -> RpcError {
     match error {
         // A session another maki holds is no internal error, nothing broke

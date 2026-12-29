@@ -18,9 +18,9 @@ use maki_agent::CompactTrigger;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    ApiError, Ask, Command, CommandAck, CommandKey, HostInfo, ListFilter, LoginFlow, LoginRequest,
-    LoginSite, OpenSession, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals,
-    StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Ask, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
+    SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
+    Subscription, SubscriptionId,
 };
 use maki_providers::Message;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
@@ -187,14 +187,6 @@ impl SessionApi for Served {
 
     fn info(&self) -> HostInfo {
         self.now().api().info()
-    }
-
-    async fn login(&self, req: LoginRequest, site: LoginSite) -> Result<LoginFlow, ApiError> {
-        self.now().api().login(req, site).await
-    }
-
-    async fn logout(&self, provider: &str) -> Result<(), ApiError> {
-        self.now().api().logout(provider).await
     }
 }
 

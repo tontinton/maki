@@ -13,14 +13,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::channel::mpsc::unbounded as paste_channel;
+use futures::Stream;
 use futures::future::join_all;
-use futures::{Stream, StreamExt};
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, LoginFlow, LoginRequest,
-    LoginSite, OpenSession, RejectCode, ResumePoint, Seq, Sequenced, SessionApi, SessionEvent,
-    SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
-    Subscriber, Subscription, SubscriptionId,
+    ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, RejectCode,
+    ResumePoint, Seq, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary,
+    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::LOG_FORMAT_VERSION;
 use maki_server::{DEFAULT_RETAINED_EVENTS, HostSettings};
@@ -38,9 +36,9 @@ use tracing::{debug, warn};
 use crate::connection::{Connection, Handler, Notification, ResponseFuture, RpcError, lock};
 use crate::front::INITIALIZE;
 use crate::native::{
-    self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, LOGIN,
-    LOGIN_DONE, LOGIN_PASTE, LOGOUT, Listed, Login, LoginId, Logout, OPEN, Paste, SEND, SUBSCRIBE,
-    SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, UPGRADE, api_error,
+    self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, Listed, OPEN,
+    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, UPGRADE,
+    api_error,
 };
 
 pub(crate) const PEER: &str = "the maki host";
@@ -1138,38 +1136,6 @@ impl SessionApi for RemoteHost {
 
     fn info(&self) -> HostInfo {
         lock(&self.shared.info).clone()
-    }
-
-    /// Where the user sits is for the host's transport to say (decision 9),
-    /// so `site` goes no further.
-    async fn login(&self, req: LoginRequest, _site: LoginSite) -> Result<LoginFlow, ApiError> {
-        let conn = self.shared.connection().await?;
-        let Login { login, page } = call::<Login>(&conn, LOGIN, req).await?;
-        let waiting = serde_json::to_value(LoginId { login }).map_err(|e| internal(&e))?;
-        let done = conn.request(LOGIN_DONE, waiting);
-        let (paste, mut pastes) = paste_channel::<String>();
-        tokio::spawn(async move {
-            while let Some(text) = pastes.next().await {
-                match serde_json::to_value(Paste { login, text }) {
-                    Ok(params) => conn.notify(LOGIN_PASTE, params),
-                    Err(e) => warn!(error = %e, "could not encode a paste"),
-                }
-            }
-        });
-        Ok(LoginFlow {
-            page,
-            paste,
-            done: Box::pin(
-                async move { done.await.map(drop).map_err(|e| api_error(LOGIN_DONE, e)) },
-            ),
-        })
-    }
-
-    async fn logout(&self, provider: &str) -> Result<(), ApiError> {
-        let logout = Logout {
-            provider: provider.to_owned(),
-        };
-        self.call::<Done>(LOGOUT, logout).await.map(drop)
     }
 }
 

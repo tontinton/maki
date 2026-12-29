@@ -8,32 +8,28 @@ use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use futures::channel::mpsc::UnboundedSender as PasteSender;
-use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
-    ApiError, Command, EventStream, LoginFlow, LoginRequest, LoginSite, Sequenced, SessionApi,
-    SessionId, SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Command, EventStream, Sequenced, SessionApi, SessionId, SubscribeRequest,
+    Subscription, SubscriptionId,
 };
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
 use tokio::task::unconstrained;
 use tracing::{debug, warn};
 
 use super::{
-    CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, LOGIN, LOGIN_DONE,
-    LOGIN_PASTE, LOGOUT, Listed, Login, LoginId, Logout, OPEN, Paste, SEND, SUBSCRIBE, SendParams,
-    Session, StreamTag, Subscribe, Subscribed, Tagged, initialized, rpc_error,
+    CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, Listed, OPEN, SEND,
+    SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialized,
+    rpc_error,
 };
 use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
 };
-use crate::front::{INITIALIZE, invalid_params, parse};
+use crate::front::{INITIALIZE, parse};
 use crate::pump::{encode, send_apart};
 
-const NO_LOGIN: &str = "no login of this connection waits under this id";
 /// Bytes the connection may hold unwritten before the writer stops reading
 /// the host's streams.
 pub(super) const OUTPUT_BUDGET: usize = 1024 * 1024;
@@ -41,11 +37,7 @@ pub(super) const OUTPUT_BUDGET: usize = 1024 * 1024;
 /// The handler of a connection whose `initialize` picked the native wire,
 /// and the writer that serves it. The writer runs until the client's input
 /// ended and every call it started was answered.
-pub(crate) fn frontend(
-    host: Arc<dyn SessionApi>,
-    site: LoginSite,
-    conn: Connection,
-) -> (Native, Writer) {
+pub(crate) fn frontend(host: Arc<dyn SessionApi>, conn: Connection) -> (Native, Writer) {
     let (writes, queued) = unbounded_channel();
     let writer = Writer {
         conn,
@@ -54,11 +46,9 @@ pub(crate) fn frontend(
     };
     let native = Native {
         host,
-        site,
         writes,
         lanes: Arc::default(),
         subscribing: Arc::default(),
-        logins: Arc::default(),
     };
     (native, writer)
 }
@@ -67,14 +57,11 @@ pub(crate) fn frontend(
 /// answer goes through the [`Writer`].
 pub(crate) struct Native {
     host: Arc<dyn SessionApi>,
-    /// Where the client sits, as only the transport knows (decision 9).
-    site: LoginSite,
     writes: UnboundedSender<Write>,
     lanes: Lanes,
     /// The streams whose subscribe the host has not answered yet. Giving
     /// one up takes it out, so it never attaches.
     subscribing: Arc<Mutex<HashSet<StreamTag>>>,
-    logins: Arc<Mutex<Logins>>,
 }
 
 /// The commands that wait behind the one the host is applying, per lane.
@@ -93,33 +80,6 @@ struct Lane {
 }
 
 type Queued = (SendParams, Responder);
-
-/// The logins this connection started, until each ends.
-#[derive(Default)]
-struct Logins {
-    started: u64,
-    flows: HashMap<u64, Flow>,
-}
-
-struct Flow {
-    paste: PasteSender<String>,
-    /// Taken by the `maki/login/done` that waits on it.
-    done: Option<LoginDone>,
-}
-
-type LoginDone = BoxFuture<'static, Result<(), ApiError>>;
-
-impl Logins {
-    fn start(&mut self, paste: PasteSender<String>, done: LoginDone) -> u64 {
-        self.started += 1;
-        let flow = Flow {
-            paste,
-            done: Some(done),
-        };
-        self.flows.insert(self.started, flow);
-        self.started
-    }
-}
 
 enum Write {
     /// Goes out after the events already on the streams `drain` names.
@@ -177,9 +137,7 @@ impl Handler for Native {
             INFO => request.respond(encode(self.host.info())),
             SEND => self.send(request),
             SUBSCRIBE => self.subscribe(request),
-            LOGIN => self.login(request),
-            LOGIN_DONE => self.login_done(request),
-            OPEN | LIST | DETACH | CLOSE | DELETE | LOGOUT => self.call(request),
+            OPEN | LIST | DETACH | CLOSE | DELETE => self.call(request),
             _ => return Some(request),
         }
         None
@@ -192,7 +150,6 @@ impl Handler for Native {
                 Ok(Tagged { stream }) => self.release(stream),
                 Err(e) => debug!(error = %e, "unreadable stream drop"),
             },
-            LOGIN_PASTE => self.paste(params),
             _ => debug!(method = %method, "unknown notification"),
         }
     }
@@ -287,86 +244,6 @@ impl Native {
                 drain,
             });
         });
-    }
-
-    /// The site is the transport's, never the client's (decision 9).
-    fn login(&self, request: Request) {
-        let Request {
-            params, responder, ..
-        } = request;
-        let login: LoginRequest = match parse(params) {
-            Ok(login) => login,
-            Err(e) => return responder.respond(Err(e)),
-        };
-        let host = Arc::clone(&self.host);
-        let site = self.site;
-        let logins = Arc::clone(&self.logins);
-        let writes = self.writes.clone();
-        tokio::spawn(async move {
-            let answer = match host.login(login, site).await {
-                Ok(LoginFlow { page, paste, done }) => {
-                    let login = lock(&logins).start(paste, done);
-                    encode(Login { login, page })
-                }
-                Err(e) => Err(rpc_error(&e)),
-            };
-            let _ = writes.send(Write::Answer {
-                responder,
-                answer,
-                drain: Drain::Nothing,
-            });
-        });
-    }
-
-    /// Answers once the login ended. A `$/cancel_request`, or the end of
-    /// the connection, gives it up, as dropping `LoginFlow::done` does.
-    fn login_done(&self, request: Request) {
-        let Request {
-            params, responder, ..
-        } = request;
-        let taken = parse::<LoginId>(params).and_then(|LoginId { login }| {
-            let done = lock(&self.logins)
-                .flows
-                .get_mut(&login)
-                .and_then(|flow| flow.done.take());
-            done.map(|done| (login, done))
-                .ok_or_else(|| invalid_params(&format!("{NO_LOGIN}: {login}")))
-        });
-        let (login, done) = match taken {
-            Ok(taken) => taken,
-            Err(e) => return responder.respond(Err(e)),
-        };
-        let (give_up, given_up) = oneshot::channel();
-        responder.on_cancel(move || {
-            let _ = give_up.send(());
-        });
-        let logins = Arc::clone(&self.logins);
-        let writes = self.writes.clone();
-        tokio::spawn(async move {
-            let ended = tokio::select! {
-                Ok(()) = given_up => None,
-                ended = done => Some(ended),
-            };
-            lock(&logins).flows.remove(&login);
-            if let Some(ended) = ended {
-                let _ = writes.send(Write::Answer {
-                    responder,
-                    answer: answer(ended.map(|()| Done {})),
-                    drain: Drain::Nothing,
-                });
-            }
-        });
-    }
-
-    fn paste(&self, params: Value) {
-        match parse::<Paste>(params) {
-            Ok(Paste { login, text }) => {
-                if let Some(flow) = lock(&self.logins).flows.get(&login) {
-                    let _ = flow.paste.unbounded_send(text);
-                }
-            }
-            Err(e) => debug!(error = %e, "unreadable paste"),
-        }
     }
 }
 
@@ -512,11 +389,6 @@ async fn serve(
             let Session { session } = parse(params)?;
             let deleted = answer(host.delete(session.clone()).await.map(|()| Done {}))?;
             Ok((deleted, Drain::Session(session)))
-        }
-        LOGOUT => {
-            let Logout { provider } = parse(params)?;
-            let logged_out = host.logout(&provider).await.map(|()| Done {});
-            Ok((answer(logged_out)?, Drain::Nothing))
         }
         _ => Err(RpcError::new(METHOD_NOT_FOUND, method)),
     }
