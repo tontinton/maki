@@ -492,13 +492,16 @@ impl Receipt {
             compacts,
         } = self;
         let answer = done.as_ref().map(|done| done.output.as_text());
-        events.try_send(AgentEvent::MovedCallEnded {
+        let ended = AgentEvent::MovedCallEnded {
             id: id.clone(),
             end,
             done: done.map(Box::new),
-        });
+        };
         match end {
-            TaskEnd::Lost => mailbox.lose(&id, &TaskLabel::new(DETACHED_TOOL, None)),
+            TaskEnd::Lost => {
+                events.try_send(ended);
+                mailbox.lose(&id, &TaskLabel::new(DETACHED_TOOL, None));
+            }
             _ => {
                 if compacts {
                     let _ = SessionMailbox::request_compact(mailbox.session_id(), None);
@@ -511,7 +514,7 @@ impl Receipt {
                     end,
                     markdown: false,
                 });
-                mailbox.settle(&id, notice);
+                mailbox.settle_telling(&id, notice, || events.try_send(ended));
             }
         }
     }

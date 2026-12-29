@@ -2819,7 +2819,7 @@ maki.api.register_tool({
     }
 
     fn moved_a_call(event: &Sequenced) -> bool {
-        matches!(&event.event, SessionEvent::Background { tasks } if !tasks.is_empty())
+        matches!(&event.event, SessionEvent::Background { tasks, .. } if !tasks.is_empty())
     }
 
     /// The calls each background list names.
@@ -2827,7 +2827,7 @@ maki.api.register_tool({
         events
             .iter()
             .filter_map(|event| match &event.event {
-                SessionEvent::Background { tasks } => {
+                SessionEvent::Background { tasks, .. } => {
                     Some(tasks.iter().map(|task| task.call.0.as_str()).collect())
                 }
                 _ => None,
@@ -3100,7 +3100,7 @@ maki.api.register_tool({
         send(&host, &subscription, SECOND, stop).await;
         let stopped = events_until(
             &mut subscription,
-            |event| matches!(&event.event, SessionEvent::Background { tasks } if tasks.is_empty()),
+            |event| matches!(&event.event, SessionEvent::Background { tasks, .. } if tasks.is_empty()),
         )
         .await;
 
@@ -4533,7 +4533,7 @@ maki.api.register_tool({
             },
         };
         send(&host, &subscription, FOURTH, stop).await;
-        let is_over = |event: &Sequenced| matches!(&event.event, SessionEvent::Background { tasks } if tasks.is_empty());
+        let is_over = |event: &Sequenced| matches!(&event.event, SessionEvent::Background { tasks, .. } if tasks.is_empty());
         let stopped = hear(events_until(&mut subscription, is_over).await);
         assert_eq!(
             stopped.root.calls[&parked].call.status,

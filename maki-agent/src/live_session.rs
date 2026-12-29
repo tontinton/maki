@@ -239,6 +239,20 @@ impl Mailbox {
         self.outstanding.swap_remove(index);
         true
     }
+
+    fn settle(&mut self, id: &str, notice: Option<BackgroundNotice<'_>>) {
+        if !self.untrack(id) {
+            tracing::debug!(id, "result of a background task nobody waits for");
+            return;
+        }
+        if let Some(notice) = notice {
+            let answer = TaskAnswer::Settles(settled(id, notice.end));
+            self.push(
+                answering(answer, notice.text, notice.display, notice.markdown),
+                notice.wake,
+            );
+        }
+    }
 }
 
 fn lost_notice(id: &str, label: &TaskLabel) -> Message {
@@ -653,19 +667,23 @@ impl SessionMailbox {
     /// tracks is dropped, so a result never answers a call the model no
     /// longer made.
     pub fn settle(&self, id: &str, notice: Option<BackgroundNotice<'_>>) {
+        self.settle_telling(id, notice, || {});
+    }
+
+    /// [`Self::settle`] that has `tell` send the end to the host, whoever tracks `id`.
+    /// It runs under the lock and may only send: a host that hears of the end finds
+    /// the result in here, and whoever waits for the last receipt, and may end the
+    /// session then, sees it settled only once the end is on its way.
+    pub fn settle_telling(
+        &self,
+        id: &str,
+        notice: Option<BackgroundNotice<'_>>,
+        tell: impl FnOnce(),
+    ) {
         self.release_call(id);
         self.change(|state| {
-            if !state.untrack(id) {
-                tracing::debug!(id, "result of a background task nobody waits for");
-                return;
-            }
-            if let Some(notice) = notice {
-                let answer = TaskAnswer::Settles(settled(id, notice.end));
-                state.push(
-                    answering(answer, notice.text, notice.display, notice.markdown),
-                    notice.wake,
-                );
-            }
+            state.settle(id, notice);
+            tell();
         });
     }
 
@@ -1270,6 +1288,22 @@ mod tests {
             wake,
             end: TaskEnd::Finished,
         })
+    }
+
+    /// Nobody sees the result without its end on the way, or the other way around.
+    #[test_case(TASK_ID, true ; "tracked")]
+    #[test_case(OTHER_TASK_ID, false ; "nobody_waits_for_it")]
+    fn the_end_of_a_task_is_told_under_the_lock(id: &str, wakes: bool) {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(TASK_ID);
+        let mut is_locked = None;
+
+        mailbox.settle_telling(id, result(true), || {
+            is_locked = Some(mailbox.live.mailbox.try_lock().is_err());
+        });
+
+        assert_eq!(is_locked, Some(true));
+        assert_eq!(mailbox.backlog().wake, wakes);
     }
 
     #[test]

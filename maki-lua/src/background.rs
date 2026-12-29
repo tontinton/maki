@@ -166,8 +166,8 @@ impl BackgroundTask {
     }
 
     /// For whoever took the entry out to settle its receipt, so the host hears
-    /// one end per receipt. It goes ahead of the mailbox: once that is settled
-    /// a keep-alive session may end, and its stream takes nothing after.
+    /// one end per receipt. Nobody may see the receipt settled before: a
+    /// keep-alive session may end then, and its stream takes nothing after.
     fn tell_host(&self, end: TaskEnd, done: Option<&ToolDoneEvent>) {
         if let Some(events) = &self.events {
             events.try_send(AgentEvent::MovedCallEnded {
@@ -607,20 +607,18 @@ impl BackgroundTasks {
         task.cancel.finish();
         let output = done.output.as_text();
         let (text, display, end) = task.notice(&done, &output);
-        task.tell_host(end, Some(&done));
-        if let Some(mailbox) = &task.mailbox
-            && !self.hand_to_waiter(chat, id, &output, mailbox)
-        {
-            mailbox.settle(
-                id,
-                Some(BackgroundNotice {
-                    text,
-                    display: Some(&display),
-                    wake: task.stopped.is_none(),
-                    end,
-                    markdown: done.output.is_markdown(),
-                }),
-            );
+        let tell = || task.tell_host(end, Some(&done));
+        let notice = BackgroundNotice {
+            text,
+            display: Some(&display),
+            wake: task.stopped.is_none(),
+            end,
+            markdown: done.output.is_markdown(),
+        };
+        match &task.mailbox {
+            Some(mailbox) if self.hand_to_waiter(chat, id, &output, mailbox, tell) => {}
+            Some(mailbox) => mailbox.settle_telling(id, Some(notice), tell),
+            None => tell(),
         }
         // Nothing but tests reads these any more. They go with the WP2 suite's
         // `background_e2e`, see `UiAction::PluginTaskEvent`.
@@ -696,20 +694,21 @@ impl BackgroundTasks {
     }
 
     /// Under the lock the timeout path takes to withdraw, so the output goes to
-    /// exactly one of the stop and the run's mailbox.
+    /// exactly one of the stop and the run's mailbox. Whoever gets it `tell`s the host.
     fn hand_to_waiter(
         &self,
         chat: MakiId,
         id: &str,
         output: &str,
         mailbox: &SessionMailbox,
+        tell: impl FnOnce(),
     ) -> bool {
         let mut waiters = lock(&self.waiters);
         let handed = waiters
             .remove(&(chat, id.to_owned()))
             .is_some_and(|waiter| waiter.send(output.to_owned()).is_ok());
         if handed {
-            mailbox.settle(id, None);
+            mailbox.settle_telling(id, None, tell);
         }
         handed
     }

@@ -555,11 +555,11 @@ impl Moving {
                 true => TaskEnd::Cancelled,
                 false => TaskEnd::Finished,
             };
-            events.try_send(AgentEvent::MovedCallEnded {
+            let ended = AgentEvent::MovedCallEnded {
                 id: id.clone(),
                 end,
                 done: done.map(Box::new),
-            });
+            };
             let notice = BackgroundNotice {
                 text: format!("done {id}"),
                 display: None,
@@ -568,7 +568,7 @@ impl Moving {
                 end,
                 markdown: false,
             };
-            mailbox.settle(&id, Some(notice));
+            mailbox.settle_telling(&id, Some(notice), || events.try_send(ended));
         };
         ToolExecResult {
             moved: Some(MovedCall {

@@ -1,7 +1,6 @@
 //! What a listing says a session is at, which whoever restarts or stops its
 //! process goes by.
 
-use futures::FutureExt;
 use maki_protocol::{LiveState, SessionView, ThreadView};
 
 use super::{Driver, Lifecycle};
@@ -32,14 +31,7 @@ impl Driver {
         self.live_state() != LiveState::Idle
             || !self.shells.is_idle()
             || has_work(&self.log.view)
-            || self.has_unread_result()
-    }
-
-    /// The model reads it with the wake it is due, or with the next prompt where the session
-    /// does not wake. Until then no file has it.
-    fn has_unread_result(&self) -> bool {
-        let runtime = self.runtime();
-        runtime.is_some_and(|runtime| runtime.mailbox().due().now_or_never().is_some())
+            || self.has_wake()
     }
 }
 

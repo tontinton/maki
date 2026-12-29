@@ -3650,7 +3650,7 @@ fn assert_ended_once(watch: &Watch, status: &ToolStatus, text: &str) {
         .seen
         .iter()
         .filter_map(|event| match &event.event {
-            SessionEvent::Background { tasks } => Some(
+            SessionEvent::Background { tasks, .. } => Some(
                 tasks
                     .iter()
                     .map(|task| (task.call.0.as_str(), Some(task.started_at)))

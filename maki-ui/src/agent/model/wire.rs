@@ -10,6 +10,8 @@
 //!   not over, unless the user let go of that.
 //! - No prompt, word of a reply or call shows twice.
 //! - A run the user cut shows nothing more, unless the chat is drawn anew.
+//! - The tab never reads as idle between the end of a task and the run of its result, unless
+//!   the user is at a form.
 //!
 //! What must hold once the link is back and all is settled:
 //! - The host has nothing queued or open, and the tab folded what a client that just came
@@ -46,10 +48,9 @@ use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_config::UiConfig;
 use maki_protocol::{
-    BackgroundMode, CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason,
-    ExcludedTools, ListFilter, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueueItemId,
-    RunCause, RunId, RunOutcome, RunRecord, SessionApi, SessionEvent, SessionId, SessionView,
-    StartConfig,
+    CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason, ListFilter, Mode,
+    OpenSession, Policy, PromptInput, QuestionMode, QueueItemId, RunCause, RunId, RunOutcome,
+    RunRecord, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
 };
 use maki_providers::{AgentError, Role};
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
@@ -70,7 +71,7 @@ use tokio::task::yield_now;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use self::Step::{
-    Away, Call, Cancel, Cut, Draft, EndWork, Fail, Finish, Hear, HearAll, Overload, Pass,
+    Away, Call, Cancel, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll, Overload, Pass,
     PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan, PhonePrompt, PhoneRemove, PhoneReopens,
     PhoneRewind, PhoneSteer, PhoneThinking, PickThinking, PlugIn, Remove, Rest, Restart, Rewind,
     Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug, Wait,
@@ -89,8 +90,8 @@ use crate::agent::host::{DROPPED, DROPPED_ON};
 use crate::agent::remote::{Left, REOPEN_PAUSE, REOPENS_MAX, RemoteTab};
 use crate::agent::shared_queue::{QueueItem, QueuedInput};
 use crate::agent::{HostUpdate, tui_subscriber};
-use crate::app::tests::enter_runtime;
-use crate::app::{App, Client, Msg, QueuedMessage, SubmitOutcome};
+use crate::app::tests::{enter_runtime, open_pack_review};
+use crate::app::{App, Client, Msg, QueuedMessage, SubmitOutcome, elsewhere};
 use crate::components::{Action, Status, key};
 use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
 use crate::storage_writer::StorageWriter;
@@ -145,6 +146,11 @@ const REFUSED_FOR_THE_LINK: &str = "a prompt that could wait for the link was re
 const OTHER_DOCUMENT: &str = "the app reads another session than the host has";
 const LEFT_BEHIND: &str = "a session of another host left files here";
 const DRAINED_IN_A_RUN: &str = "the tab heard the queue drained in a run";
+const IDLE_AHEAD_OF_A_WAKE: &str = "the tab read as idle ahead of the run of a result";
+const NEVER_WOKEN: &str = "the result starts no run";
+const WOKEN_UNDER_A_HOLD: &str = "a held wake ran";
+/// More turns than a call takes from its receipt to the end of its run.
+const RACES: u8 = 40;
 
 /// What the user, another client, the model, the link or the clock does next. A number
 /// picks from what is there.
@@ -159,6 +165,8 @@ enum Step {
     Draft,
     PickThinking(u8),
     TogglePlan,
+    /// Opens a form only the tab knows of, or closes it.
+    Form,
     PhonePrompt,
     PhoneSteer,
     PhoneDraft,
@@ -211,6 +219,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         2 => Just(Draft),
         1 => PICKS.prop_map(PickThinking),
         2 => Just(TogglePlan),
+        2 => Just(Form),
         3 => Just(PhonePrompt),
         1 => Just(PhoneSteer),
         1 => Just(PhoneDraft),
@@ -267,6 +276,8 @@ struct Wire {
     left_runs: HashSet<RunId>,
     /// The run that said each word, as the tab heard it.
     said_in: HashMap<String, RunId>,
+    /// The tab read as idle since it last knew of a run or a task.
+    has_rested: bool,
     /// The tab took a fold, which tells no single end.
     resynced: bool,
     compacted: bool,
@@ -333,6 +344,7 @@ impl Wire {
             left_items: HashSet::new(),
             left_runs: HashSet::new(),
             said_in: HashMap::new(),
+            has_rested: false,
             resynced: false,
             compacted: false,
             rewound: false,
@@ -464,6 +476,8 @@ impl Wire {
     async fn take(&mut self, step: Step) -> Checked {
         match step {
             Type => self.type_prompt(),
+            // A form has the keys, and takes the Enter for a yes.
+            TypeCompact if self.app.any_overlay_open() => {}
             TypeCompact => self.type_command(COMPACT_COMMAND),
             Remove(nth) => {
                 if let Some(at) = pick(nth, self.app.queue.panel_len()) {
@@ -496,6 +510,8 @@ impl Wire {
                 }
             }
             TogglePlan => self.press(KeyCode::Tab),
+            Form if self.app.any_overlay_open() => self.app.close_all_overlays(),
+            Form => open_pack_review(&mut self.app),
             PhoneThinking(nth) => {
                 // `None` takes the choice back, and no app shows a level like that.
                 let thinking = pick(nth, LEVELS.len()).filter(|_| nth % 2 == 0);
@@ -806,6 +822,10 @@ impl Wire {
                 SessionEvent::ToolCall { call } => said.push(call.id.0.clone()),
                 SessionEvent::ItemDropped { item, .. } => gone = Some(item.clone()),
                 SessionEvent::Compaction { .. } => self.compacted = true,
+                SessionEvent::RunStarted {
+                    cause: RunCause::Wake,
+                    ..
+                } if self.has_rested => self.fail(IDLE_AHEAD_OF_A_WAKE.into()),
                 _ => {}
             },
             HostUpdate::Resync(resync) => {
@@ -848,6 +868,7 @@ impl Wire {
         let queue = &self.tab.queue;
         let actions = follow_host(&mut self.app, queue, &mut self.notifications, update);
         self.dispatch(actions);
+        self.note_rest();
 
         let view = self.app.told();
         self.handed
@@ -872,6 +893,14 @@ impl Wire {
         }
         self.note_words(&before, said, redraws);
         true
+    }
+
+    /// Under a form the tab may read as idle with a result due, as that waits for the user.
+    fn note_rest(&mut self) {
+        let view = self.app.told();
+        let is_at_work = open_run(view).is_some() || !view.background.is_empty();
+        let is_idle = !self.app.is_working() && !self.app.any_overlay_open();
+        self.has_rested = !is_at_work && (self.has_rested || is_idle);
     }
 
     /// What is new on screen is of no run the user cut.
@@ -963,8 +992,9 @@ impl Wire {
         Ok(())
     }
 
-    /// The link is back, the model answers, and all work is done.
+    /// The link is back, the model answers, no form is open, and all work is done.
     async fn settle(&mut self) -> Checked {
+        self.app.close_all_overlays();
         self.pipes.plug_in();
         while self.catch_up(A_WHILE).await? {}
         self.check_stopped().await?;
@@ -1165,11 +1195,11 @@ impl Wire {
     }
 }
 
+/// The tab's own, but for the questions, which no step answers.
 fn policy() -> Policy {
     Policy {
-        background: BackgroundMode::Wake,
         questions: QuestionMode::Excluded,
-        tools: ExcludedTools::default(),
+        ..elsewhere::policy()
     }
 }
 
@@ -1464,11 +1494,75 @@ fn a_hold_of_wakes_outlives_its_subscription() {
         wire.take(EndWork(0)).await?;
         wire.take(Rest).await?;
         let held = wire.runs().await;
-        ensure(held == before, || "a held wake ran".into())?;
+        ensure(held == before, || WOKEN_UNDER_A_HOLD.into())?;
         hold(&wire, false);
         wire.take(Rest).await?;
         let woken = wire.runs().await;
-        ensure(woken == before + 1, || "the wake never ran".into())?;
+        ensure(woken == before + 1, || NEVER_WOKEN.into())?;
+        wire.settle().await
+    });
+}
+
+/// As in a TUI somebody left open in `tmux`. The host stays for the run, and may go behind it.
+#[test]
+fn a_result_wakes_a_session_nobody_watches() {
+    let steps = [Type, Rest, Call(Moved), Rest, Finish, Rest];
+    wired(REMOTE_LATENCY, &steps, async |wire| {
+        wire.tab.leave().await;
+        drop(wire.phone);
+        sleep(LONG).await;
+        end_work(0);
+        sleep(A_WHILE).await;
+        ensure(wire.host.is_busy().await, || {
+            "the host would end ahead of the run".into()
+        })?;
+        ensure(wire.script.end(None), || NEVER_WOKEN.into())?;
+        sleep(A_WHILE).await;
+        ensure(!wire.host.is_busy().await, || {
+            "the host stays up for nothing".into()
+        })?;
+        let phone = Phone::attach(&wire.host, wire.session.clone()).await;
+        let view = phone.fold().await;
+        let last = view.root.runs.last().map(|run| &run.cause);
+        ensure(last == Some(&RunCause::Wake), || {
+            format!("{NEVER_WOKEN}: {last:?}")
+        })
+    });
+}
+
+/// [`Wire::note_rest`] looks at the tab after each event of it.
+#[test_case(&[EndWork(0), Rest, Finish] ; "in_its_run")]
+#[test_case(&[Finish, Rest, EndWork(0)] ; "behind_its_run")]
+fn the_end_of_a_task_says_that_a_run_follows(ends: &[Step]) {
+    for latency in [NO_LATENCY, REMOTE_LATENCY] {
+        let steps = [&[Type, Rest, Call(Moved), Rest], ends, &[Rest]].concat();
+        wired(latency, &steps, async |mut wire| {
+            ensure(wire.runs().await == 2, || NEVER_WOKEN.into())?;
+            wire.settle().await
+        });
+    }
+}
+
+/// The work ends ahead of its receipt or behind it, and as its run does.
+#[test_case(&[] ; "its_receipt")]
+#[test_case(&[Rest, Finish] ; "the_end_of_its_run")]
+fn a_task_that_races_leaves_no_idle_gap(ahead: &[Step]) {
+    for turns in 0..RACES {
+        let race = &[Run(turns), EndWork(0), Rest, Finish];
+        let steps = [&[Type, Rest, Call(Moved)], ahead, race].concat();
+        wired(NO_LATENCY, &steps, async |mut wire| wire.settle().await);
+    }
+}
+
+#[test]
+fn a_form_holds_the_wake() {
+    let ran = [Type, Rest, Call(Moved), Rest, Finish, Rest];
+    let steps = [&ran[..], &[Form, Rest, EndWork(0), Rest]].concat();
+    wired(REMOTE_LATENCY, &steps, async |mut wire| {
+        ensure(wire.runs().await == 1, || WOKEN_UNDER_A_HOLD.into())?;
+        wire.take(Form).await?;
+        wire.take(Rest).await?;
+        ensure(wire.runs().await == 2, || NEVER_WOKEN.into())?;
         wire.settle().await
     });
 }

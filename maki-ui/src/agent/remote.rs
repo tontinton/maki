@@ -683,7 +683,7 @@ mod tests {
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
     use crate::app::elsewhere::{NO_TASK_MSG, PLUGIN_COMMANDS, policy};
-    use crate::app::tests::enter_runtime;
+    use crate::app::tests::{enter_runtime, open_pack_review};
     use crate::app::{Msg, NOT_HERE_MSG};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
@@ -1386,6 +1386,32 @@ mod tests {
         tab.settle(false).await;
         let _ = there.app.tick();
         assert_eq!(there.app.flash_text(), Some(told));
+    }
+
+    /// Told as it begins and as it ends, whatever closed the form, and not on each pass.
+    #[test]
+    fn a_form_of_the_tab_holds_wakes_while_it_is_open() {
+        let mut there = There::open(view_with(config()));
+        let hold = |on| Command::HoldWakes { on };
+        open_pack_review(&mut there.app);
+        assert_eq!(there.posts(), [hold(true)]);
+        assert_eq!(there.posts(), []);
+        there.app.close_all_overlays();
+        assert_eq!(there.posts(), [hold(false)]);
+        assert_eq!(there.posts(), []);
+    }
+
+    /// The host says ahead that a result starts a run, so the tab never reads as idle
+    /// before it. A user at a form of the tab is waited for, and no run comes.
+    #[test]
+    fn a_wake_that_is_due_is_work_unless_the_tab_holds_it() {
+        let mut there = There::open(SessionView {
+            wakes: true,
+            ..view_with(config())
+        });
+        assert!(there.app.is_working());
+        open_pack_review(&mut there.app);
+        assert!(!there.app.is_working());
     }
 
     /// The box has it back, so the tab does not wipe it on the host either.

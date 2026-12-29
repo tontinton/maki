@@ -145,6 +145,14 @@ pub enum SessionEvent {
     /// The whole background list, replacing the last one.
     Background {
         tasks: Vec<BackgroundTask>,
+        /// A result waits and will start a run by itself (`RunCause::Wake`). The
+        /// event that takes a task off the list says so, and one ahead of the
+        /// `RunEnded` of a run that left a result unread. So a client that goes by
+        /// it never takes the session for idle in between. The next `RunStarted` of
+        /// the root clears it, and a rewind that takes the result away says `false`.
+        /// Never set where results wait for a prompt.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        wakes: bool,
     },
     /// The task that `call` opened was dropped from the task list and from
     /// storage (`Command::TaskForget`). Its subagent goes, the call keeps its

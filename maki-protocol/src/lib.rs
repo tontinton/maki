@@ -242,6 +242,13 @@ mod tests {
         }
     }
 
+    fn background() -> SessionEvent {
+        SessionEvent::Background {
+            tasks: vec![background_task()],
+            wakes: true,
+        }
+    }
+
     fn plan_file() -> SessionEvent {
         SessionEvent::PlanFile {
             path: Some(PATH.into()),
@@ -935,7 +942,7 @@ mod tests {
                     end: Some(TaskEnd::Finished),
                 },
                 SessionEvent::PromptProgress { processed: 10, total: 20, cache: 5 },
-                SessionEvent::Background { tasks: vec![background_task()] },
+                background(),
                 SessionEvent::TaskForgotten { call: call(), part: Some(ITEM.into()) },
                 SessionEvent::TaskForgotten { call: call(), part: None },
                 SessionEvent::Queue { items: vec![queue_item()] },
@@ -1254,6 +1261,7 @@ mod tests {
     #[test_case(|| reads_without(&set_draft(Some(DraftWriters::Agent)), &["writers"]) ; "set_draft")]
     #[test_case(|| reads_without(&set_plan_file(), &["path", "shown"]) ; "set_plan_file")]
     #[test_case(|| reads_without(&plan_file(), &["content"]) ; "plan_file")]
+    #[test_case(|| reads_without(&background(), &["wakes"]) ; "background")]
     #[test_case(|| reads_without(&mcp_server(), &["transport"]) ; "mcp_server")]
     #[test_case(|| reads_without(&mcp_servers(), &["error"]) ; "mcp")]
     #[test_case(|| reads_without(&shell_command(), &["hide_from_model"]) ; "shell")]

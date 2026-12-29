@@ -2559,7 +2559,8 @@ impl App {
     ///
     /// Receipts count, so a task whose tab already closed leaves no idle gap
     /// before its result wakes the agent. A wake that
-    /// [`Self::start_woken_run`] is about to claim counts for the same reason.
+    /// [`Self::start_woken_run`] is about to claim counts for the same reason. The
+    /// host of a session elsewhere claims it itself, and says ahead that it will.
     pub(crate) fn is_working(&self) -> bool {
         if self.is_over() {
             return false;
@@ -2570,6 +2571,7 @@ impl App {
             || self
                 .live_mailbox()
                 .is_some_and(|mailbox| mailbox.backlog().wake && self.takes_wake())
+            || self.view.wakes && !self.holds_wakes()
     }
 
     /// Queued input counts as a turn. The agent loop starts its run by itself,
@@ -2611,6 +2613,19 @@ impl App {
             retry: self.retry_info.as_ref(),
             trouble: self.link_trouble(),
         }
+    }
+
+    /// The part of [`Self::takes_wake`] that the host of a session elsewhere cannot know,
+    /// so the tab tells it, see [`TabQueue::sync_hold`]. Its own asks, its queue and a
+    /// rewind that host knows itself.
+    ///
+    /// [`TabQueue::sync_hold`]: crate::agent::shared_queue::TabQueue::sync_hold
+    pub(super) fn holds_wakes(&self) -> bool {
+        let is_at_a_form =
+            self.pack_review.is_open() || self.plan_form_open() || self.float_mgr.needs_input();
+        is_at_a_form
+            || !self.recoverable_queue.is_empty()
+            || self.exit_request == ExitRequest::Error
     }
 
     /// Background tasks of every open session. They all run in the one Lua

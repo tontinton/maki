@@ -42,6 +42,9 @@ pub struct SessionView {
     pub context: Option<ContextFill>,
     pub queue: Vec<QueueItem>,
     pub background: Vec<BackgroundTask>,
+    /// A result waits and will start a run by itself, see
+    /// `SessionEvent::Background`.
+    pub wakes: bool,
     /// What `TaskForgotten` named: a call, or one part of it. Kept apart from
     /// `calls`, since a reset can drop the call while its subagent or a late
     /// report would still list the task. Read with [`Self::is_forgotten`].
@@ -415,7 +418,11 @@ impl SessionView {
                     }
                 }
             }
-            SessionEvent::Background { tasks } => self.background.clone_from(tasks),
+            SessionEvent::RunStarted { .. } => self.wakes = false,
+            SessionEvent::Background { tasks, wakes } => {
+                self.background.clone_from(tasks);
+                self.wakes = *wakes;
+            }
             SessionEvent::PlanFile {
                 path,
                 shown,
@@ -1616,6 +1623,23 @@ mod tests {
             .map(|event| at(None, event))
             .collect();
         assert_eq!(fold(&log).state(), state);
+    }
+
+    /// A subagent has a run of its own, which reads no result of the root.
+    #[test_case(None, false ; "of_the_root")]
+    #[test_case(Some(child()), true ; "of_a_subagent")]
+    fn a_wake_is_due_until_the_root_runs(runs: Option<Origin>, is_due: bool) {
+        let told = SessionEvent::Background {
+            tasks: Vec::new(),
+            wakes: true,
+        };
+        let started = SessionEvent::RunStarted {
+            run: RunId(RUN.into()),
+            cause: RunCause::Wake,
+        };
+        assert!(fold(&[at(None, told.clone())]).wakes);
+        let view = fold(&[at(None, told), at(runs.as_ref(), started)]);
+        assert_eq!(view.wakes, is_due);
     }
 
     #[test_case(false, LiveState::Running ; "running")]

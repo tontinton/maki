@@ -32,7 +32,7 @@ maki serve stop /srv/app # stop the host of one folder
 maki session list -g     # every session, with a mark on those that run in a host
 ```
 
-A host ends by itself 30 minutes after it was last needed. It stays while a client is connected, and while a session has a run, a queued prompt, an open question, a `!` command or a background task. So a dev server that the model started in the background keeps its host up until the task ends or you run `maki serve stop`. So does the result of a task that ended, until your next prompt lets the model read it.
+A host ends by itself 30 minutes after it was last needed. It stays while a client is connected, and while a session has a run, a queued prompt, an open question, a `!` command, a background task or a result that is about to start a run. So a dev server that the model started in the background keeps its host up until the task ends or you run `maki serve stop`. In a session of an editor a result waits for your next prompt, and does not keep the host up.
 
 `maki serve stop` cuts off a run. A TUI or an editor that is still open connects again and starts a new host, which reads the config anew.
 
@@ -65,6 +65,10 @@ maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
 Beside the target, the TUI takes `-c`, `-r`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
 
 Quitting leaves the session as it is, and a run goes on. Maki then prints the command that opens the session again, and any prompt that never got there. The draft in the input comes back with the session.
+
+When a [background task](/docs/background-tasks/) ends, its result starts a run by itself, as in a local TUI. This also happens after you quit, with no client attached. Each such run costs money, and it can start tasks whose results start more runs. There is no limit on how many. To stop one task, click it and press Esc twice in its tab. `maki serve stop /srv/app` on that machine stops the session and all its tasks.
+
+If a woken run needs a permission while nobody is attached, it waits, and the results of all other tasks wait with it. `deny_after` in [`unattended_asks`](/docs/configuration/#top-level) limits that.
 
 `-c` and `-r` open a session with the model, thinking level, fast mode, mode and plan file it had. `-m` picks another model. If the host can no longer use the model, the chat says so and the session goes on with the default model of the host. `--yolo` never comes back by itself, so pass it again.
 
@@ -103,7 +107,6 @@ Maki says so when you try something that does not work on a remote session yet:
 | The list of `/tasks` | `Ctrl+X` goes to the tab of the next running task, and after the last one back to the main chat. `/tasks` goes to the first one. A click on the row of a task in the background opens its tab |
 | The plan panel and the file picker | The files are on the host |
 | A click that unfolds the output of a call | Ask the model for the part you need |
-| A run that starts by itself when a background task ends | The model reads the result with your next prompt |
 | Quotas in `/usage`, tiers in `/model`, `/context model` | `/usage` still has the tokens and the cost of the session |
 
 The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines and commands never show in a remote TUI.

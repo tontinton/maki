@@ -703,7 +703,15 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
     for shell in &view.shells {
         prefix.shell(shell);
     }
-    prefix.replace(&view.background, |tasks| SessionEvent::Background { tasks });
+    if !view.background.is_empty() || view.wakes {
+        prefix.push(
+            None,
+            SessionEvent::Background {
+                tasks: view.background.clone(),
+                wakes: view.wakes,
+            },
+        );
+    }
     for subagent in view.subagents.values() {
         prefix.push(
             None,
@@ -1501,6 +1509,23 @@ mod tests {
             }),
         ]);
         assert_eq!(view.root.runs[0].cause.items(), [item]);
+        assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    /// Whoever attaches ahead of the woken run knows that it is to come.
+    #[test]
+    fn the_prefix_tells_of_a_wake_that_is_due() {
+        let view = fold([
+            at_root(SessionEvent::RunStarted {
+                run: RunId(CALL.into()),
+                cause: RunCause::Wake,
+            }),
+            at_root(SessionEvent::Background {
+                tasks: Vec::new(),
+                wakes: true,
+            }),
+        ]);
+        assert!(view.wakes);
         assert_eq!(fold(prefix(&view, Seq(0))), view);
     }
 

@@ -223,11 +223,11 @@ pub(super) fn project_answers(told: &ToldAnswers) -> ProjectAnswers {
     }
 }
 
-/// What a tab opens a session of another host with. A result waits for the next prompt,
-/// since the tab does not hold wakes yet while the user is at a form.
+/// What a tab opens a session of another host with. A result starts a run by itself, as in
+/// a tab of this machine, also once everybody left.
 pub fn policy() -> Policy {
     Policy {
-        background: BackgroundMode::Detached,
+        background: BackgroundMode::Wake,
         questions: QuestionMode::Ask,
         tools: ExcludedTools::default(),
     }

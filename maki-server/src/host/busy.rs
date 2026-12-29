@@ -6,8 +6,9 @@ use super::{LocalHost, Request, request};
 
 impl LocalHost {
     /// Whether any session has a run, a prompt that waits, an ask, a `!`, a background task
-    /// or a result of one that no model read yet. One that does not answer keeps the caller
-    /// waiting, so a session that hangs never looks idle.
+    /// or a result that is about to start a run. A result that waits for a prompt does not
+    /// count, or a host nobody comes back to would stay for good. One that does not answer
+    /// keeps the caller waiting, so a session that hangs never looks idle.
     pub async fn is_busy(&self) -> bool {
         let sessions: Vec<_> = {
             let sessions = self.registry.sessions();
@@ -163,20 +164,32 @@ mod tests {
         assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
     }
 
-    /// Nothing runs, and the model has yet to read the result, with the next prompt where no
-    /// session wakes. No file has it, so it would be lost with the process.
+    /// The next prompt may never come. The model hears at the next open that the result is
+    /// lost.
     #[tokio::test]
-    async fn an_unread_result_keeps_the_host_up_where_nothing_wakes() {
+    async fn a_result_that_waits_for_a_prompt_does_not() {
         let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
         let cwd = TempDir::new().unwrap();
         let (session, _watch) = open_with(&host, cwd.path(), BackgroundMode::Detached).await;
         let id = session_ref(&session).unwrap().id();
         SessionMailbox::notify(id, RESULT.into(), None, true).unwrap();
-        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+        assert!(!host.is_busy().await, "{NEVER_IDLE}");
     }
 
     #[tokio::test]
-    async fn a_due_wake_keeps_the_host_up() {
+    async fn a_host_goes_once_its_results_are_read() {
+        let (host, _state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (session, mut watch) = open(&host, cwd.path()).await;
+        let id = session_ref(&session).unwrap().id();
+        SessionMailbox::notify(id, RESULT.into(), None, true).unwrap();
+        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+        watch.run_ended().await;
+        assert!(!host.is_busy().await, "{NEVER_IDLE}");
+    }
+
+    #[tokio::test]
+    async fn a_held_wake_keeps_the_host_up() {
         let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
         let cwd = TempDir::new().unwrap();
         let (session, watch) = open(&host, cwd.path()).await;

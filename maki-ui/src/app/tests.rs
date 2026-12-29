@@ -4238,7 +4238,7 @@ fn open_btw(app: &mut App) {
     app.btw_modal.open(IME_MODAL_TEXT, rx);
 }
 
-fn open_pack_review(app: &mut App) {
+pub(crate) fn open_pack_review(app: &mut App) {
     app.pack_review
         .open(IME_MODAL_TEXT.into(), PackPlan::default());
 }

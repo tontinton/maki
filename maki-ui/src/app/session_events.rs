@@ -261,7 +261,7 @@ impl App {
                 return EndOutput::of(known, call, stored);
             }
             // The end of a call comes ahead of the list without it.
-            SessionEvent::Background { tasks } if told.origin.is_none() => {
+            SessionEvent::Background { tasks, .. } if told.origin.is_none() => {
                 let is_listed = |list: &[BackgroundTask], call: &str| {
                     list.iter().any(|task| task.call.0 == call)
                 };

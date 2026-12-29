@@ -6,7 +6,7 @@ use std::future::pending;
 
 use maki_agent::headless::{SessionInput, batch_key};
 use maki_agent::{AgentInput, CompactTrigger, InputId, SessionMailbox};
-use maki_protocol::{Ask, Attendance, QueueItemId, RunCause};
+use maki_protocol::{Ask, Attendance, QueueItemId, RunCause, SessionEvent};
 
 use super::{Dispatch, Driver, Joining};
 use crate::host::{agent_mode, mint};
@@ -26,6 +26,29 @@ impl Driver {
             && !self.log.wakes_are_held()
             && !self.steering.closed();
         is_free.then(|| runtime.mailbox().clone())
+    }
+
+    /// Whether a result will start a run by itself, once nothing puts that off. A run
+    /// on its way may have read it already, and clears what was said as it starts. So
+    /// until then nobody takes the session for idle.
+    pub(super) fn has_wake(&self) -> bool {
+        let is_said = self.log.view.wakes;
+        let dispatched = self.dispatched.as_ref();
+        let may_run = self.wakes && !self.input_ended && !self.events_ended;
+        let runtime = self.runtime().filter(|_| may_run);
+        dispatched.is_some_and(|dispatch| is_said || dispatch.cause == RunCause::Wake)
+            || runtime.is_some_and(|runtime| runtime.mailbox().backlog().wake)
+    }
+
+    /// Tells the clients if [`Self::has_wake`] changed. An open run may still read
+    /// the result, so of one it is enough to say it ahead of its end.
+    pub(super) fn tell_wakes(&mut self) {
+        let wakes = self.has_wake();
+        if wakes != self.log.view.wakes {
+            let tasks = self.log.view.background.clone();
+            self.log
+                .publish(None, None, SessionEvent::Background { tasks, wakes });
+        }
     }
 
     /// Starts the compaction a plugin asked for, or else the run of a wake. Each is
@@ -65,6 +88,18 @@ impl Driver {
         });
         if let Some(input) = woken {
             self.started_alone(input, RunCause::Wake, Joining::Open(key));
+        }
+    }
+
+    /// The session ends, maybe under a run that has yet to read the result it was woken
+    /// for, as while it waits for an MCP server. Then whoever takes the mailbox over
+    /// starts one again. Not for a run that a client stopped, which [`Self::cut_run`]
+    /// closed. Where the host starts no woken runs, whoever does gives them back.
+    pub(super) fn give_back_wake(&self) {
+        let is_under_a_run = matches!(self.joining, Joining::Open(_));
+        let runtime = self.runtime().filter(|_| self.wakes && is_under_a_run);
+        if let Some(runtime) = runtime {
+            runtime.mailbox().give_back_wake();
         }
     }
 
@@ -108,14 +143,14 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use maki_agent::headless::Connector;
     use maki_agent::tools::ToolRegistry;
     use maki_agent::{BackgroundNotice, TaskEnd};
     use maki_protocol::{
-        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ConfigChange,
-        Cursor, CursorSide, ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode,
-        RunOutcome, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
+        AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandKey,
+        ConfigChange, Cursor, CursorSide, ExcludedTools, OpenSession, Policy, PromptInput,
+        QuestionMode, RunOutcome, SessionApi, SessionId, SessionView, StartConfig,
         SubscribeRequest, Subscriber, Subscription,
     };
     use maki_providers::provider::{BoxFuture, Provider};
@@ -123,6 +158,7 @@ mod tests {
     use maki_storage::StateDir;
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
     use tokio::time::sleep;
 
     use super::*;
@@ -140,9 +176,12 @@ mod tests {
     const REFUSED: &str = "no credits";
     /// Its provider never connects.
     const UNREACHABLE: &str = "anthropic/claude-opus-4-6";
+    /// Its provider never answers.
+    const HANGS: &str = "anthropic/claude-sonnet-4-5";
     /// The paused clock moves on only once nothing else can.
     const A_WHILE: Duration = Duration::from_secs(1);
     const ONCE: &str = "the model reads a result once";
+    const UNSAID: &str = "the session reads as idle ahead of a woken run";
 
     /// A client of a session that wakes, and all it folded.
     struct Client {
@@ -252,7 +291,7 @@ mod tests {
         StateDir::from_path(state.path().to_path_buf())
     }
 
-    /// Reaches every model but [`UNREACHABLE`].
+    /// Reaches every model but [`UNREACHABLE`] and [`HANGS`].
     struct Connecting(ScriptedProvider);
 
     impl Connector for Connecting {
@@ -264,6 +303,9 @@ mod tests {
             if model.spec() == UNREACHABLE {
                 let message = REFUSED.into();
                 return Box::pin(ready(Err(AgentError::Config { message })));
+            }
+            if model.spec() == HANGS {
+                return Box::pin(pending());
             }
             self.0.connect(model, timeouts)
         }
@@ -291,6 +333,41 @@ mod tests {
         let outcome = client.run_ended().await;
         assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
         client.check(&[RunCause::Wake]).await;
+    }
+
+    /// The run never got to read the result, so it wakes whoever has the session next,
+    /// unless the user stopped that run.
+    #[test_case(|view| view.wakes, false ; "as_it_goes_out")]
+    #[test_case(|view| !view.root.runs.is_empty(), false ; "in_its_run")]
+    #[test_case(|view| !view.root.runs.is_empty(), true ; "in_a_run_the_user_stopped")]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_closes_gives_back_the_wake(
+        is_there: fn(&SessionView) -> bool,
+        is_stopped: bool,
+    ) {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = connecting(ScriptedProvider::new(Vec::new()), &state);
+        let mut client = Client::open(host, cwd.path()).await;
+        let mailbox = SessionMailbox::open(session_ref(&client.session).unwrap().id()).unwrap();
+        let change = ConfigChange::Model {
+            model: HANGS.into(),
+        };
+        client.send(FIRST, Command::Config { change }).await;
+
+        client.notify();
+        while !is_there(&client.view) {
+            let told = client.subscription.events.next().await.unwrap();
+            client.view.apply(&told);
+        }
+        assert!(!mailbox.backlog().wake, "the run claimed it");
+        if is_stopped {
+            let target = CancelTarget::All;
+            client.send(SECOND, Command::Cancel { target }).await;
+        }
+        client.host.close(client.session.clone()).await.unwrap();
+
+        assert!(mailbox.has_notices());
+        assert_eq!(mailbox.backlog().wake, !is_stopped);
     }
 
     /// The next prompt has the result before it. It wakes nobody again, which
@@ -343,6 +420,37 @@ mod tests {
 
         assert_eq!(model.requests(), asked);
         assert!(mailbox.unsettled().is_empty());
+        let mut said = Vec::new();
+        while let Some(Some(told)) = client.subscription.events.next().now_or_never() {
+            if let SessionEvent::Background { wakes, .. } = told.event {
+                said.push(wakes);
+            }
+        }
+        assert_eq!(said, [true, false]);
+    }
+
+    /// Also for a result no task on the list had.
+    #[tokio::test(start_paused = true)]
+    async fn a_woken_run_is_told_ahead() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let model = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
+        let mut client = Client::open(connecting(model, &state), cwd.path()).await;
+
+        client.notify();
+
+        let mut was_due = false;
+        loop {
+            let told = client.subscription.events.next().await.unwrap();
+            client.view.apply(&told);
+            if matches!(told.event, SessionEvent::RunStarted { .. }) {
+                break;
+            }
+            was_due = client.view.wakes;
+        }
+        assert!(was_due, "{UNSAID}");
+        assert!(!client.view.wakes);
+        client.run_ended().await;
+        client.check(&[RunCause::Wake]).await;
     }
 
     /// A client that was away for too long is a new one. What it sends again under

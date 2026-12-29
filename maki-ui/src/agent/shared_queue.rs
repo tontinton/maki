@@ -842,6 +842,16 @@ impl TabQueue {
         }
     }
 
+    /// Tells the host to start no run by itself while `on`, or that it may again. Told
+    /// when it differs from what was said last, so no way out of a form can leave a hold
+    /// behind.
+    pub(crate) fn sync_hold(&self, on: bool) {
+        let said = self.shared.said();
+        if said.is_some_and(|mut said| said.holds_wakes(on)) {
+            self.post(Command::HoldWakes { on });
+        }
+    }
+
     /// See [`Said::adopted_plan`].
     pub(crate) fn adopted_plan(&self, plan: Option<PlanFile>) {
         if let Some(mut said) = self.shared.said() {

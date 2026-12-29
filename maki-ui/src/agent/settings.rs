@@ -40,6 +40,7 @@ pub(crate) struct Said {
     drafted_at: Option<Instant>,
     /// The host has yet to say that it knows `plan`.
     is_plan_unheard: bool,
+    holds_wakes: bool,
 }
 
 impl Said {
@@ -58,6 +59,7 @@ impl Said {
             asked,
             drafted_at: None,
             is_plan_unheard: false,
+            holds_wakes: false,
         }
     }
 
@@ -97,6 +99,11 @@ impl Said {
         let is_news = self.asked != asked;
         self.asked = asked;
         (is_news.then_some(asked), commands)
+    }
+
+    /// Whether that is news to the host.
+    pub(super) fn holds_wakes(&mut self, on: bool) -> bool {
+        mem::replace(&mut self.holds_wakes, on) != on
     }
 
     /// The host said that its plan file is `path`. A change of the mode says one too, which

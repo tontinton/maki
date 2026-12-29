@@ -600,6 +600,8 @@ impl Driver {
     /// goes on, and nobody is told that the session ended well.
     pub(super) async fn run(mut self) {
         let mut panicked = None;
+        // A result can wait from before, as over a reload.
+        self.tell_wakes();
         #[cfg(any(test, feature = "testing"))]
         let mut gate = Gate::new();
         while !matches!(self.lifecycle, Lifecycle::Saved) {
@@ -619,6 +621,7 @@ impl Driver {
                     }
                     None => {
                         self.events_ended = true;
+                        self.give_back_wake();
                         let cut = self.projection.finish(now_ms());
                         self.publish_projected(cut, None);
                         self.fail_unstarted();
@@ -671,6 +674,9 @@ impl Driver {
                     panicked = panicked.or(finished.err());
                     self.lifecycle.finish();
                 }
+            }
+            if !self.root_running() {
+                self.tell_wakes();
             }
             self.moves.settle(&self.log.view, &mut self.acks);
             self.shells.settle(&self.log.view);
@@ -1091,6 +1097,9 @@ impl Driver {
                     if root && self.dispatched.is_none() {
                         self.joining = Joining::Closed;
                     }
+                    if root {
+                        self.tell_wakes();
+                    }
                     self.log.publish(origin, by.cloned(), event);
                     self.publish_withdrawn(withdrawn);
                     if root {
@@ -1156,8 +1165,9 @@ impl Driver {
             }
             (None, None) => {}
         }
+        let wakes = self.has_wake();
         self.log
-            .publish(None, None, SessionEvent::Background { tasks });
+            .publish(None, None, SessionEvent::Background { tasks, wakes });
     }
 
     fn publish_withdrawn(&mut self, asks: Vec<(AskId, Option<Origin>)>) {
@@ -1495,6 +1505,7 @@ impl Driver {
     /// background work per its `BackgroundMode`, unless a stop comes first. The
     /// user's commands end with it.
     fn begin_finishing(&mut self) {
+        self.give_back_wake();
         self.shells.cancel_all();
         self.lifecycle = match mem::replace(&mut self.lifecycle, Lifecycle::Finished) {
             Lifecycle::Running(runtime) => {

@@ -971,10 +971,11 @@ runs, to move queues and settings from one to the next. The client that sent the
   session that the host of another folder runs is `AlreadyOpen`. The client finds its folder in
   `maki/list` and names the command that opens it there.
 - **Idle.** It ends after 30 minutes without a client, a run, a prompt that waits, an ask, a `!`, a
-  task in the background or its result that no model read yet. No file has such a result, and a
-  remote session reads it only with the next prompt. `LocalHost::is_busy` is the whole list. A session
-  that does not answer counts as busy. Since it runs as long as a dev server does, `maki serve
-  status` says which host works.
+  task in the background or a result that is about to start a run (decision 35). A result that
+  waits for a prompt, as in a session of an editor, does not count, or a host nobody comes back to
+  would stay for good. The model hears at the next open that such a result is lost.
+  `LocalHost::is_busy` is the whole list. A session that does not answer counts as busy. Since it
+  runs as long as a dev server does, `maki serve status` says which host works.
 - **Trust** is fixed for a process (decision 10). `maki trust remove` ends the hosts under the
   project root before it returns, whatever they do. `maki trust add` and a yes at the card end only
   those without work, and say of the others that the trust counts from their next start. Files that
@@ -1155,8 +1156,10 @@ and without a UI the model's notice was the one trace of it, or nothing was when
 - **Order.** The work races its receipt, so its end can come first. The projection holds it
   until the receipt and tells both in order. A receipt an output layer denied never moved
   the call for anyone, and the held end goes with it.
-- **Before the notice.** The host hears of the end before the receipt settles, since a
-  keep-alive session may end right after, and its log takes nothing more.
+- **With the notice.** The end goes to the host under the lock that settles the receipt, behind the
+  result (`SessionMailbox::settle_telling`). So a host that hears of the end finds the result, and
+  says in the same event that it wakes the session (decision 35). A keep-alive session, which may
+  end once the receipt is settled, sees that only with the end on its way.
 - **Session end.** Ending a session stops its background work, whose own word would come too
   late. So once the agent's stream closed, and ahead of `SessionEnded`, the host ends each
   subagent still open, then each call still in the background, as `Cancelled`. The calls
@@ -1420,8 +1423,9 @@ waiting for the next prompt.
 
 **Consequences.**
 - **What is served.** Every host does `SetTitle`, `SetPlanFile`, `TaskForget`, `HoldWakes` and
-  an open with `Wake`, and the host of a TUI does `SetCwd` too. No client opens with `Wake` yet,
-  and a TUI still starts the runs its results wake by itself. A host that can name `Wake` and
+  an open with `Wake`, and the host of a TUI does `SetCwd` too. A TUI opens its sessions on
+  another host with `Wake`, without a look at the key, as no released build lacks it. Of a session
+  in its own process it still starts the woken runs by itself. A host that can name `Wake` and
   cannot start those runs must refuse the open as `background_wake`, or it would leave a client
   waiting for runs that never start. An older host cannot name it: it
   reads `Unknown`, falls back to `Blocking` and says nothing. So a client looks for the key in
@@ -1542,14 +1546,33 @@ waiting for the next prompt.
   starts no second one. A result the user stopped, or whose call a rewind cut, wakes nobody. Once
   the input ended nothing wakes, and the session ends with a compaction that is still queued, held
   or not. A session that closes hands no run over, so after a reload the new host takes what is
-  left.
+  left. If it closes under a woken run that has yet to read its result, as while that waits for an
+  MCP server, the host gives the wake back (`SessionMailbox::give_back_wake`), and the new one starts
+  the run again. Not so for a run a client stopped.
+- **With nobody there.** A result wakes the session also once every client left, as it does in a TUI
+  left open in `tmux`. The user pays for work he started. A woken run can start a task whose end
+  wakes the next one, and nothing limits how often, since any number would stop somebody who has
+  maki watch something over night. The docs and the farewell of `--remote` say so, and that `maki
+  serve stop` ends it. An editor never asked for such runs, so in its sessions a result waits for
+  a prompt.
+- **A wake is told ahead.** Between the end of a task and the start of its run a client would see no
+  task and no run, take the session for idle and notify its user. So `Background` has `wakes: bool`,
+  left out when `false`: a result waits and will start a run by itself. The event that takes the
+  task off the list says so. One ahead of a `RunEnded` says it for a run that left a result unread,
+  and one ahead of any other woken run for a result of no task on the list. The next `RunStarted`
+  of the root clears it in the fold. The host says `false` when the result is gone, as after a
+  rewind that cut its call, or when a run read what was said to wait. It is derived from the
+  mailbox (`Driver::has_wake`), which no client sees, so it is no second word on what the calls say
+  (decision 30). A client that holds wakes itself may well read as idle meanwhile.
 - **An ask nobody attends** holds wakes for as long as it waits. With `unattended_asks` at its
   default `wait` (decision 7) one background task that asks for a permission over night also
   holds back the results of all others until somebody answers. No result is lost by it, and
   `deny_after` limits it.
 - **Holding wakes.** A TUI starts no woken run while a form or question of its own is open, or
   while the user has text to recover after an error. A compaction a plugin asked for waits for
-  the same moments, so a hold covers it too. Only the client knows of those. The host
+  the same moments, so a hold covers it too. Only the client knows of those. A tab on another host
+  looks on each pass whether one of them began or ended since it last said so, so no way out of a
+  form leaves a hold behind. The host
   keeps the hold beside the fold, as nothing a client draws changes with it. A hold is not
   counted, and wakes wait while any subscription has one. It ends with its subscription, after
   the rebind grace if only the stream dropped, so a client that is gone never holds a session for

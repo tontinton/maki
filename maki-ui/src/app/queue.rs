@@ -741,6 +741,9 @@ impl App {
         if let Some(shared) = self.attached_queue() {
             shared.sync_config(self.session_config());
             shared.sync_kept(self.kept(), draft_gap);
+            if self.elsewhere.is_some() {
+                shared.sync_hold(self.holds_wakes());
+            }
         }
     }
 

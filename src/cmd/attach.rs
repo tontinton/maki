@@ -144,7 +144,9 @@ const OPEN_QUESTION_EXIT_CODE: i32 = 78;
 const INTERRUPTED_EXIT_CODE: i32 = 130;
 const TTY: &str = "/dev/tty";
 const OPEN_FAILED: &str = "open the session on";
-const RESUME_WITH: &str = "The session goes on there. Resume it:\n\n";
+const RESUME_WITH: &str = "\
+    The session goes on there. Results of its background tasks go on to the model and\n\
+    cost money. `maki serve stop` on that machine ends it. Resume it:\n\n";
 const NOT_ASKED: &str = "ask whether to trust the folder on";
 const NO_PIPES: &str = "ssh started without its pipes";
 const UNREACHABLE: &str = "reach the maki host on";
@@ -1076,7 +1078,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         assert_eq!(
             said,
             format!(
-                "maki: Not sent: hi\nThe session goes on there. Resume it:\n\n  maki --remote '{HOST}:/srv/; reboot #' -r {SESSION}\n"
+                "maki: Not sent: hi\n{RESUME_WITH}  maki --remote '{HOST}:/srv/; reboot #' -r {SESSION}\n"
             )
         );
     }
