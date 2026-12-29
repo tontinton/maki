@@ -262,7 +262,7 @@ pub enum SessionEvent {
     Quota {
         providers: Vec<ProviderQuota>,
     },
-    /// What `Command::ReadPermissionRules` found, replacing the last answer. The
+    /// The rules `Command::ReadPermissionRules` asked for, replacing the last answer. The
     /// host says it again when the rules change, once a client asked.
     PermissionRules(PermissionRules),
     /// The subscriptions attached now, replacing the last list. It names the
@@ -947,7 +947,7 @@ pub struct PermissionRules {
     pub rules: Vec<PermissionRule>,
     /// The folder is not trusted, so the host does not write its file.
     pub project_read_only: bool,
-    /// Why the files could not be read. Then `rules` has the session's alone.
+    /// Why a file cannot be read now. `rules` has what it said before, which still counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

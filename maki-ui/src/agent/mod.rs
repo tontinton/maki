@@ -423,6 +423,7 @@ mod tests {
 
     use std::cell::Cell;
     use std::collections::VecDeque;
+    use std::fs;
     use std::panic::panic_any;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -442,7 +443,9 @@ mod tests {
         HostPrompt, InputSource, ModelSlot, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
     };
     use maki_config::project::{self, TrustMode};
-    use maki_config::{PermissionsConfig, ToolKey};
+    use maki_config::{
+        Effect, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey, load_permissions,
+    };
     use maki_lua::agent_autocmd::HostEvent;
     use maki_lua::test_support::{
         BundledLoad, load_source_as_bundled, runtime, wait_next, wait_reply,
@@ -450,20 +453,22 @@ mod tests {
     use maki_lua::{MoveOutcome, UiAction};
     use maki_protocol::{
         Ask, CancelTarget, Command, Cursor, CursorSide, Image, ListFilter, MessageId,
-        Mode as SessionMode, PromptInput, QueuedWork, RunCause, SessionApi, SessionEvent,
-        SessionId, SessionView, SubscribeRequest, SubscriptionId, ToolCallId,
+        Mode as SessionMode, PermissionRule as ToldRule, PermissionRules, PromptInput, QueuedWork,
+        RuleEffect, RuleLayer, RunCause, SessionEvent, SessionId, SessionView, SubscribeRequest,
+        SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
+    use maki_providers::test_support::isolated_home;
     use maki_providers::{
         AgentError, ContentBlock, ImageMediaType, ImageSource, Message, ModelInfo, ProviderEvent,
         RequestOptions, Role, StreamResponse, TaskEnd, ThinkingConfig, Timeouts, TokenUsage,
     };
     use maki_server::persist::StorageWriter;
     use maki_server::{AttachedStack, HostParams, LocalHost};
-    use maki_storage::StateDir;
     use maki_storage::id::SessionRef;
     use maki_storage::sessions::{SESSIONS_DIR, StoredEffect, StoredThinking};
     use maki_storage::usage::usage_scan;
+    use maki_storage::{StateDir, paths};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -489,6 +494,9 @@ mod tests {
         turn_response,
     };
     use crate::chat::Chat;
+    use crate::components::command::ParsedCommand;
+    use crate::components::keybindings::key as bound;
+    use crate::components::permissions_picker::PermissionsPickerAction;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, DisplayRole, ExitRequest, Status, key, test_model};
     use crate::event_loop::{RunNotificationState, SessionStatus, SessionTab, follow_host};
@@ -579,6 +587,11 @@ maki.api.register_tool({
     const PHONE_DRAFT: &str = "typed on the phone";
     const PHONE_TITLE: &str = "named on the phone";
     const NAMED: &str = "named in the tab";
+    const PERMISSIONS_FILE: &str = "permissions.toml";
+    const RULE_TOOL: &str = "bash";
+    const RULE_SCOPE: &str = "git *";
+    const RULE_COMMAND: &str = "git log";
+    const STILL_ALLOWED: &str = "the rule went, and its work still runs unasked";
     const OWN_RULES: &str = "a session keeps the rules its own user gave it";
     const ANSWERS_BACK: &str = "a tab must not answer what another client set";
     const DELEGATE_TOOL: &str = "delegate_probe";
@@ -848,15 +861,26 @@ maki.api.register_tool({
         deps_on(host_params())
     }
 
+    /// Its tabs go by the permissions files of `project`.
+    fn deps_under(project: ProjectConfig) -> AgentDeps {
+        let config = load_permissions(&project);
+        let permissions = PermissionManager::new(config, HOST_CWD.into(), project, Arc::default());
+        deps_with(host_params(), Arc::new(permissions))
+    }
+
     fn host_params() -> HostParams {
         HostParams::attached(StateDir::from_path(env::temp_dir()))
     }
 
     fn deps_on(params: HostParams) -> AgentDeps {
+        deps_with(params, test_permissions())
+    }
+
+    fn deps_with(params: HostParams, permissions: Arc<PermissionManager>) -> AgentDeps {
         let stack = AttachedStack {
             config: AgentConfig::default(),
             tool_output_lines: ToolOutputLines::default(),
-            permissions: test_permissions(),
+            permissions,
             mcp: None,
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
@@ -2394,6 +2418,119 @@ maki.api.register_tool({
             let effects: Vec<_> = rules.map(|rule| rule.effect).collect();
             assert_eq!(effects, [effect], "{OWN_RULES}");
         }
+    }
+
+    /// A tab of `deps` on a session of its own.
+    fn tab_under(deps: &AgentDeps) -> (App, TabSession) {
+        let mut handles = spawn_with(&stub_slot(), Vec::new(), deps.clone());
+        let mut app = test_app();
+        app.permissions = deps.host.permissions();
+        load_blank(&mut app, &mut handles);
+        (app, handles)
+    }
+
+    /// Hears the host up to the next list of rules, which it returns.
+    fn rules_told(app: &mut App, handles: &mut TabSession) -> PermissionRules {
+        let is_list = |event: &SessionEvent| matches!(event, SessionEvent::PermissionRules(_));
+        let said = said_until(handles, |update| is_told(update, is_list));
+        take(app, handles, said, Order::InTurn);
+        app.told().permission_rules.clone().expect(HOST_SILENT)
+    }
+
+    fn list_rules(app: &mut App, handles: &mut TabSession) -> Vec<ToldRule> {
+        let command = ParsedCommand {
+            name: "/permissions".into(),
+            args: String::new(),
+            bang: false,
+        };
+        assert!(app.execute_command(command, 0).is_empty());
+        rules_told(app, handles).rules
+    }
+
+    fn told_rule(layer: RuleLayer) -> ToldRule {
+        ToldRule {
+            layer,
+            tool: RULE_TOOL.into(),
+            scope: Some(RULE_SCOPE.into()),
+            effect: RuleEffect::Allow,
+        }
+    }
+
+    /// The run goes on, no reload comes, and no other tab goes by the rule any more.
+    #[test]
+    fn removing_a_saved_rule_stops_no_run_and_reaches_every_tab() {
+        let _home = isolated_home();
+        let config = paths::config_dir().unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let file = config.join(PERMISSIONS_FILE);
+        fs::write(
+            &file,
+            format!("[{RULE_TOOL}]\nallow = [\"{RULE_SCOPE}\"]\n"),
+        )
+        .unwrap();
+        let _runtime = enter_runtime();
+        let cwd = TempDir::new().unwrap();
+        let trusted = project::resolve_noninteractive(cwd.path(), TrustMode::Session);
+        let deps = deps_under(trusted.project_config);
+        let (mut app, mut handles) = tab_under(&deps);
+        let (mut beside, mut its_handles) = tab_under(&deps);
+        let saved = told_rule(RuleLayer::Global);
+        assert_eq!(list_rules(&mut beside, &mut its_handles), [saved.clone()]);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        assert_eq!(list_rules(&mut app, &mut handles), [saved]);
+
+        let remove = bound::DELETE.to_key_event();
+        for pressed in [key(KeyCode::Down), key(KeyCode::Down), remove, remove] {
+            assert!(app.update(Msg::Key(pressed)).is_empty());
+        }
+
+        assert!(rules_told(&mut app, &mut handles).rules.is_empty());
+        assert!(rules_told(&mut beside, &mut its_handles).rules.is_empty());
+        assert!(app.is_working());
+        assert_eq!(app.exit_request, ExitRequest::None);
+        let tool = ToolKey::native(RULE_TOOL);
+        for app in [&app, &beside] {
+            let check = app.permissions.check(&tool, RULE_COMMAND, None);
+            assert!(
+                matches!(check, PermissionCheck::NeedsPrompt { .. }),
+                "{STILL_ALLOWED}: {check:?}"
+            );
+        }
+        let left = fs::read_to_string(file).unwrap();
+        assert!(!left.contains(RULE_SCOPE), "{left}");
+    }
+
+    /// Nothing else happens in the tab that would have its session stored. A rule that is
+    /// gone already is refused, and the user hears so.
+    #[test]
+    fn a_session_rule_removed_in_an_idle_tab_is_stored_without() {
+        let _runtime = enter_runtime();
+        let (mut app, mut handles) = tab_under(&test_deps());
+        app.permissions.add_session_rule(PermissionRule {
+            tool: ToolKey::native(RULE_TOOL),
+            scope: Some(RULE_SCOPE.into()),
+            effect: Effect::Allow,
+        });
+        let own = told_rule(RuleLayer::Session);
+        assert_eq!(list_rules(&mut app, &mut handles), [own.clone()]);
+        // The host stores what a step changed before it takes the next one.
+        let stored = |app: &App, handles: &TabSession| {
+            let _ = Phone::attach(handles);
+            let stored = app.saved.session().expect(NOT_STORED);
+            stored.meta.session_rules.len()
+        };
+        assert_eq!(stored(&app, &handles), 1);
+
+        app.handle_permissions_action(PermissionsPickerAction::Delete(own.clone()));
+
+        assert!(rules_told(&mut app, &mut handles).rules.is_empty());
+        assert_eq!(stored(&app, &handles), 0);
+
+        app.handle_permissions_action(PermissionsPickerAction::Delete(own));
+        let refused = |update: &HostUpdate| matches!(update, HostUpdate::Refused { .. });
+        let said = said_until(&mut handles, refused);
+        take(&mut app, &handles, said, Order::InTurn);
+        assert!(app.flash_text().is_some());
     }
 
     fn type_line(app: &mut App, line: &str) -> Vec<Action> {

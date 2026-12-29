@@ -1167,7 +1167,7 @@ impl TabHost {
                 let note = Some(message);
                 Some(HostUpdate::Config { note })
             }
-            Asked::McpToggle => Some(HostUpdate::Refused { message }),
+            Asked::McpToggle | Asked::Rules => Some(HostUpdate::Refused { message }),
             Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
             Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
             Asked::SubagentSend => {

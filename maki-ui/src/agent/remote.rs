@@ -679,6 +679,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::{oneshot, watch};
 
+    use super::super::host::Told;
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
@@ -1043,6 +1044,44 @@ mod tests {
         there.app.check_yolo_taken();
         assert_eq!(there.app.main_chat().last_message_text(), told);
         assert_eq!(there.changes(), []);
+    }
+
+    /// The list is the host's, a rule goes by a command, and no file of this machine has a
+    /// say.
+    #[test]
+    fn a_remote_tab_lists_and_removes_the_rules_of_its_host() {
+        let mut there = There::open(view_with(config()));
+        assert!(there.run("/permissions", "").is_empty());
+        assert_eq!(there.posts(), [Command::ReadPermissionRules]);
+
+        let rule = PermissionRule {
+            layer: RuleLayer::Session,
+            tool: BASH.into(),
+            scope: Some(PROMPT.into()),
+            effect: RuleEffect::Allow,
+        };
+        let event = Sequenced {
+            seq: maki_protocol::Seq(2),
+            origin: None,
+            by: None,
+            event: SessionEvent::PermissionRules(PermissionRules {
+                rules: vec![rule.clone()],
+                project_read_only: false,
+                error: None,
+            }),
+        };
+        there.app.follow(Told { event, run: None }, |_| {});
+        let screen = there.screen();
+        assert!(screen.contains(PROMPT), "{screen}");
+        for _ in 0..2 {
+            assert_eq!(there.posts(), []);
+            let remove = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+            assert!(there.app.update(Msg::Key(remove)).is_empty());
+        }
+
+        let rule = Box::new(rule);
+        assert_eq!(there.posts(), [Command::RemovePermissionRule { rule }]);
+        assert_eq!(there.files(), 0);
     }
 
     /// Also back to the level that was shown for one this build cannot read.

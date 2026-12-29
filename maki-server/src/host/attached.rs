@@ -144,8 +144,11 @@ impl AttachingHost {
             .mcp
             .clone()
             .map(|mcp| AbortOnDrop(tokio::spawn(authenticate_mcp(mcp))));
+        let host = LocalHost::new(params);
+        // So they hear of a removal also while no tab is open.
+        host.registry.rules.enter(&stack.permissions);
         Self {
-            host: LocalHost::new(params),
+            host,
             stack,
             recorders: Mutex::default(),
             _mcp_logins: mcp_logins,

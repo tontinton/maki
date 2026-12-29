@@ -237,7 +237,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
-        reach: Reach::NotYet,
+        reach: Reach::Host,
     },
     BuiltinCommand {
         name: "/packupdate",

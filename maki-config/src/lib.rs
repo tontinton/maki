@@ -1149,6 +1149,44 @@ impl PermissionsFileConfig {
             perms.default = None;
         }
     }
+
+    /// As [`insert_permission_entry`] saves it.
+    fn add(&mut self, rule: PermissionRule) {
+        if rule.tool.is_mcp() {
+            // A file keeps no scope for them.
+            return self.mcp_rules.push(PermissionRule {
+                scope: None,
+                ..rule
+            });
+        }
+        let perms = self.tools.entry(rule.tool.to_string()).or_default();
+        let scopes = perms.scopes_mut(rule.effect);
+        match rule.scope {
+            None => *scopes = Some(ScopeSet::All(true)),
+            Some(scope) => match scopes {
+                Some(ScopeSet::Scopes(listed)) => listed.push(scope),
+                _ => *scopes = Some(ScopeSet::Scopes(vec![scope])),
+            },
+        }
+    }
+
+    /// As [`remove_permission_entry`] takes it out of the file.
+    fn remove(&mut self, rule: &PermissionRule) {
+        self.mcp_rules.retain(|listed| listed != rule);
+        // The default of a server is listed as a rule of it.
+        let default = DefaultEffect::from(rule.effect);
+        self.mcp_defaults
+            .retain(|server, had| *server != rule.tool || *had != default);
+        let Some(perms) = self.tools.get_mut(&rule.tool.to_string()) else {
+            return;
+        };
+        let scopes = perms.scopes_mut(rule.effect);
+        match (scopes.as_mut(), &rule.scope) {
+            (Some(ScopeSet::Scopes(listed)), Some(gone)) => listed.retain(|scope| scope != gone),
+            (Some(ScopeSet::All(all)), None) => *all = false,
+            _ => {}
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for PermissionsFileConfig {
@@ -1215,11 +1253,20 @@ impl<'de> Deserialize<'de> for PermissionsFileConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct ToolPermissions {
     allow: Option<ScopeSet>,
     deny: Option<ScopeSet>,
     default: Option<DefaultEffect>,
+}
+
+impl ToolPermissions {
+    fn scopes_mut(&mut self, effect: Effect) -> &mut Option<ScopeSet> {
+        match effect {
+            Effect::Allow => &mut self.allow,
+            Effect::Deny => &mut self.deny,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1458,14 +1505,35 @@ impl PermissionsConfig {
         if let Some(path) = path {
             *layer = read_permissions_strict(&path)?;
         }
-        Ok(Self {
-            yolo: self.yolo,
-            ..build_permissions(layers)
-        })
+        Ok(self.rebuilt(layers))
     }
 
-    /// Every saved rule these permissions have, as [`config_rule_views`] lists
-    /// them.
+    fn rebuilt(&self, layers: PermissionLayers) -> Self {
+        Self {
+            yolo: self.yolo,
+            ..build_permissions(layers)
+        }
+    }
+
+    /// These permissions with a rule that `file` just got. Whatever else it says by
+    /// now is not read.
+    pub fn with_saved(&self, rule: PermissionRule, file: RuleOrigin) -> Self {
+        let mut layers = self.layers.clone();
+        layers.of(file).add(rule);
+        self.rebuilt(layers)
+    }
+
+    /// These permissions without a rule that just left its file, which is not read
+    /// either.
+    pub fn without_saved(&self, gone: &ConfigRuleView) -> Self {
+        let mut layers = self.layers.clone();
+        layers.of(gone.origin).remove(&gone.rule);
+        self.rebuilt(layers)
+    }
+
+    /// Every saved rule these permissions have, tagged with the file it came from,
+    /// for a viewer that removes the one it shows. An untrusted project contributes
+    /// only its denies, exactly as [`load_permissions`] enforces them.
     pub fn rule_views(&self) -> Vec<ConfigRuleView> {
         self.layers.views()
     }
@@ -2833,6 +2901,13 @@ pub struct PermissionLayers {
 }
 
 impl PermissionLayers {
+    fn of(&mut self, file: RuleOrigin) -> &mut PermissionsFileConfig {
+        match file {
+            RuleOrigin::Global => &mut self.global,
+            RuleOrigin::Project => &mut self.project,
+        }
+    }
+
     fn views(&self) -> Vec<ConfigRuleView> {
         let mut views = Vec::new();
         push_file_views(&mut views, RuleOrigin::Global, &self.global);
@@ -2878,24 +2953,6 @@ fn load_permissions_inner(
         warn!(error = %error, "failed to load permissions");
     }
     build_permissions(layers)
-}
-
-/// Every saved rule, tagged with the file it came from, for a viewer that
-/// removes the one it shows. An untrusted project contributes only its denies,
-/// exactly as [`load_permissions`] enforces them.
-pub fn config_rule_views(project_config: &ProjectConfig) -> Result<Vec<ConfigRuleView>, String> {
-    config_rule_views_inner(paths::config_dir().ok().as_deref(), project_config)
-}
-
-fn config_rule_views_inner(
-    global_dir: Option<&Path>,
-    project_config: &ProjectConfig,
-) -> Result<Vec<ConfigRuleView>, String> {
-    let (layers, errors) = read_permission_layers(global_dir, project_config);
-    match errors.into_iter().next() {
-        Some(error) => Err(error),
-        None => Ok(layers.views()),
-    }
 }
 
 fn push_file_views(
@@ -5003,6 +5060,87 @@ mod tests {
         let content = fs::read_to_string(path).unwrap();
         assert!(content.contains(ADDED), "{content}");
         assert!(!content.contains(GONE), "{content}");
+    }
+
+    /// The rules a fresh start would list, or why it cannot read a file.
+    fn config_rule_views_inner(
+        global_dir: Option<&Path>,
+        project_config: &ProjectConfig,
+    ) -> Result<Vec<ConfigRuleView>, String> {
+        let (layers, errors) = read_permission_layers(global_dir, project_config);
+        match errors.into_iter().next() {
+            Some(error) => Err(error),
+            None => Ok(layers.views()),
+        }
+    }
+
+    fn sorted_views(config: &PermissionsConfig) -> Vec<String> {
+        let views = config.rule_views().into_iter();
+        let mut views: Vec<_> = views.map(|view| format!("{view:?}")).collect();
+        views.sort();
+        views
+    }
+
+    /// The session goes by the change alone, and still by just what the file says
+    /// if nobody else wrote to it.
+    #[test_case("[bash]\nallow = [\"git *\", \"ls *\"]\ndeny = true\n" ; "a_tool")]
+    #[test_case("[\"*\"]\ndeny = [\"rm *\"]\n" ; "every_tool")]
+    #[test_case("[mcp.github]\ndefault = \"deny\"\nallow = [\"search\"]\n" ; "a_server")]
+    #[test_case("[mcp.github]\ndeny = [\"*\", \"search\"]\n" ; "a_server_by_a_star")]
+    fn a_rule_that_leaves_its_file_leaves_the_session_alike(content: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), content);
+        let project = session_trusted(dir.path());
+        let mut config = load_permissions_inner(Some(&global), &project);
+        assert!(!config.rules.is_empty());
+
+        while let Some(view) = config.rule_views().pop() {
+            let ConfigRuleView { rule, .. } = &view;
+            let removed = remove_permission_rule_with_global(
+                &rule.tool,
+                rule.scope.as_deref(),
+                rule.effect,
+                &PermissionTarget::Global,
+                Some(global.clone()),
+            );
+            assert_eq!(removed, Ok(true), "{rule:?}");
+            config = config.without_saved(&view);
+            let read = load_permissions_inner(Some(&global), &project);
+            assert_eq!(sorted_views(&config), sorted_views(&read));
+            assert_eq!(config.tool_defaults, read.tool_defaults);
+        }
+        assert!(config.rules.is_empty(), "{:?}", config.rules);
+    }
+
+    #[test_case("", "bash" ; "the_first_rule")]
+    #[test_case("[bash]\nallow = [\"ls *\"]\n", "bash" ; "one_more_of_a_tool")]
+    #[test_case("[mcp.github]\ndeny = [\"push\"]\n", "github.search" ; "of_a_server")]
+    fn a_saved_answer_counts_as_a_later_start_reads_it(content: &str, tool: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), content);
+        let project = session_trusted(dir.path());
+        let first = load_permissions_inner(Some(&global), &project);
+        let rule = PermissionRule {
+            tool: ToolKey::parse(tool).unwrap(),
+            scope: Some("git *".into()),
+            effect: Effect::Allow,
+        };
+        append_permission_rule_with_global(
+            &rule.tool,
+            rule.scope.as_deref(),
+            rule.effect,
+            &PermissionTarget::Global,
+            Some(global.clone()),
+        )
+        .unwrap();
+
+        let second = first.with_saved(rule, RuleOrigin::Global);
+
+        let read = load_permissions_inner(Some(&global), &project);
+        assert_eq!(sorted_views(&second), sorted_views(&read));
+        assert_eq!(second.rules.len(), first.rules.len() + 1);
     }
 
     fn scopes(config: &PermissionsConfig) -> Vec<&str> {

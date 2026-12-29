@@ -360,6 +360,7 @@ impl App {
                     self.follow_call(MAIN_CHAT, None, &call, left);
                 }
             }
+            SessionEvent::PermissionRules(rules) => self.permissions_picker.show(&rules),
             _ if cut => {}
             SessionEvent::Retry {
                 attempt,
@@ -852,6 +853,10 @@ impl App {
             self.finish_turn_subagent(call);
         }
         self.show_logins(|_, _| true);
+        if self.permissions_picker.is_open() {
+            // A host that restarted tells no rules until somebody asks.
+            self.open_permissions();
+        }
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and

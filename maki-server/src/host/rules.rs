@@ -1,8 +1,10 @@
 //! The permission rules one session tells its clients, once one of them asked,
-//! and takes out for them. The files are read and written one job at a time apart
-//! from the driver, so a disk that hangs holds up neither the session nor more
-//! than one thread for it. The ack comes once the job is done, and later commands
-//! do not wait for it.
+//! and takes out for them. The list has the rules that count now, so to ask for it
+//! changes none, whatever the files say by then.
+//!
+//! The files are read and written one job at a time apart from the driver, so a disk
+//! that hangs holds up neither the session nor more than one thread for it. The ack
+//! comes once the job is done, and later commands do not wait for it.
 
 use std::collections::VecDeque;
 use std::future::pending;
@@ -19,7 +21,7 @@ use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 use super::acks::{Acks, key_reused};
 use super::log::EventLog;
 use super::{internal, unknown};
-use crate::services::rules::{Listed, SavedRules, remove_own};
+use crate::services::rules::{SavedRules, read_again, remove_own, told, unreadable};
 
 type Reply = oneshot::Sender<Result<CommandAck, ApiError>>;
 
@@ -32,7 +34,8 @@ pub(super) struct Rules {
     all: watch::Receiver<()>,
     /// Whether a client wants to know. Nobody is told before.
     asked: bool,
-    listed: Option<Listed>,
+    /// Why a file could not be read the last time.
+    error: Option<String>,
     /// Oldest first. The first is the one that runs.
     jobs: VecDeque<Job>,
     running: Option<JoinHandle<Done>>,
@@ -56,15 +59,17 @@ struct Sent {
 /// What a disk has to be asked for.
 #[derive(Clone)]
 pub(super) enum Work {
-    /// Nothing but what every job ends with, see [`Listed::read`].
+    /// Nothing but what every job ends with, see [`unreadable`].
     List,
     Remove(Box<PermissionRule>),
+    /// See [`SavedRules::enter`]. No command asks for it.
+    ReadAgain,
 }
 
-/// How a job went, and what the files say after it.
+/// How a job went, and why a file cannot be read after it.
 pub(super) struct Done {
     outcome: Result<(), ApiError>,
-    listed: Listed,
+    error: Option<String>,
 }
 
 pub(super) enum Heard {
@@ -94,6 +99,10 @@ impl Work {
         match self {
             Self::List => Ok(()),
             Self::Remove(rule) => saved.remove(session, &rule),
+            Self::ReadAgain => {
+                read_again(session);
+                Ok(())
+            }
         }
     }
 }
@@ -108,12 +117,12 @@ impl Rules {
             session,
             saved,
             asked: false,
-            listed: None,
+            error: None,
             jobs: VecDeque::new(),
             running: None,
         };
         if is_late {
-            rules.push(Work::List, None);
+            rules.push(Work::ReadAgain, None);
         }
         rules
     }
@@ -186,21 +195,20 @@ impl Rules {
     pub(super) fn hear(&mut self, heard: Heard, log: &mut EventLog, acks: &mut Acks) {
         match heard {
             Heard::Own => {
-                self.tell(None, log);
-                // An answer that saved a rule changed the list of the others too.
+                self.tell_change(log);
+                // A rule that an answer saved is in the list of the other tabs too.
                 self.saved.tell();
             }
-            Heard::All => self.list_again(),
+            Heard::All => self.tell_change(log),
             Heard::Done(done) => self.finish(done, log, acks),
         }
     }
 
-    /// One that waits its turn reads what changed until then.
-    fn list_again(&mut self) {
-        let started = usize::from(self.running.is_some());
-        let mut waiting = self.jobs.iter().skip(started);
-        if self.asked && !waiting.any(|job| matches!(job.work, Work::List)) {
-            self.push(Work::List, None);
+    /// What a removal changes is told as it is done, with who asked for it.
+    fn tell_change(&self, log: &mut EventLog) {
+        let first = self.jobs.front().map(|job| &job.work);
+        if !matches!(first, Some(Work::Remove(_))) {
+            self.tell(None, log);
         }
     }
 
@@ -220,7 +228,7 @@ impl Rules {
         let (saved, session) = (Arc::clone(&self.saved), Arc::clone(&self.session));
         self.running = Some(spawn_blocking(move || Done {
             outcome: work.run(&saved, &session),
-            listed: Listed::read(&session),
+            error: unreadable(&session),
         }));
     }
 
@@ -229,8 +237,8 @@ impl Rules {
         self.running = None;
         let sent = self.jobs.pop_front().and_then(|job| job.sent);
         let outcome = match done {
-            Ok(Done { outcome, listed }) => {
-                self.listed = self.asked.then_some(listed);
+            Ok(Done { outcome, error }) => {
+                self.error = error;
                 outcome
             }
             Err(e) => Err(internal(&e)),
@@ -248,13 +256,12 @@ impl Rules {
         self.run_next();
     }
 
-    /// Says nothing while the list is as it was told, or before the files were
-    /// read for it.
+    /// Says nothing while the list is as it was told, or before somebody asked.
     fn tell(&self, by: Option<&SubscriptionId>, log: &mut EventLog) {
-        let Some(listed) = &self.listed else {
+        if !self.asked {
             return;
-        };
-        let rules = listed.told(&self.session);
+        }
+        let rules = told(&self.session, self.error.clone());
         if log.view.permission_rules.as_ref() != Some(&rules) {
             log.publish(None, by.cloned(), SessionEvent::PermissionRules(rules));
         }
@@ -308,6 +315,7 @@ mod tests {
     const LATER: &str = "later";
     const ALLOWED: &str = "the rule went, and its work still ran unasked";
     const TOO_EARLY: &str = "nobody asked for the rules";
+    const CHANGED: &str = "to list the rules changed what counts";
 
     /// The scripted stack under the real permissions files, as every process loads
     /// them.
@@ -530,16 +538,19 @@ mod tests {
     #[tokio::test]
     async fn an_always_answer_is_gone_from_its_session_too() {
         let rig = Rig::new(true);
-        let (mut first, mut second) = (rig.open().await, rig.open().await);
-        rig.rules(&mut second).await;
+        let mut first = rig.open().await;
         let always = PermissionAnswer::AllowAlwaysGlobal;
         assert_eq!(rig.calls(&mut first, always).await, None);
         let unasked = rig.calls(&mut first, PermissionAnswer::Deny).await;
         assert_eq!(unasked, Some(ToolStatus::Done));
 
-        // The other session hears of what its file has now.
+        // It is the user's by now, so the session lists both, and another one that opens
+        // reads the one in the file.
         let allow = rule(RuleLayer::Global, TARGET, RuleEffect::Allow);
-        lists(&mut second, from_ref(&allow)).await;
+        let copy = rule(RuleLayer::Session, TARGET, RuleEffect::Allow);
+        assert_eq!(rig.rules(&mut first).await.rules, [copy, allow.clone()]);
+        let mut second = rig.open().await;
+        assert_eq!(rig.rules(&mut second).await.rules, [allow.clone()]);
         rig.send(&second, remove(&allow)).await.unwrap();
 
         let asked = rig.calls(&mut first, PermissionAnswer::Deny).await;
@@ -762,19 +773,28 @@ mod tests {
         });
     }
 
-    /// Another process took the rule out. A client that no longer finds it in the
-    /// list could not remove it, so it must not go on here unseen.
+    /// Somebody else wrote to the file since the session opened. Until it opens again
+    /// it goes by the rules it opened with, and lists just those.
+    #[test_case(true ; "and_took_the_rule_out")]
+    #[test_case(false ; "and_put_it_in")]
     #[tokio::test]
-    async fn what_is_listed_is_what_holds() {
+    async fn what_is_listed_is_what_holds(holds: bool) {
         let rig = Rig::new(true);
-        rig.write(&RuleLayer::Global, &saved("allow"));
+        let (with, without) = (saved("allow"), String::new());
+        let (opened_with, later) = match holds {
+            true => (with, without),
+            false => (without, with),
+        };
+        rig.write(&RuleLayer::Global, &opened_with);
         let mut watch = rig.open().await;
-        rig.write(&RuleLayer::Global, "");
+        rig.write(&RuleLayer::Global, &later);
 
-        assert!(rig.rules(&mut watch).await.rules.is_empty());
+        let allow = rule(RuleLayer::Global, TARGET, RuleEffect::Allow);
+        let listed = rig.rules(&mut watch).await.rules;
+        assert_eq!(listed.contains(&allow), holds, "{CHANGED}");
 
-        let asked = rig.calls(&mut watch, PermissionAnswer::Deny).await;
-        assert_eq!(asked, None, "{ALLOWED}");
+        let unasked = rig.calls(&mut watch, PermissionAnswer::Deny).await;
+        assert_eq!(unasked.is_some(), holds, "{CHANGED}");
     }
 
     /// It read its files, then a rule went, and only then the host knew of it.

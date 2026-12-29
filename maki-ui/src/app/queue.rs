@@ -11,8 +11,8 @@ use maki_agent::{
 };
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    Cursor, DoneReason, Image, PromptInput, QueueItem as HostItem, QueueItemId, QueuedWork,
-    RunCause, RunId, RunOutcome, RunRecord, SessionId, ToolCallId,
+    Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem, QueueItemId,
+    QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, ToolCallId,
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
@@ -516,6 +516,20 @@ impl MessageQueue {
         };
         shared.close();
         shared.left()
+    }
+
+    /// See [`TabQueue::read_permission_rules`].
+    pub(super) fn read_permission_rules(&self) {
+        if let Some(shared) = &self.shared {
+            shared.read_permission_rules();
+        }
+    }
+
+    /// See [`TabQueue::remove_permission_rule`].
+    pub(super) fn remove_permission_rule(&self, rule: PermissionRule) {
+        if let Some(shared) = &self.shared {
+            shared.remove_permission_rule(rule);
+        }
     }
 
     pub(super) fn forget_task(&self, call: ToolCallId, part: Option<String>) {

@@ -386,8 +386,9 @@ pub struct PermissionManager {
     /// Told when the session's own rules changed, or an answer of its user
     /// reached a permissions file.
     changed: watch::Sender<()>,
-    /// What the permissions files say, one for all forks, so a rule that left its
-    /// file is gone from each.
+    /// What the permissions files said as the session opened, one for all forks. From
+    /// then on it changes by the rules this process saves and removes, and by no edit
+    /// of somebody else, see [`Self::reload_saved_rules`].
     config: Arc<ArcSwap<PermissionsConfig>>,
     builtin_rules: Vec<PermissionRule>,
     yolo: AtomicBool,
@@ -769,9 +770,27 @@ impl PermissionManager {
         self.config.load().rule_views()
     }
 
-    /// Enforces {file} as it is now, for every fork. One that cannot be read says
-    /// why and counts as it did, or a typo would take its denies away. Blocks on
-    /// the disk.
+    /// Whether both go by the same copy of the files, as forks do.
+    pub fn shares_saved_rules(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.config, &other.config)
+    }
+
+    /// Goes by {gone} no more, for every fork, as it just left its file.
+    pub fn drop_saved_rule(&self, gone: &ConfigRuleView) {
+        self.config
+            .rcu(|config| Arc::new(config.without_saved(gone)));
+    }
+
+    /// Whether {file} can be read now. What it says counts no more than before.
+    /// Blocks on the disk.
+    pub fn check_saved_rules(&self, file: RuleOrigin) -> Result<(), String> {
+        let config = self.config.load_full();
+        config.reread(file, &self.project_config).map(drop)
+    }
+
+    /// Enforces {file} as it is now, for every fork, whoever wrote it. So this is
+    /// only for a session that just opened. One that cannot be read says why and
+    /// counts as it did, or a typo would take its denies away. Blocks on the disk.
     pub fn reload_saved_rules(&self, file: RuleOrigin) -> Result<(), String> {
         let mut read = Ok(());
         // It reads again if another reload came in between, so no older read
@@ -879,6 +898,25 @@ impl PermissionManager {
                     target,
                 })
             }
+        }
+    }
+
+    /// The file has the rules of an always-answer from here on, and so do all forks.
+    /// Or a list would show them as the session's alone, and to remove them there
+    /// would leave them in the file.
+    fn keep_saved(&self, saved: &PendingRules) {
+        let file = match saved.target {
+            PermissionTarget::Global => RuleOrigin::Global,
+            PermissionTarget::Project(_) => RuleOrigin::Project,
+        };
+        for scope in &saved.scopes {
+            let rule = PermissionRule {
+                tool: saved.tool.clone(),
+                scope: Some(scope.clone()),
+                effect: saved.effect,
+            };
+            self.config
+                .rcu(|config| Arc::new(config.with_saved(rule.clone(), file)));
         }
     }
 
@@ -1057,9 +1095,12 @@ impl PermissionManager {
         let saved = self.apply_decision(&t2, &s2, &answer);
         drop(guard);
         if let Some(saved) = saved {
-            if let Err(e) = saved.write().await {
-                let text = format!("{RULE_NOT_SAVED}: {e}");
-                let _ = event_tx.send(AgentEvent::Notice { text });
+            match saved.write().await {
+                Ok(saved) => self.keep_saved(&saved),
+                Err(e) => {
+                    let text = format!("{RULE_NOT_SAVED}: {e}");
+                    let _ = event_tx.send(AgentEvent::Notice { text });
+                }
             }
             self.changed.send_replace(());
         }
@@ -1087,9 +1128,9 @@ struct PendingRules {
 
 impl PendingRules {
     /// Ends at the first scope the file does not take, as it takes no other either.
-    async fn write(self) -> Result<(), String> {
+    async fn write(self) -> Result<Self, String> {
         blocking(move || {
-            self.scopes.iter().try_for_each(|scope| {
+            let written = self.scopes.iter().try_for_each(|scope| {
                 append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
                     .inspect_err(|e| {
                         warn!(
@@ -1101,7 +1142,8 @@ impl PendingRules {
                             "failed to persist permission rule"
                         );
                     })
-            })
+            });
+            written.map(|()| self)
         })
         .await
     }
@@ -2311,6 +2353,38 @@ mod tests {
         for (_, _, rule) in BACK_TO_BACK_ASKS {
             assert!(saved.contains(rule), "{rule} is missing from {saved}");
         }
+    }
+
+    /// Somebody wrote to the file since the session opened. The answer is the user's,
+    /// and that is not.
+    #[tokio::test]
+    async fn an_always_answer_brings_in_nothing_but_its_own_rule() {
+        const BY_HAND: &str = "[bash]\nallow = [\"curl *\"]\n";
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let file = project.path().join(PROJECT_PERMISSIONS);
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, BY_HAND).unwrap();
+        let (event_tx, _events) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answer = TaggedAnswer::new(TAGGED_REQUEST_ID, PermissionAnswer::AllowAlwaysProject);
+        answer_tx.send(answer.encode()).unwrap();
+
+        let (_, command, rule) = BACK_TO_BACK_ASKS[0];
+        let event_tx = EventSender::new(event_tx, 0);
+        let answers = AsyncMutex::new(answer_rx);
+        ask_bash(&mgr, command, TAGGED_REQUEST_ID, &event_tx, &answers)
+            .await
+            .unwrap();
+
+        let saved = mgr.saved_rules();
+        let [view] = saved.as_slice() else {
+            panic!("the file has another rule, which nobody allowed here: {saved:?}");
+        };
+        assert_eq!(view.rule, allow_rule(rule));
+        assert_eq!(view.origin, RuleOrigin::Project);
+        let check = mgr.check(&ToolKey::native(BASH_TOOL), "curl -s example.com", None);
+        assert_eq!(outcome(check), PROMPTS);
     }
 
     /// The answer still counts here, and the user hears that it will not last.

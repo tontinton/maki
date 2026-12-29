@@ -20,9 +20,9 @@ use maki_lua::agent_autocmd::host_event_for;
 use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
-    PlanFile, PromptInput, QueueItemId, ResumePoint, RunCause, RunId, RunRecord, Seq, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, SteerKind as Joined, SubscribeRequest,
-    Subscriber, Subscription, SubscriptionId,
+    PermissionRule as ToldRule, PlanFile, PromptInput, QueueItemId, ResumePoint, RuleEffect,
+    RuleLayer, RunCause, RunId, RunRecord, Seq, Sequenced, SessionEvent, SessionId, SessionView,
+    SteerKind as Joined, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::persist::rules_to_stored;
@@ -55,7 +55,7 @@ use crate::OpenSession;
 use crate::agent::shared_queue::mint_key;
 use crate::agent::{DRAFT_GAP, HostUpdate, tui_subscriber};
 use crate::app::{App, Mode, Msg, QueuedMessage, SubmitOutcome};
-use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
+use crate::components::permissions_picker::PermissionsPickerAction;
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::{Action, DisplayRole, key, test_model};
 use crate::event_loop::{SessionStatus, SessionTab};
@@ -689,7 +689,7 @@ impl World {
                 self.wanted.title = Some(title.clone());
                 self.tab.app.set_title(title);
             }
-            Allow(nth) => self.toggle_rule(nth),
+            Allow(nth) => self.toggle_rule(nth).await,
             Behind => hosts_fall_behind(),
             Censors => self.censor.arm(),
             Ponders if self.phone.is_cutting() => {}
@@ -858,8 +858,9 @@ impl World {
         self.wanted.mode = Some(StoredMode::Build);
     }
 
-    /// The user allows a tool for the session, or takes that back in the picker.
-    fn toggle_rule(&mut self, nth: u8) {
+    /// The user allows a tool for the session, or takes that back in the picker and sees
+    /// it go.
+    async fn toggle_rule(&mut self, nth: u8) {
         let rule = PermissionRule {
             tool: ToolKey::native(&format!("{RULE}{nth}")),
             scope: None,
@@ -867,8 +868,19 @@ impl World {
         };
         let app = &mut self.tab.app;
         if app.permissions.session_rules_snapshot().contains(&rule) {
-            let entry = PermissionEntry::new(rule, RuleLayer::Session);
-            app.handle_permissions_action(PermissionsPickerAction::Delete(entry));
+            let told = ToldRule {
+                layer: RuleLayer::Session,
+                tool: rule.tool.to_string(),
+                scope: None,
+                effect: RuleEffect::Allow,
+            };
+            app.handle_permissions_action(PermissionsPickerAction::Delete(told));
+            for _ in 0..MAX_ROUNDS {
+                if !app.permissions.session_rules_snapshot().contains(&rule) {
+                    break;
+                }
+                yield_now().await;
+            }
         } else {
             app.permissions.add_session_rule(rule);
             // The answer to an ask reaches the host as a command.

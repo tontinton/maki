@@ -15,8 +15,8 @@ use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
-    DropReason, Image, PermissionAnswer, PlanFile, PromptInput, QueueItemId, RunCause, RunId,
-    RunRecord, SessionConfig, SessionId, SubscriptionId, ToolCallId,
+    DropReason, Image, PermissionAnswer, PermissionRule, PlanFile, PromptInput, QueueItemId,
+    RunCause, RunId, RunRecord, SessionConfig, SessionId, SubscriptionId, ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::{Leaving, Waiting};
@@ -136,6 +136,8 @@ pub(crate) enum Asked {
     Change(CommandKey),
     /// An MCP server switched on or off, which the tab only reads back.
     McpToggle,
+    /// The permission rules, or one of them to go. The tab only reads them back too.
+    Rules,
     /// A rewind, which the tab applies only once the host cut, by its command's
     /// key.
     Rewind(CommandKey),
@@ -905,6 +907,19 @@ impl TabQueue {
     pub(crate) fn toggle_mcp(&self, server: String, enabled: bool) {
         let command = Command::McpToggle { server, enabled };
         self.ask(mint_key(), command, Asked::McpToggle);
+    }
+
+    /// Has the host tell the permission rules it goes by, and again whenever they
+    /// change.
+    pub(crate) fn read_permission_rules(&self) {
+        self.ask(mint_key(), Command::ReadPermissionRules, Asked::Rules);
+    }
+
+    /// Has the host remove `rule`, which it told in every field like this.
+    pub(crate) fn remove_permission_rule(&self, rule: PermissionRule) {
+        let rule = Box::new(rule);
+        let command = Command::RemovePermissionRule { rule };
+        self.ask(mint_key(), command, Asked::Rules);
     }
 
     /// Cuts the session back to `to` on the host. It answers with

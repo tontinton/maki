@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 pub(crate) const RULE_GONE: &str = "no such rule";
+const FILES: [RuleOrigin; 2] = [RuleOrigin::Global, RuleOrigin::Project];
 
 /// The sessions of a process, for which a rule that left its file has to be gone
 /// at once.
@@ -27,23 +28,19 @@ pub(crate) struct SavedRules {
     changed: watch::Sender<()>,
 }
 
-/// What the files said when they were last read.
-#[derive(Clone)]
-pub(crate) struct Listed {
-    rules: Vec<PermissionRule>,
-    error: Option<String>,
-}
-
 impl SavedRules {
     /// From here on `session` hears of removals. `true` when one came before,
     /// which `session` may have read its rules ahead of, so it has to read them
-    /// again.
+    /// again. Never for one that shares them with a session in here, which heard, or
+    /// whatever somebody wrote to a file would count with the next tab.
     pub(crate) fn enter(&self, session: &Arc<PermissionManager>) -> bool {
         let mut sessions = lock(&self.sessions);
         sessions.retain(|session| session.strong_count() > 0);
+        let mut known = sessions.iter().filter_map(Weak::upgrade);
+        let is_known = known.any(|known| known.shares_saved_rules(session));
         sessions.push(Arc::downgrade(session));
         drop(sessions);
-        self.removed.load(Ordering::SeqCst)
+        !is_known && self.removed.load(Ordering::SeqCst)
     }
 
     /// Hears of each [`Self::tell`].
@@ -59,76 +56,76 @@ impl SavedRules {
     /// Takes the rule that equals `asked` in every field out of its file, for
     /// every session that goes by it. The copy goes too that an "always" answer
     /// left in one. It looks like a rule the session has on its own, so such a one
-    /// goes with it. No lock is held over a read, and a session reads only the file
-    /// that changed, so a project on a dead disk holds up nobody else.
+    /// goes with it.
+    ///
+    /// Nothing else changes for any of them, whatever the file says by now. So no
+    /// session reads its file again, and a project on a dead disk holds up nobody
+    /// else.
     pub(crate) fn remove(
         &self,
         session: &PermissionManager,
         asked: &PermissionRule,
     ) -> Result<(), ApiError> {
-        reload(session).map_err(|e| invalid(&e))?;
-        let ConfigRuleView { rule, origin } = session
+        let view = session
             .saved_rules()
             .into_iter()
             .find(|view| saved_rule(view) == *asked)
             .ok_or_else(gone)?;
+        let ConfigRuleView { rule, origin } = &view;
         let project = session.project_config();
-        if origin == RuleOrigin::Project && !project.still_covers(GatedFile::Permissions) {
+        if *origin == RuleOrigin::Project && !project.still_covers(GatedFile::Permissions) {
             return Err(invalid(UNTRUSTED_PROJECT_WRITE));
         }
+        let readable = session.check_saved_rules(*origin);
+        readable.map_err(|e| invalid(&e))?;
         let target = match origin {
             RuleOrigin::Global => PermissionTarget::Global,
             RuleOrigin::Project => PermissionTarget::Project(project.clone()),
         };
-        let removed =
-            remove_permission_rule(&rule.tool, rule.scope.as_deref(), rule.effect, &target);
-        if !removed.map_err(|message| ApiError::Internal { message })? {
-            return Err(gone());
-        }
+        // One that somebody took out of the file before still counts here until now.
+        remove_permission_rule(&rule.tool, rule.scope.as_deref(), rule.effect, &target)
+            .map_err(|message| ApiError::Internal { message })?;
         self.removed.store(true, Ordering::SeqCst);
         let sessions = lock(&self.sessions).clone();
         let goes_by_it = |other: &Arc<PermissionManager>| {
-            origin == RuleOrigin::Global || shares_project_file(session, other)
+            *origin == RuleOrigin::Global || shares_project_file(session, other)
         };
         for other in sessions.iter().filter_map(Weak::upgrade).filter(goes_by_it) {
-            if let Err(error) = other.reload_saved_rules(origin) {
-                warn!(%error, "a permissions file still counts as it was");
-            }
-            other.remove_session_rule(&rule);
+            other.drop_saved_rule(&view);
+            other.remove_session_rule(rule);
         }
         self.tell();
         Ok(())
     }
 }
 
-impl Listed {
-    /// `session` goes by what is read here from then on, so no rule holds that a
-    /// client does not find in the list. Sorted by tool, since the files are read
-    /// into maps, whose order would make each read look like a change.
-    pub(crate) fn read(session: &PermissionManager) -> Self {
-        match reload(session) {
-            Ok(()) => {
-                let views = session.saved_rules();
-                let mut rules: Vec<_> = views.iter().map(saved_rule).collect();
-                rules.sort_by(|a, b| a.tool.cmp(&b.tool));
-                rules.dedup();
-                Self { rules, error: None }
-            }
-            Err(error) => Self {
-                rules: Vec::new(),
-                error: Some(error),
-            },
-        }
+/// The rules `session` goes by now, its own first. `error` is why a file cannot be
+/// read. The saved ones are sorted by tool, since they are kept in maps, whose order
+/// would make each list look like a change.
+pub(crate) fn told(session: &PermissionManager, error: Option<String>) -> PermissionRules {
+    let own = session.session_rules_snapshot();
+    let own = own.iter().map(|rule| listed(rule, RuleLayer::Session));
+    let mut saved: Vec<_> = session.saved_rules().iter().map(saved_rule).collect();
+    saved.sort_by(|a, b| a.tool.cmp(&b.tool));
+    saved.dedup();
+    PermissionRules {
+        rules: own.chain(saved).collect(),
+        project_read_only: !session.project_is_trusted(),
+        error,
     }
+}
 
-    /// With the rules `session` has of its own by now, which come first.
-    pub(crate) fn told(&self, session: &PermissionManager) -> PermissionRules {
-        let own = session.session_rules_snapshot();
-        let own = own.iter().map(|rule| listed(rule, RuleLayer::Session));
-        PermissionRules {
-            rules: own.chain(self.rules.iter().cloned()).collect(),
-            project_read_only: !session.project_is_trusted(),
-            error: self.error.clone(),
+/// Why a file cannot be read, if one cannot. Its rules count as they did.
+pub(crate) fn unreadable(session: &PermissionManager) -> Option<String> {
+    let mut files = FILES.iter();
+    files.find_map(|file| session.check_saved_rules(*file).err())
+}
+
+/// For a session that read its files as a rule was on its way out of them.
+pub(crate) fn read_again(session: &PermissionManager) {
+    for file in FILES {
+        if let Err(error) = session.reload_saved_rules(file) {
+            warn!(%error, "a permissions file still counts as it was");
         }
     }
 }
@@ -144,13 +141,6 @@ pub(crate) fn remove_own(
         .filter(|rule| session.remove_exact_session_rule(rule))
         .map(|_| ())
         .ok_or_else(gone)
-}
-
-/// Both files, also when the first cannot be read.
-fn reload(session: &PermissionManager) -> Result<(), String> {
-    let read =
-        [RuleOrigin::Global, RuleOrigin::Project].map(|file| session.reload_saved_rules(file));
-    read.into_iter().collect()
 }
 
 fn shares_project_file(session: &PermissionManager, other: &PermissionManager) -> bool {
@@ -213,12 +203,16 @@ mod tests {
     const TOOL: &str = "bash";
     const SCOPE: &str = "git *";
     const COMMAND: &str = "git log";
+    /// What somebody else writes to a file while the session is open.
+    const BY_HAND: &str = "curl *";
     const NOT_TOML: &str = "[bash\n";
     const SERVER: &str = "github.*";
     const SERVER_TOOL: &str = "github.search";
     const DENIES_SERVER: &str = "[mcp.github]\ndefault = \"deny\"\n";
+    const DENIES_TOOL: &str = "[mcp.github]\ndeny = [\"search\"]\n";
     const STILL_THERE: &str = "the rule holds on";
     const WENT_ALONG: &str = "a rule nobody asked to remove went along";
+    const CAME_IN: &str = "a rule nobody allowed in maki counts";
 
     fn saved() -> String {
         format!("[{TOOL}]\nallow = [\"{SCOPE}\"]\n")
@@ -249,9 +243,13 @@ mod tests {
     }
 
     fn allow() -> AgentRule {
+        allow_scope(SCOPE)
+    }
+
+    fn allow_scope(scope: &str) -> AgentRule {
         AgentRule {
             tool: ToolKey::native(TOOL),
-            scope: Some(SCOPE.into()),
+            scope: Some(scope.into()),
             effect: Effect::Allow,
         }
     }
@@ -285,6 +283,87 @@ mod tests {
             "{STILL_THERE}"
         );
         assert!(is_allowed(&untrusted) && is_allowed(&other), "{WENT_ALONG}");
+    }
+
+    /// Neither the list nor a removal reads what somebody wrote to a file since the
+    /// session opened, nor does a tab that opens after one.
+    #[test]
+    fn nothing_written_by_hand_comes_in() {
+        let _home = isolated_home();
+        let cwd = TempDir::new().unwrap();
+        write_global(&saved());
+        write_project(&cwd, &format!("[{TOOL}]\ndeny = [\"rm *\"]\n"));
+        let rules = SavedRules::default();
+        let session = opened(&rules, trusted(cwd.path()));
+        let before = told(&session, None);
+        let widened = format!("[{TOOL}]\nallow = [\"{SCOPE}\", \"{BY_HAND}\"]\n");
+        write_global(&widened);
+        write_project(&cwd, &widened);
+
+        assert_eq!(unreadable(&session), None);
+        assert_eq!(told(&session, None), before, "{CAME_IN}");
+        let global = listed(&allow(), RuleLayer::Global);
+        rules.remove(&session, &global).unwrap();
+        let next_tab = Arc::new(session.fork());
+        assert!(!rules.enter(&next_tab), "{CAME_IN}");
+
+        let mut left = before.rules;
+        left.retain(|rule| *rule != global);
+        for session in [&session, &next_tab] {
+            assert_eq!(told(session, None).rules, left, "{CAME_IN}");
+            let by_hand = listed(&allow_scope(BY_HAND), RuleLayer::Global);
+            assert_eq!(rules.remove(session, &by_hand), Err(gone()));
+        }
+        let file = fs::read_to_string(paths::config_dir().unwrap().join(FILE)).unwrap();
+        assert!(file.contains(BY_HAND) && !file.contains(SCOPE), "{file}");
+    }
+
+    /// Another process took it out, and here it counts until the user removes it.
+    #[test]
+    fn a_rule_that_left_its_file_before_can_still_be_removed() {
+        let _home = isolated_home();
+        let cwd = TempDir::new().unwrap();
+        write_global(&saved());
+        let rules = SavedRules::default();
+        let session = opened(&rules, trusted(cwd.path()));
+        write_global("");
+        let global = listed(&allow(), RuleLayer::Global);
+        assert!(told(&session, None).rules.contains(&global));
+
+        rules.remove(&session, &global).unwrap();
+
+        assert!(!is_allowed(&session), "{STILL_THERE}");
+    }
+
+    /// The copy an answer leaves in the session covers every scope by a `*`, and the
+    /// rule in the file has none.
+    #[test]
+    fn the_copy_of_an_answer_about_a_server_goes_too() {
+        let _home = isolated_home();
+        let cwd = TempDir::new().unwrap();
+        write_global(DENIES_TOOL);
+        let rules = SavedRules::default();
+        let session = opened(&rules, trusted(cwd.path()));
+        let other = opened(&rules, trusted(cwd.path()));
+        let deny = AgentRule {
+            tool: ToolKey::parse(SERVER_TOOL).unwrap(),
+            scope: None,
+            effect: Effect::Deny,
+        };
+        for session in [&session, &other] {
+            session.add_session_rule(AgentRule {
+                scope: Some("*".into()),
+                ..deny.clone()
+            });
+        }
+
+        rules
+            .remove(&session, &listed(&deny, RuleLayer::Global))
+            .unwrap();
+
+        for session in [&session, &other] {
+            assert!(told(session, None).rules.is_empty(), "{STILL_THERE}");
+        }
     }
 
     /// The other file has the same rule, so it still holds.
@@ -340,7 +419,7 @@ mod tests {
         let _home = isolated_home();
         let (dead, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         write_global(&saved());
-        write_project(&dead, "");
+        write_project(&dead, &format!("[{TOOL}]\nallow = [\"{BY_HAND}\"]\n"));
         let rules = Arc::new(SavedRules::default());
         let stuck = opened(&rules, trusted(dead.path()));
         let session = opened(&rules, trusted(elsewhere.path()));
@@ -348,7 +427,7 @@ mod tests {
         fs::remove_file(&file).unwrap();
         // Its reader waits until the writer closes.
         assert!(Command::new(MKFIFO).arg(&file).status().unwrap().success());
-        let asked = listed(&allow(), RuleLayer::Project);
+        let asked = listed(&allow_scope(BY_HAND), RuleLayer::Project);
         let (theirs, held) = (Arc::clone(&rules), Arc::clone(&stuck));
         let hanging = thread::spawn(move || theirs.remove(&held, &asked));
         let disk = fs::OpenOptions::new().write(true).open(&file).unwrap();
@@ -366,10 +445,9 @@ mod tests {
             "{STILL_THERE}"
         );
         assert!(!hanging.is_finished());
-        // The session changed meanwhile, so it looks at the file once more.
         fs::remove_file(&file).unwrap();
         drop(disk);
-        assert!(hanging.join().unwrap().is_err());
+        assert_eq!(hanging.join().unwrap(), Ok(()));
     }
 
     /// Its project broke the file since, which must not take its denies away.

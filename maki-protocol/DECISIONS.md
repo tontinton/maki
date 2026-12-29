@@ -391,7 +391,7 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   order the commands came. A resend that comes before the ack gets the same one, and moves
   nothing again.
 - **`ReadPermissionRules` and the removal of a saved rule** are acked late too, once the files were
-  read or written, since a disk may never answer. No other command waits for them, so a prompt
+  looked at or written, since a disk may never answer. No other command waits for them, so a prompt
   sent right behind a removal can still run under the rule. Only the ack says that it is gone.
 - **The ack of a cancel** says that the stop is on its way, for a run, a call and a command line
   alike. Their end follows once the work is really over.
@@ -1833,22 +1833,26 @@ session is the wrong machine.
   that says nothing for 30 s is `failed`, or every later read would join a dead one.
 - **Rules** are `None` in the view until somebody asked, which an empty list is not. The host reads
   no permissions file for a session nobody asks about, unless a rule is removed. Once somebody
-  did, it says the list again when it changes: by an answer or a removal in any session of the
-  process. It does not watch the files, so a client asks again to hear what an editor or another
-  process wrote. The session goes by each list it reads, or a rule that somebody took out of the
-  file could hold on without a client that sees it.
-- **A saved rule that is removed** is gone from every session of the process at once. The host reads
-  the file it was in again for each session that goes by that file, so whatever else changed there
-  counts from then on too. No session reads the file of another project, whose disk may be gone. A
-  file that cannot be read counts as it did before, or a typo would take its denies away. A link to
-  nowhere is such a file, a missing one is empty.
+  did, it says the list again when it changes, by an answer or a removal.
+- **The list is what counts.** A session reads its files as it opens, and goes by that until it
+  opens again. From then on its saved rules change in two ways: a rule its user saves with an
+  "always" answer comes in, and one a client removes goes. What an editor, another process or
+  another session writes to a file does not count and is not listed, or an allow that nobody gave in
+  maki would count without a word. So to ask for the list changes no rule. The host only looks
+  whether it can still read the files, and says so in `error` if not. Such a file counts as it did
+  before, or a typo would take its denies away. A link to nowhere is such a file, a missing one is
+  empty.
+- **A saved rule that is removed** is gone from every session of the process at once, and nothing
+  else changes for any of them. It can be removed also if somebody took it out of the file already.
+  A session that opens while a rule goes reads its files once more. The tabs of a TUI share what
+  they read, so a new tab never does.
 - **Copies.** An "always" answer also leaves its rule in the session it was given in. That copy goes
   with the saved rule: for a rule of the user in every session, for one of the project in the
   sessions that trust the same project. The host cannot tell a copy from an equal rule the session
   has on its own, so that one goes too. A stored session that is not open keeps its copy.
 - **An untrusted project's file** is read once, as the session opens, for the denies it may set. The
   list shows those, the client is told `project_read_only`, and the host never looks at the file
-  again. The TUI's own `/permissions` still reads it each time. The same holds for a file that came
+  again. The same holds for a file that came
   into a trusted project after the user answered for it, until a new start asks about it.
 - **Several processes** may change one file. Each takes `permissions.lock` in the state directory
   before it reads the file and keeps it until the new one is in place. It waits two seconds for

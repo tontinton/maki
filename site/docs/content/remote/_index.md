@@ -105,7 +105,7 @@ Maki says so when you try something that does not work on a remote session yet:
 | Missing | Instead |
 |---------|---------|
 | `!` and `!!` commands | Ask the model, or use a shell on the host |
-| `/login`, `/trust`, `/permissions`, `/mcp`, `/packupdate`, `/packdel` | Run Maki on the host |
+| `/login`, `/trust`, `/mcp`, `/packupdate`, `/packdel` | Run Maki on the host |
 | `/cd`, `/reload` | Quit and open the other folder, or run `maki serve stop` on the host |
 | `/rename`, `/memory` | Run Maki on the host |
 | Rename and delete in `/sessions` | Run Maki on the host |

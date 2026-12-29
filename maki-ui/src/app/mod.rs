@@ -77,7 +77,6 @@ use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf, SharedMessages};
-use maki_config::PermissionRule;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_config::{SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
@@ -704,10 +703,6 @@ pub struct App {
     /// loaded session resolves its level the same way.
     pub(crate) session_defaults: SessionDefaults,
     pub(crate) permissions: Arc<PermissionManager>,
-    /// Rules `/permissions` removed from a permissions file. Every tab kept a
-    /// session copy of each, so the event loop has to clear them from all tabs
-    /// before a reload hands the sessions over.
-    pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
     /// How plugins hear of the session from its host. Silent for one the tab has yet to
     /// attach, and for one on another host.
@@ -866,7 +861,6 @@ impl App {
             ui_config,
             session_defaults,
             permissions,
-            saved_rule_removals: Vec::new(),
             lua_event_handle,
             plugins: PluginFeed::default(),
             announced_model_spec: model.spec(),

@@ -166,8 +166,9 @@ pub enum Command {
     /// Asks the providers the session used what is left of the user's quota.
     /// Every client is told, as `SessionEvent::Quota`.
     ReadQuota,
-    /// Reads the rules `/permissions` lists. Every client is told, as
-    /// `SessionEvent::PermissionRules`, and told again when they change.
+    /// Lists the rules the session goes by, for `/permissions`. Every client is told, as
+    /// `SessionEvent::PermissionRules`, and told again when they change. It changes none,
+    /// whatever the files say by now.
     ReadPermissionRules,
     /// Removes the rule that equals `rule` in every field, as the last
     /// `PermissionRules` listed it. A saved one leaves its file, for every

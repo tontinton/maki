@@ -196,7 +196,8 @@ A deny is saved as it is: `d` on `rm -rf build` blocks only `rm -rf build`. To b
 
 `/permissions` lists the session, project, and global rules. Builtin and plugin rules are not listed. Select a rule and press `Ctrl+D` twice to remove it.
 
-- Removing a project or global rule edits its `permissions.toml` and reloads Maki.
+- The list shows the rules that apply now. If you edit a `permissions.toml` by hand, run `/reload` to apply it.
+- Removing a project or global rule edits its `permissions.toml`. The rule is gone at once in every open tab, and running work goes on.
 - In an untrusted folder the project's deny rules are listed read-only.
 
 ## YOLO Mode
