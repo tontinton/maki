@@ -1,6 +1,6 @@
 use super::agent_events::ANSWER_LOST;
 use super::mouse::FLASH_COPIED;
-use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
+use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
@@ -77,6 +77,7 @@ use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, THINKING_USAGE,
     TaskAnswer, TaskSettled, ThinkingSupport, TokenUsage,
 };
+use maki_server::persist::runs_on_enter;
 use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
 use maki_storage::model::read_thinking;
@@ -5324,6 +5325,16 @@ fn held_prompts_keep_their_writers(
     let mut tab = tmp_tab(session);
     tab.hold_queued_prompts();
     tab.session.meta.input_draft_writers
+}
+
+/// The host marks what it restores, and only the input knows what Enter does.
+#[test_case(SHELL_LINE ; "a_shell_line")]
+#[test_case(MCP_PROMPT_TURN ; "a_command")]
+#[test_case(EXIT_WORD ; "exit")]
+#[test_case(" exit\n" ; "exit_between_blanks")]
+#[test_case(PLAIN_LINE ; "a_message")]
+fn the_host_knows_what_enter_runs(text: &str) {
+    assert_eq!(runs_on_enter(text), turn_writers(text).is_some());
 }
 
 const LOST_ID: &str = "toolu_lost";

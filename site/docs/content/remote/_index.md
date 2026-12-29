@@ -66,6 +66,8 @@ Beside the target, the TUI takes `-c`, `-r`, `-m`, `--yolo` and a prompt. Any ot
 
 Quitting leaves the session as it is, and a run goes on. Maki then prints the command that opens the session again, and any prompt that never got there. The draft in the input comes back with the session.
 
+The host saves the draft and the prompts that wait. If it stops or crashes while nobody is attached, those prompts are in the input when you open the session again, below the draft. None of them runs until you press `Enter`. They come back as text, so attach their images again.
+
 When a [background task](/docs/background-tasks/) ends, its result starts a run by itself, as in a local TUI. This also happens after you quit, with no client attached. Each such run costs money, and it can start tasks whose results start more runs. There is no limit on how many. To stop one task, click it and press Esc twice in its tab. `maki serve stop /srv/app` on that machine stops the session and all its tasks.
 
 If a woken run needs a permission while nobody is attached, it waits, and the results of all other tasks wait with it. `deny_after` in [`unattended_asks`](/docs/configuration/#top-level) limits that.
@@ -88,7 +90,7 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 A `!` or `!!` command runs on the host, as the user of the host, in the folder of the session. It gets the env of the host and not that of your terminal here, without the API keys of the providers. Maki asks for no permission, since you typed the command. Every terminal on the session shows it with its output. `Esc Esc` during a run stops it too. If you quit, it goes on, and it ends by itself after 5 minutes. When the session ends, as with `maki serve stop`, the command ends with it.
 
-When the host was stopped or crashed, the TUI starts it again and opens the session by itself. A run that was going is cut off. Prompts that waited are sent again and run once, but a queued `/compact` is not.
+When the host was stopped or crashed, the TUI starts it again and opens the session by itself. A run that was going is cut off. Prompts that waited are sent again and run once, but a queued `/compact` is not. A prompt that waited for another client which does not come back stays in the saved draft.
 
 ### When the link drops
 

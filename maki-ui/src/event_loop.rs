@@ -1142,9 +1142,11 @@ async fn open_stored(
     let_go: impl Future<Output = ()>,
 ) -> Result<OpenSession, String> {
     let_go.await;
-    OpenSession::load_async(id, storage)
+    let mut open = OpenSession::load_async(id, storage)
         .await
-        .map_err(|e| format!("Failed to load session: {e}"))
+        .map_err(|e| format!("Failed to load session: {e}"))?;
+    open.hold_queued_prompts();
+    Ok(open)
 }
 
 /// A session another process owns is refused as busy. The writer is only
@@ -3901,6 +3903,27 @@ mod tests {
         assert_eq!(answer.await.unwrap(), Ok(()), "{NOT_LET_GO}");
         let is_stored = AppSession::read_only(id, &storage).is_ok();
         assert_eq!(is_stored, picked == Picked::Open);
+    }
+
+    const QUEUED: &str = "and now the tests";
+
+    /// Its last host may be gone for days, so nothing runs before somebody presses Enter.
+    #[tokio::test]
+    async fn a_session_of_the_list_holds_what_waited() {
+        let dir = TempDir::new().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = AppSession::new(&test_model().spec(), CWD);
+        session.push_message(Message::user(USER_TEXT.into()));
+        session.meta.queued_messages = vec![QUEUED.into()];
+        let id = session.id;
+        let stored = OpenSession::claimed(session, &storage);
+        stored.claim.persist(&stored.session).unwrap();
+        drop(stored);
+
+        let opened = open_stored(id, storage, ready(())).await;
+        let meta = opened.map(|open| open.session.meta).unwrap();
+        assert!(meta.queued_messages.is_empty());
+        assert_eq!(meta.input_draft.unwrap().trim_end(), QUEUED);
     }
 
     const OPEN_ERROR: &str = "no such session";

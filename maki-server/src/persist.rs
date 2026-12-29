@@ -27,6 +27,7 @@
 //! tabs too. As a session ends it stores what the loop added while it stopped,
 //! and the host waits for the disk before it lets go of the session.
 
+mod held;
 mod recorder;
 
 use std::collections::{HashMap, HashSet};
@@ -51,6 +52,7 @@ use tracing::warn;
 
 use crate::clock::until;
 
+pub use held::{hold_queued_prompts, runs_on_enter};
 #[cfg(any(test, feature = "testing"))]
 pub use recorder::GAP;
 pub(crate) use recorder::WeakRecorder;

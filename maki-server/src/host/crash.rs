@@ -14,7 +14,7 @@
 //!   adds up to its bill.
 //! - Every output, subagent transcript and title is what the host told.
 //! - The title, the folder and the plan file a client set are ones the session had
-//!   at one time, no older than the last flush, and in a tab so is its draft. In a
+//!   at one time, no older than the last flush, and so is the draft. In a
 //!   headless session that was only opened, a plan file that plan mode names is a
 //!   setting like the mode, and is stored with the next run.
 //! - None of that is missing that was flushed, unless a compaction or a rewind
@@ -30,7 +30,8 @@
 //!   calls in them is reached like that of any other.
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
 //!   a rewind cut, and one to nothing cuts them all, also those of a summary.
-//! - A tab's prompt is in the transcript or in the queue, once.
+//! - A prompt is in the transcript or in the queue, once. What waits as a headless
+//!   session ends is in its draft at the next open, and does not run.
 //! - No prompt leaves the queue but by its message, the end of its run or a drop, see
 //!   [`queue_fault`].
 //! - Who opens it is told each call of the transcript with the output the file has,
@@ -103,7 +104,7 @@ use super::{
     HostParams, Launch, LocalHost, Request, SessionFactory, SetupRequest, mint, request,
     session_ref,
 };
-use crate::persist::{GAP, Keep, Recorder, Taken};
+use crate::persist::{GAP, Keep, Recorder, Taken, hold_queued_prompts};
 use crate::testing::sessions::{
     self, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call, check_receipts,
     copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick, queue_fault, settles,
@@ -359,8 +360,8 @@ impl Settings {
         }
     }
 
-    /// These as `view` changed them, as far as a session of `keep` stores that.
-    fn told(self, keep: Keep, view: &SessionView, takes_plan: bool) -> Self {
+    /// These as `view` changed them. The file keeps apart what the host put into one box.
+    fn told(self, view: &SessionView, takes_plan: bool, boxed: Option<&(String, Self)>) -> Self {
         let title = view.title.clone().filter(|title| is_set_title(title));
         let cwd = view.cwd.as_ref();
         let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
@@ -374,8 +375,12 @@ impl Settings {
             settings.plan = plan.map(|plan| plan.path.to_string_lossy().into_owned());
             settings.shown = plan.is_some_and(|plan| plan.shown);
         }
-        if keep == Keep::Headless {
-            return settings;
+        if let Some((_, opened)) = boxed.filter(|(text, _)| *text == view.draft) {
+            return Self {
+                draft: opened.draft.clone(),
+                writers: opened.writers,
+                ..settings
+            };
         }
         Self {
             draft: Some(view.draft.clone()).filter(|draft| !draft.is_empty()),
@@ -397,6 +402,8 @@ struct Past {
     opened: usize,
     spent: Vec<Spent>,
     settings: Vec<Settings>,
+    /// The box as the host opened it with what waited, and what the file had then.
+    boxed: Option<(String, Settings)>,
     /// Something ran since the open or a client set the plan file, or it is a tab.
     /// Until then a plan file that plan mode names is not the file's.
     takes_plan: bool,
@@ -799,9 +806,10 @@ impl World {
         self.past.takes_plan |=
             root && changes && !rewound || matches!(told.event, SessionEvent::PlanFile { .. });
         let settings = self.past.settings.last().unwrap();
+        let boxed = self.past.boxed.as_ref();
         let told_now = settings
             .clone()
-            .told(self.keep, &self.view, self.past.takes_plan);
+            .told(&self.view, self.past.takes_plan, boxed);
         if *settings != told_now {
             self.past.settings.push(told_now);
         }
@@ -1270,10 +1278,7 @@ impl World {
         self.check_flushed(&loaded, &held)?;
         self.check_listed(&loaded, &dir)?;
         check_receipts(&loaded)?;
-        if self.keep == Keep::Tab {
-            self.check_queue(&loaded, at)?;
-        }
-        Ok(())
+        self.check_queue(&loaded, at)
     }
 
     /// What `--continue` goes by, which reads less of the file than a load.
@@ -1665,6 +1670,12 @@ impl World {
             for text in queued {
                 self.prompt(false, text).await;
             }
+            return;
+        }
+        let mut held = self.view.draft.split_whitespace();
+        let is_held = queued.iter().all(|text| held.any(|word| word == text));
+        if !is_held || !self.view.queue.is_empty() {
+            self.wrong = Some(format!("{queued:?} waited, now {:?}", self.view.draft));
         }
     }
 
@@ -1700,6 +1711,15 @@ impl World {
         self.holding = None;
         self.view = SessionView::default();
         let past = mem::take(&mut self.past);
+        if let Some(loaded) = &loaded
+            && self.keep == Keep::Headless
+            && !loaded.meta.queued_messages.is_empty()
+        {
+            let mut meta = loaded.meta.clone();
+            hold_queued_prompts(&mut meta);
+            let text = meta.input_draft.unwrap_or_default();
+            self.past.boxed = Some((text, settings.clone()));
+        }
         self.past.settings.push(settings);
         let queued = match &loaded {
             Some(loaded) => {

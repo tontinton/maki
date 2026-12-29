@@ -50,6 +50,8 @@ const SECOND_ANSWER: &str = "It echoed.";
 const THIRD: &str = "take your time";
 const THIRD_ANSWER: &str = "That took a while.";
 const CUT_ANSWER: &str = "Half of an ans";
+/// What the tab says of a run that went with its host.
+const CUT_OFF: &str = "the host restarted in the middle of the run";
 const CALL: &str = "toolu_echo";
 const ASKS: &str = "Permission Required";
 const RESUMES: &str = "maki --remote box:";
@@ -76,7 +78,8 @@ const STARTED_UNASKED: &str = "the host started before its folder had an answer"
 const NOT_STARTED: &str = "maki does not start";
 const NEVER_SHOWN: &str = "the screen never came to show";
 const NEVER_ENDED: &str = "maki never exited";
-const NOT_SAVED: &str = "the first answer never got to the session file";
+const NOT_SAVED: &str = "what was said never got to the session file";
+const IN_THE_INPUT: &str = "a prompt that ran came back in the input";
 const NO_WAY: &str = "the refusal names no command";
 const SSH_STAYED: &str = "an ssh outlived the TUI";
 const NO_HOST: &str = "cannot stand in for a host";
@@ -569,7 +572,8 @@ fn a_host_comes_back(signal: Signal) {
 }
 
 /// The host dies in a run, with a prompt behind it. The next one has the prompt of that run in
-/// the file, which the user goes on from, and gets the one that waited, once.
+/// the file, which the user goes on from, and gets the one that waited, once. The file had that
+/// one too, so it must not come back in the input.
 #[test]
 fn a_prompt_that_waits_runs_on_the_next_host() {
     let sandbox = Sandbox::new();
@@ -589,16 +593,25 @@ fn a_prompt_that_waits_runs_on_the_next_host() {
     far.shows(CUT_ANSWER);
     far.types(&format!("{THIRD}{ENTER}"));
     far.shows(THIRD);
-    assert!(
-        poll(HANG_GUARD, || sandbox.has_saved(SECOND)),
-        "{NOT_SAVED}"
-    );
+    for said in [SECOND, THIRD] {
+        assert!(poll(HANG_GUARD, || sandbox.has_saved(said)), "{NOT_SAVED}");
+    }
 
     kill_process(remote.hosts()[0], Signal::KILL).expect(NEVER_ENDED);
 
     far.shows(THIRD_ANSWER);
     far.types(EXIT_LINE);
     let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let mut again = remote.command(&sandbox, &provider);
+    again.args([REMOTE_FLAG, HOST, "-c"]);
+    let mut again = Tui::start(again);
+    again.shows(THIRD_ANSWER);
+    // The bar comes last in a frame, so the input is drawn by then.
+    let text = again.shows(READY);
+    assert_eq!(text.matches(THIRD).count(), 1, "{IN_THE_INPUT}: {text}");
+    again.types(EXIT_LINE);
+    let (left, status) = again.exits();
     assert!(status.success(), "{status}: {left}");
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
@@ -608,11 +621,13 @@ fn a_prompt_that_waits_runs_on_the_next_host() {
     }
 }
 
-/// No answer came yet, so no file has the session.
+/// No answer came yet, and the file has the prompt all the same. As with every run that a dead
+/// host cut, the user goes on from there.
 #[test]
 fn a_new_session_outlives_its_host_before_the_first_answer() {
     let sandbox = Sandbox::new();
-    let provider = ScriptedProvider::start(vec![Turn::Stall(CUT_ANSWER), Turn::Text(FIRST_ANSWER)]);
+    let provider =
+        ScriptedProvider::start(vec![Turn::Stall(CUT_ANSWER), Turn::Text(SECOND_ANSWER)]);
     let remote = Remote::new(&sandbox, &provider);
     let mut command = remote.command(&sandbox, &provider);
     command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
@@ -620,14 +635,22 @@ fn a_new_session_outlives_its_host_before_the_first_answer() {
     far.shows(READY);
     far.types(&format!("{FIRST}{ENTER}"));
     far.shows(CUT_ANSWER);
+    assert!(poll(HANG_GUARD, || sandbox.has_saved(FIRST)), "{NOT_SAVED}");
 
     kill_process(remote.hosts()[0], Signal::KILL).expect(NEVER_ENDED);
 
-    far.shows(FIRST_ANSWER);
+    far.shows(CUT_OFF);
+    far.types(&format!("{SECOND}{ENTER}"));
+    far.shows(SECOND_ANSWER);
     far.types(EXIT_LINE);
     let (left, status) = far.exits();
     assert!(status.success(), "{status}: {left}");
-    assert_eq!(provider.requests().len(), 2);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    for said in [FIRST, SECOND] {
+        let last = requests[1].to_string();
+        assert_eq!(last.matches(said).count(), 1, "{last}");
+    }
 }
 
 fn place(sandbox: &Sandbox) -> Place {

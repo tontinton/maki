@@ -247,6 +247,7 @@ impl AttachingHost {
         // Ahead of the first run, which reads the receipts this restores.
         let (saved, _) = Recorder::open(Recording {
             keep: Keep::Tab,
+            is_lasting: false,
             claim,
             stored: Some(stored),
             is_on_disk,

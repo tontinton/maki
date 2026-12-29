@@ -20,6 +20,8 @@ mod lists;
 mod log;
 mod moves;
 mod paths;
+#[cfg(test)]
+mod restored;
 mod rules;
 mod shell;
 mod shutdown;
@@ -79,7 +81,7 @@ use self::shell::Shells;
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
-    Asked, Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
+    Asked, Draft, Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
 };
 use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
@@ -1003,6 +1005,7 @@ impl LocalHost {
         let is_stored = stored.is_some();
         let (recorder, unpriced) = Recorder::open(Recording {
             keep: self.params.keep,
+            is_lasting: self.params.settings.folder.is_some(),
             claim,
             stored,
             is_on_disk,
@@ -1480,6 +1483,8 @@ fn fork_stored(
     // The copy seeds its gauge from this, and the source's full size on a
     // shorter copy would compact it on its first prompt.
     fork.meta.context_size = context_size;
+    // It stays with the source, or what waited there could be sent in both.
+    Draft::default().store(&mut fork.meta);
     fork.replace_messages(messages);
     if !gone.is_empty() {
         remove_calls(&mut fork, &gone, roots);

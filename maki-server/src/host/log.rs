@@ -76,6 +76,8 @@ pub(super) struct Client {
     ///
     /// [`Command::HoldWakes`]: maki_protocol::Command::HoldWakes
     holds_wakes: bool,
+    /// It read the session before and goes on from there, on this host or the last one.
+    has_returned: bool,
 }
 
 enum Link {
@@ -219,6 +221,11 @@ impl EventLog {
             .find(|client| client.id == *subscription)
     }
 
+    pub(super) fn has_returned(&self, subscription: &SubscriptionId) -> bool {
+        self.client(subscription)
+            .is_some_and(|client| client.has_returned)
+    }
+
     /// Catch-up first: the logged events after a resume point of this
     /// epoch, or else the prefix the fold builds (decision 21), then
     /// `ReplayComplete`. A rebind of a subscription in `Clients` takes it
@@ -231,6 +238,7 @@ impl EventLog {
         rebind: Option<SubscriptionId>,
     ) -> Subscription {
         let head = self.head;
+        let has_returned = resume.is_some();
         let replay = resume
             .filter(|point| point.epoch == self.epoch)
             .and_then(|point| self.after(point.seq));
@@ -259,6 +267,7 @@ impl EventLog {
                     stream,
                     link: Link::Live(feed),
                     holds_wakes: false,
+                    has_returned,
                 });
                 self.publish_clients(&id);
                 id

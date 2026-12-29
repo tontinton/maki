@@ -95,6 +95,7 @@ impl App {
         }));
         let (saved, _) = Recorder::open(Recording {
             keep: Keep::Tab,
+            is_lasting: false,
             claim,
             stored: Some(Arc::clone(session)),
             is_on_disk,

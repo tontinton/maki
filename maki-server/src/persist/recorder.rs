@@ -40,6 +40,7 @@ use maki_storage::sessions::{
 use tokio::time::Instant;
 use tracing::warn;
 
+use super::held::Held;
 use super::{
     StorageWriter, lock, measured, remove_calls, rules_to_stored, session_has_content,
     spared_tasks, unnamed_tasks, writer_gone,
@@ -59,17 +60,16 @@ const MAX_FAILURE_CHARS: usize = 2_000;
 const CUT_MARK: &str = "...";
 
 /// What a session keeps, by whose it is. A title and a folder a client set are
-/// stored for both.
+/// stored for both, and so are the draft and the prompts that wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
-    /// A tab. It is written from its first message on, with its queue, its
-    /// draft, its plan file, its rules and its yolo, and as fast as the disk
-    /// can.
+    /// A tab. It is written from its first message on, with its plan file, its
+    /// rules and its yolo, and as fast as the disk can.
     Tab,
-    /// Any other session. It is written once a model answered, and what it does
-    /// not load (the queue, the draft, the plan file, the rules, yolo) stays as
-    /// it was, or the host would wipe it. Its settings are those its runs ran
-    /// under.
+    /// Any other session. It is written once a model answered, or like a tab's if
+    /// its host [is lasting](Recording::is_lasting). What it does not load (the
+    /// plan file, the rules, yolo) stays as it was, or the host would wipe it. Its
+    /// settings are those its runs ran under.
     Headless,
 }
 
@@ -85,6 +85,9 @@ impl Keep {
 /// What a [`Recorder`] starts from.
 pub struct Recording {
     pub keep: Keep,
+    /// The host outlives its clients, who come back for a session no model answered
+    /// yet. A script that failed leaves none in the list.
+    pub is_lasting: bool,
     pub claim: SessionClaim,
     /// `None` for a session nothing was ever stored for.
     pub stored: Option<Arc<StoredSession>>,
@@ -196,6 +199,34 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub(crate) fn load(meta: &SessionMeta) -> Self {
+        Self {
+            text: meta.input_draft.clone().unwrap_or_default(),
+            writers: meta.input_draft_writers,
+        }
+    }
+
+    /// As a client said it.
+    pub(crate) fn said(text: String, writers: Option<&DraftWriters>) -> Self {
+        Self {
+            text,
+            writers: writers.map(|writers| match writers {
+                DraftWriters::Agent => StoredWriters::Agent,
+                DraftWriters::Unvouched | DraftWriters::Unknown(_) => StoredWriters::Unknown,
+            }),
+        }
+    }
+
+    pub(crate) fn told(self) -> SessionEvent {
+        SessionEvent::Draft {
+            text: self.text,
+            writers: self.writers.map(|writers| match writers {
+                StoredWriters::Agent => DraftWriters::Agent,
+                StoredWriters::Unknown => DraftWriters::Unvouched,
+            }),
+        }
+    }
+
     /// A box nobody wrote in is no draft.
     pub fn store(&self, meta: &mut SessionMeta) {
         meta.input_draft = Some(&self.text).filter(|text| !text.is_empty()).cloned();
@@ -411,7 +442,9 @@ struct Record {
     /// The file follows the plan file of the fold. In a headless session that was only
     /// opened, the one plan mode names waits for a run, as the mode does.
     takes_plan: bool,
-    /// A headless session no model answered yet, which gets no file.
+    /// The session gets no file before a model answered.
+    needs_answer: bool,
+    /// It needs one, and none answered yet.
     unborn: bool,
     /// The calls and subagents a rewind cut. What still runs of them says
     /// things that no longer belong to the session.
@@ -433,8 +466,12 @@ struct Record {
     /// The items that never run, as a client or a plugin dropped them or their user took
     /// them back. The frontend may not have heard of it as it leaves.
     dropped: HashSet<QueueItemId>,
+    /// What waited as the last host of the session went, until somebody deals with it. The
+    /// file keeps it as it was, a draft and a queue. A tab has nothing in here, as its
+    /// frontend puts that into its box or sends it again.
+    held: Held,
     /// The host has queued something, or a restored prompt it never got to was taken back.
-    /// So the queue as loaded is over.
+    /// So the queue of a tab as loaded is over.
     has_queued: bool,
     /// The frontend let go of the session or its agent is gone, so that is what cuts a run
     /// from here on, and no user.
@@ -527,6 +564,7 @@ impl Recorder {
     pub fn open(recording: Recording) -> (Self, Unpriced) {
         let Recording {
             keep,
+            is_lasting,
             claim,
             stored,
             is_on_disk,
@@ -539,12 +577,17 @@ impl Recorder {
             writer,
         } = recording;
         let restored = transcript.load_full();
-        let unborn = keep == Keep::Headless && !is_on_disk && !is_answered(&restored.messages);
+        let needs_answer = keep == Keep::Headless && !is_lasting;
+        let unborn = needs_answer && !is_on_disk && !is_answered(&restored.messages);
         let mut session = stored.unwrap_or_else(|| {
             let mut session = StoredSession::new(&model.spec(), &cwd.to_string_lossy());
             session.id = claim.id();
             Arc::new(session)
         });
+        let held = match keep {
+            Keep::Tab => Held::default(),
+            Keep::Headless => Held::of(&session.meta),
+        };
         let mut unpriced = Unpriced::new();
         if session.token_usage != TokenUsage::default() {
             unpriced = settle_spend(Arc::make_mut(&mut session), &model);
@@ -568,6 +611,7 @@ impl Recorder {
             starting: None,
             ran: None,
             takes_plan: !is_on_disk,
+            needs_answer,
             unborn,
             cut: HashSet::new(),
             outlived: Vec::new(),
@@ -576,7 +620,8 @@ impl Recorder {
             waits: Vec::new(),
             refused: Vec::new(),
             dropped: HashSet::new(),
-            has_queued: false,
+            held,
+            has_queued: keep == Keep::Headless,
             is_ending: false,
             leaving: Leaving::default(),
             ahead: Ahead::default(),
@@ -593,20 +638,21 @@ impl Recorder {
         (recorder, unpriced)
     }
 
-    /// What the fold has to start from, since the recorder stores the draft of a tab
-    /// and any plan file as the fold has them. A session that opens in `mode` on
-    /// another plan file has left the stored one.
+    /// What the fold has to start from, since the recorder stores the draft and the plan
+    /// file as the fold has them. A session that opens in `mode` on another plan file has
+    /// left the stored one.
     pub fn told_at_open(&self, mode: &Mode) -> Vec<SessionEvent> {
         self.with(|record| {
             let meta = &record.session.meta;
             let is_left = |plan: &String| {
                 matches!(mode, Mode::Plan { path: Some(named) } if named.as_path() != Path::new(plan))
             };
-            match record.keep {
-                Keep::Tab => told_of(meta),
-                Keep::Headless if meta.plan_path.as_ref().is_some_and(is_left) => Vec::new(),
-                Keep::Headless => plan_of(meta).into_iter().collect(),
-            }
+            let is_left =
+                record.keep == Keep::Headless && meta.plan_path.as_ref().is_some_and(is_left);
+            let draft = record.held.whole().unwrap_or_else(|| Draft::load(meta));
+            let draft = Some(draft).filter(|draft| !draft.text.is_empty());
+            let plan = plan_of(meta).filter(|_| !is_left);
+            draft.map(Draft::told).into_iter().chain(plan).collect()
         })
         .unwrap_or_default()
     }
@@ -770,6 +816,27 @@ impl Recorder {
             record.has_queued = true;
             record.ahead.draft = Some(draft);
         });
+    }
+
+    /// A client from before a restart sends `prompt` again, which runs. Returns the box
+    /// without it if it was in there.
+    pub(crate) fn sent_again(&self, prompt: &str) -> Option<Draft> {
+        self.with(|record| record.held.take_out(prompt)).flatten()
+    }
+
+    /// `draft` is of somebody who was not told of what is held. Returns the box with that
+    /// behind it, if there is any.
+    pub(crate) fn hold_behind(&self, draft: Draft) -> Option<Draft> {
+        self.with(|record| {
+            record.held.draft = draft;
+            record.held.whole()
+        })
+        .flatten()
+    }
+
+    /// Somebody who saw all of the box says what is left of it.
+    pub(crate) fn let_go_of_held(&self) {
+        self.with(|record| record.held = Held::default());
     }
 
     /// The agent is gone. Told ahead of the fold hearing of it, since the end of a run
@@ -1128,7 +1195,7 @@ impl Record {
         owe_cut_answers(&mut session.meta, kept, cut);
         session.truncate_messages(kept.len());
         remove_calls(session, &self.cut, roots);
-        self.unborn |= self.keep == Keep::Headless && !session_has_content(&self.session);
+        self.unborn |= self.needs_answer && !session_has_content(&self.session);
     }
 
     /// A subagent of a cut call goes too, and so does what its own calls opened.
@@ -1207,21 +1274,23 @@ impl Record {
 
     /// Takes in the transcript and what the host knows beside it. While a rewind is on its
     /// way the file lacks the messages told since, and what the end of the session cuts
-    /// never ran. So in both cases a prompt waits on, though the fold let go of it.
+    /// never ran. So in both cases a prompt waits on, though the fold let go of it. A new one
+    /// is written at once: with a crash its client may be gone too.
     fn adopt(&mut self, told: &SessionView, cutting: bool) {
         let snapshot = (!cutting).then(|| self.transcript.load_full());
         let snapshot: Option<&HistorySnapshot<Message>> = snapshot.as_deref();
-        if self.keep == Keep::Tab {
-            let queue: Vec<Waiting> = told.queue.iter().filter_map(waiting).collect();
-            let only_adds = cutting || self.is_ending;
-            self.waits
-                .retain(|(id, _)| only_adds && queue.iter().all(|(queued, _)| queued != id));
-            self.waits.extend(queue);
-        }
+        let queue: Vec<Waiting> = told.queue.iter().filter_map(waiting).collect();
+        let is_known = |(id, _): &Waiting| self.waits.iter().any(|(known, _)| known == id);
+        self.is_urgent |= !queue.iter().all(is_known);
+        let only_adds = cutting || self.is_ending;
+        self.waits
+            .retain(|(id, _)| only_adds && queue.iter().all(|(queued, _)| queued != id));
+        self.waits.extend(queue);
         let mut meta = self.meta_with(snapshot);
+        self.settle_draft(&mut meta, told);
         let ran = match self.keep {
             Keep::Tab => {
-                self.settle_tab(&mut meta, told);
+                store_plan(&mut meta, told.plan_file.as_ref());
                 told.config.clone().map(|config| Started {
                     config,
                     is_turn: true,
@@ -1327,8 +1396,8 @@ impl Record {
             },
             ..self.session.meta.clone()
         };
+        self.settle_queue(&mut meta, &messages);
         if self.keep == Keep::Tab {
-            self.settle_queue(&mut meta, &messages);
             store_permissions(&mut meta, &self.permissions);
         }
         meta
@@ -1351,17 +1420,14 @@ impl Record {
         }
     }
 
-    fn settle_tab(&mut self, meta: &mut SessionMeta, told: &SessionView) {
-        let draft = Draft {
-            text: told.draft.clone(),
-            writers: told.draft_writers.as_ref().map(|writers| match writers {
-                DraftWriters::Agent => StoredWriters::Agent,
-                DraftWriters::Unvouched | DraftWriters::Unknown(_) => StoredWriters::Unknown,
-            }),
-        };
+    fn settle_draft(&mut self, meta: &mut SessionMeta, told: &SessionView) {
+        if !self.held.prompts.is_empty() {
+            self.held.draft.store(meta);
+            return;
+        }
+        let draft = Draft::said(told.draft.clone(), told.draft_writers.as_ref());
         self.ahead.draft.take_if(|ahead| *ahead == draft);
         draft.store(meta);
-        store_plan(meta, told.plan_file.as_ref());
     }
 
     fn spent(&self) -> TokenUsage {
@@ -1379,12 +1445,12 @@ impl Record {
 
     /// The prompts the transcript does not have, what runs next first, each once.
     /// `messages` is the transcript this queue is stored with, so no prompt is
-    /// in both or in neither. A queue the session was loaded with stays until
-    /// the host queues something.
+    /// in both or in neither. What is held comes first, and the queue a tab was loaded
+    /// with stays until the host queues something.
     fn settle_queue(&mut self, meta: &mut SessionMeta, messages: &[Message]) {
         if self.prompts().is_empty() {
             if self.has_queued {
-                meta.queued_messages.clear();
+                meta.queued_messages.clone_from(&self.held.prompts);
             }
             return;
         }
@@ -1392,7 +1458,9 @@ impl Record {
         let landed: HashSet<&str> = ids_of(messages).collect();
         self.waits.retain(|(id, _)| !landed.contains(id.0.as_str()));
         let is_over = |id: &QueueItemId| self.dropped.contains(id);
-        meta.queued_messages = unplaced(self.prompts(), landed, is_over);
+        meta.queued_messages.clone_from(&self.held.prompts);
+        let waiting = unplaced(self.prompts(), landed, is_over);
+        meta.queued_messages.extend(waiting);
     }
 
     /// See [`Leaving::prompts`]. One can be named twice.
@@ -1562,18 +1630,6 @@ fn is_off_the_turn(subagent: &Subagent, told: &SessionView) -> bool {
         .filter_map(|call| told.root.calls.get(call));
     calls.any(|state| state.call.moved_at.is_some())
         || told.is_plugin_session(&subagent.origin.child)
-}
-
-/// The draft and the plan file as `meta` has them.
-fn told_of(meta: &SessionMeta) -> Vec<SessionEvent> {
-    let draft = meta.input_draft.clone().map(|text| SessionEvent::Draft {
-        text,
-        writers: meta.input_draft_writers.map(|writers| match writers {
-            StoredWriters::Agent => DraftWriters::Agent,
-            StoredWriters::Unknown => DraftWriters::Unvouched,
-        }),
-    });
-    draft.into_iter().chain(plan_of(meta)).collect()
 }
 
 fn plan_of(meta: &SessionMeta) -> Option<SessionEvent> {
@@ -1885,6 +1941,7 @@ mod tests {
         let spend = SessionSpend::default();
         let (recorder, unpriced) = Recorder::open(Recording {
             keep,
+            is_lasting: false,
             claim,
             stored: stored.map(Arc::new),
             is_on_disk,
@@ -3355,9 +3412,8 @@ mod tests {
         stored
     }
 
-    /// A headless host loads none of these, so all of them stay as the tab that
-    /// wrote the session left them, whatever a client sets. A title and a folder
-    /// need no loading.
+    /// A headless host loads no rules, and nobody said a draft since. So all of these stay
+    /// as the tab that wrote the session left them. A title and a folder need no loading.
     #[tokio::test(start_paused = true)]
     async fn a_headless_host_keeps_what_it_never_loads() {
         let before = stored_as_a_tab();
@@ -3369,7 +3425,6 @@ mod tests {
 
         rig.recorder.set_title(OBSERVATION.into());
         rig.recorder.set_cwd(OTHER_CWD.into());
-        rig.draft(OBSERVATION, None);
         rig.recorder.checkpoint(&rig.view, false);
 
         let stored = rig.stored().await;
@@ -3385,6 +3440,44 @@ mod tests {
             ..stored.meta.clone()
         };
         assert_eq!(stored.meta, kept, "{LOADED_KEPT}");
+    }
+
+    /// Nobody may be there who still has them once the host is gone.
+    #[test_case(Keep::Headless ; "headless")]
+    #[test_case(Keep::Tab ; "tab")]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stores_its_draft_and_what_waits(keep: Keep) {
+        let mut rig = rig(keep);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.queue(&[SECOND_PROMPT]);
+        rig.draft(DRAFT, Some(DraftWriters::Agent));
+        rig.recorder.checkpoint(&rig.view, false);
+        let meta = rig.stored().await.meta;
+        assert_eq!(meta.queued_messages, [SECOND_PROMPT]);
+        assert_eq!(meta.input_draft.as_deref(), Some(DRAFT));
+        assert_eq!(meta.input_draft_writers, Some(StoredWriters::Agent));
+
+        rig.queue(&[]);
+        rig.draft("", None);
+        rig.recorder.checkpoint(&rig.view, false);
+        let meta = rig.stored().await.meta;
+        assert_eq!((meta.input_draft, meta.queued_messages), (None, vec![]));
+    }
+
+    /// No time passes, so no gap between two writes does either.
+    #[test_case(Keep::Headless ; "headless")]
+    #[test_case(Keep::Tab ; "tab")]
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_is_on_disk_as_it_is_queued(keep: Keep) {
+        let mut rig = rig(keep);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.settle().await;
+        rig.queue(&[SECOND_PROMPT]);
+        rig.recorder.checkpoint(&rig.view, false);
+        rig.written().await;
+        assert_eq!(rig.load().meta.queued_messages, [SECOND_PROMPT]);
     }
 
     /// The queue as loaded stays until the host queues something, since its

@@ -411,9 +411,16 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   by. Nor is any prompt that went out, if the transcript has a summary the tab did not hear of,
   since that may have taken its message. A rewind on its way and a message to a subagent are not
   sent again either. The user is told of all four. What only sets or names something goes out
-  again, ahead of the prompts. A session without an answer
-  may have no file, so the tab opens it anew under its id. It has a session opened again up to 5
+  again, ahead of the prompts. A session whose first
+  prompt never got to the disk has no file, so the tab opens it anew under its id. It has a session opened again up to 5
   times a minute. "Not seen to run" is left for a session that is over.
+- **The next host has such a prompt in the draft** (decision 36), so it takes it out as the tab
+  sends it again, or it would run and stand in the input too. The file has no ids of what waited,
+  so this goes by the text, once for each prompt, and only for a client that subscribed with a
+  resume point. Such a client was not told of what others had waiting. So the draft it says again
+  takes the place of the stored draft, and their prompts stay behind it. The first draft of any
+  other client ends this, since that one saw all of it. If that one sent such a prompt from the
+  input already, the resend runs it a second time, as its key is another one.
 - **After a lost link** a client subscribes again first, and then sends all that has no ack, in
   order and under its keys, a rewind too. So the events of a resend have a stream to come on.
   A `Shell` that was on its way goes out no second time, since a late `git push` is worse than a
@@ -945,8 +952,9 @@ runs, to move queues and settings from one to the next. The client that sent the
   project root before it returns, whatever they do. `maki trust add` and a yes at the card end only
   those without work, and say of the others that the trust counts from their next start. Files that
   a `git pull` brings and `/trust` in a TUI count from the next start as well.
-- **What a new host does not know:** prompts that waited, `--yolo`, the draft and what a client set.
-  The TUI says the settings again (decision 38). A session list shows only what runs or is stored.
+- **What a new host does not know:** `--yolo` and what a client set. The TUI says the settings
+  again (decision 38). The draft and the prompts that waited are in the file (decision 36). A
+  session list shows only what runs or is stored.
 - **`maki serve status` and `stop`** find the hosts by the lock files. `maki/host/status` is the one
   method beside the `SessionApi`: whether a host has work is not on the wire, and the same call can
   end one that has none. Makis of any two builds ask each other this, so its shape never changes
@@ -1419,8 +1427,7 @@ waiting for the next prompt.
   reads `Unknown`, falls back to `Blocking` and says nothing. So a client looks for the key in
   `SessionApi::info` before it opens with `Wake`.
 - **What is stored.** A title, a folder and the end of a forgotten task reach the file of any
-  session. The draft and the plan file go only into a tab's (decision 36). Other sessions tell
-  them to their clients and forget them at the end. As a tab's session opens, `Draft` and
+  session, and so do the draft and the plan file (decision 36). As a session opens, `Draft` and
   `PlanFile` say what its file has.
 - **Keys.** Each command has its wire `type` as its key. `Wake` has `background_wake`, after
   the field of `Policy` it goes in. `writers` changes what a draft may do, so it has
@@ -1603,28 +1610,38 @@ a tab.
   prompt can run a second time if the host crashes after the model was asked, or even called a
   tool, and before the write is done. That is some milliseconds, on a slow disk as long as it
   takes, and then only the request was paid for twice unless the model was faster than the
-  disk. In a session without an answer the first write starts with the first answer, so there
-  the first calls run beside it. To close the gap the agent would have to wait for the disk
+  disk. In a `-p` or SDK session without an answer the first write starts with the first
+  answer, so there the first calls run beside it. To close the gap the agent would have to wait for the disk
   before a tool runs, and give up on one that hangs.
 - **Each write is an fsync**, and every 512 of them rewrite the whole file. That is why a host
   nobody watches writes once a second and not every frame.
 - **The transcript is copied**, by the agent and not by the recorder. `History::change` copies
   the list on a push while a reader holds the published one, and the recorder does. Messages
   behind an `Arc` each would end that.
+- **The draft and the queue** of every session are stored. A prompt that waits is written at once,
+  as its client may be gone when the host crashes. Its queue is what the fold queues (decision 16)
+  and the transcript lacks, so each write holds a prompt once. While a rewind is on its way the
+  file takes in no message, and once the frontend left, the session is told to end or the agent is
+  gone, the end of a run says nothing of what the user wants. So a prompt the fold lets go of then
+  stays queued in the file until its message is there or the cut came. One without a text, which a
+  tab sends to wake its session, is not stored, and the file keeps no images of what waits.
+- **What waited does not run by itself** in the next process. A TUI that starts and a host that
+  opens a session put it into the input, behind the draft (`hold_queued_prompts`), and so does a
+  TUI that opens one of its list. Only `--exit-on-done` sends it, as nobody is there to press Enter.
+  A host leaves the draft and the queue apart in the file until a client that saw both in its input
+  says a draft (`Held`), so no restart mixes them, and `maki -p -c` changes neither. A
+  prompt that reads like a command, a `!` line or `exit` makes the draft one of the `agent`
+  (decision 35), as a plugin or another client may have sent it.
 - **`Keep::Headless`** is every session but those of a TUI's tabs. It gets its file with the first
-  answer of a model. Its queue, draft, rules and yolo stay as they were loaded, since a
-  host that never loaded them would wipe them. Its mode, thinking and model are those the last
+  answer of a model, or a failed script would leave a session in the list. On the host of a folder
+  it gets it with the first message, as in a tab, since its clients come and go. Its rules and yolo
+  stay as they were loaded, since a host that never loaded them would wipe them. Its mode, thinking and model are those the last
   run that got going ran under. A title and a plan file a client sets are stored. A plan file
   that plan mode names goes with the mode until something ran, so a switch alone leaves the
   file and the plan it has.
-- **`Keep::Tab`** is written from the first message on, with all a tab keeps: its queue, draft,
-  plan file, rules and yolo, the title and the folder. It goes out 16 ms after the last write at
-  the earliest, or 1 s when only the session's meta moved. Its queue is what the fold queues
-  (decision 16) and the transcript lacks, so each write holds a prompt once. While a rewind is on
-  its way the file takes in no message, and once the frontend left or the agent is gone the end
-  of a run says nothing of what the user wants. So a prompt the fold lets go of then stays queued
-  in the file until its message is there or the cut came. One without a text, which a tab sends
-  to wake its session, is not stored. The TUI's tabs use it. They read the session from their
+- **`Keep::Tab`** is written from the first message on, with its plan file, rules and yolo too. It
+  goes out 16 ms after the last write at the earliest, or 1 s when only the session's meta moved
+  and no new prompt waits. The TUI's tabs use it. They read the session from their
   recorder and write nothing. So saving goes on while the TUI waits for an editor or a slow
   terminal.
 - **A tab that leaves its session** tells the recorder what only it knows (`Leaving`): the draft in
@@ -1886,7 +1903,8 @@ session is the wrong machine.
 - **What a session keeps when its host ends:** its history and title, its mode with the plan file, and
   its model once it answered or a client picked it. The next host reads the config anew, and if that
   has the model no more, the session goes on with the model of the config, and `Config` says so. Its
-  runs, the output of its `!`, its draft and the text of its plan are gone (decision 35). A TUI that
+  runs, the output of its `!` and the text of its plan are gone (decision 35), and its draft and
+  what waited are there (decision 36). A TUI that
   stayed says `yolo`, `fast` and the thinking level again as it opens the session. A host that
   crashed told nobody the path of a plan file it made itself, so the session plans in a new one.
 - **Plan text** belongs to the path beside it. A `PlanFile` says all three fields each time, and

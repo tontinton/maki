@@ -30,10 +30,11 @@ use maki_agent::{
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
     ClientKind, Command, CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor,
-    DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
-    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind,
-    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
+    DraftWriters, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk,
+    ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint,
+    RunCause, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
+    ShellId, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo,
+    ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -63,7 +64,7 @@ use super::{
 use crate::asks::{AskRouter, RaisedQuestion, Waiter, file_context};
 use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
-use crate::persist::{Recorder, StorageWriter};
+use crate::persist::{Draft, Recorder, StorageWriter};
 use crate::projection::{self, Child, Input, Projected, Projection};
 use crate::runtime::{JoinKey, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
@@ -1458,8 +1459,10 @@ impl Driver {
         };
     }
 
-    /// An explicit end names the reason, even over an input that ended.
+    /// An explicit end names the reason, even over an input that ended. The run it cuts
+    /// may have taken a prompt and said nothing of it yet, which then waits on.
     fn stop(&mut self, plugins: SessionEndReason, reason: EndReason) {
+        self.recorder.ending();
         self.end_reason = Some(reason);
         self.begin_finishing();
         if let Lifecycle::Finishing { stop, .. } = &mut self.lifecycle
@@ -1740,9 +1743,7 @@ impl Driver {
                 Ok(CommandAck::Accepted)
             }
             Command::Config { change } => self.configure(change, model, path, by),
-            Command::SetDraft { text, writers } => {
-                self.set(SessionEvent::Draft { text, writers }, by)
-            }
+            Command::SetDraft { text, writers } => self.set_draft(text, writers, by),
             Command::SetTitle { title } => self.set_title(&title, by),
             Command::SetCwd { .. } => self.set_cwd(path, by),
             Command::SetPlanFile { path: named, shown } => {
@@ -1871,6 +1872,12 @@ impl Driver {
                 runtime.number_past(local.run);
             }
             self.local.insert(id.clone(), *local);
+        }
+        if let QueuedWork::Prompt { input, .. } = &item.work
+            && self.log.has_returned(by)
+            && let Some(draft) = self.recorder.sent_again(&input.text)
+        {
+            self.log.publish(None, None, draft.told());
         }
         let mut items = self.log.view.queue.clone();
         let at = if steer {
@@ -2050,6 +2057,27 @@ impl Driver {
         self.takes_changes()?;
         self.log.publish(None, Some(by.clone()), event);
         Ok(CommandAck::Accepted)
+    }
+
+    /// A client that came back after a restart was not told what others had waiting, so that
+    /// stays behind its draft. Any other says what is left of all it saw in the box.
+    fn set_draft(
+        &mut self,
+        text: String,
+        writers: Option<DraftWriters>,
+        by: &SubscriptionId,
+    ) -> Result<CommandAck, ApiError> {
+        self.takes_changes()?;
+        let is_all = !self.log.has_returned(by) || text == self.log.view.draft;
+        let whole = if is_all {
+            self.recorder.let_go_of_held();
+            None
+        } else {
+            let draft = Draft::said(text.clone(), writers.as_ref());
+            self.recorder.hold_behind(draft)
+        };
+        let draft = whole.map_or(SessionEvent::Draft { text, writers }, Draft::told);
+        self.set(draft, by)
     }
 
     fn set_title(&mut self, title: &str, by: &SubscriptionId) -> Result<CommandAck, ApiError> {

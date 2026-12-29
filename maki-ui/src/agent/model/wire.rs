@@ -28,7 +28,9 @@
 //! - A cancel cut only what somebody meant to stop.
 //! - What the user stopped is over, before the model or the work of a call ends it.
 //! - The host has the settings of the tab, among them what the user picked, and its draft
-//!   unless the phone set one.
+//!   unless the phone set one. Behind that can be what waited as a host went and nobody
+//!   sent again.
+//! - No prompt that ran stands in the draft too.
 //! - The session the app reads is the one the host has, and the tab left nothing on its own
 //!   machine.
 
@@ -143,6 +145,7 @@ const OUT_OF_ORDER: &str = "the rows are out of order";
 const OUT_OF_TURN: &str = "the prompts ran in another order than they were typed";
 const OTHER_CONFIG: &str = "the host has other settings than the tab";
 const OTHER_DRAFT: &str = "the host has another draft than the tab";
+const LEFT_IN_THE_DRAFT: &str = "it ran, and the draft still has";
 const REFUSED_FOR_THE_LINK: &str = "a prompt that could wait for the link was refused";
 const OTHER_DOCUMENT: &str = "the app reads another session than the host has";
 const LEFT_BEHIND: &str = "a session of another host left files here";
@@ -703,8 +706,8 @@ impl Wire {
         })
     }
 
-    /// A host stores no session before a model answered, and one that is killed stores
-    /// nothing as it goes.
+    /// This host has no folder, so it stores no session before a model answered. One that is
+    /// killed stores nothing as it goes.
     async fn lose_unanswered(&mut self) -> Checked {
         let transcript = &self.phone.view.root.transcript;
         let mut roles = transcript.iter().map(|told| &told.message.role);
@@ -1085,7 +1088,13 @@ impl Wire {
         let is_the_phones = self.phone_drafts && view.draft == PHONE_DRAFT;
         // A host that restarted may have an older one, which an empty box leaves alone.
         let is_older = self.restarted && draft.is_empty();
-        ensure(view.draft == draft || is_the_phones || is_older, || {
+        let is_followed = self.restarted
+            && view.draft.strip_prefix(&draft).is_some_and(|held| {
+                let mut held = held.split_whitespace();
+                held.all(|word| self.prompts.iter().any(|prompt| prompt.text == word))
+            });
+        let is_known = view.draft == draft || is_the_phones || is_older || is_followed;
+        ensure(is_known, || {
             format!("{OTHER_DRAFT}: {:?}, not {draft:?}", view.draft)
         })?;
         let read = app.state.session.messages().iter();
@@ -1171,6 +1180,12 @@ impl Wire {
             let Prompt { text, fate, .. } = prompt;
             let times = told.iter().filter(|word| *word == text).count();
             ensure(times < 2, || format!("{text} ran {times} times: {told:?}"))?;
+            let is_drafted = words_of(&view.draft).any(|word| word == *text);
+            // The box of the tab is the user's, and a rewind puts a prompt there.
+            let is_his = self.rewound || draft.contains(text);
+            ensure(is_his || times == 0 || !is_drafted, || {
+                format!("{LEFT_IN_THE_DRAFT} {text}: {:?}", view.draft)
+            })?;
             ensure(times == 0 || !prompt.told, || {
                 format!("{text} ran, though the user was told that it did not")
             })?;
@@ -1372,6 +1387,8 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, PickThinking(1), Type, Type, Rest, Restart, Type] ; "a_session_the_tab_has_opened_again_in_a_run")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Batch), Rest, Restart, Draft, Restart] ; "a_session_the_tab_has_opened_again_twice")]
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Unplug, Type, Type, Restart] ; "prompts_that_waited_for_a_host_that_restarted")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Type, Rest, Draft, Type, PhonePrompt, Type, Rest, Restart] ; "the_prompts_of_two_clients_as_one_comes_back")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Type, Rest, Type, Type, Rest, PhoneReopens, Rest, Unplug, Type, Restart, Draft] ; "prompts_that_waited_over_two_restarts")]
 #[test_case(Feed::Kept, &[Type, RunAll, Call(MovedTask), Rest, PhoneCancelRun, Tick, EndWork(0), Run(1), PhoneCancelAll] ; "a_cancel_of_all_that_finds_a_woken_run")]
 #[test_case(Feed::Blind, &[Type, Rest, Call(Held), Cut, Cancel, Rest, Type, Call(Quick)] ; "every_event_drops_the_stream")]
 #[test_case(Feed::Kept, &[Type, Rest, Say, Type, TypeCompact, Rest, Unplug, Finish, RunAll, Finish, RunAll, Finish, RunAll, Restart] ; "a_restart_behind_a_summary_the_tab_did_not_hear_of")]
@@ -1751,7 +1768,8 @@ fn a_prompt_that_waits_runs_once_after_a_restart(sent: &[Step], restarts: &[Step
     }
 }
 
-/// Nobody keeps what a session on another host had queued as it was closed.
+/// What a session on another host had queued as it was closed is in its file, and the user
+/// hears that it did not run.
 #[test_case(false ; "by_another_client")]
 #[test_case(true ; "while_the_tab_was_away")]
 fn a_prompt_of_a_session_that_is_closed_is_told(is_away: bool) {

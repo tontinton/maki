@@ -19,7 +19,7 @@ use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
 use maki_providers::{Message, Model, RequestOptions};
-use maki_server::persist::{Asked, Draft, Recorder, unnamed_tasks};
+use maki_server::persist::{Asked, Draft, Recorder, hold_queued_prompts, unnamed_tasks};
 use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, SessionMeta, StoredWriters};
@@ -38,13 +38,12 @@ pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
 const REWIND_PENDING_MSG: &str = "A rewind is still on its way";
-const HELD_PROMPT_GAP: &str = "\n\n";
 
 /// Every user turn was sent by the user or by a plugin that could send a
 /// prompt, and we do not keep which. So a turn that Enter would run rather
 /// than send comes back as written by a nameless plugin holding only what a
 /// prompt takes, see [`PROMPT_NEEDS`].
-fn turn_writers(text: &str) -> Option<StoredWriters> {
+pub(super) fn turn_writers(text: &str) -> Option<StoredWriters> {
     let sent = sent_text(text);
     let runs = sent.starts_with(COMMAND_PREFIX) || Sending::of(sent, false).runs();
     runs.then_some(StoredWriters::Agent)
@@ -132,30 +131,12 @@ fn moved_outcomes(
 }
 
 impl OpenSession {
-    /// For a session opened at process start. The terminal may have started
-    /// this process with nobody watching, so the prompts still queued wait in
-    /// the input box, after the draft, for someone to press Enter.
+    /// For a session opened from its file. Its last process may have been a host that was
+    /// stopped long ago, and the terminal may have started this one with nobody watching.
+    /// So the prompts still queued wait in the input box, after the draft, for someone to
+    /// press Enter.
     pub fn hold_queued_prompts(&mut self) {
-        let meta = &mut self.session.meta;
-        if meta.queued_messages.is_empty() {
-            return;
-        }
-        let queued = mem::take(&mut meta.queued_messages);
-        let held: Vec<String> = meta
-            .input_draft
-            .take()
-            .into_iter()
-            .chain(queued)
-            // An image sent alone has no text, and the queue stores only text.
-            .filter(|text| !text.is_empty())
-            .collect();
-        if held.is_empty() {
-            return;
-        }
-        // The gap at the end keeps what was typed while maki starts apart.
-        let text = held.join(HELD_PROMPT_GAP) + HELD_PROMPT_GAP;
-        meta.input_draft_writers = meta.input_draft_writers.or_else(|| turn_writers(&text));
-        meta.input_draft = Some(text);
+        hold_queued_prompts(&mut self.session.meta);
     }
 }
 
