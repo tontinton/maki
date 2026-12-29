@@ -6555,6 +6555,7 @@ maki.text.html_to_markdown({html}, {opts?})
 
 Convert an HTML string to Markdown.
 Useful for cleaning up web content fetched with `maki.webfetch`.
+An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
 Invalid UTF-8 becomes U+FFFD.
 
 **Parameters:**

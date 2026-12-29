@@ -4,6 +4,7 @@ use std::io;
 use std::iter::successors;
 
 use htmd::HtmlToMarkdown;
+use htmd::element_handler::{Element, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType, Tree};
 use htmd::options::{BulletListMarker, Options};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -16,6 +17,8 @@ use super::util::convert::TableExt;
 use super::util::pair::{Pair, pair};
 
 const PRE_TAG: &str = "pre";
+const IMG_TAG: &str = "img";
+const DATA_URI_SCHEME: &str = "data:";
 /// Elements that sit inside a line of text. Every other element starts and
 /// ends a line.
 const INLINE_TAGS: [&str; 32] = [
@@ -45,8 +48,22 @@ fn content_root<'a>(tree: &'a Tree, root_tags: &[String]) -> Node<'a> {
         .unwrap_or(document)
 }
 
+/// The data of an embedded image is kilobytes nobody can read as text, so only
+/// its media type stays.
+fn image_to_markdown(handlers: &dyn Handlers, image: &Element) -> Option<HandlerResult> {
+    let src = image.node.attr("src")?;
+    if !src.starts_with(DATA_URI_SCHEME) {
+        return handlers.fallback(image);
+    }
+    let media_type = src.split([';', ',']).next()?;
+    let alt = image.node.attr("alt");
+    let alt = alt.as_deref().unwrap_or_default();
+    Some(format!("![{alt}]({media_type})").into())
+}
+
 /// Convert an HTML string to Markdown.
 /// Useful for cleaning up web content fetched with `maki.webfetch`.
+/// An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
@@ -71,13 +88,15 @@ async fn html_to_markdown(
     let root_tags: Vec<String> = opts.as_ref().opt("root_tags")?.unwrap_or_default();
     Ok(pair(
         spawn_blocking(move || {
-            let mut builder = HtmlToMarkdown::builder().options(Options {
-                bullet_list_marker: BulletListMarker::Dash,
-                ul_bullet_spacing: LIST_MARKER_SPACING,
-                ol_number_spacing: LIST_MARKER_SPACING,
-                pad_table_cells: false,
-                ..Options::default()
-            });
+            let mut builder = HtmlToMarkdown::builder()
+                .options(Options {
+                    bullet_list_marker: BulletListMarker::Dash,
+                    ul_bullet_spacing: LIST_MARKER_SPACING,
+                    ol_number_spacing: LIST_MARKER_SPACING,
+                    pad_table_cells: false,
+                    ..Options::default()
+                })
+                .add_handler(vec![IMG_TAG], image_to_markdown);
             // htmd asserts on an empty tag list.
             if !skip_tags.is_empty() {
                 builder = builder.skip_tags(skip_tags.iter().map(String::as_str).collect());
@@ -520,6 +539,15 @@ mod tests {
             to_markdown(input, Some((SKIP_TAGS_OPTION, skip_tags))).await,
             expected
         );
+    }
+
+    #[test_case(br#"<a href="https://a.b"><img alt="Node" src="data:image/png;base64,iVBO"></a>"#, "[![Node](data:image/png)](https://a.b)" ; "linked_base64")]
+    #[test_case(br#"<img alt="Render" src="data:image/svg+xml,%3csvg transform='scale(2)'%3e">"#, "![Render](data:image/svg+xml)" ; "svg_with_parentheses")]
+    #[test_case(br#"a<img src="data:image/gif;base64,R0lG">b"#, "a![](data:image/gif)b" ; "without_alt")]
+    #[test_case(br#"<img alt="Logo" src="https://a.b/data:x.png">"#, "![Logo](https://a.b/data:x.png)" ; "remote_image_is_kept")]
+    #[tokio::test]
+    async fn embedded_images_lose_their_data(input: &[u8], expected: &str) {
+        assert_eq!(to_markdown(input, None).await, expected);
     }
 
     #[test_case(LANDMARK_PAGE.as_bytes(), PAGE_BODY ; "first_match")]
