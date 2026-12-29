@@ -43,6 +43,7 @@ const SECOND: &str = "run the echo";
 const SECOND_ANSWER: &str = "It echoed.";
 const THIRD: &str = "take your time";
 const THIRD_ANSWER: &str = "That took a while.";
+const CUT_ANSWER: &str = "Half of an ans";
 const CALL: &str = "toolu_echo";
 const ASKS: &str = "Permission Required";
 const RESUMES: &str = "maki --remote box:";
@@ -513,4 +514,66 @@ fn a_host_comes_back(signal: Signal) {
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     assert_append_only(&requests);
+}
+
+/// The host dies in a run, with a prompt behind it. The next one has the prompt of that run in
+/// the file, which the user goes on from, and gets the one that waited, once.
+#[test]
+fn a_prompt_that_waits_runs_on_the_next_host() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![
+        Turn::Text(FIRST_ANSWER),
+        Turn::Stall(CUT_ANSWER),
+        Turn::Text(THIRD_ANSWER),
+    ]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
+    let mut far = Tui::start(command);
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+    far.types(&format!("{SECOND}{ENTER}"));
+    far.shows(CUT_ANSWER);
+    far.types(&format!("{THIRD}{ENTER}"));
+    far.shows(THIRD);
+    assert!(
+        poll(HANG_GUARD, || sandbox.has_saved(SECOND)),
+        "{NOT_SAVED}"
+    );
+
+    kill_process(remote.hosts()[0], Signal::KILL).expect(NEVER_ENDED);
+
+    far.shows(THIRD_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    for said in [SECOND, THIRD] {
+        let last = requests[2].to_string();
+        assert_eq!(last.matches(said).count(), 1, "{last}");
+    }
+}
+
+/// No answer came yet, so no file has the session.
+#[test]
+fn a_new_session_outlives_its_host_before_the_first_answer() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Stall(CUT_ANSWER), Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
+    let mut far = Tui::start(command);
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(CUT_ANSWER);
+
+    kill_process(remote.hosts()[0], Signal::KILL).expect(NEVER_ENDED);
+
+    far.shows(FIRST_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    assert_eq!(provider.requests().len(), 2);
 }
