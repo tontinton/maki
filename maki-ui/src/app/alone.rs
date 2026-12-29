@@ -170,7 +170,7 @@ impl App {
             self.alone.note_inbox(info);
         }
         if !self.alone.is_hosted {
-            self.saved.record(event, subagent, &self.view, &[]);
+            self.saved.record(event, subagent, &self.view);
         }
     }
 

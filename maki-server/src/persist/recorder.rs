@@ -425,13 +425,9 @@ struct Record {
     /// See [`Recorder::late_result`]. By the call that opened the subagent whose call it
     /// was, `None` for one of the session itself, and the call. Each goes with its call.
     late: HashMap<(Option<String>, String), Arc<ToolOutput>>,
-    /// The host's queue at the last checkpoint.
-    queued: Vec<Waiting>,
-    /// The items a run took off the queue, until the transcript has them.
-    handed: Vec<Waiting>,
-    /// Those of a run that is over, until its transcript is adopted. A rewind on
-    /// its way holds that back. Once the frontend left they stay.
-    left: Vec<Waiting>,
+    /// The prompts that wait, what runs next first: those the fold queues, and at times
+    /// some it let go of, see [`Self::adopt`].
+    waits: Vec<Waiting>,
     /// The prompts the host refused as the session was ending.
     refused: Vec<Waiting>,
     /// The items that never run, as a client or a plugin dropped them or their user took
@@ -440,8 +436,9 @@ struct Record {
     /// The host has queued something, or a restored prompt it never got to was taken back.
     /// So the queue as loaded is over.
     has_queued: bool,
-    /// The frontend let go of the session, so its end is what cuts a run from here on.
-    has_left: bool,
+    /// The frontend let go of the session or its agent is gone, so that is what cuts a run
+    /// from here on, and no user.
+    is_ending: bool,
     leaving: Leaving,
     ahead: Ahead,
     /// The next write waits for nothing: a run ended, or turns are about to go
@@ -576,13 +573,11 @@ impl Recorder {
             outlived: Vec::new(),
             failures: HashMap::new(),
             late: HashMap::new(),
-            queued: Vec::new(),
-            handed: Vec::new(),
-            left: Vec::new(),
+            waits: Vec::new(),
             refused: Vec::new(),
             dropped: HashSet::new(),
             has_queued: false,
-            has_left: false,
+            is_ending: false,
             leaving: Leaving::default(),
             ahead: Ahead::default(),
             is_urgent: false,
@@ -733,21 +728,9 @@ impl Recorder {
 
     /// Takes in one event of the agent, ahead of the fold hearing of it, so
     /// whoever sees a call end finds its output here. `told` is the fold so
-    /// far. What a forgotten task still says is not stored. `waiting` names what was
-    /// handed to a run that has yet to start, which the end of another leaves alone.
-    pub fn record(
-        &self,
-        event: &AgentEvent,
-        subagent: Option<&SubagentInfo>,
-        told: &SessionView,
-        waiting: &[QueueItemId],
-    ) {
-        self.with(|record| {
-            record.record(event, subagent, told);
-            if subagent.is_none() {
-                record.settle_handed(event, waiting);
-            }
-        });
+    /// far. What a forgotten task still says is not stored.
+    pub fn record(&self, event: &AgentEvent, subagent: Option<&SubagentInfo>, told: &SessionView) {
+        self.with(|record| record.record(event, subagent, told));
     }
 
     /// The host announced a subagent, or something new of one.
@@ -789,14 +772,10 @@ impl Recorder {
         });
     }
 
-    /// A run took `items` off the queue. They count as queued until the
-    /// transcript has them, so each prompt is in one of the two at any time.
-    pub fn hand_over<'a>(&self, items: impl IntoIterator<Item = &'a QueueItem>) {
-        self.with(|record| {
-            if record.keep == Keep::Tab {
-                record.handed.extend(items.into_iter().filter_map(waiting));
-            }
-        });
+    /// The agent is gone. Told ahead of the fold hearing of it, since the end of a run
+    /// takes its prompts off the queue, and nobody read these.
+    pub fn ending(&self) {
+        self.with(|record| record.is_ending = true);
     }
 
     /// The session is ending and takes `item` no more. The frontend that sent it may be
@@ -836,7 +815,7 @@ impl Recorder {
                 let taken_back = mem::take(&mut leaving.taken_back);
                 record.has_queued |= !taken_back.is_empty();
                 record.dropped.extend(taken_back);
-                record.has_left = true;
+                record.is_ending = true;
                 record.leaving = leaving;
                 record.catch_up();
                 record.write(false);
@@ -1028,24 +1007,6 @@ impl Record {
         }
     }
 
-    /// What became of the items a run took, but for those `waiting` for one that has yet
-    /// to start.
-    fn settle_handed(&mut self, event: &AgentEvent, waiting: &[QueueItemId]) {
-        match event {
-            AgentEvent::Done { .. } | AgentEvent::Error { .. } => {
-                let over = |(id, _): &mut Waiting| !waiting.contains(id);
-                self.left.extend(self.handed.extract_if(.., over));
-            }
-            AgentEvent::Steered {
-                item: Some(dropped),
-                ..
-            } => {
-                self.dropped.insert(QueueItemId(dropped.clone()));
-            }
-            _ => {}
-        }
-    }
-
     fn record_root(&mut self, event: &AgentEvent, told: &SessionView) {
         if let Some(size) = measured(event) {
             self.context_size = size;
@@ -1086,6 +1047,12 @@ impl Record {
             AgentEvent::Error { .. } => {
                 self.is_urgent = true;
             }
+            AgentEvent::Steered {
+                item: Some(dropped),
+                ..
+            } => {
+                self.dropped.insert(QueueItemId(dropped.clone()));
+            }
             _ => {}
         }
     }
@@ -1115,7 +1082,9 @@ impl Record {
     /// `told`, since no transcript is adopted while a cut is on its way.
     fn cut_through(&mut self, through: Option<&str>, told: &SessionView) {
         self.offer_before_cut();
-        self.left.clear();
+        // Another cut may be on its way, and would hold on to what this one took.
+        let is_queued = |id: &QueueItemId| told.queue.iter().any(|queued| queued.id == *id);
+        self.waits.retain(|(id, _)| is_queued(id));
         let committed = |committed: &CommittedMessage, id: &str| committed.id.0 == id;
         let kept = kept_through(&told.root.transcript, through, committed);
         let (kept, gone) = told.root.transcript.split_at(kept);
@@ -1236,15 +1205,18 @@ impl Record {
         is_known
     }
 
-    /// Takes in the transcript and what the host knows beside it.
+    /// Takes in the transcript and what the host knows beside it. While a rewind is on its
+    /// way the file lacks the messages told since, and what the end of the session cuts
+    /// never ran. So in both cases a prompt waits on, though the fold let go of it.
     fn adopt(&mut self, told: &SessionView, cutting: bool) {
         let snapshot = (!cutting).then(|| self.transcript.load_full());
         let snapshot: Option<&HistorySnapshot<Message>> = snapshot.as_deref();
         if self.keep == Keep::Tab {
-            self.queued = told.queue.iter().filter_map(waiting).collect();
-            if !cutting && !self.has_left {
-                self.left.clear();
-            }
+            let queue: Vec<Waiting> = told.queue.iter().filter_map(waiting).collect();
+            let only_adds = cutting || self.is_ending;
+            self.waits
+                .retain(|(id, _)| only_adds && queue.iter().all(|(queued, _)| queued != id));
+            self.waits.extend(queue);
         }
         let mut meta = self.meta_with(snapshot);
         let ran = match self.keep {
@@ -1418,16 +1390,14 @@ impl Record {
         }
         self.has_queued = true;
         let landed: HashSet<&str> = ids_of(messages).collect();
-        self.handed
-            .retain(|(id, _)| !landed.contains(id.0.as_str()));
+        self.waits.retain(|(id, _)| !landed.contains(id.0.as_str()));
         let is_over = |id: &QueueItemId| self.dropped.contains(id);
         meta.queued_messages = unplaced(self.prompts(), landed, is_over);
     }
 
     /// See [`Leaving::prompts`]. One can be named twice.
     fn prompts(&self) -> Vec<&Waiting> {
-        let hosted = self.left.iter().chain(&self.handed).chain(&self.queued);
-        self.leaving.prompts(hosted.chain(&self.refused))
+        self.leaving.prompts(self.waits.iter().chain(&self.refused))
     }
 
     /// `paced` waits for the gap and for the disk.
@@ -1654,7 +1624,8 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use maki_protocol::{
-        Image, ImageMediaType, MessageId, PromptInput, Seq, Sequenced, SessionEvent, SessionTotals,
+        Image, ImageMediaType, MessageId, PromptInput, RunCause, Seq, Sequenced, SessionEvent,
+        SessionTotals,
     };
     use maki_providers::{ContextGauge, ModelPricing};
     use maki_storage::StateDir;
@@ -1820,7 +1791,6 @@ mod tests {
         projection: Projection<fn() -> String>,
         view: SessionView,
         cutting: bool,
-        waiting: Vec<QueueItemId>,
         _tmp: Arc<TempDir>,
     }
 
@@ -1940,7 +1910,6 @@ mod tests {
             projection: Projection::new(mint as fn() -> String, SessionTotals::default()),
             view: SessionView::default(),
             cutting: false,
-            waiting: Vec::new(),
             _tmp: tmp,
             history,
             transcript,
@@ -1995,8 +1964,7 @@ mod tests {
 
         /// One step of the driver.
         fn tell(&mut self, event: AgentEvent, subagent: Option<&SubagentInfo>) {
-            self.recorder
-                .record(&event, subagent, &self.view, &self.waiting);
+            self.recorder.record(&event, subagent, &self.view);
             let projected = self.projection.project(Input::Agent {
                 event,
                 subagent: subagent.map(|info| Child {
@@ -2046,6 +2014,21 @@ mod tests {
                     text: PROMPT.into(),
                 },
             });
+        }
+
+        fn queue(&mut self, ids: &[&str]) {
+            let items = ids.iter().map(|id| queued(id)).collect();
+            self.publish(SessionEvent::Queue { items });
+        }
+
+        /// The run of the queued `ids` starts, and names them.
+        fn start_on(&mut self, ids: &[&str]) {
+            let items = ids.iter().map(|id| QueueItemId((*id).into())).collect();
+            let cause = RunCause::Prompt { items };
+            for started in self.projection.project(Input::Started { cause }) {
+                self.publish(started.event);
+            }
+            self.start();
         }
 
         fn prompt(&mut self, id: &str) {
@@ -3379,7 +3362,7 @@ mod tests {
     async fn a_headless_host_keeps_what_it_never_loads() {
         let before = stored_as_a_tab();
         let mut rig = reopened(Keep::Headless, before.clone());
-        rig.recorder.hand_over(&[queued(OTHER_TASK)]);
+        rig.queue(&[OTHER_TASK]);
         rig.prompt(OTHER_TASK);
         rig.answered();
         rig.end();
@@ -3596,8 +3579,7 @@ mod tests {
         }
     }
 
-    /// From the moment it is queued until its run ended, whichever of the
-    /// queue, the hand-over and the transcript moves first.
+    /// From the moment it is queued until its run ended.
     #[tokio::test(start_paused = true)]
     async fn a_prompt_is_in_the_queue_or_in_the_transcript() {
         let mut rig = rig(Keep::Tab);
@@ -3612,14 +3594,9 @@ mod tests {
             assert_eq!((in_transcript, in_queue), (landed, !landed), "{ONCE}");
         };
 
-        rig.publish(SessionEvent::Queue {
-            items: vec![queued(SECOND_PROMPT)],
-        });
+        rig.queue(&[SECOND_PROMPT]);
         check(&mut rig, false).await;
-        rig.recorder.hand_over(&[queued(SECOND_PROMPT)]);
-        rig.publish(SessionEvent::Queue { items: Vec::new() });
-        check(&mut rig, false).await;
-        rig.start();
+        rig.start_on(&[SECOND_PROMPT]);
         check(&mut rig, false).await;
         // The transcript runs ahead of its events.
         let prompt = Message::user(SECOND_PROMPT.into());
@@ -3640,10 +3617,9 @@ mod tests {
         let text = String::new();
         untyped.work = prompt_of(PromptInput { text, images });
         rig.publish(SessionEvent::Queue {
-            items: vec![untyped.clone()],
+            items: vec![untyped],
         });
         rig.recorder.checkpoint(&rig.view, false);
-        rig.recorder.hand_over(&[untyped]);
         assert!(rig.stored().await.meta.queued_messages.is_empty());
     }
 
@@ -3661,7 +3637,7 @@ mod tests {
         rig.settle().await;
 
         rig.cutting = true;
-        rig.recorder.hand_over(&[queued(SECOND_PROMPT)]);
+        rig.queue(&[SECOND_PROMPT]);
         rig.prompt(SECOND_PROMPT);
         rig.end();
         let stored = rig.stored().await;
@@ -3680,6 +3656,33 @@ mod tests {
         assert!(stored.meta.queued_messages.is_empty(), "{ONCE}");
     }
 
+    /// The file says so from the moment the host heard of the cut, whoever has it written.
+    /// What had yet to run waits on.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_of_two_rewinds_takes_the_prompts_it_cut() {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        rig.answered();
+        rig.end();
+        let through = rig.last_id();
+        rig.queue(&[SECOND_PROMPT, OBSERVATION]);
+        rig.start_on(&[SECOND_PROMPT]);
+        rig.cutting = true;
+        rig.push(named(SECOND_PROMPT, Message::user(SECOND_PROMPT.into())));
+        rig.end();
+        let queue = rig.stored().await.meta.queued_messages;
+        assert_eq!(queue, [SECOND_PROMPT, OBSERVATION], "{ONCE}");
+
+        let gauge = &mut ContextGauge::restored(CONTEXT);
+        assert!(rig.history.rewind(Some(&through), gauge));
+        let cut = rig.spoken.try_recv().unwrap().event;
+        rig.recorder.record(&cut, None, &rig.view);
+        rig.recorder.save_now();
+        assert_eq!(rig.stored().await.meta.queued_messages, [OBSERVATION]);
+        rig.recorder.checkpoint(&rig.view, rig.cutting);
+        assert_eq!(rig.stored().await.meta.queued_messages, [OBSERVATION]);
+    }
+
     /// A compaction a plugin asked for goes ahead of a prompt the agent has already.
     /// Its end is not the prompt's, which a close right then would lose.
     #[tokio::test(start_paused = true)]
@@ -3687,14 +3690,12 @@ mod tests {
         let mut rig = rig(Keep::Tab);
         rig.prompt(PROMPT);
         rig.answered();
-        rig.recorder.hand_over(&[queued(SECOND_PROMPT)]);
-        rig.waiting = vec![queued(SECOND_PROMPT).id];
+        rig.queue(&[SECOND_PROMPT]);
         rig.end();
         let queue = rig.stored().await.meta.queued_messages.clone();
         assert_eq!(queue, [SECOND_PROMPT], "{ONCE}");
 
-        rig.waiting.clear();
-        rig.start();
+        rig.start_on(&[SECOND_PROMPT]);
         rig.end();
         assert!(rig.stored().await.meta.queued_messages.is_empty(), "{ONCE}");
     }
@@ -4375,13 +4376,15 @@ mod tests {
     }
 
     /// The tab may not have heard that a run took the prompt. The end of the session cuts
-    /// that run, and nobody else would send the prompt again. What a client dropped stays
-    /// gone.
-    #[test_case(true, false, &[SECOND_PROMPT] ; "its_run_told_its_end")]
-    #[test_case(false, false, &[SECOND_PROMPT] ; "its_run_told_nothing")]
-    #[test_case(true, true, &[] ; "another_client_dropped_it")]
+    /// that run, and nobody else would send the prompt again. So does the end of its agent.
+    /// What a client dropped stays gone.
+    #[test_case(leave, true, false, &[SECOND_PROMPT] ; "its_run_told_its_end")]
+    #[test_case(leave, false, false, &[SECOND_PROMPT] ; "its_run_told_nothing")]
+    #[test_case(leave, true, true, &[] ; "another_client_dropped_it")]
+    #[test_case(Recorder::ending, true, false, &[SECOND_PROMPT] ; "its_agent_is_gone")]
     #[tokio::test(start_paused = true)]
     async fn a_prompt_cut_by_the_end_of_its_session_stays_queued(
+        end: fn(&Recorder),
         is_told: bool,
         is_dropped: bool,
         queue: &[&str],
@@ -4389,12 +4392,9 @@ mod tests {
         let mut rig = rig(Keep::Tab);
         rig.prompt(PROMPT);
         rig.end();
-        rig.recorder.hand_over(&[queued(SECOND_PROMPT)]);
-        rig.start();
-        rig.recorder.leave(Leaving {
-            sent: vec![(queued(SECOND_PROMPT).id, SECOND_PROMPT.into())],
-            ..Leaving::default()
-        });
+        rig.queue(&[SECOND_PROMPT]);
+        rig.start_on(&[SECOND_PROMPT]);
+        end(&rig.recorder);
         if is_told {
             rig.end();
         }
@@ -4405,6 +4405,13 @@ mod tests {
         rig.recorder.finish(&rig.view, !is_told);
         let stored = rig.recorder.take().unwrap().session;
         assert_eq!(stored.meta.queued_messages, queue, "{ONCE}");
+    }
+
+    fn leave(recorder: &Recorder) {
+        recorder.leave(Leaving {
+            sent: vec![(queued(SECOND_PROMPT).id, SECOND_PROMPT.into())],
+            ..Leaving::default()
+        });
     }
 
     /// The agent tells of the drop in place of a message. It never runs, however the
@@ -4420,10 +4427,13 @@ mod tests {
             text: String::new(),
             images: vec![an_image()],
         });
-        let taken = [queued(PROMPT), pictured, queued(SECOND_PROMPT)];
-        rig.recorder.hand_over(&taken);
-        rig.recorder.hand_over(&[queued(OBSERVATION)]);
-        rig.prompt(PROMPT);
+        let mut items = [PROMPT, PICTURED, SECOND_PROMPT, OBSERVATION].map(queued);
+        items[1] = pictured;
+        rig.publish(SessionEvent::Queue {
+            items: items.into(),
+        });
+        rig.start_on(&[PROMPT, PICTURED, SECOND_PROMPT, OBSERVATION]);
+        rig.push(named(PROMPT, Message::user(PROMPT.into())));
         rig.say(message_dropped(PICTURED));
         let waiting = [SECOND_PROMPT, OBSERVATION];
         rig.recorder.checkpoint(&rig.view, false);
@@ -4461,9 +4471,8 @@ mod tests {
         rig.prompt(PROMPT);
         rig.end();
         let through = rig.last_id();
-        rig.recorder
-            .hand_over(&[queued(SECOND_PROMPT), queued(OBSERVATION)]);
-        rig.start();
+        rig.queue(&[SECOND_PROMPT, OBSERVATION]);
+        rig.start_on(&[SECOND_PROMPT, OBSERVATION]);
         rig.cutting = true;
         rig.push(named(SECOND_PROMPT, Message::user(SECOND_PROMPT.into())));
         let gauge = &mut ContextGauge::restored(CONTEXT);
@@ -4490,8 +4499,8 @@ mod tests {
         let mut rig = rig(Keep::Tab);
         rig.prompt(PROMPT);
         rig.end();
-        rig.recorder.hand_over(&[queued(SECOND_PROMPT)]);
-        rig.start();
+        rig.queue(&[SECOND_PROMPT]);
+        rig.start_on(&[SECOND_PROMPT]);
         rig.recorder.finish(&rig.view, true);
         let taken_back = is_taken_back.then(|| queued(SECOND_PROMPT).id);
         rig.recorder.leave(Leaving {

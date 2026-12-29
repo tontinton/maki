@@ -1284,7 +1284,7 @@ maki.api.register_tool({
         let new_run = app.run_id;
         // The host of the session bills it.
         let told = SessionView::default();
-        app.saved.record(&billed_turn(), None, &told, &[]);
+        app.saved.record(&billed_turn(), None, &told);
         assert!(say(&mut app, new_run) > 0);
         assert_eq!(app.main_chat().last_message_text(), PROBE_TEXT);
         assert_eq!(app.state.cost, Some(TURN_COST));

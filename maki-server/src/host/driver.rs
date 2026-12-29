@@ -605,6 +605,7 @@ impl Driver {
                     }
                     None => {
                         self.events_ended = true;
+                        self.recorder.ending();
                         self.give_back_wake();
                         let cut = self.projection.finish(now_ms());
                         self.publish_projected(cut, None);
@@ -744,11 +745,8 @@ impl Driver {
             event, subagent, ..
         } = envelope;
         let running = self.root_running();
-        let waiting = self.dispatched.as_ref();
-        let waiting = waiting.filter(|dispatch| !dispatch.opened_by(&event, running));
-        let waiting = waiting.map_or(&[][..], |dispatch| dispatch.cause.items());
         self.recorder
-            .record(&event, subagent.as_ref(), &self.log.view, waiting);
+            .record(&event, subagent.as_ref(), &self.log.view);
         let permission = match &event {
             AgentEvent::PermissionRequest {
                 id,
@@ -907,7 +905,6 @@ impl Driver {
         };
         let queued = self.log.view.queue.iter().find(|queued| queued.id == item);
         let by = queued.and_then(|queued| queued.by.clone());
-        self.recorder.hand_over(queued);
         let steered = SessionEvent::Steered {
             kind: SteerKind::Interrupted,
             text: text.to_owned(),
@@ -999,15 +996,12 @@ impl Driver {
 
     /// Work the agent stopped before starting still gets its one run,
     /// unless its frontend closed the session to keep what never ran
-    /// queued, see [`Steering::close`].
+    /// queued, see [`Steering::close`]. Then it drops with the rest of the queue.
     fn fail_unstarted(&mut self) {
         let Some(dispatch) = self.dispatched.take() else {
             return;
         };
         if self.steering.closed() {
-            for item in dispatch.cause.items() {
-                self.drop_item(item.clone(), DropReason::SessionEnded, None);
-            }
             return;
         }
         self.start(dispatch);
@@ -1330,9 +1324,6 @@ impl Driver {
                 self.joining = Joining::Closed;
                 return;
             };
-            let queue = &self.log.view.queue;
-            let handed = queue.len() - items.len();
-            self.recorder.hand_over(&queue[..handed]);
             self.dispatched = Some(Dispatch {
                 input: sent,
                 cause,

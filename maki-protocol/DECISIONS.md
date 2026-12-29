@@ -1617,11 +1617,14 @@ a tab.
   file and the plan it has.
 - **`Keep::Tab`** is written from the first message on, with all a tab keeps: its queue, draft,
   plan file, rules and yolo, the title and the folder. It goes out 16 ms after the last write at
-  the earliest, or 1 s when only the session's meta moved. A prompt a run took counts as queued
-  until the transcript has its `message_id`, so each write holds it once. One without a text,
-  which a tab sends to wake its session, is not stored. The TUI's tabs use it. They read the
-  session from their recorder and write nothing. So saving goes on while the TUI waits for an
-  editor or a slow terminal.
+  the earliest, or 1 s when only the session's meta moved. Its queue is what the fold queues
+  (decision 16) and the transcript lacks, so each write holds a prompt once. While a rewind is on
+  its way the file takes in no message, and once the frontend left or the agent is gone the end
+  of a run says nothing of what the user wants. So a prompt the fold lets go of then stays queued
+  in the file until its message is there or the cut came. One without a text, which a tab sends
+  to wake its session, is not stored. The TUI's tabs use it. They read the session from their
+  recorder and write nothing. So saving goes on while the TUI waits for an editor or a slow
+  terminal.
 - **A tab that leaves its session** tells the recorder what only it knows (`Leaving`): the draft in
   the box, the prompts that wait behind a rewind or that the host may not have got to, those the
   user took back, the tasks he deleted, and the settings and the plan file he changed that the host
