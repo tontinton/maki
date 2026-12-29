@@ -5,6 +5,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
+use std::mem;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -29,10 +30,12 @@ use crate::connection::{
 };
 use crate::front::{INITIALIZE, parse};
 use crate::pump::{encode, send_apart};
+use crate::remote_host::transport;
 
 /// Bytes the connection may hold unwritten before the writer stops reading
 /// the host's streams.
 pub(super) const OUTPUT_BUDGET: usize = 1024 * 1024;
+const HUNG_UP: &str = "the connection closed before the turn of this command, so it did not run";
 
 /// The handler of a connection whose `initialize` picked the native wire,
 /// and the writer that serves it. The writer runs until the client's input
@@ -65,7 +68,9 @@ pub(crate) struct Native {
 }
 
 /// The commands that wait behind the one the host is applying, per subscription.
-/// One is here only while it has work, so idle ones cost nothing.
+/// One is here only while it has work, so idle ones cost nothing. What waits as the
+/// connection closes never starts: the client may be back on another one already, and
+/// there it says again what it still wants. What the host is applying it finishes.
 type Lanes = Arc<Mutex<HashMap<SubscriptionId, VecDeque<Queued>>>>;
 
 /// A subscription's commands reach the host one at a time, in the order
@@ -148,9 +153,14 @@ impl Handler for Native {
         }
     }
 
-    /// Every subscribe still waiting is given up. The lock keeps a stream
+    /// Every command still waiting is refused, as one that a client which comes back
+    /// sends again. Every subscribe still waiting is given up. The lock keeps a stream
     /// from attaching after the hangup cleared them all.
     fn output_ended(&self) {
+        let waiting = mem::take(&mut *lock(&self.lanes));
+        for (_, responder) in waiting.into_values().flatten() {
+            responder.respond(Err(rpc_error(&transport(HUNG_UP))));
+        }
         let mut subscribing = lock(&self.subscribing);
         subscribing.clear();
         let _ = self.writes.send(Write::Hangup);
