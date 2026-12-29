@@ -518,10 +518,11 @@ impl UserData for LuaCtx {
             let Some(id) = agent.tool_use_id.clone() else {
                 return Ok(err_pair(NESTED_CALL_MSG));
             };
+            let chat = agent.session_id.as_ref().map(SessionRef::id);
             // Nothing may hold the ctx borrow across the wait: the hook runs
             // meanwhile and may call ctx methods.
             drop(this);
-            let outcome = move_self(&lua, &id).await;
+            let outcome = move_self(&lua, chat, id).await;
             // Moved by a Ctrl+B press, before or during the wait: done all
             // the same.
             if call.home().is_some() {
@@ -551,7 +552,7 @@ impl UserData for LuaCtx {
             let markdown = extract_format(&part) == LuaOutputFormat::Markdown;
             let label = TaskLabel::new(&tool, name.as_deref());
             let reported = BackgroundTasks::of(lua).report_part(
-                &home.id,
+                home,
                 task.as_deref(),
                 &label,
                 failed,

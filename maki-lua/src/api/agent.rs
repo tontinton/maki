@@ -389,8 +389,10 @@ impl Adoption {
     /// shares its id with the call, whose entry is not ours to retire.
     fn release(&self) {
         self.call.remove_session(&self.id);
-        if self.call.home().is_some() && self.call.id() != self.id {
-            self.registry.remove(&self.id);
+        if let Some(home) = self.call.home()
+            && home.id != self.id
+        {
+            self.registry.remove(home.chat, &self.id);
         }
     }
 }
@@ -412,7 +414,7 @@ pub(crate) fn adopt_session(
     stub: SessionStub,
 ) {
     if stub.ui_id == home.id {
-        registry.update(&home.id, |entry| entry.attach(stub.control));
+        registry.update(home.chat, &home.id, |entry| entry.attach(stub.control));
         return;
     }
     let entry = BackgroundTask {
@@ -432,7 +434,7 @@ pub(crate) fn adopt_session(
         stopped: None,
         control: Some(stub.control),
         replied: false,
-        mailbox: registry.mailbox(&home.id),
+        mailbox: registry.mailbox(home.chat, &home.id),
     };
     if let Err(error) = registry.register(entry) {
         tracing::debug!(call = %home.id, %error, "session under a moved call outlived its chat");
@@ -745,8 +747,14 @@ async fn relay_session_events(
                 // the bill in the chat also sees it in `maki.agent.list()`.
                 // A moved top-level `task` shares its id with the call, so
                 // this bills the call's own entry.
-                if let Upstream::Chat { registry, id, .. } = &upstream {
-                    registry.update(id, |e| e.info.cost = cost);
+                if let Upstream::Chat {
+                    session,
+                    registry,
+                    id,
+                    ..
+                } = &upstream
+                {
+                    registry.update(*session, id, |e| e.info.cost = cost);
                 }
             }
             AgentEvent::ToolResultsSubmitted { .. } if envelope.subagent.is_none() => {
@@ -1614,7 +1622,7 @@ async fn session(
         slot: cancel_slot,
         control,
         registry: registry.clone(),
-        background: owner.is_some(),
+        background: owner.as_ref().map(|(session, ..)| *session),
         mailbox: SessionMailbox::register(MakiId::generate()),
         adoption,
         checkpoints,
@@ -2173,8 +2181,9 @@ struct SessionCancellation {
     /// model through the registry.
     control: Arc<SessionControl>,
     registry: BackgroundTasks,
-    /// Opened by chat session id, so `registry` holds an entry under `ui_id`.
-    background: bool,
+    /// The chat session whose id opened it, for which `registry` holds an entry
+    /// under `ui_id`.
+    background: Option<MakiId>,
     /// Where calls moved off this session's runs report, for the session's
     /// whole life, so a later prompt still hears of a call an earlier one moved.
     mailbox: SessionMailbox,
@@ -2195,8 +2204,8 @@ impl SessionCancellation {
     fn close(&self) {
         self.control.end(EndReason::Closed);
         self.parent_cancels.retire(&self.ui_id, self.slot);
-        if self.background {
-            self.registry.remove(&self.ui_id);
+        if let Some(chat) = self.background {
+            self.registry.remove(chat, &self.ui_id);
         }
         self.end_mailbox();
         if let Some(adoption) = &self.adoption {
@@ -2369,9 +2378,9 @@ async fn prompt(
     // there until the host gives up on it. Only the caller's own stack knows
     // which task it is, so this has to happen before the first await.
     let caller_cancel = match (this.cancellation.background, active_task_cancel(&lua)) {
-        (false, _) => None,
-        (true, Some((_, cancel))) => Some(cancel),
-        (true, None) => return Ok(err_pair(TASK_REQUIRED_ERR)),
+        (None, _) => None,
+        (Some(_), Some((_, cancel))) => Some(cancel),
+        (Some(_), None) => return Ok(err_pair(TASK_REQUIRED_ERR)),
     };
     let inner = Arc::clone(&this.inner);
     let cancellation = Arc::clone(&this.cancellation);
@@ -4785,7 +4794,7 @@ mod tests {
             )]
         );
 
-        registry.stop(&id, Cutter::User);
+        registry.stop(chat, &id, Cutter::User);
         assert!(session_cancelled(&sess));
         assert!(!call.cancel().is_cancelled());
         assert!(registry.list(chat).is_empty());

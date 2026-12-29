@@ -26,7 +26,7 @@ use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -372,6 +372,10 @@ impl World {
         }
     }
 
+    fn chat(&self) -> MakiId {
+        self.handles.mailbox().session_id()
+    }
+
     fn prompt(&self, run_id: u64, text: &str) {
         push_prompt(&self.handles, run_id, text);
     }
@@ -429,7 +433,10 @@ impl World {
         self.wait_for(
             |event| matches!(event, AgentEvent::ToolMovable { id: movable, movable: true } if movable == id),
         );
-        let answer = self.host.event_handle().request_background(id.to_owned());
+        let answer = self
+            .host
+            .event_handle()
+            .request_background(self.chat(), id.to_owned());
         let outcome = wait_reply(answer, WAIT).expect(NO_OUTCOME);
         assert_eq!(outcome, MoveOutcome::Moved);
     }
@@ -455,7 +462,7 @@ impl World {
     fn finish_moved_call(&self) {
         self.host
             .event_handle()
-            .request_click(PARK_ID.to_owned(), 0);
+            .request_click(self.chat(), PARK_ID.to_owned(), 0);
     }
 
     /// The final reply of the moved call, as its task tab gets it. The chat
@@ -659,7 +666,10 @@ fn a_task_stopped_by_the_user_is_a_quiet_notice_that_waits_for_the_next_prompt()
     world.wait_idle();
     world.assert_row_moved();
 
-    world.host.event_handle().cancel_plugin_session(PARK_ID);
+    world
+        .host
+        .event_handle()
+        .cancel_plugin_session(world.chat(), PARK_ID);
     assert_eq!(world.task_done().output.as_text(), PARTIAL_OUTPUT);
     world.assert_no_wake_left();
 

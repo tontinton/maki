@@ -352,9 +352,10 @@ impl App {
                         call.tool
                     )));
             } else {
-                self.background_moves
-                    .pending
-                    .push(self.lua_event_handle.request_background(call.id.clone()));
+                let answer = self
+                    .lua_event_handle
+                    .request_background(self.state.session.id, call.id.clone());
+                self.background_moves.pending.push(answer);
             }
         }
         if asked && self.background_moves.pending.is_empty() {

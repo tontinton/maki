@@ -147,7 +147,8 @@ fn park_and_move(
     });
 
     wait_movable(&mut events, id);
-    assert_eq!(request_move(&host.event_handle(), id), MoveOutcome::Moved);
+    let moved = request_move(&host.event_handle(), chat.id, id);
+    assert_eq!(moved, MoveOutcome::Moved);
 
     let receipt = wait_next(&mut receipt_rx, WAIT).unwrap();
     assert!(receipt.backgrounded);
@@ -206,7 +207,7 @@ fn a_user_stop_reaches_the_cancel_hook_as_a_cancel() {
     let chat = chat();
     park_and_move(&reg, &host, &chat, FIRST_ID, true);
 
-    host.event_handle().cancel_plugin_session(FIRST_ID);
+    host.event_handle().cancel_plugin_session(chat.id, FIRST_ID);
 
     let (notice, _) = next_notice(&chat, &mut ui);
     assert!(

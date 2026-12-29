@@ -26,6 +26,7 @@ use maki_config::ToolOutputLines;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 use maki_lua::{KILL_GRACE, MoveOutcome, PluginHost, PluginPermissions, UiAction};
 use maki_providers::{TaskAnswer, TaskSettled};
+use maki_storage::id::MakiId;
 use serde_json::{Value, json};
 use test_case::test_case;
 
@@ -1474,8 +1475,12 @@ fn live_batch_folds_finished_children_until_every_child_settles() {
     let (reg, host) = load_batch_host_with(&src);
     let (event_tx, mut events) = unbounded_channel();
     let event_tx = EventSender::new(event_tx, 0);
+    let chat = MakiId::generate();
     let call = thread::spawn(move || {
-        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
+        let ctx = ToolContext {
+            session_id: Some(chat.into()),
+            ..stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID))
+        };
         let input = batch_input(json!([
             { "tool": STREAMER_TOOL, "parameters": {} },
             { "tool": OK_TOOL, "parameters": { "tag": "a" } },
@@ -1512,7 +1517,7 @@ fn live_batch_folds_finished_children_until_every_child_settles() {
 
     let ok_row = 1 + board.iter().position(|l| *l == ok_header).unwrap();
     host.event_handle()
-        .request_click(BATCH_ID.to_owned(), ok_row);
+        .request_click(chat, BATCH_ID.to_owned(), ok_row);
     let ok_line = body_line("ok:a");
     let opened = poll_lines(&body, "a click never opened the folded child", |l| {
         l.contains(&ok_line)
@@ -1533,9 +1538,10 @@ fn live_batch_folds_finished_children_until_every_child_settles() {
 
     // Clicks run in order, so had this one reached the streamer it would
     // answer with row 0 below.
-    host.event_handle().request_click(BATCH_ID.to_owned(), 0);
     host.event_handle()
-        .request_click(BATCH_ID.to_owned(), BATCH_NOW_ROW);
+        .request_click(chat, BATCH_ID.to_owned(), 0);
+    host.event_handle()
+        .request_click(chat, BATCH_ID.to_owned(), BATCH_NOW_ROW);
     let clicked = format!("{CLICKED_PREFIX}{STREAM_NOW_ROW}");
     let expected = format!(
         "{}{}{}{}",
@@ -1582,8 +1588,12 @@ fn a_running_subagent_shows_its_whole_card() {
     let (reg, host) = load_batch_host_with(&src);
     let (event_tx, mut events) = unbounded_channel();
     let event_tx = EventSender::new(event_tx, 0);
+    let chat = MakiId::generate();
     let call = thread::spawn(move || {
-        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
+        let ctx = ToolContext {
+            session_id: Some(chat.into()),
+            ..stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID))
+        };
         let input = batch_input(json!([{ "tool": STREAMER_TOOL, "parameters": {} }]));
         exec_with_ctx(&reg, BATCH_TOOL, input, &ctx).map(output_text)
     });
@@ -1602,7 +1612,7 @@ fn a_running_subagent_shows_its_whole_card() {
     );
 
     host.event_handle()
-        .request_click(BATCH_ID.to_owned(), CLICKED_BATCH_ROW);
+        .request_click(chat, BATCH_ID.to_owned(), CLICKED_BATCH_ROW);
     let output = call.join().expect("batch thread").expect("batch ok");
     assert!(
         output.contains(&format!("{CLICKED_PREFIX}{CLICKED_CARD_ROW}")),
@@ -2062,7 +2072,11 @@ impl MovableBatch {
     }
 
     fn press(&self) -> MoveOutcome {
-        request_move(&self.host.event_handle(), BATCH_ID)
+        request_move(
+            &self.host.event_handle(),
+            self.mailbox.session_id(),
+            BATCH_ID,
+        )
     }
 
     /// The user's Esc, before any move.

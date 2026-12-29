@@ -2635,7 +2635,8 @@ impl<'t> EventLoop<'t> {
                 self.emit_task_stopped(idx, &tool_use_id, None);
             }
             Action::CancelPluginTask { id, plugin } => {
-                self.ctx.lua_event_handle.cancel_plugin_session(&id);
+                let chat = self.sessions[idx].app.state.session.id;
+                self.ctx.lua_event_handle.cancel_plugin_session(chat, &id);
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
             Action::RestartAgent(history) => self.respawn_agent(idx, history, Respawn::Restart),
