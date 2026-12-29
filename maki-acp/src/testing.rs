@@ -91,6 +91,7 @@ impl Pipes {
     pub(crate) fn service(&self) -> Service {
         Service {
             host: Arc::clone(&self.host),
+            own: None,
             launch_dir: self.cwd.clone(),
             child_env: Vec::new(),
             relay: false,

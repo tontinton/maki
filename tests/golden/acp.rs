@@ -12,7 +12,7 @@ use crate::scripted_provider::{ScriptedProvider, Turn};
 
 const JSONRPC: &str = "2.0";
 const PROTOCOL_VERSION: u64 = 1;
-const ACP_ARGS: [&str; 3] = ["acp", "-m", MODEL];
+pub const ACP_ARGS: [&str; 3] = ["acp", "-m", MODEL];
 const INITIALIZE_ID: u64 = 0;
 const NEW_SESSION_ID: u64 = 1;
 const WRITE_PROMPT_ID: u64 = 2;

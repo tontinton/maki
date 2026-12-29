@@ -6,7 +6,7 @@
 use std::fmt::Display;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId as AcpSessionId};
 use futures::future::join_all;
@@ -14,6 +14,7 @@ use maki_protocol::{
     ApiError, BackgroundMode, ExcludedTools, HostInfo, Policy, QuestionMode, RejectCode,
     SessionApi, SubscriptionId,
 };
+use maki_server::LocalHost;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -174,17 +175,27 @@ pub(crate) struct Leftover {
     pub(crate) pumps: Vec<AbortOnDropHandle<()>>,
 }
 
-/// Once every frontend let go of `host`: a host nobody else holds shuts
-/// down, which ends every session, and each pump drains its session to
-/// `SessionEnded`, so every transcript is saved before this returns. A host
-/// that lives on, like a daemon's, keeps the sessions running: the
-/// connection only detaches from them, and never closes one.
-pub(crate) async fn wind_down(host: Weak<dyn SessionApi>, leftover: Leftover) {
+/// Once every frontend let go of `host`. If it is this process's `own`, it
+/// shuts down, so every session is saved before this returns, whichever wire
+/// its clients spoke, and each pump tells its session's end. A host that
+/// lives on, like a daemon's, keeps the sessions running: the connection only
+/// detaches from them, and never closes one.
+pub(crate) async fn wind_down(
+    host: Weak<dyn SessionApi>,
+    own: Option<Arc<LocalHost>>,
+    leftover: Leftover,
+) {
     let Leftover {
         subscriptions,
         pumps,
     } = leftover;
-    if let Some(host) = host.upgrade() {
+    if let Some(own) = own {
+        if !own.shutdown().await {
+            // The pump of a session that hangs would never end, and the
+            // others had the whole wait to drain.
+            return;
+        }
+    } else if let Some(host) = host.upgrade() {
         for subscription in &subscriptions {
             if let Err(e) = host.detach(subscription).await {
                 debug!(error = %e, "detached from a session that had already ended");

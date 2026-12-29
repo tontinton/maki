@@ -10,6 +10,7 @@ use std::io::Cursor;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{
     AGENT_METHOD_NAMES, CancelNotification, ClientCapabilities, CloseSessionRequest,
@@ -20,7 +21,7 @@ use agent_client_protocol_schema::v1::{
     SetSessionModeResponse,
 };
 use color_eyre::eyre::eyre;
-use futures::future::{BoxFuture, join, join_all};
+use futures::future::{BoxFuture, join_all};
 use futures::{StreamExt, stream};
 use maki_agent::CancelToken;
 use maki_otel::emit::{START_FRESH, START_RESUME, session_started};
@@ -37,6 +38,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, stdout};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_util::io::StreamReader;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
@@ -62,6 +64,8 @@ const SHUTTING_DOWN: &str = "the agent is shutting down";
 const SESSION_LOST: &str = "Maki lost its connection to this session before the answer was complete. \
     Open the thread again to see how far it got and to go on. If that fails, restart the agent.";
 const NO_ROUTER: &str = "the client connection built no router";
+/// How long the native calls sent before the end of input have to be answered.
+const LAST_CALLS: Duration = Duration::from_secs(2);
 const SESSION_NEW: &str = AGENT_METHOD_NAMES.session_new;
 const SESSION_LOAD: &str = AGENT_METHOD_NAMES.session_load;
 const SESSION_PROMPT: &str = AGENT_METHOD_NAMES.session_prompt;
@@ -185,6 +189,9 @@ impl Owner for Local {
 /// What the client connection is served with, whatever it runs over.
 pub(crate) struct Service {
     pub(crate) host: Arc<dyn SessionApi>,
+    /// `host` again if it goes with this process, which then saves its
+    /// sessions before serving returns. `None` for one that lives on.
+    pub(crate) own: Option<Arc<LocalHost>>,
     pub(crate) launch_dir: PathBuf,
     pub(crate) child_env: Vec<(OsString, OsString)>,
     pub(crate) relay: bool,
@@ -220,8 +227,10 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         models: models::discover(host.factory.model_policy()),
         ..host
     };
+    let host = Arc::new(LocalHost::new(host));
     let service = Service {
-        host: Arc::new(LocalHost::new(host)),
+        host: host.clone(),
+        own: Some(host),
         launch_dir,
         child_env,
         relay,
@@ -254,6 +263,7 @@ pub(crate) fn attached(
 ) -> Service {
     Service {
         host,
+        own: None,
         launch_dir,
         child_env: Vec::new(),
         relay: false,
@@ -271,6 +281,7 @@ pub(crate) async fn serve_on(
 ) -> color_eyre::Result<()> {
     let Service {
         host,
+        own,
         launch_dir,
         child_env,
         relay,
@@ -313,8 +324,13 @@ pub(crate) async fn serve_on(
         sessions,
         closing: HashMap::new(),
     };
-    let (left, ()) = join(server.run(incoming), native_writer.run()).await;
-    front::wind_down(weak_host, left).await;
+    let native = AbortOnDropHandle::new(tokio::spawn(native_writer.run()));
+    let left = server.run(incoming).await;
+    // A call holds the host, so one that hangs would keep it from shutting down.
+    if timeout(LAST_CALLS, native).await.is_err() {
+        warn!(limit = ?LAST_CALLS, "leaving calls of the client unanswered");
+    }
+    front::wind_down(weak_host, own, left).await;
     router.shutdown().await;
     conn.close_and_flush().await;
     Ok(())
@@ -851,6 +867,7 @@ mod tests {
         fn spawn_on((host, cwd, state): Hosting) -> Self {
             let service = Service {
                 host: host.clone(),
+                own: None,
                 launch_dir: cwd.path().to_path_buf(),
                 child_env: Vec::new(),
                 relay: false,

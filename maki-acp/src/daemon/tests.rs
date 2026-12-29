@@ -224,7 +224,8 @@ impl Workers {
             }
         });
         let service = Service {
-            host,
+            host: host.clone(),
+            own: Some(host),
             launch_dir: folder.to_path_buf(),
             child_env: Vec::new(),
             relay: false,

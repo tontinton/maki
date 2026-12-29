@@ -15,6 +15,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use regex::Regex;
+#[cfg(unix)]
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -305,7 +307,7 @@ impl Sandbox {
     }
 
     /// The session log and its id, the file stem. At most one per run.
-    fn session(&self) -> Option<(String, Value)> {
+    pub fn session(&self) -> Option<(String, Value)> {
         let dir = self.home.join(STATE_HOME).join(APP_DIR).join(SESSIONS_DIR);
         let mut files: Vec<PathBuf> = fs::read_dir(dir)
             .into_iter()
@@ -729,6 +731,17 @@ impl Peer {
     /// Closes stdin, which ends every mode, and records what is left.
     pub fn finish(mut self) -> Run {
         drop(self.stdin.take());
+        self.ended()
+    }
+
+    /// Tells it to go by `signal`, with its stdin still open.
+    #[cfg(unix)]
+    pub fn signalled(self, signal: Signal) -> Run {
+        kill_process(Pid::from_child(&self.child), signal).expect(SPAWN_FAILED);
+        self.ended()
+    }
+
+    fn ended(mut self) -> Run {
         loop {
             match self.stdout.recv_timeout(HANG_GUARD) {
                 Ok(line) => {

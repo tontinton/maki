@@ -18,6 +18,7 @@ mod moves;
 mod paths;
 mod rules;
 mod shell;
+mod shutdown;
 #[cfg(test)]
 mod steers;
 mod stored;

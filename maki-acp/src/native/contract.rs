@@ -8,6 +8,7 @@
 mod outbox;
 mod rtt;
 mod stay;
+mod stop;
 
 use std::array;
 use std::collections::VecDeque;

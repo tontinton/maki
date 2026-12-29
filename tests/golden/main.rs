@@ -16,3 +16,5 @@ mod remote_tui;
 mod resume;
 mod scripted_provider;
 mod sdk;
+#[cfg(unix)]
+mod stop;
