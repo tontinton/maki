@@ -732,9 +732,19 @@ fn autolink_split(text: &str) -> Vec<(&str, Option<String>)> {
         let Some(scheme_len) = scheme_len else {
             continue;
         };
-        if i > plain_from && !text[plain_from..i].ends_with(char::is_whitespace) {
-            // Mid-word scheme mention: not a link start.
+        if i < plain_from {
+            // Still inside the URL just emitted; a nested scheme must not
+            // relink its tail, as in a Wayback URL wrapping another URL.
             continue;
+        }
+        if i > plain_from {
+            let prev = text[..i].chars().next_back().unwrap_or('\0');
+            if !prev.is_whitespace() && !matches!(prev, '(' | '<' | '[' | '"' | '\'' | '`') {
+                // Mid-word scheme mention: not a link start. A wrapper char
+                // before it opens one, as in (https://…), the way models
+                // and prose cite sources.
+                continue;
+            }
         }
         let url_start = i + scheme_len;
         let url_end = text[url_start..]
@@ -1080,6 +1090,35 @@ mod tests {
         let linked: Vec<_> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
         assert_eq!(linked, ["https://example.com/x"]);
         assert_eq!(span_text(&spans), "(see https://example.com/x).");
+    }
+
+    #[test]
+    fn parse_inline_url_containing_url_links_once() {
+        let spans = parse_inline("see https://web.archive.org/web/2024/https://example.com here");
+        let linked: Vec<_> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(
+            linked,
+            ["https://web.archive.org/web/2024/https://example.com"]
+        );
+        assert_eq!(
+            span_text(&spans),
+            "see https://web.archive.org/web/2024/https://example.com here"
+        );
+    }
+
+    #[test]
+    fn parse_inline_url_after_a_wrapper_char_links() {
+        for (text, url) in [
+            ("(https://example.com/x)", "https://example.com/x"),
+            ("<https://example.com/x>", "https://example.com/x"),
+            ("[https://example.com/x]", "https://example.com/x"),
+            ("\"https://example.com/x\"", "https://example.com/x"),
+        ] {
+            let spans = parse_inline(text);
+            let linked: Vec<_> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+            assert_eq!(linked, [url], "{text}");
+            assert_eq!(span_text(&spans), text, "{text}");
+        }
     }
 
     #[test]
