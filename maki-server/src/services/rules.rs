@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use maki_agent::permissions::PermissionManager;
-use maki_config::project::GatedFile;
 use maki_config::{
     ConfigRuleView, Effect, PermissionRule as AgentRule, PermissionTarget, RuleOrigin,
     UNTRUSTED_PROJECT_WRITE, remove_permission_rule,
@@ -54,9 +53,9 @@ impl SavedRules {
     }
 
     /// Takes the rule that equals `asked` in every field out of its file, for
-    /// every session that goes by it. The copy goes too that an "always" answer
-    /// left in one. It looks like a rule the session has on its own, so such a one
-    /// goes with it.
+    /// every session that goes by it. The copy goes too that an "always" answer has in
+    /// one until it is saved, or for good in a session an older build stored. It looks
+    /// like a rule the session has on its own, so such a one goes with it.
     ///
     /// Nothing else changes for any of them, whatever the file says by now. So no
     /// session reads its file again, and a project on a dead disk holds up nobody
@@ -72,10 +71,13 @@ impl SavedRules {
             .find(|view| saved_rule(view) == *asked)
             .ok_or_else(gone)?;
         let ConfigRuleView { rule, origin } = &view;
+        // Also with a file that the user's yes does not cover any more. The rule counts, and
+        // all this does to the file is to take it out.
         let project = session.project_config();
-        if *origin == RuleOrigin::Project && !project.still_covers(GatedFile::Permissions) {
+        if *origin == RuleOrigin::Project && !project.is_trusted() {
             return Err(invalid(UNTRUSTED_PROJECT_WRITE));
         }
+        // Ahead of the lock, which a project on a dead disk would hold for good.
         let readable = session.check_saved_rules(*origin);
         readable.map_err(|e| invalid(&e))?;
         let target = match origin {
@@ -83,19 +85,24 @@ impl SavedRules {
             RuleOrigin::Project => PermissionTarget::Project(project.clone()),
         };
         // One that somebody took out of the file before still counts here until now.
-        remove_permission_rule(&rule.tool, rule.scope.as_deref(), rule.effect, &target)
+        let forget = || self.forget(session, &view);
+        let scope = rule.scope.as_deref();
+        remove_permission_rule(&rule.tool, scope, rule.effect, &target, forget)
             .map_err(|message| ApiError::Internal { message })?;
+        self.tell();
+        Ok(())
+    }
+
+    fn forget(&self, session: &PermissionManager, view: &ConfigRuleView) {
         self.removed.store(true, Ordering::SeqCst);
         let sessions = lock(&self.sessions).clone();
         let goes_by_it = |other: &Arc<PermissionManager>| {
-            *origin == RuleOrigin::Global || shares_project_file(session, other)
+            view.origin == RuleOrigin::Global || shares_project_file(session, other)
         };
         for other in sessions.iter().filter_map(Weak::upgrade).filter(goes_by_it) {
-            other.drop_saved_rule(&view);
-            other.remove_session_rule(rule);
+            other.drop_saved_rule(view);
+            other.remove_session_rule(&view.rule);
         }
-        self.tell();
-        Ok(())
     }
 }
 
@@ -191,10 +198,11 @@ mod tests {
     use std::{process::Command, sync::mpsc, thread, time::Duration};
 
     use maki_agent::permissions::PermissionCheck;
-    use maki_config::project::{TrustMode, resolve_noninteractive};
+    use maki_config::project::{TrustMode, resolve, resolve_noninteractive};
     use maki_config::{PROJECT_DIR, ProjectConfig, ToolKey, load_permissions};
     use maki_providers::test_support::isolated_home;
-    use maki_storage::paths;
+    use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
+    use maki_storage::{StateDir, paths};
     use tempfile::TempDir;
 
     use super::*;
@@ -364,6 +372,30 @@ mod tests {
         for session in [&session, &other] {
             assert!(told(session, None).rules.is_empty(), "{STILL_THERE}");
         }
+    }
+
+    /// The user took his yes back in another terminal. The session goes by the rule all the
+    /// same until it ends, so it has to be possible to take that away.
+    #[test]
+    fn a_rule_goes_from_a_file_the_yes_covers_no_more() {
+        let _home = isolated_home();
+        let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        write_project(&cwd, &saved());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let folder = CanonicalFolder::resolve(cwd.path()).unwrap();
+        let trust = TrustedFolders::new(&storage);
+        trust.add(&folder, &[FILE]).unwrap();
+        let project = resolve(&storage, cwd.path(), TrustMode::Consult).project_config;
+        let rules = SavedRules::default();
+        let session = opened(&rules, project);
+        assert!(is_allowed(&session));
+        trust.remove(folder.path()).unwrap();
+
+        rules
+            .remove(&session, &listed(&allow(), RuleLayer::Project))
+            .unwrap();
+
+        assert!(!is_allowed(&session), "{STILL_THERE}");
     }
 
     /// The other file has the same rule, so it still holds.

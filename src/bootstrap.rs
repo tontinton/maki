@@ -14,7 +14,8 @@ use maki_agent::CancelToken;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
-    Config, ProjectConfig, install_model_settings, load_env_files, load_permissions,
+    Config, PermissionsConfig, ProjectConfig, install_model_settings, load_env_files,
+    read_permissions,
 };
 use maki_lua::{
     Declared, DiscoveredPackage, InitFiles, Interaction, PackPlan, PackReport, PluginHost,
@@ -33,6 +34,8 @@ use crate::setup;
 const FALLBACK_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
+const RULES_SKIPPED_WARNING: &str =
+    "permissions file skipped, so none of its rules apply, deny rules included";
 const POLICY_GRANT_NOTICE: &str = "folder trusted by trust.paths pattern";
 
 /// Every way the modes start differently is decided by this alone.
@@ -370,7 +373,7 @@ pub async fn subcommand_stack(
                 .unwrap_or_default()
                 .into_config(&names(host)?)
                 .context("invalid config")?;
-            config.permissions = load_permissions(&trust.project_config);
+            config.permissions = permissions(&trust.project_config, warnings);
             config.validate()?;
             install_model_settings(
                 config.context_window,
@@ -492,11 +495,20 @@ fn declared_packages(host: &PluginHost) -> Result<Vec<Declared>> {
     host.declared_packages().context("read declared packages")
 }
 
+/// The rules both files have now. Whoever has a deny in a file that cannot be read has
+/// to hear that nothing holds it up.
+fn permissions(project_config: &ProjectConfig, warnings: &mut Vec<String>) -> PermissionsConfig {
+    let (permissions, errors) = read_permissions(project_config);
+    let skipped = errors.into_iter();
+    warnings.extend(skipped.map(|error| format!("{RULES_SKIPPED_WARNING}: {error}")));
+    permissions
+}
+
+/// Without its permissions, see [`with_permissions`].
 fn load_config(
     plugin_host: &PluginHost,
     cli: &Cli,
     init_files: InitFiles,
-    project_config: &ProjectConfig,
     names: &KnownNames<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Config> {
@@ -508,11 +520,6 @@ fn load_config(
         .unwrap_or_default()
         .into_config(&names(plugin_host)?)
         .context("invalid config")?;
-    config.permissions = load_permissions(project_config);
-
-    if cli.yolo || config.always_yolo {
-        config.permissions.yolo = true;
-    }
     cli.apply_tool_flags(&mut config.agent)?;
     // A turn cap would cut an interactive session short, so
     // `Cli::check_run_path_flags` already refused it outside `-p` and SDK mode.
@@ -539,6 +546,19 @@ fn config_or_fallback(
         }
         (Err(e), None) => Err(e),
     }
+}
+
+/// For the last good config too. That has the rules as the files said back then, so one
+/// the user removed since would count again, and a deny he added would not.
+fn with_permissions(
+    mut config: Config,
+    cli: &Cli,
+    project_config: &ProjectConfig,
+    warnings: &mut Vec<String>,
+) -> Config {
+    config.permissions = permissions(project_config, warnings);
+    config.permissions.yolo = cli.yolo || config.always_yolo;
+    config
 }
 
 /// The one construction path for a generation. First startup passes
@@ -574,11 +594,16 @@ async fn build_stack(
                 host,
                 cli,
                 InitFiles::resolve(&trust.project_config, cli.no_plugins),
-                &trust.project_config,
                 names,
                 warnings,
             );
-            config_or_fallback(loaded, fallback_config, warnings)
+            let config = config_or_fallback(loaded, fallback_config, warnings)?;
+            Ok(with_permissions(
+                config,
+                cli,
+                &trust.project_config,
+                warnings,
+            ))
         },
     )
     .await?;
@@ -675,7 +700,7 @@ mod tests {
 
     use clap::Parser;
     use color_eyre::eyre::eyre;
-    use maki_config::RawConfig;
+    use maki_config::{Effect, PROJECT_DIR, PermissionRule, RawConfig, ToolKey};
     use tempfile::tempdir;
     use test_case::test_case;
 
@@ -742,6 +767,41 @@ mod tests {
         );
     }
 
+    /// The rules of the last good config are as old as that, and a file that cannot be
+    /// read is no file without denies.
+    #[test_case("[bash]\ndeny = [\"rm *\"]\n", &[Effect::Deny], 0 ; "the_file_of_now_counts")]
+    #[test_case("[bash\n", &[], 1 ; "a_broken_file_is_named")]
+    fn a_config_goes_by_the_rules_of_now(content: &str, effects: &[Effect], warned: usize) {
+        let dir = tempdir().expect("tempdir");
+        let maki_dir = dir.path().join(PROJECT_DIR);
+        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
+        fs::write(maki_dir.join("permissions.toml"), content).expect("write permissions");
+        let project = project::resolve_noninteractive(dir.path(), TrustMode::Session);
+        let mut last_good = RawConfig::default()
+            .into_config(&[])
+            .expect("default config");
+        last_good.permissions.rules = vec![PermissionRule {
+            tool: ToolKey::native("bash"),
+            scope: None,
+            effect: Effect::Allow,
+        }];
+        let mut warnings = Vec::new();
+
+        let config = with_permissions(
+            last_good,
+            &Cli::parse_from(["maki", "--yolo"]),
+            &project.project_config,
+            &mut warnings,
+        );
+
+        let rules = config.permissions.rules.iter();
+        assert_eq!(rules.map(|rule| rule.effect).collect::<Vec<_>>(), effects);
+        assert!(config.permissions.yolo);
+        assert_eq!(warnings.len(), warned, "{warnings:?}");
+        let is_named = |warning: &String| warning.starts_with(RULES_SKIPPED_WARNING);
+        assert!(warnings.iter().all(is_named), "{warnings:?}");
+    }
+
     #[test]
     fn broken_config_without_fallback_is_fatal() {
         let mut warnings = Vec::new();
@@ -776,7 +836,6 @@ mod tests {
             &plugin_host,
             &Cli::parse_from(["maki"]),
             init_files,
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
             &no_names,
             &mut Vec::new(),
         );

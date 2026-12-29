@@ -35,7 +35,7 @@ const PERMISSION_FILES_BUSY: &str = "another change to the permissions files has
 pub const UNTRUSTED_PROJECT_WRITE: &str =
     "folder is not trusted, so nothing was saved to .maki/permissions.toml";
 
-/// Held across `append_permission_rule`'s read-modify-write, so always-answers
+/// Held across each read-modify-write of [`change_permission_files`], so always-answers
 /// from any session or tab of this process land one after another instead of
 /// the last write dropping the others.
 static PERMISSION_WRITE: Mutex<()> = Mutex::new(());
@@ -1154,17 +1154,27 @@ impl PermissionsFileConfig {
     fn add(&mut self, rule: PermissionRule) {
         if rule.tool.is_mcp() {
             // A file keeps no scope for them.
-            return self.mcp_rules.push(PermissionRule {
+            let rule = PermissionRule {
                 scope: None,
                 ..rule
-            });
+            };
+            if !self.mcp_rules.contains(&rule) {
+                self.mcp_rules.push(rule);
+            }
+            return;
         }
         let perms = self.tools.entry(rule.tool.to_string()).or_default();
         let scopes = perms.scopes_mut(rule.effect);
         match rule.scope {
             None => *scopes = Some(ScopeSet::All(true)),
             Some(scope) => match scopes {
-                Some(ScopeSet::Scopes(listed)) => listed.push(scope),
+                // It covers `scope`, and a list in its place would narrow it.
+                Some(ScopeSet::All(true)) => {}
+                Some(ScopeSet::Scopes(listed)) => {
+                    if !listed.contains(&scope) {
+                        listed.push(scope);
+                    }
+                }
                 _ => *scopes = Some(ScopeSet::Scopes(vec![scope])),
             },
         }
@@ -1515,11 +1525,13 @@ impl PermissionsConfig {
         }
     }
 
-    /// These permissions with a rule that `file` just got. Whatever else it says by
+    /// These permissions with `rules`, which `file` just got. Whatever else it says by
     /// now is not read.
-    pub fn with_saved(&self, rule: PermissionRule, file: RuleOrigin) -> Self {
+    pub fn with_saved(&self, rules: &[PermissionRule], file: RuleOrigin) -> Self {
         let mut layers = self.layers.clone();
-        layers.of(file).add(rule);
+        for rule in rules {
+            layers.of(file).add(rule.clone());
+        }
         self.rebuilt(layers)
     }
 
@@ -2892,6 +2904,14 @@ pub fn load_permissions(project_config: &ProjectConfig) -> PermissionsConfig {
     load_permissions_inner(paths::config_dir().ok().as_deref(), project_config)
 }
 
+/// As [`load_permissions`], with why a file could not be read. Then none of its rules
+/// count, its denies neither, so the user has to hear of it.
+pub fn read_permissions(project_config: &ProjectConfig) -> (PermissionsConfig, Vec<String>) {
+    let global = paths::config_dir().ok();
+    let (layers, errors) = read_permission_layers(global.as_deref(), project_config);
+    (build_permissions(layers), errors)
+}
+
 /// Both permissions files as they will be enforced. The only reader of them,
 /// so anything that lists rules cannot drift from what the manager applies.
 #[derive(Debug, Clone, Default)]
@@ -3022,15 +3042,30 @@ pub fn global_config_dir() -> Option<PathBuf> {
     paths::config_dir().ok()
 }
 
-pub fn append_permission_rule(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
+/// Saves all of `rules` or none. `then` runs once they are in the file and ahead of the
+/// next change to it, so what a process goes by can change in step.
+pub fn append_permission_rules(
+    rules: &[PermissionRule],
     target: &PermissionTarget,
+    then: impl FnOnce(),
 ) -> Result<(), String> {
+    let append = || append_permission_rules_with_global(rules, target, paths::config_dir().ok());
+    change_permission_files(append, then)
+}
+
+/// Nobody else changes a permissions file until `then` ran, or a rule that is saved and
+/// removed at once could be gone from the file and still count in the process.
+fn change_permission_files<T>(
+    change: impl FnOnce() -> Result<T, String>,
+    then: impl FnOnce(),
+) -> Result<T, String> {
     let _alone = lock_permission_files()?;
-    let dir = paths::config_dir().ok();
-    append_permission_rule_with_global(tool, scope, effect, target, dir)
+    let _write = PERMISSION_WRITE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let changed = change()?;
+    then();
+    Ok(changed)
 }
 
 /// Taken ahead of the read, so nothing another process writes meanwhile is
@@ -3053,22 +3088,19 @@ fn lock_permission_files() -> Result<Option<Lock>, String> {
     }
 }
 
-fn append_permission_rule_with_global(
-    tool: &ToolKey,
-    scope: Option<&str>,
-    effect: Effect,
+fn append_permission_rules_with_global(
+    rules: &[PermissionRule],
     target: &PermissionTarget,
     global: Option<PathBuf>,
 ) -> Result<(), String> {
-    let _write = PERMISSION_WRITE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     let path = target_file(target, global)?;
     let existing = read_permissions_doc(&path)?;
     let is_new = existing.is_none();
     let mut doc = existing.unwrap_or_default();
-    insert_permission_entry(&mut doc, tool, scope, effect)
-        .map_err(|e| format!("cannot change {}: {e}", path.display()))?;
+    for rule in rules {
+        insert_permission_entry(&mut doc, &rule.tool, rule.scope.as_deref(), rule.effect)
+            .map_err(|e| format!("cannot change {}: {e}", path.display()))?;
+    }
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -3137,15 +3169,18 @@ fn effect_key(effect: Effect) -> &'static str {
 }
 
 /// Removes one saved rule from its permissions file. `Ok(false)` means nothing
-/// matched, so a stale view does not rewrite the file for nothing.
+/// matched, so a stale view does not rewrite the file for nothing. `then` runs all
+/// the same, as in [`append_permission_rules`].
 pub fn remove_permission_rule(
     tool: &ToolKey,
     scope: Option<&str>,
     effect: Effect,
     target: &PermissionTarget,
+    then: impl FnOnce(),
 ) -> Result<bool, String> {
-    let _alone = lock_permission_files()?;
-    remove_permission_rule_with_global(tool, scope, effect, target, paths::config_dir().ok())
+    let dir = paths::config_dir().ok();
+    let remove = || remove_permission_rule_with_global(tool, scope, effect, target, dir);
+    change_permission_files(remove, then)
 }
 
 fn remove_permission_rule_with_global(
@@ -3155,9 +3190,6 @@ fn remove_permission_rule_with_global(
     target: &PermissionTarget,
     global: Option<PathBuf>,
 ) -> Result<bool, String> {
-    let _write = PERMISSION_WRITE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     let path = target_file(target, global)?;
     let Some(mut doc) = read_permissions_doc(&path)? else {
         return Ok(false);
@@ -3272,9 +3304,11 @@ mod tests {
     use crate::project::{TrustMode, TrustQuestion};
     use maki_storage::sessions::Effort;
     use maki_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFolders};
+    use std::cell::Cell;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    use std::slice::from_ref;
     use std::sync::MutexGuard;
     use std::thread;
     use tempfile::TempDir;
@@ -3321,6 +3355,21 @@ mod tests {
     /// `--trust`, the grant that reads and writes no state directory.
     fn session_trusted(root: &Path) -> ProjectConfig {
         project::resolve_noninteractive(root, TrustMode::Session).project_config
+    }
+
+    fn append_permission_rule_with_global(
+        tool: &ToolKey,
+        scope: Option<&str>,
+        effect: Effect,
+        target: &PermissionTarget,
+        global: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let rule = PermissionRule {
+            tool: tool.clone(),
+            scope: scope.map(str::to_owned),
+            effect,
+        };
+        append_permission_rules_with_global(&[rule], target, global)
     }
 
     #[test_case(EXAMPLE_HOST, EXAMPLE_HOST, true ; "exact")]
@@ -5034,6 +5083,40 @@ mod tests {
         assert_eq!(content, LISTED);
     }
 
+    /// Or a rule saved and removed at once could still count in here once it left its
+    /// file.
+    #[test]
+    fn a_process_follows_a_file_before_anybody_else_changes_it() {
+        const SCOPE: &str = "git *";
+        let dir = TempDir::new().unwrap();
+        let project = session_trusted(dir.path());
+        let path = project.gated_path(GatedFile::Permissions).unwrap();
+        let target = PermissionTarget::Project(project);
+        let lock = StateDir::resolve().unwrap().path().join(PERMISSION_LOCK);
+        let followed = Cell::new(0);
+        let follow = |is_there: bool| {
+            assert!(matches!(Lock::acquire(&lock), Err(LockError::Held { .. })));
+            let content = fs::read_to_string(&path).unwrap();
+            assert_eq!(content.contains(SCOPE), is_there, "{content}");
+            followed.set(followed.get() + 1);
+        };
+        let rule = PermissionRule {
+            tool: ToolKey::native("bash"),
+            scope: Some(SCOPE.into()),
+            effect: Effect::Allow,
+        };
+
+        append_permission_rules(from_ref(&rule), &target, || follow(true)).unwrap();
+        for was_there in [true, false] {
+            let gone = || follow(false);
+            let removed =
+                remove_permission_rule(&rule.tool, Some(SCOPE), rule.effect, &target, gone);
+            assert_eq!(removed, Ok(was_there));
+        }
+
+        assert_eq!(followed.get(), 3);
+    }
+
     /// Another process holds the lock while it adds a rule.
     #[test]
     fn a_removal_keeps_what_another_process_writes_meanwhile() {
@@ -5047,7 +5130,8 @@ mod tests {
 
         let target = PermissionTarget::Project(project.clone());
         let removing = thread::spawn(move || {
-            remove_permission_rule(&ToolKey::native("bash"), Some(GONE), Effect::Allow, &target)
+            let bash = ToolKey::native("bash");
+            remove_permission_rule(&bash, Some(GONE), Effect::Allow, &target, || ())
         });
         write_project_permissions(
             dir.path(),
@@ -5113,6 +5197,28 @@ mod tests {
         assert!(config.rules.is_empty(), "{:?}", config.rules);
     }
 
+    /// A session goes by all of an answer or by none of it, and so does its file.
+    #[test]
+    fn an_answer_with_a_rule_the_file_cannot_take_saves_none() {
+        const KEPT: &str = "[bash]\nallow = [\"ls *\"]\n";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), KEPT);
+        let rules = [ToolKey::native("bash"), ToolKey::Wildcard].map(|tool| PermissionRule {
+            tool,
+            scope: Some("git *".into()),
+            effect: Effect::Allow,
+        });
+
+        let target = PermissionTarget::Global;
+        let saved = append_permission_rules_with_global(&rules, &target, Some(global.clone()));
+
+        assert!(saved.is_err());
+        let content = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert_eq!(content, KEPT);
+    }
+
+    /// Saved twice, as by two tabs that both asked for it.
     #[test_case("", "bash" ; "the_first_rule")]
     #[test_case("[bash]\nallow = [\"ls *\"]\n", "bash" ; "one_more_of_a_tool")]
     #[test_case("[mcp.github]\ndeny = [\"push\"]\n", "github.search" ; "of_a_server")]
@@ -5136,7 +5242,7 @@ mod tests {
         )
         .unwrap();
 
-        let second = first.with_saved(rule, RuleOrigin::Global);
+        let second = first.with_saved(&[rule.clone(), rule], RuleOrigin::Global);
 
         let read = load_permissions_inner(Some(&global), &project);
         assert_eq!(sorted_views(&second), sorted_views(&read));

@@ -1845,11 +1845,14 @@ session is the wrong machine.
 - **A saved rule that is removed** is gone from every session of the process at once, and nothing
   else changes for any of them. It can be removed also if somebody took it out of the file already.
   A session that opens while a rule goes reads its files once more. The tabs of a TUI share what
-  they read, so a new tab never does.
-- **Copies.** An "always" answer also leaves its rule in the session it was given in. That copy goes
-  with the saved rule: for a rule of the user in every session, for one of the project in the
-  sessions that trust the same project. The host cannot tell a copy from an equal rule the session
-  has on its own, so that one goes too. A stored session that is not open keeps its copy.
+  they read, so a new tab never does. What a process goes by changes under the lock of the file, so
+  an answer and a removal of one rule at the same time end up the same in both.
+- **Copies.** An "always" answer is a rule of its session until the file has it, and then of the
+  file alone. If the file cannot take all its rules it takes none, and they stay in the session. A
+  copy that stayed behind came back with a stored session after the user had removed the rule. Those
+  that older builds stored go with the saved rule in the sessions that are open: for a rule of the
+  user in every one, for one of the project in those that trust the same project. The host cannot
+  tell a copy from an equal rule the session has on its own, so that one goes too.
 - **An untrusted project's file** is read once, as the session opens, for the denies it may set. The
   list shows those, the client is told `project_read_only`, and the host never looks at the file
   again. The same holds for a file that came

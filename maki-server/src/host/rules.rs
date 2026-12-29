@@ -534,7 +534,7 @@ mod tests {
         );
     }
 
-    /// The answer left a copy in the session it was given in.
+    /// Nor is it left in there, or a session that opens later would bring it back.
     #[tokio::test]
     async fn an_always_answer_is_gone_from_its_session_too() {
         let rig = Rig::new(true);
@@ -544,11 +544,9 @@ mod tests {
         let unasked = rig.calls(&mut first, PermissionAnswer::Deny).await;
         assert_eq!(unasked, Some(ToolStatus::Done));
 
-        // It is the user's by now, so the session lists both, and another one that opens
-        // reads the one in the file.
+        // It is the user's by now, for this session as for another one that opens.
         let allow = rule(RuleLayer::Global, TARGET, RuleEffect::Allow);
-        let copy = rule(RuleLayer::Session, TARGET, RuleEffect::Allow);
-        assert_eq!(rig.rules(&mut first).await.rules, [copy, allow.clone()]);
+        assert_eq!(rig.rules(&mut first).await.rules, [allow.clone()]);
         let mut second = rig.open().await;
         assert_eq!(rig.rules(&mut second).await.rules, [allow.clone()]);
         rig.send(&second, remove(&allow)).await.unwrap();

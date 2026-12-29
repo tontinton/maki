@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use maki_config::{
     ConfigRuleView, DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule,
     PermissionTarget, PermissionsConfig, ProjectConfig, RuleOrigin, ToolKey,
-    append_permission_rule,
+    append_permission_rules,
 };
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
@@ -529,7 +529,8 @@ impl PermissionManager {
         session_id: Option<&SessionRef>,
     ) -> PermissionCheck {
         // A copy, since a path below may be on a disk that never answers, and the
-        // host takes this lock too.
+        // host takes this lock too. Ahead of the saved ones, as a rule moves from
+        // here to there and must not be missed on its way, see [`Self::save`].
         let session = self.session_rules_snapshot();
         let config = self.config.load();
         let plugin = self.plugin_rules.snapshot();
@@ -853,37 +854,37 @@ impl PermissionManager {
             scopes.to_vec()
         };
 
+        let effect = if answer.is_allow() {
+            Effect::Allow
+        } else {
+            Effect::Deny
+        };
+        let rules = resolved.into_iter().map(|scope| PermissionRule {
+            tool: tool.clone(),
+            scope: Some(scope),
+            effect,
+        });
+        let rules: Vec<_> = rules.collect();
+        let keep = || {
+            rules
+                .iter()
+                .for_each(|rule| self.add_session_rule(rule.clone()))
+        };
+
         match answer {
             PermissionAnswer::AllowOnce
             | PermissionAnswer::Deny
             | PermissionAnswer::DenyWithGuidance(_)
             | PermissionAnswer::Unattended => None,
             PermissionAnswer::AllowSession => {
-                for s in &resolved {
-                    self.add_session_rule(PermissionRule {
-                        tool: tool.clone(),
-                        scope: Some(s.clone()),
-                        effect: Effect::Allow,
-                    });
-                }
+                keep();
                 None
             }
             PermissionAnswer::AllowAlwaysProject
             | PermissionAnswer::AllowAlwaysGlobal
             | PermissionAnswer::DenyAlwaysProject
             | PermissionAnswer::DenyAlwaysGlobal => {
-                let effect = if answer.is_allow() {
-                    Effect::Allow
-                } else {
-                    Effect::Deny
-                };
-                for s in &resolved {
-                    self.add_session_rule(PermissionRule {
-                        tool: tool.clone(),
-                        scope: Some(s.clone()),
-                        effect,
-                    });
-                }
+                keep();
                 let Some(target) = self.persist_target(answer) else {
                     info!(
                         tool = %tool,
@@ -891,33 +892,18 @@ impl PermissionManager {
                     );
                     return None;
                 };
-                Some(PendingRules {
-                    tool: tool.clone(),
-                    scopes: resolved,
-                    effect,
-                    target,
-                })
+                Some(PendingRules { rules, target })
             }
         }
     }
 
-    /// The file has the rules of an always-answer from here on, and so do all forks.
-    /// Or a list would show them as the session's alone, and to remove them there
-    /// would leave them in the file.
-    fn keep_saved(&self, saved: &PendingRules) {
-        let file = match saved.target {
-            PermissionTarget::Global => RuleOrigin::Global,
-            PermissionTarget::Project(_) => RuleOrigin::Project,
-        };
-        for scope in &saved.scopes {
-            let rule = PermissionRule {
-                tool: saved.tool.clone(),
-                scope: Some(scope.clone()),
-                effect: saved.effect,
-            };
-            self.config
-                .rcu(|config| Arc::new(config.with_saved(rule.clone(), file)));
-        }
+    /// Moves the rules of an always-answer from the session to a file, or leaves them
+    /// all here. One that stayed behind would be stored with the session, and count
+    /// again there after the user removed it.
+    async fn save(&self, pending: PendingRules) -> Result<(), String> {
+        let saved = pending.write(Arc::clone(&self.config)).await?;
+        self.drop_session_rules(|rule| saved.contains(rule));
+        Ok(())
     }
 
     /// For a call a plugin escalated. Allow rules, defaults and yolo all turn
@@ -1095,12 +1081,9 @@ impl PermissionManager {
         let saved = self.apply_decision(&t2, &s2, &answer);
         drop(guard);
         if let Some(saved) = saved {
-            match saved.write().await {
-                Ok(saved) => self.keep_saved(&saved),
-                Err(e) => {
-                    let text = format!("{RULE_NOT_SAVED}: {e}");
-                    let _ = event_tx.send(AgentEvent::Notice { text });
-                }
+            if let Err(e) = self.save(saved).await {
+                let text = format!("{RULE_NOT_SAVED}: {e}");
+                let _ = event_tx.send(AgentEvent::Notice { text });
             }
             self.changed.send_replace(());
         }
@@ -1120,30 +1103,31 @@ impl PermissionManager {
 
 /// The rules an always-answer still has to save to a permissions file.
 struct PendingRules {
-    tool: ToolKey,
-    scopes: Vec<String>,
-    effect: Effect,
+    rules: Vec<PermissionRule>,
     target: PermissionTarget,
 }
 
 impl PendingRules {
-    /// Ends at the first scope the file does not take, as it takes no other either.
-    async fn write(self) -> Result<Self, String> {
+    /// Hands back the rules `config` has once the file has them. Both in one job, which
+    /// ends also if the call that asked is cancelled meanwhile.
+    async fn write(
+        self,
+        config: Arc<ArcSwap<PermissionsConfig>>,
+    ) -> Result<Vec<PermissionRule>, String> {
         blocking(move || {
-            let written = self.scopes.iter().try_for_each(|scope| {
-                append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
-                    .inspect_err(|e| {
-                        warn!(
-                            error = %e,
-                            tool = %self.tool,
-                            scope = %scope,
-                            effect = ?self.effect,
-                            target = ?self.target,
-                            "failed to persist permission rule"
-                        );
-                    })
-            });
-            written.map(|()| self)
+            let Self { rules, target } = self;
+            let file = match target {
+                PermissionTarget::Global => RuleOrigin::Global,
+                PermissionTarget::Project(_) => RuleOrigin::Project,
+            };
+            let keep = || {
+                config.rcu(|config| Arc::new(config.with_saved(&rules, file)));
+            };
+            if let Err(e) = append_permission_rules(&rules, &target, keep) {
+                warn!(error = %e, ?rules, ?target, "failed to persist permission rules");
+                return Err(e);
+            }
+            Ok(rules)
         })
         .await
     }
@@ -1448,6 +1432,11 @@ mod tests {
     fn mgr_with(config: PermissionsConfig, cwd: PathBuf) -> PermissionManager {
         let project_config = session_trusted(&cwd);
         PermissionManager::new(config, cwd, project_config, Arc::default())
+    }
+
+    fn scopes_of(pending: &PendingRules) -> Vec<&str> {
+        let rules = pending.rules.iter();
+        rules.filter_map(|rule| rule.scope.as_deref()).collect()
     }
 
     fn default_mgr() -> PermissionManager {
@@ -1977,10 +1966,12 @@ mod tests {
         if let Some(saved) =
             mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer)
         {
-            saved.write().await.unwrap();
+            mgr.save(saved).await.unwrap();
         }
 
-        assert_eq!(mgr.session_rules_snapshot().len(), 1);
+        // Only one of them has it, or a stored session would bring a removed one back.
+        assert_eq!(mgr.saved_rules().len(), usize::from(trusted));
+        assert_eq!(mgr.session_rules_snapshot().len(), usize::from(!trusted));
         assert_eq!(project.path().join(PROJECT_DIR).exists(), trusted);
         assert_eq!(project.path().join(PROJECT_PERMISSIONS).is_file(), trusted);
         let check = mgr.check(&ToolKey::native("bash"), "cargo test", None);
@@ -2065,7 +2056,7 @@ mod tests {
                 &PermissionAnswer::AllowAlwaysGlobal,
             )
             .expect("an always answer is saved");
-        assert_eq!(saved.scopes, std::slice::from_ref(&mcp));
+        assert_eq!(scopes_of(&saved), [mcp.as_str()]);
         let init = maki_dir.join("init.lua");
         let check = mgr.check(&write, &init.to_string_lossy(), None);
         assert_eq!(outcome(check), PROMPTS);
@@ -2281,7 +2272,7 @@ mod tests {
                 &PermissionAnswer::AllowAlwaysGlobal,
             )
             .expect("an always answer is saved");
-        assert_eq!(saved.scopes, ["cargo *", "git *"]);
+        assert_eq!(scopes_of(&saved), ["cargo *", "git *"]);
         assert!(matches!(
             mgr.check(&ToolKey::native("bash"), "cargo build", None),
             PermissionCheck::Allowed
@@ -2385,6 +2376,27 @@ mod tests {
         assert_eq!(view.origin, RuleOrigin::Project);
         let check = mgr.check(&ToolKey::native(BASH_TOOL), "curl -s example.com", None);
         assert_eq!(outcome(check), PROMPTS);
+    }
+
+    /// The file of an MCP rule keeps no scope, and the session's copy has a `*`. A fork
+    /// goes by the rule as well.
+    #[test_case("deepwiki.search", MCP_ARGS ; "of_a_server")]
+    #[test_case(BASH_TOOL, "rm -rf build" ; "of_a_command")]
+    #[tokio::test]
+    async fn a_saved_deny_leaves_no_copy_and_holds_in_every_tab(tool: &str, scope: &str) {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let fork = mgr.fork();
+        let tool = ToolKey::parse(tool).unwrap();
+        let answer = PermissionAnswer::DenyAlwaysProject;
+        let pending = mgr.apply_decision(&tool, &[scope.into()], &answer).unwrap();
+
+        mgr.save(pending).await.unwrap();
+
+        assert!(mgr.session_rules_snapshot().is_empty());
+        for mgr in [&mgr, &fork] {
+            assert_eq!(outcome(mgr.check(&tool, scope, None)), DENIED);
+        }
     }
 
     /// The answer still counts here, and the user hears that it will not last.
