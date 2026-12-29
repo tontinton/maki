@@ -1570,26 +1570,28 @@ fn a_rewind_whose_answer_got_lost_ahead_of_its_cut_goes_on() {
     );
 }
 
-/// The link broke with a rewind on its way, and the user heard that the host did not cut. So
-/// it must not do that when the rewind gets there after all.
+/// The link broke with a rewind on its way there, and the user typed on. He asked for the cut,
+/// so it comes once the host is back, and takes nothing of what he typed since.
 #[test]
-fn a_rewind_the_tab_gave_up_on_comes_too_late() {
+fn a_rewind_the_link_swallowed_cuts_once_the_host_is_back() {
     wired(
         REMOTE_LATENCY,
-        &[Type, Rest, Finish, Rest],
+        &[Type, Rest, Finish, Rest, Type, Rest, Finish, Rest],
         async |mut wire| {
-            let transcript = wire.phone.look().await.root.transcript.clone();
-            let to = Cursor {
-                message: transcript[0].id.clone(),
-                side: CursorSide::Before,
-            };
-            let key = wire.tab.queue.rewind(to.clone(), Vec::new());
-            wire.take(Cut).await?;
-            wire.take(Rest).await?;
-            let late = wire.phone.resend(key, Command::Rewind { to }).await;
-            ensure(late.is_err(), || format!("the host takes it: {late:?}"))?;
-            wire.take(Rest).await?;
-            ensure(!wire.said().await.is_empty(), || "it cut after all".into())
+            for step in [Rewind(1), Tick, Unplug, Type, Rest] {
+                wire.take(step).await?;
+                wire.note_sent();
+            }
+            let cut = wire.prompts[1].text.clone();
+            let typed = wire.prompts[2].text.clone();
+            let said = wire.said().await;
+            ensure(said.contains(&cut), || "the host heard of it".into())?;
+            wire.settle().await?;
+            let said = wire.said().await;
+            ensure(said.contains(&typed), || {
+                format!("{typed} is lost: {said:?}")
+            })?;
+            ensure(!said.contains(&cut), || format!("{cut} is still there"))
         },
     );
 }

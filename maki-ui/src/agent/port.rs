@@ -1,29 +1,14 @@
 //! A session as its tab reaches it, whichever process runs it.
 
+use std::collections::HashSet;
+
 use maki_agent::InputId;
-use maki_protocol::{
-    ApiError, CancelTarget, Command, CommandAck, CommandKey, LogEpoch, QueueItemId, ResumePoint,
-    Subscription,
-};
+use maki_protocol::{ApiError, Command, CommandAck, CommandKey, ResumePoint, Subscription};
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::Asked;
 use maki_server::{LocalPost, LocalSession, LocalWork};
 
-use super::shared_queue::mint_key;
-
 pub(crate) type Acked = Result<CommandAck, ApiError>;
-
-/// A command that went out again, and its answer to come.
-pub(crate) type Resent = (CommandKey, BoxFuture<'static, Acked>);
-
-/// A command that changes nothing, for its answer. The host keeps that under the key, which
-/// then does nothing else any more.
-pub(super) fn nothing() -> Command {
-    let item = QueueItemId(mint_key().0);
-    Command::Cancel {
-        target: CancelTarget::Item { item },
-    }
-}
 
 /// What a tab asks of its session. What only a session of this process can do has
 /// a default that does nothing.
@@ -34,8 +19,8 @@ pub(crate) trait SessionPort: Send + Sync {
     ///
     /// `local` is what the tab built itself. Any other process has only the command.
     ///
-    /// [`ApiError::Transport`] says that the command got lost on the way. If the host may
-    /// have it, that comes behind all the host told of it.
+    /// [`ApiError::Transport`] says that the command got lost on the way, or with a host
+    /// that restarted. Then it comes behind all the next one told.
     fn post(
         &self,
         key: CommandKey,
@@ -66,16 +51,18 @@ pub(crate) trait SessionPort: Send + Sync {
     /// tab called [`Self::restarted`].
     fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>>;
 
-    /// The tab read all that the host which restarted as `epoch` has. What was posted since
-    /// goes out, and ahead of that `lost`, oldest first, but for what is still on its way.
-    /// If a prompt `may_have_run` without a trace, none that went out before does again.
-    /// Returns the answers to come. No session of this process outlives its host.
-    fn restarted(
-        &self,
-        _epoch: &LogEpoch,
-        _lost: Vec<(CommandKey, Command)>,
-        _may_have_run: bool,
-    ) -> Vec<Resent> {
+    /// What was posted and never went out, so no host has seen it. A session of this process
+    /// has all at once.
+    fn unsent(&self) -> HashSet<CommandKey> {
+        HashSet::new()
+    }
+
+    /// The tab read all that the host which restarted has. What it posted goes out
+    /// now, but for the prompts that went to the last host, which the tab names in `again` if
+    /// it wants them still. Those go out oldest first, ahead of what is [`Self::unsent`].
+    /// Returns their answers to come, in their order. No session of this process outlives its
+    /// host.
+    fn restarted(&self, _again: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
         Vec::new()
     }
 }

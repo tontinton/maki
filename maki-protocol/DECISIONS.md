@@ -444,11 +444,17 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   one ahead of a prompt the transcript has: the host takes them in order, so it was dropped
   unheard. A compaction the last host had is not sent again, as it leaves no message to know it
   by. Nor is any prompt that went out, if the transcript has a summary the tab did not hear of,
-  since that may have taken its message. The user is told of both. A session without an answer
+  since that may have taken its message. A rewind on its way and a message to a subagent are not
+  sent again either. The user is told of all four. What only sets or names something goes out
+  again, ahead of the prompts. A session without an answer
   may have no file, so the tab opens it anew under its id. It has a session opened again up to 5
   times a minute. "Not seen to run" is left for a session that is over.
-- **After a lost link** a client subscribes again first, and then sends what has no ack under
-  its keys. So the events of a resend have a stream to come on.
+- **After a lost link** a client subscribes again first, and then sends all that has no ack, in
+  order and under its keys, a rewind too. So the events of a resend have a stream to come on.
+  Nothing else sends a command again: a host that refuses one with `Ended` or `NotSubscribed`
+  ends the stream too, and that leads to the next subscription. A prompt that was taken back
+  meanwhile stays away, and only its removal goes. Out of reach of the host a command waits, but
+  for a few that must not act late, like a rewind, which are refused at once.
 - A resend is known only while its prompt is in the transcript. Once a compaction or a rewind
   drops the prompt, a resend after a restart runs again. So a client that was away for long
   looks for a summary first, as a tab does. A rewind of another client that it did not hear of
@@ -460,7 +466,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - The cache holds a digest of each command, not the command, and a bounded number of
   keys, oldest out first. A resend of a key that left the cache acts as a new command,
   unless the key names an item still queued, one the agent runs, or a committed prompt.
-  So a client resends only right after a lost ack.
+  So a client resends only right after a lost ack. How many commands wait has no limit of its
+  own, since a person makes each of them, and far fewer than the host keeps acks for.
 - `QueueItemId` is the key of the command that queued the item. No command carries an
   idempotency field of its own.
 - A subscription whose stream dropped (connection lost, or the host dropped a slow

@@ -5,21 +5,21 @@
 //! file, no mailbox, and so no run of its own making. A prompt goes out as it was typed,
 //! and the host expands a command in it.
 
+use std::collections::HashSet;
 use std::future::ready;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::iter;
-use maki_acp::{LinkState, Outbox, RemoteHost, may_have_acted};
+use maki_acp::{LinkState, Outbox, RemoteHost};
 use maki_agent::channel::try_recv;
 use maki_agent::{CancelToken, CancelTrigger, InputId};
 use maki_protocol::{
-    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, LogEpoch, OpenSession,
-    RejectCode, ResumePoint, Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId,
-    SessionView, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, OpenSession, ResumePoint,
+    Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId, SessionView, StartConfig,
+    SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
@@ -33,7 +33,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use super::host::{HostUpdate, TabHost};
-use super::port::{Acked, Resent, SessionPort, nothing};
+use super::port::{Acked, SessionPort};
 use super::settings::Said;
 use super::shared_queue::{Start, TabQueue, mint_key, queue};
 use super::tui_subscriber;
@@ -53,7 +53,6 @@ pub(super) const REOPEN_PAUSE: Duration = Duration::from_secs(60);
 /// a far host, and short enough for a user who quits.
 const LEAVE_WAIT: Duration = Duration::from_secs(3);
 const LEFT: &str = "the tab left before the host confirmed it";
-const NOT_DONE: &str = "the link dropped, and the host did not do it";
 const BAD_ID: &str = "the host named a session no tab can be on";
 const NO_CONFIG: &str = "the host told no settings of the session";
 const CLOSED: &str = "another client closed it";
@@ -68,17 +67,22 @@ struct RemotePort {
     session: SessionId,
     subscription: Mutex<SubscriptionId>,
     outbox: Arc<Outbox>,
-    /// What the tab said last. A hold goes with its subscription, so each new one needs
-    /// it said again.
-    holds_wakes: AtomicBool,
+    said_last: Mutex<SaidLast>,
     leaving: CancelTrigger,
     unanswered: Arc<Unanswered>,
-    /// The draft as the tab said it last. A host that restarted has none, or an older one.
-    draft: Mutex<Command>,
     /// The last times, within [`REOPEN_PAUSE`].
     reopened_at: Mutex<Vec<Instant>>,
     told: Arc<Mutex<Told>>,
     over: Arc<OnceLock<String>>,
+}
+
+/// What the tab said last and says again. The lock is held as either goes out, or an older one
+/// said again could go out behind the newest.
+struct SaidLast {
+    /// A hold goes with its subscription, so each new one needs it said again.
+    holds_wakes: bool,
+    /// A host that restarted has none, or an older one.
+    draft: Command,
 }
 
 /// What the host told last.
@@ -202,13 +206,15 @@ impl RemoteTab {
             host,
             session,
             subscription: Mutex::new(subscription.id.clone()),
-            holds_wakes: AtomicBool::new(false),
+            said_last: Mutex::new(SaidLast {
+                holds_wakes: false,
+                draft: Command::SetDraft {
+                    text: view.draft.clone(),
+                    writers: view.draft_writers.clone(),
+                },
+            }),
             leaving: CancelToken::new().0,
             unanswered: Arc::clone(&unanswered),
-            draft: Mutex::new(Command::SetDraft {
-                text: view.draft.clone(),
-                writers: view.draft_writers.clone(),
-            }),
             reopened_at: Mutex::default(),
             told: Arc::new(Mutex::new(Told {
                 ended: None,
@@ -378,28 +384,6 @@ fn refused(message: impl Into<String>) -> ApiError {
     }
 }
 
-/// What the host answered to `command`, which the link took. It must not act this late if
-/// it did not yet, so its key is used up first: one the host acted on it refuses for
-/// anything else, and then it answers the command without doing it again. A host that
-/// restarted since knows no key, and then only its session shows what was done.
-async fn ask_again(outbox: &Outbox, key: CommandKey, command: Command) -> Acked {
-    loop {
-        match outbox.post(key.clone(), nothing()).await {
-            Ok(_) => return Err(refused(NOT_DONE)),
-            Err(ApiError::Rejected {
-                code: RejectCode::KeyReused,
-                ..
-            }) => {}
-            // Nobody heard, so the host may have done it.
-            Err(error) => return Err(error),
-        }
-        match outbox.post(key.clone(), command.clone()).await {
-            Err(ApiError::Transport { .. }) => {}
-            acked => return acked,
-        }
-    }
-}
-
 impl RemotePort {
     fn subscription(&self) -> MutexGuard<'_, SubscriptionId> {
         lock(&self.subscription)
@@ -519,44 +503,25 @@ impl RemotePort {
 
     /// An empty one stays unsaid, or it would wipe the draft of another client.
     fn say_draft(&self) {
-        let draft = lock(&self.draft).clone();
-        if matches!(&draft, Command::SetDraft { text, .. } if !text.is_empty()) {
-            drop(self.outbox.post(mint_key(), draft));
+        let said = lock(&self.said_last);
+        if matches!(&said.draft, Command::SetDraft { text, .. } if !text.is_empty()) {
+            drop(self.outbox.post(mint_key(), said.draft.clone()));
         }
     }
 
-    /// What comes of the command `key` whose `ack` the outbox owes, with the command itself if
-    /// it is a rewind.
-    fn answer(
-        &self,
-        key: CommandKey,
-        rewind: Option<Command>,
-        ack: BoxFuture<'static, Acked>,
-    ) -> BoxFuture<'static, Acked> {
-        let outbox = Arc::clone(&self.outbox);
+    /// The user is told if the host owes `ack` for long.
+    fn awaited(&self, ack: BoxFuture<'static, Acked>) -> BoxFuture<'static, Acked> {
         let awaited = self.unanswered.wait();
         Box::pin(async move {
             let _awaited = awaited;
-            match ack.await {
-                Err(lost) if may_have_acted(&lost) => match rewind {
-                    Some(rewind) => ask_again(&outbox, key, rewind).await,
-                    None => {
-                        // Behind all the host told of it by then.
-                        let _ = outbox.post(mint_key(), nothing()).await;
-                        Err(lost)
-                    }
-                },
-                // No file of this process keeps what a session that ended did not take, so
-                // it is as lost as on the way there.
-                Err(ended @ ApiError::Ended { .. }) => Err(refused(ended.to_string())),
-                acked => acked,
-            }
+            ack.await
         })
     }
 
     /// Right behind each new subscription of the outbox.
     fn say_hold(&self) {
-        if self.holds_wakes.load(Ordering::Acquire) {
+        let said = lock(&self.said_last);
+        if said.holds_wakes {
             let hold = Command::HoldWakes { on: true };
             drop(self.outbox.post(mint_key(), hold));
         }
@@ -595,33 +560,27 @@ impl SessionPort for RemotePort {
         command: Command,
         _local: Option<LocalWork>,
     ) -> BoxFuture<'static, Acked> {
+        let mut said = lock(&self.said_last);
         match &command {
-            Command::HoldWakes { on } => self.holds_wakes.store(*on, Ordering::Release),
-            Command::SetDraft { .. } => lock(&self.draft).clone_from(&command),
+            Command::HoldWakes { on } => said.holds_wakes = *on,
+            Command::SetDraft { .. } => said.draft.clone_from(&command),
             _ => {}
         }
-        let rewind = matches!(command, Command::Rewind { .. }).then(|| command.clone());
-        let ack = self.outbox.post(key.clone(), command);
-        self.answer(key, rewind, ack)
+        self.awaited(self.outbox.post(key, command))
     }
 
-    fn restarted(
-        &self,
-        epoch: &LogEpoch,
-        lost: Vec<(CommandKey, Command)>,
-        may_have_run: bool,
-    ) -> Vec<Resent> {
+    fn unsent(&self) -> HashSet<CommandKey> {
+        self.outbox.unsent()
+    }
+
+    fn restarted(&self, again: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
         lock(&self.told).is_behind = false;
         let id = self.subscription().clone();
-        let resent = self
-            .outbox
-            .restarted(id, epoch.clone(), lost, may_have_run)
-            .into_iter();
-        let resent = resent.map(|(key, ack)| (key.clone(), self.answer(key, None, ack)));
-        let resent = resent.collect();
+        let acks = self.outbox.restarted(id, again).into_iter();
+        let acks = acks.map(|ack| self.awaited(ack)).collect();
         self.say_hold();
         self.say_draft();
-        resent
+        acks
     }
 
     fn leave(&self) -> Option<InputId> {
@@ -686,7 +645,7 @@ impl SessionPort for RemotePort {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::fs;
     use std::future::ready;
     use std::mem;
@@ -705,8 +664,9 @@ mod tests {
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CommandInfo, CommittedMessage,
         ConfigChange, ContextFill, Cursor, CursorSide, MessageId, Mode, ModelInfo, OpenSession,
-        PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption, SessionConfig,
-        SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
+        PermissionAsk, PlanFile, ProjectAnswers, Question, QuestionOption, RejectCode,
+        SessionConfig, SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId,
+        ToolStatus,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;

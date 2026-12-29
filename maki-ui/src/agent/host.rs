@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use futures::future::{Fuse, FusedFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
+use maki_acp::is_unanswered;
+use maki_agent::command::{COMMAND_PREFIX, COMPACT_NAME};
 use maki_agent::{AgentEvent, Envelope, EventStreamGuard};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
@@ -42,6 +44,7 @@ use crate::animation::SPINNER_FRAME;
 pub(super) const DROPPED: &str = "Not sent";
 const UNRUN: &str = "The session ended before this was seen to run";
 const HOST_RESTARTED: &str = "the host restarted in the middle of the run";
+const MAY_HAVE_RUN: &str = "the host restarted, and it may have run";
 pub(super) const DROPPED_ON: &str = "dropped on";
 const STOP: &str = "The stop";
 const ANSWER: &str = "The answer";
@@ -606,7 +609,7 @@ impl TabHost {
                             if let Some((epoch, before)) = new_epoch.take().zip(before)
                                 && epoch != resume.epoch
                             {
-                                self.send_again(session, &epoch, before);
+                                self.send_again(session, before);
                                 resume.epoch = epoch;
                             }
                         }
@@ -635,9 +638,10 @@ impl TabHost {
                 () = self.bodies.due() => self.tell_bodies(),
                 Some(posted) = self.posted.recv() => self.await_ack(posted),
                 Some((asked, acked)) = self.acks.next(), if !self.acks.is_empty() => {
-                    // No event tells of what the link refused. The port held back a refusal
-                    // of what may have got there, until all that tells of it was read.
-                    if is_current || acked.as_ref().is_err_and(is_of_the_link) {
+                    // No event tells of what the link refused, but for what may have got
+                    // there. What a restart took is refused once all the next host told is read.
+                    let is_refusal = |error| is_of_the_link(error) && !is_unanswered(error);
+                    if is_current || acked.as_ref().is_err_and(is_refusal) {
                         self.answered(asked, acked);
                     } else {
                         self.early.push((asked, acked));
@@ -678,32 +682,40 @@ impl TabHost {
         self.config.as_ref().is_some_and(|it| it.workflow)
     }
 
-    /// The host that restarted as `epoch` told all it has, so what it lacks of the tab goes
+    /// The host that restarted told all it has, so what it lacks of the tab goes
     /// out once more. A host knows a prompt by its key, so one it has after all does not run
-    /// again. A session opens without its workflow mode, which each prompt runs under. What
-    /// the tab knew `before` says whether there is a summary it did not hear of.
+    /// again. A session opens without its workflow mode, which each prompt runs under.
+    ///
+    /// A prompt is known by its message. A compaction leaves none, and takes those before it.
+    /// So nothing says of a compaction that went out, or of any prompt that did if there is a
+    /// summary the tab did not know `before`, that it has yet to run. Those the user is told.
     fn send_again(
-        &self,
+        &mut self,
         session: &dyn SessionPort,
-        epoch: &LogEpoch,
         (had_workflow, summary): (bool, Option<MessageId>),
     ) {
-        let may_have_run = self.summary != summary;
-        let workflow = (had_workflow && !self.has_workflow()).then(mint_key);
-        let change = ConfigChange::Workflow { on: true };
-        let change = workflow
-            .clone()
-            .map(|key| (key, Command::Config { change }));
-        let lost = change.into_iter().chain(self.queue.unlisted()).collect();
-        for (key, ack) in session.restarted(epoch, lost, may_have_run) {
-            let asked = if workflow.as_ref() == Some(&key) {
-                Asked::Change(key)
-            } else {
-                let item = QueueItemId(key.0);
-                self.queue.sent_again(&item);
-                Asked::Item(item)
-            };
+        let is_behind_a_summary = self.summary != summary;
+        let sent = self.queue.unlisted().into_iter();
+        let (lost, mut again): (Vec<_>, Vec<_>) =
+            sent.partition(|(_, command)| is_behind_a_summary || is_compaction(command));
+        let item = |(key, _): &(CommandKey, Command)| QueueItemId(key.0.clone());
+        let mut asked: Vec<_> = again.iter().map(|sent| Asked::Item(item(sent))).collect();
+        for sent in &again {
+            self.queue.sent_again(&item(sent));
+        }
+        if had_workflow && !self.has_workflow() {
+            let change = ConfigChange::Workflow { on: true };
+            let key = mint_key();
+            asked.insert(0, Asked::Change(key.clone()));
+            again.insert(0, (key, Command::Config { change }));
+        }
+        for (asked, ack) in asked.into_iter().zip(session.restarted(again)) {
             self.await_ack(Posted { asked, ack });
+        }
+        let message = MAY_HAVE_RUN.to_owned();
+        let error = ApiError::Transport { message };
+        for sent in &lost {
+            self.refused(Asked::Item(item(sent)), &error);
         }
     }
 
@@ -1185,6 +1197,16 @@ impl TabHost {
             self.tell(update);
         }
     }
+}
+
+/// Whether the host compacts for `command`, also if it was typed as a prompt.
+fn is_compaction(command: &Command) -> bool {
+    let (Command::Prompt { input } | Command::Steer { input }) = command else {
+        return matches!(command, Command::Compact { .. });
+    };
+    let line = input.text.trim().strip_prefix(COMMAND_PREFIX);
+    let name = line.and_then(|line| line.split(char::is_whitespace).next());
+    name.is_some_and(|name| name.eq_ignore_ascii_case(COMPACT_NAME))
 }
 
 /// Nobody can tell whether `what` got to the host.

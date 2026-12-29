@@ -52,7 +52,6 @@ use super::script::{Censor, Script};
 use super::stored::Wanted;
 use super::{Feed, Step, TRACE_VAR, outline};
 use crate::OpenSession;
-use crate::agent::port::Acked;
 use crate::agent::shared_queue::mint_key;
 use crate::agent::{DRAFT_GAP, HostUpdate, tui_subscriber};
 use crate::app::{App, Mode, Msg, QueuedMessage, SubmitOutcome};
@@ -200,12 +199,6 @@ impl<H: Reachable> Phone<H> {
             let _ = host.api().send(&by, named, command).await;
         });
         (key, sent)
-    }
-
-    /// A command of somebody else that comes again.
-    pub(super) async fn resend(&self, key: CommandKey, command: Command) -> Acked {
-        let by = &self.subscription.id;
-        self.host.api().send(by, key, command).await
     }
 
     /// Returns the item the command queues, if it does.

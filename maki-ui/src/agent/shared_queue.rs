@@ -298,6 +298,22 @@ pub(super) struct Drain {
 }
 
 impl Entries {
+    /// Lists `queued` under the item `key` names. `None` when Esc already covers
+    /// its run or the session is stopping, and then it goes nowhere.
+    ///
+    /// The caller posts it before it lets go of the lock, or [`QueueFeed::unlisted`] could
+    /// take one that has yet to be posted for one that went out.
+    fn list(&mut self, key: &CommandKey, queued: &QueueItem) -> Option<QueueItemId> {
+        let item = QueueItemId(key.0.clone());
+        if self.withdrawn || queued.run_id() < self.first_live {
+            return None;
+        }
+        self.items.push(Entry::of(item.clone(), queued));
+        self.runs.insert(item.clone(), queued.run_id());
+        self.unanswered.push(item.clone());
+        Some(item)
+    }
+
     /// The prompts among `entries` that go out again if the session ends now.
     fn waiting<'a>(&self, entries: impl Iterator<Item = &'a Entry>) -> Vec<Waiting> {
         let live = entries.filter(|entry| !self.taken_back.contains(&entry.item));
@@ -480,20 +496,6 @@ impl Shared {
         let said = &self.host.as_ref()?.said;
         Some(said.lock().unwrap_or_else(PoisonError::into_inner))
     }
-
-    /// Lists `queued` under the item `key` names. `None` when Esc already covers
-    /// its run or the session is stopping, and then it goes nowhere.
-    fn list(&self, key: &CommandKey, queued: &QueueItem) -> Option<QueueItemId> {
-        let item = QueueItemId(key.0.clone());
-        let mut entries = self.entries();
-        if entries.withdrawn || queued.run_id() < entries.first_live {
-            return None;
-        }
-        entries.items.push(Entry::of(item.clone(), queued));
-        entries.runs.insert(item.clone(), queued.run_id());
-        entries.unanswered.push(item.clone());
-        Some(item)
-    }
 }
 
 /// The UI's end: what the panel shows, and every change the tab makes to
@@ -543,7 +545,8 @@ impl TabQueue {
     /// stopping, and then it goes nowhere.
     pub(crate) fn push(&self, queued: QueueItem) -> Option<QueueItemId> {
         let key = mint_key();
-        let item = self.shared.list(&key, &queued)?;
+        let mut entries = self.shared.entries();
+        let item = entries.list(&key, &queued)?;
         if let Some(host) = self.shared.host() {
             let (command, local) = command_of(queued);
             let _ = self.posted.send(Posted {
@@ -558,9 +561,10 @@ impl TabQueue {
     /// step, so no save of its has only some.
     pub(crate) fn push_all(&self, queued: Vec<QueueItem>) -> Vec<Option<QueueItemId>> {
         let mut posts = Vec::with_capacity(queued.len());
+        let mut entries = self.shared.entries();
         let list = |queued: QueueItem| {
             let key = mint_key();
-            let item = self.shared.list(&key, &queued)?;
+            let item = entries.list(&key, &queued)?;
             let (command, local) = command_of(queued);
             let local = Some(local);
             posts.push(LocalPost {
@@ -1092,13 +1096,6 @@ impl QueueFeed {
         for item in &passed {
             entries.gone(item);
         }
-        drop(entries);
-        // One the last host never answered would else go out to the next.
-        for item in passed.iter().cloned() {
-            if let Some(host) = self.shared.host() {
-                drop(host.post(mint_key(), Command::QueueRemove { item }, None));
-            }
-        }
         passed
     }
 
@@ -1130,15 +1127,16 @@ impl QueueFeed {
         }
     }
 
-    /// What the host does not list, as it went out, oldest first.
+    /// What went out and the host does not list, oldest first. See [`Entries::list`].
     pub(super) fn unlisted(&self) -> Vec<(CommandKey, Command)> {
         let entries = self.shared.entries();
+        let unsent = self.shared.host().map(SessionPort::unsent);
+        let unsent = unsent.unwrap_or_default();
         let unlisted = entries.items.iter().filter(|entry| !entry.confirmed);
         unlisted
-            .map(|entry| {
-                let (command, _) = command_of(entry.queued.clone());
-                (CommandKey(entry.item.0.clone()), command)
-            })
+            .map(|entry| (CommandKey(entry.item.0.clone()), &entry.queued))
+            .filter(|(key, _)| !unsent.contains(key))
+            .map(|(key, queued)| (key, command_of(queued.clone()).0))
             .collect()
     }
 
@@ -1372,10 +1370,14 @@ fn command_of(queued: QueueItem) -> (Command, LocalWork) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
     use std::slice;
+    use std::sync::{OnceLock, Weak};
 
-    use maki_agent::InputSource;
-    use maki_protocol::{CursorSide, MessageId};
+    use maki_agent::{InputId, InputSource};
+    use maki_protocol::{CursorSide, MessageId, Mode, ResumePoint, Subscription};
+    use maki_server::persist::Asked as Wished;
+    use maki_storage::sessions::{SessionMeta, StoredThinking};
     use test_case::test_case;
 
     use super::*;
@@ -1384,6 +1386,8 @@ mod tests {
     const SECOND: &str = "second";
     const THIRD: &str = "third";
     const STALE_ANSWER: &str = "an answer of the host before was taken for the new one's";
+    const HALF_SENT: &str = "the queue shows a prompt before it is posted";
+    const NOT_SENT: &str = "a prompt that never went out passes for one that did";
     const GUIDANCE: &str = "keep the failing test names";
     const RUN_ID: u64 = 4;
     const SESSION: &str = "session-stopping";
@@ -1732,6 +1736,71 @@ mod tests {
         assert!(!feed.took_unheard(&second), "{STALE_ANSWER}");
         assert!(tab.text_messages().contains(&SECOND.to_owned()));
         assert!(feed.took_unheard(&second));
+    }
+
+    /// A host out of reach, where all that is posted waits.
+    #[derive(Default)]
+    struct Away {
+        tab: OnceLock<Weak<Shared>>,
+        posted: Mutex<HashSet<CommandKey>>,
+    }
+
+    impl SessionPort for Away {
+        fn post(
+            &self,
+            key: CommandKey,
+            _: Command,
+            _: Option<LocalWork>,
+        ) -> BoxFuture<'static, Acked> {
+            let tab = self.tab.get().and_then(Weak::upgrade).unwrap();
+            assert!(tab.entries.try_lock().is_err(), "{HALF_SENT}");
+            self.posted.lock().unwrap().insert(key);
+            Box::pin(pending())
+        }
+
+        fn unsent(&self) -> HashSet<CommandKey> {
+            self.posted.lock().unwrap().clone()
+        }
+
+        fn leave(&self) -> Option<InputId> {
+            None
+        }
+
+        fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
+            Box::pin(pending())
+        }
+    }
+
+    /// The task of the tab asks what went out to the last host while the user types.
+    #[test_case(|tab, queued| tab.push(queued) ; "alone")]
+    #[test_case(|tab, queued| tab.push_all(vec![queued]).remove(0) ; "with_others")]
+    fn a_prompt_that_waits_never_passes_for_one_that_went_out(
+        push: fn(&TabQueue, QueueItem) -> Option<QueueItemId>,
+    ) {
+        let away = Arc::new(Away::default());
+        let wished = Wished {
+            thinking: StoredThinking::Off,
+            thinking_explicit: false,
+            fast: false,
+        };
+        let (tab, feed, _posted) = queue(Some(Start {
+            host: Arc::clone(&away) as _,
+            config: SessionConfig {
+                model: SESSION.into(),
+                mode: Mode::Build,
+                thinking: None,
+                fast: false,
+                yolo: false,
+                workflow: false,
+                context_window: None,
+            },
+            said: Said::starting(&SessionMeta::default(), wished),
+        }));
+        assert!(away.tab.set(Arc::downgrade(&tab.shared)).is_ok());
+
+        assert!(push(&tab, message(FIRST, RUN_ID, false)).is_some());
+        assert_eq!(tab.text_messages(), [FIRST]);
+        assert!(feed.unlisted().is_empty(), "{NOT_SENT}");
     }
 
     /// He took it back, and the host may not have heard of that.

@@ -261,10 +261,14 @@ impl Shared {
         });
     }
 
-    /// Resolves once the host is out of reach for good.
-    pub(crate) async fn given_up(&self) {
+    /// Resolves once the host is out of reach for good, with why.
+    pub(crate) async fn given_up(&self) -> ApiError {
         let mut link = self.link.subscribe();
-        let _ = link.wait_for(|link| matches!(link, Link::Gone(_))).await;
+        let gone = link.wait_for(|link| matches!(link, Link::Gone(_))).await;
+        match gone.as_deref() {
+            Ok(Link::Gone(error)) => error.clone(),
+            _ => transport(HOST_GONE),
+        }
     }
 
     /// Never one that closed already: the redial is about to replace it.
@@ -381,18 +385,19 @@ impl Shared {
         }
     }
 
-    /// Where a command of `subscription` goes out now. `None` while calls
-    /// would wait, and once its stream ended, which the caller answers with a
-    /// new subscription.
-    pub(crate) fn live(&self, subscription: &SubscriptionId) -> Option<Connection> {
+    /// Where a command of `subscription` goes out now, and the stream its
+    /// events come on. `None` while calls would wait, and once that stream
+    /// ended, which the caller answers with a new subscription.
+    pub(crate) fn live(&self, subscription: &SubscriptionId) -> Option<(Connection, StreamTag)> {
         let conn = match &*self.link.borrow() {
             Link::Up(conn) if !conn.is_closed() => conn.clone(),
             _ => return None,
         };
         let feeds = lock(&self.feeds);
-        let mut read = feeds.open.values();
-        let is_read = read.any(|feed| feed.subscription.as_ref() == Some(subscription));
-        is_read.then_some(conn)
+        let read = feeds.open.iter();
+        let read = read.filter(|(_, feed)| feed.subscription.as_ref() == Some(subscription));
+        let stream = read.map(|(stream, _)| *stream).max()?;
+        Some((conn, stream))
     }
 
     /// Nothing to tell while dialing again: the lost connection dropped
