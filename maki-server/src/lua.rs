@@ -8,11 +8,15 @@
 //! nothing here unregisters on drop. The read provider holds only `Arc`s of
 //! plain data, so dropping it never touches the VM.
 
+#[cfg(any(test, feature = "testing"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use maki_agent::headless::PromptSlots;
 use maki_agent::prompt::ResolvedPrompts;
+#[cfg(any(test, feature = "testing"))]
+use maki_agent::{AgentEvent, SessionEvents};
 use maki_agent::{AgentMode, Envelope, EventSender, RunOrigin, SessionEndReason};
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
@@ -27,6 +31,10 @@ const ASK_PERMISSION: &str = "permission";
 const ASK_QUESTION: &str = "question";
 const ASK_AUTH: &str = "auth";
 const ASK_UNKNOWN: &str = "unknown";
+
+/// Hears all a session says, for tests that know it by that alone.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) type Observer = Arc<dyn Fn(&Envelope) + Send + Sync>;
 
 /// The plugin host of a process, shared by every session runtime it runs.
 #[derive(Clone)]
@@ -227,13 +235,15 @@ pub struct PluginFeed(Arc<Feed>);
 struct Feed {
     listening: Mutex<Option<LuaSession>>,
     runs_ended: AtomicUsize,
+    #[cfg(any(test, feature = "testing"))]
+    observer: OnceLock<Observer>,
 }
 
 impl PluginFeed {
     pub(crate) fn to(session: Option<LuaSession>) -> Self {
         Self(Arc::new(Feed {
             listening: Mutex::new(session),
-            runs_ended: AtomicUsize::new(0),
+            ..Feed::default()
         }))
     }
 
@@ -248,6 +258,38 @@ impl PluginFeed {
         if let Some(session) = &*listening {
             session.observe(envelope, origin);
         }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn observe(&self, observer: Observer) {
+        let _ = self.0.observer.set(observer);
+    }
+
+    /// Apart from [`Self::hear`], so what goes wrong there is not what the observer hears.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn tell_observer(&self, envelope: &Envelope) {
+        if let Some(observer) = self.0.observer.get() {
+            observer(envelope);
+        }
+    }
+
+    /// The observer also hears that `events` ended, and what comes too late for
+    /// everybody else.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn hear_late(&self, mut events: SessionEvents) {
+        let Some(observer) = self.0.observer.get().cloned() else {
+            return;
+        };
+        observer(&Envelope {
+            event: AgentEvent::StreamClosed,
+            subagent: None,
+            run_id: 0,
+        });
+        tokio::spawn(async move {
+            while let Some(envelope) = events.late_for_test().await {
+                observer(&envelope);
+            }
+        });
     }
 
     /// How many root runs ended by what plugins heard. A failure outside any run

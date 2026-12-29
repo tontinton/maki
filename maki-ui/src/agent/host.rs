@@ -1,26 +1,22 @@
 //! The tab's end of its session on the host. The host queues, batches,
 //! steers, dispatches and cancels the tab's runs, see [`TabQueue`], and
 //! this hands the tab every event the host publishes, in order, as any other
-//! client gets it. What no such event carries yet the tab reads off the
-//! runtime's own events, which come on the tab's stream and of which the host
-//! folds a copy.
+//! client gets it.
 //!
 //! [`TabQueue`]: super::shared_queue::TabQueue
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::future::{pending, ready};
 use std::mem;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use futures::future::{Fuse, FusedFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_acp::is_unanswered;
 use maki_agent::command::{COMMAND_PREFIX, COMPACT_NAME};
-use maki_agent::{AgentEvent, Envelope, EventStreamGuard};
+#[cfg(test)]
+use maki_agent::{AgentEvent, Envelope};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandKey, ConfigChange,
@@ -33,12 +29,13 @@ use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::Recorder;
 use maki_server::{LocalSession, WRITER_DRAIN};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::port::{Acked, SessionPort};
 use super::shared_queue::{Asked, Drain, Posted, QueueFeed, mint_key};
+#[cfg(test)]
+use super::spoken::Speaker;
 use crate::animation::SPINNER_FRAME;
 
 pub(super) const DROPPED: &str = "Not sent";
@@ -149,130 +146,6 @@ pub(crate) enum HostUpdate {
         item: QueueItemId,
         note: Option<String>,
     },
-}
-
-/// What every runtime of the tab says, kept by the tab rather than by any
-/// runtime: a call moved to the background and a subagent a plugin adopted
-/// outlive the runtime that started them, so they keep reporting here after
-/// the tab took another session. One host reads it at a time, and hands
-/// each event's copy to the session of the runtime that said it.
-#[derive(Clone)]
-pub(super) struct TabStream {
-    tx: UnboundedSender<Envelope>,
-    rx: Arc<Mutex<UnboundedReceiver<Envelope>>>,
-    routes: Arc<StdMutex<Vec<Route>>>,
-    /// Whether the tab gets a copy of the deltas too, for the tests that feed
-    /// it nothing else. In production it only draws them from the host's stream.
-    #[cfg(test)]
-    copies_deltas: Arc<AtomicBool>,
-}
-
-/// Where the events of the runs from `runs_from` on go besides the tab.
-struct Route {
-    runs_from: u64,
-    /// Dropped once the session's last word came through, which ends its
-    /// events after every copy before.
-    feed: Option<EventStreamGuard>,
-}
-
-impl Default for TabStream {
-    fn default() -> Self {
-        let (tx, rx) = unbounded_channel();
-        Self {
-            tx,
-            rx: Arc::new(Mutex::new(rx)),
-            routes: Arc::default(),
-            #[cfg(test)]
-            copies_deltas: Arc::new(AtomicBool::new(true)),
-        }
-    }
-}
-
-impl TabStream {
-    /// Where a runtime of the tab speaks.
-    pub(super) fn sender(&self) -> UnboundedSender<Envelope> {
-        self.tx.clone()
-    }
-
-    fn routes(&self) -> MutexGuard<'_, Vec<Route>> {
-        self.routes.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The session serving the runs from `runs_from` on. Each session the
-    /// tab takes names a later first run, so the routes stay in order.
-    pub(super) fn route(&self, runs_from: u64, feed: EventStreamGuard) {
-        self.routes().push(Route {
-            runs_from,
-            feed: Some(feed),
-        });
-    }
-
-    #[cfg(test)]
-    fn copies_deltas(&self) -> bool {
-        self.copies_deltas.load(Ordering::Relaxed)
-    }
-
-    #[cfg(not(test))]
-    fn copies_deltas(&self) -> bool {
-        false
-    }
-
-    /// As in production, from here on.
-    #[cfg(test)]
-    pub(super) fn keep_deltas_from_the_tab(&self) {
-        self.copies_deltas.store(false, Ordering::Relaxed);
-    }
-
-    /// A call the session moved can still end. So its route goes on claiming its runs, or
-    /// the session before would get them, until no older one is open.
-    fn unroute(&self, runs_from: u64) {
-        let mut routes = self.routes();
-        let closed = routes.iter_mut().filter(|it| it.runs_from == runs_from);
-        closed.for_each(|route| route.feed = None);
-        let open = routes.iter().position(|route| route.feed.is_some());
-        let over = open.unwrap_or(routes.len());
-        routes.drain(..over);
-    }
-
-    /// The session's copy follows the tab's, so the tab has it by the time the
-    /// host tells what it led to. Deltas come by the thousand and go to the
-    /// session alone, uncopied. So does a session's own last word, which ends
-    /// its events.
-    fn pass_on(&self, envelope: Envelope, tab: &UnboundedSender<Envelope>) {
-        let run_id = envelope.run_id;
-        if envelope.closes_stream() {
-            self.unroute(run_id);
-            // The model of the tab has to know what came too late for the host.
-            #[cfg(test)]
-            if !self.copies_deltas() {
-                let _ = tab.send(envelope);
-            }
-            return;
-        }
-        let feed = route_of(&self.routes(), run_id)
-            .and_then(|route| Some(route.feed.as_ref()?.sender(run_id)));
-        let Some(feed) = feed else {
-            let _ = tab.send(envelope);
-            return;
-        };
-        let for_session = if !self.copies_deltas() && is_delta(&envelope.event) {
-            envelope
-        } else {
-            let copy = envelope.duplicate();
-            let _ = tab.send(envelope);
-            copy
-        };
-        let _ = feed.send_envelope(for_session);
-    }
-}
-
-fn is_delta(event: &AgentEvent) -> bool {
-    matches!(
-        event,
-        AgentEvent::TextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ProgressUpdate { .. }
-    )
 }
 
 /// What live bodies gained since the tab last heard of any. A chatty tool
@@ -413,56 +286,10 @@ fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
     true
 }
 
-/// The session run `run_id` belongs to: the last one whose runs start no
-/// later.
-fn route_of(routes: &[Route], run_id: u64) -> Option<&Route> {
-    routes.iter().rev().find(|route| route.runs_from <= run_id)
-}
-
-/// What the runtime of a session in this process says. The tab reads it first and hands
-/// the session its copy.
-struct Tap {
-    stream: TabStream,
-    tab: UnboundedSender<Envelope>,
-    runs_from: u64,
-    /// The stream, once the host before let go of it.
-    held: Option<OwnedMutexGuard<UnboundedReceiver<Envelope>>>,
-}
-
-impl Tap {
-    async fn pass_on(&mut self) -> Infallible {
-        let held = match self.held.take() {
-            Some(held) => held,
-            None => Arc::clone(&self.stream.rx).lock_owned().await,
-        };
-        let held = self.held.insert(held);
-        while let Some(envelope) = held.recv().await {
-            self.stream.pass_on(envelope, &self.tab);
-        }
-        pending().await
-    }
-
-    /// The session is over, so the next host reads on.
-    fn let_go(mut self) {
-        if let Some(mut held) = self.held.take() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "runs on a tokio worker, which has a parker of its own"
-            )]
-            while let Ok(envelope) = held.try_recv() {
-                self.stream.pass_on(envelope, &self.tab);
-            }
-        }
-        self.stream.unroute(self.runs_from);
-    }
-}
-
 pub(super) struct TabHost {
-    /// `None` for a session on another host.
-    tap: Option<Tap>,
     /// Where the WP2 harness waits for the drain of its own runs.
     #[cfg(test)]
-    drains: UnboundedSender<Envelope>,
+    drains: Option<Speaker>,
     /// The session as its host stores it. Sealed for one on another host.
     saved: Recorder,
     queue: QueueFeed,
@@ -497,25 +324,14 @@ pub(super) struct TabHost {
 
 impl TabHost {
     pub(super) fn new(
-        (stream, agent_tx): (TabStream, UnboundedSender<Envelope>),
         saved: Recorder,
-        (queue, posted): (QueueFeed, UnboundedReceiver<Posted>),
-        runs_from: u64,
+        queue: (QueueFeed, UnboundedReceiver<Posted>),
         updates: UnboundedSender<HostUpdate>,
     ) -> Self {
-        let mut host = Self::remote((queue, posted), updates);
-        #[cfg(test)]
-        {
-            host.drains = agent_tx.clone();
+        Self {
+            saved,
+            ..Self::remote(queue, updates)
         }
-        host.saved = saved;
-        host.tap = Some(Tap {
-            stream,
-            tab: agent_tx,
-            runs_from,
-            held: None,
-        });
-        host
     }
 
     /// For a session another process runs and stores.
@@ -524,9 +340,8 @@ impl TabHost {
         updates: UnboundedSender<HostUpdate>,
     ) -> Self {
         Self {
-            tap: None,
             #[cfg(test)]
-            drains: unbounded_channel().0,
+            drains: None,
             saved: Recorder::default(),
             queue,
             posted,
@@ -545,24 +360,21 @@ impl TabHost {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn telling_drains(self, drains: Speaker) -> Self {
+        Self {
+            drains: Some(drains),
+            ..self
+        }
+    }
+
     /// Serves a session of this process until it ended, which only teardown does: Esc
-    /// ends a run, never the session. After a session swap the old host holds the
-    /// stream until its own session ended, so this one waits for it, and
-    /// whichever reads it hands each event to the session it belongs to.
+    /// ends a run, never the session.
     ///
     /// The session is on disk once it ended. One whose host died without a word
     /// is stored here instead.
     pub(super) async fn serve(mut self, session: Arc<LocalSession>, subscription: Subscription) {
-        let mut tap = self.tap.take();
-        let ended = tokio::select! {
-            biased;
-            never = spoken(tap.as_mut()) => match never {},
-            ended = self.listen(&*session, subscription) => ended,
-        };
-        // Ahead of the write below, so the next host reads on.
-        if let Some(tap) = tap {
-            tap.let_go();
-        }
+        let ended = self.listen(&*session, subscription).await;
         self.saved.close();
         if let Some(flushed) = self.saved.flush().filter(|_| !ended) {
             let _ = timeout(WRITER_DRAIN, flushed).await;
@@ -964,14 +776,15 @@ impl TabHost {
     }
 
     fn tell(&self, update: HostUpdate) {
-        // The WP2 harness waits for the drain of its own runs on the tab's
-        // stream.
+        // The WP2 harness waits for the drain of its own runs among what the
+        // agent says.
         #[cfg(test)]
         if let HostUpdate::Drained {
             run_id: Some(run_id),
         } = update
+            && let Some(drains) = &self.drains
         {
-            let _ = self.drains.send(Envelope {
+            drains.say(Envelope {
                 event: AgentEvent::QueueDrained,
                 subagent: None,
                 run_id,
@@ -1334,14 +1147,6 @@ fn rewind_outcome(
     }
 }
 
-/// A session on another host speaks through its events alone.
-async fn spoken(tap: Option<&mut Tap>) -> Infallible {
-    match tap {
-        Some(tap) => tap.pass_on().await,
-        None => pending().await,
-    }
-}
-
 /// Whether the way to the host refused it, and not the host. No session of this process
 /// has such a way.
 fn is_of_the_link(error: &ApiError) -> bool {
@@ -1390,13 +1195,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::iter;
     use std::slice;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use futures::stream;
-    use maki_agent::{
-        AgentInput, AgentMode, InputId, InputSource, SessionDefaults, SessionEvents, TaskEnd,
-        event_stream,
-    };
+    use maki_agent::{AgentInput, AgentMode, InputId, InputSource, SessionDefaults};
     use maki_protocol::{
         Command, CommittedMessage, DoneReason, DropReason, EndReason, MessageId, ProjectAnswers,
         PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, SpanStyle, StyledLine,
@@ -1411,6 +1214,7 @@ mod tests {
     use serde_json::Value;
 
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
     use crate::agent::shared_queue::{self, QueuedInput, TabQueue};
@@ -1419,14 +1223,7 @@ mod tests {
     use crate::components::{Action, Status};
     use crate::event_loop::{RunNotificationState, follow_host};
 
-    const OLD_RUNS_FROM: u64 = 1;
-    const NEW_RUNS_FROM: u64 = 3;
-    const TAIL: &str = "the tapped tail";
-    const CLOSE_OVERTOOK: &str = "a session's events ended ahead of a copy tapped before its close";
-    const CLOSE_LEAKED: &str = "a session's last word reached the tab or a later session";
     const CALL: &str = "toolu_moved";
-    const NOT_TOLD: &str =
-        "the tab and the session whose run started the work hear of it, and no other";
     const TOLD_TWICE: &str = "the tab hears each event once";
     const OWN: &str = "sub-own";
     const OTHER: &str = "sub-other";
@@ -1442,137 +1239,11 @@ mod tests {
     const CHILD: &str = "child-1";
     const ASKED_TOOL: &str = "bash";
     const NOT_RUNNING: &str = "subagent not running";
-    const FOREIGN: &str = "a session hears what another one said";
     const EPOCH: &str = "e-1";
     const NEW_EPOCH: &str = "e-2";
     const RESUMED_AT: u64 = 7;
     /// Where the host's log stands when the tab resubscribes.
     const HEAD: u64 = 20;
-
-    fn envelope(event: AgentEvent, run_id: u64) -> Envelope {
-        Envelope {
-            event,
-            subagent: None,
-            run_id,
-        }
-    }
-
-    fn routed(stream: &TabStream, runs_from: u64) -> SessionEvents {
-        let (feed, events) = event_stream();
-        stream.route(runs_from, feed);
-        events
-    }
-
-    fn thinking(text: &str) -> AgentEvent {
-        AgentEvent::ThinkingDelta { text: text.into() }
-    }
-
-    fn progress(text: &str) -> AgentEvent {
-        AgentEvent::ProgressUpdate { text: text.into() }
-    }
-
-    fn text(text: &str) -> AgentEvent {
-        AgentEvent::TextDelta { text: text.into() }
-    }
-
-    fn notice(text: &str) -> AgentEvent {
-        AgentEvent::Notice { text: text.into() }
-    }
-
-    /// The host's stream brings the tab every delta, so its own copy would only
-    /// cost it frames. All else reaches both.
-    #[test_case(text, false ; "text")]
-    #[test_case(thinking, false ; "thinking")]
-    #[test_case(progress, false ; "progress")]
-    #[test_case(notice, true ; "no_delta")]
-    fn the_tab_gets_no_copy_of_a_delta(event: fn(&str) -> AgentEvent, copied: bool) {
-        let stream = TabStream::default();
-        stream.keep_deltas_from_the_tab();
-        let mut session = routed(&stream, OLD_RUNS_FROM);
-        let (tab, mut tab_rx) = unbounded_channel();
-
-        stream.pass_on(envelope(event(TAIL), OLD_RUNS_FROM), &tab);
-
-        assert!(session.next().now_or_never().flatten().is_some());
-        assert_eq!(tab_rx.try_recv().is_ok(), copied);
-    }
-
-    /// The tab left two sessions, and the older one still runs. A call the other one moved
-    /// ends after its session did, which is nothing the older one spent or stored.
-    #[test]
-    fn a_late_event_of_a_closed_session_is_not_of_the_one_before() {
-        let stream = TabStream::default();
-        let mut older = routed(&stream, OLD_RUNS_FROM);
-        let _closed = routed(&stream, NEW_RUNS_FROM);
-        let (tab, mut tab_rx) = unbounded_channel();
-        stream.pass_on(envelope(AgentEvent::StreamClosed, NEW_RUNS_FROM), &tab);
-        stream.pass_on(envelope(notice(TAIL), NEW_RUNS_FROM + 1), &tab);
-        assert!(older.next().now_or_never().is_none(), "{FOREIGN}");
-        assert!(tab_rx.try_recv().is_ok());
-
-        stream.pass_on(envelope(notice(TAIL), OLD_RUNS_FROM), &tab);
-        assert!(older.next().now_or_never().flatten().is_some());
-        stream.pass_on(envelope(AgentEvent::StreamClosed, OLD_RUNS_FROM), &tab);
-        assert!(stream.routes().is_empty());
-    }
-
-    /// Once the tab took another session, the old one's last word follows
-    /// its tail on the shared stream, so its events end only after every
-    /// copy of that tail.
-    #[test]
-    fn a_sessions_last_word_ends_its_events_behind_the_tapped_tail() {
-        let stream = TabStream::default();
-        let mut old = routed(&stream, OLD_RUNS_FROM);
-        let mut new = routed(&stream, NEW_RUNS_FROM);
-        let (tab, mut tab_rx) = unbounded_channel();
-
-        let tail = AgentEvent::TextDelta { text: TAIL.into() };
-        stream.pass_on(envelope(tail, OLD_RUNS_FROM), &tab);
-        stream.pass_on(envelope(AgentEvent::StreamClosed, OLD_RUNS_FROM), &tab);
-
-        let copied = old.next().now_or_never().flatten().map(|copy| copy.event);
-        assert!(
-            matches!(copied, Some(AgentEvent::TextDelta { text }) if text == TAIL),
-            "{CLOSE_OVERTOOK}"
-        );
-        assert!(
-            matches!(old.next().now_or_never(), Some(None)),
-            "{CLOSE_OVERTOOK}"
-        );
-        assert!(new.next().now_or_never().is_none(), "{CLOSE_LEAKED}");
-        assert!(
-            !tab_rx.try_recv().unwrap().closes_stream(),
-            "{CLOSE_LEAKED}"
-        );
-        assert!(tab_rx.try_recv().is_err(), "{CLOSE_LEAKED}");
-    }
-
-    /// The tab draws a moved call's end from its stream, and the session of
-    /// the run that started the work hears it even after the tab took another.
-    #[test]
-    fn a_moved_calls_end_reaches_the_tab_and_the_session_it_is_from() {
-        let stream = TabStream::default();
-        let mut old = routed(&stream, OLD_RUNS_FROM);
-        let mut new = routed(&stream, NEW_RUNS_FROM);
-        let (tab, mut tab_rx) = unbounded_channel();
-        let ended = AgentEvent::MovedCallEnded {
-            id: CALL.into(),
-            end: TaskEnd::Lost,
-            done: None,
-        };
-
-        stream.pass_on(envelope(ended, OLD_RUNS_FROM), &tab);
-
-        for told in [old.next().now_or_never().flatten(), tab_rx.try_recv().ok()] {
-            let told = told.map(|told| told.event);
-            assert!(
-                matches!(&told, Some(AgentEvent::MovedCallEnded { id, .. }) if id == CALL),
-                "{NOT_TOLD}: {told:?}"
-            );
-        }
-        assert!(new.next().now_or_never().is_none(), "{NOT_TOLD}");
-        assert!(tab_rx.try_recv().is_err(), "{TOLD_TWICE}");
-    }
 
     /// Longer than any machine takes to get through a test.
     const SLOW_FRAME: Duration = Duration::from_secs(3_600);
@@ -1915,13 +1586,7 @@ mod tests {
         fn new() -> Self {
             let (queue, feed, posted) = shared_queue::queue(None);
             let (tell, updates) = unbounded_channel();
-            let mut host = TabHost::new(
-                (TabStream::default(), unbounded_channel().0),
-                Recorder::default(),
-                (feed, posted),
-                OLD_RUNS_FROM,
-                tell,
-            );
+            let mut host = TabHost::remote((feed, posted), tell);
             host.own.push(SubscriptionId(OWN.into()));
             host.catch_up = None;
             let mut app = test_app();
@@ -2165,8 +1830,8 @@ mod tests {
     /// Tells the tab one stream after the other, then that the session is over.
     #[derive(Default)]
     struct Scripted {
-        streams: StdMutex<VecDeque<Subscription>>,
-        resumed: StdMutex<Vec<ResumePoint>>,
+        streams: Mutex<VecDeque<Subscription>>,
+        resumed: Mutex<Vec<ResumePoint>>,
     }
 
     impl SessionPort for Scripted {

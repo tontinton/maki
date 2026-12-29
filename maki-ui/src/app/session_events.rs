@@ -1409,26 +1409,6 @@ mod tests {
         assert_eq!(app.state.subsidised_list_cost, Some(LIST_COST));
     }
 
-    /// The stream outlives a session swap, and so does what the session before
-    /// this one runs in the background.
-    #[test]
-    fn the_session_swapped_out_says_nothing_here() {
-        let (mut app, _buf) = app_with_moved_call();
-        let old = app.run_id;
-        app.reset_session();
-        app.run_id += 1;
-        app.runs_from = app.run_id;
-
-        for event in [text(STALE_TEXT), turn()] {
-            from_run(&mut app, old, event);
-        }
-        end_moved_call(&mut app, MOVED_ID, TaskEnd::Finished, Some(FINAL_OUTPUT));
-
-        assert_eq!(app.chats.len(), 1);
-        assert!(rows(&app.chats[MAIN_CHAT]).is_empty());
-        assert_eq!(app.state.cost, None);
-    }
-
     fn row_of(app: &App, idx: usize, call: &str) -> CallRow {
         let row = app.chats[idx].tool_message(call).expect("the call's row");
         let DisplayRole::Tool(tool) = row.role else {
@@ -2021,7 +2001,7 @@ mod tests {
     ) {
         let told: Vec<Vec<Told>> = envelopes
             .iter()
-            .map(|envelope| project(projection, envelope.duplicate()))
+            .map(|envelope| project(projection, envelope.clone()))
             .collect();
         let store = |app: &mut App, envelope: &Envelope| {
             app.store_alone(&envelope.event, envelope.subagent.as_ref());
@@ -2387,7 +2367,7 @@ mod tests {
         let mut projection = projection();
         let told: Vec<Sequenced> = envelopes
             .iter()
-            .flat_map(|envelope| project(&mut projection, envelope.duplicate()))
+            .flat_map(|envelope| project(&mut projection, envelope.clone()))
             .map(|told| told.event)
             .collect();
         let tab = |heard: usize| {

@@ -8,7 +8,6 @@ pub mod cancel;
 pub mod channel;
 pub mod child_guard;
 pub use child_guard::ChildGuard;
-mod duplicate;
 pub mod file_index;
 pub use file_index::{
     FILE_MATCH_CONFIG, FileIndex, FileMatch, FileQuery, FileReader, Ranked, WalkEnd,

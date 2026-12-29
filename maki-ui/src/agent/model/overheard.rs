@@ -1,5 +1,6 @@
-//! What the agents of the tab's sessions said, by the envelopes the tab's stream has. So
-//! the world knows by itself what a session must have in its file and what not.
+//! What the agents of the tab's sessions said, as an observer hears it ahead of their
+//! hosts. So the world knows by itself what a session must have in its file and what not,
+//! once all is at rest.
 
 use std::collections::{HashMap, HashSet};
 use std::slice;
@@ -51,7 +52,7 @@ struct Story {
     /// The rewinds a client asked for that have yet to cut. What a run says until then is in
     /// no archive, see decision 36.
     rewinds: usize,
-    /// It said its last word. What a call it moved says since reaches nobody but the tab.
+    /// It said its last word. What a call it moved says since reaches nobody but the world.
     is_closed: bool,
     /// The turns it told of since. The ledger may still have had them as the host closed it.
     late: Vec<TokenUsage>,
@@ -98,9 +99,9 @@ fn tasks_in(session: &AppSession) -> impl Iterator<Item = &String> {
 
 #[derive(Default)]
 pub(super) struct Overheard {
-    /// The sessions of this process, each by the first run it has. `None` once another host
-    /// took one over.
-    sessions: Vec<(u64, Option<MakiId>)>,
+    /// The sessions of this process, by the number the tab took each as. `None` once
+    /// another host took one over.
+    sessions: Vec<(usize, Option<MakiId>)>,
     stories: HashMap<MakiId, Story>,
     gone: Gone,
     /// The turns somebody told of or that are in a file already.
@@ -292,13 +293,13 @@ impl Task {
 }
 
 impl Overheard {
-    /// The tab goes on with `session`, whose first run is `runs_from`. `held` is what its
-    /// file and its archive have.
-    pub(super) fn took(&mut self, runs_from: u64, session: &AppSession, held: Held) {
+    /// The tab goes on with `session`, its `nth` in this process. `held` is what its file
+    /// and its archive have.
+    pub(super) fn took(&mut self, nth: usize, session: &AppSession, held: Held) {
         for (_, known) in &mut self.sessions {
             known.take_if(|known| *known == session.id);
         }
-        self.sessions.push((runs_from, Some(session.id)));
+        self.sessions.push((nth, Some(session.id)));
         let mut story = Story {
             transcripts: vec![ids_of(session.messages())],
             spent: vec![session.usage_by_spec().clone()],
@@ -319,7 +320,7 @@ impl Overheard {
         self.stories.insert(session.id, story);
     }
 
-    /// Another process numbers its runs anew.
+    /// Another process numbers its sessions anew.
     pub(super) fn start_over(&mut self) {
         self.sessions.clear();
         self.stories.clear();
@@ -368,10 +369,9 @@ impl Overheard {
         }
     }
 
-    /// One event of an agent.
-    pub(super) fn note(&mut self, envelope: &Envelope) {
-        let mut newest_first = self.sessions.iter().rev();
-        let session = newest_first.find(|(from, _)| *from <= envelope.run_id);
+    /// One event of the agent of the `nth` session.
+    pub(super) fn note(&mut self, nth: usize, envelope: &Envelope) {
+        let session = self.sessions.iter().find(|(taken, _)| *taken == nth);
         let story = session.and_then(|(_, id)| self.stories.get_mut(id.as_ref()?));
         let Some(story) = story else {
             return;

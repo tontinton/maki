@@ -2,7 +2,7 @@
 //! of another host. The app, the tab's end of the session, the wire and the host are the
 //! real ones.
 //!
-//! The files are the host's and the tab has no tap, so nothing here looks at either.
+//! The files and the agents are the host's, so nothing here looks at either.
 //!
 //! What must hold after each step, whatever the order:
 //! - The tab is on its session, however long the host was away.

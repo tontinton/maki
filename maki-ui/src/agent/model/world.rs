@@ -975,8 +975,8 @@ impl World {
         draft == of_tab || (self.phone_drafts && draft == PHONE_DRAFT)
     }
 
-    pub(super) fn overhear(&mut self, envelope: &Envelope) {
-        self.overheard.note(envelope);
+    pub(super) fn overhear(&mut self, session: usize, envelope: &Envelope) {
+        self.overheard.note(session, envelope);
         if let AgentEvent::Steered { kind, text, .. } = &envelope.event
             && *kind == SteerKind::MessageDropped
         {
@@ -984,12 +984,15 @@ impl World {
         }
     }
 
-    /// `false` once the agent has nothing more to tell the tab.
+    /// The world hears one event of an agent, which the tab knows nothing of. `false` once
+    /// there is no more.
     pub(super) fn tap(&mut self) -> bool {
-        let Ok(envelope) = try_recv(&mut self.tab.session_mut().agent_rx) else {
+        let spoken = &mut self.tab.session_mut().restored.spoken;
+        let Ok((session, envelope)) = try_recv(&mut spoken.rx) else {
             return false;
         };
-        self.overhear(&envelope);
+        let is_here = session == spoken.session;
+        self.overhear(session, &envelope);
         match &envelope.event {
             AgentEvent::CompactionDone { summary, .. } => {
                 self.compacted = true;
@@ -1002,16 +1005,14 @@ impl World {
             "  tapped of run {}: {:?}",
             envelope.run_id, envelope.event
         ));
-        self.note_spoken(&envelope);
-        self.tab.app.record(envelope);
+        if is_here {
+            self.note_spoken(&envelope);
+        }
         true
     }
 
-    /// What plugins must hear for `envelope`, unless it is of a session before.
+    /// What plugins must hear for `envelope` of the session on screen.
     fn note_spoken(&mut self, envelope: &Envelope) {
-        if envelope.run_id < self.tab.app.runs_from {
-            return;
-        }
         let origin = self.runs.observe(envelope);
         let task = envelope.subagent.as_ref();
         let task = task.map(|info| info.parent_tool_use_id.as_str());

@@ -525,23 +525,28 @@ impl World {
         self.handovers.push(self.heard.len());
     }
 
-    /// Every event goes on to the tab, as the event loop hands it over, and
-    /// the tab looks at what its host stored after each one, as it does every frame.
+    /// Every event of the session on screen goes on to the tab, which draws it as its
+    /// host would tell it, and looks at what that stored after each one, as it does every
+    /// frame.
     pub(super) fn wait_for(&mut self, is_wanted: impl Fn(&AgentEvent) -> bool) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let envelope = wait_next(
-                &mut self.handles.agent_rx,
+            let spoken = &mut self.handles.restored.spoken;
+            let (session, envelope) = wait_next(
+                &mut spoken.rx,
                 deadline.saturating_duration_since(Instant::now()),
             )
             .expect(NO_EVENT);
+            let is_here = session == spoken.session;
             let wanted = is_wanted(&envelope.event);
             self.heard.push(Heard {
-                shown: envelope.subagent.is_none() && envelope.run_id == self.tab.run_id,
+                shown: is_here && envelope.subagent.is_none() && envelope.run_id == self.tab.run_id,
                 fact: Fact::from(&envelope.event),
             });
-            self.tab.update(Msg::Agent(Box::new(envelope)));
-            self.tab.checkpoint();
+            if is_here {
+                self.tab.update(Msg::Agent(Box::new(envelope)));
+                self.tab.checkpoint();
+            }
             if wanted {
                 return;
             }

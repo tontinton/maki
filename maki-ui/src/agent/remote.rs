@@ -1,9 +1,9 @@
 //! A tab on a session of another host. Its commands wait in an [`Outbox`] while the host
 //! is out of reach, and its stream comes back once the host does.
 //!
-//! Such a tab has nothing its host does not tell it: no tap of the agents' events, no
-//! file, no mailbox, and so no run of its own making. A prompt goes out as it was typed,
-//! and the host expands a command in it.
+//! Such a tab has nothing its host does not tell it: no file, no mailbox, and so no run
+//! of its own making. A prompt goes out as it was typed, and the host expands a command
+//! in it.
 
 use std::collections::HashSet;
 use std::future::ready;

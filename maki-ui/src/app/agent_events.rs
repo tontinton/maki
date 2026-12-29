@@ -18,8 +18,10 @@ use maki_server::projection::{Child, Input, Projected, Projection};
 #[cfg(test)]
 use maki_storage::id::MakiId;
 
+#[cfg(test)]
+use super::RESTORE_RUNS_FROM;
 use super::elsewhere::project_answers;
-use super::{App, MAIN_CHAT, RESTORE_RUNS_FROM};
+use super::{App, MAIN_CHAT};
 #[cfg(test)]
 use crate::agent::Told;
 use crate::components::permission_prompt::{Asker, ProjectAnswers};
@@ -123,23 +125,20 @@ impl App {
         .collect()
     }
 
-    /// The tab without a host: each agent event is recorded, projected as the
-    /// host would, and followed. `heard` is that of [`App::follow`].
+    /// The tab without a host: each agent event is projected as the host would, and
+    /// followed. `heard` is that of [`App::follow`].
     pub(crate) fn hear(&mut self, envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
         // Nothing here reorders runs, so all before the tab's own are left.
         self.first_live = self.first_live.max(self.run_id);
-        let is_restore = envelope.run_id >= RESTORE_RUNS_FROM;
-        if !is_restore && envelope.run_id >= self.runs_from {
-            self.store_alone(&envelope.event, envelope.subagent.as_ref());
+        if envelope.run_id >= RESTORE_RUNS_FROM {
+            self.restored(envelope);
+            return;
         }
+        self.store_alone(&envelope.event, envelope.subagent.as_ref());
         // As the host does, whose subagents live on as it tells of them.
         let _speaker = envelope.subagent.clone();
-        self.record(envelope.duplicate());
         // The host tells a missed rewind to the client that asked alone.
-        if is_restore
-            || envelope.run_id < self.runs_from
-            || matches!(envelope.event, AgentEvent::RewindMissed)
-        {
+        if matches!(envelope.event, AgentEvent::RewindMissed) {
             return;
         }
         let run_id = envelope.run_id;
@@ -186,20 +185,6 @@ impl App {
 }
 
 impl App {
-    /// One event of the tab's agent, or of what runs under it.
-    ///
-    /// The stream outlives a session swap, so what the session before this
-    /// one still runs in the background speaks here too.
-    pub(crate) fn record(&mut self, envelope: Envelope) {
-        if envelope.run_id >= RESTORE_RUNS_FROM {
-            self.restored(envelope.run_id, envelope.event);
-            return;
-        }
-        if envelope.run_id >= self.runs_from && envelope.subagent.is_none() {
-            self.least_run = self.least_run.max(envelope.run_id);
-        }
-    }
-
     /// The subagent the call `call` opened, the running one of several.
     pub(super) fn child_of(&self, call: &str) -> Option<SessionId> {
         let subagents = self.view.subagents.values();
@@ -223,9 +208,9 @@ impl App {
         self.show_logins(|_, chat| chat == idx);
     }
 
-    /// What Lua drew goes to the chat that asked under `run` alone. Another one
+    /// What Lua drew goes to the chat that asked under the `run_id` alone. Another one
     /// can have a call of the same id, and so can the session before this one.
-    fn restored(&mut self, run: u64, event: AgentEvent) {
+    pub(crate) fn restored(&mut self, Envelope { event, run_id, .. }: Envelope) {
         let (id, snapshot, theme_gen, is_header) = match event {
             AgentEvent::ToolSnapshot {
                 id,
@@ -240,7 +225,7 @@ impl App {
             _ => return,
         };
         let mut chats = self.chats.iter_mut();
-        let asker = chats.find(|chat| chat.restore_run() == run && chat.has_tool(&id));
+        let asker = chats.find(|chat| chat.restore_run() == run_id && chat.has_tool(&id));
         let Some(chat) = asker else {
             tracing::debug!(tool_id = %id, "restore snapshot dropped: the row that asked is gone");
             return;

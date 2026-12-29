@@ -126,7 +126,7 @@ const MAIN_CHAT: usize = 0;
 const EXIT_WORD: &str = "exit";
 const EXIT_COMMAND: &str = "/exit";
 /// From here on a number names a chat that asks Lua for its rows and no run of
-/// an agent, so the replies bypass the per-run staleness filter.
+/// an agent.
 pub(crate) const RESTORE_RUNS_FROM: u64 = 1 << 63;
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
@@ -608,9 +608,8 @@ pub struct App {
     /// The rewind the host has yet to confirm or refuse, see
     /// [`Self::rewind_to`].
     pub(super) pending_rewind: Option<PendingRewind>,
-    /// What the tab sends goes under no lower run id: a rewind asked for cuts
-    /// those before it, and a cancel covers all the host gave out so far, the
-    /// runs of other clients included. See [`Self::queue_run`].
+    /// What the tab sends goes under no lower run id, as a rewind asked for cuts
+    /// those before it. See [`Self::queue_run`].
     least_run: u64,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
@@ -671,9 +670,6 @@ pub struct App {
     pub(super) projection: TabProjection,
     #[cfg(test)]
     pub(crate) alone: alone::Alone,
-    /// The first run of the session on screen. A session swap keeps the
-    /// stream, on which the one before may go on speaking.
-    pub(crate) runs_from: u64,
 
     pub(crate) storage: StateDir,
     /// The folder trust state this run was started with. Frozen at startup on
@@ -842,7 +838,6 @@ impl App {
             alone: alone::Alone::default(),
             #[cfg(test)]
             projection: agent_events::projection(),
-            runs_from: 0,
             storage,
             trust: TrustState::Inert,
             usage_slot: Arc::new(ArcSwapOption::empty()),

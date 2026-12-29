@@ -784,7 +784,7 @@ impl RunOrigin {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     /// The first event of every run, before anything can fail, so each run
@@ -1391,7 +1391,7 @@ pub struct InlineStyle {
     pub reversed: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TurnCompleteEvent {
     /// The reply as plugins hear it, ahead of its tool calls.
     /// `HistoryAppended` cannot stand in: history never gets the reply of a
@@ -1706,7 +1706,7 @@ impl EventSender {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Envelope {
     #[serde(flatten)]
     pub event: AgentEvent,
@@ -1841,6 +1841,11 @@ impl SessionEvents {
                 None
             }
         }
+    }
+
+    /// What was sent behind the end, which nobody hears but a test.
+    pub async fn late_for_test(&mut self) -> Option<Envelope> {
+        self.rx.recv().await
     }
 }
 

@@ -20,9 +20,9 @@ use maki_agent::headless::{
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, Envelope, EventStreamGuard, ExtractedCommand, InputId,
-    InterruptInput, InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents,
-    SessionMailbox, SessionSpend, SharedMessages,
+    AgentEvent, AgentInput, AgentMode, Envelope, ExtractedCommand, InputId, InterruptInput,
+    InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox,
+    SessionSpend, SharedMessages,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
@@ -73,8 +73,7 @@ pub(crate) struct SessionRuntime {
     reader: JoinHandle<()>,
     lua: Option<LuaSession>,
     steering: Arc<Steering>,
-    /// The newest run id the frontend named, from [`AttachedParams::runs_from`]
-    /// on, 0 for a session no frontend attached.
+    /// The newest run id the frontend named, 0 for a session no frontend attached.
     named: InputId,
 }
 
@@ -282,18 +281,12 @@ impl SessionRuntime {
     }
 
     /// The session its frontend runs in process, see [`AttachedParams`].
-    /// It speaks on the frontend's stream: the frontend hands every event back
-    /// through the returned guard, which is all the reader reads, see
-    /// [`headless::spawn_attached`]. The frontend also ends it for plugins, so
-    /// all the runtime does for them is to tell `plugins` of each event.
-    pub(crate) fn attach(
-        params: AttachedParams,
-        plugins: PluginFeed,
-    ) -> (Self, RuntimeEvents, EventStreamGuard) {
-        let named = params.runs_from;
+    /// The frontend ends it for plugins, so all the runtime does for them is to
+    /// tell `plugins` of each event.
+    pub(crate) fn attach(params: AttachedParams, plugins: PluginFeed) -> (Self, RuntimeEvents) {
         let (stop, token) = SessionStop::sharing_mailbox(&params.stop);
         let steering = Arc::<Steering>::default();
-        let (handle, events, feed) = headless::spawn_attached(
+        let (handle, events) = headless::spawn_attached(
             AttachedParams {
                 stop: token,
                 ..params
@@ -309,10 +302,9 @@ impl SessionRuntime {
                 reader,
                 lua: None,
                 steering,
-                named,
+                named: 0,
             },
             events,
-            feed,
         )
     }
 
@@ -568,10 +560,14 @@ impl Reader {
 
     async fn run(mut self) {
         while let Some(envelope) = self.events.next().await {
+            #[cfg(any(test, feature = "testing"))]
+            self.plugins.tell_observer(&envelope);
             self.observe(&envelope);
             // A frontend may stop reading. The session goes on all the same.
             let _ = self.out.send(envelope);
         }
+        #[cfg(any(test, feature = "testing"))]
+        self.plugins.hear_late(self.events);
     }
 
     /// Whether a root run ends with `envelope`.

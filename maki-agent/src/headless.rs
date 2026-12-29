@@ -41,10 +41,10 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
-    AgentSeed, CompactRequest, DoneReason, EarlierInput, Envelope, EventStreamGuard, History,
-    ImageSource, InputId, InputSource, InterruptSource, McpHandle, McpSession, ModelSlot,
-    PermissionsConfig, RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox,
-    SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines, event_stream,
+    AgentSeed, CompactRequest, DoneReason, EarlierInput, EventStreamGuard, History, ImageSource,
+    InputId, InputSource, InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig,
+    RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox, SessionSpend, SharedMessages,
+    ToolDeferral, ToolOutputLines, event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1227,17 +1227,8 @@ pub struct AttachedParams {
     pub history: History,
     pub transcript: SharedMessages,
     pub gauge: ContextGauge,
-    /// The frontend's stream, which outlives the session: a call moved to
-    /// the background and a subagent a plugin adopted outlive their run, and
-    /// their session too, so what they say must never hang off one session.
-    pub events: UnboundedSender<Envelope>,
     pub host_prompt: HostPrompt,
     pub prompt_slots: PromptSlots,
-    /// The frontend's id of the session's first run. Once the session
-    /// ended, its last word on `events` is a [`AgentEvent::StreamClosed`]
-    /// under this id, which tells the frontend everything the session said
-    /// there came before.
-    pub runs_from: InputId,
     /// Ends the session, never a mere cancel. The session never closes the
     /// mailbox: a session attached under the same id shares it.
     pub stop: CancelToken,
@@ -1245,39 +1236,15 @@ pub struct AttachedParams {
     pub usage: Option<Arc<UsageLog>>,
 }
 
-/// Says a session's last word on its frontend's stream as it drops, so the
-/// word comes after everything else, a panic or an abort included.
-struct LastWord {
-    events: UnboundedSender<Envelope>,
-    run_id: InputId,
-}
-
-impl Drop for LastWord {
-    fn drop(&mut self) {
-        let _ = self.events.send(Envelope {
-            event: AgentEvent::StreamClosed,
-            subagent: None,
-            run_id: self.run_id,
-        });
-    }
-}
-
-/// The session runs on the frontend's mailbox and stream, and every run is
-/// named by its input's id, which the host takes from the frontend. Its seed
-/// is published before this returns. It connects its own model before it
-/// takes any input, so a session the frontend attaches after a login runs
-/// on the new credentials. A model it cannot reach still brings it up, so
+/// The session runs on the frontend's mailbox, and every run is named by its
+/// input's id, which the host takes from the frontend. Its seed is published
+/// before this returns. It connects its own model before it takes any input,
+/// so a session the frontend attaches after a login runs on the new credentials. A model it cannot reach still brings it up, so
 /// the frontend keeps its tab: a notice and each run then say why.
-///
-/// The session speaks on the frontend's stream, so its own [`SessionEvents`]
-/// carry only what the frontend hands back through the returned guard. They
-/// end once the frontend drops it: the frontend does so once the session's
-/// last word, see [`AttachedParams::runs_from`], came through after the rest,
-/// so the end never overtakes a copy still on its way.
 pub fn spawn_attached(
     params: AttachedParams,
     interrupts: Arc<dyn InterruptSource>,
-) -> (InteractiveHandle, SessionEvents, EventStreamGuard) {
+) -> (InteractiveHandle, SessionEvents) {
     let AttachedParams {
         session_id,
         model,
@@ -1294,13 +1261,14 @@ pub fn spawn_attached(
         history,
         transcript,
         gauge,
-        events,
         host_prompt,
         prompt_slots,
-        runs_from,
         stop,
         usage,
     } = params;
+    let (guard, events) = event_stream();
+    let base_tx = guard.sender(0);
+    let history = history.reporting_to(base_tx.clone());
     let (
         input_tx,
         canceller,
@@ -1309,7 +1277,6 @@ pub fn spawn_attached(
             cancels: cancel_rx,
         },
     ) = input_channel();
-    let (feed, session_events) = event_stream();
     let (answer_tx, answers) = unbounded_channel::<String>();
     let (model_tx, switches) = unbounded_channel::<Model>();
     let (context_cap_tx, context_caps) = watch::channel(context_cap);
@@ -1340,7 +1307,7 @@ pub fn spawn_attached(
         mcp.clone(),
         timeouts,
         Arc::clone(&model_policy),
-        EventSender::new(events.clone(), runs_from),
+        base_tx.clone(),
         Arc::clone(&spend.apart),
         history.call_ids().clone(),
     );
@@ -1348,14 +1315,8 @@ pub fn spawn_attached(
     seed.set_chat_settings(opts, &mode);
     let seed = mailbox.publish_seed(seed);
     let runs = Arc::clone(&spend.runs);
-    // Built out here, so a task dropped before it ever ran says it too.
-    let last_word = LastWord {
-        events: events.clone(),
-        run_id: runs_from,
-    };
     // The MCP servers are the host's, and outlive every session it attaches.
-    let task = tokio::spawn(async move {
-        let _last_word = last_word;
+    let task = tokio::spawn(run_session(guard, None, async move {
         let mut model = model;
         let provider = match connect(&mut model, timeouts, connector.as_deref()).await {
             Ok(provider) => provider,
@@ -1364,7 +1325,7 @@ pub fn spawn_attached(
                 let notice = AgentEvent::Notice {
                     text: reason.clone(),
                 };
-                let _ = EventSender::new(events.clone(), runs_from).send(notice);
+                let _ = base_tx.send(notice);
                 Arc::from(provider::unconfigured(reason))
             }
         };
@@ -1390,11 +1351,9 @@ pub fn spawn_attached(
         };
         let context = LiveContext::open(spec, Arc::new(template::env_vars), prompt_slots).await;
         context.share_instruction_files(Some(&seed));
-        let track = Driver {
+        Driver {
             session_id,
-            // What it says between runs is this session's, and its
-            // frontend routes by run id.
-            base_tx: EventSender::new(events, runs_from),
+            base_tx,
             inputs: Inputs {
                 host: input_rx,
                 keep_alive: None,
@@ -1426,9 +1385,8 @@ pub fn spawn_attached(
             seed: Some(seed),
         }
         .run()
-        .await;
-        SessionEnd { track, mcp: None }
-    });
+        .await
+    }));
     (
         InteractiveHandle {
             tool_names: Vec::new(),
@@ -1450,8 +1408,7 @@ pub fn spawn_attached(
             kept_model,
             transcript,
         },
-        session_events,
-        feed,
+        events,
     )
 }
 

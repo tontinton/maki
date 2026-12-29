@@ -531,9 +531,7 @@ impl TabEnd {
     /// The tab hears no more of the session, and read all it heard.
     fn is_over(&self) -> bool {
         match self {
-            Self::Here(session) => {
-                session.is_finished() && session.agent_rx.is_empty() && session.host_rx.is_empty()
-            }
+            Self::Here(session) => session.is_finished() && session.host_rx.is_empty(),
             Self::There(tab) => tab.is_finished() && tab.host_rx.is_empty(),
         }
     }
@@ -1037,7 +1035,8 @@ enum Wake {
     /// Nothing to handle either. The tick takes in what the worker finished
     /// for the chat input.
     Decor,
-    Agent(usize, Box<Envelope>),
+    /// Lua drew a row the tab asked for.
+    Restored(usize, Box<Envelope>),
     Host(usize, HostUpdate),
     Shell(usize, ShellEvent),
     Warn(String),
@@ -1175,21 +1174,21 @@ async fn delete_stored(
     }
 }
 
-/// The first agent envelope, host update or shell event from any session.
+/// The first host update, restored row or shell event from any session.
 async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
     let waits: Vec<LocalBoxFuture<'_, Wake>> = sessions
         .iter_mut()
         .enumerate()
         .flat_map(|(i, rt)| {
             let shell_rx = &mut rt.shell_rx;
-            let (agent_rx, host_rx) = match &mut rt.end {
-                TabEnd::Here(session) => (Some(&mut session.agent_rx), &mut session.host_rx),
+            let (restored_rx, host_rx) = match &mut rt.end {
+                TabEnd::Here(session) => (Some(&mut session.restored.rx), &mut session.host_rx),
                 TabEnd::There(tab) => (None, &mut tab.host_rx),
             };
             [
                 Box::pin(async move {
-                    match agent_rx {
-                        Some(agent_rx) => Wake::Agent(i, Box::new(next_or_pending(agent_rx).await)),
+                    match restored_rx {
+                        Some(rx) => Wake::Restored(i, Box::new(next_or_pending(rx).await)),
                         None => pending().await,
                     }
                 }) as LocalBoxFuture<'_, Wake>,
@@ -1713,7 +1712,7 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::PluginWindow | Wake::Decor => {}
-            Wake::Agent(i, envelope) => self.sessions[i].app.record(*envelope),
+            Wake::Restored(i, envelope) => self.sessions[i].app.restored(*envelope),
             Wake::Host(i, update) => self.handle_host(i, update),
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             Wake::Warn(warning) => self.focused_app().flash(warning),

@@ -86,7 +86,6 @@ pub(super) fn open_tab(
         connector: Some(Arc::new(script.clone())),
     };
     let session = TabSession::open(TabStart::of(&app, claimed), handle, deps);
-    session.stream.keep_deltas_from_the_tab();
     session.apply_to_app(&mut app);
     if app.has_something_to_restore() {
         app.restore_resumed_session();
@@ -209,7 +208,8 @@ impl World {
         if self.is_ahead {
             held.add(session);
         }
-        self.overheard.took(app.runs_from, session, held);
+        let nth = self.tab.session().restored.spoken.session;
+        self.overheard.took(nth, session, held);
         self.wanted = Wanted::of(session);
         let meta = &session.meta;
         // Both start something by themselves.
@@ -311,8 +311,9 @@ impl World {
         let taken = self.tab.app.saved.take().ok_or(NOT_GIVEN_BACK)?;
         self.phone.host.seal_sessions();
         // The tab is gone before it heard what is left.
-        while let Ok(envelope) = try_recv(&mut self.tab.session_mut().agent_rx) {
-            self.overhear(&envelope);
+        while let Ok((session, envelope)) = try_recv(&mut self.tab.session_mut().restored.spoken.rx)
+        {
+            self.overhear(session, &envelope);
         }
         Ok(taken)
     }

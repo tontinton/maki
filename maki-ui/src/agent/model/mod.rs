@@ -54,8 +54,8 @@
 //!   of a session that was empty, which has no file.
 //!
 //! The host stores the sessions, and the tab writes nothing. What each must hold comes from
-//! what the world saw by itself: what the user did, what the agents said on the tab's
-//! stream, and what the model and the work of the calls billed.
+//! what the world saw by itself: what the user did, what the agents said, which it hears
+//! ahead of their hosts, and what the model and the work of the calls billed.
 //!
 //! At each [`Rest`] and once all is settled, for the document of the session on screen:
 //! - Its messages are those the agent has and the clients were told of. Nothing in there or
@@ -214,8 +214,9 @@ enum Step {
     Run(u8),
     /// Every task behind the tab runs until it waits.
     RunAll,
-    /// The tab hears one update of its host, or one event of its agent.
+    /// The tab hears one update of its host.
     Hear,
+    /// The world hears one event of an agent, see [`World::tap`]. The tab does not.
     Tap,
     /// The tab hears all there is, and does what the event loop does after.
     HearAll,
