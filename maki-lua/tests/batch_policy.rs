@@ -2179,7 +2179,7 @@ fn a_moved_batch_reports_each_child_as_it_lands(last_format: Option<&str>, markd
 
     batch.release("a");
     let notices = poll_until("the first child never woke the model", || {
-        Some(batch.mailbox.claim_wake()).filter(|notices| !notices.is_empty())
+        batch.mailbox.claim_wake().then(|| batch.mailbox.drain())
     });
     let (text, display, end) = result_notice(
         &TaskLabel::new(HOOKED_TOOL, Some("a")),

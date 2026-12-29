@@ -3088,7 +3088,7 @@ mod tests {
 
         SessionMailbox::notify_task(parent, PARENT_ID, NUDGE.into(), None, true).unwrap();
 
-        assert_eq!(mailbox.claim_wake().len(), 1);
+        assert!(mailbox.claim_wake());
         close(lua.clone(), sess.borrow().unwrap(), None)
             .await
             .unwrap();

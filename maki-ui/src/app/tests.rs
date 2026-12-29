@@ -45,7 +45,7 @@ use maki_agent::{
     HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
     McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
     SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
-    TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
     result_notice,
 };
 use maki_config::SessionDefaults;
@@ -515,14 +515,11 @@ fn typing_and_submit() {
 #[test]
 fn mailbox_wake_starts_without_an_empty_user_bubble() {
     let mut app = test_app();
-    let actions = app.start_mailbox_run(vec![Message::observation("failed".into())]);
+    let actions = app.start_mailbox_run();
 
     assert!(matches!(
         &actions[..],
-        [Action::SendMessage(input)]
-            if input.message.is_empty()
-                && input.preamble.len() == 1
-                && input.preamble[0].is_observation()
+        [Action::SendMessage(input)] if input.message.is_empty()
     ));
     assert_eq!(app.status, Status::Streaming);
     assert!(app.main_chat().segment_search_texts().is_empty());
@@ -537,7 +534,7 @@ fn labelled_notice(line: &str) -> Message {
 #[test]
 fn a_notice_line_appears_when_the_loop_accepts_it() {
     let mut app = test_app();
-    app.start_mailbox_run(vec![labelled_notice(NOTICE_LINE)]);
+    app.start_mailbox_run();
     assert!(
         app.main_chat().segment_search_texts().is_empty(),
         "the line waits for the loop to accept the notice"
@@ -615,7 +612,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
                 continue;
             }
             LiveStep::Wake => {
-                app.start_mailbox_run(Vec::new());
+                app.start_mailbox_run();
                 continue;
             }
             LiveStep::Consumed(text) => AgentEvent::QueueItemConsumed {
@@ -5389,6 +5386,9 @@ fn rewind_forgets_a_moved_subagent_with_its_receipt() {
 #[test_case(|app| app.queue_compact(None), true, false ; "queued_input_runs_first")]
 #[test_case(|app| app.recoverable_queue = vec![RECOVERED_PROMPT.into()], false, false ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
+#[test_case(|app| drop(app.execute_command(cmd("/reload"), 0)), false, false ; "reload_holds_the_wake")]
+#[test_case(|app| drop(app.quit_with(ExitRequest::Success)), false, false ; "quit_holds_the_wake")]
+#[test_case(exit_once_done, true, true ; "exit_on_done_lets_the_wake_go_first")]
 #[test_case(|app| app.chats[MAIN_CHAT].auth_parked = true, false, false ; "prompt_holds_the_wake")]
 #[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
 #[test_case(open_pack_review, false, false ; "pack_review_holds_the_wake")]
@@ -5402,8 +5402,63 @@ fn a_pending_wake_is_work_only_while_it_may_run(
     SessionMailbox::notify(app.state.session.id, NOTICE_LINE.into(), None, true).unwrap();
     hold(&mut app);
 
+    let exit = app.exit_request.clone();
+
     assert_eq!(app.is_working(), working);
     assert_eq!(!app.start_woken_run().is_empty(), starts_run);
+    if !starts_run {
+        assert_eq!(app.exit_request, exit, "{EXIT_KEPT}");
+    }
+}
+
+const EXIT_KEPT: &str = "a result must not make maki forget that the user leaves";
+
+fn exit_once_done(app: &mut App) {
+    app.exit_when_done(None);
+    app.exit_request = ExitRequest::Success;
+}
+
+/// The run a result woke goes out well before it reads the result, as it may
+/// wait for an MCP server first. A `/reload` in between must lose neither the
+/// result nor the run. If the user stopped that run, the result waits for him.
+#[test_case(|_, _| {}, 1, true ; "cut_before_it_read_the_result")]
+#[test_case(|_, mailbox| drop(mailbox.drain()), 0, false ; "it_read_the_result")]
+#[test_case(|app, _| cancel_app(app), 1, false ; "the_user_stopped_it")]
+fn a_reload_starts_the_run_of_a_result_again(
+    meanwhile: fn(&mut App, &SessionMailbox),
+    unread: usize,
+    starts_run: bool,
+) {
+    let mut app = test_app();
+    let mailbox = hold_mailbox(&mut app);
+    mailbox.track(LOST_ID);
+    mailbox.settle(
+        LOST_ID,
+        Some(BackgroundNotice {
+            text: NOTICE_BODY.into(),
+            display: None,
+            wake: true,
+            end: TaskEnd::Finished,
+            markdown: false,
+        }),
+    );
+    assert!(!app.start_woken_run().is_empty());
+    meanwhile(&mut app, &mailbox);
+
+    app.give_back_wake();
+    app.checkpoint_now();
+    assert_eq!(app.state.session.meta.pending_background.len(), unread);
+    let mut next = test_app();
+    next.state.session_mut().id = mailbox.session_id();
+    hold_mailbox(&mut next);
+
+    assert_eq!(!next.start_woken_run().is_empty(), starts_run);
+    let texts: Vec<_> = mailbox
+        .drain()
+        .iter()
+        .filter_map(|notice| notice.first_text_content().map(str::to_owned))
+        .collect();
+    assert_eq!(texts, vec![NOTICE_BODY; unread]);
 }
 
 /// Receipts the stored session left unanswered come back as lost notices,
@@ -13042,7 +13097,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
         ..labelled_notice(NOTICE_LINE)
     };
     let mut app = test_app();
-    app.start_mailbox_run(vec![notice.clone()]);
+    app.start_mailbox_run();
     app.update(agent_msg_with_run_id(
         AgentEvent::ObservationLine {
             text: NOTICE_LINE.into(),

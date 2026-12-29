@@ -570,6 +570,18 @@ impl App {
             .filter(|mailbox| mailbox.session_id() == self.state.session.id)
     }
 
+    /// The UI shuts down. A run a result woke may be cut before it read that
+    /// result, as it waits for MCP servers first, so a reloaded tab starts it
+    /// again. One the user stopped is no longer streaming, and its results wait
+    /// for his next prompt.
+    pub(crate) fn give_back_wake(&self) {
+        if self.status == Status::Streaming
+            && let Some(mailbox) = self.live_mailbox()
+        {
+            mailbox.give_back_wake();
+        }
+    }
+
     /// Takes a plugin's compaction request, but only at quiescence: a live
     /// run claims it before its next request, and one taker wins.
     pub(crate) fn take_requested_compact(&self) -> Option<CompactRequest> {
