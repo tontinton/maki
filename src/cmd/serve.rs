@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use color_eyre::Result;
@@ -155,6 +155,12 @@ pub async fn renew_under(state: &StateDir, root: &Path) {
             );
         }
     }
+}
+
+pub async fn folder_of(pid: u32, state: &StateDir) -> Option<PathBuf> {
+    let mut hosts = Place::held(state).await.into_iter();
+    let (_, holder) = hosts.find(|(_, holder)| holder.pid == pid)?;
+    Some(holder.folder)
 }
 
 /// The sessions that run in a host, for `maki session list`: of this folder, or of all with

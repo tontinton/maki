@@ -68,6 +68,8 @@ Quitting leaves the session as it is, and a run goes on. Maki then prints the co
 
 `-c` and `-r` open a session with the model, thinking level, fast mode, mode and plan file it had. `-m` picks another model. If the host can no longer use the model, the chat says so and the session goes on with the default model of the host. `--yolo` never comes back by itself, so pass it again.
 
+A session runs in one place at a time. If the host of another folder has the one you name with `-r`, Maki refuses and prints the command that opens it there. A plain `maki -r` does the same for a session that a host of this machine has.
+
 A second terminal can open the same session. A permission prompt or a question shows in both until one of them answers. With no client attached that can answer, it waits as the host's [`unattended_asks`](/docs/configuration/#top-level) says.
 
 If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) on the host, Maki asks about that before the session starts, on the plain terminal. It opens a second ssh connection for the question and a third for the session. So with a password login you type the password up to three times, once per folder. A key in your ssh agent or a `ControlMaster` connection avoids that. After "Not now" or "Never" the session starts without the project config. Without a terminal to ask on, like behind a pipe, it does the same.

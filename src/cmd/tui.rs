@@ -89,7 +89,8 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
         exit_unless_answered(answered);
     } else {
         let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
-        let resolved = resume::resolve(&boot.launch.cli, &cwd_str, &boot.launch.storage)?;
+        let resolved =
+            resume::resolve_here(&boot.launch.cli, &cwd_str, &boot.launch.storage).await?;
         setup::report_session_start(resolved.start_type, Some(&resolved.id));
         run_ui(boot, resolved, &cwd_str, legacy_notice).await?;
     }

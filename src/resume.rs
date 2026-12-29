@@ -4,11 +4,12 @@
 //! headless modes and `--remote` do through their host ([`open`]).
 
 use std::fmt::Display;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
+use maki_acp::router::plain_text;
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
@@ -19,9 +20,12 @@ use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError};
 use maki_ui::OpenSession;
+use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::cli::Cli;
+use crate::cmd::folder_of_host;
+use crate::remote::Target;
 
 const NO_PREVIOUS_SESSION: &str = "no previous session found for this directory, starting new";
 const LATEST_UNREADABLE: &str = "failed to load latest session, starting new";
@@ -35,6 +39,8 @@ const ID_IN_USE_FORK_HINT: &str = "pass -r/--resume to continue it, or drop --se
 /// but splits off from it, and dropping the flag starts over here.
 const BUSY_HINT: &str = "  --fork-session  work on a copy of it
   or drop -c/-r to start a new session here";
+const OPENS_THERE: &str = "open it in its own folder";
+
 pub struct Resolved {
     /// The id this run writes under: the resumed one, `--session-id`, a fresh
     /// fork id, or a generated one. Always concrete, so every caller can report
@@ -209,6 +215,28 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
     })
 }
 
+/// [`resolve`] for a user who can open another TUI: a session that a background host of
+/// this machine runs names the command that reaches it.
+pub async fn resolve_here(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
+    let error = match resolve(cli, cwd, storage) {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) => error,
+    };
+    if let Some(Busy(
+        busy @ SessionError::Busy {
+            id,
+            owner: Some(owner),
+        },
+    )) = error.downcast_ref()
+        && let Some(folder) = folder_of_host(*owner, storage).await
+    {
+        let here = Target::Local { folder: None };
+        let command = here.resume_command(&id.to_string(), &folder);
+        return Err(eyre!(ways_out(busy, Some(&command))));
+    }
+    Err(error)
+}
+
 /// `--session-id` when given, else the session continued in place, else a
 /// new one.
 fn target_id(cli: &Cli, in_place: Option<SessionRef>) -> Result<SessionRef> {
@@ -273,13 +301,24 @@ fn claim_unused(id: &SessionRef, forking: bool, storage: &StateDir) -> Result<Se
     Ok(claim)
 }
 
+/// Another process has the session open.
+#[derive(Debug, Error)]
+#[error("{}", ways_out(.0, None))]
+struct Busy(SessionError);
+
 /// A busy session is the one failure with more than one sensible way out, so
 /// its message lists them.
 fn with_busy_hint(e: SessionError) -> Report {
     match e.is_busy() {
-        true => eyre!("{e}\n{BUSY_HINT}"),
+        true => Report::new(Busy(e)),
         false => eyre!("{e}"),
     }
+}
+
+/// `there` is the command that opens the session where it runs, if that is known.
+fn ways_out(error: &impl Display, there: Option<&str>) -> String {
+    let there = there.map(|command| format!("  {command}  {OPENS_THERE}\n"));
+    format!("{error}\n{}{BUSY_HINT}", there.unwrap_or_default())
 }
 
 /// A session opened on its host, and how it started.
@@ -318,7 +357,7 @@ pub async fn open(
         let info = host
             .open(request)
             .await
-            .map_err(|e| refused(e, &host.info(), target.as_ref(), cli.fork_session))?;
+            .map_err(|e| refused(e, &host.info(), target.as_ref(), cli.fork_session, None))?;
         Ok(Opened {
             info,
             start_type: START_FRESH,
@@ -361,10 +400,33 @@ pub async fn open(
             return open_new().await;
         }
         Err(e) => {
-            return Err(refused(e, &host.info(), target.as_ref(), cli.fork_session));
+            let there = command_there(host, cli, cwd, &e).await;
+            let info = host.info();
+            return Err(refused(e, &info, target.as_ref(), cli.fork_session, there));
         }
     };
     Ok(Opened { info, start_type })
+}
+
+/// The command that opens a session another process has in the folder it is stored in, on
+/// the machine that `cli` names. The host of that folder runs it, as this one runs sessions
+/// of `cwd` alone. `None` in `cwd`, where no other host can have it.
+async fn command_there(
+    host: &dyn SessionApi,
+    cli: &Cli,
+    cwd: &Path,
+    error: &ApiError,
+) -> Option<String> {
+    let (Some(target), ApiError::AlreadyOpen { session }) = (&cli.remote, error) else {
+        return None;
+    };
+    let id: MakiId = session.0.parse().ok()?;
+    let stored = host.list(ListFilter::default()).await.ok()?;
+    let is_it = |other: &SessionId| other.0.parse::<MakiId>().is_ok_and(|other| other == id);
+    let found = stored.into_iter().find(|stored| is_it(&stored.id))?;
+    // The host names it, so it is cleaned ahead of the quotes.
+    let folder = PathBuf::from(plain_text(&found.cwd.to_string_lossy()));
+    (folder != cwd).then(|| target.resume_command(&id.to_string(), &folder))
 }
 
 /// The newest session `host` keeps for `cwd`, live or stored.
@@ -395,7 +457,13 @@ fn host_id(reference: SessionRef) -> SessionId {
     SessionId(reference.to_string())
 }
 
-fn refused(error: ApiError, host: &HostInfo, target: Option<&SessionRef>, forking: bool) -> Report {
+fn refused(
+    error: ApiError,
+    host: &HostInfo,
+    target: Option<&SessionRef>,
+    forking: bool,
+    there: Option<String>,
+) -> Report {
     match error {
         ApiError::Rejected {
             code: RejectCode::SessionExists,
@@ -408,7 +476,7 @@ fn refused(error: ApiError, host: &HostInfo, target: Option<&SessionRef>, forkin
             };
             eyre!("{ID_IN_USE}: {id}\n{hint}")
         }
-        ApiError::AlreadyOpen { .. } => eyre!("{error}\n{BUSY_HINT}"),
+        ApiError::AlreadyOpen { .. } => eyre!(ways_out(&error, there.as_deref())),
         // The message names the value, which the user passed.
         ApiError::Rejected {
             code: RejectCode::InvalidValue | RejectCode::UnknownModel,
@@ -820,9 +888,10 @@ mod tests {
     }
 
     /// A host that answers every open with the id it was proposed, or the
-    /// source's, and lists `stored`.
+    /// source's, and lists `stored`. Another process has the session `busy`.
     struct Recorder {
         stored: Vec<SessionSummary>,
+        busy: Option<SessionId>,
         opened: Mutex<Vec<HostOpen>>,
     }
 
@@ -830,6 +899,7 @@ mod tests {
         fn listing(stored: Vec<SessionSummary>) -> Self {
             Self {
                 stored,
+                busy: None,
                 opened: Mutex::default(),
             }
         }
@@ -848,6 +918,9 @@ mod tests {
                 HostOpen::Unknown(_) => None,
             };
             self.opened.lock().unwrap().push(req);
+            if let Some(session) = self.busy.clone() {
+                return Err(ApiError::AlreadyOpen { session });
+            }
             Ok(SessionInfo {
                 id: id.unwrap_or_else(|| SessionId(MINTED_ID.into())),
                 cwd: RESUME_CWD.into(),
@@ -958,6 +1031,48 @@ mod tests {
         .expect(OPENS);
 
         assert_eq!(asked(host.opened()), expected);
+    }
+
+    /// The id goes in as the user spelled it, and the command has it as every list does.
+    #[test_case(Some("box"), "/srv/my lib", Some("'box:/srv/my lib'") ; "in_the_host_of_another_folder")]
+    #[test_case(Some("local"), "/srv/lib", Some("local:/srv/lib") ; "in_another_host_of_this_machine")]
+    #[test_case(Some("box"), RESUME_CWD, None ; "in_a_plain_maki_of_this_folder")]
+    #[test_case(None, "/srv/lib", None ; "a_script_reaches_no_host")]
+    #[tokio::test]
+    async fn a_session_open_elsewhere_names_the_way_there(
+        remote: Option<&str>,
+        folder: &str,
+        expected: Option<&str>,
+    ) {
+        let id: MakiId = HEX_SESSION_ID.parse().expect(ID_PARSES);
+        let stored = SessionSummary {
+            cwd: folder.into(),
+            ..listed(&id.to_string(), 1)
+        };
+        let host = Recorder {
+            busy: Some(SessionId(HEX_SESSION_ID.into())),
+            ..Recorder::listing(vec![listed(NEWEST_ID, 2), stored])
+        };
+        let args = ["maki", "-r", HEX_SESSION_ID].into_iter();
+        let cli = Cli::parse_from(args.chain(remote.into_iter().flat_map(|at| ["--remote", at])));
+
+        let refused = open(
+            &host,
+            &cli,
+            Path::new(RESUME_CWD),
+            policy(),
+            StartConfig::default(),
+        )
+        .await;
+
+        let error = refused.err().expect(EXPECTED_ERROR).to_string();
+        assert!(error.contains(BUSY_HINT), "{error}");
+        let command = expected.map(|target| format!("  maki --remote {target} -r {id}  "));
+        assert_eq!(error.contains("--remote"), command.is_some(), "{error}");
+        assert!(
+            command.is_none_or(|command| error.contains(&command)),
+            "{error}"
+        );
     }
 
     #[tokio::test]

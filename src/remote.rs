@@ -2,9 +2,7 @@
 //! `maki attach --stdio` there.
 
 use std::fmt;
-#[cfg(any(unix, test))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use shell_words::quote;
@@ -39,10 +37,10 @@ pub enum TargetError {
     RelativeFolder(String),
 }
 
-#[cfg(any(unix, test))]
 impl Target {
     /// The folder the session works in on the host: the one named, else
     /// `here`, which a host of this machine shares.
+    #[cfg(any(unix, test))]
     pub fn folder(&self, here: &Path) -> PathBuf {
         match self {
             Self::Ssh { folder, .. } | Self::Local { folder } => {
@@ -62,20 +60,16 @@ impl Target {
         }
         format!("maki --remote {} -r {session}", quote(&target.to_string()))
     }
-}
 
-#[cfg(unix)]
-impl Target {
     /// The host in the status bar, in front of the folder.
+    #[cfg(unix)]
     pub fn host(&self) -> &str {
         match self {
             Self::Ssh { host, .. } => host,
             Self::Local { .. } => LOCAL,
         }
     }
-}
 
-impl Target {
     /// What a script runs instead of `--remote`.
     pub fn script_command(&self) -> String {
         let (Self::Ssh { folder, .. } | Self::Local { folder }) = self;

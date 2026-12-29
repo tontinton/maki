@@ -15,7 +15,7 @@ mod usage;
 pub use attach::stop_login;
 
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
@@ -236,6 +236,17 @@ async fn trust_taken(storage: &StateDir, root: &Path) -> Result<()> {
 #[cfg(not(unix))]
 async fn trust_taken(_storage: &StateDir, _root: &Path) -> Result<()> {
     Ok(())
+}
+
+/// The folder of the background host that runs as `pid`.
+#[cfg(unix)]
+pub async fn folder_of_host(pid: u32, storage: &StateDir) -> Option<PathBuf> {
+    serve::folder_of(pid, storage).await
+}
+
+#[cfg(not(unix))]
+pub async fn folder_of_host(_pid: u32, _storage: &StateDir) -> Option<PathBuf> {
+    None
 }
 
 /// What runs in the hosts of this machine, for `maki session list`. What they say is left

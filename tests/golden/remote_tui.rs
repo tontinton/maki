@@ -30,6 +30,7 @@ const TERM: &str = "xterm-256color";
 const ENTER: &str = "\r";
 const EXIT_LINE: &str = "/exit\r";
 
+const OTHER_FOLDER: &str = "other";
 const PROJECT_DIR: &str = ".maki";
 const PROJECT_INIT: &str = "init.lua";
 const TRUST_KEYS: &str = "t/y";
@@ -63,6 +64,7 @@ const NOT_STARTED: &str = "maki does not start";
 const NEVER_SHOWN: &str = "the screen never came to show";
 const NEVER_ENDED: &str = "maki never exited";
 const NOT_SAVED: &str = "the first answer never got to the session file";
+const NO_WAY: &str = "the refusal names no command";
 const SSH_STAYED: &str = "an ssh outlived the TUI";
 
 /// What a terminal shows, as far as the text goes.
@@ -433,6 +435,41 @@ fn a_folder_without_a_yes_loads_nothing_and_says_so(answer: Option<&str>) {
     far.types(FIRST);
     far.types(ENTER);
     far.shows(FIRST_ANSWER);
+}
+
+/// What the refusal names is typed as it stands.
+#[test]
+fn a_session_that_a_host_has_names_the_way_there() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, LOCAL, "-m", MODEL]);
+    let mut there = Tui::start(command);
+    there.shows(READY);
+    there.types(&format!("{FIRST}{ENTER}"));
+    there.shows(FIRST_ANSWER);
+    let is_saved = || sandbox.has_saved(FIRST_ANSWER);
+    assert!(poll(HANG_GUARD, is_saved), "{NOT_SAVED}");
+    let (session, _) = sandbox.session().expect(NOT_SAVED);
+
+    let elsewhere = sandbox.home().join(OTHER_FOLDER);
+    fs::create_dir(&elsewhere).expect(NO_PROJECT);
+    let mut here = remote.command(&sandbox, &provider);
+    here.current_dir(&elsewhere)
+        .args(["-m", MODEL, "-r", &session]);
+    let refused = here.output().expect(NOT_STARTED);
+
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    let way = said.lines().find(|line| line.contains(REMOTE_FLAG));
+    let (way, _) = way
+        .and_then(|way| way.trim().split_once("  "))
+        .expect(NO_WAY);
+    let words = shell_words::split(way).expect(NO_WAY);
+    let mut typed = remote.command(&sandbox, &provider);
+    typed.current_dir(&elsewhere).args(&words[1..]);
+    Tui::start(typed).shows(FIRST_ANSWER);
 }
 
 /// Before the host told any message of the session.

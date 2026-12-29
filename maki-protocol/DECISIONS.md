@@ -68,7 +68,8 @@ one live owner.
 one session would mean two writers of one session file.
 
 **Consequences.**
-- `maki -r X` refuses a session that a host has open.
+- `maki -r X` refuses a session that a host has open. If the host runs on this machine, the
+  refusal names the command that opens it there, `maki --remote local:DIR -r X`.
 - `maki session delete X` refuses while X is live.
 
 ## 4. Close versus detach
@@ -958,7 +959,9 @@ runs, to move queues and settings from one to the next. The client that sent the
   the lock is let go. So clients do not take it for the end of their session, and the next host
   waits until the files are whole.
 - **One folder.** The host refuses to open, resume or fork a session into any other folder. The
-  check is `HostSettings::folder` and nowhere else, however a request spells the folder.
+  check is `HostSettings::folder` and nowhere else, however a request spells the folder. A
+  session that the host of another folder runs is `AlreadyOpen`. The client finds its folder in
+  `maki/list` and names the command that opens it there.
 - **Idle.** It ends after 30 minutes without a client, a run, a prompt that waits, an ask, a `!`, a
   task in the background or its result that no model read yet. No file has such a result, and a
   remote session reads it only with the next prompt. `LocalHost::is_busy` is the whole list. A session
