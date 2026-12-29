@@ -114,7 +114,7 @@ async fn remote_ui(cli: Cli, target: Target, legacy_notice: Option<String>) -> R
 
 #[cfg(not(unix))]
 async fn remote_ui(_cli: Cli, _target: Target, _legacy_notice: Option<String>) -> Result<()> {
-    bail!(super::REMOTE_UNIX_ONLY)
+    bail!(super::HOSTS_UNIX_ONLY)
 }
 
 /// The plugin host goes once the session has ended, and a caught signal

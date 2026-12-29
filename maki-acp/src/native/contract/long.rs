@@ -123,7 +123,7 @@ async fn a_transcript_longer_than_a_line_opens_whole() {
     let cwd = TempDir::new().unwrap();
     let (host, state) = scripted_host(Vec::new(), HostSettings::default());
     let session = store(&state, cwd.path(), long_transcript());
-    let pipes = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(host.clone(), NO_LATENCY);
     guarded(async {
         let remote = remote_host(&pipes, FEED_CAPACITY).await;
         resume(&remote, session.clone()).await;
@@ -143,7 +143,7 @@ async fn prompted(messages: Vec<Message>, text: String) -> (ThreadView, ThreadVi
     let cwd = TempDir::new().unwrap();
     let (host, state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
     let session = store(&state, cwd.path(), messages);
-    let pipes = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(host.clone(), NO_LATENCY);
     guarded(async {
         let remote = remote_host(&pipes, FEED_CAPACITY).await;
         resume(&remote, session.clone()).await;
@@ -302,7 +302,7 @@ async fn an_event_that_fits_no_line_ends_one_stream_only(event: SessionEvent) {
         host: HostInfo::default(),
     };
     let fake = Arc::new(FakeHost::new(info, Vec::new()));
-    let pipes = Pipes::new(fake.clone(), cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(fake.clone(), NO_LATENCY);
     guarded(async {
         let remote = remote_host(&pipes, FEED_CAPACITY).await;
         let request = subscribe_request(&session);
