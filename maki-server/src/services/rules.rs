@@ -7,14 +7,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use maki_agent::permissions::PermissionManager;
 use maki_config::{
-    ConfigRuleView, Effect, PermissionRule as AgentRule, PermissionTarget, RuleOrigin,
-    UNTRUSTED_PROJECT_WRITE, remove_permission_rule,
+    ConfigRuleView, DefaultEffect, Effect, PermissionRule as AgentRule, PermissionTarget,
+    RuleOrigin, UNTRUSTED_PROJECT_WRITE, remove_permission_rule,
 };
 use maki_protocol::{ApiError, PermissionRule, PermissionRules, RejectCode, RuleEffect, RuleLayer};
 use tokio::sync::watch;
 use tracing::warn;
 
 pub(crate) const RULE_GONE: &str = "no such rule";
+const DEFAULT_STAYS: &str = "a default is no rule, so change it in permissions.toml";
+/// How a default is listed, `default` or `bash default`. No section of a file has such
+/// a name, so none passes for a rule.
+const DEFAULT: &str = "default";
 const FILES: [RuleOrigin; 2] = [RuleOrigin::Global, RuleOrigin::Project];
 
 /// The sessions of a process, for which a rule that left its file has to be gone
@@ -65,6 +69,9 @@ impl SavedRules {
         session: &PermissionManager,
         asked: &PermissionRule,
     ) -> Result<(), ApiError> {
+        if defaults(session).any(|default| default == *asked) {
+            return Err(invalid(DEFAULT_STAYS));
+        }
         let view = session
             .saved_rules()
             .into_iter()
@@ -106,13 +113,15 @@ impl SavedRules {
     }
 }
 
-/// The rules `session` goes by now, its own first. `error` is why a file cannot be
-/// read. The saved ones are sorted by tool, since they are kept in maps, whose order
-/// would make each list look like a change.
+/// The rules `session` goes by now, its own first, and the defaults of the files.
+/// `error` is what [`unreadable`] found. The saved ones are sorted by tool, since they
+/// are kept in maps, whose order would make each list look like a change.
 pub(crate) fn told(session: &PermissionManager, error: Option<String>) -> PermissionRules {
     let own = session.session_rules_snapshot();
     let own = own.iter().map(|rule| listed(rule, RuleLayer::Session));
-    let mut saved: Vec<_> = session.saved_rules().iter().map(saved_rule).collect();
+    let views = session.saved_rules();
+    let saved = views.iter().map(saved_rule);
+    let mut saved: Vec<_> = saved.chain(defaults(session)).collect();
     saved.sort_by(|a, b| a.tool.cmp(&b.tool));
     saved.dedup();
     PermissionRules {
@@ -122,10 +131,11 @@ pub(crate) fn told(session: &PermissionManager, error: Option<String>) -> Permis
     }
 }
 
-/// Why a file cannot be read, if one cannot. Its rules count as they did.
+/// Why a file cannot be read, and its rules count as they did, or what in it does not
+/// count.
 pub(crate) fn unreadable(session: &PermissionManager) -> Option<String> {
     let mut files = FILES.iter();
-    files.find_map(|file| session.check_saved_rules(*file).err())
+    files.find_map(|file| session.saved_rules_fault(*file))
 }
 
 /// For a session that read its files as a rule was on its way out of them.
@@ -156,11 +166,38 @@ fn shares_project_file(session: &PermissionManager, other: &PermissionManager) -
 }
 
 fn saved_rule(view: &ConfigRuleView) -> PermissionRule {
-    let layer = match view.origin {
+    listed(&view.rule, layer(view.origin))
+}
+
+/// The default of a server is a rule of it already. One that asks is left out, since
+/// [`RuleEffect`] has no word for it.
+fn defaults(session: &PermissionManager) -> impl Iterator<Item = PermissionRule> + use<> {
+    let defaults = session.saved_defaults().into_iter();
+    defaults.filter_map(|(tool, (default, origin))| {
+        let tool = match tool {
+            None => DEFAULT.into(),
+            Some(tool) if tool.is_mcp() => return None,
+            Some(tool) => format!("{tool} {DEFAULT}"),
+        };
+        let effect = match default {
+            DefaultEffect::Allow => RuleEffect::Allow,
+            DefaultEffect::Deny => RuleEffect::Deny,
+            DefaultEffect::Prompt => return None,
+        };
+        Some(PermissionRule {
+            layer: layer(origin),
+            tool,
+            scope: None,
+            effect,
+        })
+    })
+}
+
+fn layer(origin: RuleOrigin) -> RuleLayer {
+    match origin {
         RuleOrigin::Global => RuleLayer::Global,
         RuleOrigin::Project => RuleLayer::Project,
-    };
-    listed(&view.rule, layer)
+    }
 }
 
 fn listed(rule: &AgentRule, layer: RuleLayer) -> PermissionRule {
@@ -438,6 +475,48 @@ mod tests {
             .unwrap();
 
         assert!(!denies(), "{STILL_THERE}");
+    }
+
+    /// They count, so the list has them, and only an editor changes them. The one of a
+    /// server is a rule of it.
+    #[test]
+    fn a_default_is_listed_and_stays() {
+        const FALLBACKS: &str = r#"
+default = "deny"
+[bash]
+allow = ["git *"]
+default = "allow"
+[webfetch]
+default = "prompt"
+[mcp.github]
+default = "deny"
+"#;
+        let _home = isolated_home();
+        let cwd = TempDir::new().unwrap();
+        write_global(FALLBACKS);
+        let rules = SavedRules::default();
+        let session = opened(&rules, trusted(cwd.path()));
+        let of_global = |tool: &str, effect| PermissionRule {
+            layer: RuleLayer::Global,
+            tool: tool.into(),
+            scope: None,
+            effect,
+        };
+        let bash = of_global("bash default", RuleEffect::Allow);
+        let every = of_global("default", RuleEffect::Deny);
+        let server = of_global(SERVER, RuleEffect::Deny);
+        let git = listed(&allow(), RuleLayer::Global);
+
+        let before = told(&session, None);
+        assert_eq!(before.rules, [git, bash.clone(), every.clone(), server]);
+        for default in [bash, every] {
+            let refused = rules.remove(&session, &default);
+            assert_eq!(refused, Err(invalid(DEFAULT_STAYS)));
+        }
+
+        assert_eq!(told(&session, None), before);
+        let file = fs::read_to_string(paths::config_dir().unwrap().join(FILE)).unwrap();
+        assert_eq!(file, FALLBACKS);
     }
 
     /// The disk of a project went away, and with it whoever reads its file. The

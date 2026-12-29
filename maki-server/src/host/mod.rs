@@ -45,6 +45,7 @@ use maki_agent::{
     SessionEndReason, cut_size, owe_cut_answers,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
+use maki_lua::sanitize_message;
 use maki_protocol::{
     ApiError, BackgroundMode, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
     EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mode,
@@ -938,7 +939,8 @@ impl LocalHost {
             })
             .await?;
         setup.model_policy = Arc::clone(&model_policy);
-        let mut notices = Vec::new();
+        let faults = setup.permissions_config.faults();
+        let mut notices: Vec<_> = faults.map(|fault| sanitize_message(&fault)).collect();
         match (model, &stored) {
             (Some(model), _) => setup.model = model,
             (None, Some(stored)) => {

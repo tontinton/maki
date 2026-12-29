@@ -771,6 +771,11 @@ impl PermissionManager {
         self.config.load().rule_views()
     }
 
+    /// What the files say a tool falls back to, see [`PermissionsConfig::defaults`].
+    pub fn saved_defaults(&self) -> HashMap<Option<ToolKey>, (DefaultEffect, RuleOrigin)> {
+        self.config.load().defaults()
+    }
+
     /// Whether both go by the same copy of the files, as forks do.
     pub fn shares_saved_rules(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.config, &other.config)
@@ -787,6 +792,15 @@ impl PermissionManager {
     pub fn check_saved_rules(&self, file: RuleOrigin) -> Result<(), String> {
         let config = self.config.load_full();
         config.reread(file, &self.project_config).map(drop)
+    }
+
+    /// Why {file} cannot be read now, or what in it does not count. Blocks on the disk.
+    pub fn saved_rules_fault(&self, file: RuleOrigin) -> Option<String> {
+        let config = self.config.load_full();
+        match config.reread(file, &self.project_config) {
+            Ok(read) => read.fault(file),
+            Err(e) => Some(e),
+        }
     }
 
     /// Enforces {file} as it is now, for every fork, whoever wrote it. So this is

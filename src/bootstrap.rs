@@ -15,7 +15,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
     Config, PermissionsConfig, ProjectConfig, install_model_settings, load_env_files,
-    read_permissions,
+    load_permissions,
 };
 use maki_lua::{
     Declared, DiscoveredPackage, InitFiles, Interaction, PackPlan, PackReport, PluginHost,
@@ -34,8 +34,6 @@ use crate::setup;
 const FALLBACK_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
-const RULES_SKIPPED_WARNING: &str =
-    "permissions file skipped, so none of its rules apply, deny rules included";
 const POLICY_GRANT_NOTICE: &str = "folder trusted by trust.paths pattern";
 
 /// Every way the modes start differently is decided by this alone.
@@ -495,12 +493,11 @@ fn declared_packages(host: &PluginHost) -> Result<Vec<Declared>> {
     host.declared_packages().context("read declared packages")
 }
 
-/// The rules both files have now. Whoever has a deny in a file that cannot be read has
-/// to hear that nothing holds it up.
+/// The rules both files have now. Whoever has a deny in there that does not count has
+/// to hear of it.
 fn permissions(project_config: &ProjectConfig, warnings: &mut Vec<String>) -> PermissionsConfig {
-    let (permissions, errors) = read_permissions(project_config);
-    let skipped = errors.into_iter();
-    warnings.extend(skipped.map(|error| format!("{RULES_SKIPPED_WARNING}: {error}")));
+    let permissions = load_permissions(project_config);
+    warnings.extend(permissions.faults());
     permissions
 }
 
@@ -700,7 +697,10 @@ mod tests {
 
     use clap::Parser;
     use color_eyre::eyre::eyre;
-    use maki_config::{Effect, PROJECT_DIR, PermissionRule, RawConfig, ToolKey};
+    use maki_config::{
+        Effect, PROJECT_DIR, PermissionRule, RULES_PARTLY_SKIPPED, RULES_SKIPPED, RawConfig,
+        ToolKey,
+    };
     use tempfile::tempdir;
     use test_case::test_case;
 
@@ -769,9 +769,10 @@ mod tests {
 
     /// The rules of the last good config are as old as that, and a file that cannot be
     /// read is no file without denies.
-    #[test_case("[bash]\ndeny = [\"rm *\"]\n", &[Effect::Deny], 0 ; "the_file_of_now_counts")]
-    #[test_case("[bash\n", &[], 1 ; "a_broken_file_is_named")]
-    fn a_config_goes_by_the_rules_of_now(content: &str, effects: &[Effect], warned: usize) {
+    #[test_case("[bash]\ndeny = [\"rm *\"]\n", &[Effect::Deny], &[] ; "the_file_of_now_counts")]
+    #[test_case("[bash\n", &[], &[RULES_SKIPPED] ; "a_broken_file_is_named")]
+    #[test_case("[bash]\ndeny = [\"rm *\"]\ndenny = [\"mv *\"]\n", &[Effect::Deny], &[RULES_PARTLY_SKIPPED] ; "a_typo_is_named")]
+    fn a_config_goes_by_the_rules_of_now(content: &str, effects: &[Effect], warned: &[&str]) {
         let dir = tempdir().expect("tempdir");
         let maki_dir = dir.path().join(PROJECT_DIR);
         fs::create_dir_all(&maki_dir).expect("mkdir .maki");
@@ -797,9 +798,10 @@ mod tests {
         let rules = config.permissions.rules.iter();
         assert_eq!(rules.map(|rule| rule.effect).collect::<Vec<_>>(), effects);
         assert!(config.permissions.yolo);
-        assert_eq!(warnings.len(), warned, "{warnings:?}");
-        let is_named = |warning: &String| warning.starts_with(RULES_SKIPPED_WARNING);
-        assert!(warnings.iter().all(is_named), "{warnings:?}");
+        assert_eq!(warnings.len(), warned.len(), "{warnings:?}");
+        let mut said = warnings.iter().zip(warned);
+        let is_named = said.all(|(it, expected)| it.starts_with(expected));
+        assert!(is_named, "{warnings:?}");
     }
 
     #[test]

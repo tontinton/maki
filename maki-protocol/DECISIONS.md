@@ -1848,6 +1848,13 @@ session is the wrong machine.
   whether it can still read the files, and says so in `error` if not. Such a file counts as it did
   before, or a typo would take its denies away. A link to nowhere is such a file, a missing one is
   empty.
+- **A part of a file that does not count**, as a misspelled key or a value of the wrong type, is
+  named in `error` too. The rest of the file counts, but a section with a wrong value only denies,
+  since that value may have been to forbid what the section allows. The first user of a session also
+  gets a `Notice` of a file that was skipped, in full or in part, as the session opened.
+- **Defaults** are listed beside the rules, as the tool `default` or `bash default`, which no rule
+  can have. The host refuses to remove one with `InvalidValue`. A default of `prompt` is not listed,
+  as `RuleEffect` has no word for it. The one of an MCP server is a rule, `github.*`, as before.
 - **A saved rule that is removed** is gone from every session of the process at once, and nothing
   else changes for any of them. It can be removed also if somebody took it out of the file already.
   A session that opens while a rule goes reads its files once more. The tabs of a TUI share what

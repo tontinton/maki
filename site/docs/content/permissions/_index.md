@@ -102,9 +102,13 @@ allow = ["https://docs.rs/*"]
 allow = ["search", "fetch"]
 ```
 
-Each tool gets its own section with `allow` and `deny` lists of [scope patterns](#scope-patterns). To cover every call of a tool, write `allow = true` or `deny = true`. MCP sections take [tool names](#mcp-tool-permissions) instead.
+Each tool gets its own section with `allow` and `deny` lists of [scope patterns](#scope-patterns). A single pattern needs no brackets: `deny = "rm *"`. To cover every call of a tool, write `allow = true` or `deny = true`. MCP sections take [tool names](#mcp-tool-permissions) instead.
 
-> **Check your deny rules with `/permissions`.** A file with a syntax error is skipped as a whole, deny rules included, and only the log says so. A tool section with a wrong value type, such as `deny = "rm *"` without the brackets, is dropped without a warning.
+> **Check your deny rules with `/permissions`.** Maki warns about a file it cannot use in full when it starts, reloads or opens a session on another host.
+>
+> - A file with a syntax error is skipped as a whole, deny rules included.
+> - In a section with a wrong value, such as `deny = 5`, only the deny rules Maki can read apply.
+> - A misspelled key, such as `denny`, is ignored. A section named `[Bash]` applies to no built-in tool.
 
 ### The `default` key
 
@@ -153,7 +157,7 @@ allow = ["*"]                   # every tool on this server
 
 `default` works here too, for the tools no list names.
 
-Server names may hold letters, digits and hyphens. Tool names may also hold underscores. Maki skips a rule with any other name and logs a warning.
+Server names may hold letters, digits and hyphens. Tool names may also hold underscores. Maki skips a rule with any other name and shows a warning.
 
 ## Permission Prompts
 
@@ -194,10 +198,11 @@ A deny is saved as it is: `d` on `rm -rf build` blocks only `rm -rf build`. To b
 
 ## Viewing and Removing Rules
 
-`/permissions` lists the session, project, and global rules. Builtin and plugin rules are not listed. Select a rule and press `Ctrl+D` twice to remove it.
+`/permissions` lists the session, project, and global rules. A [`default`](#the-default-key) shows as `default` or `bash default`, unless it is `"prompt"`. Builtin and plugin rules are not listed. Select a rule and press `Ctrl+D` twice to remove it.
 
 - The list shows the rules that apply now. If you edit a `permissions.toml` by hand, run `/reload` to apply it.
-- Maki skips a `permissions.toml` that does not parse when it starts or reloads, deny rules included, and shows a warning. If a file breaks while Maki runs, the rules it loaded stay in force.
+- If a file breaks while Maki runs, the rules it loaded stay in force.
+- To change a `default` of a tool or of all tools, edit the file. It cannot be removed in the list.
 - Removing a project or global rule edits its `permissions.toml`. The rule is gone at once in every open tab, and running work goes on.
 - In an untrusted folder the project's deny rules are listed read-only.
 

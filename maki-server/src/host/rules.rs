@@ -664,6 +664,29 @@ mod tests {
         assert_eq!(project, saved("deny"));
     }
 
+    /// Whoever wrote a deny in there thinks that it holds.
+    #[test_case(RuleLayer::Global, NOT_TOML ; "that_is_broken")]
+    #[test_case(RuleLayer::Project, "[guarded]\ndenny = [\"notes.txt\"]\n" ; "with_a_typo")]
+    #[tokio::test]
+    async fn a_file_that_does_not_count_is_told_to_the_first_user(layer: RuleLayer, content: &str) {
+        let rig = Rig::new(true);
+        rig.write(&layer, content);
+        let mut first = rig.open().await;
+        let session = rig.host.subscription(&first.id).unwrap();
+        let mut next = rig.watch(&session).await;
+
+        let notices = [&mut first, &mut next].map(|watch| {
+            watch.ready();
+            let notices = watch.seen.iter().filter(
+                |told| matches!(&told.event, SessionEvent::Notice { text } if text.contains(FILE)),
+            );
+            notices.count()
+        });
+        assert_eq!(notices, [1, 0]);
+        let listed = rig.rules(&mut next).await;
+        assert!(listed.error.unwrap().contains(FILE));
+    }
+
     #[test_case(RuleLayer::Unknown(json!(LATER)), RuleEffect::Deny ; "layer")]
     #[test_case(RuleLayer::Session, RuleEffect::Unknown(json!(LATER)) ; "effect")]
     #[tokio::test]
