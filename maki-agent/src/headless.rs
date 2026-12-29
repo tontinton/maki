@@ -54,7 +54,8 @@ const UNREPORTED_TAIL: &str = "Tasks still running are stopped, and resuming thi
 const LAPSED_CAUSE: &str = "--background-timeout ran out";
 const STOPPED_CAUSE: &str = "the session stopped";
 const FAILED_CAUSE: &str = "the last run failed";
-const SWITCH_FAILED: &str = "Could not switch to";
+/// How the notice of a switch that left the session on its model starts.
+pub const SWITCH_FAILED: &str = "Could not switch to";
 const CONNECTING: &str = "the session is still connecting to its model";
 
 /// What a session does with tool calls that move off their turn.
@@ -512,7 +513,7 @@ enum Listing {
 /// Runs under a turn's cancel, so a host's cancel ends this wait and that turn
 /// instead of being dropped as meant for the turn before. A cancelled wait stays
 /// due, so the next turn lists it. A failed listing is a warning for the user,
-/// which `warn_user` delivers where the frontend shows it.
+/// which `warn_user` delivers.
 async fn await_listing(
     model: &Model,
     provider: &dyn Provider,
@@ -549,7 +550,7 @@ pub type SessionTask = AbortOnDropHandle<SessionEnd>;
 #[derive(Clone)]
 struct ContextSpec {
     vars: template::Vars,
-    instructions: String,
+    instructions: agent::Instructions,
     slots: Arc<ResolvedPrompts>,
     config: AgentConfig,
     registry: Arc<ToolRegistry>,
@@ -562,22 +563,14 @@ struct ContextSpec {
 impl ContextSpec {
     /// Takes the handle rather than a `bool`. Two flags side by side are one
     /// silent swap away from a session that describes tools it cannot call.
-    fn new(
-        vars: template::Vars,
-        instructions: &agent::Instructions,
-        slots: Arc<ResolvedPrompts>,
-        config: AgentConfig,
-        registry: Arc<ToolRegistry>,
-        excluded_tools: Vec<String>,
-        mcp: Option<&McpHandle>,
-    ) -> Self {
+    fn new(config: AgentConfig, registry: Arc<ToolRegistry>, mcp: Option<&McpHandle>) -> Self {
         Self {
-            vars,
-            instructions: instructions.text.clone(),
-            slots,
+            vars: template::Vars::new(),
+            instructions: agent::Instructions::default(),
+            slots: Arc::default(),
             config,
             registry,
-            excluded_tools,
+            excluded_tools: Vec::new(),
             mcp: mcp.is_some(),
             background: true,
             host_prompt: HostPrompt::default(),
@@ -597,8 +590,13 @@ impl ContextSpec {
             self.background,
         )
         .await;
-        self.host_prompt
-            .context(&self.vars, &self.instructions, &self.slots, model, tools)
+        self.host_prompt.context(
+            &self.vars,
+            &self.instructions.text,
+            &self.slots,
+            model,
+            tools,
+        )
     }
 
     fn builder(self) -> RunContextBuilder {
@@ -1007,6 +1005,14 @@ impl InteractiveHandle {
 }
 
 pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
+    spawn_with_vars(params, Arc::new(template::env_vars)).await
+}
+
+/// [`spawn_interactive`] on a clock and a folder a test controls.
+async fn spawn_with_vars(
+    params: InteractiveParams,
+    read_vars: ReadVars,
+) -> (InteractiveHandle, SessionEvents) {
     let InteractiveParams {
         setup: params,
         excluded_tools,
@@ -1016,25 +1022,20 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         interrupts,
         usage,
     } = params;
-    let vars = template::env_vars();
-    let cwd = vars.apply("{cwd}").into_owned();
-    let config = params.config.instructions.clone();
-    let instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
     let spec = ContextSpec {
         host_prompt: params.host_prompt,
         background: background.seeded(),
+        excluded_tools,
         ..ContextSpec::new(
-            vars,
-            &instructions,
-            // Only the tools are read off the first render, and no slot names one.
-            Arc::default(),
             params.config.clone(),
             Arc::clone(&params.registry),
-            excluded_tools,
             params.mcp_handle.as_ref(),
         )
     };
-    let initial = spec.render(&params.model, params.defaults.workflow).await;
+    let context = LiveContext::open(spec, read_vars, prompt_slots).await;
+    // Only its tools are read, and no slot names one.
+    let workflow = params.defaults.workflow;
+    let initial = context.spec.render(&params.model, workflow).await;
 
     let mcp = params
         .mcp_handle
@@ -1119,6 +1120,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let file_access = seed
             .as_ref()
             .map_or_else(FileAccess::fresh, |seed| Arc::clone(&seed.file_access));
+        context.share_instruction_files(seed.as_deref());
         let models = Connection {
             model,
             provider,
@@ -1131,7 +1133,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             slot,
             live,
             kept,
-            attached: false,
+            wanted: None,
         };
         models.publish();
         Driver {
@@ -1146,11 +1148,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
             run_ids: RunIds::Sequence(0),
             models: Box::new(models),
             keeper: Keeper::Tracked(Box::new(track)),
-            context: Context::Fixed {
-                spec: Box::new(spec),
-                slots: prompt_slots,
-                instructions,
-            },
+            context,
             seed,
             mailbox,
             mcp,
@@ -1388,19 +1386,16 @@ pub fn spawn_attached(
             slot,
             live,
             kept,
-            attached: true,
+            wanted: None,
         };
         models.publish();
-        let mut context = LiveContext {
-            vars: template::env_vars(),
-            instructions: agent::Instructions::default(),
-            slots: prompt_slots,
-            config: config.clone(),
-            registry: Arc::clone(ToolRegistry::global_arc()),
-            mcp: mcp.is_some(),
+        let registry = Arc::clone(ToolRegistry::global_arc());
+        let spec = ContextSpec {
             host_prompt,
+            ..ContextSpec::new(config.clone(), registry, mcp.as_deref())
         };
-        context.reload_instructions(Some(&*seed)).await;
+        let context = LiveContext::open(spec, Arc::new(template::env_vars), prompt_slots).await;
+        context.share_instruction_files(Some(&seed));
         let track = Driver {
             session_id,
             // What it says between runs is this session's, and its
@@ -1420,7 +1415,7 @@ pub fn spawn_attached(
                 workflow: false,
                 runs,
             })),
-            context: Context::Live(Box::new(context)),
+            context,
             mailbox,
             mcp,
             answers: Arc::new(Mutex::new(answers)),
@@ -1503,16 +1498,16 @@ struct Connection {
     timeouts: Timeouts,
     policy: Arc<ModelPolicy>,
     /// The model as capped now. Plugin work started off the seed runs on
-    /// it, and an attached run follows it between its turns.
+    /// it, and a run follows it between its turns.
     slot: Arc<ArcSwap<ModelSlot>>,
     /// The same, for a host that waits for the first connect.
     live: watch::Sender<Option<Arc<ModelSlot>>>,
     /// Set again after each failed switch, so the host takes back the model
     /// it announced.
     kept: watch::Sender<String>,
-    /// The frontend shares this process and its terminal: a switch reaches
-    /// a run at its next turn, and a warning is a notice, never stderr.
-    attached: bool,
+    /// What a run's host switched to meanwhile, until it connected. A run that
+    /// ends first leaves it to the next one.
+    wanted: Option<Model>,
 }
 
 impl Connection {
@@ -1529,27 +1524,21 @@ impl Connection {
         // how a login reaches a session that could not sign in before.
         if !matches!(next.origin(), RunOrigin::Requested { .. })
             && let Some(mut new_model) = iter::from_fn(|| self.switches.try_recv().ok())
-                .last()
                 .filter(|candidate| self.policy.allows(&candidate.spec()))
+                .last()
+                .or(self.wanted.take())
         {
             match connect(&mut new_model, self.timeouts, self.connector.as_deref()).await {
                 Ok(switched) => self.switch(new_model, switched),
                 Err(e) if !next.survives_failed_switch() => {
-                    self.kept.send_replace(self.model.spec());
+                    self.take_back();
                     return Err(e);
                 }
                 Err(e) => self.keep(&new_model, &e, event_tx),
             }
         }
         if matches!(self.listing, Listing::Due) {
-            let attached = self.attached;
-            let warn_user = |warning: String| {
-                if attached {
-                    let _ = event_tx.send(AgentEvent::Notice { text: warning });
-                } else {
-                    eprintln!("warning: {warning}");
-                }
-            };
+            let warn_user = |text| drop(event_tx.send(AgentEvent::Notice { text }));
             self.listing =
                 await_listing(&self.model, self.provider.as_ref(), cancel, warn_user).await;
         }
@@ -1570,7 +1559,15 @@ impl Connection {
         let _ = event_tx.send(AgentEvent::Notice {
             text: switch_failed_notice(wanted, &self.model, error),
         });
-        self.kept.send_replace(self.model.spec());
+        self.take_back();
+    }
+
+    /// Nothing while a newer switch waits: the host announced that one, and
+    /// would go on naming the old model once it connects.
+    fn take_back(&self) {
+        if self.switches.is_empty() {
+            self.kept.send_replace(self.model.spec());
+        }
     }
 
     /// Capped on a copy, so lifting the cap brings the model's own window
@@ -1601,6 +1598,7 @@ impl Connection {
                 done = &mut run => return done,
                 (model, connected) = until_connected(&mut connecting) => {
                     connecting = None;
+                    self.wanted = None;
                     match connected {
                         Ok(provider) => {
                             self.switch(model, provider);
@@ -1612,6 +1610,7 @@ impl Connection {
                 }
                 Some(model) = self.switches.recv(), if connecting.is_none() => {
                     if self.policy.allows(&model.spec()) {
+                        self.wanted = Some(model.clone());
                         connecting = Some(self.connecting(model));
                     }
                 }
@@ -1770,93 +1769,66 @@ impl KeptTurn<'_> {
     }
 }
 
-/// What each run's system prompt and tools are built from.
-enum Context {
-    /// A headless host has no `/cd`, so everything but the slots is read
-    /// once at startup.
-    Fixed {
-        spec: Box<ContextSpec>,
-        slots: PromptSlots,
-        instructions: agent::Instructions,
-    },
-    Live(Box<LiveContext>),
-}
+/// Reads what a prompt states of the machine, like its date.
+type ReadVars = Arc<dyn Fn() -> template::Vars + Send + Sync>;
 
-impl Context {
-    /// What a run would start with now. A run and a compaction both take it
-    /// from here, so the frame a compaction leaves behind is the one the
-    /// next run keeps, not a near copy that costs it the cache.
-    async fn current(
-        &mut self,
-        seed: Option<&AgentSeed>,
-    ) -> (RunContextBuilder, Arc<ResolvedPrompts>) {
-        match self {
-            Self::Fixed { spec, slots, .. } => {
-                let slots = Arc::new(slots().await);
-                let spec = ContextSpec {
-                    slots: Arc::clone(&slots),
-                    ..(**spec).clone()
-                };
-                (spec.builder(), slots)
-            }
-            Self::Live(live) => live.current(seed).await,
-        }
-    }
-
-    fn instructions(&self) -> &agent::Instructions {
-        match self {
-            Self::Fixed { instructions, .. } => instructions,
-            Self::Live(live) => &live.instructions,
-        }
-    }
-}
-
-/// A frontend's context: the instructions follow its working directory,
-/// and plugins answer for their prompt slots before every run.
+/// What each run's system prompt and tools are built from. A run and a
+/// compaction both take it from [`Self::current`], so the frame a compaction
+/// leaves behind is the one the next run keeps, not a near copy that costs it
+/// the cache.
 struct LiveContext {
-    vars: template::Vars,
-    instructions: agent::Instructions,
+    spec: ContextSpec,
+    read_vars: ReadVars,
     slots: PromptSlots,
-    config: AgentConfig,
-    registry: Arc<ToolRegistry>,
-    mcp: bool,
-    host_prompt: HostPrompt,
 }
 
 impl LiveContext {
+    async fn open(spec: ContextSpec, read_vars: ReadVars, slots: PromptSlots) -> Self {
+        let spec = ContextSpec {
+            vars: read_vars(),
+            ..spec
+        };
+        let mut context = Self {
+            spec,
+            read_vars,
+            slots,
+        };
+        context.load_instructions().await;
+        context
+    }
+
+    /// What a run would start with now: the date and the working directory as
+    /// they are, with the instructions of that directory, and the prompt slots
+    /// plugins answer for.
     async fn current(
         &mut self,
         seed: Option<&AgentSeed>,
     ) -> (RunContextBuilder, Arc<ResolvedPrompts>) {
-        let old_cwd = self.vars.apply("{cwd}").into_owned();
-        self.vars = template::env_vars();
-        if *self.vars.apply("{cwd}") != old_cwd {
-            self.reload_instructions(seed).await;
+        let old_cwd = self.cwd();
+        self.spec.vars = (self.read_vars)();
+        if self.cwd() != old_cwd {
+            self.load_instructions().await;
+            self.share_instruction_files(seed);
         }
-        let slots = Arc::new((self.slots)().await);
-        let spec = ContextSpec {
-            vars: self.vars.clone(),
-            instructions: self.instructions.text.clone(),
-            slots: Arc::clone(&slots),
-            config: self.config.clone(),
-            registry: Arc::clone(&self.registry),
-            excluded_tools: Vec::new(),
-            mcp: self.mcp,
-            background: true,
-            host_prompt: self.host_prompt.clone(),
-        };
-        (spec.builder(), slots)
+        self.spec.slots = Arc::new((self.slots)().await);
+        (self.spec.clone().builder(), Arc::clone(&self.spec.slots))
     }
 
-    /// Background sessions started off the seed read its list, so it
-    /// follows every reload, the first one included.
-    async fn reload_instructions(&mut self, seed: Option<&AgentSeed>) {
-        let cwd = self.vars.apply("{cwd}").into_owned();
-        let config = self.config.instructions.clone();
-        self.instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
+    fn cwd(&self) -> String {
+        self.spec.vars.apply("{cwd}").into_owned()
+    }
+
+    async fn load_instructions(&mut self) {
+        let cwd = self.cwd();
+        let config = self.spec.config.instructions.clone();
+        self.spec.instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;
+    }
+
+    /// Background sessions started off the seed read its list.
+    fn share_instruction_files(&self, seed: Option<&AgentSeed>) {
         if let Some(seed) = seed {
             seed.instruction_files
-                .store(Arc::clone(&self.instructions.files));
+                .store(Arc::clone(&self.spec.instructions.files));
         }
     }
 }
@@ -1871,7 +1843,7 @@ struct Driver {
     run_ids: RunIds,
     models: Box<Connection>,
     keeper: Keeper,
-    context: Context,
+    context: LiveContext,
     /// Held for the session's life, see [`publish_seed`].
     seed: Option<Arc<AgentSeed>>,
     mailbox: SessionMailbox,
@@ -1986,7 +1958,7 @@ impl Driver {
         // turn before the next input is read.
         let mut turn = self.keeper.turn(model.spec(), &input);
         let ledger = turn.ledger();
-        let instructions = self.context.instructions();
+        let instructions = &self.context.spec.instructions;
         let notices = event_tx.clone();
         let mut agent = Agent::new(
             AgentParams {
@@ -2016,12 +1988,10 @@ impl Driver {
         .with_mcp(self.mcp.clone())
         .with_reauth(self.reauth)
         .with_user_response_rx(Arc::clone(&self.answers))
+        .with_model_sync(Arc::clone(&self.models.slot))
         .with_prompt_key(key);
         if let Some(interrupts) = &self.interrupts {
             agent = agent.with_interrupt_source(Arc::clone(interrupts));
-        }
-        if self.models.attached {
-            agent = agent.with_model_sync(Arc::clone(&self.models.slot));
         }
 
         let preamble = match &input.prompt {
@@ -2031,11 +2001,7 @@ impl Driver {
         let result = match preamble {
             Ok(preamble) => {
                 input.preamble.extend(preamble);
-                if self.models.attached {
-                    self.models.during(agent.run(input), &notices).await
-                } else {
-                    agent.run(input).await
-                }
+                self.models.during(agent.run(input), &notices).await
             }
             Err(e) => Err(e),
         };
@@ -2219,12 +2185,14 @@ mod tests {
         Registration,
     };
     use maki_providers::provider::BoxFuture;
-    use maki_providers::{AgentError, ModelInfo, ProviderEvent, StreamResponse};
+    use maki_providers::{
+        AgentError, ContentBlock, ModelInfo, ProviderEvent, Role, StopReason, StreamResponse,
+    };
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
-    use tokio::sync::{Notify, oneshot};
+    use tokio::sync::{Notify, Semaphore, oneshot};
     use tokio::task::yield_now;
 
     use super::*;
@@ -2327,6 +2295,14 @@ mod tests {
     const UNSET_KEY_ENV: &str = "MAKI_HEADLESS_TEST_UNSET_KEY";
     const NO_TURNS: u32 = 0;
     const ONE_TURN: u32 = 1;
+    const OPENED_ON: &str = "anthropic/claude-sonnet-4-20250514";
+    const SWITCHED_TO: &str = "anthropic/claude-opus-4-20250514";
+    const UNREACHABLE: &str = "anthropic/claude-haiku-4-5";
+    const NEWER_SWITCH_STANDS: &str = "a failed switch takes back no newer one";
+    const OPENED_DAY: &str = "2025-03-01";
+    const NEXT_DAY: &str = "2025-03-02";
+    const ANSWER: &str = "done";
+    const ONLY_APPENDS: &str = "a request keeps all that went out before it";
     const LEFT_TO_THE_HOST: &str = "a hosted session starts no run by itself while input may come";
     const REQUESTED: RunOrigin = RunOrigin::Requested { input: None };
     const WOKEN: RunOrigin = RunOrigin::Woken {
@@ -2610,6 +2586,25 @@ mod tests {
         max_turns: u32,
         context_cap: Option<u32>,
     ) -> (InteractiveHandle, SessionEvents) {
+        spawn_interactive(params_on(
+            tmp,
+            model,
+            background,
+            registry,
+            max_turns,
+            context_cap,
+        ))
+        .await
+    }
+
+    fn params_on(
+        tmp: &TempDir,
+        model: Model,
+        background: BackgroundMode,
+        registry: Arc<ToolRegistry>,
+        max_turns: u32,
+        context_cap: Option<u32>,
+    ) -> InteractiveParams {
         let id = MakiId::generate();
         let resumed = match context_cap {
             Some(cap) => {
@@ -2620,7 +2615,7 @@ mod tests {
             }
             None => Resumed::empty(SessionRef::from(id)),
         };
-        spawn_interactive(InteractiveParams {
+        InteractiveParams {
             setup: SessionSetup {
                 model,
                 registry,
@@ -2650,8 +2645,207 @@ mod tests {
             connector: None,
             interrupts: None,
             usage: None,
-        })
-        .await
+        }
+    }
+
+    struct Sent {
+        model: String,
+        system: String,
+        messages: Vec<Message>,
+    }
+
+    /// Answers every request alike once [`Self::answers`] lets it, and connects
+    /// the models a session switches to once [`Self::connects`] does, all but
+    /// [`UNREACHABLE`].
+    #[derive(Clone)]
+    struct GatedModel {
+        sent: UnboundedSender<Sent>,
+        answers: Arc<Semaphore>,
+        connecting: UnboundedSender<String>,
+        connects: Arc<Semaphore>,
+    }
+
+    impl GatedModel {
+        fn new() -> (Self, UnboundedReceiver<Sent>, UnboundedReceiver<String>) {
+            let (sent, requests) = unbounded_channel();
+            let (connecting, connects) = unbounded_channel();
+            let model = Self {
+                sent,
+                answers: Arc::new(Semaphore::new(0)),
+                connecting,
+                connects: Arc::new(Semaphore::new(0)),
+            };
+            (model, requests, connects)
+        }
+    }
+
+    impl Provider for GatedModel {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            _tools: &'a Value,
+            _event_tx: &'a UnboundedSender<ProviderEvent>,
+            _opts: RequestOptions,
+            _session_id: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                let sent = Sent {
+                    model: model.spec(),
+                    system: system.into(),
+                    messages: messages.to_vec(),
+                };
+                self.sent.send(sent).unwrap();
+                self.answers.acquire().await.unwrap().forget();
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: ANSWER.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(ready(Ok(Vec::new())))
+        }
+    }
+
+    impl Connector for GatedModel {
+        fn connect<'a>(
+            &'a self,
+            model: &'a mut Model,
+            _timeouts: Timeouts,
+        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            let provider: Arc<dyn Provider> = Arc::new(self.clone());
+            Box::pin(async move {
+                if model.spec() != OPENED_ON {
+                    self.connecting.send(model.spec()).unwrap();
+                    self.connects.acquire().await.unwrap().forget();
+                }
+                if model.spec() == UNREACHABLE {
+                    return Err(AgentError::Config {
+                        message: UNREACHABLE.into(),
+                    });
+                }
+                Ok(provider)
+            })
+        }
+    }
+
+    fn gated_params(tmp: &TempDir, model: &GatedModel) -> InteractiveParams {
+        InteractiveParams {
+            connector: Some(Arc::new(model.clone())),
+            ..params_on(
+                tmp,
+                Model::from_spec(OPENED_ON).unwrap(),
+                BackgroundMode::Blocking,
+                Arc::new(ToolRegistry::new()),
+                ONE_TURN,
+                None,
+            )
+        }
+    }
+
+    async fn next_of<T>(heard: &mut UnboundedReceiver<T>) -> T {
+        timeout(RELAY_WAIT, heard.recv())
+            .await
+            .expect(TURN_ENDS)
+            .expect(TURN_ENDS)
+    }
+
+    /// A host's session can live for days. The date it opened with stays in its
+    /// prompt, or every cached request before it would go.
+    #[tokio::test]
+    async fn a_session_that_lives_past_midnight_tells_the_new_date() {
+        let tmp = TempDir::new().unwrap();
+        let (model, mut requests, _) = GatedModel::new();
+        model.answers.add_permits(2);
+        let day = Arc::new(ArcSwap::from_pointee(OPENED_DAY));
+        let clock = Arc::clone(&day);
+        let read_vars: ReadVars = Arc::new(move || {
+            template::Vars::new()
+                .set("{cwd}", CWD)
+                .set("{date}", **clock.load())
+        });
+        let (handle, mut events) = spawn_with_vars(gated_params(&tmp, &model), read_vars).await;
+
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        next_done(&mut events).await;
+        day.store(Arc::new(NEXT_DAY));
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        next_done(&mut events).await;
+
+        let (first, second) = (next_of(&mut requests).await, next_of(&mut requests).await);
+        assert_eq!(first.system, second.system, "{ONLY_APPENDS}");
+        assert!(
+            second.messages.starts_with(&first.messages),
+            "{ONLY_APPENDS}"
+        );
+        let told: Vec<_> = second
+            .messages
+            .iter()
+            .filter(|message| message.is_context_update())
+            .filter_map(Message::first_text_content)
+            .collect();
+        assert!(
+            matches!(told[..], [update] if update.contains(NEXT_DAY)),
+            "{told:?}"
+        );
+    }
+
+    /// The host announced the switch already, so it must not get lost with the
+    /// run that ended first.
+    #[tokio::test]
+    async fn a_switch_that_connects_after_its_run_counts_for_the_next() {
+        let tmp = TempDir::new().unwrap();
+        let (model, mut requests, mut connecting) = GatedModel::new();
+        let (handle, mut events) = spawn_interactive(gated_params(&tmp, &model)).await;
+
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        assert_eq!(next_of(&mut requests).await.model, OPENED_ON);
+        handle
+            .model_tx
+            .send(Model::from_spec(SWITCHED_TO).unwrap())
+            .unwrap();
+        assert_eq!(next_of(&mut connecting).await, SWITCHED_TO);
+        model.answers.add_permits(2);
+        next_done(&mut events).await;
+        model.connects.add_permits(1);
+
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        next_done(&mut events).await;
+        assert_eq!(next_of(&mut requests).await.model, SWITCHED_TO);
+    }
+
+    /// The host names the last model it was asked for. Taken back for an older
+    /// one, it would name the wrong model from then on.
+    #[tokio::test]
+    async fn a_failed_switch_takes_back_no_newer_one() {
+        let tmp = TempDir::new().unwrap();
+        let (model, mut requests, mut connecting) = GatedModel::new();
+        let (handle, _events) = spawn_interactive(gated_params(&tmp, &model)).await;
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        next_of(&mut requests).await;
+
+        for spec in [UNREACHABLE, SWITCHED_TO] {
+            let switch = Model::from_spec(spec).unwrap();
+            handle.model_tx.send(switch).unwrap();
+        }
+        assert_eq!(next_of(&mut connecting).await, UNREACHABLE);
+        model.connects.add_permits(1);
+        assert_eq!(next_of(&mut connecting).await, SWITCHED_TO);
+
+        assert!(
+            !handle.kept_model.has_changed().unwrap(),
+            "{NEWER_SWITCH_STANDS}"
+        );
     }
 
     #[tokio::test]
@@ -3346,15 +3540,9 @@ mod tests {
         };
         let spec = ContextSpec {
             host_prompt: HostPrompt::new(system_override, None),
-            ..ContextSpec::new(
-                template::Vars::new(),
-                &instructions,
-                Arc::new(slots),
-                AgentConfig::default(),
-                Arc::new(ToolRegistry::new()),
-                Vec::new(),
-                None,
-            )
+            instructions,
+            slots: Arc::new(slots),
+            ..ContextSpec::new(AgentConfig::default(), Arc::new(ToolRegistry::new()), None)
         };
         let model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
         let facts = spec.render(&model, false).await.facts;
@@ -3377,18 +3565,12 @@ mod tests {
         prompts.set_template(PromptId::System, PLUGIN_SYSTEM.into());
         let spec = ContextSpec {
             host_prompt: HostPrompt::new(explicit, None),
-            ..ContextSpec::new(
-                template::Vars::new(),
-                &agent::Instructions {
-                    text: OMITTED_INSTRUCTIONS.into(),
-                    ..Default::default()
-                },
-                Arc::new(prompts),
-                AgentConfig::default(),
-                Arc::new(ToolRegistry::new()),
-                Vec::new(),
-                None,
-            )
+            instructions: agent::Instructions {
+                text: OMITTED_INSTRUCTIONS.into(),
+                ..Default::default()
+            },
+            slots: Arc::new(prompts),
+            ..ContextSpec::new(AgentConfig::default(), Arc::new(ToolRegistry::new()), None)
         };
         let model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
         let context = spec.render(&model, false).await;

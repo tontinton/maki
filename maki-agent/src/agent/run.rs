@@ -79,6 +79,9 @@ const MAX_LOGGED_PATHS: usize = 5;
 const THINKING_DROPPED: &str =
     "The prompt changed under earlier reasoning, so it was dropped to keep the session going.";
 const IMAGES_WITHHELD: &str = "The server refused the request, retrying without its images:";
+/// Notices of what a run did by itself. The user can do nothing about them, so
+/// a script's stderr leaves them out.
+pub const FYI_NOTICES: [&str; 2] = [FRAME_REBUILT, THINKING_DROPPED];
 
 fn served_window_notice(model: &str, served: u32, planned: u32) -> String {
     format!(
@@ -278,8 +281,8 @@ impl<'h> Agent<'h> {
         self
     }
 
-    /// Lets the run follow the frontend's model picker. Without it the run
-    /// keeps the model it started with.
+    /// Lets the run follow the model its session switches to. Without it the
+    /// run keeps the model it started with.
     pub fn with_model_sync(mut self, slot: Arc<ArcSwap<ModelSlot>>) -> Self {
         self.model_sync = Some(slot);
         self

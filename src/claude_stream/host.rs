@@ -7,6 +7,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use futures::StreamExt;
+use maki_agent::agent::FYI_NOTICES;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
@@ -14,6 +15,7 @@ use maki_protocol::{
     SessionEvent, SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber,
     SubscriptionId,
 };
+use maki_providers::Role;
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
 use maki_storage::id::MakiId;
@@ -192,6 +194,8 @@ struct Feed {
     events: EventStream,
     /// The spend the session had before this process opened it.
     carried: SessionTotals,
+    /// Whether the model answered in the last run that started.
+    answered: bool,
 }
 
 impl Feed {
@@ -200,6 +204,7 @@ impl Feed {
             view: SessionView::default(),
             events,
             carried: SessionTotals::default(),
+            answered: false,
         }
     }
 
@@ -218,14 +223,31 @@ impl Feed {
     /// Cancel safe: state changes only once an event arrived.
     async fn next(&mut self) -> Option<Sequenced> {
         let event = self.events.next().await?;
-        if let SessionEvent::Notice { text } = &event.event
-            && self.view.root.runs.is_empty()
-        {
-            // How the session opened, like on another model than it ran on.
-            report_warnings([text.clone()]);
-        }
+        report_warnings(self.warning(&event));
         self.fold(&event);
         Some(event)
+    }
+
+    /// What stderr says: how the session opened, like on another model than it
+    /// ran on, and what a run tells before its model answers, like a list of
+    /// models nobody could read. Only what the user can act on.
+    fn warning(&mut self, event: &Sequenced) -> Option<String> {
+        if event.origin.is_some() {
+            return None;
+        }
+        match &event.event {
+            SessionEvent::Notice { text }
+                if !self.answered && !FYI_NOTICES.contains(&text.as_str()) =>
+            {
+                return Some(text.clone());
+            }
+            SessionEvent::RunStarted { .. } => self.answered = false,
+            SessionEvent::MessageCommitted(committed) => {
+                self.answered |= committed.message.role == Role::Assistant;
+            }
+            _ => {}
+        }
+        None
     }
 
     fn fold(&mut self, event: &Sequenced) {
@@ -248,7 +270,10 @@ fn carry(carried: &mut SessionTotals, view: &SessionView, event: &Sequenced) {
 mod tests {
     use clap::Parser;
     use futures::stream;
-    use maki_protocol::{Encoder, PromptInput, Seq};
+    use maki_protocol::{
+        CommittedMessage, Encoder, MessageId, Origin, PromptInput, RunCause, RunId, Seq, ToolCallId,
+    };
+    use maki_providers::Message;
     use maki_server::testing::{Turn, scripted_host};
     use serde_json::json;
     use tempfile::TempDir;
@@ -261,6 +286,10 @@ mod tests {
     const LIVE_DRAFT: &str = "typed after the catch-up";
     const SDK_ARGS: [&str; 4] = ["maki", "-p", "--input-format", "stream-json"];
     const PRINT_ARGS: [&str; 2] = ["maki", "-p"];
+    const OPENING: &str = "the session opened on another model";
+    const UNLISTED: &str = "the list of models cannot be read";
+    const UNLISTED_AGAIN: &str = "nor can the list of the next model";
+    const ABOUT_THE_RUN: &str = "the model gave an empty answer";
     const CLIENT: &str = "headless-test";
     const PROMPT: &str = "fix the build";
     const REPLY: &str = "fixed";
@@ -303,6 +332,57 @@ mod tests {
         assert_eq!(feed.next().await, Some(live));
         assert_eq!(feed.view.draft, LIVE_DRAFT);
         assert_eq!(feed.next().await, None);
+    }
+
+    #[test_case(None, &[OPENING, UNLISTED, UNLISTED_AGAIN] ; "of_the_session")]
+    #[test_case(Some(subagent()), &[] ; "of_a_subagent")]
+    fn notices_are_warnings_until_the_model_answers(origin: Option<Origin>, expected: &[&str]) {
+        let notice = |text: &str| SessionEvent::Notice { text: text.into() };
+        let answer = SessionEvent::MessageCommitted(CommittedMessage {
+            id: MessageId(CALL.into()),
+            message: Message {
+                role: Role::Assistant,
+                ..Message::default()
+            },
+        });
+        let events = [
+            notice(OPENING),
+            run_started(),
+            notice(UNLISTED),
+            notice(FYI_NOTICES[0]),
+            answer,
+            notice(ABOUT_THE_RUN),
+            run_started(),
+            notice(UNLISTED_AGAIN),
+        ];
+        let mut feed = Feed::new(Box::pin(stream::empty()));
+
+        let warnings: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| {
+                feed.warning(&Sequenced {
+                    origin: origin.clone(),
+                    ..root(event)
+                })
+            })
+            .collect();
+
+        assert_eq!(warnings, expected);
+    }
+
+    fn run_started() -> SessionEvent {
+        SessionEvent::RunStarted {
+            run: RunId(PROMPT.into()),
+            cause: RunCause::Wake,
+        }
+    }
+
+    fn subagent() -> Origin {
+        Origin {
+            child: SessionId(CALL.into()),
+            parent_tool_call: ToolCallId(CALL.into()),
+            depth: 1,
+        }
     }
 
     /// The agent asks for the rest of a cut answer, and again after an empty

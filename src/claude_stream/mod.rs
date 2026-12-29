@@ -12,6 +12,7 @@ mod tasks;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 
+use maki_agent::headless::SWITCH_FAILED;
 use maki_agent::{Cutter, asks_to_go_on};
 use maki_protocol::{
     ApiError, ChunkKind, CommandAck, CommittedMessage, DoneReason, DropReason, Encoder, Failure,
@@ -27,8 +28,9 @@ pub use self::host::{Frontend, HeadlessSession};
 use self::synth::StreamSynth;
 use self::tasks::{Announced, SubagentTasks, TaskMessage};
 
-/// An accepted observation's line, such as a background result. It goes out
-/// live only, since the stream has no history replay.
+/// An accepted observation's line, such as a background result, or a failure
+/// no result carries. It goes out live only, since the stream has no history
+/// replay.
 const NOTICE_SUBTYPE: &str = "notice";
 const RETRY_SUBTYPE: &str = "api_retry";
 pub const RESULT_SUCCESS: &str = "success";
@@ -708,6 +710,9 @@ impl Encoder for ClaudeStream {
                 item: Some(item), ..
             } if stamp.is_none() => self.run.items.push(item.clone()),
             SessionEvent::Observation { text, .. } if stamp.is_none() => self.notice(text),
+            // `set_model` was answered before its model connected, and the run
+            // goes on without it, so nothing else tells the client.
+            SessionEvent::Notice { text } if text.starts_with(SWITCH_FAILED) => self.notice(text),
             SessionEvent::Retry {
                 attempt,
                 delay_ms,
@@ -1140,6 +1145,24 @@ mod tests {
         let result = only_result(&outputs);
         assert_eq!(result.result, ANSWER);
         assert_eq!(result.totals.usage.input, INPUT + COMPACTION_INPUT);
+    }
+
+    #[test_case(SWITCH_FAILED, &[SWITCH_FAILED] ; "a_failed_switch")]
+    #[test_case(DROPPED, &[] ; "any_other")]
+    fn only_the_notice_of_a_failed_switch_goes_out(text: &str, expected: &[&str]) {
+        let outputs = encode([SessionEvent::Notice { text: text.into() }]);
+
+        let shown: Vec<&str> = outputs
+            .iter()
+            .filter_map(|output| match output {
+                Output::System {
+                    subtype: NOTICE_SUBTYPE,
+                    fields,
+                } => fields["text"].as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, expected);
     }
 
     #[test]

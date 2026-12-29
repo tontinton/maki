@@ -160,6 +160,9 @@ const NOT_TOLD_ONCE: &str = "the model reads each result once";
 const ASK_IGNORED: &str = "no run starts by itself while the user is asked something";
 const HOLD_IGNORED: &str = "no run starts by itself while a client holds wakes";
 const ENDED_TOO_LATE: &str = "a session's end ends its background work first";
+const OPENED_ON: &str = "anthropic/claude-sonnet-4-20250514";
+const SWITCHED_TO: &str = "anthropic/claude-opus-4-20250514";
+const SWITCH_WAITED: &str = "a switch in mid-run counts from the next turn";
 const CONTEXT_CAP: u32 = 50_000;
 /// Long on the scripted model's clock, which the paused runtime skips.
 const DENY_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -218,6 +221,7 @@ pub enum Case {
     RetryAndCancelKeepTheTranscript,
     DeclinedReplyIsTakenBack,
     ConfigChangesApply,
+    SwitchInMidRunCountsFromTheNextTurn,
     BtwRunsBesideTheSession,
     McpToggleNeedsServers,
     MovedCallFinishes,
@@ -305,6 +309,7 @@ macro_rules! every_case {
         #[test_case::test_case(Case::RetryAndCancelKeepTheTranscript ; "retry_and_cancel_keep_the_transcript")]
         #[test_case::test_case(Case::DeclinedReplyIsTakenBack ; "declined_reply_is_taken_back")]
         #[test_case::test_case(Case::ConfigChangesApply ; "config_changes_apply")]
+        #[test_case::test_case(Case::SwitchInMidRunCountsFromTheNextTurn ; "a_switch_in_mid_run_counts_from_the_next_turn")]
         #[test_case::test_case(Case::BtwRunsBesideTheSession ; "btw_runs_beside_the_session")]
         #[test_case::test_case(Case::McpToggleNeedsServers ; "mcp_toggle_needs_servers")]
         #[test_case::test_case(Case::MovedCallFinishes ; "moved_call_finishes")]
@@ -441,6 +446,7 @@ impl Case {
                 moved_then(DetachedEnd::Finished, replies)
             }
             Self::QueuedPromptSteersTheRun
+            | Self::SwitchInMidRunCountsFromTheNextTurn
             | Self::SteerJoinsTheRun
             | Self::RemoveNeverCutsTheRun => held_then_reply(false).into(),
             Self::QueuedPromptsShareOneRun => vec![Turn::Stall(THINKING), Turn::Text(REPLY)],
@@ -560,6 +566,9 @@ impl Case {
                 declined_reply_is_taken_back(api, cwd).await;
             }
             Self::ConfigChangesApply => config_changes_apply(api, cwd).await,
+            Self::SwitchInMidRunCountsFromTheNextTurn => {
+                switch_in_mid_run_counts_from_the_next_turn(api, cwd).await;
+            }
             Self::BtwRunsBesideTheSession => btw_runs_beside_the_session(api, cwd).await,
             Self::McpToggleNeedsServers => mcp_toggle_needs_servers(api, cwd).await,
             Self::MovedCallFinishes => {
@@ -2185,6 +2194,46 @@ async fn config_changes_apply(api: &dyn SessionApi, cwd: &Path) {
     assert_eq!(config.context_window, Some(CONTEXT_CAP), "{CAP_LOST}");
 
     api.close(info.id).await.expect(CLOSE_FAILED);
+}
+
+/// A model picked while a call runs answers the next turn of the same run.
+async fn switch_in_mid_run_counts_from_the_next_turn(api: &dyn SessionApi, cwd: &Path) {
+    let config = StartConfig {
+        model: Some(OPENED_ON.into()),
+        ..StartConfig::default()
+    };
+    let opened = api.open(new_session(cwd, None, config)).await;
+    let session = opened.expect(OPEN_FAILED).id;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    api.send(&watch.id, key(FIRST), prompt())
+        .await
+        .expect(SEND_FAILED);
+    held_call_runs(&mut watch).await;
+
+    let switch = Command::Config {
+        change: ConfigChange::Model {
+            model: SWITCHED_TO.into(),
+        },
+    };
+    api.send(&watch.id, key(SECOND), switch)
+        .await
+        .expect(SEND_FAILED);
+    api.send(&watch.id, key(THIRD), stop_call(HELD_CALL))
+        .await
+        .expect(SEND_FAILED);
+    watch.run_ended().await;
+
+    let answered: Vec<&str> = watch
+        .seen
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::Usage { model, .. } => Some(model.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answered, [OPENED_ON, SWITCHED_TO], "{SWITCH_WAITED}");
+
+    api.close(session).await.expect(CLOSE_FAILED);
 }
 
 /// A side question streams its answer under its id and names who asked.

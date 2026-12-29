@@ -22,6 +22,9 @@ const TIER_INPUT: &str = "model_tier";
 /// The call of the subagent, its answer and the run's own.
 const DELEGATED_ROUNDS: usize = 3;
 const MODEL_FLAG: &str = "-m";
+/// Its provider lists models over the wire, where the script answers a 404.
+const UNLISTED_MODEL: &str = "ollama/some-model";
+const LISTING_FAILED: &str = "warning: ollama:";
 
 /// A write inside the project, allowed by default, then a command, which an
 /// unattended run denies, then the answer.
@@ -66,6 +69,21 @@ fn print_mode(
         format!("print_{name}"),
         sandbox.golden(&provider, run, schemas)
     );
+}
+
+/// Stdout has the answer alone, so what kept the run from the list of its
+/// models is told beside it.
+#[test]
+fn a_model_list_that_cannot_be_read_is_told_once_on_stderr() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(Vec::new());
+    let mut command = sandbox.command(&provider);
+    command.args([PRINT_FLAG, MODEL_FLAG, UNLISTED_MODEL, PROMPT]);
+
+    let run = Peer::spawn(command).finish();
+
+    let told = run.stderr().matches(LISTING_FAILED).count();
+    assert_eq!(told, 1, "{}", run.stderr());
 }
 
 /// What `init.lua` says of a model reaches the run and its subagent, and

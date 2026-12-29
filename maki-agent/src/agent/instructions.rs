@@ -75,7 +75,7 @@ impl CallInstructions {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Instructions {
     pub text: String,
     pub loaded: LoadedInstructions,

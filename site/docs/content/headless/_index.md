@@ -137,7 +137,7 @@ The stream has two extra messages:
 {"type":"system","subtype":"background_usage","total_cost_usd":0.12,"usage":{"input_tokens":5300,"output_tokens":800,...},"session_id":"..."}
 ```
 
-- `notice` says which task started the next turn.
+- `notice` says which task started the next turn, or why a `set_model` during a run failed.
 - `background_usage` comes last in SDK mode, when tasks spent money after the last result. Add its `total_cost_usd` to the sum of the results for the full bill. `--print` includes that spend in its final result.
 
 ## Subagents
@@ -232,7 +232,7 @@ Maki reads `user`, `control_request`, `control_response` and `control_cancel_req
 
 - **Messages:** results come in the order you sent the messages. A `user` message sent during a run, in the same mode, joins that run after its current turn, and one result answers both.
 - **Commands:** `init` lists the [slash commands](#slash-commands) of the session in `slash_commands`.
-- **Control requests:** `initialize`, `interrupt`, `set_permission_mode` and `set_model` work, others get an error response. `hooks` and `agents` in `initialize` are ignored.
+- **Control requests:** `initialize`, `interrupt`, `set_permission_mode` and `set_model` work, others get an error response. A `set_model` during a run counts from its next turn, or from the next run if the new model is of another provider, or differs in its tools or in whether it can think. If Maki cannot connect to that model during the run, the session keeps its old one and sends a [`notice`](#background-tasks). `hooks` and `agents` in `initialize` are ignored.
 - **Permissions:** Maki sends a `can_use_tool` control request and waits for your answer. Once stdin closes, it denies every call that needs one.
 - **Interrupt:** `interrupt` cancels every message sent before it, queued ones included. Each still gets a result with subtype `error_during_execution`, except one that joined a run, which shares that run's result.
 - **Plugin compactions:** a compaction that a plugin [requests](/docs/lua-api/#maki-session-request_compact) sends no result. Its cost is part of the next result or of [`background_usage`](#background-tasks).

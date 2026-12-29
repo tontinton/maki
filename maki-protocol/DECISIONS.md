@@ -773,6 +773,15 @@ starts before its config lands runs with the wrong one.
   used it, on a `Resume`. A `ConfigChange::Thinking` that names no level takes the choice
   back, which a `Resume` knows once a run came after it. A session that a frontend attached
   leaves this to its frontend, which sends the level it wants as a change of its own.
+- **A model switched to in mid-run answers the next turn** of that run, on every host. It
+  waits for the next run if it is of another provider, if only one of the two models thinks,
+  or if it needs another frame. One that cannot be reached leaves the session on the model it
+  had, and a `Notice` says why, which the SDK sends its client as a `system` message.
+- **Every run reads the date anew**, so a session that lives past midnight tells the model in
+  a context update. The `system` it opened with stays.
+- What goes wrong before a run asks its model, like a list of models that cannot be read, is
+  a `Notice` on every host. `-p` and the SDK print it on stderr until the model answers, but
+  not what nobody can act on, like a rebuilt frame.
 - The host passes the open to its `SessionFactory` as one `SetupRequest`, MCP servers
   included, so no factory keeps per-open state.
 
