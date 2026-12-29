@@ -15,17 +15,15 @@ local ToolView = require("maki.tool_view")
 
 local MAX_BATCH_SIZE = 25
 local BODY_INDENT = "  "
--- The chat's gutter takes 2 columns on the left, and the right edge keeps the
--- same free, as in card.rs.
-local ROW_CHROME_COLS = 4
-local MIN_ROW_COLS = 20
--- The user wants to read why a child failed, so that row may wrap. But some
--- servers answer with a whole HTML page, and that would bury the batch.
-local FAILED_SCREEN_LINES = 4
+-- The user wants to read why a child failed, so that row may wrap, which makes 4
+-- rows of a screen of 80. But some servers answer with a whole HTML page, and
+-- that would bury the batch. A row that must not wrap needs no more either.
+local MAX_COLS = 300
 local ELLIPSIS = "…"
 local RULE_CHAR = "─"
 local ANNOTATION_SEP = " · "
 local MARKDOWN_FORMAT = "markdown"
+local ROW_LAYOUT = "row"
 -- As Markdown, so whoever shows the batch draws it as wide as its own screen.
 local RULE = { { "---" }, layout = { type = MARKDOWN_FORMAT, lines = 1 } }
 -- A frame of the spinner beside a running child.
@@ -315,7 +313,7 @@ end
 -- child may show only a part of what a `layout` spans, so the row goes without.
 local function clipped(line, cols)
   if maki.ui.display_width(line_text(line)) <= cols then
-    return if line.layout then table.move(line, 1, #line, 1, {}) else line
+    return table.move(line, 1, #line, 1, {})
   end
   local out, room = {}, cols - maki.ui.display_width(ELLIPSIS)
   for _, s in ipairs(line) do
@@ -341,10 +339,10 @@ local function any_running(children)
 end
 
 -- A bash body shows the command and its header does not, so a child whose
--- body is cut takes the compact header, which names the command. Then the
--- header is clipped, so the row and its annotation fit in {cut_cols}.
-local function child_header_line(c, cut_cols)
-  local header = cut_cols and c.compact_header or c.header
+-- body is cut takes the compact header, which names the command. That header
+-- gives way to the annotation on the screen of whoever shows the batch.
+local function child_header_line(c, folded)
+  local header = folded and clipped(c.compact_header, MAX_COLS) or c.header
   local ind = c.stopped and CANCELLED_INDICATOR or INDICATOR[c.status]
   local prefix = line_text(header) == "" and TOOL_PREFIX_BARE_FMT or TOOL_PREFIX_FMT
   local spans = { { ind[1], ind[2] }, { prefix:format(c.tool), "tool_prefix" } }
@@ -355,9 +353,8 @@ local function child_header_line(c, cut_cols)
   if c.usage then
     notes[#notes + 1] = { "  " .. c.usage, "dim" }
   end
-  if cut_cols then
-    local taken = maki.ui.display_width(line_text(spans) .. line_text(notes))
-    header = clipped(header, math.max(cut_cols - taken, MIN_ROW_COLS))
+  if folded then
+    spans.layout = { type = ROW_LAYOUT, tail = #notes }
   end
   table.move(header, 1, #header, #spans + 1, spans)
   return table.move(notes, 1, #notes, #spans + 1, spans)
@@ -390,7 +387,7 @@ end
 -- failed on its own shows why. The rest show just their header until a click
 -- opens them. Returns the rows, the first row's place in the child buf while it
 -- runs, and whether the whole body is drawn.
-local function child_rows(c, folds, cols)
+local function child_rows(c, folds)
   local body = c.buf and child_body_lines(c) or {}
   if not folds or c.open then
     return body, nil, true
@@ -401,10 +398,15 @@ local function child_rows(c, folds, cols)
     return {}, nil, false
   end
   local first = running and is_subagent(c) and first_row(body) or last
-  local room = running and cols or cols * FAILED_SCREEN_LINES
   local rows = {}
   for row = first, last do
-    rows[#rows + 1] = clipped(body[row], room)
+    local line = body[row]
+    -- A task card says itself how its rows are cut.
+    if not (line.layout and line.layout.type == ROW_LAYOUT) then
+      line = clipped(line, MAX_COLS)
+      line.layout = running and { type = ROW_LAYOUT, tail = 0 } or nil
+    end
+    rows[#rows + 1] = line
   end
   return rows, running and first or nil, false
 end
@@ -421,16 +423,15 @@ end
 -- reader's eye. It lies outside every range, so a click on it does nothing.
 local function render_children(children, moved)
   local board = moved or any_running(children)
-  local cols = math.max(maki.ui.terminal_size().cols - ROW_CHROME_COLS, MIN_ROW_COLS)
   local lines, ranges = {}, {}
   for i, c in ipairs(children) do
     if i > 1 then
       lines[#lines + 1] = RULE
     end
     local folds = board or is_subagent(c)
-    local rows, now, full = child_rows(c, folds, cols)
+    local rows, now, full = child_rows(c, folds)
     local first = #lines + 1
-    lines[first] = child_header_line(c, not full and cols or nil)
+    lines[first] = child_header_line(c, not full)
     for _, l in ipairs(rows) do
       lines[#lines + 1] = l
     end

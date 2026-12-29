@@ -13,7 +13,8 @@ use crate::runtime::{TaskHandle, lock_cell};
 const LAYOUT_KEY: &str = "layout";
 const LAYOUT_MARKDOWN: &str = "markdown";
 const LAYOUT_FOLD: &str = "fold";
-const LAYOUT_TYPE_ERR: &str = "layout.type must be \"markdown\" or \"fold\"";
+const LAYOUT_ROW: &str = "row";
+const LAYOUT_TYPE_ERR: &str = "layout.type must be \"markdown\", \"fold\" or \"row\"";
 
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
@@ -237,6 +238,11 @@ fn lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
 ///   `open_lines` is the cap once somebody opens the fold, and makes the note
 ///   offer a click. Leave it out when the fold is open. `dropped` counts lines
 ///   you no longer have, so the note can tell of them.
+/// - `{ type = "row", tail, flush? }`: this line is one row of the screen. Its
+///   last `tail` spans always show, and the spans before them are cut with an
+///   ellipsis if they do not fit. With `flush` the tail sits at the right edge.
+///   Start such a tail with the least gap you want. Use this layout instead of
+///   padding a row yourself, since only the client knows how wide it is.
 ///
 /// @param lines table Sequence of line values, each the same format accepted by `buf:line`.
 /// @param opts table|nil Options: `head` = number of leading lines (default 0).
@@ -473,18 +479,22 @@ fn parse_layout(line: &Table) -> LuaResult<Option<LineLayout>> {
     let Some(layout) = line.opt::<Table>(LAYOUT_KEY)? else {
         return Ok(None);
     };
-    let lines = layout.get::<usize>("lines")?;
+    let lines = || layout.get::<usize>("lines");
     Ok(Some(match layout.get::<String>("type")?.as_str() {
         LAYOUT_MARKDOWN => LineLayout::Markdown {
-            lines,
+            lines: lines()?,
             max_width: layout.opt("max_width")?,
         },
         LAYOUT_FOLD => LineLayout::Fold {
-            lines,
+            lines: lines()?,
             max_lines: layout.get::<usize>("max_lines")?,
             open_lines: layout.opt("open_lines")?,
             tail: layout.opt_bool("tail").unwrap_or(false),
             dropped: layout.opt("dropped")?.unwrap_or(0),
+        },
+        LAYOUT_ROW => LineLayout::Row {
+            tail: layout.get("tail")?,
+            flush: layout.opt_bool("flush").unwrap_or(false),
         },
         _ => return Err(mlua::Error::runtime(LAYOUT_TYPE_ERR)),
     }))
@@ -511,6 +521,11 @@ fn layout_to_lua(lua: &Lua, layout: &LineLayout) -> LuaResult<Table> {
             tbl.raw_set("open_lines", open_lines)?;
             tbl.raw_set("tail", tail)?;
             tbl.raw_set("dropped", dropped)?;
+        }
+        LineLayout::Row { tail, flush } => {
+            tbl.raw_set("type", LAYOUT_ROW)?;
+            tbl.raw_set("tail", tail)?;
+            tbl.raw_set("flush", flush)?;
         }
     }
     Ok(tbl)
@@ -913,6 +928,7 @@ mod tests {
                 { { "**bold**" }, layout = { type = "markdown", lines = 4, max_width = 30 } },
                 { { "" } }, { { "one" } }, { { "two" } },
                 { layout = { type = "fold", lines = 4, max_lines = 2, open_lines = 9, tail = true, dropped = 5 } },
+                { { "head" }, { "  " }, { "1 line" }, layout = { type = "row", tail = 2, flush = true } },
             }
             buf:set_lines(lines)
             local footer = buf:len() + 1
@@ -922,7 +938,7 @@ mod tests {
             local read = buf:get_lines()
             assert(#read == buf:len() and read[footer][1][1] == "footer")
             assert(read[1][1][1] == "**bold**")
-            for _, row in ipairs({ 1, 5 }) do
+            for _, row in ipairs({ 1, 5, 6 }) do
                 for field, value in pairs(lines[row].layout) do
                     assert(read[row].layout[field] == value, field)
                 end

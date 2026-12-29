@@ -70,6 +70,10 @@ fn wire_layout(layout: &LineLayout) -> WireLayout {
             tail,
             dropped: wire_count(dropped),
         },
+        LineLayout::Row { tail, flush } => WireLayout::Row {
+            tail: wire_count(tail),
+            flush,
+        },
     }
 }
 
@@ -132,6 +136,10 @@ fn local_layout(layout: WireLayout) -> Option<LineLayout> {
             open_lines: open_lines.map(|lines| lines as usize),
             tail,
             dropped: dropped as usize,
+        },
+        WireLayout::Row { tail, flush } => LineLayout::Row {
+            tail: tail as usize,
+            flush,
         },
         WireLayout::Unknown(_) => return None,
     })
@@ -211,6 +219,7 @@ mod tests {
     #[test_case(None ; "as_it_is")]
     #[test_case(Some(LineLayout::Markdown { lines: 3, max_width: Some(80) }) ; "markdown")]
     #[test_case(Some(LineLayout::Fold { lines: 3, max_lines: 2, open_lines: Some(9), tail: true, dropped: 4 }) ; "fold")]
+    #[test_case(Some(LineLayout::Row { tail: 1, flush: true }) ; "row")]
     fn styled_lines_survive_the_wire(layout: Option<LineLayout>) {
         let line = SnapshotLine {
             spans: vec![

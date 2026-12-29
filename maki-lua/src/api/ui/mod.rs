@@ -471,9 +471,9 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
 }
 
 /// The terminal of the process the plugins run in. Without one `terminal::size`
-/// spawns `tput`, and a live card asks on every repaint. Windows never spawns
+/// spawns `tput`, and a plugin may ask on every repaint. Windows never spawns
 /// it, and has no `window_size`.
-pub(crate) fn terminal_cells() -> (u16, u16) {
+fn terminal_cells() -> (u16, u16) {
     let size = if cfg!(windows) {
         terminal::size()
     } else {

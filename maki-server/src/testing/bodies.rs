@@ -101,6 +101,7 @@ fn line() -> impl Strategy<Value = SnapshotLine> {
                 dropped: 0,
             }
         }),
+        (0..MAX_COUNT, any::<bool>()).prop_map(|(tail, flush)| LineLayout::Row { tail, flush }),
     ];
     let styled = |text: &str| {
         SnapshotLine::from(vec![SnapshotSpan {

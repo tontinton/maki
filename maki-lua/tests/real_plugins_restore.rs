@@ -10,11 +10,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use maki_agent::tools::ToolRegistry;
-use maki_agent::{AgentEvent, EventSender, SpanStyle};
+use maki_agent::{AgentEvent, BufferSnapshot, EventSender, SpanStyle};
 use maki_config::ToolOutputLines;
 use maki_highlight::highlight_code;
 use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
-use maki_lua::{PluginHost, RestoreReason, Split, UiAction, WinCommand};
+use maki_lua::{Documents, PluginHost, RestoreReason, Split, UiAction, WinCommand};
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -25,7 +25,8 @@ const FILE_TOOL_NOTE: &str = "[Use dedicated tools for files, not bash: the read
 const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
 /// The bash restore cases all run `echo`, and their output `hi` does not contain it.
 const COMMAND_WORD: &str = "echo";
-/// Wider than the terminal, but short: highlighting one long word is slow enough
+const SCREEN_COLS: u16 = 80;
+/// Wider than the screen, but short: highlighting one long word is slow enough
 /// in a debug build to miss the restore deadline on CI.
 const LONG_COMMAND_COLS: usize = 500;
 const ANNOTATION: &str = "2m timeout";
@@ -102,7 +103,20 @@ fn batch_state() -> Value {
 
 struct Restored {
     body: String,
+    /// The rows of the body on a client [`SCREEN_COLS`] wide, when it has a layout.
+    drawn: Vec<String>,
     header: String,
+}
+
+fn drawn(snapshot: &BufferSnapshot) -> Vec<String> {
+    let mut documents = Documents::default();
+    let Some(drawn) = documents.lay_out(&snapshot.lines, SCREEN_COLS) else {
+        return Vec::new();
+    };
+    let spans = drawn.lines.iter().map(|line| line.spans.iter());
+    spans
+        .map(|spans| spans.map(|span| span.text.as_str()).collect())
+        .collect()
 }
 
 fn restore_item(
@@ -157,11 +171,15 @@ fn run_restore(host: &PluginHost, item: maki_lua::RestoreItem) -> Restored {
     host.load_source("barrier", "").unwrap();
     let mut out = Restored {
         body: String::new(),
+        drawn: Vec::new(),
         header: String::new(),
     };
     for env in iter::from_fn(|| rx.try_recv().ok()) {
         match env.event {
-            AgentEvent::ToolSnapshot { snapshot, .. } => out.body = snapshot.text(),
+            AgentEvent::ToolSnapshot { snapshot, .. } => {
+                out.body = snapshot.text();
+                out.drawn = drawn(&snapshot);
+            }
             AgentEvent::ToolHeaderSnapshot { snapshot, .. } => out.header = snapshot.text(),
             _ => {}
         }
@@ -388,8 +406,7 @@ fn a_long_command_is_cut_to_leave_room_for_the_annotation() {
         Some(json!({ "moved": true, "children": [child, child] })),
         Vec::new(),
     );
-    let lines: Vec<&str> = r.body.lines().collect();
-    let [row, rule, _] = lines.as_slice() else {
+    let [row, rule, _] = r.drawn.as_slice() else {
         panic!("one line per child and a rule: {}", r.body);
     };
     assert!(row.ends_with(&format!("x… ({ANNOTATION})")), "{row}");

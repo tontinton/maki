@@ -19,9 +19,9 @@ use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
 use maki_agent::tools::{ToolContext, ToolExecResult, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, AgentSeed, BufferSnapshot, Envelope, EventSender, PartStatus,
-    SessionMailbox, SharedBuf, SnapshotLine, SpanStyle, TaskLabel, ToolDoneEvent, ToolOutput,
-    result_notice,
+    AgentEvent, AgentMode, AgentSeed, BufferSnapshot, Envelope, EventSender, LineLayout,
+    PartStatus, SessionMailbox, SharedBuf, SnapshotLine, SpanStyle, TaskLabel, ToolDoneEvent,
+    ToolOutput, result_notice,
 };
 use maki_config::ToolOutputLines;
 use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
@@ -1404,6 +1404,46 @@ fn a_rule_is_as_wide_as_the_screen_of_whoever_shows_it(cols: u16) {
     assert_eq!(width, usize::from(cols) - 2);
 }
 
+/// A row that a card laid out keeps its result at the right edge of the client's
+/// own screen.
+#[test_case(60 ; "narrow")]
+#[test_case(140 ; "wide")]
+fn a_card_row_is_cut_for_the_screen_of_whoever_shows_it(cols: u16) {
+    const CARD_TOOL: &str = "card";
+    const CARD_SRC: &str = r#"
+maki.api.register_tool({
+  name = "card",
+  description = "child whose restore lays out a row",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  restore = function(_, output)
+    local buf = maki.ui.buf()
+    buf:line({ { output }, { "  " }, { "1 line" }, layout = { type = "row", tail = 2, flush = true } })
+    return buf
+  end,
+  handler = function() return "unused" end,
+})
+"#;
+    let (_reg, host) = load_batch_host_with(CARD_SRC);
+    let long = "x".repeat(HUGE_ERROR_COLS);
+    let batch = restore_snapshot(
+        &host,
+        batch_input(json!([{ "tool": CARD_TOOL, "parameters": {} }])),
+        "irrelevant",
+        Some(json!({ "moved": true, "children": [
+            { "tool": CARD_TOOL, "status": STATUS_ERROR, "output": long },
+        ] })),
+        Vec::new(),
+    );
+
+    let mut documents = Documents::default();
+    let drawn = documents.lay_out(&batch.lines, cols).expect(LAID_OUT);
+    let spans = drawn.lines[1].spans.iter();
+    let card: String = spans.map(|span| span.text.as_str()).collect();
+    assert!(card.ends_with(&format!("x{ELLIPSIS}  1 line")), "{card}");
+    assert_eq!(card.chars().count(), usize::from(cols) - 2);
+}
+
 /// A rule parts every pair of children, short ones included, on a
 /// board as in a settled report, so the spacing never changes as the batch
 /// settles or a child opens. Nothing ever trails the last child.
@@ -1739,7 +1779,10 @@ fn a_cut_row_of_a_document_goes_without_its_layout(on_task: &str) {
     });
 
     assert!(
-        board.lines.iter().all(|line| line.layout.is_none()),
+        board
+            .lines
+            .iter()
+            .all(|line| matches!(line.layout, Some(LineLayout::Row { .. }))),
         "{board:?}"
     );
     host.event_handle()

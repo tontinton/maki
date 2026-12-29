@@ -13,14 +13,16 @@ use maki_agent::{LineLayout, SnapshotLine, SnapshotSpan, SpanStyle};
 use maki_highlight::{BlockSegments, highlight_block, pool, theme_generation};
 use maki_markdown::Emphasis;
 use maki_markdown::render::{Draft, Line as MarkdownLine, PlainCode, Span, StyleToken};
-use unicode_width::UnicodeWidthStr;
 
 use super::buf::span_color;
+use crate::api::card::{clip_to, spans_cols};
 
 const MIN_MARKDOWN_COLS: usize = 20;
-/// Kept free beside every document, so a result reads the same in a row of its
-/// own as under the indent of a `batch`.
+/// Kept free beside every document and row, so a result reads the same in a row
+/// of its own as under the indent of a `batch`.
 const MARKDOWN_INSET_COLS: usize = 2;
+/// A long tail leaves a row this much for its title, even if the row then wraps.
+const MIN_HEAD_COLS: usize = 20;
 /// A note takes a line too, so it never stands for a single one.
 const MIN_HIDDEN_LINES: usize = 2;
 const NOTE_STYLE: &str = "dim";
@@ -77,6 +79,7 @@ struct Row {
 #[derive(Clone, Copy)]
 enum Draws {
     Line,
+    Row { tail: usize, flush: bool },
     Document { index: usize, row: usize },
     Note { hidden: usize, opens: bool },
 }
@@ -96,6 +99,7 @@ impl Documents {
         self.highlight(&documents, &rows);
         let draw = |row: &Row| match row.draws {
             Draws::Line => Cow::Borrowed(&lines[row.source]),
+            Draws::Row { tail, flush } => Cow::Owned(cut(&lines[row.source], tail, flush, width)),
             Draws::Document { index, row } => {
                 let Document { key, prefix } = &documents[index];
                 Cow::Owned(document_row(&self.drafts[key], prefix, row))
@@ -150,6 +154,10 @@ impl Documents {
                 None => rows.push(Row {
                     source: at,
                     draws: Draws::Line,
+                }),
+                Some(LineLayout::Row { tail, flush }) => rows.push(Row {
+                    source: at,
+                    draws: Draws::Row { tail, flush },
                 }),
                 Some(LineLayout::Markdown { max_width, .. }) => {
                     let source = document_lines(lines, at);
@@ -264,7 +272,7 @@ pub fn search_text(lines: &[SnapshotLine]) -> String {
     while let Some(line) = lines.get(at) {
         let mut taken = 1;
         match line.layout {
-            None => out.push(spans_text(&line.spans)),
+            None | Some(LineLayout::Row { .. }) => out.push(spans_text(&line.spans)),
             Some(LineLayout::Fold { .. }) => {}
             Some(LineLayout::Markdown { .. }) => {
                 let source = document_lines(lines, at);
@@ -318,8 +326,21 @@ fn spans_text(spans: &[SnapshotSpan]) -> String {
     spans.iter().map(|span| span.text.as_str()).collect()
 }
 
-fn spans_cols(spans: &[SnapshotSpan]) -> usize {
-    spans.iter().map(|span| span.text.width()).sum()
+/// A row as it draws at `width`. A pad flushes the tail right.
+fn cut(line: &SnapshotLine, tail: usize, flush: bool, width: u16) -> SnapshotLine {
+    let (head, tail) = line.spans.split_at(line.spans.len().saturating_sub(tail));
+    let cols = usize::from(width).saturating_sub(MARKDOWN_INSET_COLS);
+    let room = cols.saturating_sub(spans_cols(tail)).max(MIN_HEAD_COLS);
+    let mut spans = head.to_vec();
+    clip_to(&mut spans, room);
+    if flush {
+        spans.push(SnapshotSpan {
+            text: " ".repeat(room.saturating_sub(spans_cols(&spans))),
+            style: SpanStyle::Default,
+        });
+    }
+    spans.extend_from_slice(tail);
+    spans.into()
 }
 
 fn markdown_cols(prefix: &[SnapshotSpan], width: u16, max_width: Option<u16>) -> u16 {
@@ -415,6 +436,7 @@ pub(super) fn emphasis_style_name(e: Emphasis) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
     use std::time::Duration;
 
     use maki_markdown::render;
@@ -422,6 +444,7 @@ mod tests {
 
     use super::*;
 
+    const ELLIPSIS: &str = "…";
     const WIDTH: u16 = 60;
     const NARROW: u16 = 30;
     const RULE: &str = "---";
@@ -436,6 +459,9 @@ mod tests {
     const FOLDED_ROWS: usize = 3;
     const CHILDREN: usize = 24;
     const REDRAWS: usize = 50;
+    const TITLE: &str = "● task> look at the cards of a batch";
+    const RESULT: &str = "  3 lines";
+    const NOTES: &str = " (claude-opus · 12 lines)  12.3k↑ 456↓ $0.123";
 
     fn lay_out(lines: &[SnapshotLine], width: u16) -> Option<LaidOut<'_>> {
         Documents::default().lay_out(lines, width)
@@ -495,6 +521,13 @@ mod tests {
         SnapshotSpan {
             text: text.into(),
             style: SpanStyle::Named(style.into()),
+        }
+    }
+
+    fn row(title: &str, tail: &str, flush: bool) -> SnapshotLine {
+        SnapshotLine {
+            spans: vec![span(title, "tool"), span(tail, NOTE_STYLE)],
+            layout: Some(LineLayout::Row { tail: 1, flush }),
         }
     }
 
@@ -565,6 +598,32 @@ mod tests {
         assert_eq!(drawn.lines[1].spans[0], span("    ", "bold"));
     }
 
+    /// The result ends in one column whatever stands before it, a wide character
+    /// that is cut off included.
+    #[test_case(TITLE ; "a_short_title")]
+    #[test_case(&"x".repeat(300) ; "a_long_title")]
+    #[test_case(&"界".repeat(300) ; "wide_characters")]
+    fn a_flush_tail_ends_in_one_column(title: &str) {
+        let line = row(title, RESULT, true);
+        for width in [WIDTH, 80, 200, WIDTH] {
+            let drawn = lay_out(slice::from_ref(&line), width).unwrap();
+            let cols = usize::from(width) - MARKDOWN_INSET_COLS;
+            assert_eq!(spans_cols(&drawn.lines[0].spans), cols);
+            let text = texts(&drawn).concat();
+            assert!(text.ends_with(RESULT), "{text}");
+            assert_eq!(text.contains(ELLIPSIS), title != TITLE, "{text}");
+        }
+    }
+
+    #[test_case(200, TITLE ; "fits")]
+    #[test_case(80, "● task> look at the cards of a b…" ; "cut_to_the_width")]
+    #[test_case(20, "● task> look at the…" ; "keeps_its_least")]
+    fn notes_stand_right_behind_the_title(width: u16, title: &str) {
+        let line = row(TITLE, NOTES, false);
+        let drawn = lay_out(slice::from_ref(&line), width).unwrap();
+        assert_eq!(texts(&drawn), [format!("{title}{NOTES}")]);
+    }
+
     #[test]
     fn a_prefix_without_a_document_still_shows() {
         let lines = document("", &[span("Q1. ", "bold")], None);
@@ -607,6 +666,7 @@ mod tests {
     /// The counts come from a plugin, so they can say anything.
     #[test_case(LineLayout::Markdown { lines: 0, max_width: Some(0) } ; "no_document")]
     #[test_case(LineLayout::Markdown { lines: usize::MAX, max_width: None } ; "document_past_the_end")]
+    #[test_case(LineLayout::Row { tail: usize::MAX, flush: true } ; "all_tail")]
     #[test_case(fold(usize::MAX, 0, Some(9), true) ; "fold_past_the_start")]
     #[test_case(fold(0, usize::MAX, None, false) ; "empty_fold")]
     #[test_case(LineLayout::Fold { lines: 1, max_lines: 0, open_lines: Some(0), tail: false, dropped: usize::MAX } ; "dropped_past_counting")]
@@ -700,6 +760,13 @@ mod tests {
             CHILDREN - 1,
             "one that left is let go"
         );
+    }
+
+    #[test]
+    fn a_search_finds_the_part_of_a_row_that_is_cut() {
+        let title = "x".repeat(90);
+        let found = search_text(&[row(&title, RESULT, true)]);
+        assert_eq!(found, format!("{title}{RESULT}"));
     }
 
     #[test]

@@ -51,6 +51,14 @@ pub enum LineLayout {
         #[serde(default, skip_serializing_if = "is_zero")]
         dropped: u32,
     },
+    /// One row of the screen. The last `tail` spans always show, and what
+    /// stands before them is cut with an ellipsis if it does not fit.
+    Row {
+        tail: u32,
+        /// The tail sits at the right edge, or else right behind the rest.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        flush: bool,
+    },
     #[serde(skip)]
     Unknown(Value),
 }

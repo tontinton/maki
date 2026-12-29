@@ -831,6 +831,7 @@ mod tests {
             LineLayout as "line_layout" => [
                 LineLayout::Markdown { lines: 3, max_width: Some(80) },
                 LineLayout::Fold { lines: 3, max_lines: 2, open_lines: Some(9), tail: true, dropped: 4 },
+                LineLayout::Row { tail: 2, flush: true },
             ],
             SpanStyle as "span_style" => [
                 SpanStyle::Default,

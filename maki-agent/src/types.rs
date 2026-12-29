@@ -1320,6 +1320,10 @@ pub enum LineLayout {
         tail: bool,
         dropped: usize,
     },
+    Row {
+        tail: usize,
+        flush: bool,
+    },
 }
 
 /// A named style `reveal:<key>:<style>` asks the UI to type the span out like

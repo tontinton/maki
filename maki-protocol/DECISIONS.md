@@ -1364,6 +1364,8 @@ resize:
 - `Fold { lines, max_lines, open_lines, tail, dropped }`: the `lines` above this one show at
   most `max_lines` of what they draw. This line stands for the note that counts the rest, and
   the `dropped` lines the plugin had no room to keep.
+- `Row { tail, flush }`: this line is one row. Its last `tail` spans always show, at the right
+  edge with `flush`, and what stands before them is cut to fit.
 
 This extends decision 18. The field is additive (decision 2) and left out when empty.
 
@@ -1388,6 +1390,8 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
   lines themselves and not in the layout. A plain ACP client reads the same.
 - **An unknown layout** draws its line as it is. So a new one keeps its content in the lines
   too.
+- **A row** comes longer than a screen, for each client to cut. A flush tail starts with the
+  least gap it wants, since a client that knows no rows draws the spans one after the other.
 - **Counts, not positions.** A layout counts lines relative to its own, so a plugin can move
   and indent the lines of another body, as `batch` does, and only has to keep the field. The
   spans before the source are that indent, and the client repeats it on every row.

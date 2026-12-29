@@ -52,13 +52,14 @@ end
 -- spans. `layout` is the one `Buf:set_lines` describes.
 export type Span = string | { string }
 export type Layout = {
-  type: "markdown" | "fold",
-  lines: number,
+  type: "markdown" | "fold" | "row",
+  lines: number?,
   max_width: number?,
   max_lines: number?,
   open_lines: number?,
-  tail: boolean?,
+  tail: (boolean | number)?,
   dropped: number?,
+  flush: boolean?,
 }
 type Spans = { [number]: Span, layout: Layout? }
 export type Line = string | Spans

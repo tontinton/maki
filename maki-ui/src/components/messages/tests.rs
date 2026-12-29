@@ -2804,33 +2804,37 @@ fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
     );
 }
 
-#[test_case("", "─", "" => true ; "a_rule")]
-#[test_case("head", " ", "3 lines" => true ; "a_padded_row")]
-#[test_case("", "x", "" => false ; "long_text_still_wraps")]
-fn a_row_painted_wide_takes_one_row_when_narrow(head: &str, fill: &str, slot: &str) -> bool {
+/// The body carries no width, so a finished row keeps its result at the right
+/// edge, whichever way the panel is resized.
+#[test]
+fn a_row_of_a_body_follows_the_width_of_the_panel() {
     const ID: &str = "t1";
-    let cols = usize::from(body_width(WIDE - 1));
-    let fill = fill.repeat(cols - head.len() - slot.len());
-    let spans = [head, &fill, slot].map(|text| SnapshotSpan {
+    const RESULT: &str = "3 lines";
+    let title = "x".repeat(usize::from(VIEW_WIDTH));
+    let spans = [title.as_str(), "  ", RESULT].map(|text| SnapshotSpan {
         text: text.into(),
         style: SpanStyle::Named("dim".into()),
     });
-    let snapshot = BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine::from(Vec::from(spans))]));
+    let line = SnapshotLine {
+        spans: Vec::from(spans),
+        layout: Some(LineLayout::Row {
+            tail: 2,
+            flush: true,
+        }),
+    };
     let mut panel = panel_with_tools(&[(ID, BASH_TOOL_NAME)]);
     panel.tool_done(done(ID));
-    panel.tool_snapshot(ID, snapshot, None);
+    panel.tool_snapshot(ID, BufferSnapshot::from_arc(Arc::new(vec![line])), None);
 
-    render(&mut panel, WIDE, VIEW_HEIGHT);
-    assert!(
-        seg_text(&panel, ID).ends_with(&format!("{head}{fill}{slot}")),
-        "the row keeps its full width while it fits"
-    );
-
-    render(&mut panel, NARROW_WIDTH, VIEW_HEIGHT);
-    assert!(seg_text(&panel, ID).ends_with(slot), "the text stays");
-    let seg = panel.cache.find_by_tool_id(ID).unwrap();
-    let row = panel.cache.get(seg).unwrap().lines().last().unwrap();
-    wrap::Measure::new(body_width(NARROW_WIDTH - 1)).rows(row) == 1
+    for width in [WIDE, VIEW_WIDTH, 40, WIDE] {
+        render(&mut panel, width, VIEW_HEIGHT);
+        let seg = panel.cache.find_by_tool_id(ID).unwrap();
+        let row = panel.cache.get(seg).unwrap().lines().last().unwrap();
+        let body = body_width(width - 1);
+        assert_eq!(row.width(), usize::from(body) - 2, "{row:?}");
+        assert_eq!(row.spans.last().unwrap().content, RESULT);
+        assert_eq!(wrap::Measure::new(body).rows(row), 1);
+    }
 }
 
 #[test]
