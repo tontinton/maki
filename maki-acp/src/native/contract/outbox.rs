@@ -942,14 +942,14 @@ async fn subscribe_as(remote: &RemoteHost, host: &mut RawPeer, id: &str) -> Subs
     subscription.expect(SUBSCRIBE_FAILED)
 }
 
-/// The daemon restarts a worker, as after a change of trust: it refuses the
-/// commands, ends the stream, and the client subscribes again. That is no
+/// A host on its way out refuses the commands and ends the stream, and the
+/// client subscribes again. That is no
 /// refusal to the caller, whether the failure comes before the end or not.
 #[test_case(ApiError::Transport { message: PROMPT.into() } ; "restarting")]
 #[test_case(ApiError::NotSubscribed { subscription: SubscriptionId(SUBSCRIPTION.into()) } ; "not_subscribed")]
 #[test_case(ApiError::Ended { session: SessionId(SESSION.into()) } ; "on_its_way_out")]
 #[tokio::test(start_paused = true)]
-async fn a_command_the_daemon_had_no_worker_for_goes_to_the_next(error: ApiError) {
+async fn a_command_a_leaving_host_did_not_take_goes_to_the_next(error: ApiError) {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
     let outbox = Outbox::new(&remote, &subscription);
@@ -1033,7 +1033,7 @@ async fn what_a_restarted_host_lost_goes_out_ahead_of_what_waits(may_have_run: b
 
 /// With its stream still open the client tries again by itself.
 #[tokio::test(start_paused = true)]
-async fn a_command_the_daemon_had_no_worker_for_is_tried_again() {
+async fn a_command_a_leaving_host_did_not_take_is_tried_again() {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
     let outbox = Outbox::new(&remote, &subscription);

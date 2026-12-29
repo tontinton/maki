@@ -11,9 +11,9 @@ use tracing::warn;
 
 use super::{LocalHost, Request, WRITER_DRAIN, request};
 
-/// Room for a run to stop and then for the last write. The daemon and the relay
-/// of maki-acp kill a worker 40 seconds after its input ended, so this has to
-/// stay below that.
+/// Room for a run to stop and then for the last write. `maki serve stop` and the relay
+/// of maki-acp kill a process 40 seconds after they asked it to end, so this has to stay
+/// below that.
 const SHUTDOWN_LIMIT: Duration = WRITER_DRAIN.saturating_add(Duration::from_secs(5));
 
 impl LocalHost {

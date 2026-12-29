@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(read_by_the_model(&watch), expected);
     }
 
-    /// A drain of the daemon waits for it, and so does the end of the input.
+    /// A host with no client waits for it, and so does the end of the input.
     #[tokio::test]
     async fn a_command_that_runs_is_work() {
         let (rig, mut watch) = Rig::new(replies()).await;

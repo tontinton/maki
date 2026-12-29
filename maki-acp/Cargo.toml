@@ -29,6 +29,7 @@ thiserror = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+shell-words = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

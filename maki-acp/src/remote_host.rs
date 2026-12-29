@@ -63,9 +63,9 @@ const CATCH_UP_LIMIT: usize = DEFAULT_RETAINED_EVENTS + 1;
 pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
 pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
-/// Opens a byte stream to a host that serves the native wire, like a
-/// `maki acp` child's stdio or the daemon's socket: once to connect, and
-/// again after each lost connection.
+/// Opens a byte stream to a host that serves the native wire, like a socket
+/// or the pipes of an ssh: once to connect, and again after each lost
+/// connection.
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
     /// [`io::ErrorKind::PermissionDenied`] says that no later dial gets in
@@ -97,8 +97,7 @@ pub trait Dialer: Send + Sync + 'static {
 
 pub struct RemoteHost {
     pub(crate) shared: Arc<Shared>,
-    /// `None` for a host on one connection, which is never dialed again.
-    redial: Option<AbortOnDropHandle<()>>,
+    _redial: AbortOnDropHandle<()>,
 }
 
 /// Whether calls reach the host now.
@@ -531,7 +530,6 @@ impl Shared {
             })?;
         let demux = Demux {
             shared: Arc::downgrade(self),
-            single: false,
         };
         let conn = Connection::new(PEER, reader, writer, |_| demux);
         let mut untried = Untried(Some(conn.clone()));
@@ -657,13 +655,6 @@ impl Shared {
         if matches!(fate, Fate::Release) {
             self.tell(DROP, Tagged { stream: tag });
         }
-    }
-
-    /// The one connection of a host that is never dialed again went away:
-    /// every stream ends, and every call from now on fails with why.
-    fn gone(&self, error: &RpcError) {
-        self.set_link(Link::Gone(transport(&error.message)));
-        self.end_streams();
     }
 
     fn end_streams(&self) {
@@ -947,7 +938,7 @@ impl RemoteHost {
         let redial = tokio::spawn(redial(Arc::clone(&shared), dialer, patience, conn));
         Ok(Self {
             shared,
-            redial: Some(AbortOnDropHandle::new(redial)),
+            _redial: AbortOnDropHandle::new(redial),
         })
     }
 
@@ -957,68 +948,14 @@ impl RemoteHost {
         self.shared.state.subscribe()
     }
 
-    /// A host on one connection that is never dialed again, like a worker
-    /// the daemon spawned. `name` names it in every error, and `exit` says
-    /// why it went away. From then on every call fails with that, and every
-    /// stream ends without `SessionEnded`. A handshake that outlasts
-    /// `handshake` fails.
-    #[cfg(unix)]
-    pub(crate) async fn single(
-        name: String,
-        reader: DialedReader,
-        writer: DialedWriter,
-        exit: impl Future<Output = String> + Send + 'static,
-        handshake: Duration,
-        feed_capacity: usize,
-    ) -> Result<Self, ApiError> {
-        let shared = Shared::new(feed_capacity);
-        let demux = Demux {
-            shared: Arc::downgrade(&shared),
-            single: true,
-        };
-        let conn = Connection::with_exit(name, reader, writer, exit, |_| demux);
-        let introduced = timeout(handshake, introduce(&conn))
-            .await
-            .unwrap_or_else(|_| Err(Unreached::Lost(timed_out())));
-        match introduced {
-            Ok(info) => *lock(&shared.info) = info,
-            Err(e) => {
-                conn.close();
-                return Err(e.into());
-            }
-        }
-        // A connection that closed meanwhile already left the link gone.
-        shared.set_link(Link::Up(conn));
-        Ok(Self {
-            shared,
-            redial: None,
-        })
-    }
-
-    #[cfg(unix)]
+    /// Whether it is out of reach for good, so every call fails.
     pub(crate) fn is_gone(&self) -> bool {
         matches!(*self.shared.link.borrow(), Link::Gone(_))
     }
 
-    /// Resolves once the host is out of reach for good.
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub(crate) async fn gone(&self) {
         self.shared.given_up().await;
-    }
-
-    /// Ends the connection's output, which a worker reads as the end of its
-    /// input and winds down on.
-    pub(crate) fn hang_up(&self) {
-        self.shared.link.borrow().hang_up();
-    }
-
-    /// For a host that was killed: ends the connection without waiting for the end
-    /// of its output, which a process it left behind may hold open.
-    #[cfg(unix)]
-    pub(crate) fn give_up(&self) {
-        if let Some(conn) = self.shared.link.borrow().connected() {
-            conn.give_up();
-        }
     }
 
     async fn call<T: DeserializeOwned>(
@@ -1035,11 +972,7 @@ impl RemoteHost {
 /// side closes it.
 impl Drop for RemoteHost {
     fn drop(&mut self) {
-        if self.redial.is_some() {
-            self.shared.set_link(Link::Gone(transport(HOST_GONE)));
-        } else {
-            self.hang_up();
-        }
+        self.shared.set_link(Link::Gone(transport(HOST_GONE)));
     }
 }
 
@@ -1184,8 +1117,6 @@ pub(crate) fn internal(error: &serde_json::Error) -> ApiError {
 /// One connection's handler: hands each event to its stream.
 struct Demux {
     shared: Weak<Shared>,
-    /// The host's only connection, so losing it loses the host.
-    single: bool,
 }
 
 impl Handler for Demux {
@@ -1201,14 +1132,6 @@ impl Handler for Demux {
                 Err(e) => warn!(error = %e, "unreadable stream end"),
             },
             _ => debug!(method = %method, "unknown notification"),
-        }
-    }
-
-    fn closed(&self, error: &RpcError) {
-        if self.single
-            && let Some(shared) = self.shared.upgrade()
-        {
-            shared.gone(error);
         }
     }
 }
@@ -1350,7 +1273,6 @@ mod tests {
     fn idle(_: &Connection) -> Demux {
         Demux {
             shared: Weak::new(),
-            single: false,
         }
     }
 

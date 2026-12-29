@@ -1,7 +1,8 @@
 //! What a listing says a session is at, which whoever restarts or stops its
 //! process goes by.
 
-use maki_protocol::LiveState;
+use futures::FutureExt;
+use maki_protocol::{LiveState, SessionView, ThreadView};
 
 use super::{Driver, Lifecycle};
 
@@ -21,17 +22,49 @@ impl Driver {
             state => state,
         }
     }
+
+    /// Whether work is lost, or never happens, if the process ends now. This is the
+    /// whole list, see [`LocalHost::is_busy`].
+    ///
+    /// [`LocalHost::is_busy`]: crate::host::LocalHost::is_busy
+    pub(super) fn is_busy(&self) -> bool {
+        // A run, a prompt or a rewind that waits, and a `!`.
+        self.live_state() != LiveState::Idle
+            || !self.shells.is_idle()
+            || has_work(&self.log.view)
+            || self.has_unread_result()
+    }
+
+    /// The model reads it with the wake it is due, or with the next prompt where the session
+    /// does not wake. Until then no file has it.
+    fn has_unread_result(&self) -> bool {
+        let runtime = self.runtime();
+        runtime.is_some_and(|runtime| runtime.mailbox().due().now_or_never().is_some())
+    }
+}
+
+/// What goes on although no run of the root does: an ask, a task in the background like
+/// a dev server, and a subagent of a plugin with its own.
+fn has_work(view: &SessionView) -> bool {
+    let works = |child: &ThreadView| {
+        child.runs.last().is_some_and(|run| run.ended.is_none())
+            || child.calls.values().any(|state| state.call.backgrounded)
+    };
+    !view.asks.is_empty() || !view.background.is_empty() || view.children.values().any(works)
 }
 
 #[cfg(test)]
 mod tests {
     use futures::future::join;
     use maki_protocol::{
-        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, Cursor,
-        CursorSide, ExcludedTools, ListFilter, OpenSession, Policy, PromptInput, QuestionMode,
-        SessionApi, SessionId, StartConfig, Subscriber,
+        Ask, AskId, AskKinds, Attendance, BackgroundMode, BackgroundTask, ClientInfo, ClientKind,
+        Command, CommandKey, Cursor, CursorSide, ExcludedTools, ListFilter, OpenSession,
+        PendingAsk, Policy, PromptInput, QuestionMode, SessionApi, SessionId, StartConfig,
+        Subscriber, ToolCallId, ToolStatus,
     };
+    use serde_json::Value;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
     use crate::host::{HostSettings, LocalHost, mint};
@@ -41,6 +74,35 @@ mod tests {
     const REPLY: &str = "done";
     const STALLED: &str = "still thinking";
     const UNSEEN: &str = "work the session was handed is listed as idle";
+
+    fn ask() -> PendingAsk {
+        PendingAsk {
+            id: AskId(CLIENT.into()),
+            ask: Ask::Unknown(Value::Null),
+            origin: None,
+        }
+    }
+
+    fn task() -> BackgroundTask {
+        BackgroundTask {
+            call: ToolCallId(CLIENT.into()),
+            tool: CLIENT.into(),
+            name: CLIENT.into(),
+            status: ToolStatus::Running,
+            started_at: 0,
+        }
+    }
+
+    /// With no run of the root, each by itself.
+    #[test_case(|_| {}, false ; "nothing")]
+    #[test_case(|view| view.asks.push(ask()), true ; "an_ask_of_a_subagent")]
+    #[test_case(|view| view.background.push(task()), true ; "a_dev_server")]
+    fn work_goes_on_without_a_run(add: fn(&mut SessionView), expected: bool) {
+        let mut view = SessionView::default();
+        add(&mut view);
+        assert_eq!(view.state(), LiveState::Idle);
+        assert_eq!(has_work(&view), expected);
+    }
 
     async fn listed(host: &LocalHost) -> Option<LiveState> {
         let filter = ListFilter {

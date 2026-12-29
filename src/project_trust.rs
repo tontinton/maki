@@ -19,7 +19,8 @@ const NEEDS_A_TERMINAL: &str = "trust add needs a terminal confirmation or --yes
 #[cfg(unix)]
 const ASK_NEEDS_A_TERMINAL: &str = "trust ask needs a terminal";
 
-pub fn add(storage: &StateDir, path: Option<&Path>, yes: bool) -> Result<()> {
+/// Answers the project root if it is trusted from now on.
+pub fn add(storage: &StateDir, path: Option<&Path>, yes: bool) -> Result<Option<PathBuf>> {
     let path = resolve_argument(path)?;
     let folder = CanonicalFolder::resolve(ProjectConfig::discover(&path).config_root())?;
     // The same resolve a start in that folder would do, so the command and the
@@ -30,7 +31,7 @@ pub fn add(storage: &StateDir, path: Option<&Path>, yes: bool) -> Result<()> {
     }
     if decision.project_config.is_trusted() {
         println!("Already trusted: {}", folder.path().display());
-        return Ok(());
+        return Ok(None);
     }
     // A broken store or folder already bailed above, so only the home
     // directory gets here with nothing grantable.
@@ -50,13 +51,13 @@ pub fn add(storage: &StateDir, path: Option<&Path>, yes: bool) -> Result<()> {
         let mut output = stderr.lock();
         if !confirm_trust(&mut input, &mut output, &question)? {
             println!("Project was not trusted.");
-            return Ok(());
+            return Ok(None);
         }
     }
 
     project::grant(storage, &question).map_err(|error| color_eyre::eyre::eyre!("{error}"))?;
     println!("Trusted: {}", folder.path().display());
-    Ok(())
+    Ok(Some(folder.path().to_path_buf()))
 }
 
 /// Whether a start in `folder` would ask, by the global `init.lua` of this machine.
@@ -67,9 +68,10 @@ pub fn has_open_question(storage: &StateDir, folder: &Path, policy: &TrustConfig
 }
 
 /// The card of a local start, for a session that starts elsewhere. "Not now" is an
-/// answer too, and so is a question that is not open any more.
+/// answer too, and so is a question that is not open any more. Answers the project root if
+/// it is trusted from now on.
 #[cfg(unix)]
-pub fn ask(storage: &StateDir, folder: &Path) -> Result<()> {
+pub fn ask(storage: &StateDir, folder: &Path) -> Result<Option<PathBuf>> {
     ask_with(storage, folder, |question| {
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
             bail!(ASK_NEEDS_A_TERMINAL);
@@ -85,24 +87,28 @@ fn ask_with(
     storage: &StateDir,
     folder: &Path,
     ask: impl FnOnce(&TrustQuestion) -> Result<TrustAnswer>,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     let resolve = || project::resolve(storage, folder, TrustMode::Consult);
     let asked = resolve();
     let Some(question) = asked.state.unanswered() else {
-        return Ok(());
+        return Ok(None);
     };
     let answer = ask(question)?;
     // A card can stand for hours, and a late yes must not overturn a `Never` given since.
     if resolve().state.unanswered().is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    match project::apply_answer(storage, asked, answer).warning {
-        Some(warning) => bail!("{warning}"),
-        None => Ok(()),
+    let answered = project::apply_answer(storage, asked, answer);
+    if let Some(warning) = answered.warning {
+        bail!("{warning}");
     }
+    let config = answered.project_config;
+    let root = config.is_trusted().then(|| config.config_root());
+    Ok(root.map(|root| root.canonicalize()).transpose()?)
 }
 
-pub fn remove(storage: &StateDir, path: Option<&Path>) -> Result<()> {
+/// Answers the project root, whether it had a decision or not.
+pub fn remove(storage: &StateDir, path: Option<&Path>) -> Result<PathBuf> {
     let path = resolve_argument(path)?;
     let target = if path.exists() {
         ProjectConfig::discover(&path).config_root().to_path_buf()
@@ -113,7 +119,7 @@ pub fn remove(storage: &StateDir, path: Option<&Path>) -> Result<()> {
         Change::Changed => println!("Removed project trust decision."),
         Change::Unchanged => println!("Project has no stored trust decision."),
     }
-    Ok(())
+    Ok(target.canonicalize().unwrap_or(target))
 }
 
 pub fn list(storage: &StateDir) -> Result<Vec<String>> {

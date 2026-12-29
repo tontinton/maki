@@ -1615,6 +1615,7 @@ impl Driver {
                     title: self.log.view.title.clone(),
                     state: self.live_state(),
                     needs_input: self.router.needs_input(),
+                    is_busy: self.is_busy(),
                     updated_at: self.log.updated_at(),
                 });
             }

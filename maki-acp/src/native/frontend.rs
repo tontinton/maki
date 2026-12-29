@@ -239,7 +239,7 @@ impl Native {
 
 /// Whether the ack of `command` waits for a plugin or a disk, which may never
 /// answer.
-pub(crate) fn acks_late(command: &Command) -> bool {
+fn acks_late(command: &Command) -> bool {
     matches!(
         command,
         Command::Background { .. }

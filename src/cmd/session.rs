@@ -1,6 +1,4 @@
 use std::borrow::Cow;
-#[cfg(unix)]
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::env;
 use std::fmt::Write as _;
@@ -13,14 +11,10 @@ use color_eyre::eyre::{Context, Report, bail, eyre};
 use serde::Serialize;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-#[cfg(unix)]
-use maki_acp::router::plain_text;
 use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::store_new;
 use maki_protocol::LiveState;
-#[cfg(unix)]
-use maki_protocol::SessionSummary as HostSummary;
 use maki_storage::id::MakiId;
 use maki_storage::paths;
 use maki_storage::sessions::{SessionClaim, SessionSummary};
@@ -60,10 +54,8 @@ const RUNNING_MARK: &str = "[running]";
 const WAITING_MARK: &str = "[waiting]";
 const UNREACHABLE_MARK: &str = "[unreachable]";
 const LIVE_MARK: &str = "[live]";
-#[cfg(unix)]
-const MILLIS_PER_SEC: u64 = 1000;
 
-/// What `maki serve` says of the sessions it runs, by id.
+/// What the background hosts say of the sessions they run, by id.
 pub type LiveSessions = HashMap<MakiId, Live>;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -73,8 +65,8 @@ pub struct Live {
     pub needs_input: bool,
 }
 
-/// A stored session as `--json` prints it, with what the daemon says of it
-/// when it runs there.
+/// A stored session as `--json` prints it, with what its host says of it
+/// when it runs in one.
 #[derive(Serialize)]
 struct Listed<'a> {
     #[serde(flatten)]
@@ -120,44 +112,7 @@ pub fn list(global: bool, json: bool, storage: &StateDir, live: &LiveSessions) -
     Ok(())
 }
 
-/// What `maki attach` lists: every session a daemon keeps, newest first,
-/// the ones it runs marked as `maki session list` marks them. `--json`
-/// prints the daemon's own summaries.
-#[cfg(unix)]
-pub fn list_remote(sessions: Vec<HostSummary>, json: bool) -> Result<()> {
-    if json {
-        let listed = serde_json::to_string(&sessions).context("serialize session summaries")?;
-        println!("{listed}");
-        return Ok(());
-    }
-    if sessions.is_empty() {
-        println!("{NO_SESSIONS}");
-        return Ok(());
-    }
-    let mut live = LiveSessions::new();
-    let mut summaries: Vec<SessionSummary> = sessions
-        .into_iter()
-        .filter_map(|session| {
-            let id = session.id.0.parse::<MakiId>().ok()?;
-            if let Some(state) = session.state {
-                let needs_input = session.needs_input;
-                live.insert(id, Live { state, needs_input });
-            }
-            Some(SessionSummary {
-                id,
-                title: plain_text(&session.title.unwrap_or_default()),
-                cwd: plain_text(&session.cwd.to_string_lossy()),
-                updated_at: session.updated_at.unwrap_or_default() / MILLIS_PER_SEC,
-            })
-        })
-        .collect();
-    summaries.sort_by_key(|summary| Reverse(summary.updated_at));
-    let table = render_table(&marked(summaries, &live), now_epoch(), terminal_budget());
-    print!("{table}");
-    Ok(())
-}
-
-/// Titles of the sessions the daemon runs lead with what they do, so one
+/// Titles of the sessions that run in a host lead with what they do, so one
 /// waiting for an answer stands out.
 fn marked(summaries: Vec<SessionSummary>, live: &LiveSessions) -> Vec<SessionSummary> {
     summaries

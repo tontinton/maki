@@ -1,6 +1,8 @@
 mod acp;
 #[cfg(unix)]
 mod attach;
+#[cfg(unix)]
+mod host;
 mod migrate;
 #[cfg(unix)]
 mod serve;
@@ -13,7 +15,7 @@ mod usage;
 pub use attach::stop_login;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::Path;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
@@ -28,17 +30,14 @@ use crate::cli::{
     AuthAction, Cli, Command, McpAction, MigrateAction, ServeAction, SessionAction, TrustAction,
 };
 use crate::project_trust;
-use crate::remote::Target;
 use crate::update;
 
 const CWD_GONE_MSG: &str =
     "the current directory no longer exists. cd somewhere else and try again";
 #[cfg(not(unix))]
-const SERVE_UNIX_ONLY: &str = "maki serve runs on unix only";
-#[cfg(not(unix))]
-const REMOTE_UNIX_ONLY: &str = "maki serve and its clients run on unix only";
+const HOSTS_UNIX_ONLY: &str = "sessions run in the background on unix only";
 #[cfg(unix)]
-const DAEMON_UNREACHABLE: &str = "warning: cannot ask maki serve which sessions it runs";
+const HOSTS_UNREACHABLE: &str = "warning: cannot tell which sessions run in the background";
 
 pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
@@ -86,7 +85,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
                 SessionAction::List { global, json } => {
-                    let live = live_sessions(&cli, global).await;
+                    let live = live_sessions(global).await;
                     session::list(global, json, &storage, &live)?
                 }
                 SessionAction::Delete { session_id, force } => {
@@ -145,31 +144,20 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         Some(Command::Acp {
             model,
             yolo,
-            worker,
             attach,
         }) => {
             // ACP reads its own `--model` and `--yolo`, never the top-level ones.
             cli.model = model;
             cli.yolo = yolo;
-            acp::run(cli, worker, attach).await?;
+            acp::run(cli, attach).await?;
         }
-        Some(Command::Attach {
-            target,
-            stdio,
-            folder,
-            ask,
-            json,
-        }) => match stdio {
-            true => bridge(folder.filter(|_| ask), &cli).await?,
-            false => attach(target, json, &cli).await?,
-        },
-        Some(Command::Serve {
-            action,
-            foreground,
-            socket,
-        }) => {
-            serve(action, foreground, socket, &cli).await?;
+        #[cfg(unix)]
+        Some(Command::Attach { ask, folder, .. }) => {
+            attach::bridge(&folder, ask, cli.no_jit).await?;
         }
+        #[cfg(unix)]
+        Some(Command::Host { socket, folder }) => host::run(cli, socket, folder).await?,
+        Some(Command::Serve { action }) => serve(action).await?,
         Some(Command::Migrate { action }) => match action {
             MigrateAction::Xdg => migrate::xdg()?,
             MigrateAction::Providers => {
@@ -182,11 +170,20 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             let storage = StateDir::resolve().context("resolve state directory")?;
             match action {
                 TrustAction::Add { path, yes } => {
-                    project_trust::add(&storage, path.as_deref(), yes)?
+                    if let Some(root) = project_trust::add(&storage, path.as_deref(), yes)? {
+                        trust_given(&storage, &root).await;
+                    }
                 }
                 #[cfg(unix)]
-                TrustAction::Ask { path } => project_trust::ask(&storage, &path)?,
-                TrustAction::Remove { path } => project_trust::remove(&storage, path.as_deref())?,
+                TrustAction::Ask { path } => {
+                    if let Some(root) = project_trust::ask(&storage, &path)? {
+                        trust_given(&storage, &root).await;
+                    }
+                }
+                TrustAction::Remove { path } => {
+                    let root = project_trust::remove(&storage, path.as_deref())?;
+                    trust_taken(&storage, &root).await?;
+                }
                 TrustAction::List => {
                     for decision in project_trust::list(&storage)? {
                         println!("{decision}");
@@ -212,60 +209,46 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn serve(
-    action: Option<ServeAction>,
-    foreground: bool,
-    socket: Option<PathBuf>,
-    cli: &Cli,
-) -> Result<()> {
-    serve::run(action, foreground, socket, cli.no_jit).await
+async fn serve(action: ServeAction) -> Result<()> {
+    serve::run(action).await
 }
 
 #[cfg(not(unix))]
-async fn serve(
-    _action: Option<ServeAction>,
-    _foreground: bool,
-    _socket: Option<PathBuf>,
-    _cli: &Cli,
-) -> Result<()> {
-    bail!(SERVE_UNIX_ONLY)
+async fn serve(_action: ServeAction) -> Result<()> {
+    bail!(HOSTS_UNIX_ONLY)
 }
 
+/// A run is never cut off for a trust that only adds.
 #[cfg(unix)]
-async fn attach(target: Option<Target>, json: bool, cli: &Cli) -> Result<()> {
-    attach::list(target, json, cli.no_jit).await
+async fn trust_given(storage: &StateDir, root: &Path) {
+    serve::renew_under(storage, root).await;
 }
 
 #[cfg(not(unix))]
-async fn attach(_target: Option<Target>, _json: bool, _cli: &Cli) -> Result<()> {
-    bail!(REMOTE_UNIX_ONLY)
-}
+async fn trust_given(_storage: &StateDir, _root: &Path) {}
 
+/// Nothing runs on under a trust that was taken back once this returns.
 #[cfg(unix)]
-async fn bridge(asked_about: Option<PathBuf>, cli: &Cli) -> Result<()> {
-    attach::bridge(asked_about, cli.no_jit).await
+async fn trust_taken(storage: &StateDir, root: &Path) -> Result<()> {
+    serve::stop_under(storage, root).await
 }
 
 #[cfg(not(unix))]
-async fn bridge(_asked_about: Option<PathBuf>, _cli: &Cli) -> Result<()> {
-    bail!(REMOTE_UNIX_ONLY)
+async fn trust_taken(_storage: &StateDir, _root: &Path) -> Result<()> {
+    Ok(())
 }
 
-/// What `maki serve` says of the sessions it runs, for `maki session list`.
-/// Empty when no daemon runs. One that cannot be reached safely is reported
-/// and left out, so the list still shows what is stored.
+/// What runs in the hosts of this machine, for `maki session list`. What they say is left
+/// out when they cannot be reached, so the list still shows what is stored.
 #[cfg(unix)]
-async fn live_sessions(cli: &Cli, global: bool) -> LiveSessions {
-    match serve::live_sessions(cli.no_jit, global).await {
-        Ok(live) => live,
-        Err(e) => {
-            eprintln!("{DAEMON_UNREACHABLE}: {e:#}");
-            LiveSessions::default()
-        }
-    }
+async fn live_sessions(global: bool) -> LiveSessions {
+    serve::live_sessions(global).await.unwrap_or_else(|e| {
+        eprintln!("{HOSTS_UNREACHABLE}: {e:#}");
+        LiveSessions::default()
+    })
 }
 
 #[cfg(not(unix))]
-async fn live_sessions(_cli: &Cli, _global: bool) -> LiveSessions {
+async fn live_sessions(_global: bool) -> LiveSessions {
     LiveSessions::default()
 }

@@ -67,7 +67,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-| `--remote <TARGET>` | Open the TUI on a session of a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
+| `--remote <TARGET>` | Open the TUI on a session that runs in the [background](/docs/remote/): `host[:/folder]` over ssh, or `local[:/folder]` on this machine. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
 
 ### Resume a session
 
@@ -249,32 +249,17 @@ maki --append-system-prompt "..." acp
 
 Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model`, `--yolo` and `--attach`. Global flags like `--no-jit` must come before the subcommand.
 
-`maki acp --attach` runs the editor's sessions in this machine's [`maki serve`](/docs/remote/#editors), started if need be, so they outlive the editor. It [refuses](/docs/acp/#flags) `-m`, `--yolo` and other flags that would not reach the daemon.
+`maki acp --attach` runs the editor's sessions in [background hosts](/docs/remote/#editors), started if need be, so they outlive the editor. It [refuses](/docs/acp/#flags) `-m`, `--yolo` and other flags that would not reach a host.
 
 ### `maki serve`
 
 ```bash
-maki serve                      # start the daemon in the background
-maki serve --foreground         # run it here, for a service manager
-maki serve status
-maki serve stop [--drain]
-maki serve restart [--drain]
+maki serve status      # the hosts that run, and whether they work
+maki serve stop        # stop all of them
+maki serve stop [DIR]  # stop the host of one folder
 ```
 
-Keeps sessions running with no client attached, one worker per project folder. Clients start it when it is not running. `--drain` lets every run finish first. See [Remote Sessions](/docs/remote/#start-the-daemon), and [Configuration](/docs/configuration/#serve) for the socket and the idle timeout.
-
-### `maki attach`
-
-```bash
-maki attach                     # sessions of this machine's daemon
-maki attach devbox              # every session of the daemon on devbox, over ssh
-maki attach devbox:/srv/app     # the sessions of one folder there
-maki attach unix:/path/to/sock  # the daemon behind that socket
-maki attach --json
-maki attach --stdio             # the bridge --remote runs over ssh
-```
-
-Lists live and stored sessions, newest first, marked as in `maki session list`, `[needs input]` included. `--stdio` carries the session API between stdio and this machine's daemon, starting it if need be, and prints nothing else. `ssh host maki attach --stdio` is what `--remote host` runs. See [Remote Sessions](/docs/remote/#list-sessions).
+A host keeps the sessions of one folder running with no client attached. `--remote` and `maki acp --attach` start it, and it ends 30 minutes after it was last needed. `stop` saves every session and cuts off runs. See [Remote Sessions](/docs/remote/#hosts).
 
 ### `maki index`
 

@@ -1,5 +1,5 @@
-//! The TUI on a `maki serve` elsewhere, with the real binary on both ends and a terminal in
-//! memory: over the fake ssh of [`crate::remote`], and beside it on the daemon's socket.
+//! The TUI on a host elsewhere, with the real binary on both ends and a terminal in
+//! memory: over the fake ssh of [`crate::remote`], and beside it on this machine.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -18,7 +18,7 @@ use serde_json::json;
 use test_case::test_case;
 
 use crate::harness::{BASH_TOOL, HANG_GUARD, MODEL, Sandbox, assert_append_only};
-use crate::remote::{HOST, REMOTE_FLAG, Remote, SSH, processes_under};
+use crate::remote::{HOST, REMOTE_FLAG, Remote, SSH, poll, processes_under};
 use crate::scripted_provider::{ScriptedProvider, Turn, gate};
 
 const COLUMNS: usize = 120;
@@ -50,6 +50,7 @@ const READY: &str = "[BUILD]";
 const PASSWORD: &str = "me@box's password:";
 /// The first answer, the call and its answer, and the last one.
 const MODEL_REQUESTS: usize = 4;
+const LOCAL: &str = "local";
 /// 128 and the number of the signal, as a shell reports one.
 const HUNG_UP: i32 = 129;
 const TERMINATED: i32 = 143;
@@ -60,6 +61,7 @@ const STARTED_UNASKED: &str = "the host started before its folder had an answer"
 const NOT_STARTED: &str = "maki does not start";
 const NEVER_SHOWN: &str = "the screen never came to show";
 const NEVER_ENDED: &str = "maki never exited";
+const NOT_SAVED: &str = "the first answer never got to the session file";
 const SSH_STAYED: &str = "an ssh outlived the TUI";
 
 /// What a terminal shows, as far as the text goes.
@@ -346,7 +348,7 @@ fn the_tui_runs_a_session_of_another_host() {
 
     let mut far = maki(HOST, &["-m", MODEL]);
     far.shows(TRUST_KEYS);
-    assert!(remote.daemons().is_empty(), "{STARTED_UNASKED}");
+    assert!(remote.hosts().is_empty(), "{STARTED_UNASKED}");
     far.types(YES);
     far.lacks(TRUST_KEYS);
     far.types(FIRST);
@@ -355,8 +357,7 @@ fn the_tui_runs_a_session_of_another_host() {
     // The bar comes last in a frame, which one read may cut.
     far.shows(&format!("{HOST}:{}", sandbox.cwd().display()));
 
-    let socket = format!("unix:{}", remote.socket().display());
-    let mut near = maki(&socket, &["-c"]);
+    let mut near = maki(LOCAL, &["-c"]);
     near.shows(FIRST_ANSWER);
     near.types(SECOND);
     near.types(ENTER);
@@ -479,9 +480,11 @@ fn a_login_cut_short_leaves_the_echo_on() {
     assert!(echoes(), "{left}");
 }
 
-/// The next daemon has the session file, and gets the prompt typed meanwhile once.
-#[test]
-fn a_restart_of_the_host_does_not_end_the_tui() {
+/// The next host has the session file, and gets the prompt typed since once. One that is told
+/// to stop saves first, and one that is killed leaves its socket and its lock file.
+#[test_case(Signal::TERM ; "that_was_stopped")]
+#[test_case(Signal::KILL ; "that_was_killed")]
+fn a_host_comes_back(signal: Signal) {
     let sandbox = Sandbox::new();
     let provider =
         ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER), Turn::Text(SECOND_ANSWER)]);
@@ -493,17 +496,21 @@ fn a_restart_of_the_host_does_not_end_the_tui() {
     far.types(&format!("{FIRST}{ENTER}"));
     far.shows(FIRST_ANSWER);
 
-    let daemons = remote.daemons();
-    for daemon in &daemons {
-        kill_process(*daemon, Signal::TERM).expect(NEVER_ENDED);
-    }
+    let hosts = remote.hosts();
+    assert_eq!(hosts.len(), 1);
+    // Within a second (decision 36), which a kill may not wait for.
+    let is_saved = poll(HANG_GUARD, || sandbox.has_saved(FIRST_ANSWER));
+    assert!(is_saved, "{NOT_SAVED}");
+    kill_process(hosts[0], signal).expect(NEVER_ENDED);
     // One on its way out may still take the prompt, and then the user hears that it is lost.
-    remote.outlives(&daemons);
+    remote.outlives(&hosts);
     far.types(&format!("{SECOND}{ENTER}"));
 
     far.shows(SECOND_ANSWER);
     far.types(EXIT_LINE);
     let (left, status) = far.exits();
     assert!(status.success(), "{status}: {left}");
-    assert_eq!(provider.requests().len(), 2);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_append_only(&requests);
 }

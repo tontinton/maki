@@ -14,7 +14,7 @@ Options:
           Skip all permission prompts
 
       --attach
-          Serve the editor from this machine's `maki serve`, starting it if need be, so sessions outlive the editor. Each session runs on its folder's config there
+          Run each session in the background host of its folder, on that folder's config, so it outlives the editor
 
   -h, --help
           Print help

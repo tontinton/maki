@@ -8,6 +8,8 @@
 
 mod acp;
 mod harness;
+#[cfg(target_os = "linux")]
+mod hosts;
 mod print;
 #[cfg(target_os = "linux")]
 mod remote;

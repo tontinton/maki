@@ -306,16 +306,29 @@ impl Sandbox {
         )
     }
 
-    /// The session log and its id, the file stem. At most one per run.
-    pub fn session(&self) -> Option<(String, Value)> {
+    /// Whether a session file holds `text`.
+    #[cfg(target_os = "linux")]
+    pub fn has_saved(&self, text: &str) -> bool {
+        let logs = self.sessions().into_iter();
+        logs.filter_map(|log| fs::read_to_string(log).ok())
+            .any(|log| log.contains(text))
+    }
+
+    /// The session files, without one that is still being written for the first time.
+    fn sessions(&self) -> Vec<PathBuf> {
         let dir = self.home.join(STATE_HOME).join(APP_DIR).join(SESSIONS_DIR);
-        let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        fs::read_dir(dir)
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == SESSION_EXTENSION))
-            .collect();
+            .collect()
+    }
+
+    /// The session log and its id, the file stem. At most one per run.
+    pub fn session(&self) -> Option<(String, Value)> {
+        let mut files = self.sessions();
         assert!(files.len() <= 1, "{MANY_SESSIONS}: {files:?}");
         let path = files.pop()?;
         let id = path.file_stem()?.to_str()?.to_owned();

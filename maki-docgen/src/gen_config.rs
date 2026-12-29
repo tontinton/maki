@@ -302,33 +302,6 @@ fn write_trust_section(out: &mut String) {
     .unwrap();
 }
 
-/// Both values are strings the `ConfigValue` table cannot describe, so this
-/// section is prose like `trust`.
-fn write_serve_section(out: &mut String) {
-    writeln!(out, "### `serve`\n").unwrap();
-    writeln!(
-        out,
-        "Where [`maki serve`](/docs/remote/) listens and when it stops by \
-         itself. Read from the global `~/.config/maki/init.lua` only:\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "```lua\nmaki.setup({{\n    serve = {{\n        socket = \"~/.local/state/maki-serve/serve.sock\",\n        idle_timeout = \"8h\",\n    }},\n}})\n```\n"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "| Key | Default | Meaning |\n\
-         |-----|---------|---------|\n\
-         | `socket` | `$XDG_RUNTIME_DIR/maki/serve.sock` | Absolute path, `~/` allowed. Set it where `XDG_RUNTIME_DIR` is unset, as on macOS. The directory must be yours with mode `700`, and Maki creates it if it is missing |\n\
-         | `idle_timeout` | none | How long the daemon stays up with no client and no session, like `\"30m\"`. Unset, it runs until `maki serve stop` |\n\n\
-         The daemon and all its clients read this from the global `init.lua` \
-         without loading plugins, so they agree on the socket.\n"
-    )
-    .unwrap();
-}
-
 /// `files` is a list of file names and `overrides` a list of tables, which
 /// the `ConfigValue` table cannot describe, so these sections are prose like
 /// `trust`.
@@ -507,7 +480,6 @@ All fields are optional. A typo in a field name is an error at startup.
     write_section(&mut out, "storage", StorageConfig::FIELDS);
     write_net_section(&mut out);
     write_trust_section(&mut out);
-    write_serve_section(&mut out);
     write_instructions_section(&mut out);
     write_telemetry_section(&mut out);
 

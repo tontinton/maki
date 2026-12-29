@@ -1,8 +1,9 @@
 //! The host's side of `--remote`, with the real binary on both ends. A fake
 //! `ssh` first on `PATH` runs the host's `maki attach --stdio` on this
-//! machine, under the sandbox's home and a runtime dir of its own, behind two
-//! `cat`s that stand in for the network, which a test kills to drop the link.
-//! Only the TUI goes there ([`crate::remote_tui`]).
+//! machine, under the sandbox's home, behind two `cat`s that stand in for the
+//! network, which a test kills to drop the link. Only the TUI goes there
+//! ([`crate::remote_tui`]). An editor reaches the same hosts without it
+//! ([`crate::hosts`]).
 
 use std::env;
 use std::ffi::OsString;
@@ -76,21 +77,15 @@ pub const SSH: &str = "ssh";
 const MAKI: &str = "maki";
 const BIN_DIR: &str = "bin";
 const LINKS_DIR: &str = "links";
-const RUNTIME_DIR: &str = "run";
-/// What the login shell names instead, where no client looks.
-const LOGIN_RUNTIME_DIR: &str = "login-run";
-const SOCKET_FILE: &str = "maki/serve.sock";
-const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
 const RELAY_FILE: &str = "relay";
 const SHELL_VAR: &str = "SHELL";
 const LOGIN_SHELL: &str = "/bin/sh";
 const PROFILE_FILE: &str = ".profile";
 const QUOTE: &str = "'";
 const ESCAPED_QUOTE: &str = r"'\''";
-const PRIVATE_DIR_MODE: u32 = 0o700;
 const EXECUTABLE_MODE: u32 = 0o755;
-/// The socket its start names follows.
-const DAEMON_ARGS: [&str; 2] = ["serve", "--foreground"];
+/// The socket its start names and its folder follow.
+const HOST_ARG: &str = "host";
 const STOP_ARGS: [&str; 2] = ["serve", "stop"];
 
 const PROC: &str = "/proc";
@@ -99,11 +94,11 @@ const CMDLINE: &str = "cmdline";
 const NUL: u8 = 0;
 /// Whether a process ended is the one thing no event announces, so it is polled.
 const PROCESS_POLL: Duration = Duration::from_millis(10);
-const DAEMON_STOP_DEADLINE: Duration = Duration::from_secs(30);
+const HOST_STOP_DEADLINE: Duration = Duration::from_secs(30);
 
 const SETUP_FAILED: &str = "cannot build the fake ssh";
 const RELAY_UNREADABLE: &str = "the fake ssh named no relay pids";
-const DAEMON_STAYED: &str = "a maki serve that was told to stop runs on";
+const HOST_STAYED: &str = "a host that was told to stop runs on";
 const NOT_REFUSED: &str = "a headless run took --remote";
 const NOT_TOLD_HOW: &str = "the refusal does not say what works";
 const DIALED: &str = "a refused run started ssh";
@@ -128,13 +123,10 @@ impl Link {
     }
 }
 
-/// The host's side: the fake ssh first on `PATH`, `maki` beside it, a
-/// private runtime dir for the host's socket, and a `.profile` that gives
-/// the host's daemon the provider env through its login shell, as a user's
-/// would. The profile also names another runtime dir, so the daemon is only
-/// reached if it binds the socket its start waits on. Dropping it stops the
-/// host's daemon and kills whatever the run left behind, even when a test
-/// failed.
+/// The host's side: the fake ssh first on `PATH`, `maki` beside it, and a
+/// `.profile` that gives the hosts the provider env through their login shell,
+/// as a user's would. Dropping it stops the hosts and kills whatever the run
+/// left behind, even when a test failed.
 pub struct Remote {
     dir: TempDir,
     home: PathBuf,
@@ -145,14 +137,9 @@ pub struct Remote {
 impl Remote {
     pub fn new(sandbox: &Sandbox, provider: &ScriptedProvider) -> Self {
         let dir = TempDir::new().expect(SETUP_FAILED);
-        let [bin, links, runtime, login_runtime] =
-            [BIN_DIR, LINKS_DIR, RUNTIME_DIR, LOGIN_RUNTIME_DIR].map(|name| dir.path().join(name));
-        for path in [&bin, &links, &runtime, &login_runtime] {
+        let [bin, links] = [BIN_DIR, LINKS_DIR].map(|name| dir.path().join(name));
+        for path in [&bin, &links] {
             fs::create_dir(path).expect(SETUP_FAILED);
-        }
-        for path in [&runtime, &login_runtime] {
-            fs::set_permissions(path, Permissions::from_mode(PRIVATE_DIR_MODE))
-                .expect(SETUP_FAILED);
         }
         let ssh = bin.join(SSH);
         let script = FAKE_SSH
@@ -166,16 +153,12 @@ impl Remote {
             .expect(SETUP_FAILED);
         let profile: String = provider_env(provider)
             .into_iter()
-            .chain([
-                (PATH_VAR, path.to_str().expect(SETUP_FAILED)),
-                (RUNTIME_DIR_VAR, login_runtime.to_str().expect(SETUP_FAILED)),
-            ])
+            .chain([(PATH_VAR, path.to_str().expect(SETUP_FAILED))])
             .map(|(var, value)| format!("export {var}={}\n", shell_quoted(value)))
             .collect();
         fs::write(sandbox.home().join(PROFILE_FILE), profile).expect(SETUP_FAILED);
         let mut stop = sandbox.command(provider);
         stop.env(PATH_VAR, &path)
-            .env(RUNTIME_DIR_VAR, &runtime)
             .args(STOP_ARGS)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -189,20 +172,14 @@ impl Remote {
     }
 
     /// The binary as `sandbox` runs it, reaching the host through the fake
-    /// ssh, whose `maki attach --stdio` inherits this env. The daemon it
-    /// starts takes only the base env of it, under the login env.
+    /// ssh, whose `maki attach --stdio` inherits this env. The host it starts
+    /// takes only the base env of it, under the login env.
     pub fn command(&self, sandbox: &Sandbox, provider: &ScriptedProvider) -> Command {
         let mut command = sandbox.command(provider);
         command
             .env(PATH_VAR, &self.path)
-            .env(RUNTIME_DIR_VAR, self.dir.path().join(RUNTIME_DIR))
             .env(SHELL_VAR, LOGIN_SHELL);
         command
-    }
-
-    /// Where the host's daemon listens.
-    pub fn socket(&self) -> PathBuf {
-        self.dir.path().join(RUNTIME_DIR).join(SOCKET_FILE)
     }
 
     /// Every link the fake ssh finished setting up.
@@ -222,34 +199,25 @@ impl Remote {
         fs::write(ssh, ASKING_SSH.replace(ASKS_PLACEHOLDER, asks)).expect(SETUP_FAILED);
     }
 
-    pub fn daemons(&self) -> Vec<Pid> {
+    pub fn hosts(&self) -> Vec<Pid> {
         processes_under(&self.home)
             .into_iter()
-            .filter(|(_, args)| {
-                let named = args.iter().skip(1).map(String::as_str);
-                named.take(DAEMON_ARGS.len()).eq(DAEMON_ARGS)
-            })
+            .filter(|(_, args)| args.get(1).is_some_and(|arg| arg == HOST_ARG))
             .map(|(pid, _)| pid)
             .collect()
     }
 
-    /// Waits until none of `daemons` runs any more.
-    pub fn outlives(&self, daemons: &[Pid]) {
-        let is_gone = || {
-            self.daemons()
-                .iter()
-                .all(|daemon| !daemons.contains(daemon))
-        };
-        assert!(poll(DAEMON_STOP_DEADLINE, is_gone), "{DAEMON_STAYED}");
+    /// Waits until none of `hosts` runs any more.
+    pub fn outlives(&self, hosts: &[Pid]) {
+        let is_gone = || self.hosts().iter().all(|host| !hosts.contains(host));
+        assert!(poll(HOST_STOP_DEADLINE, is_gone), "{HOST_STAYED}");
     }
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
         if let Ok(mut stop) = self.stop.spawn() {
-            poll(DAEMON_STOP_DEADLINE, || {
-                !matches!(stop.try_wait(), Ok(None))
-            });
+            poll(HOST_STOP_DEADLINE, || !matches!(stop.try_wait(), Ok(None)));
             let _ = stop.kill();
             let _ = stop.wait();
         }
@@ -264,7 +232,7 @@ fn shell_quoted(value: &str) -> String {
 }
 
 /// Whether `done` held within `deadline`.
-fn poll(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
+pub fn poll(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + deadline;
     while !done() {
         if Instant::now() >= deadline {
@@ -276,7 +244,7 @@ fn poll(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Every process whose env has `home` for `HOME`, with its arguments: the
-/// client, the fake ssh's, and the host's daemon and workers.
+/// client, the fake ssh's, and the hosts.
 pub fn processes_under(home: &Path) -> Vec<(Pid, Vec<String>)> {
     let home_var = format!("{HOME_VAR}={}", home.display());
     fs::read_dir(PROC)

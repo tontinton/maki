@@ -8,10 +8,12 @@
 
 mod acks;
 mod attached;
+mod busy;
 #[cfg(test)]
 mod crash;
 mod driver;
 mod earlier;
+mod folder;
 mod lists;
 mod log;
 mod moves;
@@ -456,6 +458,10 @@ impl LocalSession {
 /// How a host treats its subscribers. None of it is on the wire.
 #[derive(Debug, Clone)]
 pub struct HostSettings {
+    /// The canonical folder of a host that serves clients over a wire. It opens a
+    /// session nowhere else, whose project would run under the config, `.env` and
+    /// trust of this one. `None` goes where the request says.
+    pub folder: Option<PathBuf>,
     /// What an ask nobody attached answers does (decision 7). A process
     /// nobody can attach to (`maki -p`) denies at once with a zero
     /// `deny_after`.
@@ -493,6 +499,7 @@ pub struct HostSettings {
 impl Default for HostSettings {
     fn default() -> Self {
         Self {
+            folder: None,
             custom_commands: true,
             tells_open_trust: false,
             unattended_asks: UnattendedAsks::default(),
@@ -722,6 +729,8 @@ struct LiveSummary {
     title: Option<String>,
     state: LiveState,
     needs_input: bool,
+    /// See [`LocalHost::is_busy`].
+    is_busy: bool,
     /// Epoch milliseconds of the last event.
     updated_at: u64,
 }
@@ -1165,6 +1174,7 @@ impl SessionApi for LocalHost {
                 config,
                 mcp_servers,
             } => {
+                let cwd = self.in_folder(cwd).await?;
                 let (resumed, claim) = self.claim_new(id).await?;
                 let start = self.admit(config, &mcp_servers, None).await?;
                 Launch {
@@ -1184,6 +1194,10 @@ impl SessionApi for LocalHost {
                 config,
                 mcp_servers,
             } => {
+                let cwd = match cwd {
+                    Some(cwd) => Some(self.in_folder(cwd).await?),
+                    None => None,
+                };
                 // The frame it opened with holds (decision 6).
                 if let Some(hosted) = self.live(&id) {
                     return Ok(self.session_info(id, &hosted));
@@ -1195,10 +1209,14 @@ impl SessionApi for LocalHost {
                     blocking(move || StoredSession::claim_and_load(stored, &storage))
                         .await?
                         .map_err(|e| storage_error(&id, &e))?;
+                let cwd = match cwd {
+                    Some(cwd) => cwd,
+                    None => self.in_folder(PathBuf::from(&session.cwd)).await?,
+                };
                 let planned = session.meta.plan_path.clone().map(PathBuf::from);
                 let start = self.admit(config, &mcp_servers, planned).await?;
                 Launch {
-                    cwd: cwd.unwrap_or_else(|| PathBuf::from(&session.cwd)),
+                    cwd,
                     resumed: Resumed::stored(reference, session),
                     claim,
                     is_on_disk: true,
@@ -1216,6 +1234,10 @@ impl SessionApi for LocalHost {
                 config,
                 mcp_servers,
             } => {
+                let cwd = match cwd {
+                    Some(cwd) => Some(self.in_folder(cwd).await?),
+                    None => self.params.settings.folder.clone(),
+                };
                 // The plan it copies from its source goes where plans are kept, so
                 // it knows none elsewhere.
                 let start = self.admit(config, &mcp_servers, None).await?;
@@ -1235,7 +1257,10 @@ impl SessionApi for LocalHost {
         self.spawn(launch).await
     }
 
-    async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
+    async fn list(&self, mut filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
+        if let Some(cwd) = filter.cwd.take() {
+            filter.cwd = Some(self.listed_folder(cwd).await?);
+        }
         let live: Vec<(SessionId, Hosted)> = self
             .registry
             .sessions()

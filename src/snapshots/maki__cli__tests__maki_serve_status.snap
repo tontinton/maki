@@ -2,7 +2,7 @@
 source: src/cli.rs
 expression: command.render_long_help()
 ---
-Show whether the daemon runs, and the project workers it runs
+List the hosts that run, and whether they work
 
 Usage: maki serve status
 

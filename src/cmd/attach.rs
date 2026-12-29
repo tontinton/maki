@@ -1,9 +1,7 @@
-//! `maki attach`, and how every client of a `maki serve` reaches it: this
-//! machine's daemon on its socket, started if need be, another socket of
-//! this user, or a host over ssh, which runs `maki attach --stdio` there.
+//! How the clients of a host reach it: on this machine, or over ssh, which runs `maki
+//! attach --stdio` there. The host of a folder is started when none runs.
 
 use std::env;
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -16,23 +14,23 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, Report, bail, eyre};
+use color_eyre::eyre::{Context, Report, bail};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use maki_acp::daemon::{self, SocketDialer};
+use maki_acp::daemon::{self, HostDialer, Launcher, Place, canonical, quoted};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
 use maki_acp::router::plain_text;
-use maki_acp::{AttachParams, Dialer, RemoteHost};
+use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::CancelToken;
-use maki_protocol::{ApiError, ListFilter, SessionApi, StartConfig};
+use maki_agent::child_guard::sigkill_process_group;
+use maki_protocol::{ApiError, StartConfig};
 use maki_server::HostSettings;
 use maki_storage::StateDir;
 use maki_ui::{LeftRemote, RemoteParams};
-use rustix::process::{Pid, Signal, kill_process, kill_process_group, setsid};
+use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
-use shell_words::quote;
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, join,
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
     stderr, stdin, stdout,
 };
 use tokio::process::{Child, ChildStdout, Command};
@@ -40,8 +38,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::info;
 
-use super::serve::{self, ServeSettings};
-use super::session;
+use super::serve::{self, ClientSettings};
 use super::tui::read_initial_prompt;
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
@@ -54,8 +51,7 @@ const WITHOUT_TERMINAL: &str = "-T";
 /// For the trust question, which is asked there.
 const WITH_TERMINAL: &str = "-t";
 /// Keepalives, so a dead link is noticed and dialed again rather than waited on for
-/// good. No agent, X11 or port forwarding, which the daemon and its workers would
-/// inherit.
+/// good. No agent, X11 or port forwarding, which the host would inherit.
 const SSH_ARGS: [&str; 10] = [
     "-a",
     "-x",
@@ -121,10 +117,10 @@ const SHUT_OUT: &str = "takes the login and hangs up at once";
 /// buffered.
 const STDERR_LINE_MAX: u64 = 64 * 1024;
 /// The dial includes the login, which may wait on a password, a second
-/// factor or a key touch, and the host's daemon starting cold.
+/// factor or a key touch, and a host that installs its plugins.
 const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Nobody is asked anything on a redial, so one that hangs is given up soon.
-/// A daemon it had the host start goes on starting, for the next dial.
+/// The host of the folder goes on starting, for the next dial.
 const SSH_REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// ssh's keepalives only see the network. A stalled ssh, or a host side
 /// that stopped answering, keeps the link open and silent, so the host is
@@ -132,7 +128,7 @@ const SSH_REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// Ends the options, so no host name or folder reads as one.
 const END_OF_OPTIONS: &str = "--";
-/// What runs on the host: the bridge to its daemon, which it starts.
+/// What runs there: the bridge to the host of the folder, which it starts.
 const REMOTE_COMMAND: [&str; 3] = ["maki", "attach", "--stdio"];
 /// Has the bridge exit with [`OPEN_QUESTION_EXIT_CODE`] and start nothing while the
 /// folder waits for an answer.
@@ -147,17 +143,10 @@ const OPEN_FAILED: &str = "open the session on";
 const RESUME_WITH: &str = "The session goes on there. Resume it:\n\n";
 const NOT_ASKED: &str = "ask whether to trust the folder on";
 const NO_PIPES: &str = "ssh started without its pipes";
-const UNREACHABLE: &str = "reach maki serve on";
-const THIS_MACHINE: &str = "this machine";
+const UNREACHABLE: &str = "reach the maki host on";
+const NO_EXECUTABLE: &str = "find the maki executable";
 const NO_STATE_DIR: &str = "resolve state directory";
 const CWD_GONE: &str = "read the current directory";
-const LOGINCTL: &str = "loginctl";
-const SHOW_USER: &str = "show-user";
-const LINGER_QUERY: [&str; 2] = ["-p", "Linger"];
-const USER_VAR: &str = "USER";
-const NO_LINGER: &str = "Linger=no";
-const NO_LINGER_WARNING: &str = "maki: systemd does not keep this user's runtime directory after the last login ends (Linger=no), so it removes maki serve's socket and the daemon stops once its runs finish. Run `loginctl enable-linger` on this host to keep it";
-
 /// The process group of a redial the host did not answer yet, 0 for none.
 static LOGGING_IN: AtomicI32 = AtomicI32::new(0);
 /// The ssh that runs, 0 for none.
@@ -167,8 +156,9 @@ static SSH_PID: AtomicI32 = AtomicI32::new(0);
 /// host answered ends with its input, but one that still logs in has no
 /// terminal to hang up on it and would try on by itself.
 pub fn stop_login() {
-    if let Some(group) = Pid::from_raw(LOGGING_IN.swap(0, Ordering::AcqRel)) {
-        let _ = kill_process_group(group, Signal::KILL);
+    let group = LOGGING_IN.swap(0, Ordering::AcqRel).cast_unsigned();
+    if group != 0 {
+        sigkill_process_group(group);
     }
 }
 
@@ -203,24 +193,22 @@ impl TerminalModes {
 /// A redial leads a group of its own, with the ssh of a `ProxyJump` in it. No group has
 /// the pid of the first ssh.
 fn kill_ssh(ssh: Pid) {
-    let _ = kill_process_group(ssh, Signal::KILL);
+    sigkill_process_group(ssh.as_raw_nonzero().get().cast_unsigned());
     let _ = kill_process(ssh, Signal::KILL);
 }
 
-/// What a client of `maki serve` starts from.
+/// What a client of a host starts from.
 struct Client {
-    /// What [`daemon::BASE_ENV`] lets through of the env this process started
-    /// with, before any config could add to it. A daemon it starts gets it
-    /// under the login env, as `maki serve` does.
-    base_env: Vec<(OsString, OsString)>,
-    settings: ServeSettings,
+    launcher: Launcher,
+    settings: ClientSettings,
 }
 
 impl Client {
     async fn load(no_jit: bool) -> Result<Self> {
-        let base_env = daemon::base_env(env::vars_os());
-        let settings = serve::serve_config(no_jit).await?;
-        Ok(Self { base_env, settings })
+        // Before any config could add to the env.
+        let launcher = launcher()?;
+        let settings = serve::client_settings(no_jit).await?;
+        Ok(Self { launcher, settings })
     }
 
     /// A client that runs a session logs as a session of `here` does.
@@ -230,22 +218,11 @@ impl Client {
         setup::install_panic_log_hook();
     }
 
-    /// This machine's daemon, started if it is not running.
-    async fn local_socket(&self) -> Result<PathBuf> {
-        let socket = daemon::socket_path(self.settings.serve.socket.as_deref())?;
-        serve::ensure_running(&socket, &self.base_env).await?;
-        Ok(socket)
-    }
-
-    /// For a client that ends once its host is out of reach.
-    async fn connect(&self, target: Option<&Target>) -> Result<RemoteHost> {
-        let dialer: Arc<dyn Dialer> = match target {
-            None => Arc::new(SocketDialer(self.local_socket().await?)),
-            Some(Target::Socket(socket)) => Arc::new(SocketDialer(socket.clone())),
-            Some(Target::Ssh { host, .. }) => Arc::new(Ssh::to(host, None, Arc::default())),
-        };
-        let connected = RemoteHost::connect(dialer, HostSettings::default().feed_capacity).await;
-        reached(target, connected)
+    /// `folder` is canonical.
+    fn local_dialer(&self, storage: &StateDir, folder: PathBuf) -> Result<Arc<dyn Dialer>> {
+        let place = Place::of(storage, &folder)?;
+        let dialer = HostDialer::new(self.launcher.clone(), place, folder);
+        Ok(Arc::new(dialer))
     }
 
     /// For the TUI, which goes on without its host. ssh has the terminal until this
@@ -260,13 +237,15 @@ impl Client {
     ) -> Result<RemoteHost> {
         let feed_capacity = HostSettings::default().feed_capacity;
         let host = match target {
-            Target::Socket(socket) => {
+            Target::Local { .. } => {
+                let folder = canonical(folder)?;
+                let storage = StateDir::resolve().context(NO_STATE_DIR)?;
                 if can_answer {
-                    self.ask_here(folder)?;
+                    self.ask_here(&storage, &folder).await?;
                 }
-                let dialer = Arc::new(SocketDialer(socket.clone()));
+                let dialer = self.local_dialer(&storage, folder)?;
                 return reached(
-                    Some(target),
+                    target,
                     RemoteHost::connect_to_stay(dialer, feed_capacity).await,
                 );
             }
@@ -287,26 +266,28 @@ impl Client {
             ask_there(host, folder).await?;
             connected = RemoteHost::connect_to_stay(ssh(false), feed_capacity).await;
         }
-        let connected = reached(Some(target), connected)?;
+        let connected = reached(target, connected)?;
         hushed.store(true, Ordering::Release);
         Ok(connected)
     }
 
-    /// The daemon behind a socket runs on this machine, so its store is this one.
-    fn ask_here(&self, folder: &Path) -> Result<()> {
-        let storage = StateDir::resolve().context(NO_STATE_DIR)?;
-        if project_trust::has_open_question(&storage, folder, &self.settings.trust) {
-            project_trust::ask(&storage, folder)?;
+    async fn ask_here(&self, storage: &StateDir, folder: &Path) -> Result<()> {
+        if project_trust::has_open_question(storage, folder, &self.settings.trust)
+            && let Some(root) = project_trust::ask(storage, folder)?
+        {
+            serve::renew_under(storage, &root).await;
         }
         Ok(())
     }
 }
 
-fn reached(target: Option<&Target>, connected: Result<RemoteHost, ApiError>) -> Result<RemoteHost> {
-    connected.map_err(|e| {
-        let place = target.map_or_else(|| THIS_MACHINE.to_owned(), ToString::to_string);
-        Report::new(e).wrap_err(format!("{UNREACHABLE} {place}"))
-    })
+fn launcher() -> Result<Launcher> {
+    let executable = env::current_exe().context(NO_EXECUTABLE)?;
+    Ok(Launcher::new(executable, env::vars_os()))
+}
+
+fn reached(target: &Target, connected: Result<RemoteHost, ApiError>) -> Result<RemoteHost> {
+    connected.map_err(|e| Report::new(e).wrap_err(format!("{UNREACHABLE} {target}")))
 }
 
 /// The trust question on the plain terminal, by the maki of `host`, before any session
@@ -319,7 +300,7 @@ async fn ask_there(host: &str, folder: &Path) -> Result<()> {
         .args(SSH_ARGS)
         .args([END_OF_OPTIONS, host])
         .args(ASK_COMMAND)
-        .args([END_OF_OPTIONS, &quoted(folder)])
+        .args([END_OF_OPTIONS, &quoted(&folder.to_string_lossy())])
         .kill_on_drop(true);
     prepare(&mut command, false);
     let mut ssh = command.spawn()?;
@@ -334,69 +315,23 @@ async fn ask_there(host: &str, folder: &Path) -> Result<()> {
     }
 }
 
-/// One word for whatever shell logs in on the host. A backslash stays outside of single
-/// quotes, where fish alone would read it.
-fn quoted(folder: &Path) -> String {
-    let folder = folder.to_string_lossy();
-    let parts: Vec<_> = folder.split('\\').map(quote).collect();
-    parts.join(r"\\")
-}
-
-/// `maki attach`: every session the daemon keeps, live or stored.
-pub async fn list(target: Option<Target>, json: bool, no_jit: bool) -> Result<()> {
-    let client = Client::load(no_jit).await?;
-    let host = client.connect(target.as_ref()).await?;
-    let cwd = match target {
-        Some(Target::Ssh { folder, .. }) => folder,
-        _ => None,
-    };
-    let filter = ListFilter {
-        cwd,
-        live_only: false,
-    };
-    let sessions = host
-        .list(filter)
-        .await
-        .map_err(|e| eyre!(e.describe(&host.info())))?;
-    session::list_remote(sessions, json)
-}
-
-/// `maki attach --stdio`, the bridge `--remote` runs over ssh, which prints nothing but
-/// the wire. While the folder `asked_about` waits for a trust answer it starts nothing
-/// and only says so by its exit code: it has no terminal to ask on.
-pub async fn bridge(asked_about: Option<PathBuf>, no_jit: bool) -> Result<()> {
-    let client = Client::load(no_jit).await?;
-    if let Some(folder) = asked_about {
-        let storage = StateDir::resolve().context(NO_STATE_DIR)?;
-        if project_trust::has_open_question(&storage, &folder, &client.settings.trust) {
+/// `maki attach --stdio`, the bridge `--remote` runs over ssh, which prints nothing but the
+/// wire. If it `asks`, it starts nothing while the folder waits for a trust answer, and
+/// only says so by its exit code: it has no terminal to ask on.
+pub async fn bridge(folder: &Path, asks: bool, no_jit: bool) -> Result<()> {
+    let launcher = launcher()?;
+    let folder = canonical(folder)?;
+    let storage = StateDir::resolve().context(NO_STATE_DIR)?;
+    if asks {
+        let policy = serve::client_settings(no_jit).await?.trust;
+        if project_trust::has_open_question(&storage, &folder, &policy) {
             crate::exit(OPEN_QUESTION_EXIT_CODE);
         }
     }
-    warn_without_linger().await;
-    let socket = client.local_socket().await?;
-    daemon::bridge(&socket, join(stdin(), stdout())).await
-}
-
-/// On stderr, which ssh shows the client. Says nothing where `loginctl` is
-/// missing or fails, like on a host without systemd.
-async fn warn_without_linger() {
-    let Some(user) = env::var_os(USER_VAR) else {
-        return;
-    };
-    let shown = Command::new(LOGINCTL)
-        .arg(SHOW_USER)
-        .arg(user)
-        .args(LINGER_QUERY)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await;
-    if let Ok(shown) = shown
-        && shown.status.success()
-        && String::from_utf8_lossy(&shown.stdout).trim() == NO_LINGER
-    {
-        eprintln!("{NO_LINGER_WARNING}");
-    }
+    let place = Place::of(&storage, &folder)?;
+    let host = launcher.reach(&place, &folder).await?;
+    daemon::bridge(host, stdin(), stdout()).await;
+    Ok(())
 }
 
 /// `--remote`: the TUI on a session of `target`. However it ends, the session and its
@@ -447,7 +382,7 @@ async fn open_tui(
     let opened = resume::open(&host, cli, &cwd, maki_ui::remote_policy(), config);
     let opened = opened.await;
     let session = opened.with_context(|| format!("{OPEN_FAILED} {}", target.host()))?;
-    let ServeSettings { storage, ui, .. } = &client.settings;
+    let ClientSettings { storage, ui, .. } = &client.settings;
     Ok(RemoteParams {
         host: Arc::new(host),
         name: target.host().to_owned(),
@@ -483,17 +418,21 @@ fn say(text: &str) {
     let _ = io::stderr().write_all(text.as_bytes());
 }
 
-/// `maki acp --attach`: the editor's sessions run in this machine's `maki
-/// serve`, started if need be, so they outlive the editor.
+/// `maki acp --attach`: the editor's sessions run in the host of their folder, so they
+/// outlive the editor.
 pub async fn acp(cli: Cli) -> Result<()> {
+    // Taken before any `.env` loads, as for `maki acp` without a host.
+    let child_env = env::vars_os().collect();
     let client = Client::load(cli.no_jit).await?;
-    let here = env::current_dir().context(CWD_GONE)?;
+    let here = canonical(&env::current_dir().context(CWD_GONE)?)?;
     client.log_to(&here);
     let interrupt = Interrupt::install();
-    let host = client.connect(None).await?;
+    let storage = StateDir::resolve().context(NO_STATE_DIR)?;
     maki_acp::attach(AttachParams {
-        host: Arc::new(host),
-        launch_dir: here.canonicalize().unwrap_or(here),
+        dialer: client.local_dialer(&storage, here.clone())?,
+        launch_dir: here,
+        child_env,
+        relay: env::var_os(RELAYED_ENV).is_none(),
         background: cli.background_wait().is_some(),
         stop: interrupt.stop(),
     })
@@ -604,7 +543,7 @@ impl Ssh {
         if let Some(SessionFolder { path, asks }) = &self.session {
             command
                 .args((*asks && !redial).then_some(ASK))
-                .args([END_OF_OPTIONS, &quoted(path)]);
+                .args([END_OF_OPTIONS, &quoted(&path.to_string_lossy())]);
         }
         command
             .stdin(Stdio::piped())
@@ -1186,7 +1125,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     #[test_case("/srv/$(reboot)`reboot`/a\nb\\" ; "substitutions_and_a_newline")]
     #[test_case("/srv/app" ; "a_plain_one")]
     fn a_folder_reaches_the_host_as_one_word(folder: &str) {
-        let command = format!("printf '[%s]' {}", quoted(Path::new(folder)));
+        let command = format!("printf '[%s]' {}", quoted(folder));
         let said = StdCommand::new("/bin/sh").args(["-c", &command]).output();
         let said = String::from_utf8(said.unwrap().stdout).unwrap();
         assert_eq!(said, format!("[{folder}]"));
@@ -1195,7 +1134,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     /// fish ends no string at a quote behind a backslash, so none may stand in one.
     #[test]
     fn no_backslash_stands_inside_of_quotes() {
-        let quoted = quoted(Path::new(QUOTE_BEHIND_BACKSLASH));
+        let quoted = quoted(QUOTE_BEHIND_BACKSLASH);
         assert_eq!(quoted, r"'/srv/ '\\''\''; reboot #'");
     }
 
@@ -1322,8 +1261,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
 
     async fn client() -> Client {
         Client {
-            base_env: Vec::new(),
-            settings: serve::serve_config(true).await.unwrap(),
+            launcher: Launcher::new(PathBuf::new(), []),
+            settings: serve::client_settings(true).await.unwrap(),
         }
     }
 

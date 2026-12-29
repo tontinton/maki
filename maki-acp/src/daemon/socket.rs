@@ -1,44 +1,48 @@
-//! The daemon's socket, the only way in. Only its owner reaches it: it sits
-//! in a directory only the owner may enter and is the owner's alone, the
-//! daemon refuses a peer of another user, and a client refuses a socket, or
-//! a daemon behind it, of another user. There is no fallback to a shared
-//! place like `/tmp`, where another user could have made the socket first.
+//! Where the host of a folder is reached: a socket, a lock and a log of one name in
+//! `<state>/hosts/`. The socket is the only way in, and only its owner gets there: it sits
+//! in a directory only the owner may enter and is the owner's alone, the host refuses a
+//! peer of another user, and a client refuses a socket, or a host behind it, of another
+//! user. There is no fallback to a shared place like `/tmp`, where another user could have
+//! made the socket first.
 
-use std::env;
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, Metadata, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process;
 
-use rustix::fs::{FlockOperation, flock};
-use rustix::io::Errno;
+use maki_storage::StateDir;
+use maki_storage::lock::{Lock, LockError};
+use maki_storage::paths::fnv1a_64;
 use rustix::process::getuid;
+use rustix::system::uname;
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
 use tracing::warn;
 
-const RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
-const SOCKET_DIR: &str = "maki";
-const SOCKET_NAME: &str = "serve.sock";
-/// Beside the socket and named after its whole file name, `serve.sock.lock`
-/// for `serve.sock`, so it is never the socket itself and two sockets that
-/// differ only in extension never share a lock.
-const LOCK_SUFFIX: &str = ".lock";
+const HOSTS_DIR: &str = "hosts";
+const SOCKET_EXTENSION: &str = "sock";
+/// No longer than the one it takes the place of.
+const NEW_EXTENSION: &str = "new";
+const LOCK_EXTENSION: &str = "lock";
+const LOG_EXTENSION: &str = "log";
+/// A Mac takes another node name with each network, and a new one would hide a host that
+/// runs. Elsewhere it keeps the machines apart that share a home over NFS.
+const NODE_NAME_STAYS: bool = cfg!(not(target_os = "macos"));
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const SOCKET_MODE: u32 = 0o600;
-const LOCK_MODE: u32 = 0o600;
 /// What lets anyone but the owner in.
 const SHARED_BITS: u32 = 0o077;
 const PERMISSION_BITS: u32 = 0o777;
 
 #[derive(Debug, Error)]
 pub enum SocketError {
-    #[error(
-        "$XDG_RUNTIME_DIR is not set, so maki serve has no private place for its socket. Set `serve.socket` in the global init.lua to a path in a directory only you can enter"
-    )]
-    NoRuntimeDir,
     #[error("the socket path must be absolute and name a file: {0}")]
     BadPath(PathBuf),
+    #[error("the path of the socket is too long, set XDG_STATE_HOME to a shorter one: {0}")]
+    TooLong(PathBuf),
     #[error(
         "{path} must be a directory of yours that nobody else may enter (it has mode {mode:o} and owner uid {uid}). If it is yours, run `chmod 700 {path}`"
     )]
@@ -48,15 +52,11 @@ pub enum SocketError {
     )]
     ForeignSocket { path: PathBuf, mode: u32, uid: u32 },
     #[error("the process behind {path} runs as uid {peer}, not as you (uid {own}), refusing it")]
-    ForeignDaemon { path: PathBuf, peer: u32, own: u32 },
+    ForeignHost { path: PathBuf, peer: u32, own: u32 },
     #[error("a process of uid {peer} connected, only uid {own} may")]
     ForeignPeer { peer: u32, own: u32 },
-    #[error("maki serve already runs on {0}")]
-    InUse(PathBuf),
-    #[error(
-        "a maki serve holds the lock of {0} but does not answer there, so no other can start. Stop that process, or wait until it exits"
-    )]
-    LockHeld(PathBuf),
+    #[error("a maki host holds the lock of {0} and does not answer there, so no other can start")]
+    Held(PathBuf),
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -66,7 +66,7 @@ pub enum SocketError {
 }
 
 impl SocketError {
-    /// Nothing listens there: no daemon runs, which is no failure.
+    /// Nothing listens there: no host runs, which is no failure.
     pub fn is_absent(&self) -> bool {
         matches!(
             self,
@@ -79,77 +79,163 @@ impl SocketError {
 
     /// Somebody else is behind the socket, or could be, which no later try
     /// changes.
-    fn is_unsafe(&self) -> bool {
+    pub(super) fn is_unsafe(&self) -> bool {
         matches!(
             self,
             Self::OpenDir { .. }
                 | Self::ForeignSocket { .. }
-                | Self::ForeignDaemon { .. }
+                | Self::ForeignHost { .. }
                 | Self::ForeignPeer { .. }
         )
     }
 }
 
-/// `PermissionDenied` for a dialer, so that it gives up on it.
-impl From<SocketError> for io::Error {
-    fn from(error: SocketError) -> Self {
-        let kind = match error.is_unsafe() {
-            true => io::ErrorKind::PermissionDenied,
-            false => io::ErrorKind::Other,
+/// The files of one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    socket: PathBuf,
+}
+
+/// Who holds the lock of a place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: u32,
+    pub folder: PathBuf,
+}
+
+impl Place {
+    /// Of the host of `folder`, which is canonical.
+    pub fn of(state: &StateDir, folder: &Path) -> Result<Self, SocketError> {
+        let node = uname();
+        let node = node.nodename().to_bytes_with_nul();
+        let node = if NODE_NAME_STAYS { node } else { &[] };
+        let hash = fnv1a_64(&[node, folder.as_os_str().as_bytes()].concat());
+        let name = format!("{hash:016x}.{SOCKET_EXTENSION}");
+        Self::at(state.path().join(HOSTS_DIR).join(name))
+    }
+
+    pub fn at(socket: PathBuf) -> Result<Self, SocketError> {
+        if !socket.is_absolute() || socket.file_name().is_none() {
+            return Err(SocketError::BadPath(socket));
+        }
+        match SocketAddr::from_pathname(&socket) {
+            Ok(_) => Ok(Self { socket }),
+            Err(_) => Err(SocketError::TooLong(socket)),
+        }
+    }
+
+    /// Every place of this machine that a host runs at, with its holder.
+    pub async fn held(state: &StateDir) -> Vec<(Self, Holder)> {
+        let files = fs::read_dir(state.path().join(HOSTS_DIR));
+        let files = files.into_iter().flatten().flatten();
+        let mut held = Vec::new();
+        for file in files.map(|file| file.path()) {
+            if file.extension().is_none_or(|name| name != LOCK_EXTENSION) {
+                continue;
+            }
+            let Ok(place) = Self::at(file.with_extension(SOCKET_EXTENSION)) else {
+                continue;
+            };
+            if let Some(holder) = place.holder().await
+                && Self::of(state, &holder.folder).is_ok_and(|own| own == place)
+            {
+                held.push((place, holder));
+            }
+        }
+        held.sort_by(|(_, a), (_, b)| a.folder.cmp(&b.folder));
+        held
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn log(&self) -> PathBuf {
+        self.socket.with_extension(LOG_EXTENSION)
+    }
+
+    fn lock(&self) -> PathBuf {
+        self.socket.with_extension(LOCK_EXTENSION)
+    }
+
+    /// Makes the directory of the three files, private to the user.
+    pub(crate) fn make_dir(&self) -> Result<(), SocketError> {
+        let dir = parent(&self.socket)?;
+        match DirBuilder::new()
+            .recursive(true)
+            .mode(PRIVATE_DIR_MODE)
+            .create(dir)
+        {
+            Ok(()) => check_dir(dir, &metadata(dir)?, own_uid()),
+            Err(e) => Err(io_error(dir, e)),
+        }
+    }
+
+    /// `None` if no host runs there. The kernel lets go of the lock of one that died.
+    pub async fn holder(&self) -> Option<Holder> {
+        let lock = self.lock();
+        let is_held = lock.exists()
+            && match Lock::acquire(&lock) {
+                Ok(_) => false,
+                Err(LockError::Held { .. }) => true,
+                Err(LockError::Io { .. }) => connect(&self.socket).await.is_ok(),
+            };
+        if !is_held {
+            return None;
+        }
+        let record = fs::read_to_string(lock).ok()?;
+        let (pid, folder) = record.split_once('\n')?;
+        Some(Holder {
+            pid: pid.parse().ok()?,
+            folder: folder.into(),
+        })
+    }
+
+    /// The lock of the host of `folder`, taken without waiting. `None` while another one
+    /// holds it.
+    pub(crate) fn take(&self, folder: &Path) -> Result<Option<Taken>, SocketError> {
+        self.make_dir()?;
+        let path = self.lock();
+        let lock = match Lock::acquire(&path) {
+            Ok(lock) => Some(lock),
+            Err(LockError::Held { .. }) => return Ok(None),
+            // Like a session on such a file system. Two starts within a moment can then
+            // fight over the socket.
+            Err(LockError::Io { source, .. }) => {
+                warn!(error = %source, path = %path.display(), "cannot lock the host's folder");
+                None
+            }
         };
-        Self::new(kind, error)
+        let record = format!("{}\n{}", process::id(), folder.display());
+        fs::write(&path, record).map_err(|e| io_error(&path, e))?;
+        Ok(Some(Taken { _lock: lock }))
     }
 }
 
-/// `configured`, or `$XDG_RUNTIME_DIR/maki/serve.sock`.
-pub fn socket_path(configured: Option<&Path>) -> Result<PathBuf, SocketError> {
-    let path = match configured {
-        Some(path) => path.to_path_buf(),
-        None => env::var_os(RUNTIME_DIR_ENV)
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(dir).join(SOCKET_DIR).join(SOCKET_NAME))
-            .ok_or(SocketError::NoRuntimeDir)?,
-    };
-    if !path.is_absolute() || path.file_name().is_none() {
-        return Err(SocketError::BadPath(path));
-    }
-    Ok(path)
+/// A place while one host has it.
+pub(crate) struct Taken {
+    _lock: Option<Lock>,
 }
 
 pub fn own_uid() -> u32 {
     getuid().as_raw()
 }
 
-/// The daemon's socket while it serves. Dropping it removes the socket,
-/// unless another daemon has put its own there since.
-pub struct Bound {
-    pub listener: UnixListener,
+/// The host's socket while it serves. Dropping it removes the socket, unless another host
+/// has put its own there since.
+pub(crate) struct Bound {
+    pub(crate) listener: UnixListener,
     path: PathBuf,
     /// The socket's identity, to tell ours from one put in its place.
     dev: u64,
     ino: u64,
-    /// Held while it serves, so a second daemon never replaces a live one's
-    /// socket, even between its check and its bind.
-    _lock: File,
-}
-
-impl Bound {
-    /// Whether the socket it bound is still at its path. Something like
-    /// logind removing the runtime dir takes it away under a live daemon,
-    /// which no client can reach from then on. An error says nothing of the
-    /// socket, like a passing I/O failure, so it reads as neither.
-    pub fn in_place(&self) -> io::Result<bool> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(meta) => Ok(meta.dev() == self.dev && meta.ino() == self.ino),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 impl Drop for Bound {
     fn drop(&mut self) {
-        if !matches!(self.in_place(), Ok(true)) {
+        let is_own =
+            metadata(&self.path).is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino);
+        if !is_own {
             return;
         }
         if let Err(error) = fs::remove_file(&self.path) {
@@ -158,30 +244,21 @@ impl Drop for Bound {
     }
 }
 
-/// Binds the daemon's socket, mode 0600 in a directory made 0700 if it was
-/// missing. A socket left by a daemon that died is replaced. A daemon that
-/// still serves holds the lock beside the socket, so a second one is
-/// refused, as is a directory or socket anyone else could reach.
-pub async fn listen(path: &Path) -> Result<Bound, SocketError> {
-    let own = own_uid();
-    let dir = parent(path)?;
-    match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(io_error(dir, e)),
-    }
-    check_dir(dir, &metadata(dir)?, own)?;
-    let held = lock(path)?;
+/// Binds the socket of a [`Taken`] place, so one that is there was left by a host that
+/// died. A file or a directory anyone else could reach is refused.
+pub(crate) fn listen(place: &Place, _taken: &Taken) -> Result<Bound, SocketError> {
+    let (path, own) = (place.socket(), own_uid());
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            check_socket(path, &meta, own)?;
-            fs::remove_file(path).map_err(|e| io_error(path, e))?;
-        }
+        Ok(meta) => check_socket(path, &meta, own)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error(path, e)),
     }
-    let listener = UnixListener::bind(path).map_err(|e| io_error(path, e))?;
-    fs::set_permissions(path, Permissions::from_mode(SOCKET_MODE))
+    // A client refuses a socket that is open to others, as a new one is for a moment.
+    let new = path.with_extension(NEW_EXTENSION);
+    let _ = fs::remove_file(&new);
+    let listener = UnixListener::bind(&new).map_err(|e| io_error(&new, e))?;
+    fs::set_permissions(&new, Permissions::from_mode(SOCKET_MODE))
+        .and_then(|()| fs::rename(&new, path))
         .map_err(|e| io_error(path, e))?;
     let bound = metadata(path)?;
     Ok(Bound {
@@ -189,41 +266,13 @@ pub async fn listen(path: &Path) -> Result<Bound, SocketError> {
         path: path.to_path_buf(),
         dev: bound.dev(),
         ino: bound.ino(),
-        _lock: held,
     })
 }
 
-/// The daemon's lock beside `socket`, taken without waiting: a daemon that
-/// holds it serves there.
-fn lock(socket: &Path) -> Result<File, SocketError> {
-    let path = lock_path(socket)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(LOCK_MODE)
-        .open(&path)
-        .map_err(|e| io_error(&path, e))?;
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(errno) if errno == Errno::WOULDBLOCK => Err(SocketError::InUse(socket.to_path_buf())),
-        Err(errno) => Err(io_error(&path, errno.into())),
-    }
-}
-
-fn lock_path(socket: &Path) -> Result<PathBuf, SocketError> {
-    let mut name = socket
-        .file_name()
-        .ok_or_else(|| SocketError::BadPath(socket.to_path_buf()))?
-        .to_os_string();
-    name.push(LOCK_SUFFIX);
-    Ok(socket.with_file_name(name))
-}
-
 /// Connects only to a socket of the user's own, in a directory nobody else
-/// may enter, with a daemon of the user's own behind it. Anything else could
-/// be another user's fake daemon, which would read every prompt.
-pub async fn connect(path: &Path) -> Result<UnixStream, SocketError> {
+/// may enter, with a host of the user's own behind it. Anything else could
+/// be another user's fake host, which would read every prompt.
+pub(crate) async fn connect(path: &Path) -> Result<UnixStream, SocketError> {
     let own = own_uid();
     let dir = parent(path)?;
     check_dir(dir, &metadata(dir)?, own)?;
@@ -233,7 +282,7 @@ pub async fn connect(path: &Path) -> Result<UnixStream, SocketError> {
         .map_err(|e| io_error(path, e))?;
     let peer = stream.peer_cred().map_err(|e| io_error(path, e))?.uid();
     if peer != own {
-        return Err(SocketError::ForeignDaemon {
+        return Err(SocketError::ForeignHost {
             path: path.to_path_buf(),
             peer,
             own,
@@ -242,7 +291,7 @@ pub async fn connect(path: &Path) -> Result<UnixStream, SocketError> {
     Ok(stream)
 }
 
-/// The daemon's check of each connection, by `SO_PEERCRED`.
+/// The host's check of each connection, by `SO_PEERCRED`.
 pub(crate) fn check_peer(peer: u32, own: u32) -> Result<(), SocketError> {
     if peer == own {
         return Ok(());
@@ -325,32 +374,53 @@ fn io_error(path: &Path, source: io::Error) -> SocketError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener as StdListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
 
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::runtime::Runtime;
 
     use super::*;
 
     const OTHER_UID_OFFSET: u32 = 1;
-    const SOCKET_FILE: &str = "serve.sock";
-    const SOCKET_FILE_A: &str = "/run/maki/serve.a";
-    const SOCKET_FILE_B: &str = "/run/maki/serve.b";
-    const LINKED_DIR: &str = "linked";
-    const NESTED_DIR: &str = "maki";
-    const MOVED_DIR: &str = "moved";
+    const BINDS: usize = 500;
+    const SOCKET_FILE: &str = "0123456789abcdef.sock";
+    const FOLDER: &str = "/srv/app";
+    const OTHER_FOLDER: &str = "/srv/lib";
+    /// 32 characters, as long as a name of a user gets on Linux.
+    const LONG_HOME: &str = "/Users/abcdefghijklmnopqrstuvwxyzabcdef";
+    const STATE: &str = ".local/state/maki";
+    /// What `sun_path` of macOS holds, without the NUL at its end.
+    const MAC_PATH_MAX: usize = 103;
+    const TOO_LONG: usize = 200;
     const OPEN_DIR_MODE: u32 = 0o755;
     const SHARED_SOCKET_MODE: u32 = 0o666;
     const REFUSED: &str = "the check let it through";
-    const LISTENS: &str = "the daemon binds its socket";
-    const REACHED: &str = "the client reaches its own daemon";
-    const NOT_IN_PLACE: &str = "the socket the daemon just bound is not in place";
-    const READS_AS_KNOWN: &str = "a failed check reads as the socket kept or lost";
-    const STILL_IN_PLACE: &str = "a socket taken away still reads as in place";
+    const LISTENS: &str = "the host binds its socket";
+    const REACHED: &str = "the client reaches its own host";
+    const TAKEN: &str = "nobody else holds the lock";
+    const TWICE: &str = "two hosts got the lock of one folder";
 
     fn other_uid() -> u32 {
         own_uid().wrapping_add(OTHER_UID_OFFSET)
+    }
+
+    fn place(root: &TempDir) -> Place {
+        Place::of(
+            &StateDir::from_path(root.path().to_path_buf()),
+            Path::new(FOLDER),
+        )
+        .unwrap()
+    }
+
+    fn serve(place: &Place) -> (Taken, Bound) {
+        let taken = place.take(Path::new(FOLDER)).unwrap().expect(TAKEN);
+        let bound = listen(place, &taken).expect(LISTENS);
+        (taken, bound)
     }
 
     #[test]
@@ -379,144 +449,169 @@ mod tests {
     #[test_case(own_uid(), PRIVATE_DIR_MODE, false ; "a_link")]
     fn a_directory_not_private_to_us_is_refused(uid: u32, mode: u32, is_dir: bool) {
         let owned = Owned { uid, mode };
-        let checked = check_private_dir(Path::new(NESTED_DIR), is_dir, owned, own_uid());
+        let checked = check_private_dir(Path::new(HOSTS_DIR), is_dir, owned, own_uid());
         assert!(
             matches!(checked, Err(SocketError::OpenDir { .. })),
             "{REFUSED}"
         );
     }
 
-    #[test_case("relative/serve.sock" ; "relative")]
+    #[test_case("relative/host.sock" ; "relative")]
     #[test_case("/" ; "no_file")]
-    fn a_socket_path_must_be_an_absolute_file(configured: &str) {
+    fn a_socket_path_must_be_an_absolute_file(path: &str) {
         assert!(matches!(
-            socket_path(Some(Path::new(configured))),
+            Place::at(path.into()),
             Err(SocketError::BadPath(_))
         ));
     }
 
-    #[test_case("/run/maki/serve.sock", "/run/maki/serve.sock.lock" ; "the_default")]
-    #[test_case("/run/maki/serve.lock", "/run/maki/serve.lock.lock" ; "a_socket_named_like_a_lock")]
-    #[test_case("/run/maki/serve", "/run/maki/serve.lock" ; "no_extension")]
-    fn the_lock_is_never_the_socket(socket: &str, expected: &str) {
-        assert_eq!(lock_path(Path::new(socket)).unwrap(), Path::new(expected));
+    #[test]
+    fn the_socket_of_a_long_home_fits_on_a_mac() {
+        let state = StateDir::from_path(Path::new(LONG_HOME).join(STATE));
+        let place = Place::of(&state, Path::new(FOLDER)).unwrap();
+        let len = place.socket().as_os_str().len();
+        assert!(len <= MAC_PATH_MAX, "{len}");
     }
 
     #[test]
-    fn sockets_differing_in_extension_take_their_own_locks() {
-        let first = lock_path(Path::new(SOCKET_FILE_A)).unwrap();
-        let second = lock_path(Path::new(SOCKET_FILE_B)).unwrap();
-        assert_ne!(first, second);
+    fn a_path_too_long_for_a_socket_is_named() {
+        let state = Path::new("/").join("x".repeat(TOO_LONG));
+        let refused = Place::of(&StateDir::from_path(state.clone()), Path::new(FOLDER));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(&*state.to_string_lossy()), "{refused}");
+    }
+
+    #[test]
+    fn each_folder_has_files_of_its_own() {
+        let state = StateDir::from_path(LONG_HOME.into());
+        let of = |folder| Place::of(&state, Path::new(folder)).unwrap();
+        assert_eq!(of(FOLDER), of(FOLDER));
+        assert_ne!(of(FOLDER), of(OTHER_FOLDER));
     }
 
     #[tokio::test]
-    async fn the_daemon_makes_its_socket_private_and_its_owner_reaches_it() {
+    async fn a_host_makes_its_socket_private_and_its_owner_reaches_it() {
         let root = TempDir::new().unwrap();
-        let path = root.path().join(NESTED_DIR).join(SOCKET_FILE);
+        let place = place(&root);
 
-        let _listener = listen(&path).await.expect(LISTENS);
+        let _served = serve(&place);
 
-        let dir_mode = fs::metadata(path.parent().unwrap()).unwrap().mode() & PERMISSION_BITS;
-        let socket_mode = fs::symlink_metadata(&path).unwrap().mode() & PERMISSION_BITS;
-        assert_eq!(dir_mode, PRIVATE_DIR_MODE);
-        assert_eq!(socket_mode, SOCKET_MODE);
-        connect(&path).await.expect(REACHED);
-        assert!(matches!(listen(&path).await, Err(SocketError::InUse(_))));
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & PERMISSION_BITS;
+        assert_eq!(mode(place.socket().parent().unwrap()), PRIVATE_DIR_MODE);
+        assert_eq!(mode(place.socket()), SOCKET_MODE);
+        connect(place.socket()).await.expect(REACHED);
     }
 
-    /// Only the daemon that bound the socket removes it, so one that stops
-    /// late never takes away the socket of the daemon that replaced it.
+    /// A client that polls for it would take it for the socket of somebody else.
+    #[test]
+    fn a_socket_is_private_from_the_start() {
+        let root = TempDir::new().unwrap();
+        let place = place(&root);
+        let runtime = Runtime::new().unwrap();
+        let _in_runtime = runtime.enter();
+        let is_over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let looks = scope.spawn(|| {
+                let mut modes = BTreeSet::new();
+                while !is_over.load(Ordering::Relaxed) {
+                    let meta = fs::symlink_metadata(place.socket());
+                    modes.extend(meta.map(|meta| meta.mode() & PERMISSION_BITS));
+                }
+                modes
+            });
+            for _ in 0..BINDS {
+                drop(serve(&place));
+            }
+            is_over.store(true, Ordering::Relaxed);
+            let modes = looks.join().unwrap();
+            assert!(modes.iter().all(|mode| *mode == SOCKET_MODE), "{modes:?}");
+        });
+    }
+
+    /// One that crashed leaves its socket and its lock file, and the kernel lets go of the
+    /// lock.
+    #[tokio::test]
+    async fn one_host_holds_a_folder_until_it_ends() {
+        let root = TempDir::new().unwrap();
+        let (place, folder) = (place(&root), Path::new(FOLDER));
+        let state = StateDir::from_path(root.path().to_path_buf());
+        assert!(Place::held(&state).await.is_empty());
+
+        let (taken, bound) = serve(&place);
+        assert!(place.take(folder).unwrap().is_none(), "{TWICE}");
+        let holder = Holder {
+            pid: process::id(),
+            folder: folder.into(),
+        };
+        assert_eq!(Place::held(&state).await, [(place.clone(), holder)]);
+
+        fs::remove_file(place.socket()).unwrap();
+        drop((taken, bound));
+        StdListener::bind(place.socket()).unwrap();
+        fs::set_permissions(place.socket(), Permissions::from_mode(SOCKET_MODE)).unwrap();
+        assert!(Place::held(&state).await.is_empty());
+        let stale = connect(place.socket()).await.unwrap_err();
+        assert!(stale.is_absent(), "{stale}");
+
+        let _next = serve(&place);
+        connect(place.socket()).await.expect(REACHED);
+    }
+
+    /// Only the host that bound the socket removes it, as on a file system without locks.
     #[test_case(false ; "its_own")]
     #[test_case(true ; "not_one_put_in_its_place")]
     #[tokio::test]
-    async fn a_stopping_daemon_removes_only_its_own_socket(replaced: bool) {
+    async fn a_stopping_host_removes_only_its_own_socket(replaced: bool) {
         let root = TempDir::new().unwrap();
-        let path = root.path().join(NESTED_DIR).join(SOCKET_FILE);
-        let bound = listen(&path).await.expect(LISTENS);
+        let place = place(&root);
+        let (_taken, bound) = serve(&place);
         let _replacement = replaced.then(|| {
-            fs::remove_file(&path).unwrap();
-            StdListener::bind(&path).unwrap()
+            fs::remove_file(place.socket()).unwrap();
+            StdListener::bind(place.socket()).unwrap()
         });
 
         drop(bound);
 
-        assert_eq!(fs::symlink_metadata(&path).is_ok(), replaced);
-    }
-
-    #[test_case(false ; "removed")]
-    #[test_case(true ; "replaced")]
-    #[tokio::test]
-    async fn a_socket_taken_from_under_the_daemon_is_no_longer_in_place(replaced: bool) {
-        let root = TempDir::new().unwrap();
-        let path = root.path().join(NESTED_DIR).join(SOCKET_FILE);
-        let bound = listen(&path).await.expect(LISTENS);
-        assert!(bound.in_place().unwrap(), "{NOT_IN_PLACE}");
-
-        fs::remove_file(&path).unwrap();
-        let _replacement = replaced.then(|| StdListener::bind(&path).unwrap());
-
-        assert!(!bound.in_place().unwrap(), "{STILL_IN_PLACE}");
-    }
-
-    /// A loop of links on the way to the socket fails the check for root
-    /// too, where a closed directory would not.
-    #[tokio::test]
-    async fn a_socket_that_cannot_be_checked_is_not_lost() {
-        let root = TempDir::new().unwrap();
-        let dir = root.path().join(NESTED_DIR);
-        let moved = root.path().join(MOVED_DIR);
-        let bound = listen(&dir.join(SOCKET_FILE)).await.expect(LISTENS);
-
-        fs::rename(&dir, &moved).unwrap();
-        symlink(&dir, &dir).unwrap();
-        assert!(bound.in_place().is_err(), "{READS_AS_KNOWN}");
-
-        fs::remove_file(&dir).unwrap();
-        fs::rename(&moved, &dir).unwrap();
-        assert!(bound.in_place().unwrap(), "{NOT_IN_PLACE}");
+        assert_eq!(fs::symlink_metadata(place.socket()).is_ok(), replaced);
     }
 
     #[tokio::test]
     async fn a_client_refuses_a_socket_others_can_reach() {
         let root = TempDir::new().unwrap();
-        let path = root.path().join(NESTED_DIR).join(SOCKET_FILE);
-        let _listener = listen(&path).await.expect(LISTENS);
+        let place = place(&root);
+        let _served = serve(&place);
+        let set = |path: &Path, mode| {
+            fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        };
 
-        fs::set_permissions(&path, Permissions::from_mode(SHARED_SOCKET_MODE)).unwrap();
+        set(place.socket(), SHARED_SOCKET_MODE);
         assert!(matches!(
-            connect(&path).await,
+            connect(place.socket()).await,
             Err(SocketError::ForeignSocket { .. })
         ));
 
-        fs::set_permissions(&path, Permissions::from_mode(SOCKET_MODE)).unwrap();
-        fs::set_permissions(
-            path.parent().unwrap(),
-            Permissions::from_mode(OPEN_DIR_MODE),
-        )
-        .unwrap();
+        set(place.socket(), SOCKET_MODE);
+        set(place.socket().parent().unwrap(), OPEN_DIR_MODE);
         assert!(matches!(
-            connect(&path).await,
+            connect(place.socket()).await,
             Err(SocketError::OpenDir { .. })
         ));
     }
 
     #[tokio::test]
-    async fn a_socket_directory_behind_a_link_is_refused() {
-        let root = TempDir::new().unwrap();
-        let real = root.path().join(NESTED_DIR);
-        fs::create_dir(&real).unwrap();
-        let linked = root.path().join(LINKED_DIR);
-        symlink(&real, &linked).unwrap();
+    async fn a_directory_behind_a_link_is_refused() {
+        let (root, real) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        fs::set_permissions(real.path(), Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
+        symlink(real.path(), root.path().join(HOSTS_DIR)).unwrap();
 
-        let refused = listen(&linked.join(SOCKET_FILE)).await;
+        let refused = place(&root).take(Path::new(FOLDER));
         assert!(matches!(refused, Err(SocketError::OpenDir { .. })));
     }
 
     #[tokio::test]
     async fn nothing_listening_reads_as_absent() {
         let root = TempDir::new().unwrap();
-        fs::set_permissions(root.path(), Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
-        let missing = connect(&root.path().join(SOCKET_FILE)).await.unwrap_err();
+        let missing = connect(place(&root).socket()).await.unwrap_err();
         assert!(missing.is_absent(), "{missing}");
     }
 }

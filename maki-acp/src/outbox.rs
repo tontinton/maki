@@ -35,8 +35,8 @@ pub(crate) const QUEUED_MAX: usize = 1024;
 pub(crate) const QUEUED_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// The longest command a line has room for, beside its key, its subscription and the call.
 const COMMAND_BYTES_MAX: usize = MAX_LINE_BYTES - 512;
-/// How long a command waits that the daemon had no worker for. The stream
-/// ends with the worker, so mostly the next subscription cuts it short.
+/// How long a command waits that a host on its way out did not take. The stream
+/// ends with the host, so mostly the next subscription cuts it short.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 pub(crate) const OFFLINE: &str = "offline, and this command is not kept until the host is back";
 pub(crate) const FULL: &str = "too many commands wait for the host already";

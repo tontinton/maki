@@ -2,19 +2,15 @@
 source: src/cli.rs
 expression: command.render_long_help()
 ---
-Keep sessions running in a background daemon that maki clients attach to
+See and stop the background hosts that keep sessions running, one per folder. `--remote` and `maki acp --attach` start them
 
-Usage: maki serve [OPTIONS] [COMMAND]
+Usage: maki serve <COMMAND>
 
 Commands:
-  status   Show whether the daemon runs, and the project workers it runs
-  stop     Stop the daemon. Its sessions are saved and resume where they left off
-  restart  Stop the daemon and start it again, with the current config and binary
-  help     Print this message or the help of the given subcommand(s)
+  status  List the hosts that run, and whether they work
+  stop    Stop the host of a folder, or all of them. Sessions are saved, and a run is cut off. A client that is still attached starts its host again
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
-      --foreground
-          Run the daemon here instead of in the background, as a service manager expects
-
   -h, --help
           Print help

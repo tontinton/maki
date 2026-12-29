@@ -8,15 +8,13 @@ use color_eyre::eyre::bail;
 use maki_acp::{AcpParams, RELAYED_ENV};
 use maki_agent::CancelToken;
 use maki_server::services::mcp::McpStartup;
-use maki_server::{ENDED_LOG_BYTES, HostParams, HostSettings, LuaHost};
+use maki_server::{HostParams, HostSettings, LuaHost};
 
-use crate::bootstrap::{Bootstrap, Mode};
+use crate::bootstrap::{Bootstrap, Launch, Mode, Stack};
 use crate::cli::Cli;
 
-/// `worker` is set by the daemon, which reads the trust the process started with from
-/// its `HostInfo` and restarts it once the store says otherwise. `attach` serves the
-/// client from this machine's `maki serve` instead, with no stack of its own.
-pub async fn run(cli: Cli, worker: bool, attach: bool) -> Result<()> {
+/// `attach` serves the client from the host of the folder instead, with no stack of its own.
+pub async fn run(cli: Cli, attach: bool) -> Result<()> {
     if attach {
         return attached(cli).await;
     }
@@ -25,33 +23,14 @@ pub async fn run(cli: Cli, worker: bool, attach: bool) -> Result<()> {
     let relay = env::var_os(RELAYED_ENV).is_none();
     let Bootstrap {
         launch,
-        trust,
         stack,
         teardown,
         interrupt,
         ..
     } = Bootstrap::start(cli, Mode::Acp).await?;
     let interrupt = interrupt.expect("ACP catches signals at startup");
-    maki_ui::highlight_for_clients();
-    let trusted = trust.project_config.is_trusted();
-    // The session's own close stops it.
-    let factory = stack.session_factory(&launch, McpStartup::Background, CancelToken::none());
-    let host = HostParams {
-        lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
-        settings: HostSettings {
-            unattended_asks: stack.config.unattended_asks,
-            custom_commands: !launch.cli.no_commands,
-            tells_open_trust: true,
-            // The daemon's clients dial again after a lost link. An editor on
-            // this process's stdio cannot.
-            ended_log_bytes: if worker { ENDED_LOG_BYTES } else { 0 },
-            ..HostSettings::default()
-        },
-        trusted: worker.then_some(trusted),
-        ..HostParams::new(Arc::new(factory), launch.storage.clone())
-    };
     maki_acp::run(AcpParams {
-        host,
+        host: host_params(&stack, &launch),
         launch_dir: launch.cwd.canonicalize().unwrap_or(launch.cwd),
         child_env,
         relay,
@@ -64,6 +43,23 @@ pub async fn run(cli: Cli, worker: bool, attach: bool) -> Result<()> {
     Ok(())
 }
 
+/// For a process that serves clients over a wire.
+pub(super) fn host_params(stack: &Stack, launch: &Launch) -> HostParams {
+    maki_ui::highlight_for_clients();
+    // The session's own close stops it.
+    let factory = stack.session_factory(launch, McpStartup::Background, CancelToken::none());
+    HostParams {
+        lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
+        settings: HostSettings {
+            unattended_asks: stack.config.unattended_asks,
+            custom_commands: !launch.cli.no_commands,
+            tells_open_trust: true,
+            ..HostSettings::default()
+        },
+        ..HostParams::new(Arc::new(factory), launch.storage.clone())
+    }
+}
+
 #[cfg(unix)]
 async fn attached(cli: Cli) -> Result<()> {
     super::attach::acp(cli).await
@@ -71,5 +67,5 @@ async fn attached(cli: Cli) -> Result<()> {
 
 #[cfg(not(unix))]
 async fn attached(_cli: Cli) -> Result<()> {
-    bail!(super::REMOTE_UNIX_ONLY)
+    bail!(super::HOSTS_UNIX_ONLY)
 }

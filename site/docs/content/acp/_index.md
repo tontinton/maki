@@ -43,7 +43,7 @@ maki --no-jit acp
 
 `maki acp` takes only `-m` / `--model`, `--yolo` and `--attach`. Global flags go before the subcommand: `maki --no-jit acp`, not `maki acp --no-jit`. `--allowed-tools` and `--disallowed-tools` apply to every session: `maki --allowed-tools read,grep acp`.
 
-With `--attach`, each session runs on its folder's config in the daemon. Flags that would not reach it are refused: `-m`, `--yolo`, `--system-prompt`, `--append-system-prompt`, `--allowed-tools`, `--disallowed-tools`, `--no-commands`, `--no-plugins`, `--trust`, `--session-id`, `--fork-session` and `--exit-on-done`.
+With `--attach`, each session runs on its folder's config in the [host](/docs/remote/#hosts) of that folder. Flags that would not reach it are refused: `-m`, `--yolo`, `--system-prompt`, `--append-system-prompt`, `--allowed-tools`, `--disallowed-tools`, `--no-commands`, `--no-plugins`, `--trust`, `--session-id`, `--fork-session` and `--exit-on-done`.
 
 ## What works
 
@@ -91,7 +91,7 @@ Each session starts its own [MCP](/docs/mcp/) servers: the ones configured for i
 
 ### Sessions that outlive the editor
 
-`maki acp --attach` runs every session in this machine's [`maki serve`](/docs/remote/) daemon and starts it if it is not running. Threads keep running when the editor quits, and other Maki clients can follow them. Use `"args": ["acp", "--attach"]` in the Zed setup above. See [Remote Sessions](/docs/remote/#editors).
+`maki acp --attach` runs every session in the background [host](/docs/remote/#hosts) of its folder and starts it if it is not running. Threads keep running when the editor quits, and other Maki clients can follow them. Use `"args": ["acp", "--attach"]` in the Zed setup above. See [Remote Sessions](/docs/remote/#editors).
 
 ## Commands
 

@@ -2,13 +2,14 @@
 source: src/cli.rs
 expression: command.render_long_help()
 ---
-Stop the daemon. Its sessions are saved and resume where they left off
+Stop the host of a folder, or all of them. Sessions are saved, and a run is cut off. A client that is still attached starts its host again
 
-Usage: maki serve stop [OPTIONS]
+Usage: maki serve stop [DIR]
+
+Arguments:
+  [DIR]
+          The folder whose host to stop
 
 Options:
-      --drain
-          First let every run finish, opening no new session meanwhile
-
   -h, --help
           Print help

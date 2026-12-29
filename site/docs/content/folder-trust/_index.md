@@ -82,6 +82,10 @@ maki trust list              # shows both kinds of decision
 host, so they are safe to run in a folder you have not read yet. Decisions are
 stored outside the project and follow the checkout path.
 
+A [background host](/docs/remote/#hosts) reads the decision when it starts.
+`maki trust remove` stops the hosts of the project before it returns.
+`maki trust add` stops only those without work.
+
 Inside the TUI, `/trust` trusts the current folder and reloads plugins and
 configuration. Typing it is the consent, so there is no second question. It
 covers the gated files the folder had when the session started, so a kind the

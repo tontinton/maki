@@ -214,9 +214,9 @@ mod tests {
     use maki_lua::{EventHandle, Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
-        Command, ExcludedTools, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
-        Sequenced, SessionApi, SessionEvent, StartConfig, SubagentStatus, Subscriber, ToolCall,
-        ToolStatus, feature,
+        Command, ExcludedTools, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput,
+        QuestionMode, Sequenced, SessionApi, SessionEvent, StartConfig, SubagentStatus, Subscriber,
+        ToolCall, ToolStatus, feature,
     };
     use maki_storage::StateDir;
     use serde_json::json;
@@ -255,6 +255,8 @@ mod tests {
     const KEEP_ALIVE_MS: u64 = 10 * 60 * 1000;
     const HUNG: &str = "the test hung: what it waited for never came";
     const HELD_UP: &str = "a command waited for the hook of a move";
+    const ENDED_WITH_WORK: &str = "the host would end the work in the background";
+    const NEVER_IDLE: &str = "the host would stay for good";
     const MOVED_TWICE: &str = "a call moves once";
     const ACK_FIRST: &str = "the ack beat the events";
     const WOKEN: &str = "a stop of the user wakes no run";
@@ -586,6 +588,25 @@ maki.api.register_tool({
         let again = rig.send(&watch, THIRD, move_call(JOB_CALL)).await;
         assert!(refused_with(RejectCode::NotMovable, &again), "{again:?}");
         assert!(moves(watch.ready()).is_empty(), "{MOVED_TWICE}");
+    }
+
+    /// A dev server goes on when its run is over. One that a subagent of the run started
+    /// ends with it.
+    #[tokio::test]
+    async fn a_job_in_the_background_keeps_the_host_up() {
+        let (rig, mut watch) = Rig::new(job_of(false), BackgroundMode::Detached).await;
+        movable(&mut watch).await;
+        rig.send(&watch, SECOND, move_call(JOB_CALL)).await.unwrap();
+        find(&mut watch, |told| {
+            matches!(told.event, SessionEvent::RunEnded { .. }).then_some(())
+        })
+        .await;
+        assert_eq!(watch.view.state(), LiveState::Idle);
+        assert!(rig.host.is_busy().await, "{ENDED_WITH_WORK}");
+
+        rig.send(&watch, THIRD, stop_task(JOB_CALL)).await.unwrap();
+        upsert(&mut watch, JOB_CALL, |call| !call.backgrounded).await;
+        assert!(!rig.host.is_busy().await, "{NEVER_IDLE}");
     }
 
     /// Ctrl+B in the process of the host, and a second client.

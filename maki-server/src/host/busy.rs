@@ -1,0 +1,188 @@
+//! When a host that nobody watches may go. A wrong `false` ends somebody's work.
+
+use futures::future::join_all;
+
+use super::{LocalHost, Request, request};
+
+impl LocalHost {
+    /// Whether any session has a run, a prompt that waits, an ask, a `!`, a background task
+    /// or a result of one that no model read yet. One that does not answer keeps the caller
+    /// waiting, so a session that hangs never looks idle.
+    pub async fn is_busy(&self) -> bool {
+        let sessions: Vec<_> = {
+            let sessions = self.registry.sessions();
+            let live = sessions.iter();
+            live.map(|(id, hosted)| (id.clone(), hosted.requests.clone()))
+                .collect()
+        };
+        let summaries = sessions
+            .iter()
+            .map(|(id, requests)| request(requests, id, |reply| Request::Summary { reply }));
+        let summaries = join_all(summaries).await;
+        // One that ended meanwhile is saved.
+        summaries
+            .into_iter()
+            .flatten()
+            .any(|summary| summary.is_busy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use maki_agent::SessionMailbox;
+    #[cfg(unix)]
+    use maki_protocol::ShellUpdate;
+    use maki_protocol::{
+        AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
+        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent,
+        SessionId, StartConfig, Subscriber, SubscriptionId,
+    };
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::host::{HostSettings, mint, session_ref};
+    use crate::testing::{Turn, Watch, guarded_call, scripted_host};
+
+    const CLIENT: &str = "busy-tests";
+    const REPLY: &str = "done";
+    const RESULT: &str = "the build finished";
+    const GUARDED: &str = "toolu_guarded";
+    #[cfg(unix)]
+    const HANGS: &str = "sleep 1000";
+    const TAKEN_FOR_IDLE: &str = "the host would end somebody's work";
+    const NEVER_IDLE: &str = "the host would stay for good";
+
+    async fn open(host: &LocalHost, cwd: &Path) -> (SessionId, Watch) {
+        open_with(host, cwd, BackgroundMode::Wake).await
+    }
+
+    async fn open_with(
+        host: &LocalHost,
+        cwd: &Path,
+        background: BackgroundMode,
+    ) -> (SessionId, Watch) {
+        let open = OpenSession::New {
+            id: None,
+            cwd: cwd.to_path_buf(),
+            policy: Policy {
+                background,
+                questions: QuestionMode::Excluded,
+                tools: ExcludedTools::default(),
+            },
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let session = host.open(open).await.unwrap().id;
+        let subscriber = Subscriber {
+            attendance: Attendance::Interactive,
+            asks: AskKinds {
+                permission: true,
+                ..AskKinds::default()
+            },
+            client: ClientInfo {
+                name: CLIENT.into(),
+                version: CLIENT.into(),
+                kind: ClientKind::Tui,
+            },
+        };
+        let watch = Watch::attach(host, &session, subscriber).await;
+        (session, watch)
+    }
+
+    async fn send(host: &LocalHost, to: &SubscriptionId, command: Command) {
+        let sent = host.send(to, CommandKey(mint()), command);
+        sent.await.unwrap();
+    }
+
+    fn prompt() -> Command {
+        Command::Prompt {
+            input: PromptInput {
+                text: REPLY.into(),
+                images: Vec::new(),
+            },
+        }
+    }
+
+    fn started(event: &SessionEvent) -> bool {
+        matches!(event, SessionEvent::RunStarted { .. })
+    }
+
+    fn asked(event: &SessionEvent) -> bool {
+        matches!(event, SessionEvent::Ask { .. })
+    }
+
+    #[test_case(Turn::Stall(REPLY), started ; "a_run")]
+    #[test_case(guarded_call(GUARDED), asked ; "an_ask")]
+    #[tokio::test]
+    async fn a_run_keeps_the_host_up(turn: Turn, is_there: fn(&SessionEvent) -> bool) {
+        let (host, _state) = scripted_host(vec![turn], HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (_, mut watch) = open(&host, cwd.path()).await;
+        assert!(!host.is_busy().await, "{NEVER_IDLE}");
+
+        send(&host, &watch.id, prompt()).await;
+        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+        watch.find(|told| is_there(&told.event).then_some(())).await;
+
+        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_is_done_does_not() {
+        let (host, _state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (_, mut watch) = open(&host, cwd.path()).await;
+        send(&host, &watch.id, prompt()).await;
+        watch.run_ended().await;
+        assert!(!host.is_busy().await, "{NEVER_IDLE}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_command_keeps_the_host_up() {
+        let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (_, mut watch) = open(&host, cwd.path()).await;
+        let shell = Command::Shell {
+            command: HANGS.into(),
+            hide_from_model: false,
+        };
+        send(&host, &watch.id, shell).await;
+        let is_started = |event: &SessionEvent| {
+            let started = |update: &_| matches!(update, ShellUpdate::Started { .. });
+            matches!(event, SessionEvent::Shell { update, .. } if started(update))
+        };
+        if !watch.view.shells.iter().any(|shell| shell.ended.is_none()) {
+            watch
+                .find(|told| is_started(&told.event).then_some(()))
+                .await;
+        }
+        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+    }
+
+    /// Nothing runs, and the model has yet to read the result, with the next prompt where no
+    /// session wakes. No file has it, so it would be lost with the process.
+    #[tokio::test]
+    async fn an_unread_result_keeps_the_host_up_where_nothing_wakes() {
+        let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (session, _watch) = open_with(&host, cwd.path(), BackgroundMode::Detached).await;
+        let id = session_ref(&session).unwrap().id();
+        SessionMailbox::notify(id, RESULT.into(), None, true).unwrap();
+        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+    }
+
+    #[tokio::test]
+    async fn a_due_wake_keeps_the_host_up() {
+        let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (session, watch) = open(&host, cwd.path()).await;
+        send(&host, &watch.id, Command::HoldWakes { on: true }).await;
+        let id = session_ref(&session).unwrap().id();
+        SessionMailbox::notify(id, RESULT.into(), None, true).unwrap();
+        assert!(host.is_busy().await, "{TAKEN_FOR_IDLE}");
+    }
+}

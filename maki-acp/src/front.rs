@@ -178,7 +178,7 @@ pub(crate) struct Leftover {
 /// Once every frontend let go of `host`. If it is this process's `own`, it
 /// shuts down, so every session is saved before this returns, whichever wire
 /// its clients spoke, and each pump tells its session's end. A host that
-/// lives on, like a daemon's, keeps the sessions running: the connection only
+/// lives on in another process keeps the sessions running: the connection only
 /// detaches from them, and never closes one.
 pub(crate) async fn wind_down(
     host: Weak<dyn SessionApi>,

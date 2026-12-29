@@ -5,6 +5,7 @@ pub mod connection;
 #[cfg(unix)]
 pub mod daemon;
 pub mod elicitation;
+mod fresh_host;
 mod front;
 pub mod methods;
 mod native;
@@ -27,7 +28,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use maki_agent::CancelToken;
-use maki_protocol::SessionApi;
 use maki_server::HostParams;
 
 pub struct AcpParams {
@@ -56,10 +56,15 @@ pub struct AcpParams {
 
 /// `maki acp --attach`.
 pub struct AttachParams {
-    /// Where every session runs, like `maki serve` through a [`RemoteHost`].
-    pub host: Arc<dyn SessionApi>,
-    /// The folder the editor started this process in.
+    /// Reaches the host of `launch_dir`, whose sessions outlive this process.
+    pub dialer: Arc<dyn Dialer>,
+    /// The canonical folder the editor started this process in. A child serves each other
+    /// one, as for [`AcpParams`], and dials that folder's host.
     pub launch_dir: PathBuf,
+    /// See [`AcpParams::child_env`].
+    pub child_env: Vec<(OsString, OsString)>,
+    /// See [`AcpParams::relay`].
+    pub relay: bool,
     /// `false` keeps every tool call blocking.
     pub background: bool,
     /// Ends the client's input, as a closed stdin does.

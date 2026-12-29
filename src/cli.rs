@@ -204,10 +204,10 @@ pub struct Cli {
     #[arg(long)]
     pub include_partial_messages: bool,
 
-    /// Open the TUI on a session of a `maki serve` elsewhere: `host[:folder]`
-    /// over ssh, or `unix:<socket>`. The session goes on there if the link
-    /// drops or maki quits. This is a preview. A script runs `ssh host maki -p`
-    /// instead
+    /// Open the TUI on a session that runs in the background: `host[:folder]`
+    /// over ssh, or `local[:folder]` on this machine. The session goes on there
+    /// if the link drops or maki quits. This is a preview. A script runs
+    /// `ssh host maki -p` instead
     #[arg(long, value_name = "TARGET")]
     pub remote: Option<Target>,
 
@@ -409,7 +409,7 @@ impl Cli {
         })
     }
 
-    /// `--remote` opens the TUI alone. A session of `maki serve` runs on the
+    /// `--remote` opens the TUI alone. A session of a host runs on the
     /// host's own config, so a flag that would not reach it is refused rather
     /// than dropped. Runs ahead of [`Self::check_run_path_flags`], which
     /// cannot tell a script what to run instead.
@@ -443,7 +443,7 @@ impl Cli {
             ),
         ];
         match local.into_iter().find(|(_, set)| *set) {
-            Some((flag, _)) => bail!("--{flag} does not reach a session of `maki serve`"),
+            Some((flag, _)) => bail!("--{flag} does not reach a session that runs in a host"),
             None => Ok(()),
         }
     }
@@ -533,48 +533,39 @@ pub enum Command {
         /// Skip all permission prompts
         #[arg(long)]
         yolo: bool,
-        /// Set by `maki serve` for the process that runs a folder's sessions
-        #[arg(long, hide = true)]
-        worker: bool,
-        /// Serve the editor from this machine's `maki serve`, starting it if
-        /// need be, so sessions outlive the editor. Each session runs on its
-        /// folder's config there
-        #[arg(long, conflicts_with_all = ["model", "yolo", "worker"])]
+        /// Run each session in the background host of its folder, on that
+        /// folder's config, so it outlives the editor
+        #[arg(long, conflicts_with_all = ["model", "yolo"])]
         attach: bool,
     },
-    /// List the live and stored sessions of a `maki serve`, here or on
-    /// another machine
+    /// Carry the session api between stdio and the host of a folder, starting it if need
+    /// be. `--remote` runs this over ssh
+    #[cfg(unix)]
+    #[command(hide = true)]
     Attach {
-        /// `host[:folder]` over ssh, or `unix:<socket>`. Omit it for this
-        /// machine's daemon, which starts if it is not running
-        #[arg(value_name = "TARGET", conflicts_with = "stdio")]
-        target: Option<Target>,
-        /// Carry the session api between stdio and this machine's daemon,
-        /// starting it if need be. `--remote` runs this over ssh
-        #[arg(long)]
+        #[arg(long, required = true)]
         stdio: bool,
-        /// Where the session of `--remote` works
-        #[arg(last = true, hide = true, requires = "stdio")]
-        folder: Option<PathBuf>,
         /// Start nothing and exit with a code of its own while nobody said whether to
         /// trust the folder. Only a client whose user can answer sets it
-        #[arg(long, hide = true, requires = "folder")]
+        #[arg(long)]
         ask: bool,
-        /// Print the sessions as one JSON array
-        #[arg(long, conflicts_with = "stdio")]
-        json: bool,
+        #[arg(last = true, required = true)]
+        folder: PathBuf,
     },
-    /// Keep sessions running in a background daemon that maki clients attach to
+    /// Run the sessions of one folder until nobody needs them. Clients start it
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Host {
+        #[arg(long, value_name = "PATH")]
+        socket: PathBuf,
+        #[arg(last = true, required = true)]
+        folder: PathBuf,
+    },
+    /// See and stop the background hosts that keep sessions running, one per folder.
+    /// `--remote` and `maki acp --attach` start them
     Serve {
         #[command(subcommand)]
-        action: Option<ServeAction>,
-        /// Run the daemon here instead of in the background, as a service manager expects
-        #[arg(long)]
-        foreground: bool,
-        /// Set by the start that spawns the daemon, whose env may resolve
-        /// another socket than the one the start waits on
-        #[arg(long, hide = true, requires = "foreground", value_name = "PATH")]
-        socket: Option<PathBuf>,
+        action: ServeAction,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt(PromptArgs),
@@ -608,19 +599,14 @@ pub struct PromptArgs {
 
 #[derive(Subcommand)]
 pub enum ServeAction {
-    /// Show whether the daemon runs, and the project workers it runs
+    /// List the hosts that run, and whether they work
     Status,
-    /// Stop the daemon. Its sessions are saved and resume where they left off
+    /// Stop the host of a folder, or all of them. Sessions are saved, and a run is cut off.
+    /// A client that is still attached starts its host again
     Stop {
-        /// First let every run finish, opening no new session meanwhile
-        #[arg(long)]
-        drain: bool,
-    },
-    /// Stop the daemon and start it again, with the current config and binary
-    Restart {
-        /// First let every run finish, opening no new session meanwhile
-        #[arg(long)]
-        drain: bool,
+        /// The folder whose host to stop
+        #[arg(value_name = "DIR")]
+        folder: Option<PathBuf>,
     },
 }
 
@@ -747,8 +733,6 @@ mod tests {
     use std::iter;
 
     use clap::{ArgAction, Command as ClapCommand, CommandFactory};
-    #[cfg(unix)]
-    use maki_acp::daemon::WORKER_ARGS;
     use test_case::test_case;
 
     use super::*;
@@ -757,8 +741,6 @@ mod tests {
     const GENERATED_HELP: &str = "help";
     const APPEND: &str = "You review the auth module only.";
     const REPLACE: &str = "You are a reviewer.";
-    #[cfg(unix)]
-    const NOT_ACP: &str = "the command line did not parse as `maki acp`";
     /// Visible flags `Cli::scoped_flags` leaves out: every run path reads them
     /// where they mean something, or they only shape output.
     const UNGUARDED_FLAGS: &[&str] = &[
@@ -859,17 +841,6 @@ mod tests {
         );
     }
 
-    /// The daemon spawns its workers with this command line, so it must
-    /// stay one this build reads.
-    #[cfg(unix)]
-    #[test]
-    fn the_daemon_worker_command_line_parses() {
-        let Some(Command::Acp { worker, .. }) = parse(&WORKER_ARGS).command else {
-            panic!("{NOT_ACP}");
-        };
-        assert!(worker);
-    }
-
     #[test]
     fn background_timeout_past_the_cap_is_refused() {
         let too_long = (MAX_BACKGROUND_TIMEOUT_SECS + 1).to_string();
@@ -941,7 +912,7 @@ mod tests {
     #[test_case(&["--background-timeout", "0", "acp", "--attach"], None ; "attached_background_timeout")]
     #[test_case(&["--trust", "acp", "--attach"], Some("--trust") ; "attached_trust")]
     #[test_case(&["--no-plugins", "acp", "--attach"], Some("--no-plugins") ; "attached_no_plugins")]
-    fn what_never_reaches_maki_serve_is_refused(args: &[&str], rejected: Option<&str>) {
+    fn what_never_reaches_a_host_is_refused(args: &[&str], rejected: Option<&str>) {
         let refusal = parse(args)
             .check_remote_flags()
             .err()
@@ -954,7 +925,9 @@ mod tests {
 
     #[test_case(&["acp", "--attach", "-m", "a/b"] ; "a_model")]
     #[test_case(&["acp", "--attach", "--yolo"] ; "yolo")]
-    #[test_case(&["attach", "box", "--stdio"] ; "a_target_over_stdio")]
+    #[test_case(&["attach", "--", "/srv/app"] ; "attach_without_stdio")]
+    #[test_case(&["attach", "--stdio"] ; "attach_without_a_folder")]
+    #[test_case(&["serve"] ; "a_serve_by_hand")]
     fn an_attach_flag_that_would_go_nowhere_is_refused(args: &[&str]) {
         let argv = iter::once("maki").chain(args.iter().copied());
 

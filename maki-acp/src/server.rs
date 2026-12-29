@@ -44,6 +44,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use crate::connection::{Connection, INVALID_PARAMS, Request, Responder, RpcError, lock};
+use crate::fresh_host::FreshHost;
 use crate::front::{
     self, ByPeer, Front, Incoming, Leftover, api_error, invalid_params, not_found, parse,
 };
@@ -240,21 +241,27 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     serve_on(service, client_input(stop), stdout()).await
 }
 
-/// `maki acp --attach`: the client served from a host in another process,
-/// like `maki serve`, which runs each folder's sessions itself.
+/// `maki acp --attach`: the client served from the host of its folder, in
+/// another process that outlives this one.
 pub async fn attach(params: AttachParams) -> color_eyre::Result<()> {
     let AttachParams {
-        host,
+        dialer,
         launch_dir,
+        child_env,
+        relay,
         background,
         stop,
     } = params;
-    let service = attached(host, launch_dir, background, paths::home());
+    let host = Arc::new(FreshHost::connect(dialer).await?);
+    let service = Service {
+        child_env,
+        relay,
+        ..attached(host, launch_dir, background, paths::home())
+    };
     serve_on(service, client_input(stop), stdout()).await
 }
 
-/// Nothing is relayed, since the host puts each folder's sessions in that
-/// folder's process. The models each session offers come from its host.
+/// The models each session offers come from its host.
 pub(crate) fn attached(
     host: Arc<dyn SessionApi>,
     launch_dir: PathBuf,
@@ -764,11 +771,12 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::watch;
+    use tokio::time::sleep;
 
     use super::*;
     use crate::connection::{CANCEL_REQUEST, ID, METHOD};
     use crate::front::{INITIALIZE, SESSION_CANCEL};
-    use crate::remote_host::{Dialer, RemoteHost};
+    use crate::remote_host::Dialer;
     use crate::testing::{NO_LATENCY, Pipes, RawPeer, cancel_request, notification, pipe, request};
 
     const INITIALIZE_ID: u64 = 0;
@@ -853,9 +861,7 @@ mod tests {
         }
 
         async fn attached_over(pipes: Arc<dyn Dialer>, (host, cwd, state): Hosting) -> Self {
-            let remote = RemoteHost::connect(pipes, HostSettings::default().feed_capacity)
-                .await
-                .expect(NOT_ATTACHED);
+            let remote = FreshHost::connect(pipes).await.expect(NOT_ATTACHED);
             let service = attached(Arc::new(remote), cwd.path().to_path_buf(), false, None);
             let mut agent = Self::serve(service, Arc::downgrade(&host), cwd, state);
             agent.initialize().await;
@@ -1214,8 +1220,8 @@ mod tests {
         agent.finish().await;
     }
 
-    /// `maki acp --attach`: a v1 editor on a host in another process, as
-    /// it reaches `maki serve`. Another client answers first, and v1 has
+    /// `maki acp --attach`: a v1 editor on a host in another process.
+    /// Another client answers first, and v1 has
     /// no other way to hear that than the request being withdrawn.
     #[tokio::test]
     async fn an_attached_v1_client_has_an_ask_answered_elsewhere_withdrawn() {
@@ -1251,6 +1257,31 @@ mod tests {
 
         let seen = agent.expect_lost(&session).await;
         assert!(seen.contains(&cancel_request(asked[ID].clone())));
+        agent.finish().await;
+    }
+
+    /// The laptop slept, or somebody stopped the host. The agent of the editor goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_dials_a_host_anew_that_was_away_for_long() {
+        let hosting = scripted(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
+        let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+        let mut agent = Agent::attached_over(pipes.clone(), hosting).await;
+        let session = agent.open().await;
+        agent.send_prompt(PROMPT_ID, &session).await;
+        agent.through_answer(PROMPT_ID).await;
+
+        pipes.unplug(ErrorKind::ConnectionRefused);
+        sleep(HostSettings::default().rebind_grace * 2).await;
+        pipes.plug_in();
+
+        let seen = agent.load(&session).await;
+        assert_eq!(
+            chunks(&seen).last(),
+            Some(&(&json!(AGENT_CHUNK), &json!(REPLY)))
+        );
+        agent.send_prompt(SECOND_PROMPT_ID, &session).await;
+        let seen = agent.through_answer(SECOND_PROMPT_ID).await;
+        assert_eq!(answer(&seen).pointer(ERROR_MESSAGE), None);
         agent.finish().await;
     }
 
