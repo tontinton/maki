@@ -736,10 +736,11 @@ impl Wire {
 
     async fn follow_reopened(&mut self) {
         self.phone = Phone::attach(&self.host, self.session.clone()).await;
-        // One may have begun as the host went.
-        let stored = self.phone.look().await.root.transcript.iter();
-        self.ran_before
-            .extend(stored.map(|told| QueueItemId(told.id.0.clone())));
+        // One may have begun as the host went, and a summary landed.
+        for told in &self.phone.look().await.root.transcript {
+            self.ran_before.insert(QueueItemId(told.id.0.clone()));
+            self.compacted |= told.message.compaction.is_some();
+        }
         self.restarted = true;
         for prompt in self.prompts.iter_mut().filter(|prompt| !prompt.by_tab) {
             prompt.doom(Fate::Dropped);
@@ -1333,7 +1334,11 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Blind, &[Type, Rest, Call(Held), Cut, Cancel, Rest, Type, Call(Quick)] ; "every_event_drops_the_stream")]
 #[test_case(Feed::Kept, &[Type, Rest, Say, Type, TypeCompact, Rest, Unplug, Finish, RunAll, Finish, RunAll, Finish, RunAll, Restart] ; "a_restart_behind_a_summary_the_tab_did_not_hear_of")]
 #[test_case(Feed::Kept, &[Type, Rest, Say, TypeCompact, Rest, Finish, Rest, Finish, Rest, Restart] ; "a_restart_behind_a_summary")]
+#[test_case(Feed::Forgets, &[Type, Tick, TypeCompact, Finish, Type, Tick, Finish, Restart] ; "a_summary_that_lands_as_the_host_goes")]
 #[test_case(Feed::Kept, &[PickThinking(1), HearAll, PickThinking(2), PickThinking(1)] ; "a_level_picked_back_at_once")]
+#[test_case(Feed::Kept, &[Type, Type, Type, RunAll, PhoneRemove(0), Finish, PhoneReopens] ; "a_restart_behind_a_prompt_the_phone_dropped")]
+#[test_case(Feed::Kept, &[Type, Type, Type, Tick, Tick, Tick, PhoneRemove(0), Finish, PhoneReopens] ; "a_restart_behind_a_dropped_prompt_whose_answer_the_link_took")]
+#[test_case(Feed::Forgets, &[Type, Type, Type, Rest, Unplug, PhoneRemove(0), Finish, RunAll, PlugIn, Rest, Call(Quick), Rest, PhoneReopens] ; "a_restart_long_after_a_prompt_the_phone_dropped")]
 fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         if let Err(why) = play(feed, latency, steps) {

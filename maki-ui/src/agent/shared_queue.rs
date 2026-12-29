@@ -1080,6 +1080,28 @@ impl QueueFeed {
             .map(|entry| entry.as_queue_entry().text.into_owned())
     }
 
+    /// The host takes what the tab sent in order. So what it has no message of, ahead of one
+    /// that `is_told`, dropped unheard and never goes out again. Hands that back.
+    pub(super) fn passed_over(&self, is_told: impl Fn(&QueueItemId) -> bool) -> Vec<QueueItemId> {
+        let mut entries = self.shared.entries();
+        let waiting = [&entries.lost, &entries.handed, &entries.items];
+        let waiting = waiting.into_iter().flatten();
+        let mut passed: Vec<_> = waiting.map(|entry| entry.item.clone()).collect();
+        passed.truncate(passed.iter().rposition(&is_told).unwrap_or_default());
+        passed.retain(|item| !is_told(item));
+        for item in &passed {
+            entries.gone(item);
+        }
+        drop(entries);
+        // One the last host never answered would else go out to the next.
+        for item in passed.iter().cloned() {
+            if let Some(host) = self.shared.host() {
+                drop(host.post(mint_key(), Command::QueueRemove { item }, None));
+            }
+        }
+        passed
+    }
+
     /// The host lost all but the transcript, which `is_told` knows. What else the tab sent
     /// waits again, in the order it went out: what the open run had, what left the queue
     /// for one, and the rest.

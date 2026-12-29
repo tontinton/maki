@@ -828,10 +828,11 @@ impl TabHost {
         for told in &catch_up.told {
             view.apply(told);
         }
+        let transcript = &view.root.transcript;
+        let is_told = |item: &QueueItemId| transcript.iter().any(|told| told.id.0 == item.0);
+        let mut gone = self.queue.passed_over(is_told);
         if catch_up.restarted {
-            let transcript = &view.root.transcript;
-            self.queue
-                .restarted(|item| transcript.iter().any(|told| told.id.0 == item.0));
+            self.queue.restarted(is_told);
         }
         let queued: Vec<_> = view.queue.iter().map(|queued| queued.id.clone()).collect();
         self.queue.queued(&queued);
@@ -925,8 +926,8 @@ impl TabHost {
         if is_answered || self.summary != summary {
             self.queue.answered();
         }
-        let unnamed = self.queue.drop_unnamed();
-        self.tell_gone(unnamed);
+        gone.extend(self.queue.drop_unnamed());
+        self.tell_gone(gone);
         if let Some(asks) = standing {
             self.tell(HostUpdate::AsksStanding { asks });
         }

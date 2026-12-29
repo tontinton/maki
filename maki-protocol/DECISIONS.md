@@ -441,16 +441,18 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - **A tab on another host sends its prompts again after a restart.** Once it read the catch-up
   of the new epoch, each prompt the transcript lacks goes out under its key, in the order typed
   and ahead of what was typed since. That is also one whose run had no answer yet, as the host
-  may have died before it stored it (decision 36). One the user took back stays away. A
-  compaction the last host had is not sent again, as it leaves no message to know it by. Nor
-  is any prompt that went out, if the transcript has a summary the tab did not hear of, since
-  that may have taken its message. The user is told of both. A session without an answer may
-  have no file, so the tab opens it anew under its id. It has a session opened again up to 5
+  may have died before it stored it (decision 36). One the user took back stays away. So does
+  one ahead of a prompt the transcript has: the host takes them in order, so it was dropped
+  unheard. A compaction the last host had is not sent again, as it leaves no message to know it
+  by. Nor is any prompt that went out, if the transcript has a summary the tab did not hear of,
+  since that may have taken its message. The user is told of both. A session without an answer
+  may have no file, so the tab opens it anew under its id. It has a session opened again up to 5
   times a minute. "Not seen to run" is left for a session that is over.
 - A resend is known only while its prompt is in the transcript. Once a compaction or a rewind
   drops the prompt, a resend after a restart runs again. So a client that was away for long
   looks for a summary first, as a tab does. A rewind of another client that it did not hear of
-  leaves no trace, and then the prompt that cut took runs once more.
+  leaves no trace, and then the prompt that cut took runs once more. Nor does a removal, until
+  a later prompt of the tab is in the transcript.
 - So a key must be unique in its session forever, never a per-process counter: a resumed
   session would take a counter's `1` for the prompt it stored under `1`. Clients mint
   `MakiId`s.
