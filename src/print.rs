@@ -13,7 +13,7 @@ use color_eyre::eyre::{Context, eyre};
 use maki_agent::CancelToken;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
-    Attendance, ClientKind, Command, DoneReason, Encoder, Image, Mode, PromptInput, SessionEvent,
+    AskKinds, ClientKind, Command, DoneReason, Encoder, Image, Mode, PromptInput, SessionEvent,
     SessionId, SessionTotals, SessionView, StartConfig,
 };
 use serde_json::{Value, json};
@@ -114,7 +114,7 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let frontend = Frontend {
         name: CLIENT,
         kind: ClientKind::Print,
-        attendance: Attendance::Unattended,
+        asks: AskKinds::default(),
         // It sends its one prompt in build mode, whatever mode the session was in.
         config: StartConfig {
             mode: Some(Mode::Build),

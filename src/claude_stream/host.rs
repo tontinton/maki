@@ -35,7 +35,10 @@ const NOT_CAUGHT_UP: &str = "the stream ended before the session caught up";
 pub struct Frontend {
     pub name: &'static str,
     pub kind: ClientKind,
-    pub attendance: Attendance,
+    /// The asks it answers. At most permissions: `-p` and the SDK offer no
+    /// `question` tool and settle login and trust before the session starts.
+    /// One that answers none leaves them to `unattended_asks`.
+    pub asks: AskKinds,
     pub config: StartConfig,
     /// What an ask nobody attends does. `None` keeps the config's.
     pub unattended_asks: Option<UnattendedAsks>,
@@ -63,7 +66,12 @@ impl HeadlessSession {
 
     /// Opens the session `cli` names on `host` and subscribes to it, caught
     /// up.
-    async fn open(host: Arc<LocalHost>, cli: &Cli, cwd: &Path, frontend: Frontend) -> Result<Self> {
+    pub async fn open(
+        host: Arc<LocalHost>,
+        cli: &Cli,
+        cwd: &Path,
+        frontend: Frontend,
+    ) -> Result<Self> {
         let policy = Policy {
             background: background_after_input(cli.background_wait()),
             questions: QuestionMode::Excluded,
@@ -81,7 +89,11 @@ impl HeadlessSession {
         let subscription = host
             .subscribe(SubscribeRequest {
                 session: info.id.clone(),
-                subscriber: subscriber(frontend.attendance, true, client),
+                subscriber: Subscriber {
+                    attendance: Attendance::Interactive,
+                    asks: frontend.asks,
+                    client,
+                },
                 resume: None,
                 rebind: None,
             })
@@ -121,16 +133,6 @@ impl HeadlessSession {
         self.host.send(&self.subscription, key, command).await
     }
 
-    /// Attends asks anew on the same subscription, with no catch-up to
-    /// fold again. `answers` is whether anyone still reads the asks it is
-    /// sent.
-    pub async fn attend(&mut self, attendance: Attendance, answers: bool) -> Result<(), ApiError> {
-        let asks = asks(&attendance, answers);
-        self.send(Command::Attend { attendance, asks })
-            .await
-            .map(drop)
-    }
-
     /// The next live event, folded into [`Self::view`]. `None` once the
     /// session ended or the stream was cut off. Cancel safe.
     pub async fn next(&mut self) -> Option<Sequenced> {
@@ -166,25 +168,6 @@ fn local_host(boot: &Bootstrap, unattended_asks: Option<UnattendedAsks>) -> Arc<
         },
         ..HostParams::new(Arc::new(factory), launch.storage.clone())
     }))
-}
-
-/// `-p` and the SDK offer no `question` tool and settle login and trust
-/// before the session starts, so a permission is the one ask they take, and
-/// only while someone reads them. Advertising none otherwise leaves a wake's
-/// ask to `unattended_asks`, never parked on a client that cannot answer.
-fn subscriber(attendance: Attendance, answers: bool, client: ClientInfo) -> Subscriber {
-    Subscriber {
-        asks: asks(&attendance, answers),
-        attendance,
-        client,
-    }
-}
-
-fn asks(attendance: &Attendance, answers: bool) -> AskKinds {
-    AskKinds {
-        permission: answers && *attendance != Attendance::Unattended,
-        ..AskKinds::default()
-    }
 }
 
 /// A subscription's events, its catch-up folded silently: what it restates
@@ -399,7 +382,7 @@ mod tests {
         let frontend = Frontend {
             name: CLIENT,
             kind: ClientKind::Sdk,
-            attendance: Attendance::Unattended,
+            asks: AskKinds::default(),
             config: StartConfig::default(),
             unattended_asks: None,
         };
@@ -444,7 +427,7 @@ mod tests {
         let frontend = Frontend {
             name: CLIENT,
             kind: ClientKind::Print,
-            attendance: Attendance::Unattended,
+            asks: AskKinds::default(),
             config: StartConfig::default(),
             unattended_asks: None,
         };

@@ -13,7 +13,7 @@ use std::time::Instant;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, AskId, Attendance, CancelTarget, ClientKind, Command, ConfigChange,
+    ApiError, Ask, AskAnswer, AskId, AskKinds, CancelTarget, ClientKind, Command, ConfigChange,
     Encoder, Image, Mode, PermissionAnswer, PermissionAsk, PromptInput, QueueItemId, RejectCode,
     RunCause, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig,
     TokenUsage,
@@ -88,15 +88,6 @@ impl PermissionMode {
         match self {
             Self::Plan => Mode::Plan { path: None },
             _ => Mode::Build,
-        }
-    }
-
-    /// Bypass is this client's way to answer: it allows each call once, and
-    /// never saves a rule or turns yolo on.
-    fn attendance(self) -> Attendance {
-        match self {
-            Self::BypassPermissions => Attendance::AutoAllow,
-            _ => Attendance::Interactive,
         }
     }
 }
@@ -218,43 +209,13 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let cli = &boot.launch.cli;
     cli.warn_ignored_flags();
     let mode = PermissionMode::resolve(cli.permission_mode.as_deref(), cli.yolo);
-    let frontend = Frontend {
-        name: CLIENT,
-        kind: ClientKind::Sdk,
-        attendance: mode.attendance(),
-        config: StartConfig {
-            mode: Some(mode.mode()),
-            ..StartConfig::default()
-        },
-        unattended_asks: None,
-    };
-    let session = HeadlessSession::start(boot, frontend).await?;
-    let startup_model = session
-        .view()
-        .config
-        .as_ref()
-        .map(|config| config.model.clone())
-        .unwrap_or_default();
+    let session = HeadlessSession::start(boot, frontend(mode)).await?;
     let (lines, unwritten) = unbounded_channel();
     let writer_task = tokio::spawn(write_lines(unwritten));
-    let writer = Writer {
-        session_id: session.id().clone(),
-        lines,
-    };
-    writer.emit(init(session.view(), &boot.launch.cwd, &startup_model, mode))?;
-    let mut sdk = Sdk {
-        session,
-        writer,
-        stream: ClaudeStream::new(cli.include_partial_messages, claude_tool_name),
-        startup_model,
-        mode,
-        sent: HashMap::new(),
-        woken: None,
-        requests: HashMap::new(),
-        request_counter: 0,
-        reported: SessionTotals::default(),
-        input_open: true,
-    };
+    let mut sdk = Sdk::new(session, lines, mode, cli.include_partial_messages);
+    let view = sdk.session.view();
+    let init = init(view, &boot.launch.cwd, &sdk.startup_model, mode);
+    sdk.writer.emit(init)?;
 
     let stop = boot.stop();
     let failure = loop {
@@ -277,6 +238,24 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
     drop(sdk);
     let _ = writer_task.await;
     Ok(failure.is_none())
+}
+
+/// It answers permissions in every mode and after stdin closed, see
+/// [`Sdk::on_permission`]. The host never answers for it.
+fn frontend(mode: PermissionMode) -> Frontend {
+    Frontend {
+        name: CLIENT,
+        kind: ClientKind::Sdk,
+        asks: AskKinds {
+            permission: true,
+            ..AskKinds::default()
+        },
+        config: StartConfig {
+            mode: Some(mode.mode()),
+            ..StartConfig::default()
+        },
+        unattended_asks: None,
+    }
 }
 
 fn init(view: &SessionView, cwd: &Path, model: &str, mode: PermissionMode) -> Value {
@@ -325,6 +304,36 @@ fn config(change: ConfigChange) -> Command {
 }
 
 impl Sdk {
+    fn new(
+        session: HeadlessSession,
+        lines: UnboundedSender<String>,
+        mode: PermissionMode,
+        partial: bool,
+    ) -> Self {
+        let startup_model = session
+            .view()
+            .config
+            .as_ref()
+            .map(|config| config.model.clone())
+            .unwrap_or_default();
+        Self {
+            writer: Writer {
+                session_id: session.id().clone(),
+                lines,
+            },
+            session,
+            stream: ClaudeStream::new(partial, claude_tool_name),
+            startup_model,
+            mode,
+            sent: HashMap::new(),
+            woken: None,
+            requests: HashMap::new(),
+            request_counter: 0,
+            reported: SessionTotals::default(),
+            input_open: true,
+        }
+    }
+
     async fn on_line(&mut self, line: &str) -> Result<()> {
         if line.is_empty() {
             return Ok(());
@@ -430,7 +439,8 @@ impl Sdk {
     }
 
     /// Leaving bypass turns off a yolo the flags turned on, so the client is
-    /// asked again.
+    /// asked again. Entering it allows what the client was asked and has not
+    /// answered, since a script that switched may never answer it.
     async fn set_mode(&mut self, mode: PermissionMode) -> Result<Value, String> {
         // Plan again would start another plan file.
         if mode.mode() != self.mode.mode() {
@@ -443,13 +453,12 @@ impl Sdk {
             self.command(config(ConfigChange::Yolo { on: false }))
                 .await?;
         }
-        if mode.attendance() != self.mode.attendance() {
-            self.session
-                .attend(mode.attendance(), true)
-                .await
-                .map_err(|e| e.describe(&self.session.host_info()))?;
-        }
         self.mode = mode;
+        if mode == PermissionMode::BypassPermissions {
+            for ask in mem::take(&mut self.requests).into_values() {
+                self.send_answer(ask, PermissionAnswer::AllowOnce).await;
+            }
+        }
         Ok(json!({}))
     }
 
@@ -457,13 +466,6 @@ impl Sdk {
     /// denied, and so are later asks, unless bypass allows them.
     async fn close_input(&mut self) {
         self.input_open = false;
-        let attendance = match self.mode.attendance() {
-            Attendance::AutoAllow => Attendance::AutoAllow,
-            _ => Attendance::Unattended,
-        };
-        if let Err(e) = self.session.attend(attendance, false).await {
-            warn!(error = %e, "asks stay with a client that can no longer answer");
-        }
         for ask in mem::take(&mut self.requests).into_values() {
             self.deny_unread(ask).await;
         }
@@ -471,8 +473,6 @@ impl Sdk {
         let _ = self.session.send(Command::EndInput).await;
     }
 
-    /// An ask that reaches a closed stdin is denied here, so a wake's ask
-    /// never waits on `unattended_asks` for a client that cannot come.
     async fn on_event(&mut self, event: &Sequenced) -> Result<()> {
         match &event.event {
             SessionEvent::RunStarted {
@@ -482,11 +482,7 @@ impl Sdk {
             SessionEvent::Ask {
                 id,
                 ask: Ask::Permission(permission),
-            } if self.input_open => self.can_use_tool(id, permission)?,
-            SessionEvent::Ask {
-                id,
-                ask: Ask::Permission(_),
-            } => self.deny_unread(id.clone()).await,
+            } => self.on_permission(id, permission).await?,
             SessionEvent::AskResolved { id, .. } => self.requests.retain(|_, ask| ask != id),
             _ => {}
         }
@@ -501,6 +497,22 @@ impl Sdk {
     fn emit_outputs(&mut self) -> Result<()> {
         let outputs: Vec<Output> = self.stream.drain().collect();
         outputs.into_iter().try_for_each(|output| self.emit(output))
+    }
+
+    /// Every permission gets an answer or goes to the caller, else its run
+    /// waits forever. Bypass comes first, since the runs that background work
+    /// wakes ask after stdin closed. It allows this one call: a session rule or
+    /// yolo would still allow once the caller left bypass.
+    async fn on_permission(&mut self, ask: &AskId, permission: &PermissionAsk) -> Result<()> {
+        if self.mode == PermissionMode::BypassPermissions {
+            self.send_answer(ask.clone(), PermissionAnswer::AllowOnce)
+                .await;
+        } else if self.input_open {
+            self.can_use_tool(ask, permission)?;
+        } else {
+            self.deny_unread(ask.clone()).await;
+        }
+        Ok(())
     }
 
     fn can_use_tool(&mut self, ask: &AskId, permission: &PermissionAsk) -> Result<()> {
@@ -689,10 +701,15 @@ fn deny_with(guidance: String) -> PermissionAnswer {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::CommandInfo;
+    use clap::Parser;
+    use maki_protocol::{CommandInfo, ToolCallId, ToolStatus};
+    use maki_server::HostSettings;
+    use maki_server::testing::{Turn, guarded_call, scripted_host};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::cli::Cli;
 
     const DENY_MESSAGE: &str = "not now";
     const OUTSTANDING_REQ: &str = "req_1";
@@ -700,6 +717,28 @@ mod tests {
     const COMMAND_NAME: &str = "compact";
     const COMMAND_DESCRIPTION: &str = "Summarize the conversation";
     const COMMAND_HINT: &str = "[focus]";
+    const WAKING_ARGS: [&str; 6] = [
+        "maki",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--background-timeout",
+        "30",
+    ];
+    /// The scripted tool that moves to the background, whose result wakes a run.
+    const DETACHED_TOOL: &str = "detached";
+    const MOVED_CALL: &str = "toolu_moved";
+    const GUARDED_CALL: &str = "toolu_guarded";
+    const NEXT_GUARDED_CALL: &str = "toolu_guarded_next";
+    const PROMPT: &str = "fix the build";
+    const REPLY: &str = "fixed";
+    const NOT_OPENED: &str = "the session opens";
+    const NOT_WRITTEN: &str = "the line is written";
+    const NOT_SET: &str = "the session takes the setting";
+    const ENDED_EARLY: &str = "the stream ended before the run did";
+    const NOT_ASKED: &str = "the run ended without an ask";
+    const ASKED: &str = "bypass never asks the caller";
+    const STILL_YOLO: &str = "yolo ends with bypass";
 
     #[test_case("default", PermissionMode::Default)]
     #[test_case("acceptEdits", PermissionMode::AcceptEdits)]
@@ -811,5 +850,176 @@ mod tests {
             permission_answer(response),
             (OUTSTANDING_REQ.to_string(), expected)
         );
+    }
+
+    /// The SDK on a scripted session, without the process around it.
+    struct Rig {
+        sdk: Sdk,
+        _lines: UnboundedReceiver<String>,
+        _state: TempDir,
+        _cwd: TempDir,
+    }
+
+    impl Rig {
+        async fn open(mode: PermissionMode, script: Vec<Turn>) -> Self {
+            let cwd = TempDir::new().unwrap();
+            let (host, state) = scripted_host(script, HostSettings::default());
+            let cli = Cli::parse_from(WAKING_ARGS);
+            let session = HeadlessSession::open(host, &cli, cwd.path(), frontend(mode))
+                .await
+                .expect(NOT_OPENED);
+            let (lines, written) = unbounded_channel();
+            Self {
+                sdk: Sdk::new(session, lines, mode, false),
+                _lines: written,
+                _state: state,
+                _cwd: cwd,
+            }
+        }
+
+        async fn prompt(&mut self) {
+            self.sdk.prompt(json!(PROMPT)).await.expect(NOT_WRITTEN);
+        }
+
+        async fn switch(&mut self, mode: PermissionMode) {
+            self.sdk.set_mode(mode).await.expect(NOT_SET);
+        }
+
+        async fn hear(&mut self, event: &Sequenced) {
+            self.sdk.on_event(event).await.expect(NOT_WRITTEN);
+        }
+
+        /// The run's next ask, which the SDK has not heard of yet.
+        async fn next_ask(&mut self) -> Sequenced {
+            loop {
+                let event = self.sdk.session.next().await.expect(ENDED_EARLY);
+                if matches!(event.event, SessionEvent::Ask { .. }) {
+                    return event;
+                }
+                let ended = matches!(event.event, SessionEvent::RunEnded { .. });
+                assert!(!ended, "{NOT_ASKED}");
+                self.hear(&event).await;
+            }
+        }
+
+        async fn run_unasked(&mut self) {
+            loop {
+                let event = self.sdk.session.next().await.expect(ENDED_EARLY);
+                self.hear(&event).await;
+                assert!(self.sdk.requests.is_empty(), "{ASKED}");
+                if matches!(event.event, SessionEvent::RunEnded { .. }) {
+                    return;
+                }
+            }
+        }
+
+        /// Closes stdin and reads on until the session ended.
+        async fn finish(&mut self) {
+            self.sdk.close_input().await;
+            while let Some(event) = self.sdk.session.next().await {
+                self.hear(&event).await;
+            }
+        }
+
+        fn status(&self, call: &str) -> &ToolStatus {
+            let calls = &self.sdk.session.view().root.calls;
+            &calls[&ToolCallId(call.into())].call.status
+        }
+    }
+
+    fn guarded_run(call: &'static str) -> [Turn; 2] {
+        [guarded_call(call), Turn::Text(REPLY)]
+    }
+
+    #[test_case(PermissionMode::BypassPermissions, None, ToolStatus::Done ; "bypass")]
+    #[test_case(PermissionMode::Default, Some(PermissionMode::BypassPermissions), ToolStatus::Done ; "bypass_entered_later")]
+    #[test_case(PermissionMode::BypassPermissions, Some(PermissionMode::Default), ToolStatus::Error ; "bypass_left_before")]
+    #[test_case(PermissionMode::Default, None, ToolStatus::Error ; "default_mode")]
+    #[test_case(PermissionMode::AcceptEdits, None, ToolStatus::Error ; "accept_edits")]
+    #[test_case(PermissionMode::Plan, None, ToolStatus::Error ; "plan")]
+    #[tokio::test(start_paused = true)]
+    async fn only_bypass_allows_the_ask_of_a_woken_run(
+        start: PermissionMode,
+        switch: Option<PermissionMode>,
+        expected: ToolStatus,
+    ) {
+        let mut script = vec![
+            Turn::tool(MOVED_CALL, DETACHED_TOOL, json!({})),
+            Turn::Text(REPLY),
+        ];
+        script.extend(guarded_run(GUARDED_CALL));
+        let mut rig = Rig::open(start, script).await;
+        rig.prompt().await;
+        if let Some(mode) = switch {
+            rig.switch(mode).await;
+        }
+
+        rig.finish().await;
+
+        assert_eq!(rig.status(GUARDED_CALL), &expected);
+    }
+
+    #[test_case(Some(PermissionMode::BypassPermissions), ToolStatus::Done ; "bypass_allows_it")]
+    #[test_case(Some(PermissionMode::AcceptEdits), ToolStatus::Error ; "another_mode_does_not")]
+    #[test_case(None, ToolStatus::Error ; "a_closed_stdin_denies_it")]
+    #[tokio::test(start_paused = true)]
+    async fn what_waits_on_the_caller_follows_a_switch(
+        switch: Option<PermissionMode>,
+        expected: ToolStatus,
+    ) {
+        let mut rig = Rig::open(PermissionMode::Default, guarded_run(GUARDED_CALL).into()).await;
+        rig.prompt().await;
+        let ask = rig.next_ask().await;
+        rig.hear(&ask).await;
+        if let Some(mode) = switch {
+            rig.switch(mode).await;
+        }
+
+        rig.finish().await;
+
+        assert_eq!(rig.status(GUARDED_CALL), &expected);
+    }
+
+    /// The same call asks again, so bypass left no rule and no yolo behind.
+    #[test_case(false ; "of_the_mode")]
+    #[test_case(true ; "of_the_yolo_flag")]
+    #[tokio::test(start_paused = true)]
+    async fn leaving_bypass_asks_again(yolo: bool) {
+        let mut script = Vec::from(guarded_run(GUARDED_CALL));
+        script.extend(guarded_run(NEXT_GUARDED_CALL));
+        let mut rig = Rig::open(PermissionMode::BypassPermissions, script).await;
+        if yolo {
+            let on = config(ConfigChange::Yolo { on: true });
+            rig.sdk.command(on).await.expect(NOT_SET);
+        }
+        rig.prompt().await;
+        rig.run_unasked().await;
+        assert_eq!(rig.status(GUARDED_CALL), &ToolStatus::Done);
+
+        rig.switch(PermissionMode::Default).await;
+        rig.prompt().await;
+        let ask = rig.next_ask().await;
+        rig.hear(&ask).await;
+
+        assert_eq!(rig.sdk.requests.len(), 1);
+        let config = rig.sdk.session.view().config.as_ref();
+        assert!(config.is_some_and(|config| !config.yolo), "{STILL_YOLO}");
+        rig.finish().await;
+        assert_eq!(rig.status(NEXT_GUARDED_CALL), &ToolStatus::Error);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_unread_as_bypass_ends_goes_to_the_caller() {
+        let script = guarded_run(GUARDED_CALL).into();
+        let mut rig = Rig::open(PermissionMode::BypassPermissions, script).await;
+        rig.prompt().await;
+        let ask = rig.next_ask().await;
+
+        rig.switch(PermissionMode::Default).await;
+        rig.hear(&ask).await;
+
+        assert_eq!(rig.sdk.requests.len(), 1);
+        rig.finish().await;
+        assert_eq!(rig.status(GUARDED_CALL), &ToolStatus::Error);
     }
 }
