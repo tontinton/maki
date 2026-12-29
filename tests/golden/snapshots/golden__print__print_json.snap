@@ -65,7 +65,7 @@ exit code: Some(0)
       "view_image",
       "list"
     ],
-    "schemas": "[digest ee0a6ad382954c9c]"
+    "schemas": "[digest a7082b45605e09ce]"
   },
   "model": "claude-sonnet-4-5",
   "stream": true

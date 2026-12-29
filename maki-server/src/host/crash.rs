@@ -973,7 +973,7 @@ impl World {
             by,
             key: CommandKey(mint()),
             command,
-            model,
+            model: model.map(Box::new),
             path,
             local: None,
             reply,

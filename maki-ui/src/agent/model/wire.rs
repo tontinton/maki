@@ -11,7 +11,7 @@
 //! - No prompt, word of a reply or call shows twice.
 //! - A run the user cut shows nothing more, unless the chat is drawn anew.
 //! - The tab never reads as idle between the end of a task and the run of its result, unless
-//!   the user is at a form.
+//!   the user is at a form. A task that goes with its host has no such run.
 //!
 //! What must hold once the link is back and all is settled:
 //! - The host has nothing queued or open, and the tab folded what a client that just came
@@ -45,20 +45,20 @@ use std::time::Duration;
 use crossterm::event::KeyCode;
 use maki_acp::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY};
 use maki_acp::{Dialer, RemoteHost};
-use maki_agent::CompactTrigger;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
+use maki_agent::{CompactTrigger, SessionMailbox};
 use maki_config::UiConfig;
 use maki_protocol::{
     CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason, ListFilter, Mode,
     OpenSession, Policy, PromptInput, QuestionMode, QueueItemId, RunCause, RunId, RunOutcome,
     RunRecord, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
 };
-use maki_providers::{AgentError, Role};
+use maki_providers::{AgentError, Role, TaskEnd};
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
 use maki_server::testing::sessions::{
     Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, queue_fault, restart, state_dir,
-    trace, traced, work_as_plugins_do, work_ignores_stops,
+    stop_work, trace, traced, work_as_plugins_do, work_ignores_stops,
 };
 use maki_server::testing::{ScriptedStack, Watch};
 use maki_server::{HostParams, LocalHost};
@@ -153,6 +153,8 @@ const DRAINED_IN_A_RUN: &str = "the tab heard the queue drained in a run";
 const IDLE_AHEAD_OF_A_WAKE: &str = "the tab read as idle ahead of the run of a result";
 const NEVER_WOKEN: &str = "the result starts no run";
 const WOKEN_UNDER_A_HOLD: &str = "a held wake ran";
+const WOKEN_BY_A_LOST_RESULT: &str = "a result that went with its host started a run";
+const HOST_OUTLIVED: &str = "the work of a host that is gone goes on";
 /// More turns than a call takes from its receipt to the end of its run.
 const RACES: u8 = 40;
 
@@ -690,7 +692,22 @@ impl Wire {
             }
         }
         let closed = self.host.close(self.session.clone()).await;
-        closed.map(drop).map_err(|error| error.to_string())
+        closed.map(drop).map_err(|error| error.to_string())?;
+        self.end_process().await
+    }
+
+    /// The work in the background goes with its process, and so does the mailbox it reports
+    /// to. The next host is in the same one here, and would take that over.
+    async fn end_process(&self) -> Checked {
+        stop_work();
+        let id = self.session.0.parse().expect(NOT_OPENED);
+        for _ in 0..MAX_ROUNDS {
+            if SessionMailbox::open(id).is_err() {
+                return Ok(());
+            }
+            sleep(A_TICK).await;
+        }
+        Err(HOST_OUTLIVED.into())
     }
 
     /// A cut takes a prompt whose message then says no more that it ran.
@@ -1577,13 +1594,38 @@ fn a_task_that_races_leaves_no_idle_gap(ahead: &[Step]) {
     }
 }
 
+/// The model hears of it with the next prompt. No run follows, so the tab may rest.
+#[test_case(Restart ; "that_the_tab_has_open_it_again")]
+#[test_case(PhoneReopens ; "that_the_phone_has_open_it_again")]
+fn a_result_is_lost_with_its_host(goes: Step) {
+    let ran = [Type, Rest, Call(Moved), Rest, Finish, Rest];
+    let steps = [&ran[..], &[goes, Rest, EndWork(0), Rest]].concat();
+    for latency in [NO_LATENCY, REMOTE_LATENCY] {
+        wired(latency, &steps, async |mut wire| {
+            wire.settle().await?;
+            let root = wire.phone.fold().await.root;
+            let is_woken = root.runs.iter().any(|run| run.cause == RunCause::Wake);
+            ensure(!is_woken, || WOKEN_BY_A_LOST_RESULT.into())?;
+            let told = root.transcript.iter();
+            let ends = told.filter_map(|told| Some(told.message.settles()?.end));
+            let ends: Vec<_> = ends.collect();
+            ensure(ends == [TaskEnd::Lost], || {
+                format!("the model was told {ends:?}")
+            })
+        });
+    }
+}
+
+/// The tab says so on the pass behind the form, and the host has to hear it before the
+/// result comes.
 #[test]
 fn a_form_holds_the_wake() {
     let ran = [Type, Rest, Call(Moved), Rest, Finish, Rest];
-    let steps = [&ran[..], &[Form, Rest, EndWork(0), Rest]].concat();
+    let steps = [&ran[..], &[Form, Pass, Rest, EndWork(0), Rest]].concat();
     wired(REMOTE_LATENCY, &steps, async |mut wire| {
         ensure(wire.runs().await == 1, || WOKEN_UNDER_A_HOLD.into())?;
         wire.take(Form).await?;
+        wire.take(Pass).await?;
         wire.take(Rest).await?;
         ensure(wire.runs().await == 2, || NEVER_WOKEN.into())?;
         wire.settle().await

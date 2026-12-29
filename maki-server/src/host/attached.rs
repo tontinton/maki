@@ -31,7 +31,7 @@ use maki_providers::{ContextGauge, ProviderUsage, Timeouts};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, StoredThinking};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -499,7 +499,7 @@ async fn authenticate_mcp(mcp: McpHandle) {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use std::{fs, iter, mem};
+    use std::{fs, iter, mem, slice};
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::permissions::PermissionCheck;
@@ -940,7 +940,6 @@ mod tests {
     #[tokio::test]
     async fn a_run_is_not_offered_the_prompt_it_has() {
         let mut rig = rig(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
-        rig.relay();
         let prompts = vec![prompt(FIRST, 1), prompt(SECOND, 1)];
         drop(rig.attached.session.post_all(prompts));
         let mut view = SessionView::default();
@@ -981,7 +980,7 @@ mod tests {
     async fn a_prompt_of_an_agent_that_panics_stays_queued(connects_left: usize) {
         let rig = rig(Vec::new());
         let Taken { session, claim, .. } = rig.attached.saved.take().unwrap();
-        let (request, ends) = request(claim, session, Vec::new(), &rig.permissions);
+        let (request, _teardown) = request(claim, session, Vec::new(), &rig.permissions);
         let request = AttachRequest {
             connector: Some(Arc::new(Dies {
                 model: ScriptedProvider::new(Vec::new()),
@@ -992,11 +991,9 @@ mod tests {
         let Attached {
             session,
             saved,
-            feed,
             mut events,
             ..
         } = rig.host.attach(request);
-        tokio::spawn(pass_on(ends.spoken, feed, None));
         // A run connects the model it finds changed.
         let change = ConfigChange::Model {
             model: OTHER_MODEL.into(),
@@ -1013,7 +1010,6 @@ mod tests {
         assert_eq!(started, 1);
         let queued = saved.take().unwrap().session.meta.queued_messages.clone();
         assert_eq!(queued, [FIRST], "{LOST_WITH_IT}");
-        drop(ends.teardown);
     }
 
     /// Two writers would not know of each other's saves, and one would bring back
@@ -1132,7 +1128,7 @@ mod tests {
         let [first, second] = [FIRST, SECOND].map(|key| RunCause::Prompt {
             items: vec![QueueItemId(key.into())],
         });
-        assert_eq!(ran(&view), [first.clone()], "{TOOK_UNHEARD}");
+        assert_eq!(ran(&view), slice::from_ref(&first), "{TOOK_UNHEARD}");
 
         assert!(host.send(unheard.try_recv().unwrap()).is_ok());
         rig.run_heard(&probe, &mut view).await;

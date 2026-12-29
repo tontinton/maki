@@ -14490,13 +14490,13 @@ fn moved_badge_outcome(app: &App) -> Option<Option<BackgroundOutcome>> {
 fn assert_shows_what_it_writes(app: &mut App, tab: usize, id: &str, buf: &SharedBuf) {
     buf.append(SnapshotLine::plain(TOOL_OUTPUT_LINE.into()));
     let _ = app.tick();
-    let drawn = app.chats[tab]
-        .tool_message(id)
-        .and_then(|row| row.render_snapshot);
-    assert_eq!(
-        drawn.map(|body| body.text()).as_deref(),
-        Some(TOOL_OUTPUT_LINE)
-    );
+    let body = drawn_body(app, tab, id);
+    assert_eq!(body.as_deref(), Some(TOOL_OUTPUT_LINE));
+}
+
+fn drawn_body(app: &App, tab: usize, id: &str) -> Option<String> {
+    let row = app.chats[tab].tool_message(id)?;
+    row.render_snapshot.map(|body| body.text())
 }
 
 /// A move racing Esc lands after the run it left was cancelled. The task
@@ -14576,10 +14576,12 @@ fn a_result_landing_between_esc_and_its_receipt_still_ends_the_task(
 }
 
 const SUB_MOVED_ID: &str = "toolu_sub_moved";
+const SUB_MOVED_RESULT: &str = "what the model reads of it";
 
 /// A call moved out of a subagent gets a task of its own beside the
 /// subagent's tab, which stays on its turn and carries the badge. The call's
-/// final result ends the task and the badge.
+/// final result ends the task and the badge, and the tab goes on to draw the
+/// body the call wrote, as the row of any call does.
 #[test]
 fn a_call_moved_out_of_a_subagent_gets_its_own_task() {
     let mut app = app_with_subagent_call(TASK_ID);
@@ -14611,12 +14613,14 @@ fn a_call_moved_out_of_a_subagent_gets_its_own_task() {
     };
     assert_eq!(badge_outcome(&app), Some(None));
 
-    let ended = moved_call_ended(SUB_MOVED_ID, TaskEnd::Finished, Some(TOOL_OUTPUT_LINE));
+    let ended = moved_call_ended(SUB_MOVED_ID, TaskEnd::Finished, Some(SUB_MOVED_RESULT));
     app.update(subagent_msg(ended, TASK_ID, Some(RESEARCH_NAME)));
 
     assert_eq!(app.chats[tab].task_status(), TaskStatus::Done);
+    let body = drawn_body(&app, tab, SUB_MOVED_ID);
+    assert_eq!(body.as_deref(), Some(TOOL_OUTPUT_LINE));
     let shown = app.chats[tab].tool_message(SUB_MOVED_ID).unwrap();
-    assert!(shown.text.contains(TOOL_OUTPUT_LINE), "{}", shown.text);
+    assert_eq!(shown.tool_output.unwrap().as_text(), SUB_MOVED_RESULT);
     assert_eq!(badge_outcome(&app), Some(Some(BackgroundOutcome::Done)));
     assert_eq!(app.chats[subagent].task_status(), TaskStatus::Working);
 }

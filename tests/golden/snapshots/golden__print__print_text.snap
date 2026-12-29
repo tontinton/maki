@@ -64,13 +64,13 @@ session: [SESSION_ID]
             "type": "string",
             "description": "URL to fetch (http:// or https://)"
           },
-          "timeout": {
-            "type": "integer",
-            "description": "Timeout in seconds (default 30, max 120)"
-          },
           "format": {
             "type": "string",
             "description": "Output format: markdown (default), text, or html"
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "Timeout in seconds (default 30, max 120)"
           }
         },
         "additionalProperties": false,
@@ -85,13 +85,13 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "num_results": {
-            "type": "integer",
-            "description": "Number of results to return (default 8)"
-          },
           "query": {
             "type": "string",
             "description": "Search query"
+          },
+          "num_results": {
+            "type": "integer",
+            "description": "Number of results to return (default 8)"
           }
         },
         "additionalProperties": false,
@@ -106,14 +106,6 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "workdir": {
-            "type": "string",
-            "description": "Working directory (default: cwd)"
-          },
-          "timeout": {
-            "type": "integer",
-            "description": "Timeout in seconds (default 120)"
-          },
           "command": {
             "type": "string",
             "description": "The bash command to execute"
@@ -121,6 +113,14 @@ session: [SESSION_ID]
           "description": {
             "type": "string",
             "description": "What the command does in 3-5 words, not the command itself"
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "Timeout in seconds (default 120)"
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Working directory (default: cwd)"
           }
         },
         "additionalProperties": false,
@@ -183,37 +183,37 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "include": {
+          "pattern": {
             "type": "string",
-            "description": "File glob filter (e.g. *.c, or !**/tests/** to leave files out)"
+            "description": "Regex pattern"
           },
           "path": {
             "type": "string",
             "description": "Directory to search in (default: cwd)"
           },
-          "pattern": {
+          "include": {
             "type": "string",
-            "description": "Regex pattern"
+            "description": "File glob filter (e.g. *.c, or !**/tests/** to leave files out)"
           },
           "exclude": {
             "type": "string",
             "description": "Regex; skip matching lines that also match it (e.g. ^\\s*//)"
           },
+          "context_before": {
+            "type": "integer",
+            "description": "Context lines before match"
+          },
           "context_after": {
             "type": "integer",
             "description": "Context lines after match"
           },
+          "limit": {
+            "type": "integer",
+            "description": "Max match groups to return, or files with `count`"
+          },
           "count": {
             "type": "boolean",
             "description": "Return how many lines match in each file instead of the lines"
-          },
-          "limit": {
-            "type": "integer",
-            "description": "Max match groups to return"
-          },
-          "context_before": {
-            "type": "integer",
-            "description": "Context lines before match"
           }
         },
         "additionalProperties": false,
@@ -271,6 +271,10 @@ session: [SESSION_ID]
             "items": {
               "type": "object",
               "properties": {
+                "content": {
+                  "type": "string",
+                  "description": "Task description"
+                },
                 "status": {
                   "type": "string",
                   "enum": [
@@ -287,16 +291,12 @@ session: [SESSION_ID]
                     "medium",
                     "low"
                   ]
-                },
-                "content": {
-                  "type": "string",
-                  "description": "Task description"
                 }
               },
               "additionalProperties": false,
               "required": [
-                "status",
-                "content"
+                "content",
+                "status"
               ]
             },
             "description": "The updated todo list"
@@ -314,13 +314,13 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "offset": {
-            "type": "integer",
-            "description": "Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end."
-          },
           "path": {
             "type": "string",
             "description": "Absolute path to the file"
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end."
           },
           "limit": {
             "type": "integer",
@@ -329,8 +329,8 @@ session: [SESSION_ID]
         },
         "additionalProperties": false,
         "required": [
-          "offset",
           "path",
+          "offset",
           "limit"
         ]
       }
@@ -341,10 +341,6 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "append": {
-            "type": "boolean",
-            "description": "Add content to the end of the file instead of replacing it"
-          },
           "path": {
             "type": "string",
             "description": "Absolute path to the file"
@@ -352,6 +348,10 @@ session: [SESSION_ID]
           "content": {
             "type": "string",
             "description": "The complete file content to write"
+          },
+          "append": {
+            "type": "boolean",
+            "description": "Add content to the end of the file instead of replacing it"
           }
         },
         "additionalProperties": false,
@@ -367,10 +367,6 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "replace_all": {
-            "type": "boolean",
-            "description": "Replace all occurrences (default false)"
-          },
           "path": {
             "type": "string",
             "description": "Absolute path to the file"
@@ -382,6 +378,10 @@ session: [SESSION_ID]
           "new_string": {
             "type": "string",
             "description": "Replacement string"
+          },
+          "replace_all": {
+            "type": "boolean",
+            "description": "Replace all occurrences (default false)"
           }
         },
         "additionalProperties": false,
@@ -398,6 +398,10 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
+          "path": {
+            "type": "string",
+            "description": "Absolute path to the file"
+          },
           "edits": {
             "type": "array",
             "items": {
@@ -407,13 +411,13 @@ session: [SESSION_ID]
                   "type": "string",
                   "description": "Exact string to find"
                 },
-                "replace_all": {
-                  "type": "boolean",
-                  "description": "Replace all occurrences (default false)"
-                },
                 "new_string": {
                   "type": "string",
                   "description": "Replacement string"
+                },
+                "replace_all": {
+                  "type": "boolean",
+                  "description": "Replace all occurrences (default false)"
                 }
               },
               "additionalProperties": false,
@@ -423,16 +427,12 @@ session: [SESSION_ID]
               ]
             },
             "description": "Array of edit operations to apply sequentially"
-          },
-          "path": {
-            "type": "string",
-            "description": "Absolute path to the file"
           }
         },
         "additionalProperties": false,
         "required": [
-          "edits",
-          "path"
+          "path",
+          "edits"
         ]
       }
     },
@@ -446,30 +446,30 @@ session: [SESSION_ID]
             "type": "string",
             "description": "Absolute path to the file"
           },
-          "end": {
-            "type": "integer",
-            "description": "Last line, inclusive"
-          },
           "start": {
             "type": "integer",
             "description": "First line (1-indexed)"
           },
-          "new_string": {
-            "type": "string",
-            "description": "Replacement text"
+          "end": {
+            "type": "integer",
+            "description": "Last line, inclusive"
           },
           "expect": {
             "type": "string",
             "description": "Current text of line `start`, indentation optional"
+          },
+          "new_string": {
+            "type": "string",
+            "description": "Replacement text"
           }
         },
         "additionalProperties": false,
         "required": [
           "path",
-          "end",
           "start",
-          "new_string",
-          "expect"
+          "end",
+          "expect",
+          "new_string"
         ]
       }
     },
@@ -479,17 +479,6 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "path": {
-            "type": "string",
-            "description": "Relative path, e.g. 'architecture.md'."
-          },
-          "tags": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem)."
-          },
           "command": {
             "type": "string",
             "enum": [
@@ -501,13 +490,24 @@ session: [SESSION_ID]
             ],
             "description": "- `list`: tag-grouped index, no bodies; optional `tags`.\n- `read`: one body by `path`, or collated bodies by `tags`.\n- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.\n- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write` using `force = true`.\n- `delete`: `path`."
           },
-          "force": {
-            "type": "boolean",
-            "description": "Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites."
+          "path": {
+            "type": "string",
+            "description": "Relative path, e.g. 'architecture.md'."
           },
           "content": {
             "type": "string",
             "description": "Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem)."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Replace an existing memory, discarding what it holds. Updates go through append or edit; force is for deliberate rewrites."
           }
         },
         "additionalProperties": false,
@@ -522,21 +522,24 @@ session: [SESSION_ID]
       "input_schema": {
         "type": "object",
         "properties": {
-          "subagent_type": {
+          "description": {
             "type": "string",
-            "description": "Subagent type: \"research\" (read-only, default) or \"general\" (can modify files)"
+            "description": "Short description (3-5 words). Ignored on resume."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Detailed task prompt for the agent, or new instructions on resume."
           },
           "resume": {
             "type": "string",
             "description": "Failed, interrupted or lost task id. Reuses the original input and tool results."
           },
-          "description": {
+          "subagent_type": {
             "type": "string",
-            "description": "Short description (3-5 words). Ignored on resume."
+            "description": "Subagent type: \"research\" (read-only, default) or \"general\" (can modify files)"
           },
-          "model_tier": {
-            "type": "string",
-            "description": "Model tier (optional, omit to use current model, capped at current tier):\n- \"strong\" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- \"medium\" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- \"weak\" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits."
+          "thinking": {
+            "description": "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent."
           },
           "output_schema": {
             "type": "object",
@@ -544,12 +547,9 @@ session: [SESSION_ID]
             "description": "JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string.",
             "properties": {}
           },
-          "prompt": {
+          "model_tier": {
             "type": "string",
-            "description": "Detailed task prompt for the agent, or new instructions on resume."
-          },
-          "thinking": {
-            "description": "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent."
+            "description": "Model tier (optional, omit to use current model, capped at current tier):\n- \"strong\" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- \"medium\" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- \"weak\" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits."
           }
         },
         "additionalProperties": false,
@@ -568,17 +568,17 @@ session: [SESSION_ID]
     },
     {
       "name": "code_execution",
-      "description": "Execute Python in a sandbox where every tool is an async function.\n\nUse for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!\n\n- All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.\n- Tool results are complete. Only what you print/return is capped.\n- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.\n- Available libs: re, asyncio, sys, os, json, pathlib. No other imports, no network access. `open()` works on text files, and `os`/`pathlib` can stat, list, walk, glob and mkdir.\n- Fresh sandbox each run: no state persists between executions.\n- 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.\n- Skip it when a single tool call needs no transformation.\n- NOT a thinking scratchpad. Reason in your response text.\n\n\nAvailable tools (async Python functions, keyword args only):\n- index(path: str) -> str\n- webfetch(url: str, format: str = None, timeout: int = None) -> str\n- websearch(query: str, num_results: int = None) -> str\n- bash(command: str, background: bool = None, description: str = None, timeout: int = None, workdir: str = None) -> str\n- grep(pattern: str, context_after: int = None, context_before: int = None, count: bool = None, exclude: str = None, include: str = None, limit: int = None, path: str = None) -> str\n- glob(pattern: str, path: str = None) -> str\n- skill(name: str) -> str\n- read(limit: int, offset: int, path: str) -> str\n- write(content: str, path: str, append: bool = None) -> str\n- edit(new_string: str, old_string: str, path: str, replace_all: bool = None) -> str\n- multiedit(edits: list, path: str) -> str\n- edit_lines(end: int, expect: str, new_string: str, path: str, start: int) -> str\n- memory(command: str, content: str = None, force: bool = None, path: str = None, tags: list = None) -> str\n- list(path: str) -> str\n\nNot callable: task\n",
+      "description": "Execute Python in a sandbox where every tool is an async function.\n\nUse for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!\n\n- All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.\n- Tool results are complete. Only what you print/return is capped.\n- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.\n- Available libs: re, asyncio, sys, os, json, pathlib, base64, collections, csv, dataclasses, datetime, decimal, functools, hashlib, itertools, math, random, statistics, time, tomllib. No other imports, no network access. `open()` works on text files, without `errors=`, and `os`/`pathlib` can stat, list, walk, glob and mkdir.\n- Fresh sandbox each run: no state persists between executions.\n- 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.\n- Skip it when a single tool call needs no transformation.\n- NOT a thinking scratchpad. Reason in your response text.\n\n\nAvailable tools (async Python functions, keyword args only):\n- index(path: str) -> str\n- webfetch(url: str, format: str = None, timeout: int = None) -> str\n- websearch(query: str, num_results: int = None) -> str\n- bash(command: str, background: bool = None, description: str = None, timeout: int = None, workdir: str = None) -> str\n- grep(pattern: str, context_after: int = None, context_before: int = None, count: bool = None, exclude: str = None, include: str = None, limit: int = None, path: str = None) -> str\n- glob(pattern: str, path: str = None) -> str\n- skill(name: str) -> str\n- read(limit: int, offset: int, path: str) -> str\n- write(content: str, path: str, append: bool = None) -> str\n- edit(new_string: str, old_string: str, path: str, replace_all: bool = None) -> str\n- multiedit(edits: list, path: str) -> str\n- edit_lines(end: int, expect: str, new_string: str, path: str, start: int) -> str\n- memory(command: str, content: str = None, force: bool = None, path: str = None, tags: list = None) -> str\n- list(path: str) -> str\n\nNot callable: task\n",
       "input_schema": {
         "type": "object",
         "properties": {
-          "timeout": {
-            "type": "integer",
-            "description": "Script execution timeout in seconds (default 30)"
-          },
           "code": {
             "type": "string",
             "description": "Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`."
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "Script execution timeout in seconds (default 30)"
           }
         },
         "additionalProperties": false,

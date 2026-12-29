@@ -21,8 +21,8 @@ use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
     PermissionRule as ToldRule, PlanFile, PromptInput, QueueItemId, ResumePoint, RuleEffect,
-    RuleLayer, RunCause, RunId, RunRecord, Seq, Sequenced, SessionEvent, SessionId, SessionView,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    RuleLayer, RunCause, RunId, RunRecord, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
+    SessionView, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::persist::rules_to_stored;

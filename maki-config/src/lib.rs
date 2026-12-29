@@ -5011,7 +5011,7 @@ mod tests {
         }
     }
 
-    #[test_case("a = 1\nbash = { deny = [\"rm *\"] }", "bash" ; "a_tool")]
+    #[test_case("default = \"prompt\"\nbash = { deny = [\"rm *\"] }", "bash" ; "a_tool")]
     #[test_case("mcp = { github = { deny = [\"push\"] } }", "github.search" ; "a_server")]
     #[test_case("mcp = { github = { deny = [\"push\"] } }", "gitlab.search" ; "a_new_server")]
     fn an_answer_joins_an_inline_table(content: &str, tool: &str) {

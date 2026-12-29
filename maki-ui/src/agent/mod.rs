@@ -426,6 +426,7 @@ mod tests {
     use std::fs;
     use std::panic::panic_any;
     use std::path::{Path, PathBuf};
+    use std::slice::from_ref;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -455,8 +456,8 @@ mod tests {
     use maki_protocol::{
         Ask, CancelTarget, Command, Cursor, CursorSide, Image, ListFilter, MessageId,
         Mode as SessionMode, PermissionRule as ToldRule, PermissionRules, PromptInput, QueuedWork,
-        RuleEffect, RuleLayer, RunCause, SessionEvent, SessionId, SessionView, SubscribeRequest,
-        SubscriptionId, ToolCallId,
+        RuleEffect, RuleLayer, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
+        SubscribeRequest, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::isolated_home;
@@ -2352,7 +2353,8 @@ maki.api.register_tool({
     }
 
     /// The user allows a tool for the session, types `/new` and denies it there. What
-    /// the old session still does goes by its own answer, and so do both files.
+    /// the old session still does goes by its own answer, and so do both files. Nobody
+    /// trusts the folder, so the deny stays with its session and is saved nowhere else.
     #[test]
     fn each_session_of_a_tab_has_rules_of_its_own() {
         let guarded = || {
@@ -2367,6 +2369,13 @@ maki.api.register_tool({
         ];
         let mut world = World::start(GUARDED_TOOL, GUARDED_SOURCE, steps);
         let mut app = tab_of(&world);
+        let folder = TempDir::new().unwrap();
+        app.permissions = Arc::new(PermissionManager::new(
+            PermissionsConfig::default(),
+            folder.path().to_path_buf(),
+            ProjectConfig::discover(folder.path()),
+            Arc::default(),
+        ));
         let allows = load_blank(&mut app, &mut world.handles);
         run_guarded(&mut app, &mut world, ['s', 'y']);
         let left = Arc::clone(&app.permissions);
@@ -2454,7 +2463,7 @@ maki.api.register_tool({
         let (mut app, mut handles) = tab_under(&deps);
         let (mut beside, mut its_handles) = tab_under(&deps);
         let saved = told_rule(RuleLayer::Global);
-        assert_eq!(list_rules(&mut beside, &mut its_handles), [saved.clone()]);
+        assert_eq!(list_rules(&mut beside, &mut its_handles), from_ref(&saved));
         submit(&mut app, FIRST_PROMPT, Vec::new());
         assert_eq!(list_rules(&mut app, &mut handles), [saved]);
 
@@ -2491,7 +2500,7 @@ maki.api.register_tool({
             effect: Effect::Allow,
         });
         let own = told_rule(RuleLayer::Session);
-        assert_eq!(list_rules(&mut app, &mut handles), [own.clone()]);
+        assert_eq!(list_rules(&mut app, &mut handles), from_ref(&own));
         // The host stores what a step changed before it takes the next one.
         let stored = |app: &App, handles: &TabSession| {
             let _ = Phone::attach(handles);

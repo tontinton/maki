@@ -1508,6 +1508,7 @@ impl Driver {
                 let acked = if self.log.client(&by).is_none() {
                     Err(not_subscribed(&by))
                 } else {
+                    let model = model.map(|model| *model);
                     let found = Resolved { model, path };
                     self.command(by, key, command, found, local)
                 };

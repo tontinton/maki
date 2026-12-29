@@ -546,9 +546,9 @@ mod tests {
 
         // It is the user's by now, for this session as for another one that opens.
         let allow = rule(RuleLayer::Global, TARGET, RuleEffect::Allow);
-        assert_eq!(rig.rules(&mut first).await.rules, [allow.clone()]);
+        assert_eq!(rig.rules(&mut first).await.rules, from_ref(&allow));
         let mut second = rig.open().await;
-        assert_eq!(rig.rules(&mut second).await.rules, [allow.clone()]);
+        assert_eq!(rig.rules(&mut second).await.rules, from_ref(&allow));
         rig.send(&second, remove(&allow)).await.unwrap();
 
         let asked = rig.calls(&mut first, PermissionAnswer::Deny).await;
@@ -704,13 +704,14 @@ mod tests {
     #[tokio::test]
     async fn the_second_removal_finds_nothing(layer: RuleLayer) {
         let rig = Rig::new(true);
+        let is_saved = layer == RuleLayer::Global;
+        if is_saved {
+            rig.write(&layer, &saved("allow"));
+        }
         let mut watch = rig.open().await;
-        match layer {
-            RuleLayer::Session => {
-                let session = PermissionAnswer::AllowSession;
-                assert_eq!(rig.calls(&mut watch, session).await, None);
-            }
-            _ => drop(rig.write(&layer, &saved("allow"))),
+        if !is_saved {
+            let session = PermissionAnswer::AllowSession;
+            assert_eq!(rig.calls(&mut watch, session).await, None);
         }
         let allow = remove(&rule(layer, TARGET, RuleEffect::Allow));
 

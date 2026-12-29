@@ -325,7 +325,7 @@ impl LocalSession {
                 by,
                 key,
                 command,
-                model,
+                model: model.map(Box::new),
                 path,
                 local: local.map(Box::new),
                 reply,
@@ -607,7 +607,7 @@ enum Request {
         key: CommandKey,
         command: Command,
         /// What a `ConfigChange::Model` names, resolved by the host.
-        model: Option<Model>,
+        model: Option<Box<Model>>,
         /// The path `command` names, looked up by the host. The driver goes by
         /// this one and never by the client's spelling.
         path: Option<Found>,
@@ -1264,7 +1264,7 @@ impl SessionApi for LocalHost {
             by: sub.clone(),
             key,
             command: cmd,
-            model,
+            model: model.map(Box::new),
             path,
             local: None,
             reply,

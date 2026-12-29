@@ -666,9 +666,10 @@ mod tests {
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
-        Mode, ModelInfo, OpenSession, Origin, PermissionAsk, PlanFile, ProjectAnswers, Question,
-        QuestionOption, RejectCode, SessionConfig, ShellEnd, ShellId, ShellUpdate, SpanStyle,
-        StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
+        Mode, ModelInfo, OpenSession, Origin, PermissionAsk, PermissionRule, PermissionRules,
+        PlanFile, ProjectAnswers, Question, QuestionOption, RejectCode, RuleEffect, RuleLayer,
+        SessionConfig, ShellEnd, ShellId, ShellUpdate, SpanStyle, StartConfig, StyledLine,
+        StyledSpan, ToolCall, ToolCallId, ToolStatus,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;

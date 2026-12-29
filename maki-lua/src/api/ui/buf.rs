@@ -493,7 +493,7 @@ fn parse_layout(line: &Table) -> LuaResult<Option<LineLayout>> {
             dropped: layout.opt("dropped")?.unwrap_or(0),
         },
         LAYOUT_ROW => LineLayout::Row {
-            tail: layout.get("tail")?,
+            tail: layout.get::<usize>("tail")?,
             flush: layout.opt_bool("flush").unwrap_or(false),
         },
         _ => return Err(mlua::Error::runtime(LAYOUT_TYPE_ERR)),
