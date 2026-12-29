@@ -1,13 +1,12 @@
 //! A host across a network, for tests that run [`RemoteHost`] against it:
-//! `maki acp` serving a [`SessionApi`] over pipes that delay every byte by
-//! a one-way latency. On tokio's paused clock the delay costs no wall
+//! a [`SessionApi`] served as a host's socket serves it, over pipes that delay
+//! every byte by a one-way latency. On tokio's paused clock the delay costs no wall
 //! time, and a budget measured on that clock is exact. The crate's own
 //! tests also get a raw JSON-RPC peer here.
 //!
 //! [`RemoteHost`]: crate::RemoteHost
 
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,11 +20,12 @@ use tokio::io::{
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::connection::lock;
+use crate::native;
 use crate::remote_host::{DialedReader, DialedWriter, Dialer};
-use crate::server::{Service, serve_on};
 
 #[cfg(test)]
 pub(crate) use stuck_moves::StuckMoves;
@@ -42,11 +42,10 @@ pub(crate) const PIPE_CAPACITY: usize = 64 * 1024;
 /// the other up, as a full socket does.
 const IN_FLIGHT_READS: usize = 64;
 
-/// Dials `maki acp` serving `host` to a client `latency` away, over
-/// in-memory pipes that [`Pipes::cut`] breaks as a lost network does.
+/// Dials `host` from a client `latency` away, over in-memory pipes that
+/// [`Pipes::cut`] breaks as a lost network does.
 pub struct Pipes {
     host: Arc<dyn SessionApi>,
-    cwd: PathBuf,
     latency: Duration,
     links: Mutex<Vec<AbortOnDropHandle<()>>>,
     /// What every dial fails with, while set.
@@ -55,10 +54,9 @@ pub struct Pipes {
 }
 
 impl Pipes {
-    pub fn new(host: Arc<dyn SessionApi>, cwd: &Path, latency: Duration) -> Arc<Self> {
+    pub fn new(host: Arc<dyn SessionApi>, latency: Duration) -> Arc<Self> {
         Arc::new(Self {
             host,
-            cwd: cwd.to_path_buf(),
             latency,
             links: Mutex::default(),
             unplugged: Mutex::default(),
@@ -87,18 +85,6 @@ impl Pipes {
     pub fn dials(&self) -> usize {
         self.dials.load(Ordering::Acquire)
     }
-
-    pub(crate) fn service(&self) -> Service {
-        Service {
-            host: Arc::clone(&self.host),
-            own: None,
-            launch_dir: self.cwd.clone(),
-            child_env: Vec::new(),
-            relay: false,
-            background: false,
-            home: None,
-        }
-    }
 }
 
 #[async_trait]
@@ -111,12 +97,21 @@ impl Dialer for Pipes {
         let (client, near) = duplex(PIPE_CAPACITY);
         let (far, served) = duplex(PIPE_CAPACITY);
         let (reader, writer) = split(served);
-        tokio::spawn(serve_on(self.service(), reader, writer));
+        tokio::spawn(serve(Arc::clone(&self.host), reader, writer));
         let link = tokio::spawn(wire(near, far, self.latency));
         lock(&self.links).push(AbortOnDropHandle::new(link));
         let (reader, writer) = split(client);
         Ok((Box::new(reader), Box::new(writer)))
     }
+}
+
+/// As the socket of a host serves one client, for as long as that stays.
+pub(crate) async fn serve(
+    host: Arc<dyn SessionApi>,
+    reader: impl AsyncRead + Send + Unpin + 'static,
+    writer: impl AsyncWrite + Send + Unpin + 'static,
+) {
+    native::serve(host, reader, writer, Some, &CancellationToken::new()).await;
 }
 
 /// With no latency, a plain pipe, so the timing of a test that ran on one

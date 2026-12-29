@@ -683,7 +683,6 @@ mod tests {
             version: CLIENT_VERSION.into(),
             features: BTreeMap::from([(FEATURE.into(), 1)]),
             message_format: 3,
-            trusted: Some(true),
         }
     }
 
@@ -709,7 +708,7 @@ mod tests {
             cwd: CWD.into(),
             title: Some(TEXT.into()),
             updated_at: Some(1_700_000_000_000),
-            state: Some(LiveState::Unreachable),
+            state: Some(LiveState::RequiresAction),
             needs_input: true,
         }
     }
@@ -789,7 +788,6 @@ mod tests {
                 LiveState::Idle,
                 LiveState::Running,
                 LiveState::RequiresAction,
-                LiveState::Unreachable,
             ],
             Attendance as "attendance" => [Attendance::Interactive, Attendance::Unattended, Attendance::AutoAllow],
             BackgroundMode as "background_mode" => [
@@ -1117,7 +1115,6 @@ mod tests {
                 EndReason::Completed,
                 EndReason::Deleted,
                 EndReason::Shutdown,
-                EndReason::Replaced,
                 EndReason::Failed,
             ],
             FailureKind as "failure_kind" => [FailureKind::Auth, FailureKind::Other],
@@ -1198,7 +1195,7 @@ mod tests {
             SessionInfo => [session_info(), SessionInfo { history_cwd: None, ..session_info() }],
             HostInfo => [
                 host_info(),
-                HostInfo { trusted: None, ..host_info() },
+                HostInfo { features: BTreeMap::new(), ..host_info() },
             ],
             ListFilter => [list_filter(), ListFilter::default()],
             SessionSummary => [

@@ -1039,8 +1039,6 @@ pub enum EndReason {
     Deleted,
     /// The host is exiting.
     Shutdown,
-    /// Another host took the session over.
-    Replaced,
     /// An error no run could carry, like a provider that never connected.
     Failed,
     #[serde(skip)]

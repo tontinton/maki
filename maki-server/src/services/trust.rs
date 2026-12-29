@@ -282,7 +282,7 @@ mod tests {
         gated_project(project.path());
         let storage = StateDir::from_path(state.path().to_path_buf());
         let provider = ScriptedProvider::new(Vec::new());
-        let host = consulting_host(provider, storage, HostSettings::default(), project.path());
+        let host = consulting_host(provider, storage, HostSettings::default());
         let open = OpenSession::New {
             id: None,
             cwd: project.path().to_path_buf(),

@@ -37,11 +37,11 @@ could not rebind, and had no method for many commands (decision 12).
 
 **Consequences.**
 - `SessionEvent` is `AgentEvent` minus pointers, plus ids, run lifecycle and origin.
-- Both wires share the `Connection`. `initialize` picks the
-  frontend of each connection: `"sh.maki/session_api"` in the client's capability
-  `_meta` gets the native wire, any other gets ACP v1.
-- `RemoteHost` speaks only the native wire. A host that answers with ACP is refused,
-  and the error names the version it offered, so an older maki reads as one.
+- Both wires share the `Connection` and are never served in one place: `maki acp` speaks
+  ACP v1 on stdio, and the socket of a host the native wire.
+- `RemoteHost` speaks only the native wire. A peer that answers with ACP is refused,
+  and the error names the version it offered, so a plain `maki acp` or an older maki
+  reads as one.
 
 ## 2. Serde
 
@@ -628,18 +628,7 @@ enum. Reviewers check new unit enums against this when they land.
 
 ## 20. An unreachable host is a summary state
 
-**Decision.** `LiveState::Unreachable` in `SessionSummary.state` means the host owning
-the session stopped answering. It is named
-apart from the open-enum `Unknown(Value)`, which is a state this build cannot name. The event stream has no state event.
-
-**Why.** A relay must report such a host in the session list without a client guessing.
-Inside a stream the connection says it already: a stream that ends without
-`SessionEnded` means "subscribe again from your last resume point".
-
-**Consequences.**
-- The relay or `RemoteHost` reports it. A session host never says it of itself.
-- Since decision 27 nobody reports it: a session whose host crashed is a stored one.
-- Live state inside a stream comes from the run and ask events (decision 11).
+Replaced by decision 27: a session whose host crashed is a stored one.
 
 ## 21. Log epochs and resume points
 
@@ -847,7 +836,8 @@ and result are the `maki-protocol` types:
 | `maki/delete` | `{ session }` | `{}` |
 
 The client also sends the notification `maki/drop { stream }`. The host
-sends `maki/event { stream, sequenced }` and `maki/end { stream }`.
+sends `maki/event { stream, sequenced }` and `maki/end { stream }`. Only the socket of a
+host serves this wire (decision 27).
 
 **Why.** Nothing is mapped, so nothing is lost, and a type added to the protocol is on
 the wire at once. Open enums keep what one side cannot name (decision 2).
@@ -897,6 +887,8 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
 - **Detach versus drop.** `maki/detach` is final. `maki/drop`, a lost connection and the
   end of the client's input only drop the host's stream, and the subscription stays
   rebindable for the grace period (decision 4).
+- **A client that hung up** gets the answers of its last calls for 2 more seconds. A call
+  that hangs would else keep its connection, and a host with a client never ends as idle.
 - **A subscribe given up** by a `maki/drop` before its answer, a `$/cancel_request` or
   the end of the client's input never attaches. If the host minted its id, the client
   never learned it, so the frontend detaches it rather than let it hold asks for the

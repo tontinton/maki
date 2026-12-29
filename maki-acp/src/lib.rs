@@ -8,6 +8,8 @@ pub mod elicitation;
 mod fresh_host;
 mod front;
 pub mod methods;
+/// Only unix has hosts that serve it.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod native;
 mod outbox;
 pub mod permissions;

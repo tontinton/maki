@@ -1,8 +1,6 @@
-//! A host that goes with its process, as `maki acp` serves one: once the
-//! client's input ends, serving returns only when the sessions are on disk,
-//! since the process exits right after.
+//! A host that stops once its last client left: its shutdown returns only when the
+//! sessions are on disk, since the process exits right after.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use maki_agent::session::StoredSession;
@@ -27,12 +25,11 @@ use super::{
 use crate::connection::{ID, METHOD, PARAMS, RESULT};
 use crate::front::{self, INITIALIZE};
 use crate::native::{EVENT, Event, OPEN, SEND, SUBSCRIBE, SendParams, Subscribed, initialize};
-use crate::server::{Service, serve_on};
-use crate::testing::{NO_LATENCY, Pipes, RawPeer, StuckMoves, pipe, request};
+use crate::testing::{RawPeer, StuckMoves, pipe, request, serve};
 
 const PARTIAL: &str = "half a reply";
 const QUEUED: &str = "and then the docs";
-const SERVE_FAILED: &str = "serving ends cleanly at the end of input";
+const SERVE_FAILED: &str = "the host stops cleanly once its client left";
 const NOT_SAVED: &str = "the process may exit before the session is on disk";
 const CUT_SHORT: &str = "the file lacks what the client saw last";
 const UNANSWERED: &str = "the file has a call without its result";
@@ -43,28 +40,23 @@ const NOT_ONCE: &str = "a prompt sent again after the stop must run once";
 /// A native client of a host that goes as it leaves.
 struct Client {
     peer: RawPeer,
-    served: JoinHandle<color_eyre::Result<()>>,
+    /// Whether every session ended in time.
+    stopped: JoinHandle<bool>,
     calls: u64,
     session: SessionId,
     subscription: SubscriptionId,
 }
 
 impl Client {
-    async fn start(host: LocalHost, cwd: &Path, open: OpenSession) -> Self {
+    async fn start(host: LocalHost, open: OpenSession) -> Self {
         let (reader, writer, peer) = pipe();
         let host = Arc::new(host);
-        let service = Service {
-            host: host.clone(),
-            own: Some(host),
-            launch_dir: cwd.to_path_buf(),
-            child_env: Vec::new(),
-            relay: false,
-            background: false,
-            home: None,
-        };
         let mut client = Self {
             peer,
-            served: tokio::spawn(serve_on(service, reader, writer)),
+            stopped: tokio::spawn(async move {
+                serve(host.clone(), reader, writer).await;
+                host.shutdown().await
+            }),
             calls: 0,
             session: SessionId(String::new()),
             subscription: SubscriptionId(String::new()),
@@ -113,11 +105,11 @@ impl Client {
         }
     }
 
-    /// Ends the client's input. What the file has the moment serving returns is
+    /// Ends the client's input. What the file has the moment the host stopped is
     /// all that an exit leaves.
     async fn leave(mut self, storage: &StateDir) -> StoredSession {
         self.peer.close_output().await;
-        self.served.await.unwrap().expect(SERVE_FAILED);
+        assert!(self.stopped.await.unwrap(), "{SERVE_FAILED}");
         StoredSession::load(self.session.0.parse().unwrap(), storage).expect(NOT_SAVED)
     }
 }
@@ -164,7 +156,7 @@ async fn a_run_that_streams_is_saved_before_the_host_goes() {
     let storage = StateDir::from_path(state.path().to_path_buf());
     let host = host(vec![Turn::Stall(PARTIAL)], &storage);
     guarded(async {
-        let mut client = Client::start(host, cwd.path(), new_session(cwd.path())).await;
+        let mut client = Client::start(host, new_session(cwd.path())).await;
         client.send(FIRST, prompt()).await;
         client.sees(is_chunk).await;
 
@@ -185,7 +177,7 @@ async fn a_prompt_that_waits_as_the_host_goes_runs_once_when_sent_again() {
     let first = host(vec![Turn::Stall(PARTIAL)], &storage);
     let second = host(vec![Turn::Text(REPLY)], &storage);
     guarded(async {
-        let mut client = Client::start(first, cwd.path(), new_session(cwd.path())).await;
+        let mut client = Client::start(first, new_session(cwd.path())).await;
         let session = client.session.clone();
         client.send(FIRST, prompt()).await;
         client.sees(is_chunk).await;
@@ -204,7 +196,7 @@ async fn a_prompt_that_waits_as_the_host_goes_runs_once_when_sent_again() {
             config: StartConfig::default(),
             mcp_servers: Vec::new(),
         };
-        let mut client = Client::start(second, cwd.path(), resume).await;
+        let mut client = Client::start(second, resume).await;
         client.send(SECOND, queued()).await;
         client
             .sees(|event| matches!(event, SessionEvent::RunEnded { .. }))
@@ -223,7 +215,7 @@ async fn a_run_that_asks_is_saved_with_its_call_answered() {
     let storage = StateDir::from_path(state.path().to_path_buf());
     let host = host(vec![guarded_call(GUARDED_CALL)], &storage);
     guarded(async {
-        let mut client = Client::start(host, cwd.path(), new_session(cwd.path())).await;
+        let mut client = Client::start(host, new_session(cwd.path())).await;
         client.send(FIRST, prompt()).await;
         client
             .sees(|event| matches!(event, SessionEvent::Ask { .. }))
@@ -241,10 +233,10 @@ async fn a_run_that_asks_is_saved_with_its_call_answered() {
     .await;
 }
 
-/// Like a move whose plugin hangs. The call holds the host, so without a limit
-/// the exit waits for the call, and the call for the end of its session.
+/// Like a move whose plugin hangs. Its connection would count as a client for good, and a
+/// host with a client never ends as idle.
 #[tokio::test(start_paused = true)]
-async fn a_call_that_is_never_answered_holds_up_no_exit() {
+async fn a_call_that_is_never_answered_keeps_no_connection() {
     let cwd = TempDir::new().unwrap();
     let info = SessionInfo {
         id: SessionId(SESSION.into()),
@@ -253,9 +245,8 @@ async fn a_call_that_is_never_answered_holds_up_no_exit() {
         host: HostInfo::default(),
     };
     let stuck = Arc::new(StuckMoves(Arc::new(FakeHost::new(info, Vec::new()))));
-    let service = Pipes::new(stuck, cwd.path(), NO_LATENCY).service();
     let (reader, writer, mut peer) = pipe();
-    let served = tokio::spawn(serve_on(service, reader, writer));
+    let served = tokio::spawn(serve(stuck, reader, writer));
     peer.send(&request(json!(0), INITIALIZE, initialize()))
         .await;
     peer.recv().await;
@@ -268,5 +259,5 @@ async fn a_call_that_is_never_answered_holds_up_no_exit() {
 
     peer.close_output().await;
 
-    guarded(served).await.unwrap().expect(SERVE_FAILED);
+    guarded(served).await.unwrap();
 }

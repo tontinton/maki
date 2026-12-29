@@ -1,8 +1,7 @@
 //! ACP v1 on stdio, as a client of the process's own [`LocalHost`]. Sessions
 //! of the launch folder run here, those of other folders in a worker per
 //! folder through the [`Router`]. What the client sees of a session is its
-//! pump's translation of the host's events. A maki peer is served by the native
-//! wire instead.
+//! pump's translation of the host's events.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -10,7 +9,6 @@ use std::io::Cursor;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{
     AGENT_METHOD_NAMES, CancelNotification, ClientCapabilities, CloseSessionRequest,
@@ -38,22 +36,19 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, stdout};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
 use tokio_util::io::StreamReader;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use crate::connection::{Connection, INVALID_PARAMS, Request, Responder, RpcError, lock};
 use crate::fresh_host::FreshHost;
-use crate::front::{
-    self, ByPeer, Front, Incoming, Leftover, api_error, invalid_params, not_found, parse,
-};
+use crate::front::{self, Front, Incoming, Leftover, api_error, invalid_params, not_found, parse};
 use crate::pump::{
     self, Offer, PendingPrompt, PumpParams, SharedOffer, SharedPrompt, command_key, encode,
     rpc_error,
 };
 use crate::router::{Owner, Router};
-use crate::{AcpParams, AttachParams, methods, native, translate};
+use crate::{AcpParams, AttachParams, methods, translate};
 
 const CLIENT_PEER: &str = "the ACP client";
 const PROMPT_RUNNING: &str = "a prompt is already running";
@@ -65,8 +60,6 @@ const SHUTTING_DOWN: &str = "the agent is shutting down";
 const SESSION_LOST: &str = "Maki lost its connection to this session before the answer was complete. \
     Open the thread again to see how far it got and to go on. If that fails, restart the agent.";
 const NO_ROUTER: &str = "the client connection built no router";
-/// How long the native calls sent before the end of input have to be answered.
-const LAST_CALLS: Duration = Duration::from_secs(2);
 const SESSION_NEW: &str = AGENT_METHOD_NAMES.session_new;
 const SESSION_LOAD: &str = AGENT_METHOD_NAMES.session_load;
 const SESSION_PROMPT: &str = AGENT_METHOD_NAMES.session_prompt;
@@ -304,23 +297,21 @@ pub(crate) async fn serve_on(
     let mut built = None;
     let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
         let router = Router::new(conn.clone(), child_env);
-        let (native_front, native_writer) = native::frontend(Arc::clone(&host), conn.clone());
-        built = Some((router.clone(), native_writer));
+        built = Some(router.clone());
         let local = Local {
             host: Arc::downgrade(&host),
             subscriber: Arc::clone(&subscriber),
         };
-        let acp_front = Front {
+        Front {
             relay: router.handler(local),
             router,
             inbox,
             sessions: Arc::clone(&sessions),
             launch_dir,
             relay_enabled: relay,
-        };
-        ByPeer::new(native_front, acp_front)
+        }
     });
-    let (router, native_writer) = built.ok_or_else(|| eyre!(NO_ROUTER))?;
+    let router = built.ok_or_else(|| eyre!(NO_ROUTER))?;
     let weak_host = Arc::downgrade(&host);
     let server = Server {
         conn: conn.clone(),
@@ -331,12 +322,7 @@ pub(crate) async fn serve_on(
         sessions,
         closing: HashMap::new(),
     };
-    let native = AbortOnDropHandle::new(tokio::spawn(native_writer.run()));
     let left = server.run(incoming).await;
-    // A call holds the host, so one that hangs would keep it from shutting down.
-    if timeout(LAST_CALLS, native).await.is_err() {
-        warn!(limit = ?LAST_CALLS, "leaving calls of the client unanswered");
-    }
     front::wind_down(weak_host, own, left).await;
     router.shutdown().await;
     conn.close_and_flush().await;
@@ -754,8 +740,9 @@ fn carried_spend(view: &SessionView) -> Option<SessionUpdate> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::ErrorKind;
+    use std::io::{self, ErrorKind};
 
+    use async_trait::async_trait;
     use maki_protocol::testing::FakeHost;
     use maki_protocol::{
         AskAnswer, HostInfo, Mode, ModelInfo, PermissionAnswer, PromptInput, Seq, Sequenced,
@@ -770,14 +757,17 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::io::{duplex, split};
     use tokio::sync::watch;
     use tokio::time::sleep;
 
     use super::*;
     use crate::connection::{CANCEL_REQUEST, ID, METHOD};
     use crate::front::{INITIALIZE, SESSION_CANCEL};
-    use crate::remote_host::Dialer;
-    use crate::testing::{NO_LATENCY, Pipes, RawPeer, cancel_request, notification, pipe, request};
+    use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
+    use crate::testing::{
+        NO_LATENCY, PIPE_CAPACITY, Pipes, RawPeer, cancel_request, notification, pipe, request,
+    };
 
     const INITIALIZE_ID: u64 = 0;
     const NEW_ID: u64 = 1;
@@ -831,6 +821,23 @@ mod tests {
     const HOW_TO_TRUST: &str = "maki trust add";
     const NO_ASK: &str = "the other client sees the ask the session waits on";
     const NOT_ANSWERED: &str = "the other client's answer is taken";
+    const FEED_CAPACITY: usize = 64;
+    const WHAT_IT_REACHED: &str = "plain `maki acp`, which only serves editors";
+    const SERVED_ANYWAY: &str = "a maki client was served by an agent for editors";
+
+    struct PlainAcp(Arc<LocalHost>);
+
+    #[async_trait]
+    impl Dialer for PlainAcp {
+        async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+            let (client, served) = duplex(PIPE_CAPACITY);
+            let (reader, writer) = split(served);
+            let service = attached(self.0.clone(), PathBuf::new(), false, None);
+            tokio::spawn(serve_on(service, reader, writer));
+            let (reader, writer) = split(client);
+            Ok((Box::new(reader), Box::new(writer)))
+        }
+    }
 
     /// `maki acp` over a pipe, on a host whose model follows a script, and
     /// a client that initialized it.
@@ -856,7 +863,7 @@ mod tests {
         }
 
         async fn attached_to(hosting: Hosting) -> Self {
-            let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+            let pipes = Pipes::new(hosting.0.clone(), NO_LATENCY);
             Self::attached_over(pipes, hosting).await
         }
 
@@ -1095,7 +1102,7 @@ mod tests {
         let storage = StateDir::from_path(state.path().to_path_buf());
         let provider = ScriptedProvider::new(vec![Turn::Text(REPLY), Turn::Text(SECOND_REPLY)]);
         let settings = HostSettings::default();
-        let host = testing::consulting_host(provider, storage, settings, cwd.path());
+        let host = testing::consulting_host(provider, storage, settings);
         let hosting = (Arc::new(host), cwd, state);
         let mut agent = match attached {
             true => Agent::attached_to(hosting).await,
@@ -1247,7 +1254,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_prompt_is_answered_when_its_host_goes() {
         let hosting = scripted(vec![guarded_call(GUARDED_CALL)]);
-        let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+        let pipes = Pipes::new(hosting.0.clone(), NO_LATENCY);
         let mut agent = Agent::attached_over(pipes.clone(), hosting).await;
         let session = agent.open().await;
         agent.send_prompt(PROMPT_ID, &session).await;
@@ -1264,7 +1271,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_load_dials_a_host_anew_that_was_away_for_long() {
         let hosting = scripted(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
-        let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+        let pipes = Pipes::new(hosting.0.clone(), NO_LATENCY);
         let mut agent = Agent::attached_over(pipes.clone(), hosting).await;
         let session = agent.open().await;
         agent.send_prompt(PROMPT_ID, &session).await;
@@ -1283,6 +1290,20 @@ mod tests {
         let seen = agent.through_answer(SECOND_PROMPT_ID).await;
         assert_eq!(answer(&seen).pointer(ERROR_MESSAGE), None);
         agent.finish().await;
+    }
+
+    /// Reached by mistake, like by an ssh that runs another command. It names what answered.
+    #[tokio::test]
+    async fn a_maki_client_is_refused_and_told_what_it_reached() {
+        let (host, _cwd, _state) = scripted(Vec::new());
+        let dialer = Arc::new(PlainAcp(host));
+
+        let refused = RemoteHost::connect(dialer, FEED_CAPACITY).await;
+
+        let Some(ApiError::Incompatible { message }) = refused.err() else {
+            panic!("{SERVED_ANYWAY}");
+        };
+        assert!(message.contains(WHAT_IT_REACHED), "{message}");
     }
 
     #[tokio::test]
@@ -1506,7 +1527,7 @@ mod tests {
             Turn::Text(SECOND_REPLY),
         ];
         let hosting = scripted(script);
-        let pipes = Pipes::new(hosting.0.clone(), hosting.1.path(), NO_LATENCY);
+        let pipes = Pipes::new(hosting.0.clone(), NO_LATENCY);
         let mut agent = Agent::attached_over(pipes.clone(), hosting).await;
         let session = agent.open().await;
         agent.send_prompt(PROMPT_ID, &session).await;

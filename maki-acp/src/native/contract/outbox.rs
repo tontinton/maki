@@ -285,7 +285,7 @@ impl Rig {
         let cwd = TempDir::new().unwrap();
         let script = (0..=prompts).map(|_| Turn::Text(REPLY)).collect();
         let (host, state) = scripted_host(script, HostSettings::default());
-        let pipes = Pipes::new(host.clone(), cwd.path(), latency);
+        let pipes = Pipes::new(host.clone(), latency);
         let leaky = Leaky::new(Arc::clone(&pipes));
         let remote = RemoteHost::connect_to_stay(leaky.clone(), FEED_CAPACITY)
             .await

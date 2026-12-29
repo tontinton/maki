@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use maki_agent::CancelToken;
@@ -20,14 +20,11 @@ use tracing::{info, warn};
 
 use super::socket::{Bound, Place, SocketError, Taken, check_peer, connect, listen, own_uid};
 use super::{STATUS, Status, VERSION, Wants};
-use crate::connection::{Connection, Handler, Notification, Request, RpcError};
-use crate::front::{INITIALIZE, parse};
+use crate::connection::Request;
+use crate::front::parse;
 use crate::native;
 use crate::pump::encode;
 
-const CLIENT_PEER: &str = "a maki client";
-const NOT_A_MAKI_CLIENT: &str = "this socket only takes maki clients on its session api. For an ACP client, run `maki acp --attach`";
-const STOPPING: &str = "the host is stopping";
 /// The host ends this long after the last moment with a client or work.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 const IDLE_POLL: Duration = Duration::from_secs(10);
@@ -157,29 +154,21 @@ impl Serving {
         asked.await.unwrap_or(true)
     }
 
-    /// Until the client's input ended and it got every answer it is owed. Its streams are
-    /// only dropped then, never detached (decision 4).
     async fn serve_client(self: Arc<Self>, mut stream: UnixStream) {
         if stream.write_u8(GREETING).await.is_err() {
             return;
         }
         let (reader, writer) = stream.into_split();
-        let host: Arc<dyn SessionApi> = self.host.clone();
-        let serving = Arc::downgrade(&self);
-        let mut native_writer = None;
-        let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
-            let (native, writer) = native::frontend(host, conn.clone());
-            native_writer = Some(writer);
-            Front { native, serving }
-        });
-        if let Some(writer) = native_writer {
-            tokio::select! {
-                () = writer.run() => {}
-                () = self.stopping.cancelled() => {}
+        let serving = Arc::clone(&self);
+        // What `maki serve` asks.
+        let own = move |request: Request| {
+            if request.method != STATUS {
+                return Some(request);
             }
-        }
-        conn.close_and_flush().await;
-        conn.give_up();
+            tokio::spawn(Arc::clone(&serving).answer(request));
+            None
+        };
+        native::serve(self.host.clone(), reader, writer, own, &self.stopping).await;
     }
 
     async fn status(&self) -> Result<Status, ApiError> {
@@ -225,46 +214,4 @@ fn is_own(stream: &UnixStream, own: u32) -> bool {
         warn!(%error, "refused a connection");
     }
     checked.is_ok()
-}
-
-/// One client's connection: the native wire, and what `maki serve` asks.
-struct Front {
-    native: native::Native,
-    serving: Weak<Serving>,
-}
-
-impl Handler for Front {
-    fn request(&self, request: Request) -> Option<Request> {
-        match request.method.as_str() {
-            INITIALIZE if !native::offered(&request.params) => {
-                let refused = ApiError::Incompatible {
-                    message: NOT_A_MAKI_CLIENT.into(),
-                };
-                request.respond(Err(native::rpc_error(&refused)));
-                None
-            }
-            STATUS => {
-                match self.serving.upgrade() {
-                    Some(serving) => {
-                        tokio::spawn(serving.answer(request));
-                    }
-                    None => request.respond(Err(RpcError::internal(STOPPING))),
-                }
-                None
-            }
-            _ => self.native.request(request),
-        }
-    }
-
-    fn notification(&self, notification: Notification) {
-        self.native.notification(notification);
-    }
-
-    fn output_ended(&self) {
-        self.native.output_ended();
-    }
-
-    fn closed(&self, error: &RpcError) {
-        self.native.closed(error);
-    }
 }

@@ -66,7 +66,7 @@ async fn a_client_that_stays_comes_back_after_the_grace() {
     let cwd = TempDir::new().unwrap();
     let script = vec![Turn::Text(REPLY), Turn::Text(REPLY)];
     let (host, _state) = scripted_host(script, HostSettings::default());
-    let pipes = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(host.clone(), NO_LATENCY);
     let remote = stay(pipes.clone()).await;
     let mut link = remote.link();
     assert_eq!(*link.borrow_and_update(), LinkState::Up, "{NOT_UP}");
@@ -147,9 +147,8 @@ async fn a_client_that_stays_gives_up_on_an_incompatible_host() {
 #[test_case(false ; "a_client_that_does_not")]
 #[tokio::test(start_paused = true)]
 async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool) {
-    let cwd = TempDir::new().unwrap();
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-    let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(host, NO_LATENCY);
     let remote = match stays {
         true => stay(pipes.clone()).await,
         false => RemoteHost::connect(pipes.clone(), FEED_CAPACITY)
@@ -170,9 +169,8 @@ async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool) {
 #[test_case(true ; "hangs_up")]
 #[tokio::test(start_paused = true)]
 async fn a_lost_host_is_dialed_with_pauses(hangs_up: bool) {
-    let cwd = TempDir::new().unwrap();
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-    let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(host, NO_LATENCY);
     let remote = stay(pipes.clone()).await;
     let mut link = remote.link();
     let started = Instant::now();

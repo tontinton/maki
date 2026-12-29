@@ -9,7 +9,6 @@ pub mod sessions;
 mod suite;
 mod tools;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,23 +56,17 @@ pub fn scripted_host(script: Vec<Turn>, settings: HostSettings) -> (Arc<LocalHos
     (Arc::new(host), state)
 }
 
-/// [`local_host`] as `maki acp` runs one in `cwd`: it says the trust it started with, and
-/// a session in a folder nobody answered for says so.
+/// [`local_host`] as `maki acp` runs one: a session in a folder nobody answered for says so.
 pub fn consulting_host(
     provider: ScriptedProvider,
     storage: StateDir,
     settings: HostSettings,
-    cwd: &Path,
 ) -> LocalHost {
-    let trusted = project::resolve(&storage, cwd, TrustMode::Consult)
-        .project_config
-        .is_trusted();
     let stack = ScriptedStack {
         consults: Some(storage.clone()),
         ..ScriptedStack::new(provider)
     };
     LocalHost::new(HostParams {
-        trusted: Some(trusted),
         settings: HostSettings {
             tells_open_trust: true,
             ..settings

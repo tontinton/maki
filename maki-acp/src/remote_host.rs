@@ -1181,7 +1181,6 @@ mod tests {
     use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind};
     use maki_server::testing::scripted_host;
     use serde_json::json;
-    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
 
@@ -1380,9 +1379,8 @@ mod tests {
     /// redial lasts that long, and no longer.
     #[tokio::test(start_paused = true)]
     async fn a_lost_host_is_dialed_until_its_rebind_grace_runs_out() {
-        let cwd = TempDir::new().unwrap();
         let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-        let pipes = Pipes::new(host, cwd.path(), NO_LATENCY);
+        let pipes = Pipes::new(host, NO_LATENCY);
         let remote = RemoteHost::connect(pipes.clone(), FEED_CAPACITY)
             .await
             .expect(NOT_CONNECTED);

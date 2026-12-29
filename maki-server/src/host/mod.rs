@@ -86,7 +86,7 @@ use crate::services::rules::SavedRules;
 use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const FEATURE_VERSION: u32 = 1;
+const FEATURE_VERSION: u32 = 1;
 /// What this host does beyond what every host does.
 const FEATURES: &[&str] = &[
     feature::FORK,
@@ -114,7 +114,6 @@ const FEATURES: &[&str] = &[
     feature::MCP_TOGGLE,
     feature::READ_PERMISSION_RULES,
     feature::REMOVE_PERMISSION_RULE,
-    feature::SEVERAL_SUBSCRIBERS,
     feature::ATTEND,
     feature::CANCEL_TOOL,
     feature::CANCEL_SUBAGENT,
@@ -179,9 +178,7 @@ pub trait SessionFactory: Send + Sync {
     }
 }
 
-/// What a host with these parts does, as [`LocalHost`] says it. A relay
-/// of such hosts says the same.
-pub fn host_info(plugins: bool) -> HostInfo {
+fn host_info(plugins: bool) -> HostInfo {
     let with_plugins = if plugins { PLUGIN_FEATURES } else { &[] };
     let features: BTreeMap<String, u32> = FEATURES
         .iter()
@@ -193,7 +190,6 @@ pub fn host_info(plugins: bool) -> HostInfo {
         version: VERSION.into(),
         features,
         message_format: LOG_FORMAT_VERSION,
-        trusted: None,
     }
 }
 
@@ -213,8 +209,6 @@ pub struct HostParams {
     /// `None` runs sessions no plugin hears of.
     pub lua: Option<LuaHost>,
     pub settings: HostSettings,
-    /// What [`HostInfo::trusted`] says.
-    pub trusted: Option<bool>,
     /// Whose sessions these are, which says what they store.
     pub keep: Keep,
     /// What `SessionEvent::Models` tells, as it grows. The default is empty for
@@ -231,7 +225,6 @@ impl HostParams {
             storage,
             lua: None,
             settings: HostSettings::default(),
-            trusted: None,
             keep: Keep::Headless,
             models: watch::channel(ModelCatalog::default()).1,
         }
@@ -807,7 +800,6 @@ impl LocalHost {
             ..Registry::default()
         });
         let mut info = host_info(params.lua.is_some());
-        info.trusted = params.trusted;
         // The process of a tab goes where its user goes. Any other stays in the
         // folder it loaded its config for.
         if params.keep == Keep::Tab {

@@ -58,7 +58,6 @@ const BAD_ID: &str = "the host named a session no tab can be on";
 const NO_CONFIG: &str = "the host told no settings of the session";
 const CLOSED: &str = "another client closed it";
 pub(super) const DELETED: &str = "another client deleted it";
-const TAKEN_OVER: &str = "another maki on the host took it over";
 const FAILED: &str = "it failed";
 const COMPLETED: &str = "it was done";
 pub(super) const NOT_REOPENED: &str = "the host could not open it again";
@@ -434,7 +433,6 @@ impl RemotePort {
             .and_then(|reason| match reason {
                 EndReason::Closed => Some(CLOSED),
                 EndReason::Deleted => Some(DELETED),
-                EndReason::Replaced => Some(TAKEN_OVER),
                 EndReason::Failed => Some(FAILED),
                 EndReason::Completed => Some(COMPLETED),
                 EndReason::Shutdown | EndReason::Unknown(_) => None,

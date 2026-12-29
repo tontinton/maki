@@ -27,7 +27,6 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     };
     let Bootstrap {
         launch,
-        trust,
         stack,
         teardown,
         interrupt,
@@ -36,7 +35,6 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     let interrupt = interrupt.expect("a host catches signals at startup");
     let mut params = host_params(&stack, &launch);
     params.models = models::discover(params.factory.model_policy());
-    params.trusted = Some(trust.project_config.is_trusted());
     params.settings.folder = Some(folder);
     params.settings.ended_log_bytes = ENDED_LOG_BYTES;
     let host = Arc::new(LocalHost::new(params));

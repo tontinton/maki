@@ -244,11 +244,6 @@ pub struct HostInfo {
     /// whole messages.
     #[serde(default = "message_format")]
     pub message_format: u32,
-    /// Whether the host loaded the project config of the folder it started
-    /// in, which it keeps for good (decision 10). Said by a host that runs
-    /// one folder, like a `maki serve` worker. `None` from any other.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trusted: Option<bool>,
 }
 
 impl Default for HostInfo {
@@ -257,7 +252,6 @@ impl Default for HostInfo {
             version: String::new(),
             features: BTreeMap::new(),
             message_format: message_format(),
-            trusted: None,
         }
     }
 }
@@ -315,8 +309,6 @@ pub mod feature {
     pub const CONFIG_WORKFLOW: &str = "config_workflow";
     pub const CONFIG_CONTEXT_WINDOW: &str = "config_context_window";
     pub const ANSWER: &str = "answer";
-    /// More than one subscription attached to a session at once.
-    pub const SEVERAL_SUBSCRIBERS: &str = "several_subscribers";
 
     /// The key of a variant this build cannot name, from its wire form: its
     /// `type` tag, or the string of a unit enum. `parent` is the key of the
@@ -365,11 +357,6 @@ pub enum LiveState {
     Running,
     /// A run waits on an ask.
     RequiresAction,
-    /// The host that owns the session stopped answering, like a crashed
-    /// worker. It is not our `Unknown`, which is a state this build cannot
-    /// name. The relay (WP13) says it for a session whose worker died, never
-    /// the owning host.
-    Unreachable,
     #[serde(skip)]
     Unknown(Value),
 }

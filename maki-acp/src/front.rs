@@ -1,12 +1,11 @@
 //! How an ACP client connection's messages split between the relay and the
 //! dispatch loop, how the host's refusals read on the wire, and how serving
-//! winds down. And which frontend a connection gets: a maki peer the native
-//! wire, everyone else ACP.
+//! winds down.
 
 use std::fmt::Display;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId as AcpSessionId};
 use futures::future::join_all;
@@ -22,7 +21,6 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 
 use crate::connection::{Handler, INVALID_PARAMS, Notification, Request, RpcError, lock};
-use crate::native;
 use crate::pump::rpc_error;
 use crate::router::{ClientHandler, Owner, Router};
 use crate::server::{OPENS, SERVED, Sessions};
@@ -102,71 +100,6 @@ impl<O: Owner> Handler for Front<O> {
     }
 }
 
-/// Serves the native wire to a maki peer that asks for it in `initialize`
-/// (decision 26), and ACP to everyone else. Each `initialize` picks again,
-/// until another request fixes the last pick.
-pub(crate) struct ByPeer<N, A> {
-    /// Dropped before `acp`, so the host it holds is let go before the ACP
-    /// dispatch loop sees its input end and serving winds down.
-    native: N,
-    acp: A,
-    choice: Mutex<PeerChoice>,
-}
-
-#[derive(Default)]
-struct PeerChoice {
-    native: bool,
-    /// Set by the first request other than `initialize`.
-    fixed: bool,
-}
-
-impl<N: Handler, A: Handler> ByPeer<N, A> {
-    pub(crate) fn new(native: N, acp: A) -> Self {
-        Self {
-            native,
-            acp,
-            choice: Mutex::default(),
-        }
-    }
-
-    fn native(&self, request: &Request) -> bool {
-        let mut choice = lock(&self.choice);
-        match request.method.as_str() {
-            INITIALIZE if !choice.fixed => choice.native = native::offered(&request.params),
-            INITIALIZE => {}
-            _ => choice.fixed = true,
-        }
-        choice.native
-    }
-}
-
-impl<N: Handler, A: Handler> Handler for ByPeer<N, A> {
-    fn request(&self, request: Request) -> Option<Request> {
-        match self.native(&request) {
-            true => self.native.request(request),
-            false => self.acp.request(request),
-        }
-    }
-
-    fn notification(&self, notification: Notification) {
-        let native = lock(&self.choice).native;
-        match native {
-            true => self.native.notification(notification),
-            false => self.acp.notification(notification),
-        }
-    }
-
-    fn output_ended(&self) {
-        self.native.output_ended();
-        self.acp.output_ended();
-    }
-
-    fn closed(&self, error: &RpcError) {
-        self.native.closed(error);
-        self.acp.closed(error);
-    }
-}
-
 /// What a dispatch loop leaves once the client's input ended: the
 /// subscriptions it held and the pumps telling them.
 #[derive(Default)]
@@ -176,8 +109,8 @@ pub(crate) struct Leftover {
 }
 
 /// Once every frontend let go of `host`. If it is this process's `own`, it
-/// shuts down, so every session is saved before this returns, whichever wire
-/// its clients spoke, and each pump tells its session's end. A host that
+/// shuts down, so every session is saved before this returns, and each pump
+/// tells its session's end. A host that
 /// lives on in another process keeps the sessions running: the connection only
 /// detaches from them, and never closes one.
 pub(crate) async fn wind_down(
@@ -274,23 +207,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::connection::RESULT;
-    use crate::testing::{connect, request};
 
-    const NATIVE_FRONTEND: &str = "native";
-    const ACP_FRONTEND: &str = "acp";
-    const OTHER: &str = "maki/info";
     const REFUSED: &str = "toolu_01";
-
-    /// Answers every request with its own name.
-    struct Named(&'static str);
-
-    impl Handler for Named {
-        fn request(&self, request: Request) -> Option<Request> {
-            request.respond(Ok(json!(self.0)));
-            None
-        }
-    }
 
     #[test_case(RejectCode::NotRunning ; "not_running")]
     #[test_case(RejectCode::StillRunning ; "still_running")]
@@ -302,37 +220,5 @@ mod tests {
         let error = api_error(&refused, &HostInfo::default());
         assert_eq!(error.code, INVALID_PARAMS);
         assert_eq!(error.data, Some(json!(REFUSED)));
-    }
-
-    #[test_case(&[(INITIALIZE, true)], &[NATIVE_FRONTEND] ; "maki_peer")]
-    #[test_case(&[(INITIALIZE, false)], &[ACP_FRONTEND] ; "acp_client")]
-    #[test_case(&[(OTHER, true)], &[ACP_FRONTEND] ; "no_initialize_gets_acp")]
-    #[test_case(
-        &[(INITIALIZE, false), (INITIALIZE, true), (OTHER, false)],
-        &[ACP_FRONTEND, NATIVE_FRONTEND, NATIVE_FRONTEND]
-        ; "a_repeated_initialize_wins"
-    )]
-    #[test_case(
-        &[(INITIALIZE, true), (OTHER, false), (INITIALIZE, false)],
-        &[NATIVE_FRONTEND, NATIVE_FRONTEND, NATIVE_FRONTEND]
-        ; "another_request_fixes_the_pick"
-    )]
-    #[tokio::test]
-    async fn a_maki_peer_gets_the_native_wire(sent: &[(&str, bool)], served_by: &[&str]) {
-        let (_conn, mut peer) =
-            connect(|_| ByPeer::new(Named(NATIVE_FRONTEND), Named(ACP_FRONTEND)));
-        let mut answers = Vec::new();
-        for (id, (method, maki)) in sent.iter().enumerate() {
-            let params = match maki {
-                true => native::initialize(),
-                false => json!({}),
-            };
-            peer.send(&request(json!(id), method, params)).await;
-            answers.push(peer.recv().await[RESULT].clone());
-        }
-        assert_eq!(
-            answers,
-            served_by.iter().map(|name| json!(name)).collect::<Vec<_>>()
-        );
     }
 }

@@ -65,7 +65,7 @@ every_case! {
 async fn a_commands_events_reach_the_stream_before_its_ack(latency: Duration) {
     let cwd = TempDir::new().unwrap();
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-    let pipes = Pipes::new(host, cwd.path(), latency);
+    let pipes = Pipes::new(host, latency);
     guarded(async {
         let remote = remote_host(&pipes, FEED_CAPACITY).await;
         let session = remote
@@ -105,7 +105,7 @@ async fn a_commands_events_reach_the_stream_before_its_ack(latency: Duration) {
 async fn a_resumed_stream_replays_exactly_what_came_after_its_resume_point(latency: Duration) {
     let cwd = TempDir::new().unwrap();
     let (host, _state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
-    let pipes = Pipes::new(host, cwd.path(), latency);
+    let pipes = Pipes::new(host, latency);
     guarded(async {
         let remote = remote_host(&pipes, FEED_CAPACITY).await;
         let session = remote
@@ -242,7 +242,7 @@ impl Chatty {
         let cwd = TempDir::new().unwrap();
         let script = vec![chatty_call(LIVE_CALL, CHATTY_LINES), Turn::Text(REPLY)];
         let (host, state) = scripted_host(script, HostSettings::default());
-        let pipes = Pipes::new(host, cwd.path(), latency);
+        let pipes = Pipes::new(host, latency);
         let remote = remote_host(&pipes, feed_capacity).await;
         let session = remote
             .open(new_session(cwd.path()))

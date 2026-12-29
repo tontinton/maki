@@ -1,19 +1,18 @@
 //! maki's own wire between maki processes (decision 26): JSON-RPC on the
-//! same [`Connection`](crate::connection::Connection) as ACP, picked at
-//! `initialize` by a maki peer. Each `SessionApi` call is one `maki/*`
+//! same [`Connection`](crate::connection::Connection) as ACP, on the sockets of
+//! the hosts alone. Each `SessionApi` call is one `maki/*`
 //! method whose params and result are the `maki-protocol` types, so nothing
 //! is mapped and nothing is lost. An enum value one side cannot name
-//! crosses as `Unknown` and goes back out unchanged. [`frontend`] serves it
+//! crosses as `Unknown` and goes back out unchanged. [`serve()`] serves it
 //! on a host, and `RemoteHost` speaks it.
 
 #[cfg(test)]
 mod contract;
 mod frontend;
+mod serve;
 mod too_long;
 
-#[cfg(unix)]
-pub(crate) use frontend::Native;
-pub(crate) use frontend::frontend;
+pub(crate) use serve::serve;
 
 use maki_protocol::{
     ApiError, Command, CommandKey, LogEpoch, SessionId, SessionSummary, SubscribeRequest,
@@ -44,8 +43,7 @@ const NAME_FIELD: &str = "name";
 const VERSION_FIELD: &str = "version";
 const AGENT_NAME: &str = "maki";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const NOT_NATIVE: &str =
-    "not maki's session API (`sh.maki/session_api`): it is no maki host, or an older one";
+const NOT_NATIVE: &str = "not maki's session API (`sh.maki/session_api`): that is a plain `maki acp`, which only serves editors, an older maki, or no maki";
 const NO_VERSION: &str = "no protocol version";
 pub(crate) const UPGRADE: &str = "upgrade this maki to reach it";
 const UPGRADE_HOST: &str = "upgrade maki on the host";

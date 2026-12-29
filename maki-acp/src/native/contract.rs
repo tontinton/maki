@@ -1,7 +1,7 @@
 //! The `SessionApi` contract across the native wire: the API suite on a
 //! [`RemoteHost`] that reaches a [`LocalHost`](maki_server::LocalHost)
-//! through `maki acp` over a pipe. Then what only a wire can break: order,
-//! a lost connection, and values one side cannot name.
+//! over a pipe, served as its socket serves it. Then what only a wire can
+//! break: order, a lost connection, and values one side cannot name.
 //! [`rtt`] runs the same at a far host's latency, and checks the budgets
 //! latency must not break.
 
@@ -52,9 +52,8 @@ use crate::front::{self, INITIALIZE};
 use crate::remote_host::{
     DialedReader, DialedWriter, Dialer, NEWER_MESSAGES, RemoteHost, TIMED_OUT,
 };
-use crate::server::serve_on;
 use crate::testing::{
-    NO_LATENCY, Pipes, RawPeer, StuckMoves, cancel_request, notification, pipe, request,
+    NO_LATENCY, Pipes, RawPeer, StuckMoves, cancel_request, notification, pipe, request, serve,
 };
 
 const FEED_CAPACITY: usize = 64;
@@ -235,11 +234,10 @@ fn to_value(value: impl Serialize) -> Value {
     serde_json::to_value(value).unwrap()
 }
 
-/// The near end of `maki acp` serving `host`, where the test is the client.
-async fn native_client(host: Arc<dyn SessionApi>, cwd: &Path) -> RawPeer {
+/// The near end of a connection to `host`, where the test is the client.
+async fn native_client(host: Arc<dyn SessionApi>) -> RawPeer {
     let (reader, writer, mut client) = pipe();
-    let pipes = Pipes::new(host, cwd, NO_LATENCY);
-    tokio::spawn(serve_on(pipes.service(), reader, writer));
+    tokio::spawn(serve(host, reader, writer));
     client
         .send(&request(json!(0), INITIALIZE, initialize()))
         .await;
@@ -271,7 +269,7 @@ every_case! {
 async fn run_case(case: Case, latency: Duration) {
     let cwd = TempDir::new().unwrap();
     let (host, _state) = scripted_host(case.script(), case.settings());
-    let pipes = Pipes::new(host, cwd.path(), latency);
+    let pipes = Pipes::new(host, latency);
     let remote = remote_host(&pipes, case.settings().feed_capacity).await;
     case.run(&remote, cwd.path()).await;
 }
@@ -371,7 +369,7 @@ async fn a_dropped_connection_rebinds_with_nothing_lost_or_repeated() {
     let cwd = TempDir::new().unwrap();
     let script = vec![guarded_call(GUARDED_CALL), Turn::Text(REPLY)];
     let (host, _state) = scripted_host(script, HostSettings::default());
-    let pipes = Pipes::new(host.clone(), cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(host.clone(), NO_LATENCY);
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
     let session = remote
         .open(new_session(cwd.path()))
@@ -434,7 +432,7 @@ async fn an_old_fixture_reads_new_variants_as_unknown(fixture: Fixture) {
         host: HostInfo::default(),
     };
     let fake = Arc::new(FakeHost::new(info.clone(), log.clone()));
-    let pipes = Pipes::new(fake.clone(), cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(fake.clone(), NO_LATENCY);
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
 
     let mut reader = Watch::attach(&remote, &info.id, subscriber()).await;
@@ -504,14 +502,9 @@ async fn a_host_of_another_wire_is_refused_for_good(answer: Value, offered: &str
 /// speak, the lower one. That client then refuses it, but by name.
 #[tokio::test(start_paused = true)]
 async fn a_host_answers_the_session_api_both_speak() {
-    let cwd = TempDir::new().unwrap();
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let (reader, writer, mut client) = pipe();
-    tokio::spawn(serve_on(
-        Pipes::new(host, cwd.path(), NO_LATENCY).service(),
-        reader,
-        writer,
-    ));
+    tokio::spawn(serve(host, reader, writer));
     client
         .send(&request(json!(0), INITIALIZE, newer_session_api()))
         .await;
@@ -574,7 +567,7 @@ async fn a_client_that_never_reads_is_dropped_by_the_host() {
         .expect(OPEN_FAILED)
         .id;
     let mut drafter = Watch::attach(&*host, &session, subscriber()).await;
-    let mut slow = native_client(host.clone(), cwd.path()).await;
+    let mut slow = native_client(host.clone()).await;
     let subscribe = subscribe_params(SLOW_STREAM, &session);
     slow.send(&request(json!(1), SUBSCRIBE, subscribe)).await;
 
@@ -641,7 +634,7 @@ async fn an_ack_that_is_late_holds_up_no_command(late: Command) {
         host: HostInfo::default(),
     };
     let fake = Arc::new(FakeHost::new(info, Vec::new()));
-    let pipes = Pipes::new(Arc::new(StuckMoves(fake)), cwd.path(), NO_LATENCY);
+    let pipes = Pipes::new(Arc::new(StuckMoves(fake)), NO_LATENCY);
     let remote = remote_host(&pipes, FEED_CAPACITY).await;
     let subscription = remote.subscribe(subscribe_request(&session)).await;
     let sub = subscription.expect(SUBSCRIBE_FAILED).id;
@@ -783,7 +776,7 @@ async fn a_stream_dropped_while_subscribing_never_attaches() {
         host: HostInfo::default(),
     };
     let fake = Arc::new(FakeHost::new(info, Vec::new()));
-    let mut client = native_client(fake.clone(), cwd.path()).await;
+    let mut client = native_client(fake.clone()).await;
     let dropped = subscribe_params(DROPPED_STREAM, &session);
     client.send(&request(json!(1), SUBSCRIBE, dropped)).await;
     let release = Tagged {

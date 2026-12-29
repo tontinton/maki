@@ -201,7 +201,7 @@ impl Seat {
     async fn beside(world: &World) -> Self {
         let host = Arc::new(Served::new(Arc::clone(&world.phone.host) as _));
         let session = SessionId(world.tab.app.state.session.id.to_string());
-        let pipes = Pipes::new(host, CWD.as_ref(), REMOTE_LATENCY);
+        let pipes = Pipes::new(host, REMOTE_LATENCY);
         Self::at(pipes, &session, CWD.as_ref()).await
     }
 
@@ -516,7 +516,7 @@ async fn seated(
         .open(new_session(state.path(), model))
         .await
         .expect(NOT_OPENED);
-    let pipes = Pipes::new(host.clone(), state.path(), REMOTE_LATENCY);
+    let pipes = Pipes::new(host.clone(), REMOTE_LATENCY);
     let seat = Seat::at(Arc::clone(&pipes), &session.id, state.path()).await;
     (host, pipes, seat, state)
 }
@@ -531,7 +531,7 @@ async fn a_permission_is_asked_and_answered_far_away(answer: char, runs: bool) {
     assert!(there.app.awaiting_input());
     // One that comes now is asked as well.
     let session = SessionId(there.app.state.session.id.to_string());
-    let pipes = Pipes::new(host.clone(), CWD.as_ref(), REMOTE_LATENCY);
+    let pipes = Pipes::new(host.clone(), REMOTE_LATENCY);
     let mut late = Seat::at(pipes, &session, CWD.as_ref()).await;
     late.catch_up().await;
     assert!(late.app.awaiting_input());
@@ -619,7 +619,7 @@ async fn an_old_session_goes_on_over_a_link_that_breaks() {
         mcp_servers: Vec::new(),
     };
     host.open(resume).await.expect(NOT_OPENED);
-    let pipes = Pipes::new(host.clone(), state.path(), REMOTE_LATENCY);
+    let pipes = Pipes::new(host.clone(), REMOTE_LATENCY);
     let mut there = Seat::at(Arc::clone(&pipes), &id, state.path()).await;
     let opened = there.chat();
     for said in [FIRST, GUARDED_RAN, REPLY] {
@@ -784,7 +784,7 @@ async fn restartable(state: &TempDir) -> (Arc<Served>, Arc<Pipes>, Seat) {
     let served = Arc::new(Served::new(Arc::new(host)));
     let opened = served.open(new_session(state.path(), None)).await;
     let session = opened.expect(NOT_OPENED).id;
-    let pipes = Pipes::new(served.clone(), state.path(), REMOTE_LATENCY);
+    let pipes = Pipes::new(served.clone(), REMOTE_LATENCY);
     let mut there = Seat::at(Arc::clone(&pipes), &session, state.path()).await;
     there.type_line(FIRST).await;
     assert!(there.chat().contains(REPLY), "{}", there.chat());
@@ -846,7 +846,7 @@ async fn a_session_without_an_answer_outlives_its_host() {
     let served = Arc::new(Served::new(Arc::new(host)));
     let opened = served.open(new_session(state.path(), None)).await;
     let session = opened.expect(NOT_OPENED).id;
-    let pipes = Pipes::new(served.clone(), state.path(), REMOTE_LATENCY);
+    let pipes = Pipes::new(served.clone(), REMOTE_LATENCY);
     let mut there = Seat::at(Arc::clone(&pipes), &session, state.path()).await;
     let watch = Watch::attach(served.now().api(), &session, tui_subscriber()).await;
     let workflow = Command::Config {

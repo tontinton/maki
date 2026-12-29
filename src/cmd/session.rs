@@ -52,7 +52,6 @@ const NOT_FOUND: &str = "not found";
 const NEEDS_INPUT_MARK: &str = "[needs input]";
 const RUNNING_MARK: &str = "[running]";
 const WAITING_MARK: &str = "[waiting]";
-const UNREACHABLE_MARK: &str = "[unreachable]";
 const LIVE_MARK: &str = "[live]";
 
 /// What the background hosts say of the sessions they run, by id.
@@ -134,7 +133,6 @@ fn mark(live: &Live) -> &'static str {
     match live.state {
         LiveState::Running => RUNNING_MARK,
         LiveState::RequiresAction => WAITING_MARK,
-        LiveState::Unreachable => UNREACHABLE_MARK,
         LiveState::Idle | LiveState::Unknown(_) => LIVE_MARK,
     }
 }
@@ -560,7 +558,6 @@ mod tests {
 
     #[test_case(LiveState::Running, true, NEEDS_INPUT_MARK ; "needs_input_wins")]
     #[test_case(LiveState::Running, false, RUNNING_MARK ; "running")]
-    #[test_case(LiveState::Unreachable, false, UNREACHABLE_MARK ; "dead_worker")]
     fn a_live_session_is_marked(state: LiveState, needs_input: bool, expected: &str) {
         let stored = summary(TITLE, ORIGIN_CWD, 0);
         let id = stored.id;

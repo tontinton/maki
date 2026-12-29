@@ -306,7 +306,7 @@ impl Wire {
         let open = new_session(None, dir.path());
         let session = host.open(open).await.expect(NOT_OPENED).id;
         let phone = Phone::attach(&host, session.clone()).await;
-        let pipes = Pipes::new(host.clone(), dir.path(), latency);
+        let pipes = Pipes::new(host.clone(), latency);
         let capacity = if matches!(feed, Feed::Kept | Feed::Lasts) {
             FEED_CAPACITY
         } else {

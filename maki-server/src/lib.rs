@@ -16,9 +16,9 @@ pub mod testing;
 
 pub use host::{
     AttachRequest, Attached, AttachedStack, AttachingHost, DEFAULT_RETAINED_BYTES,
-    DEFAULT_RETAINED_EVENTS, ENDED_LOG_BYTES, FEATURE_VERSION, HostParams, HostSettings, LocalHost,
-    LocalInput, LocalPost, LocalSession, LocalWork, SessionFactory, SetupRequest, WRITER_DRAIN,
-    host_info, stored_message_id, stored_title,
+    DEFAULT_RETAINED_EVENTS, ENDED_LOG_BYTES, HostParams, HostSettings, LocalHost, LocalInput,
+    LocalPost, LocalSession, LocalWork, SessionFactory, SetupRequest, WRITER_DRAIN,
+    stored_message_id, stored_title,
 };
 pub use lua::{LuaHost, PluginFeed};
 pub use runtime::background_after_input;
