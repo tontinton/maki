@@ -319,11 +319,7 @@ impl Feed {
         self.settle(capacity)
     }
 
-    /// A rebound stream goes on only when its catch-up is exactly the
-    /// logged events right after `resume`. Then its `ReplayComplete` tells
-    /// the caller nothing new. Any other catch-up, like a log that lost
-    /// those events, is a new view the caller must fold from scratch, so
-    /// the stream ends and the caller subscribes again.
+    /// The `ReplayComplete` of a rebind tells the caller nothing new.
     ///
     /// A caller that left the last rebind's catch-up or a full feed unread
     /// loses the stream here. Each rebind would otherwise add a catch-up
@@ -337,15 +333,9 @@ impl Feed {
         };
         let complete = replay_complete(&held);
         let replayed = complete.unwrap_or(held.len());
-        let after = self.resume.map_or(0, |seq| seq.0);
-        let exact = held[..replayed]
-            .iter()
-            .zip(after + 1..)
-            .all(|(event, seq)| event.seq.0 == seq)
-            && complete.is_none_or(|at| held[at].seq.0 == after + at as u64);
         let behind = self.unread.replayed.load(Ordering::Acquire) > 0
             || self.unread.live.load(Ordering::Acquire) >= capacity;
-        if !exact || behind {
+        if behind {
             return Fate::Release;
         }
         for (index, event) in held.into_iter().enumerate() {
@@ -712,12 +702,14 @@ impl Shared {
         join_all(rebinds).await;
     }
 
-    /// The host took the subscription back when it answers with the same
-    /// id in the same epoch. Otherwise the grace period ran out or the host
-    /// restarted: the stream ends, and a fresh subscription nobody asked
-    /// for is detached. A connection lost again leaves the stream to the
-    /// next one. A caller that drops the stream meanwhile cancels the
-    /// request, so the host attaches nothing nobody reads.
+    /// The stream goes on when the host took the same id back and resumed. A
+    /// catch-up that did not is a new view the caller must fold from scratch,
+    /// so the stream ends and the caller subscribes again. Without the id the
+    /// grace period ran out or the host restarted: the stream ends too, and the
+    /// fresh subscription nobody asked for is detached. A connection lost again
+    /// leaves the stream to the next one. A caller that drops the stream
+    /// meanwhile cancels the request, so the host attaches nothing nobody
+    /// reads.
     async fn rebind(&self, conn: &Connection, subscribe: Subscribe, items: UnboundedSender<Item>) {
         let answer = tokio::select! {
             () = items.closed() => return,
@@ -727,14 +719,11 @@ impl Shared {
         };
         let Subscribe { stream, request } = subscribe;
         match answer {
-            Ok(joined)
-                if request.rebind.as_ref() == Some(&joined.id)
-                    && request
-                        .resume
-                        .as_ref()
-                        .is_some_and(|resume| resume.epoch == joined.epoch) =>
-            {
-                self.with_feed(stream, Feed::answered);
+            Ok(joined) if request.rebind.as_ref() == Some(&joined.id) => {
+                self.with_feed(stream, |feed, capacity| match joined.resumed {
+                    true => feed.answered(capacity),
+                    false => Fate::Release,
+                });
             }
             Err(ApiError::Transport { .. }) if conn.is_closed() => {
                 debug!(stream, "lost the host again while rebinding");
@@ -1042,10 +1031,11 @@ impl SessionApi for RemoteHost {
         };
         let subscribed: Subscribed = call(&conn, SUBSCRIBE, subscribe).await?;
         self.shared.joined(tag, &subscribed);
-        let Subscribed { id, epoch } = subscribed;
+        let Subscribed { id, epoch, resumed } = subscribed;
         Ok(Subscription {
             id,
             epoch,
+            resumed,
             events: Box::pin(events),
         })
     }

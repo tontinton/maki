@@ -68,11 +68,15 @@ impl State {
         id
     }
 
-    fn catch_up(&self, resume: Option<ResumePoint>) -> Vec<Sequenced> {
+    /// The point a replay goes on from, if `resume` is one.
+    fn resumes(&self, resume: Option<ResumePoint>) -> Option<Seq> {
+        resume
+            .filter(|point| point.epoch.0 == EPOCH && point.seq <= self.head())
+            .map(|point| point.seq)
+    }
+
+    fn catch_up(&self, after: Option<Seq>) -> Vec<Sequenced> {
         let head = self.head();
-        let after = resume
-            .filter(|point| point.epoch.0 == EPOCH && point.seq <= head)
-            .map(|point| point.seq);
         let mut events: Vec<Sequenced> = match after {
             Some(seen) => self
                 .log
@@ -233,7 +237,8 @@ impl SessionApi for FakeHost {
             Some(old) if state.rebindable.contains(&old) => old,
             _ => state.mint(),
         };
-        let catch_up = state.catch_up(req.resume);
+        let after = state.resumes(req.resume);
+        let catch_up = state.catch_up(after);
         let (sender, live) = unbounded();
         if !state.ended() {
             state.live.insert(id.clone(), sender);
@@ -241,6 +246,7 @@ impl SessionApi for FakeHost {
         Ok(Subscription {
             id,
             epoch: LogEpoch(EPOCH.into()),
+            resumed: after.is_some(),
             events: Box::pin(stream::iter(catch_up).chain(live)),
         })
     }
@@ -393,6 +399,7 @@ mod tests {
         block_on(async {
             let subscription = host.subscribe(request(resume, None)).await.unwrap();
             assert_eq!(subscription.epoch, LogEpoch(EPOCH.into()));
+            assert_eq!(subscription.resumed, replayed);
             host.push(live.clone());
             host.close(info().id).await.unwrap();
             let events: Vec<Sequenced> = subscription.events.collect().await;

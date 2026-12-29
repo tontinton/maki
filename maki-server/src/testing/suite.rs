@@ -741,6 +741,7 @@ impl Watch {
             id,
             epoch,
             mut events,
+            ..
         } = api.subscribe(request).await.expect(SUBSCRIBE_FAILED);
         let mut caught_up = Vec::new();
         while let Some(event) = events.next().await {

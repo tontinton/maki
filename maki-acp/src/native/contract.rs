@@ -191,6 +191,7 @@ async fn serve_catch_up(
     let subscribed = Subscribed {
         id: id.clone(),
         epoch: LogEpoch(EPOCH.into()),
+        resumed: subscribe.request.resume.is_some(),
     };
     host.answer(&asked, to_value(subscribed)).await;
     subscribe

@@ -307,7 +307,12 @@ async fn attach(
 ) {
     let session = request.session.clone();
     let rebind = request.rebind.clone();
-    let Subscription { id, epoch, events } = match host.subscribe(request).await {
+    let Subscription {
+        id,
+        epoch,
+        resumed,
+        events,
+    } = match host.subscribe(request).await {
         Ok(subscription) => subscription,
         Err(e) => {
             lock(&subscribing).remove(&stream);
@@ -322,6 +327,7 @@ async fn attach(
     let answer = encode(Subscribed {
         id: id.clone(),
         epoch,
+        resumed,
     });
     {
         let mut waiting = lock(&subscribing);

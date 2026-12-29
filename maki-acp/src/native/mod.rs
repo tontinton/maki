@@ -89,6 +89,7 @@ pub(crate) struct Subscribe {
 pub(crate) struct Subscribed {
     pub(crate) id: SubscriptionId,
     pub(crate) epoch: LogEpoch,
+    pub(crate) resumed: bool,
 }
 
 #[derive(Serialize, Deserialize)]

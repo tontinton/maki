@@ -231,10 +231,12 @@ impl EventLog {
         rebind: Option<SubscriptionId>,
     ) -> Subscription {
         let head = self.head;
-        let mut catchup = resume
+        let replay = resume
             .filter(|point| point.epoch == self.epoch)
-            .and_then(|point| self.after(point.seq))
-            .unwrap_or_else(|| prefix(&self.view, head).into_iter().map(Arc::new).collect());
+            .and_then(|point| self.after(point.seq));
+        let resumed = replay.is_some();
+        let mut catchup =
+            replay.unwrap_or_else(|| prefix(&self.view, head).into_iter().map(Arc::new).collect());
         catchup.push(replay_complete(head));
         let (feed, live) = channel(self.feed_capacity + END_SLOT);
         self.streams += 1;
@@ -265,6 +267,7 @@ impl EventLog {
         Subscription {
             id: id.clone(),
             epoch: self.epoch.clone(),
+            resumed,
             events: Box::pin(Feed {
                 catchup: catchup.into_iter(),
                 live,
@@ -428,6 +431,7 @@ impl Ended {
         Some(Subscription {
             id: id.clone(),
             epoch: self.epoch.clone(),
+            resumed: true,
             events: Box::pin(Feed {
                 catchup: catchup.into_iter(),
                 live,
@@ -1039,6 +1043,7 @@ mod tests {
         let mut subscription = log.attach(subscriber(), Some(resume), None);
 
         let expected: Vec<Seq> = (after + 1..=TITLES).map(Seq).collect();
+        assert!(subscription.resumed);
         assert_eq!(catch_up(&mut subscription).await, expected);
     }
 
@@ -1122,6 +1127,7 @@ mod tests {
 
         let mut subscription = log.attach(subscriber(), resume, None);
 
+        assert!(!subscription.resumed);
         let seqs = catch_up(&mut subscription).await;
         assert!(!seqs.is_empty());
         assert!(seqs.iter().all(|seq| *seq == Seq(TITLES)), "{seqs:?}");
@@ -1190,6 +1196,7 @@ mod tests {
         let seqs: Vec<Seq> = read.iter().map(|event| event.seq).collect();
         let expected: Vec<Seq> = (resume.seq.0 + 1..=head).chain([head]).map(Seq).collect();
         assert_eq!(rebound.id, cut_off.id);
+        assert!(rebound.resumed);
         assert_eq!(seqs, expected);
         assert!(
             matches!(

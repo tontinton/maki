@@ -385,7 +385,7 @@ exists: prompt editing is the same temp file round trip.
 ## 15. Commands carry their sender and key
 
 **Decision.** `subscribe` takes a `SubscribeRequest` and returns a
-`Subscription { id, epoch, events }`. `send(sub, key, cmd)` takes that `SubscriptionId`
+`Subscription { id, epoch, resumed, events }`. `send(sub, key, cmd)` takes that `SubscriptionId`
 instead of a `SessionId`: the subscription names both the session and the sender. `key`
 is a client-minted `CommandKey` that makes every command idempotent. `Sequenced::by`
 names the subscription whose command caused an event. A full-replace `Clients` event
@@ -639,15 +639,17 @@ Replaced by decision 27: a session whose host crashed is a stored one.
 `Seq` counts within it. `subscribe` resumes from a `ResumePoint { epoch, seq }`. In the
 current epoch the host replays the logged events after `seq`. With no resume point, an
 unknown or mismatched epoch, or a `seq` the log no longer holds, it sends the prefix of
-decision 11 instead. Both end in `ReplayComplete`, whose `seq` is the next resume point.
+decision 11 instead. `Subscription::resumed` says which of the two it is, so no client
+guesses it. Both end in `ReplayComplete`, whose `seq` is the next resume point.
 `RunId` is a host-minted string like the other ids.
 
 **Why.** `Seq` and a run counter restart with the host, so a resubscribe at `seq` 5000
 or a stale `CancelTarget::Run` would silently hit the wrong log or run.
 
 **Consequences.**
-- Prefix events carry the `seq` the prefix folds up to, so a client takes its resume
-  point only from `ReplayComplete` or a later event.
+- Prefix events carry the `seq` the prefix folds up to, so a client takes no resume point
+  from one. It folds a prefix once it is whole. A replay is as good as live: the tab
+  follows it event by event, and one that breaks off goes on where it stopped.
 - The host drops a subscriber that falls too far behind instead of buffering without
   bound. Its stream ends without `SessionEnded`, and it resumes and rebinds like after
   any dropped connection.
@@ -833,7 +835,7 @@ and result are the `maki-protocol` types:
 | `maki/open` | `OpenSession` | `SessionInfo` |
 | `maki/list` | `ListFilter` | `{ sessions: [SessionSummary] }` |
 | `maki/send` | `{ subscription, key, command }` | `CommandAck` |
-| `maki/subscribe` | `{ stream, request: SubscribeRequest }` | `{ id, epoch }` |
+| `maki/subscribe` | `{ stream, request: SubscribeRequest }` | `{ id, epoch, resumed }` |
 | `maki/detach` | `{ subscription }` | `{}` |
 | `maki/close` | `{ session }` | `SessionTotals` |
 | `maki/delete` | `{ session }` | `{}` |
@@ -901,9 +903,8 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   stream rebinds from its resume point. Calls wait for that, and never get a connection
   that already closed. Calls in flight fail with `ApiError::Transport`, and the caller
   sends again under the same key.
-- **A rebound stream goes on** only if the host takes the same id back in the same epoch
-  and the catch-up is exactly the logged events after the resume point, so the caller
-  has nothing new to fold. Else the stream ends and the caller subscribes again, as after
+- **A rebound stream goes on** only if the host takes the same id back and `resumed`, so
+  the caller has nothing new to fold. Else the stream ends and the caller subscribes again, as after
   any lost connection. A connection lost again mid-rebind leaves the stream to the next
   one. A caller that drops its stream cancels its rebind.
 - **Attendance across a rebind.** A rebind sends the last `Attend` asked for, not the

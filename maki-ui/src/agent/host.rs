@@ -580,7 +580,7 @@ impl TabHost {
             ..
         } = subscription;
         self.subscribed(id);
-        // Moves on only once a catch-up came through, so one that breaks off starts over.
+        // Behind the last event the tab took in, so one that breaks off goes on from there.
         let mut resume = ResumePoint { epoch, seq: Seq(0) };
         let mut new_epoch = None;
         let mut ended = false;
@@ -601,7 +601,7 @@ impl TabHost {
                         ended |= told.origin.is_none()
                             && matches!(told.event, SessionEvent::SessionEnded { .. });
                         self.hear(told);
-                        if self.catch_up.is_none() {
+                        if !self.holds_back() {
                             resume.seq = seq;
                             if let Some((epoch, before)) = new_epoch.take().zip(before)
                                 && epoch != resume.epoch
@@ -611,12 +611,12 @@ impl TabHost {
                             }
                         }
                     }
-                    None if ended && self.catch_up.is_none() => return true,
+                    None if ended && !self.holds_back() => return true,
                     None => again = session.resubscribe(resume.clone()).fuse(),
                 },
                 subscribed = &mut again, if !is_attached => match subscribed {
                     Ok(subscription) => {
-                        let catch_up = CatchUp::after(&resume, &subscription.epoch);
+                        let catch_up = CatchUp::after(&resume.epoch, &subscription);
                         self.rebound(subscription.id, catch_up);
                         new_epoch = Some(subscription.epoch);
                         events = subscription.events;
@@ -737,20 +737,22 @@ impl TabHost {
         self.own.push(id);
     }
 
-    /// Only its later events tell a rebuilt catch-up from a replay, so either
-    /// is held until it completes.
+    /// Whether what the tab hears now waits until the catch-up is whole.
+    fn holds_back(&self) -> bool {
+        self.catch_up.as_ref().is_some_and(|it| it.rebuilt)
+    }
+
+    /// A replay goes on from what the tab heard last, so it is followed as if it were live.
     fn hear(&mut self, told: Sequenced) {
-        let Some(mut catch_up) = self.catch_up.take() else {
-            return self.follow(told);
-        };
-        if catch_up.heard(told) {
-            self.catch_up = Some(catch_up);
-        } else if catch_up.rebuilt {
-            self.resync(catch_up);
-        } else {
-            for told in catch_up.told {
-                self.follow(told);
+        let is_whole = matches!(told.event, SessionEvent::ReplayComplete);
+        match &mut self.catch_up {
+            Some(catch_up) if catch_up.rebuilt && !is_whole => catch_up.told.push(told),
+            Some(_) if is_whole => {
+                if let Some(rebuilt) = self.catch_up.take().filter(|it| it.rebuilt) {
+                    self.resync(rebuilt);
+                }
             }
+            _ => self.follow(told),
         }
     }
 
@@ -894,7 +896,7 @@ impl TabHost {
                 spent: end.spent,
             };
             let event = Sequenced {
-                seq: catch_up.next,
+                seq: catch_up.told.last().map_or(Seq(0), |told| told.seq),
                 origin: None,
                 by: None,
                 event,
@@ -1199,18 +1201,16 @@ fn drained(drain: Option<Drain>) -> Option<HostUpdate> {
     drain.map(|Drain { run_id }| HostUpdate::Drained { run_id })
 }
 
-/// The catch-up after a subscribe, whole. A replay of the log goes on from
-/// what the tab saw last, but one the host rebuilt from its fold tells the
-/// session from its start, and announces only the asks still pending
-/// (decision 11).
+/// The catch-up after a subscribe. One the host rebuilt from its fold tells
+/// the session from its start, and announces only the asks still pending
+/// (decision 11), so it counts only once it is whole.
 struct CatchUp {
     /// The tab's first, right after it attached.
     attaching: bool,
-    /// The seq a replay of the log goes on with.
-    next: Seq,
     /// The host lost all it had only in memory.
     restarted: bool,
     rebuilt: bool,
+    /// What came so far of a rebuilt one.
     told: Vec<Sequenced>,
 }
 
@@ -1218,44 +1218,25 @@ impl CatchUp {
     fn attaching() -> Self {
         Self {
             attaching: true,
-            next: Seq(0),
             restarted: false,
             rebuilt: true,
             told: Vec::new(),
         }
     }
 
-    /// From `resume`, on the log of `epoch`. A log of another epoch has
-    /// nothing to replay from it.
-    fn after(resume: &ResumePoint, epoch: &LogEpoch) -> Self {
-        let restarted = resume.epoch != *epoch;
+    /// Of a tab that knows the log of `last` so far.
+    fn after(last: &LogEpoch, subscription: &Subscription) -> Self {
         Self {
             attaching: false,
-            next: Seq(resume.seq.0 + 1),
-            restarted,
-            rebuilt: restarted,
+            restarted: subscription.epoch != *last,
+            rebuilt: !subscription.resumed,
             told: Vec::new(),
         }
     }
 
-    /// A replay goes on from the resume point a seq at a time, and every
-    /// event of a rebuilt catch-up carries the seq it folds up to
-    /// (decision 21), so a seq out of that step tells them apart. `false`
-    /// once it is complete.
-    fn heard(&mut self, told: Sequenced) -> bool {
-        if matches!(told.event, SessionEvent::ReplayComplete) {
-            return false;
-        }
-        self.rebuilt |= told.seq != self.next;
-        self.next = Seq(told.seq.0 + 1);
-        self.told.push(told);
-        true
-    }
-
-    /// The asks still pending after a rebuilt catch-up. `None` after a
-    /// replay, which settled the rest itself, and for a tab that had none.
+    /// The asks still pending. `None` for a tab that had none.
     fn standing(&self) -> Option<Vec<AskId>> {
-        (self.rebuilt && !self.attaching).then(|| {
+        (!self.attaching).then(|| {
             self.told
                 .iter()
                 .filter_map(|told| match &told.event {
@@ -1868,28 +1849,26 @@ mod tests {
     /// Only a catch-up the host rebuilt from its fold says which asks still
     /// stand: it announces no other. A replay of the log settles the rest
     /// itself.
-    #[test_case(EPOCH, [RESUMED_AT + 1, RESUMED_AT + 2], None ; "a_replay_of_the_log")]
-    #[test_case(EPOCH, [HEAD, HEAD], Some(STANDING) ; "a_prefix_of_the_fold")]
-    #[test_case(EPOCH, [RESUMED_AT + 1, RESUMED_AT + 1], Some(STANDING) ; "a_prefix_one_event_on")]
-    #[test_case(NEW_EPOCH, [RESUMED_AT + 1, RESUMED_AT + 2], Some(STANDING) ; "a_log_of_another_epoch")]
-    fn only_a_rebuilt_catch_up_says_which_asks_stand(
-        epoch: &str,
-        seqs: [u64; 2],
-        standing: Option<&str>,
-    ) {
-        let [first, second] = seqs;
-        let mut catch_up = CatchUp::after(&resumed(), &LogEpoch(epoch.into()));
+    #[test_case(true, None ; "a_replay_of_the_log")]
+    #[test_case(false, Some(STANDING) ; "a_prefix_of_the_fold")]
+    fn only_a_rebuilt_catch_up_says_which_asks_stand(resumed: bool, standing: Option<&str>) {
+        let mut told = Hosted::new();
+        told.back(OWN, resumed);
         let ask = SessionEvent::Ask {
             id: AskId(STANDING.into()),
             ask: Ask::Permission(asked()),
         };
+        for event in [ask, SessionEvent::ReplayComplete] {
+            told.host.hear(at(HEAD, event));
+        }
 
-        catch_up.heard(at(first, skipped()));
-        catch_up.heard(at(second, ask));
-        catch_up.heard(at(second, SessionEvent::ReplayComplete));
-
+        let updates = iter::from_fn(|| told.updates.try_recv().ok());
+        let said = updates.filter_map(|update| match update {
+            HostUpdate::AsksStanding { asks } => Some(asks),
+            _ => None,
+        });
         let expected = standing.map(|id| vec![AskId(id.into())]);
-        assert_eq!(catch_up.standing(), expected);
+        assert_eq!(said.collect::<Vec<_>>(), Vec::from_iter(expected));
     }
 
     const PROMPT: &str = "run the tests";
@@ -1897,13 +1876,6 @@ mod tests {
     const NEXT_RUN: &str = "run-2";
     const ELSEWHERE: &str = "item-of-a-phone";
     const DRAWN_ONCE: &str = "a prompt's bubble shows once, whatever the tab missed";
-
-    fn resumed() -> ResumePoint {
-        ResumePoint {
-            epoch: LogEpoch(EPOCH.into()),
-            seq: Seq(RESUMED_AT),
-        }
-    }
 
     /// The tab's end of a session the test tells, and a tab that sent one
     /// prompt there and queued another behind it.
@@ -1966,10 +1938,16 @@ mod tests {
             self.take();
         }
 
+        /// The tab subscribed again, as `id`, to the log it was on.
+        fn back(&mut self, id: &str, resumed: bool) {
+            let again = streamed(EPOCH, resumed, Vec::new());
+            let catch_up = CatchUp::after(&again.epoch, &again);
+            self.host.rebound(SubscriptionId(id.into()), catch_up);
+        }
+
         /// The tab was behind, and the host tells `prefix` from its fold.
         fn rebuild(&mut self, prefix: Vec<SessionEvent>) {
-            let catch_up = CatchUp::after(&resumed(), &LogEpoch(EPOCH.into()));
-            self.host.rebound(SubscriptionId(OWN.into()), catch_up);
+            self.back(OWN, false);
             for event in prefix {
                 self.hear(HEAD, event);
             }
@@ -2171,22 +2149,24 @@ mod tests {
         }
     }
 
-    fn streamed(epoch: &str, told: Vec<Sequenced>) -> Subscription {
+    fn streamed(epoch: &str, resumed: bool, told: Vec<Sequenced>) -> Subscription {
         Subscription {
             id: SubscriptionId(OWN.into()),
             epoch: LogEpoch(epoch.into()),
+            resumed,
             events: stream::iter(told).boxed(),
         }
     }
 
     /// A far host tells its catch-up over time, so the link can break in the middle. What
-    /// came so far tells the tab nothing, and says not where to go on.
+    /// came so far of one it rebuilt tells the tab nothing, and says not where to go on.
     #[tokio::test]
     async fn a_catch_up_that_breaks_off_starts_over() {
         let mut told = Hosted::new();
         told.host.catch_up = Some(CatchUp::attaching());
         let first = streamed(
             EPOCH,
+            false,
             vec![
                 at(RESUMED_AT, SessionEvent::ReplayComplete),
                 at(RESUMED_AT + 1, skipped()),
@@ -2194,8 +2174,12 @@ mod tests {
         );
         let port = Scripted::default();
         port.streams.lock().unwrap().extend([
-            streamed(NEW_EPOCH, vec![at(HEAD, skipped())]),
-            streamed(NEW_EPOCH, vec![at(HEAD, SessionEvent::ReplayComplete)]),
+            streamed(NEW_EPOCH, false, vec![at(HEAD, skipped())]),
+            streamed(
+                NEW_EPOCH,
+                false,
+                vec![at(HEAD, SessionEvent::ReplayComplete)],
+            ),
         ]);
 
         assert!(!told.host.listen(&port, first).await);
@@ -2212,27 +2196,51 @@ mod tests {
         assert_eq!(*resumed, [seen.clone(), seen, caught_up]);
     }
 
-    /// The session ended while the tab was away, and the link breaks again before the tab
-    /// has all of it.
+    /// On a link that drops all the time a long replay still gets through, a part each time.
     #[tokio::test]
-    async fn an_end_the_tab_heard_half_of_is_asked_for_again() {
+    async fn a_replay_that_breaks_off_goes_on_where_it_stopped() {
         let mut told = Hosted::new();
         told.host.catch_up = Some(CatchUp::attaching());
-        let first = streamed(EPOCH, vec![at(RESUMED_AT, SessionEvent::ReplayComplete)]);
-        let ended = || {
-            let ended = SessionEvent::SessionEnded {
-                reason: EndReason::Closed,
-                failure: None,
-                totals: SessionTotals::default(),
-            };
-            at(RESUMED_AT + 1, ended)
-        };
-        let whole = at(RESUMED_AT + 1, SessionEvent::ReplayComplete);
+        let caught_up = |seq| at(seq, SessionEvent::ReplayComplete);
+        let first = streamed(EPOCH, false, vec![caught_up(RESUMED_AT)]);
+        let mut missed: Vec<_> = (1..=3).map(|nth| at(RESUMED_AT + nth, skipped())).collect();
+        let rest = vec![missed.remove(2), caught_up(RESUMED_AT + 3)];
         let port = Scripted::default();
-        port.streams.lock().unwrap().extend([
-            streamed(EPOCH, vec![ended()]),
-            streamed(EPOCH, vec![ended(), whole]),
-        ]);
+        let replays = [missed, rest].map(|part| streamed(EPOCH, true, part));
+        port.streams.lock().unwrap().extend(replays);
+
+        assert!(!told.host.listen(&port, first).await);
+
+        let resumed = port.resumed.lock().unwrap();
+        let resumed: Vec<_> = resumed.iter().map(|point| point.seq.0).collect();
+        assert_eq!(resumed, [0, 2, 3].map(|heard| RESUMED_AT + heard));
+        let updates = iter::from_fn(|| told.updates.try_recv().ok());
+        let heard = updates.filter_map(|update| match update {
+            HostUpdate::Session(told) => Some(told.event.seq.0 - RESUMED_AT),
+            _ => None,
+        });
+        assert_eq!(heard.collect::<Vec<_>>(), [1, 2, 3], "{TOLD_TWICE}");
+    }
+
+    /// The session ended while the tab was away, and the link breaks again right behind the
+    /// word of it.
+    #[tokio::test]
+    async fn an_end_in_a_replay_that_breaks_off_is_told_once() {
+        let mut told = Hosted::new();
+        told.host.catch_up = Some(CatchUp::attaching());
+        let first = streamed(
+            EPOCH,
+            false,
+            vec![at(RESUMED_AT, SessionEvent::ReplayComplete)],
+        );
+        let ended = SessionEvent::SessionEnded {
+            reason: EndReason::Closed,
+            failure: None,
+            totals: SessionTotals::default(),
+        };
+        let port = Scripted::default();
+        let replay = streamed(EPOCH, true, vec![at(RESUMED_AT + 1, ended)]);
+        port.streams.lock().unwrap().push_back(replay);
 
         assert!(told.host.listen(&port, first).await);
 
@@ -2272,8 +2280,7 @@ mod tests {
     #[test]
     fn a_rewind_is_the_tabs_own_after_it_got_a_new_subscription() {
         let mut told = Hosted::new();
-        let catch_up = CatchUp::after(&resumed(), &LogEpoch(EPOCH.into()));
-        told.host.rebound(SubscriptionId(OTHER.into()), catch_up);
+        told.back(OTHER, true);
         told.host.hear(Sequenced {
             by: Some(SubscriptionId(OWN.into())),
             ..at(RESUMED_AT + 1, cut(None))

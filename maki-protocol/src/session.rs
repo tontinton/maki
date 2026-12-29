@@ -203,8 +203,8 @@ pub struct SubscribeRequest {
     pub rebind: Option<SubscriptionId>,
 }
 
-/// Where a subscriber left off. Taken only from `ReplayComplete` or a later
-/// event, since a prefix's events all share the `seq` it folds up to.
+/// Where a subscriber left off. Never taken from an event of a prefix, since
+/// those all share the `seq` it folds up to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResumePoint {
     pub epoch: LogEpoch,
@@ -215,6 +215,9 @@ pub struct Subscription {
     pub id: SubscriptionId,
     /// The epoch every `seq` of `events` belongs to.
     pub epoch: LogEpoch,
+    /// Whether the catch-up goes on right behind the resume point. If not, it tells the
+    /// session from its start.
+    pub resumed: bool,
     pub events: EventStream,
 }
 

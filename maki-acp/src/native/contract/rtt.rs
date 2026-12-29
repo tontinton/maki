@@ -131,8 +131,13 @@ async fn a_resumed_stream_replays_exactly_what_came_after_its_resume_point(laten
                 }),
                 ..subscribe_request(&session)
             };
-            let Subscription { id, mut events, .. } =
-                remote.subscribe(request).await.expect(SUBSCRIBE_FAILED);
+            let Subscription {
+                id,
+                resumed,
+                mut events,
+                ..
+            } = remote.subscribe(request).await.expect(SUBSCRIBE_FAILED);
+            assert!(resumed, "{NOT_EXACT} {at}");
             let mut replayed = Vec::new();
             let complete = loop {
                 let event = events.next().await.expect(STREAM_ENDED);
