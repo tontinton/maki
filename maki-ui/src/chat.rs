@@ -232,6 +232,11 @@ impl Chat {
         self.messages_panel.set_restore_channel(event_tx);
     }
 
+    /// See [`MessagesPanel::restore_run`].
+    pub(crate) fn restore_run(&self) -> u64 {
+        self.messages_panel.restore_run()
+    }
+
     /// Draws `event` of the thread this chat shows. The App draws what takes
     /// more than this chat to place: the calls and their bodies, the subagents
     /// and the bubble of a queued item.

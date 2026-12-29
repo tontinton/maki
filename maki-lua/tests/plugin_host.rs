@@ -3029,6 +3029,139 @@ fn click_fallback_restores_when_warm_missing() {
     );
 }
 
+const PARKED_RESTORE_TOOL: &str = "parked_restore";
+const PARKED_ID: &str = "parked-restore-1";
+
+/// The first restore parks until [`PARKED_RELEASE_TOOL`] runs. A view says why
+/// it was restored and how many clicks it took.
+fn parked_restore_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"local release, released
+        local parked = false
+        maki.api.register_tool({{
+            name = "{PARKED_RESTORE_TOOL}",
+            description = "parks its first restore",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return "done" end,
+            restore = function(input, output, is_error, rctx)
+                local clicks = 0
+                local buf = maki.ui.buf()
+                local function draw()
+                    buf:set_lines({{ rctx:restore_reason() .. " " .. clicks }})
+                end
+                draw()
+                buf:on("click", function()
+                    clicks = clicks + 1
+                    draw()
+                end)
+                if not parked then
+                    parked = true
+                    if not released then
+                        maki.async.await(1, function(cb) release = cb end)
+                    end
+                end
+                return {{ body = buf }}
+            end
+        }})
+        maki.api.register_tool({{
+            name = "{PARKED_RELEASE_TOOL}",
+            description = "lets the first restore go on",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                if release then release() else released = true end
+                return "released"
+            end
+        }})"#,
+    );
+    host.load_source("parked_restore_plugin", &src).unwrap();
+    (reg, host)
+}
+
+fn parked_restore_item(chat: MakiId, clicks: usize) -> maki_lua::RestoreItem {
+    maki_lua::RestoreItem {
+        tool: Arc::from(PARKED_RESTORE_TOOL),
+        ..warm_restore_item(chat, PARKED_ID, vec![0; clicks])
+    }
+}
+
+/// The restore of the first click ends long after the last one was asked for,
+/// and still the row ends with all of them.
+#[test_case::test_case(2 ; "two_clicks")]
+#[test_case::test_case(9 ; "nine_clicks")]
+fn quick_clicks_on_a_cold_row_count_in_order(clicks: usize) {
+    let chat = MakiId::generate();
+    let (reg, host) = parked_restore_host();
+    let (tx, mut views) = unbounded_channel();
+    let eh = host.event_handle();
+    for so_far in 1..=clicks {
+        eh.request_answered_click(
+            chat,
+            PARKED_ID.to_owned(),
+            0,
+            EventSender::new(tx.clone(), 0),
+            Some(parked_restore_item(chat, so_far)),
+        );
+    }
+    exec_tool(&reg, PARKED_RELEASE_TOOL, json!({})).expect("release");
+    barrier(&host);
+
+    assert_eq!(
+        snapshot_texts(&mut views, PARKED_ID),
+        ["rerender 1".to_owned(), format!("rerender {clicks}")]
+    );
+}
+
+/// A tool acts on a load alone, so a click that takes the place of one loads.
+#[test]
+fn a_click_that_replaces_a_waiting_load_loads() {
+    let chat = MakiId::generate();
+    let (reg, host) = parked_restore_host();
+    let (tx, mut views) = unbounded_channel();
+    let tx = EventSender::new(tx, 0);
+    let eh = host.event_handle();
+    eh.request_restore(parked_restore_item(chat, 0), tx.clone());
+    let load = maki_lua::RestoreItem {
+        reason: maki_lua::RestoreReason::Load,
+        ..parked_restore_item(chat, 0)
+    };
+    eh.request_restore(load, tx.clone());
+    let click = Some(parked_restore_item(chat, 1));
+    eh.request_answered_click(chat, PARKED_ID.to_owned(), 0, tx, click);
+    exec_tool(&reg, PARKED_RELEASE_TOOL, json!({})).expect("release");
+    barrier(&host);
+
+    assert_eq!(
+        snapshot_texts(&mut views, PARKED_ID),
+        ["rerender 0", "load 1"]
+    );
+}
+
+/// A subagent shares the session of its parent and can have a call of the same
+/// id. Its row is another one.
+#[test]
+fn a_restore_waits_for_none_of_another_task() {
+    const TASK: &str = "task-1";
+    let chat = MakiId::generate();
+    let (reg, host) = parked_restore_host();
+    let eh = host.event_handle();
+    let (tx, mut parked) = unbounded_channel();
+    eh.request_restore(parked_restore_item(chat, 0), EventSender::new(tx, 0));
+    let (tx, mut views) = unbounded_channel();
+    let of_task = maki_lua::RestoreItem {
+        task_id: Some(Arc::from(TASK)),
+        ..parked_restore_item(chat, 1)
+    };
+    eh.request_restore(of_task, EventSender::new(tx, 0));
+
+    assert_eq!(next_view(&mut views, PARKED_ID), "rerender 1");
+    exec_tool(&reg, PARKED_RELEASE_TOOL, json!({})).expect("release");
+    assert_eq!(next_view(&mut parked, PARKED_ID), "rerender 0");
+}
+
 /// A warm hit whose root buf has no click handler must still consume
 /// the fallback: some plugins wire clicks only in `restore`.
 #[test]

@@ -24,6 +24,7 @@ use super::{
     NoticeDetail, PluginItemRole, ToolRole, ToolStatus, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
+use crate::app::RESTORE_RUNS_FROM;
 use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
@@ -38,6 +39,7 @@ use ratatui_image::picker::Picker;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
@@ -74,6 +76,18 @@ const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.25;
 /// What a plugin repeats in a dim span to make a row reach the right edge.
 const FILL_CHARS: [char; 2] = [' ', '─'];
+static NEXT_RESTORE_RUN: AtomicU64 = AtomicU64::new(RESTORE_RUNS_FROM);
+
+/// Who drew the body a row shows.
+#[derive(PartialEq)]
+enum BodyBy {
+    /// The host, patch by patch since a `Replace`.
+    Host,
+    /// A click on a call that is over for Lua. What the host still sends of it
+    /// was drawn before.
+    Click,
+}
+
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
@@ -117,14 +131,15 @@ pub struct MessagesPanel {
     /// built. A chatty call patches many times a frame, so [`Self::view`]
     /// builds each once.
     patched_bodies: HashSet<String>,
-    /// Rows whose body is the host's, patch by patch since a `Replace`. See
-    /// [`Self::needs_whole_body`].
-    host_bodies: HashSet<String>,
+    /// By row. A restored body is nobody's, see [`Self::needs_whole_body`].
+    bodies: HashMap<String, BodyBy>,
     #[cfg(test)]
     rebuilds: usize,
     tool_output_lines: ToolOutputLines,
     lua_event_handle: EventHandle,
     restore_event_tx: Option<EventSender>,
+    /// Stamped on all that Lua sends for this panel, and on nothing else.
+    restore_run: u64,
     /// Calls whose restore waits until their segment nears the viewport, so
     /// loading a long transcript costs what is on screen, not every call in
     /// it. Ids only: the item is built when it goes out, so the output of a
@@ -184,12 +199,13 @@ impl MessagesPanel {
             expanded_tools: HashMap::new(),
             lua_clicks: HashMap::new(),
             patched_bodies: HashSet::new(),
-            host_bodies: HashSet::new(),
+            bodies: HashMap::new(),
             #[cfg(test)]
             rebuilds: 0,
             tool_output_lines: ui_config.tool_output_lines,
             lua_event_handle,
             restore_event_tx: None,
+            restore_run: NEXT_RESTORE_RUN.fetch_add(1, Ordering::Relaxed),
             pending_restores: HashSet::new(),
             thinking_lines: ui_config.thinking_lines,
             live_thinking_expanded: false,
@@ -203,7 +219,11 @@ impl MessagesPanel {
     }
 
     pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
-        self.restore_event_tx = event_tx;
+        self.restore_event_tx = event_tx.map(|tx| tx.with_run_id(self.restore_run));
+    }
+
+    pub(crate) fn restore_run(&self) -> u64 {
+        self.restore_run
     }
 
     pub(crate) fn set_chat(&mut self, session_id: MakiId, task_id: Option<Arc<str>>) {
@@ -316,7 +336,7 @@ impl MessagesPanel {
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.patched_bodies.clear();
-        self.host_bodies.clear();
+        self.bodies.clear();
         self.rebake_requested.clear();
         self.pending_restores.clear();
         self.highlight_segment = None;
@@ -352,7 +372,7 @@ impl MessagesPanel {
     /// its index.
     fn open_row(&mut self, id: String, tool: Arc<str>) -> usize {
         self.flush();
-        self.host_bodies.remove(&id);
+        self.bodies.remove(&id);
         let role = DisplayRole::Tool(Box::new(ToolRole {
             id,
             status: ToolStatus::InProgress,
@@ -442,6 +462,9 @@ impl MessagesPanel {
     /// A change to the body of `tool_id`, a call's or a part's. It extends the
     /// row's own lines in place, so a long output is never copied per patch.
     pub fn tool_body(&mut self, tool_id: &str, patch: &ToolBodyPatch) {
+        if self.bodies.get(tool_id) == Some(&BodyBy::Click) {
+            return;
+        }
         let theme_generation = self.theme_generation;
         let Some(msg) = self.find_tool_msg_mut(tool_id) else {
             return;
@@ -472,8 +495,8 @@ impl MessagesPanel {
         }
         truncate_to_header(&mut msg.text);
         msg.snapshot_theme_gen = theme_generation;
-        if matches!(patch, ToolBodyPatch::Replace { .. }) && !self.host_bodies.contains(tool_id) {
-            self.host_bodies.insert(tool_id.to_owned());
+        if matches!(patch, ToolBodyPatch::Replace { .. }) && !self.bodies.contains_key(tool_id) {
+            self.bodies.insert(tool_id.to_owned(), BodyBy::Host);
         }
         if !self.patched_bodies.contains(tool_id) {
             self.patched_bodies.insert(tool_id.to_owned());
@@ -481,15 +504,15 @@ impl MessagesPanel {
     }
 
     /// Whether the row of `tool_id` shows a body the host's next patch does not
-    /// start from, so it needs the whole one: a restore or a click wrote it, or
-    /// the row is new.
+    /// start from, so it needs the whole one: a restore wrote it, or the row is
+    /// new.
     pub fn needs_whole_body(&self, tool_id: &str) -> bool {
-        !self.host_bodies.contains(tool_id) && self.tool_index(tool_id).is_some()
+        !self.bodies.contains_key(tool_id) && self.tool_index(tool_id).is_some()
     }
 
     /// Takes the body off the row of `tool_id`.
     pub fn drop_tool_body(&mut self, tool_id: &str) {
-        self.host_bodies.remove(tool_id);
+        self.bodies.remove(tool_id);
         let body = self
             .find_tool_msg_mut(tool_id)
             .and_then(|msg| msg.render_snapshot.take());
@@ -1531,8 +1554,11 @@ impl MessagesPanel {
         let Some(applied_gen) = self.resolve_snapshot_gen(tool_id, theme_gen) else {
             return;
         };
-        if !is_header {
-            self.host_bodies.remove(tool_id);
+        // Only a restore names a generation.
+        match theme_gen {
+            _ if is_header => {}
+            Some(_) => _ = self.bodies.remove(tool_id),
+            None => _ = self.bodies.insert(tool_id.to_owned(), BodyBy::Click),
         }
         if let Some(msg) = self.find_tool_msg_mut(tool_id) {
             if is_header {

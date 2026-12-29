@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_int};
 use std::fmt::Display;
@@ -1040,6 +1041,10 @@ pub(crate) type TaskHandle = Arc<Mutex<TaskCell>>;
 /// can run a call of the same id at once.
 type LiveTasks = Rc<RefCell<Vec<Rc<LiveTask>>>>;
 type WarmTools = Rc<RefCell<VecDeque<WarmTool>>>;
+/// The session, the task in it and the call a restore is for.
+type RestoredRow = (Option<MakiId>, Option<Arc<str>>, String);
+/// The rows a restore is at work on, each with the newest one asked for since.
+type Restoring = Rc<RefCell<HashMap<RestoredRow, Option<(RestoreItem, EventSender)>>>>;
 
 /// What put a call in the background, worded into its receipt.
 pub(crate) enum MoveTrigger {
@@ -4046,6 +4051,7 @@ struct LuaRuntime {
     plugins: PluginMap,
     live_tasks: LiveTasks,
     warm_tools: WarmTools,
+    restoring: Restoring,
     registry: Arc<ToolRegistry>,
     tx: UnboundedSender<Request>,
     shutdown: Arc<AtomicBool>,
@@ -4169,6 +4175,7 @@ impl LuaRuntime {
             plugins,
             live_tasks,
             warm_tools: Rc::new(RefCell::new(VecDeque::new())),
+            restoring: Rc::default(),
             registry,
             tx,
             shutdown,
@@ -5194,26 +5201,55 @@ async fn run_inline_tasks(lua: &Lua, scope: &TaskScope) {
 /// Spawns one restore item as a gated task. The restore supersedes any
 /// warm click handle, so evict it first: a later click must not resurface
 /// the stale view.
+///
+/// A row has one restore at work, or the one with fewer clicks could end last
+/// and stay. Each item carries every click so far, so of those that come in
+/// meanwhile only the newest runs.
 fn spawn_restore(
     gate: &Rc<InflightGate>,
     restores: &TaskTracker,
     rt: &LuaRuntime,
-    item: RestoreItem,
+    mut item: RestoreItem,
     event_tx: maki_agent::EventSender,
 ) {
     let chat = item.session_id.as_ref().map(SessionRef::id);
     rt.evict_warm(chat, &item.tool_use_id);
+    let row = (chat, item.task_id.clone(), item.tool_use_id.clone());
+    match rt.restoring.borrow_mut().entry(row.clone()) {
+        Entry::Occupied(mut waiting) => {
+            // A load has side effects, so one that is skipped hands them on.
+            if let Some((skipped, _)) = waiting.get()
+                && skipped.reason == RestoreReason::Load
+            {
+                item.reason = RestoreReason::Load;
+            }
+            waiting.insert(Some((item, event_tx)));
+            return;
+        }
+        Entry::Vacant(idle) => {
+            idle.insert(None);
+        }
+    }
     let lua = rt.lua.clone();
     let plugins = Rc::clone(&rt.plugins);
+    let restoring = Rc::clone(&rt.restoring);
     let g = Rc::clone(gate);
     restores.spawn_local(async move {
-        // Acquired before the item starts, so its deadline measures the item's
-        // own run, not time queued behind the whole batch.
-        let slot = Some(g.acquire().await);
-        let id = item.tool_use_id.clone();
-        let theme_gen = item.theme_gen;
-        if let Some(reply) = covered(slot, restore_item(&lua, &plugins, item)).await {
-            reply.emit(&id, theme_gen, &event_tx);
+        let mut next = Some((item, event_tx));
+        while let Some((item, event_tx)) = next {
+            // Acquired before the item starts, so its deadline measures the
+            // item's own run, not time queued behind the whole batch.
+            let slot = Some(g.acquire().await);
+            let id = item.tool_use_id.clone();
+            let theme_gen = item.theme_gen;
+            if let Some(reply) = covered(slot, restore_item(&lua, &plugins, item)).await {
+                reply.emit(&id, theme_gen, &event_tx);
+            }
+            let mut restoring = restoring.borrow_mut();
+            next = restoring.get_mut(&row).and_then(Option::take);
+            if next.is_none() {
+                restoring.remove(&row);
+            }
         }
     });
 }

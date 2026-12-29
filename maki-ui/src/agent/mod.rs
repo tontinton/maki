@@ -34,7 +34,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
-use crate::app::{App, RESTORE_RUN_ID};
+use crate::app::{App, RESTORE_RUNS_FROM};
 use crate::{AppSession, Claimed};
 
 pub(crate) use self::host::{HostUpdate, Resync, Told};
@@ -160,7 +160,7 @@ impl TabSession {
         app.show_saved(self.saved.clone());
         app.plugins = self.plugins.clone();
         app.queue.set_shared(self.queue.clone());
-        let restore_tx = EventSender::new(self.agent_tx.clone(), RESTORE_RUN_ID);
+        let restore_tx = EventSender::new(self.agent_tx.clone(), RESTORE_RUNS_FROM);
         app.restore_event_tx = Some(restore_tx.clone());
         for chat in &mut app.chats {
             chat.set_restore_channel(Some(restore_tx.clone()));
@@ -1140,7 +1140,7 @@ maki.api.register_tool({
         let (provider, _reported) = recorder();
         let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
         let mut handles = spawn_on(&cell, Vec::new());
-        let first_sender = EventSender::new(handles.agent_tx.clone(), RESTORE_RUN_ID);
+        let first_sender = EventSender::new(handles.agent_tx.clone(), RESTORE_RUNS_FROM);
 
         let mut app = test_app();
         let run_id_before = app.run_id;

@@ -27,7 +27,7 @@ use maki_server::projection::{Child, Input, Projected, Projection};
 use maki_storage::id::MakiId;
 
 use super::elsewhere::project_answers;
-use super::{App, MAIN_CHAT, RESTORE_RUN_ID};
+use super::{App, MAIN_CHAT, RESTORE_RUNS_FROM};
 #[cfg(test)]
 use crate::agent::Told;
 use crate::components::messages::CallFacts;
@@ -165,12 +165,13 @@ impl App {
     pub(crate) fn hear(&mut self, envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
         // Nothing here reorders runs, so all before the tab's own are left.
         self.first_live = self.first_live.max(self.run_id);
-        if envelope.run_id != RESTORE_RUN_ID && envelope.run_id >= self.runs_from {
+        let is_restore = envelope.run_id >= RESTORE_RUNS_FROM;
+        if !is_restore && envelope.run_id >= self.runs_from {
             self.store_alone(&envelope.event, envelope.subagent.as_ref());
         }
         self.record(envelope.duplicate());
         // The host tells a missed rewind to the client that asked alone.
-        if envelope.run_id == RESTORE_RUN_ID
+        if is_restore
             || envelope.run_id < self.runs_from
             || matches!(envelope.event, AgentEvent::RewindMissed)
         {
@@ -225,8 +226,8 @@ impl App {
     /// The stream outlives a session swap, so what the session before this
     /// one still runs in the background speaks here too.
     pub(crate) fn record(&mut self, envelope: Envelope) {
-        if envelope.run_id == RESTORE_RUN_ID {
-            self.restored(envelope.event);
+        if envelope.run_id >= RESTORE_RUNS_FROM {
+            self.restored(envelope.run_id, envelope.event);
             return;
         }
         if envelope.run_id < self.runs_from {
@@ -352,8 +353,9 @@ impl App {
         results.retain(|(thread, call), _| thread != MAIN_TASK_ID || waits(call));
     }
 
-    /// A restore reply goes to the chats that have the tool.
-    fn restored(&mut self, event: AgentEvent) {
+    /// What Lua drew goes to the chat that asked under `run` alone. Another one
+    /// can have a call of the same id, and so can the session before this one.
+    fn restored(&mut self, run: u64, event: AgentEvent) {
         let (id, snapshot, theme_gen, is_header) = match event {
             AgentEvent::ToolSnapshot {
                 id,
@@ -367,17 +369,16 @@ impl App {
             } => (id, snapshot, theme_gen, true),
             _ => return,
         };
-        let mut delivered = false;
-        for chat in self.chats.iter_mut().filter(|chat| chat.has_tool(&id)) {
-            delivered = true;
-            if is_header {
-                chat.tool_header_snapshot(&id, snapshot.clone(), theme_gen);
-            } else {
-                chat.tool_snapshot(&id, snapshot.clone(), theme_gen);
-            }
-        }
-        if !delivered {
-            tracing::debug!(tool_id = %id, "restore snapshot dropped: no chat has this tool");
+        let mut chats = self.chats.iter_mut();
+        let asker = chats.find(|chat| chat.restore_run() == run && chat.has_tool(&id));
+        let Some(chat) = asker else {
+            tracing::debug!(tool_id = %id, "restore snapshot dropped: the row that asked is gone");
+            return;
+        };
+        if is_header {
+            chat.tool_header_snapshot(&id, snapshot, theme_gen);
+        } else {
+            chat.tool_snapshot(&id, snapshot, theme_gen);
         }
     }
 

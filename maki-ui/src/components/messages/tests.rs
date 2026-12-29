@@ -1750,6 +1750,24 @@ fn the_view_a_click_made_shows_on_the_finished_row() {
     );
 }
 
+/// A click can reach Lua just as the call ends, and its answer can overtake what
+/// the host still has to say of the call. That is all older. A call of the same
+/// id in a retry starts anew.
+#[test]
+fn a_late_patch_of_the_host_leaves_the_view_a_click_made() {
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    stream_body(&mut panel, "t1", 0, &["folded"]);
+
+    panel.tool_snapshot("t1", BufferSnapshot::plain_text("unfolded".into()), None);
+    stream_body(&mut panel, "t1", 0, &["folded, last"]);
+    show(&mut panel, &finished("t1"));
+    assert_eq!(first_line(&panel, "t1").as_deref(), Some("unfolded"));
+
+    pending(&mut panel, "t1", BASH_TOOL_NAME);
+    stream_body(&mut panel, "t1", 0, &["retried"]);
+    assert_eq!(first_line(&panel, "t1").as_deref(), Some("retried"));
+}
+
 /// The body carries no width, so each resize lays it out again, and a click on
 /// what it drew still names the line of the buf.
 #[test]

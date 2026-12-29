@@ -127,9 +127,9 @@ const CANCEL_MSG: &str = "Cancelled.";
 const MAIN_CHAT: usize = 0;
 const EXIT_WORD: &str = "exit";
 const EXIT_COMMAND: &str = "/exit";
-/// Bypasses the per-run staleness filter because re-bake replies
-/// don't belong to any real agent run.
-pub(crate) const RESTORE_RUN_ID: u64 = u64::MAX;
+/// From here on a number names a chat that asks Lua for its rows and no run of
+/// an agent, so the replies bypass the per-run staleness filter.
+pub(crate) const RESTORE_RUNS_FROM: u64 = 1 << 63;
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 // Short, because the flash shares the status bar with the model and cost.

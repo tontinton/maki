@@ -2739,8 +2739,8 @@ impl Subscriber for WarnCounter {
 }
 
 /// A resumed session asks Lua to restore every tool of every chat, and all the
-/// replies come back on one channel. Each must land only in the chat that owns
-/// the tool, or every other chat logs a warning for it.
+/// replies come back on one channel. Each must land only in the chat that asked,
+/// or every other chat logs a warning for it.
 #[test]
 fn restore_snapshots_reach_only_their_owning_chat() {
     const MAIN_TOOL: &str = "main_t1";
@@ -2756,17 +2756,18 @@ fn restore_snapshots_reach_only_their_owning_chat() {
     plugin_event(&mut app, tool_start(PLUGIN_TOOL, "bash"));
     let owners = [MAIN_TOOL, SUBAGENT_TOOL, PLUGIN_TOOL];
     assert_eq!(app.chats.len(), owners.len());
+    let runs: Vec<u64> = app.chats.iter().map(Chat::restore_run).collect();
 
     let restored = |id: &str| format!("restored {id}");
     let warnings = Arc::new(WarnCounter::default());
     tracing::subscriber::with_default(Arc::clone(&warnings), || {
-        for id in owners {
+        for (id, run) in iter::zip(owners, runs) {
             let event = AgentEvent::ToolHeaderSnapshot {
                 id: id.into(),
                 snapshot: BufferSnapshot::plain_text(restored(id)),
                 theme_gen: Some(theme::generation()),
             };
-            app.update(agent_msg_with_run_id(event, RESTORE_RUN_ID));
+            app.update(agent_msg_with_run_id(event, run));
         }
     });
 
@@ -2774,6 +2775,46 @@ fn restore_snapshots_reach_only_their_owning_chat() {
     for (chat, id) in app.chats.iter().zip(owners) {
         assert_eq!(chat.last_message_text(), restored(id));
     }
+}
+
+/// Some providers number their calls, so a subagent and the session before this
+/// one can have a call of the same id. Only the row that asked is drawn again.
+#[test]
+fn a_restored_row_leaves_its_namesakes_alone() {
+    const NAMESAKE: &str = "call_0";
+    const VIEW: &str = "unfolded";
+    let mut app = app_with_subagent();
+    let subagent = app.chat_of_task(TASK_ID).unwrap();
+    app.update(agent_msg(tool_start(NAMESAKE, "bash")));
+    app.update(subagent_msg(tool_start(NAMESAKE, "bash"), TASK_ID, None));
+    let runs = [MAIN_CHAT, subagent].map(|idx| app.chats[idx].restore_run());
+    let view_for = |run| {
+        let event = AgentEvent::ToolSnapshot {
+            id: NAMESAKE.into(),
+            snapshot: BufferSnapshot::plain_text(VIEW.into()),
+            theme_gen: None,
+        };
+        agent_msg_with_run_id(event, run)
+    };
+    let shown = |app: &App, idx: usize| {
+        let row = app.chats[idx].tool_message(NAMESAKE).unwrap();
+        row.render_snapshot.map(|body| body.text())
+    };
+
+    app.update(view_for(runs[1]));
+    assert_eq!(shown(&app, MAIN_CHAT), None);
+    assert_eq!(shown(&app, subagent).as_deref(), Some(VIEW));
+
+    let namesake = crate::chat::history_to_display(
+        &[tool_use_msg(NAMESAKE)],
+        &HashMap::new(),
+        &app.ui_config.tool_output_lines,
+        app.ui_config.clock_format,
+    );
+    app.reset_session();
+    app.chats[MAIN_CHAT].load_messages(namesake);
+    app.update(view_for(runs[0]));
+    assert_eq!(shown(&app, MAIN_CHAT), None);
 }
 
 /// A rewind rebuilds the main chat, not the monitor a plugin runs beside it.
