@@ -7,7 +7,7 @@ group = "Guides"
 
 # ACP (Agent Client Protocol)
 
-Run Maki inside your editor. `maki acp` starts an [ACP](https://agentclientprotocol.com/) server over stdio, so any ACP-capable editor (like [Zed](https://zed.dev/)) can drive Maki as its coding agent.
+Run Maki inside your editor. `maki acp` starts an [ACP](https://agentclientprotocol.com/) server over stdio, so any ACP-capable editor (like [Zed](https://zed.dev/)) can drive Maki as its coding agent. Maki speaks version 1 of the protocol.
 
 ```bash
 maki acp
@@ -41,7 +41,9 @@ maki acp --yolo
 maki --no-jit acp
 ```
 
-`maki acp` takes only `-m` / `--model`, `--yolo` and `--attach`. Global flags go before the subcommand: `maki --no-jit acp`, not `maki acp --no-jit`. `--allowed-tools` and `--disallowed-tools` apply to every session: `maki --allowed-tools read,grep acp`. With `--attach` the daemon's config runs each session, so `--allowed-tools`, `--disallowed-tools` and `--no-plugins` are refused.
+`maki acp` takes only `-m` / `--model`, `--yolo` and `--attach`. Global flags go before the subcommand: `maki --no-jit acp`, not `maki acp --no-jit`. `--allowed-tools` and `--disallowed-tools` apply to every session: `maki --allowed-tools read,grep acp`.
+
+With `--attach`, each session runs on its folder's config in the daemon. Flags that would not reach it are refused: `-m`, `--yolo`, `--system-prompt`, `--append-system-prompt`, `--allowed-tools`, `--disallowed-tools`, `--no-commands`, `--no-plugins`, `--trust`, `--session-id`, `--fork-session` and `--exit-on-done`.
 
 ## What works
 
@@ -77,6 +79,7 @@ Children get the same flags and log to the same stderr. They start without the v
 
 - `session/cancel` cancels the running or queued prompt, which answers `cancelled`.
 - `session/close` ends one session, cancels its prompt, and drops anything queued. Plugins get the last run's `TurnEnd` before `SessionEnd`, unless the run takes more than 5 seconds to stop.
+- A loaded session goes on with the model, thinking level, fast mode, mode and plan file it had. If its model can no longer be used, it gets the one a new session starts on.
 - Loading a session that is already open reloads only that session.
 - End of input closes every session. SIGINT and SIGTERM do the same, then exit with 130 or 143.
 - A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends the editor no text. Its cost counts toward the session, and a failure shows as a notice. `session/cancel` ends it, and a prompt sent meanwhile waits for it.
@@ -85,7 +88,7 @@ Each session starts its own [MCP](/docs/mcp/) servers: the ones configured for i
 
 ### Sessions that outlive the editor
 
-`maki acp --attach` runs every session in this machine's [`maki serve`](/docs/remote/) daemon and starts it if it is not running. Threads keep running when the editor quits, and other Maki clients can follow them. Use `"args": ["acp", "--attach"]` in the Zed setup above. It takes neither `-m` nor `--yolo`, and each folder's sessions run on that folder's config in the daemon. See [Remote Sessions](/docs/remote/#editors).
+`maki acp --attach` runs every session in this machine's [`maki serve`](/docs/remote/) daemon and starts it if it is not running. Threads keep running when the editor quits, and other Maki clients can follow them. Use `"args": ["acp", "--attach"]` in the Zed setup above. See [Remote Sessions](/docs/remote/#editors).
 
 ## Commands
 
@@ -104,44 +107,3 @@ The editor's own controls replace TUI-only commands like `/model`. Lua plugin co
 `background = true` and `background_on_timeout` move work to the background as in the TUI. No turn starts on its own, so results arrive with the next prompt. Closing the session stops the work.
 
 Moves are on by default. `maki --background-timeout 0 acp` turns them off, and other values change nothing in ACP. See [Background Tasks](/docs/background-tasks/#headless-sdk-and-acp).
-
-## ACP v2
-
-`maki acp` speaks ACP v1 and v2. The `protocolVersion` of the client's `initialize` picks one: 2 or higher gets v2, anything lower gets v1. A client that never sends `initialize` gets v1. The client may send `initialize` again until its first other request, and the last one counts.
-
-A v2 client also gets:
-
-- **Queued prompts.** A prompt sent while the session is busy is queued and answered at once with its `messageId`. If it comes from the same client in the same mode, it joins the running prompt after the current turn. Otherwise it waits its turn. A retry with the same `idempotencyKey` gets the same answer, and `$/cancel_request` takes a waiting prompt off the queue.
-- **Settings of a loaded session.** `session/load`, `session/resume` and `session/fork` go on with the model, thinking level, fast mode, mode and plan file the session had. The answer names the model and the mode, so the controls of the editor show them. A model that cannot be used any more gives way to the default one.
-- **Resume and fork.** `session/resume` sends the current state of a session. With `replayFrom` it replays the session from the start, and a Maki client can instead replay from the `seq` it last saw. `session/fork` copies a session up to the cursor the client names, or up to its latest point when it names none. A fork never splits a tool call from its result, so a cursor between the two is refused, and a fork without one leaves out a call still waiting for its result.
-- **Finer cancel.** `tool_call/cancel` and `terminal/cancel` stop one call, and `session/cancel` on a subagent's session stops that subagent.
-- **Session state.** The editor sees when a session runs and when it is idle, with the `stopReason` and token usage of each turn.
-- **Config options.** Model and mode, plus yolo as an on/off switch.
-
-### Sign in from the editor
-
-A v2 client that supports URL elicitation gets the providers Maki can sign in to (OpenAI and xAI) as `authMethods`. `auth/login` sends the sign-in page back as a URL elicitation tied to that request, and `elicitation/complete` follows once the login ends. Declining the page gives the login up. The credentials stay on the machine that runs Maki.
-
-The login opens a browser page with a local callback. It shows a device code instead when you reached the machine over SSH, or Maki runs in WSL or a container.
-
-Only one login per provider runs at a time. A second `auth/login` for it fails until the first ends.
-
-A session that needs a login shows the same page, tied to the session. Opening it answers nothing. The login finishes when the provider confirms it, or when a Maki client pastes the code with `_sh.maki/auth/code`.
-
-`auth/logout` in v2 names no provider. A Maki client names one in `_meta`, as `"sh.maki/provider": "openai"`. Without it, the client signs out only of the providers it signed in to on the same connection.
-
-### Maki extensions
-
-Maki's own clients get methods that ACP has no standard for. A client gets them when its capability `_meta` holds `"sh.maki/events": 1` and the key of each method it wants, like `"sh.maki/steer": 1`. Maki advertises the keys it serves in its own capability `_meta`, and only for commands the host supports. Any other client gets `-32601` (method not found).
-
-| Method | Key | What it does |
-|---|---|---|
-| `_sh.maki/steer` | `steer` | Sends a prompt that joins the running prompt after the current turn, or runs next when the session is idle |
-| `_sh.maki/queue/move` | `queue_move` | Moves the waiting prompt `messageId` right before the waiting prompt `beforeMessageId`, or to the end when that is left out, so prompts no longer run in the order received |
-| `_sh.maki/subagent/send` | `subagent_send` | Sends a prompt to a running subagent, where its session offers it |
-| `_sh.maki/tool/background` | `background` | Moves a running tool call to the background |
-| `_sh.maki/btw` | `btw` | Asks a side question, like `/btw` |
-| `_sh.maki/shell` | `shell` | Runs a shell command in the session |
-| `_sh.maki/reload` | `reload` | Reloads plugins and config, like `/reload` |
-| `_sh.maki/attend` | `attend` | Sets how this client answers asks: `interactive`, `unattended` or `auto_allow` |
-| `_sh.maki/auth/code` | `auth_code` | Pastes a code or redirect URL into a sign-in page |

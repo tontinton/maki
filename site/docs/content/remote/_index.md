@@ -7,11 +7,13 @@ group = "Guides"
 
 # Remote Sessions
 
-`maki serve` keeps sessions running in a background daemon, so a run goes on after the client that started it is gone. Clients reach the daemon on the same machine or over ssh: `--print`, SDK mode and a [preview of the TUI](#the-tui-on-a-host-preview) with `--remote`, editors with `maki acp --attach`, and `maki attach` to see what runs.
+`maki serve` keeps sessions running in a background daemon, so a run goes on after the client that started it is gone. `maki --remote` opens a [preview of the TUI](#the-tui-on-a-host-preview) on such a session, here or over ssh. `maki attach` lists what runs, and `maki acp --attach` connects an [editor](#editors) on the same machine.
+
+A script needs no daemon. It [runs `maki -p` over ssh](/docs/headless/#on-another-machine).
 
 ```
 laptop                                         devbox
-maki -p --remote devbox:/srv/app ── ssh ──► maki attach --stdio
+maki --remote devbox:/srv/app ──── ssh ───► maki attach --stdio
                                                     │
                                                 maki serve
                                                     ├── maki acp   sessions in /srv/app
@@ -22,7 +24,7 @@ The daemon runs no session itself. Each project folder gets one `maki acp` worke
 
 ## Start the daemon
 
-Every client except `--remote unix:` starts the daemon when it is not running, so you rarely start it by hand. When you want to:
+Every client starts the daemon when it is not running, so you rarely start it by hand. Only a `unix:` target needs one that already runs. When you want to:
 
 ```bash
 maki serve                  # start it in the background
@@ -45,12 +47,13 @@ The daemon checks every few seconds that its socket is still in place. When the 
 
 `maki serve stop --drain` waits for every run. It also waits, up to 5 minutes, for a client whose link dropped before it read the end of its session.
 
-## Run headless on a host
+## The TUI on a host (preview)
 
 ```bash
-maki -p --remote devbox:/srv/app "run the tests and fix what fails"
-maki -p --remote devbox -c "and now the lints"
-maki -p --input-format stream-json --remote devbox:/srv/app
+maki --remote devbox:/srv/app                  # a new session there
+maki --remote devbox:/srv/app -c               # its newest session
+maki --remote devbox -r <id>                   # one by id
+maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
 ```
 
 `--remote` takes one target:
@@ -63,60 +66,31 @@ maki -p --input-format stream-json --remote devbox:/srv/app
 
 `host` is anything `ssh` takes, like `me@devbox` or a `Host` alias from `~/.ssh/config`. The folder must be an absolute path.
 
-Output, exit codes and SDK messages are the same as a local run. See [Headless Mode](/docs/headless/).
-
-### What reaches the host
-
-The host runs the session on its own config. The prompt, `--image`, `-m`, `--yolo`, `--permission-mode`, `--background-timeout` and the session flags `-c`, `-r`, `--session-id` and `--fork-session` go with the run. `-c` picks the newest session the host keeps for the folder.
-
-A session you resume there goes on with the model, thinking level and fast mode it had, unless you pass `-m`. If the host can no longer use its model, the session goes on with the default model of the host, and stderr says so. A run on this machine is different: it [starts on your current model](/docs/headless/#sessions).
-
-Flags that only shape this machine's stack are refused before the run starts: `--system-prompt`, `--append-system-prompt`, `--max-turns`, `--max-budget-usd`, `--allowed-tools`, `--disallowed-tools`, `--no-commands`, `--trust` and `--no-plugins`. Put those settings in the host's config instead.
-
-### When the link drops
-
-The run goes on in the daemon. The client dials again over ssh, takes its stream back from the last event it read, and sends again a command the drop cut off. The host acts on it once.
-
-A link can also go silent while it stays open, like when ssh stalls. ssh keepalives only check the network, so the client also asks the host for its info every 10 seconds. If no answer comes and nothing moves on the link in either direction for 10 seconds, the client treats it as dropped and dials again. A slow link that still carries a large upload or answer is kept.
-
-Only the first dial can ask you for something. A later one has no terminal and runs with `BatchMode=yes`, so ssh refuses a login where it would have asked for a password. An `SSH_ASKPASS` program or `sshpass` only answers the first dial too, so a script that logs in with a password ends when the link drops. Give it a key instead. When ssh refuses such a login, the client ends at once and says why. A network that is down is dialed again.
-
-Your `StrictHostKeyChecking` setting also counts for a later dial. With `ask`, the ssh default, a host key that is new or has changed is refused. `accept-new` takes a new key and `no` takes both.
-
-The client keeps dialing for as long as the host keeps its place in the stream, 5 minutes. Each of these dials gives up after 30 seconds. When the stream ends before the session does, like after a refused login or 5 minutes out of reach, the client ends with an `error_during_execution` result and exit code 1. The result names the session and how to pick it up, like `-r <id> --remote devbox:/srv/app`. The run still finishes on the host and the session is saved there.
-
-`Ctrl+C` and SIGTERM cancel the run on the host, as they stop a local run. The session stays on the host. ssh ignores `Ctrl+C`, so the link stays up to carry the cancel. If the host does not take it within 10 seconds, the client says on stderr that the run may still be going on the host, names the session, and exits.
-
-### Prompts on the host
-
-`-p` denies a permission prompt at once, as a local run does. In SDK mode the prompt goes to the client as a `can_use_tool` request. A prompt that no attached client can answer waits as the host's [`unattended_asks`](/docs/configuration/#top-level) says.
-
-A folder whose shared project config the host has not trusted asks the attached client whether to trust it. An answer that changes the trust restarts the folder's worker, and so does a prompt sent after `maki trust add` or `maki trust remove` changed it on the host. Queued work moves to the new worker only for a session that a client still watches. Work whose client left is dropped, so it never runs with nobody watching.
-
-`-p` and SDK mode cannot answer, so they end at once with an error naming the folder. They take their prompt back off the host and delete the session they started, or close the one they resumed, so nothing runs there later when the folder is trusted. Run `maki trust add <folder>` on the host first. See [Folder Trust](/docs/folder-trust/).
-
-## The TUI on a host (preview)
-
-```bash
-maki --remote devbox:/srv/app                  # a new session there
-maki --remote devbox:/srv/app -c               # its newest session
-maki --remote devbox -r <id>                   # one by id
-maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
-```
-
-`--remote` without `-p` opens the TUI on a session of the host. It takes the [targets](#run-headless-on-a-host) of a headless run, `-c`, `-r`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
+Beside the target, the TUI takes `-c`, `-r`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
 
 Quitting leaves the session as it is, and a run goes on. Maki then prints the command that opens the session again, and any prompt that never got there. The draft in the input comes back with the session.
 
 `-c` and `-r` open a session with the model, thinking level, fast mode, mode and plan file it had. `-m` picks another model. If the host can no longer use the model, the chat says so and the session goes on with the default model of the host. `--yolo` never comes back by itself, so pass it again.
 
-A second terminal can open the same session. A permission prompt or a question shows in both until one of them answers. A folder the host has no trust decision for asks about that first. The trust question takes no key until you have stopped typing for half a second, so the end of a sentence never answers it.
+A second terminal can open the same session. A permission prompt or a question shows in both until one of them answers. With no client attached that can answer, it waits as the host's [`unattended_asks`](/docs/configuration/#top-level) says.
+
+A folder the host has no trust decision for asks about that first. The trust question takes no key until you have stopped typing for half a second, so the end of a sentence never answers it.
 
 `/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it, and `Ctrl+P` goes to the next open session.
 
-The status bar shows the host before the folder. When the link drops, it shows how long the host has been away and the last error from ssh. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new` and `/fork` are refused until then, since the session may have moved on. Maki dials for as long as the TUI runs. It gives up when ssh refuses the login, or when the host takes the login and hangs up five times in a row. Then quit, and open the session again.
-
 When `maki serve` restarts on the host, the TUI opens the session again by itself. A run that was going is cut off there. Over ssh the TUI also starts a daemon that was stopped, so quit the TUI before `maki serve stop`.
+
+### When the link drops
+
+The run goes on in the daemon. The status bar, which names the host before the folder, shows how long the host has been away and the last error from ssh. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new` and `/fork` are refused until then, since the session may have moved on.
+
+A link can also go silent while it stays open, like when ssh stalls. So Maki asks the host for a sign of life every 10 seconds. If no answer comes and nothing moves on the link for 10 seconds, Maki treats it as dropped.
+
+Maki dials again for as long as the TUI runs. Only the first dial can ask you for a password, a second factor or a new host key. Later ones have no terminal and skip `SSH_ASKPASS`, so they need a key that logs in by itself, like one in your ssh agent, or a `ControlMaster` connection that already runs.
+
+Maki gives up when ssh refuses the login, or when the host takes the login and hangs up five times in a row. Then quit, and open the session again.
+
+### What does not work yet
 
 Maki says so when you try something that does not work on a remote session yet:
 
@@ -130,6 +104,8 @@ Maki says so when you try something that does not work on a remote session yet:
 | A click that unfolds the output of a call | Ask the model for the part you need |
 | A run that starts by itself when a background task ends | The model reads the result with your next prompt |
 | Quotas in `/usage`, tiers in `/model`, `/context model` | `/usage` still has the tokens and the cost of the session |
+
+The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines and commands never show in a remote TUI.
 
 Code in the output of a call has the colors of your terminal's palette, not of your theme. The calls of an earlier process show their output as plain text, without diffs or colors.
 
@@ -149,9 +125,11 @@ Code in the output of a call has the colors of your terminal's palette, not of y
 
 The editor's folders are used as they are, so `--attach` only reaches the daemon of the machine it runs on. For a project on another machine, run the agent there, as Zed's remote projects do.
 
-Each session starts from what the editor asks for, so `maki acp --attach` refuses `-m` and `--yolo`, along with the flags `--remote` refuses. Pick the model in the editor. A sign-in before any thread is open uses the plugins of the folder the editor started `maki acp` in, if a session runs there. Otherwise the daemon signs in with the one folder whose plugins offer the provider.
+Pick the model in the editor, since `--attach` [refuses `-m`](/docs/acp/#flags) and other flags that would not reach the daemon.
 
-Several clients can share one session. When another client answers a permission prompt first, the editor gets `$/cancel_request` for the request it was sent, in v1 and v2 alike.
+An editor cannot show the question whether to trust a folder. In a folder with a `.maki` config and no [trust decision](/docs/folder-trust/), its prompts wait for that answer, so run `maki trust add` there first.
+
+Several clients can share one session. When another client answers a permission prompt first, the editor gets `$/cancel_request` for the request it was sent.
 
 ## List sessions
 
@@ -177,14 +155,14 @@ maki attach --json           # the daemon's summaries as one JSON array
 ## On the host
 
 - `maki` must be on the `PATH` of a non-interactive ssh shell. Check with `ssh devbox maki --version`.
-- ssh keeps the terminal for the first dial, so a password or second-factor prompt reaches you. A redial after a drop runs ssh again and cannot prompt, so it needs a key that logs in by itself, like one in your ssh agent, or a `ControlMaster` connection that already runs.
 - On a systemd host, run `loginctl enable-linger` once. Without it, logging out of the last ssh session removes `XDG_RUNTIME_DIR`, with the daemon's socket in it. The daemon then lets its runs finish and exits, and the next client starts a new one. `maki attach --stdio` warns on stderr when linger is off.
+- When the trust of a folder changes, by an answer or by `maki trust` on the host, its worker restarts at the next prompt at the latest. Queued work moves to the new worker only for a session that a client still watches. The rest is dropped, so it never runs with nobody watching.
 - What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters. During a redial it goes to the log.
 - The daemon and its clients run on unix systems, like Linux and macOS.
 
 ssh is the only way to reach a daemon from another machine. The daemon opens no network port. It refuses a connection from another user, and a client refuses a socket another user owns or can reach.
 
-Credentials stay on the host. A client that signs in to a provider through the daemon gets a device code or a page to paste a code into, rather than a callback to this machine.
+Credentials stay on the host. Sign in there, with `maki auth login` in a shell (`ssh -t devbox maki auth login`) or `/login` in a TUI that runs on that machine.
 
 ## Versions
 

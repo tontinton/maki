@@ -67,7 +67,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-| `--remote <TARGET>` | Open the TUI on a session of a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview) |
+| `--remote <TARGET>` | Open the TUI on a session of a [`maki serve`](/docs/remote/) daemon: `host[:/folder]` over ssh, or `unix:<socket>`. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
 
 ### Resume a session
 
@@ -249,7 +249,7 @@ maki --append-system-prompt "..." acp
 
 Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model`, `--yolo` and `--attach`. Global flags like `--no-jit` must come before the subcommand.
 
-`maki acp --attach` runs the editor's sessions in this machine's [`maki serve`](/docs/remote/#editors), started if need be, so they outlive the editor. It refuses `-m` and `--yolo`.
+`maki acp --attach` runs the editor's sessions in this machine's [`maki serve`](/docs/remote/#editors), started if need be, so they outlive the editor. It [refuses](/docs/acp/#flags) `-m`, `--yolo` and other flags that would not reach the daemon.
 
 ### `maki serve`
 
