@@ -746,6 +746,7 @@ mod tests {
     const GENERATED_HELP: &str = "help";
     const APPEND: &str = "You review the auth module only.";
     const REPLACE: &str = "You are a reviewer.";
+    #[cfg(unix)]
     const NOT_ACP: &str = "the command line did not parse as `maki acp`";
     /// Visible flags `Cli::scoped_flags` leaves out: every run path reads them
     /// where they mean something, or they only shape output.
