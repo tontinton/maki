@@ -3258,7 +3258,13 @@ impl<'t> EventLoop<'t> {
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
             stopping.push(app.saved.clone());
-            mailboxes.push(session.mailbox().clone());
+            let mailbox = session.mailbox();
+            info!(
+                session = %mailbox.session_id(),
+                backlog = ?mailbox.backlog(),
+                "mailbox left behind"
+            );
+            mailboxes.push(mailbox.clone());
             agent_tasks.push(session.into_task());
         }
         let save_sessions_ms = lap();

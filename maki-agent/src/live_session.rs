@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use arc_swap::ArcSwap;
@@ -81,6 +82,8 @@ struct Queued {
     notice: Message,
     /// It starts a run by itself.
     wake: bool,
+    /// That run was sent, and has yet to land it.
+    claimed: bool,
 }
 
 /// A compaction a plugin queued through `maki.session.request_compact`.
@@ -167,7 +170,11 @@ impl Mailbox {
         {
             wake |= evicted.wake;
         }
-        self.pending.push_back(Queued { notice, wake });
+        self.pending.push_back(Queued {
+            notice,
+            wake,
+            claimed: false,
+        });
     }
 
     fn wakes(&self) -> bool {
@@ -177,7 +184,7 @@ impl Mailbox {
     fn claim_wake(&mut self) -> bool {
         let wakes = self.wakes();
         for queued in &mut self.pending {
-            queued.wake = false;
+            queued.claimed |= mem::take(&mut queued.wake);
         }
         wakes
     }
@@ -611,6 +618,17 @@ impl SessionMailbox {
         lock(&self.live.mailbox).claim_wake()
     }
 
+    /// The session ends under the run that [`Self::claim_wake`] was asked for. What
+    /// that run never lands starts one again for whoever takes the mailbox over. Not
+    /// for a run its user stopped, whose notices wait for his next prompt.
+    pub fn give_back_wake(&self) {
+        self.change(|state| {
+            for queued in &mut state.pending {
+                queued.wake |= mem::take(&mut queued.claimed);
+            }
+        });
+    }
+
     pub fn has_notices(&self) -> bool {
         !lock(&self.live.mailbox).pending.is_empty()
     }
@@ -746,6 +764,7 @@ impl SessionMailbox {
                     state.pending.push_front(Queued {
                         notice: answer,
                         wake: false,
+                        claimed: false,
                     });
                 }
             }
@@ -1280,6 +1299,23 @@ mod tests {
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
         assert_eq!(text(&mailbox.drain()[0]), NOTICE_BODY);
         assert!(mailbox.unsettled().is_empty());
+    }
+
+    #[test_case(false, true  ; "never_landed")]
+    #[test_case(true,  false ; "landed")]
+    fn a_wake_given_back_starts_a_run_for_what_never_landed(landed: bool, wakes: bool) {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(TASK_ID);
+        mailbox.settle(TASK_ID, result(true));
+        assert!(mailbox.claim_wake());
+        if landed {
+            mailbox.drain();
+        }
+        SessionMailbox::notify(mailbox.session_id(), QUIET_NOTICE.into(), None, false).unwrap();
+
+        mailbox.give_back_wake();
+
+        assert_eq!(mailbox.claim_wake(), wakes);
     }
 
     /// Between a run taking an answer and its history having it, a crash would

@@ -198,6 +198,12 @@ impl App {
     /// Tells the host what only the tab knows, right before the tab lets go of the
     /// session. The host stores it at once and may still work on it for a while.
     pub(crate) fn leave(&mut self) {
+        // A `/reload` can cut the run of a wake before it read the results.
+        if self.in_turn()
+            && let Some(mailbox) = self.live_mailbox()
+        {
+            mailbox.give_back_wake();
+        }
         self.sync_host_now();
         let mut leaving = self.queue.leave_session();
         let Kept { draft, asked, .. } = self.kept();

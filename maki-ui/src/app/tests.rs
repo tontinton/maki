@@ -5802,6 +5802,8 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
 #[test_case(|app| app.queue_compact(CompactTrigger::Manual(None)), true, false ; "queued_input_runs_first")]
 #[test_case(|app| app.recoverable_queue = vec![recovered_prompt()], false, false ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
+#[test_case(|app| app.exit_request = ExitRequest::Reload, false, false ; "reload_holds_the_wake")]
+#[test_case(exit_once_done, true, true ; "exit_on_done_lets_the_wake_go_first")]
 #[test_case(|app| app.chats[MAIN_CHAT].auth_parked = true, false, false ; "prompt_holds_the_wake")]
 #[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
 #[test_case(open_pack_review, false, false ; "pack_review_holds_the_wake")]
@@ -5817,6 +5819,35 @@ fn a_pending_wake_is_work_only_while_it_may_run(
 
     assert_eq!(app.is_working(), working);
     assert_eq!(!app.start_woken_run().is_empty(), starts_run);
+}
+
+fn exit_once_done(app: &mut App) {
+    app.exit_when_done(None);
+    app.exit_request = ExitRequest::Success;
+}
+
+/// The run of a wake goes out well before it reads the results, as it may wait for an
+/// MCP server first. A `/reload` in between must not leave them unread until the user
+/// says something. If he stopped the run himself, they do wait for him.
+#[test_case(|_, _| {}, true ; "cut_before_it_read_them")]
+#[test_case(|_, mailbox| drop(mailbox.drain()), false ; "it_read_them")]
+#[test_case(|app, _| cancel_app(app), false ; "the_user_stopped_it")]
+fn a_reload_starts_the_run_of_a_wake_again(
+    meanwhile: fn(&mut App, &SessionMailbox),
+    starts_run: bool,
+) {
+    let mut app = test_app();
+    let mailbox = hold_mailbox(&mut app);
+    SessionMailbox::notify(mailbox.session_id(), NOTICE_LINE.into(), None, true).unwrap();
+    assert!(!app.start_woken_run().is_empty());
+    meanwhile(&mut app, &mailbox);
+
+    app.leave();
+    let mut next = test_app();
+    next.state.session_mut().id = mailbox.session_id();
+    hold_mailbox(&mut next);
+
+    assert_eq!(!next.start_woken_run().is_empty(), starts_run);
 }
 
 /// Receipts the stored session left unanswered come back as lost notices,

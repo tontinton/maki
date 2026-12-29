@@ -2588,12 +2588,19 @@ impl App {
     /// things the user still needs: the text kept for recovery after an agent
     /// error (`start_run` clears it), and the error a failed `--exit-on-done`
     /// turn exits with. While a rewind is on its way, the notices may answer calls
-    /// it cuts, which [`Self::rewound`] forgets.
+    /// it cuts, which [`Self::rewound`] forgets. A quit or a `/reload` the user just
+    /// asked for would be forgotten over the run ([`Self::start_run`] clears it), so the
+    /// next tab on the session starts it. Only an `--exit-on-done` lets it go first.
     fn takes_wake(&self) -> bool {
-        !self.runs_turn()
+        let goes_on = match self.exit_request {
+            ExitRequest::None => true,
+            ExitRequest::Success => self.exits_on_done(),
+            ExitRequest::Error | ExitRequest::Reload | ExitRequest::Pack(_) => false,
+        };
+        goes_on
+            && !self.runs_turn()
             && !self.awaiting_input()
             && self.recoverable_queue.is_empty()
-            && self.exit_request != ExitRequest::Error
             && self.pending_rewind.is_none()
     }
 

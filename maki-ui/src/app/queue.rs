@@ -16,6 +16,7 @@ use maki_protocol::{
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
+use tracing::info;
 
 use super::{Action, App, Status};
 
@@ -944,6 +945,7 @@ impl App {
         if !self.live_mailbox().is_some_and(SessionMailbox::claim_wake) {
             return Vec::new();
         }
+        info!(session = %self.state.session.id, "a background result starts a run");
         self.start_mailbox_run()
     }
 
