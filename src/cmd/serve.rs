@@ -91,7 +91,7 @@ async fn status(state: &StateDir) -> Result<()> {
     Ok(())
 }
 
-fn describe(Holder { pid, folder }: &Holder, status: Option<&Status>) -> String {
+fn describe(Holder { pid, folder, .. }: &Holder, status: Option<&Status>) -> String {
     let folder = paths::tilde(folder);
     let Some(status) = status else {
         return format!("{folder}  pid {pid}, {NO_ANSWER}");
@@ -279,6 +279,7 @@ mod tests {
     fn a_host_takes_one_line(is_busy: Option<bool>, expected: &str) {
         let holder = Holder {
             pid: 7,
+            wire: None,
             folder: FOLDER.into(),
         };
         let status = is_busy.map(|is_busy| Status {

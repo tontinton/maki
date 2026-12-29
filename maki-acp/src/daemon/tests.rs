@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{self, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,7 +36,9 @@ use tokio_util::task::AbortOnDropHandle;
 use super::host::{IDLE_LIMIT, Listening};
 use super::socket::{Place, connect};
 use super::start::{Launcher, StartError, canonical, greeted};
-use super::{FAILED_STARTS_MAX, HostDialer, bridge, live_sessions, status, stop, stop_if_idle};
+use super::{
+    FAILED_STARTS_MAX, HostDialer, Status, Wants, bridge, live_sessions, status, stop, stop_if_idle,
+};
 use crate::connection::{Connection, Handler, lock};
 use crate::front::INITIALIZE;
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
@@ -45,6 +47,7 @@ use crate::testing::PIPE_CAPACITY;
 const FEED_CAPACITY: usize = 4096;
 const CLIENT: &str = "daemon-tests";
 const REPLY: &str = "fixed";
+const LOCK_EXTENSION: &str = "lock";
 const GUARDED: &str = "toolu_guarded";
 /// Real time, for a test on a clock that runs.
 const HANG_GUARD: Duration = Duration::from_secs(30);
@@ -90,6 +93,12 @@ impl Rig {
 
     fn place(&self) -> Place {
         Place::of(&self.storage(), &self.folder()).unwrap()
+    }
+
+    /// Has the lock file say what one of a build without a wire says.
+    fn change_wire(&self) {
+        let record = format!("{}\n{}", process::id(), self.folder().display());
+        fs::write(self.place().socket().with_extension(LOCK_EXTENSION), record).unwrap();
     }
 
     async fn listening(&self) -> Option<Listening> {
@@ -340,7 +349,7 @@ async fn a_host_that_hangs_is_killed_with_its_group() {
     is_deaf.unwrap();
     let place = rig.place();
     let record = format!("{}\n{}", hangs.id().unwrap(), rig.folder().display());
-    fs::write(place.socket().with_extension("lock"), record).unwrap();
+    fs::write(place.socket().with_extension(LOCK_EXTENSION), record).unwrap();
 
     // The test holds the lock on, so the stop itself fails.
     assert!(stop(&place).await.is_err());
@@ -508,7 +517,7 @@ async fn a_host_that_does_not_come_up_says_why() {
     ));
     let (place, folder) = (launch.rig.place(), launch.rig.folder());
 
-    let failed = reached(launch.launcher(None).reach(&place, &folder)).await;
+    let failed = reached(launch.launcher(None).reach(&place, &folder, true)).await;
 
     let Err(StartError::Exited { log, .. }) = failed else {
         panic!("{failed:?}");
@@ -535,9 +544,71 @@ async fn a_client_finds_the_host_that_runs() {
     let launch = Launch::new(&format!("echo 1 >>{STARTS_FILE}; exit 1"));
     let _served = launch.rig.serve(Vec::new()).await;
     let (place, folder) = (launch.rig.place(), launch.rig.folder());
-    let mut found = reached(launch.launcher(None).reach(&place, &folder))
+    let mut found = reached(launch.launcher(None).reach(&place, &folder, true))
         .await
         .unwrap();
     assert_eq!(launch.starts(), 0);
     assert!(timeout(Duration::ZERO, found.read_u8()).await.is_err());
+}
+
+/// A new one is started in its place, which the fake maki fails at. One at work is handed to
+/// the client, which says what to do, and so is any on a redial, or two clients of two makis
+/// would end each other's host in turn.
+#[test_case(Turn::Text(REPLY), true, true ; "one_without_work_is_replaced")]
+#[test_case(Turn::Stall(REPLY), true, false ; "one_at_work_stays")]
+#[test_case(Turn::Text(REPLY), false, false ; "none_is_replaced_on_a_redial")]
+#[tokio::test]
+async fn a_host_of_another_wire_is_met(turn: Turn, renews: bool, is_replaced: bool) {
+    let launch = Launch::new(&format!("echo 1 >>{STARTS_FILE}; exit 1"));
+    let is_over = matches!(turn, Turn::Text(_));
+    let served = launch.rig.serve(vec![turn]).await;
+    let session = launch.rig.open(&*served.host).await.unwrap();
+    let mut watch = Watch::attach(&*served.host, &session, subscriber()).await;
+    send(&*served.host, &watch.id, "k-1", prompt()).await;
+    if is_over {
+        watch.run_ended().await;
+    }
+    launch.rig.change_wire();
+    let (place, folder) = (launch.rig.place(), launch.rig.folder());
+
+    let met = reached(launch.launcher(None).reach(&place, &folder, renews)).await;
+
+    assert_eq!(met.is_err(), is_replaced, "{met:?}");
+    assert_eq!(launch.starts(), usize::from(is_replaced));
+    assert_eq!(place.holder().await.is_none(), is_replaced);
+}
+
+/// Only the first dial may end a host of another wire.
+#[tokio::test]
+async fn a_client_that_dials_again_ends_no_host() {
+    let launch = Launch::new(&format!("echo 1 >>{STARTS_FILE}; exit 1"));
+    let (place, folder) = (launch.rig.place(), launch.rig.folder());
+    let _served = launch.rig.serve(Vec::new()).await;
+    let dialer = HostDialer::new(launch.launcher(None), place, folder);
+    drop(reached(dialer.dial()).await.expect(NOT_REACHED));
+    launch.rig.change_wire();
+
+    assert!(reached(dialer.dial()).await.is_ok(), "{NOT_REACHED}");
+
+    assert_eq!(launch.starts(), 0);
+}
+
+/// The makis of any two builds ask each other this, whatever wire they speak.
+#[test]
+fn what_a_host_says_of_itself_stays_as_it_is() {
+    let wants = [Wants::Status, Wants::EndIfIdle].map(|wants| json!(wants));
+    let expected = [json!({"wants": "status"}), json!({"wants": "end_if_idle"})];
+    assert_eq!(wants, expected);
+    let status = Status {
+        pid: 7,
+        version: CLIENT.into(),
+        folder: CLIENT.into(),
+        sessions: 2,
+        is_busy: true,
+    };
+    let said = json!({
+        "pid": 7, "version": CLIENT, "folder": CLIENT, "sessions": 2, "is_busy": true,
+        "a_field_of_a_later_maki": 1,
+    });
+    assert_eq!(serde_json::from_value::<Status>(said).unwrap(), status);
 }

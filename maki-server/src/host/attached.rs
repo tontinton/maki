@@ -523,7 +523,7 @@ mod tests {
     use maki_protocol::{
         ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
         ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
-        SessionApi, SessionEvent, SessionView, SubscribeRequest, feature,
+        SessionApi, SessionEvent, SessionView, SubscribeRequest,
     };
     use maki_providers::ThinkingConfig;
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
@@ -796,8 +796,6 @@ mod tests {
     async fn a_tab_moves_its_session_but_not_its_grants() {
         let rig = rig(vec![Turn::Text(REPLY)]);
         let elsewhere = TempDir::new().unwrap();
-        let info = rig.host.api().info();
-        assert!(info.features.contains_key(feature::SET_CWD));
         let cwd = elsewhere.path().join(".");
         let moved = rig.send(ELSEWHERE, Command::SetCwd { cwd }).await;
         assert_eq!(moved, Ok(CommandAck::Accepted));

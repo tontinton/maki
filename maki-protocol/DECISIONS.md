@@ -45,18 +45,20 @@ could not rebind, and had no method for many commands (decision 12).
 
 ## 2. Serde
 
-**Decision.** Protocol types are reviewed as a schema snapshot diff until WP11. From
-WP11 on, the first serialized consumer, they are append-only like `Message`. Every
-protocol enum has an `Unknown(Value)` variant that is preserved and re-encoded.
+**Decision.** Dec 29. Protocol types change freely, reviewed as a schema snapshot diff. Both
+sides of a wire are of the same schema, or they do not talk (decision 26). This replaces the
+append-only rule.
 
-**Why.** Shapes still move until a real client depends on them. After that, an old
-client must read a new host and a relay must not drop what it does not understand.
+**Why.** Every tolerant line has to be right for two versions nobody tests together. The
+snapshot changed in 21 commits in the 12 days the protocol was built.
 
 **Consequences.**
-- Each enum gets an `Unknown` round-trip test, and the schema snapshot is a checked-in
-  test.
-- Fields are added with defaults, variants only added, from WP11 on.
-- The rule is permanent. `Unknown(Value)` is what makes it affordable.
+- The schema snapshot is a checked-in test, and its hash is the version of the wire.
+- Session files are not touched by this. Only the host writes them, and a client keeps none.
+  `Message`, `ContentBlock::Unknown` and `LOG_FORMAT_VERSION` keep their rules, as an older maki
+  reads the file of a newer one.
+- Protocol enums still have their `Unknown(Value)` variant, which nothing needs any more. It
+  goes next.
 
 ## 3. Process
 
@@ -147,8 +149,7 @@ answering policies.
 - `Attendance` stays a unit enum (decision 19). A mode that allows only some tools
   unasked, like an SDK `allowedTools`, is a sibling field `auto_allow_tools: Vec<String>`
   (tool keys spelled as in config, empty by default) on `Subscriber` and
-  `Command::Attend`, never data on `AutoAllow`. It changes what `Attend` means, so it
-  comes with its own feature key (decision 22).
+  `Command::Attend`, never data on `AutoAllow`. It changes what `Attend` means.
 
 ## 6. Tool set frozen per frame
 
@@ -339,8 +340,8 @@ lossless, because the `maki-protocol` types are its schema.
 **Consequences.**
 - `SessionEvent` stays wire-independent: the native wire carries it as it is, and ACP
   through its translation.
-- The native wire changes only as the protocol types do, append-only from WP11
-  (decision 2). An older peer reads a newer one, with `Unknown` for what it cannot name.
+- The native wire changes as the protocol types do, and each change makes another wire
+  (decisions 2 and 26).
 
 ## 13. `/move` is not scheduled
 
@@ -628,12 +629,12 @@ read, write, todo list, grep, image, markdown, instructions).
 
 ## 19. Unit enums stay unit
 
-**Decision.** An open enum with only unit variants is encoded as a bare string, and can
-never gain a data variant. One that may need data later is tagged with `type` from the
-start, even if every variant is unit today (`AskResolver`).
+**Decision.** An open enum with only unit variants is encoded as a bare string, and gains no
+data variant. One that may need data later is tagged with `type` from the start, even if every
+variant is unit today (`AskResolver`).
 
-**Why.** Switching a bare-string enum to a tagged one changes the encoding of the
-variants it already has, which breaks every older peer.
+**Why.** One enum has one encoding, and one that is matched as a string in many places stays
+that. No older peer depends on it any more (decision 2).
 
 **Consequences.** When a unit enum needs data, the data goes in a sibling field or a new
 enum. Reviewers check new unit enums against this when they land.
@@ -681,15 +682,14 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
   transcript of any length fits the lines of a wire (decision 26). A client still holds
   all of it, a few times over for a moment as it attaches.
 
-## 22. Capabilities and refusals
+## 22. Refusals
 
-**Decision.** `SessionInfo.host` is `HostInfo { version, features, message_format }`.
-`features` is a map of feature name to version. A command the host does not know, or whose feature it
-lacks, gets `ApiError::Unsupported { feature }`. A well-formed command the host refuses
-gets `ApiError::Rejected { code, message }` with an open `RejectCode`.
+**Decision.** `SessionInfo.host` is `HostInfo { version }`, for people. A command the host cannot do
+by its nature gets `ApiError::Unsupported { feature }`. A well-formed command the host refuses
+gets `ApiError::Rejected { code, message }` with an open `RejectCode`. Dec 29: the map of features
+is gone, since a host of the same wire knows every command, and no client ever read it.
 
-**Why.** A newer client must learn what an older host can do before it sends, and must
-tell a lost answer race from a bad cursor without parsing text.
+**Why.** A client must tell a lost answer race from a bad cursor without parsing text.
 
 **Consequences.**
 - Codes so far: `already_resolved` (the ask was answered first), `cursor_not_cuttable`,
@@ -697,15 +697,12 @@ tell a lost answer race from a bad cursor without parsing text.
   `item_not_queued`, `not_movable`, `unknown_model` (no provider serves it, or the
   host's model policy refuses it), `session_exists`, `invalid_value`, `command_usage` and
   `not_running` (a cancel named a call or subagent that is unknown or finished).
-- `feature` is always a key from `maki_protocol::feature`, never prose. A command's key
-  is its wire `type`. A variant of one of its fields adds its own name (`cancel_tool`,
-  `config_thinking`). A variant the host cannot name is refused under its wire name,
-  built the same way. What every host runs has no key: prompting, the queue,
-  `EndInput`, cancelling a run, an item or all, and answering.
-- A host that runs plugins lists `background` and `task_stop`, since only calls of plugins move
-  and only plugins run tasks. The host of a TUI runs none itself, so it lists neither, and the TUI
-  moves and stops what it shows on its own. A session opened with `BackgroundMode::Blocking`
-  refuses each move as `not_movable`.
+- `feature` is always a key from `maki_protocol::feature`, never prose: the wire `type` of the
+  command. Five are refused by some hosts: `background` and `task_stop` by one without plugins,
+  since only their calls move and only they run tasks, `set_cwd` by one that keeps one process
+  per folder, `mcp_toggle` by a session without MCP servers, and `read_permission_rules`.
+- The host of a TUI runs no plugins itself, so the TUI moves and stops what it shows on its own. A
+  session opened with `BackgroundMode::Blocking` refuses each move as `not_movable`.
 - `not_movable` comes with the reason of the plugin when it gave one. A call that waits for a
   permission, that is no longer in the foreground or that the session never made is refused by
   the host. So is one whose id a background call of another session of the process has, as an id
@@ -716,11 +713,6 @@ tell a lost answer race from a bad cursor without parsing text.
   `Failure::kind`, an open `FailureKind`: `auth` (a new login fixes it) or `other`.
   A kind joins only once the agent tells it apart. ACP maps `auth` to
   `auth_required` and anything else, `Unknown` included, to an internal error.
-- An older host ignores a command field it does not know, without error. So a new
-  field that changes what a command means (not one that only adds detail) comes with
-  its own feature key, and a client sends it only to a host that lists that key.
-- On the native wire a host that lacks a whole method answers `-32601`, which reads as
-  `Unsupported` with the method's name (`maki/list`) as `feature` (decision 26).
 
 ## 23. Plugin UI is data the host owns
 
@@ -842,8 +834,8 @@ that already came.
 ## 26. The native wire
 
 **Decision.** A maki peer asks for the native wire with capability `_meta`
-`"sh.maki/session_api": <version>` in an `initialize` shaped as v2's. A host that serves
-it answers with the same entry, naming the lower of the version asked and its own. From
+`"sh.maki/session_api": <wire>` in an `initialize` shaped as v2's, where the wire is the hash of
+its schema. A host answers with the same entry and its own. If the two are equal, from
 then on the connection carries one JSON-RPC method per `SessionApi` call, and its params
 and result are the `maki-protocol` types:
 
@@ -864,30 +856,27 @@ sends `maki/event { stream, sequenced }` and `maki/end { stream }`. Only the soc
 host serves this wire (decision 27).
 
 **Why.** Nothing is mapped, so nothing is lost, and a type added to the protocol is on
-the wire at once. Open enums keep what one side cannot name (decision 2).
-
-Every result is an object, so it can grow, like a page cursor for `maki/list`. A client
-ignores the fields it does not know. `ListFilter` defaults every field, so `{}` lists all.
+the wire at once. `ListFilter` defaults every field, so `{}` lists all.
 
 **Consequences.**
-- **Versions.** `session_api` changes only for a break the append-only rule cannot carry.
-  A client takes only the version it speaks and refuses any other for good, naming it
-  ("the maki host speaks session api v2"), so a newer host is never misread as this one.
-  A host answers an older client in that client's version for as long as it keeps it.
-- **Message format.** `HostInfo::message_format` is the host's `LOG_FORMAT_VERSION`.
-  `Message` keeps its own rule (decision 18): `Role` and `MessageKind` have no `Unknown`,
-  and a new variant of either bumps the format. So `RemoteHost` refuses for good a host
-  whose format is newer than its own, naming both, rather than drop whole messages. A
-  host that omits the field reads as this build's format.
+- **Versions.** Dec 29. `WIRE` in `maki-acp/src/native/mod.rs` is the FNV hash of the schema
+  snapshot, the method names, one sample of each type of that module, `LOG_FORMAT_VERSION`
+  (decision 18) and one word that a person changes when a meaning changes and no shape does. A
+  test computes it and says what to paste. A number that a person raises would be forgotten, or
+  raised to the same value by two branches with different wires.
+- **Another wire** is refused for good by the client, at the first dial and on a redial alike. A
+  hash does not say which side is newer, so the refusal prints both maki versions and the ways
+  out (decision 28). The host answers a maki client of any wire with its own, and never refuses
+  one by itself. A build from before the hash names 1, and reads a hash as a newer version, so it
+  gives up too. For that the shape of `initialize` never changes.
 - **Streams.** The client numbers each subscribe with a `stream`, unique on its
   connection, before the request goes out. So it can read the events that beat the
   answer, and a rebind that reuses a `SubscriptionId` never mixes in the old stream's
   last events. `maki/end` says the host ended the stream: a detach, `SessionEnded`, or a
   rebind that took it over.
 - **Errors.** A refusal of the host is code `-32001` with the whole `ApiError` as `data`,
-  so the client gets the very error back, an `Unknown` included. No such method
-  (`-32601`) is an older host, which a resend never changes, so it reads as
-  `ApiError::Unsupported` named by the method. Anything else (bad params, a lost
+  so the client gets the very error back. No such method (`-32601`) is no resend's to
+  change, so it reads as `ApiError::Unsupported` named by the method. Anything else (bad params, a lost
   connection) reads as `ApiError::Transport`, which a caller may send again.
 - **Order.** One writer per connection writes all the host side owes. Before it answers
   a call, it writes the events already on the streams the call touched: the
@@ -930,17 +919,14 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   answers `SessionExists`, the first one made the session, and a `Resume` of that id
   returns it.
 - **Reaching the host.** The dial, `initialize` and `maki/info` share one deadline. A
-  peer that answers without the native wire (ACP v1 or v2), with another session api
-  version, or with a newer `message_format` is refused for good with
-  `ApiError::Incompatible`, which no resend changes: `RemoteHost` stops dialing, and every
-  call fails with that error.
+  peer that answers without the native wire (ACP v1 or v2) or with another one is refused for
+  good with `ApiError::Incompatible`, which no resend changes: `RemoteHost` stops dialing, and
+  every call fails with that error. An `initialize` answered with an error is as final.
 - A caller that leaves `feed_capacity` live events unread loses its stream, and
   `RemoteHost` drops it on the host too (decision 21). A catch-up is not live, so its length
   never costs the stream.
 - A native connection serves the host of its own process. Relaying a maki peer to another
   folder is nobody's job: each folder has a host of its own (decision 27).
-- Later versions add methods and fields under the same rules as the types. An unknown
-  method gets `-32601`, which reads as `ApiError::Unsupported`.
 
 ## 27. One host per folder
 
@@ -960,7 +946,8 @@ runs, to move queues and settings from one to the next. The client that sent the
   uid of the other by `SO_PEERCRED`. There is no other place and no fallback to `/tmp`. 103 bytes,
   the limit of macOS, leave room for a home folder of 50.
 - **The lock** is an `flock` that ends with the process. A host takes it before it loads anything
-  of the folder, writes its pid and folder into it, binds the socket and only then loads plugins.
+  of the folder, writes its pid, its wire and the folder into it, binds the socket and only then
+  loads plugins.
   Whoever connects waits meanwhile. The host says one byte to each connection it serves, so a
   client whose connection ends without it knows that it reached a host on its way out, and dials
   again. On a file system without locks a host warns and goes on, like a session.
@@ -985,7 +972,11 @@ runs, to move queues and settings from one to the next. The client that sent the
   The TUI says the settings again (decision 38). A session list shows only what runs or is stored.
 - **`maki serve status` and `stop`** find the hosts by the lock files. `maki/host/status` is the one
   method beside the `SessionApi`: whether a host has work is not on the wire, and the same call can
-  end one that has none, so no run starts between the question and the end. `stop` sends SIGTERM,
+  end one that has none. Makis of any two builds ask each other this, so its shape never changes
+  and it needs no `initialize`. The host first waits for the commands on their way into sessions
+  and lets no other in, then looks for work, and only then says that it goes. So no run starts
+  between the question and the end. A command that comes meanwhile gets no answer, and its client
+  sends it to the next host. `stop` sends SIGTERM,
   which has each child's guard kill that child's group, and SIGKILL to the group of the host after
   40 seconds. It uses the pid of the lock file only once the socket answered.
 
@@ -1063,8 +1054,21 @@ redials, so the transport only has to carry bytes.
   relays each other folder to a child of its own, as `maki acp` does. It takes the folders the
   editor sends as they are, so it only reaches this machine. A project on another machine runs its
   agent there, as Zed's remote projects do.
-- **Versions.** A refusal at `initialize` names the maki version of both sides and which
-  one to upgrade. A client shows `ApiError::Unsupported` as "`<feature>` is not
+- **A host of another wire**, as after an update, is ended by the next client if it has no work, in
+  the way `maki trust add` does, and a new one starts. The bridge compares the lock file of the host
+  with its own wire, and so does a client on the same machine. So an update costs something only
+  while a run goes on. One at work is handed to the client as it is. The client alone knows
+  whether the two understand each other, and what the user calls the machine. After an update of
+  that machine a client that was not updated either goes on with the old host, until it ends.
+- **Only the first dial ends a host.** A redial says `--redial` to the bridge. Two clients of two
+  makis would else end each other's host in turn, each time the other dials.
+- **The refusal** names both versions, then each way out as he types it, with his host and folder:
+  `ssh -t box maki update` or `maki update` for the older side, `ssh -t box maki --remote
+  local:/srv/app` to work at once, since the maki over there speaks the wire of its host, and `ssh
+  box maki serve stop /srv/app` for a run that keeps an old host up. At the first dial it stands on
+  the plain terminal. On a redial the tab ends with it, and the session is stored. The transport
+  words it (`Dialer::ways_out`).
+- **`Unsupported`.** A client shows it as "`<feature>` is not
   supported by host v`<version>`" (`ApiError::describe`), keeping the error itself
   structured. ACP errors use it too, so an editor sees the host's version.
 

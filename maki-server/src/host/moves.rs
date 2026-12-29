@@ -216,7 +216,7 @@ mod tests {
         AskAnswer, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
         Command, ExcludedTools, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput,
         QuestionMode, Sequenced, SessionApi, SessionEvent, StartConfig, SubagentStatus, Subscriber,
-        ToolCall, ToolStatus, feature,
+        ToolCall, ToolStatus,
     };
     use maki_storage::StateDir;
     use serde_json::json;
@@ -885,21 +885,5 @@ maki.api.register_tool({
         };
         find(&mut watch, ended).await;
         assert_eq!(watch.view.root.runs.len(), 1, "{WOKEN}");
-    }
-
-    #[test_case(true ; "with_plugins")]
-    #[test_case(false ; "without")]
-    #[tokio::test]
-    async fn only_a_host_with_plugins_lists_the_commands(has_plugins: bool) {
-        let state = TempDir::new().unwrap();
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        let lua = LuaHost::shared(EventHandle::disconnected_for_test());
-        let host = LocalHost::new(HostParams {
-            lua: has_plugins.then_some(lua),
-            ..HostParams::attached(storage)
-        });
-        for key in [feature::BACKGROUND, feature::TASK_STOP] {
-            assert_eq!(host.info().features.contains_key(key), has_plugins, "{key}");
-        }
     }
 }

@@ -549,6 +549,9 @@ pub enum Command {
         /// trust the folder. Only a client whose user can answer sets it
         #[arg(long)]
         ask: bool,
+        /// The client was here before, so leave a host of another wire alone
+        #[arg(long)]
+        redial: bool,
         #[arg(last = true, required = true)]
         folder: PathBuf,
     },

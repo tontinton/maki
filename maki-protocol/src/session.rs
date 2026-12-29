@@ -1,10 +1,9 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures::Stream;
-use maki_providers::{LOG_FORMAT_VERSION, TokenUsage as ProviderTokenUsage};
+use maki_providers::TokenUsage as ProviderTokenUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::VariantNames;
@@ -244,82 +243,36 @@ pub struct SessionInfo {
     pub host: HostInfo,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostInfo {
+    /// The maki it is, for people. Both sides speak the same wire, whatever
+    /// it says (decision 26).
     pub version: String,
-    /// [`feature`] key to version. A command whose feature is missing gets
-    /// `ApiError::Unsupported` with its key.
-    pub features: BTreeMap<String, u32>,
-    /// The `LOG_FORMAT_VERSION` of the `Message`s the host sends. `Role` and
-    /// `MessageKind` have no `Unknown`, and a new variant of either bumps it,
-    /// so a client refuses a host newer than itself instead of dropping
-    /// whole messages.
-    #[serde(default = "message_format")]
-    pub message_format: u32,
 }
 
-impl Default for HostInfo {
-    fn default() -> Self {
-        Self {
-            version: String::new(),
-            features: BTreeMap::new(),
-            message_format: message_format(),
-        }
-    }
-}
-
-fn message_format() -> u32 {
-    LOG_FORMAT_VERSION
-}
-
-/// The keys of `HostInfo::features` and `ApiError::Unsupported` (decision
-/// 22). Prompting, the queue, `EndInput`, cancelling a run, an item or all,
-/// and answering asks are what every host does, so they have no key. A
-/// command's key is its wire `type`. A variant of one of its fields joins
-/// the command's key with its own: `cancel_tool`, `config_thinking`.
+/// What `ApiError::Unsupported` names (decision 22). A command's key is its
+/// wire `type`. A variant of one of its fields joins the command's key with
+/// its own: `cancel_tool`, `config_thinking`.
 pub mod feature {
     use serde_json::Value;
 
     const TYPE_TAG: &str = "type";
     const JOINER: &str = "_";
 
-    pub const FORK: &str = "fork";
-    pub const COMPACT: &str = "compact";
-    pub const SET_DRAFT: &str = "set_draft";
-    /// The host keeps `Command::SetDraft::writers`.
-    pub const SET_DRAFT_WRITERS: &str = "set_draft_writers";
-    pub const SET_TITLE: &str = "set_title";
-    pub const SET_CWD: &str = "set_cwd";
-    pub const SET_PLAN_FILE: &str = "set_plan_file";
-    pub const STEER: &str = "steer";
-    pub const REWIND: &str = "rewind";
+    /// Only calls of plugins move, so a host without plugins has none.
     pub const BACKGROUND: &str = "background";
-    /// `BackgroundMode::Wake`, by the field of `Policy` it goes in.
-    pub const BACKGROUND_WAKE: &str = "background_wake";
+    /// Like [`BACKGROUND`].
     pub const TASK_STOP: &str = "task_stop";
-    pub const TASK_FORGET: &str = "task_forget";
-    pub const HOLD_WAKES: &str = "hold_wakes";
-    pub const SUBAGENT_SEND: &str = "subagent_send";
-    pub const BTW: &str = "btw";
-    pub const SHELL: &str = "shell";
-    pub const READ_QUOTA: &str = "read_quota";
+    /// Only the sessions of a tab move to another folder.
+    pub const SET_CWD: &str = "set_cwd";
+    /// A session without MCP servers has none to switch.
+    pub const MCP_TOGGLE: &str = "mcp_toggle";
     pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
     pub const REMOVE_PERMISSION_RULE: &str = "remove_permission_rule";
-    pub const MCP_TOGGLE: &str = "mcp_toggle";
     pub const ATTEND: &str = "attend";
     pub const CANCEL: &str = "cancel";
-    pub const CANCEL_SUBAGENT: &str = "cancel_subagent";
-    pub const CANCEL_TOOL: &str = "cancel_tool";
-    pub const CANCEL_BTW: &str = "cancel_btw";
-    pub const CANCEL_SHELL: &str = "cancel_shell";
     pub const CONFIG: &str = "config";
-    pub const CONFIG_MODEL: &str = "config_model";
     pub const CONFIG_MODE: &str = "config_mode";
-    pub const CONFIG_YOLO: &str = "config_yolo";
-    pub const CONFIG_THINKING: &str = "config_thinking";
-    pub const CONFIG_FAST: &str = "config_fast";
-    pub const CONFIG_WORKFLOW: &str = "config_workflow";
-    pub const CONFIG_CONTEXT_WINDOW: &str = "config_context_window";
     pub const ANSWER: &str = "answer";
 
     /// The key of a variant this build cannot name, from its wire form: its
@@ -450,8 +403,8 @@ pub enum ApiError {
     Unsupported { feature: String },
     #[error("connection to the host failed: {message}")]
     Transport { message: String },
-    /// The peer is no host this build can work with, like one of a newer
-    /// wire or message format. Unlike `Transport`, no resend changes it.
+    /// The peer is no host this build can work with, like one of another
+    /// wire. Unlike `Transport`, no resend changes it.
     #[error("incompatible host: {message}")]
     Incompatible { message: String },
     #[error("host error: {message}")]
@@ -585,11 +538,7 @@ pub enum BackgroundMode {
     KeepAlive { wait_ms: u64 },
     /// Like `Detached`, and a result starts a run on its own as soon as the
     /// session is idle (`RunCause::Wake`), while input may still come.
-    /// `Command::HoldWakes` puts that off. A client looks for
-    /// [`feature::BACKGROUND_WAKE`] in `SessionApi::info` before it opens with
-    /// this. A host that knows the mode but lacks the key refuses the open,
-    /// while an older one reads it as `Unknown` and runs the session as
-    /// `Blocking`.
+    /// `Command::HoldWakes` puts that off.
     Wake,
     #[serde(skip)]
     Unknown(Value),

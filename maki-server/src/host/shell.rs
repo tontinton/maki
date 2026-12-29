@@ -304,7 +304,7 @@ mod tests {
         AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
         ClientKind, Command, CommandKey, CommittedMessage, Cursor, CursorSide, ExcludedTools,
         ListFilter, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
-        Seq, Sequenced, SessionApi, SessionId, StartConfig, Subscriber, feature,
+        Seq, Sequenced, SessionApi, SessionId, StartConfig, Subscriber,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -932,15 +932,6 @@ mod tests {
         watch
             .find(|told| matches!(told.event, SessionEvent::SessionEnded { .. }).then_some(()))
             .await;
-    }
-
-    #[tokio::test]
-    async fn every_host_lists_it() {
-        let (rig, _watch) = Rig::new(replies()).await;
-        let features = &rig.host.info().features;
-        for key in [feature::SHELL, feature::CANCEL_SHELL, feature::READ_QUOTA] {
-            assert!(features.contains_key(key), "{key}");
-        }
     }
 
     fn tell(view: &mut SessionView, event: SessionEvent) {

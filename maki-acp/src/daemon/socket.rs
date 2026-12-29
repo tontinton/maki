@@ -22,6 +22,8 @@ use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
 use tracing::warn;
 
+use crate::native::WIRE;
+
 const HOSTS_DIR: &str = "hosts";
 const SOCKET_EXTENSION: &str = "sock";
 /// No longer than the one it takes the place of.
@@ -36,6 +38,7 @@ const SOCKET_MODE: u32 = 0o600;
 /// What lets anyone but the owner in.
 const SHARED_BITS: u32 = 0o077;
 const PERMISSION_BITS: u32 = 0o777;
+const WIRE_RADIX: u32 = 16;
 
 #[derive(Debug, Error)]
 pub enum SocketError {
@@ -100,7 +103,27 @@ pub struct Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder {
     pub pid: u32,
+    /// What it speaks, see [`Holder::is_of_this_wire`]. `None` for a build that says nothing
+    /// of it.
+    pub wire: Option<u64>,
     pub folder: PathBuf,
+}
+
+impl Holder {
+    pub(super) fn is_of_this_wire(&self) -> bool {
+        self.wire == Some(WIRE)
+    }
+
+    /// The folder comes last, as its name may hold anything.
+    fn parse(record: &str) -> Option<Self> {
+        let (process, folder) = record.split_once('\n')?;
+        let (pid, wire) = process.split_once(' ').unwrap_or((process, ""));
+        Some(Self {
+            pid: pid.parse().ok()?,
+            wire: u64::from_str_radix(wire, WIRE_RADIX).ok(),
+            folder: folder.into(),
+        })
+    }
 }
 
 impl Place {
@@ -183,12 +206,7 @@ impl Place {
         if !is_held {
             return None;
         }
-        let record = fs::read_to_string(lock).ok()?;
-        let (pid, folder) = record.split_once('\n')?;
-        Some(Holder {
-            pid: pid.parse().ok()?,
-            folder: folder.into(),
-        })
+        Holder::parse(&fs::read_to_string(lock).ok()?)
     }
 
     /// The lock of the host of `folder`, taken without waiting. `None` while another one
@@ -206,7 +224,7 @@ impl Place {
                 None
             }
         };
-        let record = format!("{}\n{}", process::id(), folder.display());
+        let record = format!("{} {WIRE:x}\n{}", process::id(), folder.display());
         fs::write(&path, record).map_err(|e| io_error(&path, e))?;
         Ok(Some(Taken { _lock: lock }))
     }
@@ -541,6 +559,7 @@ mod tests {
         assert!(place.take(folder).unwrap().is_none(), "{TWICE}");
         let holder = Holder {
             pid: process::id(),
+            wire: Some(WIRE),
             folder: folder.into(),
         };
         assert_eq!(Place::held(&state).await, [(place.clone(), holder)]);
@@ -555,6 +574,17 @@ mod tests {
 
         let _next = serve(&place);
         connect(place.socket()).await.expect(REACHED);
+    }
+
+    /// A build that says nothing of its wire is another one, and `maki serve stop` still
+    /// finds it.
+    #[test_case(&format!("7 {WIRE:x}\n/srv/a\nb c"), true ; "this_wire")]
+    #[test_case(&format!("7 {:x}\n/srv/a\nb c", WIRE + 1), false ; "another_wire")]
+    #[test_case("7\n/srv/a\nb c", false ; "no_wire")]
+    fn a_lock_file_names_the_wire_of_its_host(record: &str, is_of_this_wire: bool) {
+        let holder = Holder::parse(record).unwrap();
+        assert_eq!((holder.pid, &*holder.folder), (7, Path::new("/srv/a\nb c")));
+        assert_eq!(holder.is_of_this_wire(), is_of_this_wire);
     }
 
     /// Only the host that bound the socket removes it, as on a file system without locks.

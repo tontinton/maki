@@ -2,9 +2,9 @@
 //! same [`Connection`](crate::connection::Connection) as ACP, on the sockets of
 //! the hosts alone. Each `SessionApi` call is one `maki/*`
 //! method whose params and result are the `maki-protocol` types, so nothing
-//! is mapped and nothing is lost. An enum value one side cannot name
-//! crosses as `Unknown` and goes back out unchanged. [`serve()`] serves it
-//! on a host, and `RemoteHost` speaks it.
+//! is mapped and nothing is lost. Both sides speak the same [`WIRE`], or the
+//! client says what to do. [`serve()`] serves it on a host, and `RemoteHost`
+//! speaks it.
 
 #[cfg(test)]
 mod contract;
@@ -24,12 +24,13 @@ use serde_json::{Value, json};
 use crate::connection::{METHOD_NOT_FOUND, RpcError};
 
 /// The capability `_meta` key a maki peer selects the wire with, asked in
-/// `initialize` and answered by a host that serves it.
+/// `initialize` and answered by a host that serves it. Each side names its
+/// own [`WIRE`] there. A build from before the hash names 1.
 const CAPABILITY: &str = "sh.maki/session_api";
-/// The one version this build speaks, raised only for a break the
-/// append-only rule cannot carry.
-const SESSION_API_VERSION: u64 = 1;
-const FIRST_SESSION_API_VERSION: u64 = 1;
+/// What this build speaks: the hash of all that crosses between two makis, so
+/// nobody can forget to raise it. Two builds of one wire understand each other,
+/// and no others try. `the_wire_is_the_hash_of_its_schema` says what to set.
+pub(crate) const WIRE: u64 = 0x0123_4567_89ab_cdef;
 /// The ACP version a maki peer's `initialize` names, so a host that only
 /// speaks ACP still answers it, and says which version it picked.
 const ACP_VERSION: u64 = 2;
@@ -45,9 +46,7 @@ const AGENT_NAME: &str = "maki";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NOT_NATIVE: &str = "not maki's session API (`sh.maki/session_api`): that is a plain `maki acp`, which only serves editors, an older maki, or no maki";
 const NO_VERSION: &str = "no protocol version";
-pub(crate) const UPGRADE: &str = "upgrade this maki to reach it";
-const UPGRADE_HOST: &str = "upgrade maki on the host";
-const SESSION_API: &str = "session api";
+pub(crate) const ANOTHER_WIRE: &str = "speaks another wire than this maki";
 
 pub(crate) const INFO: &str = "maki/info";
 pub(crate) const OPEN: &str = "maki/open";
@@ -104,12 +103,11 @@ pub(crate) struct Session {
     pub(crate) session: SessionId,
 }
 
-/// The answer of a call that only ends, like `detach`. An object, so a
-/// later version can add to it and an older client still reads it.
+/// The answer of a call that only ends, like `detach`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Done {}
 
-/// An object, so it can grow, like a page cursor, without breaking a client.
+/// The answer of `list`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Listed {
     pub(crate) sessions: Vec<SessionSummary>,
@@ -130,8 +128,8 @@ pub(crate) struct Tagged {
     pub(crate) stream: StreamTag,
 }
 
-/// The session api version an `initialize` or its answer names.
-fn session_api(initialize: &Value) -> Option<u64> {
+/// The wire an `initialize` or its answer names.
+fn wire(initialize: &Value) -> Option<u64> {
     initialize
         .get(CAPABILITIES_FIELD)
         .and_then(|capabilities| capabilities.get(META_FIELD))
@@ -139,56 +137,45 @@ fn session_api(initialize: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-/// Whether a maki peer asks for the wire in its `initialize`, at any
-/// version: the host answers the one both speak.
+/// Whether a maki peer sent this `initialize`, of any wire. The host answers it
+/// with its own, so one of another wire knows whom it reached and leaves.
 pub(crate) fn offered(initialize: &Value) -> bool {
-    session_api(initialize).is_some_and(|version| version >= FIRST_SESSION_API_VERSION)
+    wire(initialize).is_some()
 }
 
-/// What a maki peer's `initialize` asks. Shaped as ACP v2's, so an older maki
-/// serves it as ACP and answers with the version it picked.
+/// What a maki client's `initialize` asks, and what a host answers. Shaped as
+/// ACP v2's, so an older maki serves it as ACP and answers with the version it
+/// picked. No build may change the shape, or the others cannot say why they
+/// refuse it.
 pub(crate) fn initialize() -> Value {
-    initialize_at(SESSION_API_VERSION)
+    initialize_at(WIRE)
 }
 
-/// A native host's answer: the lower of the version asked and its own, so a
-/// newer host never speaks past what an older client knows.
-pub(crate) fn initialized(asked: &Value) -> Value {
-    let version =
-        session_api(asked).map_or(SESSION_API_VERSION, |asked| asked.min(SESSION_API_VERSION));
-    initialize_at(version)
-}
-
-fn initialize_at(session_api: u64) -> Value {
+fn initialize_at(wire: u64) -> Value {
     json!({
         PROTOCOL_VERSION: ACP_VERSION,
         INFO_FIELD: { NAME_FIELD: AGENT_NAME, VERSION_FIELD: VERSION },
-        CAPABILITIES_FIELD: { META_FIELD: { CAPABILITY: session_api } },
+        CAPABILITIES_FIELD: { META_FIELD: { CAPABILITY: wire } },
     })
 }
 
-/// Takes only the version this build speaks. A host that serves ACP
-/// instead, or another session api version, is refused under what it
-/// offered, naming the maki version of both sides, so a person knows
-/// which one to upgrade.
-pub(crate) fn check_initialized(answer: &Value, peer: &str) -> Result<(), ApiError> {
+/// Takes only the wire this build speaks. A host that serves ACP instead, or
+/// another wire, is refused naming the maki version of both sides. `ways_out`
+/// tells a person what to do about another wire.
+pub(crate) fn check_initialized(
+    answer: &Value,
+    peer: &str,
+    ways_out: &str,
+) -> Result<(), ApiError> {
     let theirs = answer
         .get(INFO_FIELD)
         .or_else(|| answer.get(AGENT_INFO_FIELD))
         .and_then(|info| info.get(VERSION_FIELD))
         .and_then(Value::as_str)
         .map_or_else(String::new, |version| format!(" (maki {version})"));
-    let message = match session_api(answer) {
-        Some(SESSION_API_VERSION) => return Ok(()),
-        Some(version) => {
-            let upgrade = match version > SESSION_API_VERSION {
-                true => UPGRADE,
-                false => UPGRADE_HOST,
-            };
-            format!(
-                "{peer} speaks {SESSION_API} v{version}{theirs}, this maki {VERSION} speaks v{SESSION_API_VERSION}, {upgrade}"
-            )
-        }
+    let message = match wire(answer) {
+        Some(WIRE) => return Ok(()),
+        Some(_) => format!("{peer}{theirs} {ANOTHER_WIRE} {VERSION}. {ways_out}"),
         None => {
             let offered = answer
                 .get(PROTOCOL_VERSION)
@@ -212,8 +199,8 @@ pub(crate) fn rpc_error(error: &ApiError) -> RpcError {
     }
 }
 
-/// A host without `method` is an older one, which no resend changes, so it
-/// is `Unsupported` under the method's name. Anything else but a host's
+/// A peer without `method` is none a resend changes, so it is `Unsupported`
+/// under the method's name. Anything else but a host's
 /// refusal failed on the way, like a lost connection.
 pub(crate) fn api_error(method: &str, error: RpcError) -> ApiError {
     let RpcError {
@@ -233,7 +220,10 @@ pub(crate) fn api_error(method: &str, error: RpcError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::RejectCode;
+    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, RejectCode, Subscriber};
+    use maki_providers::LOG_FORMAT_VERSION;
+    use maki_storage::paths::fnv1a_64;
+    use serde_json::to_string;
     use test_case::test_case;
 
     use super::*;
@@ -247,8 +237,16 @@ mod tests {
     const DETAIL_FIELD: &str = "detail";
     const V1_OFFERED: &str = "offered ACP v1";
     const V2_OFFERED: &str = "offered ACP v2";
-    const NEWER_SESSION_API: &str = "the host speaks session api";
     const HOST_VERSION: &str = "9.9.9";
+    const WAYS_OUT: &str = "wait for the end of the run";
+    const BEFORE_THE_HASH: u64 = 1;
+    const SCHEMA: &str =
+        include_str!("../../../maki-protocol/src/snapshots/maki_protocol__tests__schema.snap");
+    const END_OF_HEADER: &str = "---";
+    /// Change the word when something on the wire takes another meaning and keeps its shape.
+    const MEANING: &str = "first";
+    const TAKEN_FOR_NATIVE: &str = "a host of another wire was taken for one of this";
+    const LEFT_WITHOUT_A_WORD: &str = "a maki client was taken for an editor";
 
     #[test_case(ApiError::Rejected { code: RejectCode::KeyReused, message: MESSAGE.into() } ; "rejected")]
     #[test_case(ApiError::Rejected { code: RejectCode::Unknown(json!(FUTURE_CODE)), message: MESSAGE.into() } ; "unknown_reject_code")]
@@ -299,35 +297,119 @@ mod tests {
     #[test_case(json!({ PROTOCOL_VERSION: 1 }), V1_OFFERED ; "v1")]
     #[test_case(json!({ PROTOCOL_VERSION: 2, CAPABILITIES_FIELD: {} }), V2_OFFERED ; "v2")]
     #[test_case(json!({}), NO_VERSION ; "nothing")]
-    #[test_case(initialize_at(SESSION_API_VERSION + 1), NEWER_SESSION_API ; "newer_session_api")]
+    #[test_case(initialize_at(BEFORE_THE_HASH), ANOTHER_WIRE ; "another_wire")]
     fn a_host_without_the_wire_is_named(answer: Value, named: &str) {
-        let Err(ApiError::Incompatible { message }) = check_initialized(&answer, PEER) else {
-            panic!("{answer} was taken for the native wire");
-        };
+        let message = refusal(&answer);
         assert!(message.contains(named), "{message}");
     }
 
-    /// Which maki to upgrade is the first thing a person needs.
-    #[test_case(json!({ PROTOCOL_VERSION: 1, AGENT_INFO_FIELD: { VERSION_FIELD: HOST_VERSION } }) ; "an_older_maki_on_acp")]
+    fn refusal(answer: &Value) -> String {
+        match check_initialized(answer, PEER, WAYS_OUT) {
+            Err(ApiError::Incompatible { message }) => message,
+            _ => panic!("{TAKEN_FOR_NATIVE}: {answer}"),
+        }
+    }
+
+    /// Whom he reached is the first thing a person needs, and then what to do.
+    #[test_case(json!({ PROTOCOL_VERSION: 1, AGENT_INFO_FIELD: { VERSION_FIELD: HOST_VERSION } }), "" ; "an_older_maki_on_acp")]
     #[test_case(json!({
         PROTOCOL_VERSION: ACP_VERSION,
         INFO_FIELD: { NAME_FIELD: AGENT_NAME, VERSION_FIELD: HOST_VERSION },
-        CAPABILITIES_FIELD: { META_FIELD: { CAPABILITY: SESSION_API_VERSION + 1 } },
-    }) ; "a_newer_session_api")]
-    fn a_refused_host_names_both_versions(answer: Value) {
-        let Err(ApiError::Incompatible { message }) = check_initialized(&answer, PEER) else {
-            panic!("{answer} was taken for the native wire");
-        };
-        for named in [HOST_VERSION, VERSION] {
+        CAPABILITIES_FIELD: { META_FIELD: { CAPABILITY: BEFORE_THE_HASH } },
+    }), WAYS_OUT ; "another_wire")]
+    fn a_refused_host_names_both_versions(answer: Value, ways_out: &str) {
+        let message = refusal(&answer);
+        for named in [HOST_VERSION, VERSION, ways_out] {
             assert!(message.contains(named), "{message}");
         }
     }
 
-    #[test_case(SESSION_API_VERSION ; "the_same")]
-    #[test_case(SESSION_API_VERSION + 1 ; "a_newer_client")]
-    fn a_native_host_answers_the_version_both_speak(asked: u64) {
-        let asked = initialize_at(asked);
-        assert!(offered(&asked));
-        assert!(check_initialized(&initialized(&asked), PEER).is_ok());
+    /// Each side only reads what the other says, and no build has to know which of the two
+    /// is newer.
+    #[test_case(BEFORE_THE_HASH ; "from_before_the_hash")]
+    #[test_case(WIRE - 1 ; "a_lower_hash")]
+    #[test_case(WIRE + 1 ; "a_higher_hash")]
+    fn a_client_of_another_wire_is_refused(theirs: u64) {
+        let asked = initialize_at(theirs);
+        assert!(offered(&asked), "{LEFT_WITHOUT_A_WORD}");
+        assert_ne!(wire(&initialize()), Some(theirs));
+        assert!(refusal(&asked).contains(ANOTHER_WIRE));
+        assert!(check_initialized(&initialize(), PEER, WAYS_OUT).is_ok());
+    }
+
+    /// One of each type of this module, which no snapshot has. A new one joins here. Written
+    /// without a `Value`, whose order of keys depends on the features of the build.
+    fn samples() -> Vec<serde_json::Result<String>> {
+        let subscription = || SubscriptionId(MESSAGE.into());
+        let subscriber = Subscriber {
+            attendance: Attendance::Interactive,
+            asks: AskKinds::default(),
+            client: ClientInfo {
+                name: AGENT_NAME.into(),
+                version: String::new(),
+                kind: ClientKind::Tui,
+            },
+        };
+        vec![
+            to_string(&SendParams {
+                subscription: subscription(),
+                key: CommandKey(MESSAGE.into()),
+                command: Command::EndInput,
+            }),
+            to_string(&Subscribe {
+                stream: 1,
+                request: SubscribeRequest {
+                    session: SessionId(MESSAGE.into()),
+                    subscriber,
+                    resume: None,
+                    rebind: None,
+                },
+            }),
+            to_string(&Subscribed {
+                id: subscription(),
+                epoch: LogEpoch(MESSAGE.into()),
+                resumed: true,
+            }),
+            to_string(&Detach {
+                subscription: subscription(),
+            }),
+            to_string(&Session {
+                session: SessionId(MESSAGE.into()),
+            }),
+            to_string(&Done {}),
+            to_string(&Listed {
+                sessions: Vec::new(),
+            }),
+            to_string(&Event {
+                stream: 1,
+                sequenced: (),
+            }),
+            to_string(&Tagged { stream: 1 }),
+        ]
+    }
+
+    /// Fails with the line to paste.
+    #[test]
+    fn the_wire_is_the_hash_of_its_schema() {
+        // The header names what made the snapshot. Read by line, as git may end them otherwise.
+        let schema = SCHEMA.lines().skip(1);
+        let schema = schema.skip_while(|line| *line != END_OF_HEADER);
+        let methods = [
+            INFO, OPEN, LIST, SEND, SUBSCRIBE, DETACH, CLOSE, DELETE, FILES, DROP, EVENT, END,
+        ];
+        let samples: Vec<String> = samples().into_iter().map(Result::unwrap).collect();
+        let numbers = format!("{API_ERROR} {LOG_FORMAT_VERSION}");
+        let said: Vec<&str> = schema
+            .chain(methods)
+            .chain(samples.iter().map(String::as_str))
+            .chain([&*numbers, MEANING])
+            .collect();
+
+        let hash = fnv1a_64(said.join("\n").as_bytes());
+
+        assert!(
+            WIRE == hash,
+            "the wire changed. In maki-acp/src/native/mod.rs set\npub(crate) const WIRE: u64 = {hash:#018x};"
+        );
     }
 }

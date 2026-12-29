@@ -32,7 +32,6 @@ use maki_protocol::{
     SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
     Subscription, SubscriptionId, ToolCallId,
 };
-use maki_providers::LOG_FORMAT_VERSION;
 use maki_server::testing::{Case, Turn, Watch, guarded_call, scripted_host};
 use maki_server::{HostSettings, every_case};
 use serde::Serialize;
@@ -43,17 +42,15 @@ use tokio::time::timeout;
 
 use super::frontend::OUTPUT_BUDGET;
 use super::{
-    DETACH, DROP, Detach, END, EVENT, Event, INFO, OPEN, PROTOCOL_VERSION, SESSION_API_VERSION,
-    SUBSCRIBE, StreamTag, Subscribe, Subscribed, Tagged, api_error, check_initialized, initialize,
-    initialize_at, rpc_error,
+    ANOTHER_WIRE, DETACH, DROP, Detach, END, EVENT, Event, INFO, OPEN, PROTOCOL_VERSION, SUBSCRIBE,
+    StreamTag, Subscribe, Subscribed, Tagged, WIRE, api_error, initialize, initialize_at,
+    rpc_error, wire,
 };
 use crate::connection::{
-    ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, PARAMS, RESULT, RpcError, lock,
+    ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, METHOD_NOT_FOUND, PARAMS, RESULT, RpcError, lock,
 };
 use crate::front::{self, INITIALIZE};
-use crate::remote_host::{
-    DialedReader, DialedWriter, Dialer, NEWER_MESSAGES, RemoteHost, TIMED_OUT,
-};
+use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost, TIMED_OUT};
 use crate::testing::{
     NO_LATENCY, Pipes, RawPeer, StuckMoves, cancel_request, notification, pipe, request, serve,
 };
@@ -72,8 +69,8 @@ const FUTURE_EVENT: &str = "_sh.maki/from_a_newer_host";
 const FUTURE_FIELD: &str = "detail";
 const V1_OFFERED: &str = "offered ACP v1";
 const V2_OFFERED: &str = "offered ACP v2";
-const NEWER_SESSION_API: &str = "speaks session api";
-const PEER: &str = "the host";
+/// What a build from before the hash of the wire names.
+const BEFORE_THE_HASH: u64 = 1;
 const CONNECT_FAILED: &str = "the remote host connects";
 const OPEN_FAILED: &str = "the session opens";
 const SUBSCRIBE_FAILED: &str = "the subscription is made";
@@ -86,8 +83,7 @@ const LOST_OR_REPEATED: &str = "an event was lost or repeated across the reconne
 const NOT_PASSED_ON: &str = "an event crossed the wire changed";
 const ACP_TAKEN: &str = "a host that only speaks ACP was taken for a maki host";
 const ANSWERED: &str = "a host that never answered was taken as connected";
-const NEWER_TAKEN: &str = "a host whose messages this build cannot read was taken";
-const NOT_SETTLED: &str = "the host did not answer the session api both speak";
+const REFUSAL_LOST: &str = "a host that refuses the client is dialed again";
 const SUBSCRIPTION: &str = "scripted-subscription";
 const EPOCH: &str = "scripted-epoch";
 const CAUGHT_UP: u64 = 7;
@@ -140,14 +136,10 @@ fn scripted<const N: usize>() -> (Arc<dyn Dialer>, [RawPeer; N]) {
 
 /// Answers a dial as a native host does.
 async fn greet(host: &mut RawPeer) {
-    greet_as(host, HostInfo::default()).await;
-}
-
-async fn greet_as(host: &mut RawPeer, info: HostInfo) {
     let initialize = expect(host, INITIALIZE).await;
     host.answer(&initialize, super::initialize()).await;
     let asked = expect(host, INFO).await;
-    host.answer(&asked, to_value(info)).await;
+    host.answer(&asked, to_value(HostInfo::default())).await;
 }
 
 async fn expect(peer: &mut RawPeer, method: &str) -> Value {
@@ -269,9 +261,9 @@ fn acp(version: u64) -> Value {
     json!({ PROTOCOL_VERSION: version })
 }
 
-/// What a maki host of a later, breaking session api answers.
-fn newer_session_api() -> Value {
-    initialize_at(SESSION_API_VERSION + 1)
+/// What a maki host from before the hash of the wire answers.
+fn older_host() -> Value {
+    initialize_at(BEFORE_THE_HASH)
 }
 
 fn subscriber() -> Subscriber {
@@ -431,16 +423,16 @@ fn future_event(seq: u64) -> Sequenced {
 }
 
 /// A maki that only speaks ACP answers a maki peer's `initialize` with
-/// the version it picked, and a maki host of a later session api with that
-/// one. Either is refused under what it offered, and for good: met on a
+/// the version it picked, and a maki host of another wire with that one.
+/// Either is refused under what it offered, and for good: met on a
 /// redial, it stops the redialing. Had the client dialed on, it would have
 /// found no host, and the call would fail with that instead.
 #[test_case(acp(1), V1_OFFERED, false ; "v1_at_connect")]
 #[test_case(acp(2), V2_OFFERED, false ; "v2_at_connect")]
 #[test_case(acp(1), V1_OFFERED, true ; "v1_on_redial")]
 #[test_case(acp(2), V2_OFFERED, true ; "v2_on_redial")]
-#[test_case(newer_session_api(), NEWER_SESSION_API, false ; "newer_session_api_at_connect")]
-#[test_case(newer_session_api(), NEWER_SESSION_API, true ; "newer_session_api_on_redial")]
+#[test_case(older_host(), ANOTHER_WIRE, false ; "another_wire_at_connect")]
+#[test_case(older_host(), ANOTHER_WIRE, true ; "another_wire_on_redial")]
 #[tokio::test(start_paused = true)]
 async fn a_host_of_another_wire_is_refused_for_good(answer: Value, offered: &str, on_redial: bool) {
     let (dialer, [mut first, mut second]) = scripted::<2>();
@@ -461,42 +453,41 @@ async fn a_host_of_another_wire_is_refused_for_good(answer: Value, offered: &str
     assert!(message.contains(offered), "{message}");
 }
 
-/// A host answers a client of a later session api with the version both
-/// speak, the lower one. That client then refuses it, but by name.
+/// A peer that answers `initialize` with an error does so on every dial.
 #[tokio::test(start_paused = true)]
-async fn a_host_answers_the_session_api_both_speak() {
+async fn a_host_that_refuses_the_handshake_is_not_dialed_again() {
+    let (dialer, [mut first, mut second]) = scripted::<2>();
+    let connect = RemoteHost::connect_to_stay(dialer, FEED_CAPACITY);
+    let (remote, ()) = join(connect, greet(&mut first)).await;
+    let remote = remote.expect(CONNECT_FAILED);
+    drop(first);
+    let initialize = guarded(expect(&mut second, INITIALIZE)).await;
+    let error = RpcError::new(METHOD_NOT_FOUND, INITIALIZE);
+    let refusal = json!({ JSONRPC: JSONRPC_VERSION, ID: initialize[ID], ERROR: error });
+    second.send(&refusal).await;
+
+    let refused = guarded(remote.list(ListFilter::default())).await;
+
+    let lacks = ApiError::Unsupported {
+        feature: INITIALIZE.into(),
+    };
+    assert_eq!(refused, Err(lacks), "{REFUSAL_LOST}");
+}
+
+/// Any client of maki hears which wire it reached, so one of another says so
+/// and leaves.
+#[test_case(BEFORE_THE_HASH ; "from_before_the_hash")]
+#[test_case(WIRE + 1 ; "of_another_hash")]
+#[tokio::test(start_paused = true)]
+async fn a_host_names_its_own_wire(asked: u64) {
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let (reader, writer, mut client) = pipe();
     tokio::spawn(serve(host, reader, writer));
     client
-        .send(&request(json!(0), INITIALIZE, newer_session_api()))
+        .send(&request(json!(0), INITIALIZE, initialize_at(asked)))
         .await;
     let answer = client.recv().await;
-    assert!(
-        check_initialized(&answer[RESULT], PEER).is_ok(),
-        "{NOT_SETTLED}: {answer}"
-    );
-}
-
-/// `Role` and `MessageKind` have no `Unknown`, so a host that writes
-/// messages in a newer format is refused for good, naming both formats,
-/// rather than have whole messages dropped.
-#[tokio::test(start_paused = true)]
-async fn a_host_with_newer_messages_is_refused_for_good() {
-    let (dialer, [mut host]) = scripted::<1>();
-    let newer = HostInfo {
-        message_format: LOG_FORMAT_VERSION + 1,
-        ..HostInfo::default()
-    };
-    let connect = RemoteHost::connect(dialer, FEED_CAPACITY);
-    let (connected, ()) = guarded(join(connect, greet_as(&mut host, newer))).await;
-    let Err(ApiError::Incompatible { message }) = connected else {
-        panic!("{NEWER_TAKEN}");
-    };
-    assert!(message.contains(NEWER_MESSAGES), "{message}");
-    for format in [LOG_FORMAT_VERSION + 1, LOG_FORMAT_VERSION] {
-        assert!(message.contains(&format.to_string()), "{message}");
-    }
+    assert_eq!(wire(&answer[RESULT]), Some(WIRE), "{answer}");
 }
 
 /// A peer that takes the connection and never answers is given up on once

@@ -152,8 +152,13 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             acp::run(cli, attach).await?;
         }
         #[cfg(unix)]
-        Some(Command::Attach { ask, folder, .. }) => {
-            attach::bridge(&folder, ask, cli.no_jit).await?;
+        Some(Command::Attach {
+            ask,
+            redial,
+            folder,
+            ..
+        }) => {
+            attach::bridge(&folder, ask, redial, cli.no_jit).await?;
         }
         #[cfg(unix)]
         Some(Command::Host { socket, folder }) => host::run(cli, socket, folder).await?,

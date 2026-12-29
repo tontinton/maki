@@ -137,6 +137,9 @@ const REMOTE_COMMAND: [&str; 3] = ["maki", "attach", "--stdio"];
 /// Has the bridge exit with [`OPEN_QUESTION_EXIT_CODE`] and start nothing while the
 /// folder waits for an answer.
 const ASK: &str = "--ask";
+/// Has the bridge end no host of another wire. Only the first dial may, or two clients of two
+/// makis would end each other's in turn, for as long as both run.
+const REDIAL: &str = "--redial";
 const ASK_COMMAND: [&str; 3] = ["maki", "trust", "ask"];
 /// `EX_CONFIG`, which neither ssh nor a shell exits with by itself.
 const OPEN_QUESTION_EXIT_CODE: i32 = 78;
@@ -263,7 +266,7 @@ impl Client {
                 path: folder.to_owned(),
                 asks,
             };
-            Arc::new(Ssh::to(host, Some(session), Arc::clone(&hushed)))
+            Arc::new(Ssh::to(host, session, Arc::clone(&hushed)))
         };
         let first = ssh(can_answer);
         let dialer = Arc::clone(&first);
@@ -323,8 +326,9 @@ async fn ask_there(host: &str, folder: &Path) -> Result<()> {
 
 /// `maki attach --stdio`, the bridge `--remote` runs over ssh, which prints nothing but the
 /// wire. If it `asks`, it starts nothing while the folder waits for a trust answer, and
-/// only says so by its exit code: it has no terminal to ask on.
-pub async fn bridge(folder: &Path, asks: bool, no_jit: bool) -> Result<()> {
+/// only says so by its exit code: it has no terminal to ask on. A host of another wire
+/// without work is replaced, but not on a `redial`.
+pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Result<()> {
     let launcher = launcher()?;
     let folder = canonical(folder)?;
     let storage = StateDir::resolve().context(NO_STATE_DIR)?;
@@ -335,7 +339,7 @@ pub async fn bridge(folder: &Path, asks: bool, no_jit: bool) -> Result<()> {
         }
     }
     let place = Place::of(&storage, &folder)?;
-    let host = launcher.reach(&place, &folder).await?;
+    let host = launcher.reach(&place, &folder, !redial).await?;
     daemon::bridge(host, stdin(), stdout()).await;
     Ok(())
 }
@@ -459,7 +463,7 @@ pub async fn acp(cli: Cli) -> Result<()> {
 /// one fails the next dial, and every one after it, without another ssh.
 struct Ssh {
     host: String,
-    session: Option<SessionFolder>,
+    session: SessionFolder,
     /// Set once the terminal is no longer the first ssh's to write to.
     hushed: Arc<AtomicBool>,
     /// How the last ssh ended, once it did. `None` before the first dial.
@@ -490,7 +494,7 @@ struct Heard {
 }
 
 impl Ssh {
-    fn to(host: &str, session: Option<SessionFolder>, hushed: Arc<AtomicBool>) -> Self {
+    fn to(host: &str, session: SessionFolder, hushed: Arc<AtomicBool>) -> Self {
         Self {
             host: host.to_owned(),
             session,
@@ -543,15 +547,13 @@ impl Ssh {
             let (var, nothing) = NO_ASKPASS;
             command.args(REDIAL_ARGS).env(var, nothing);
         }
+        let SessionFolder { path, asks } = &self.session;
         command
             .args([END_OF_OPTIONS, &self.host])
-            .args(REMOTE_COMMAND);
-        if let Some(SessionFolder { path, asks }) = &self.session {
-            command
-                .args((*asks && !redial).then_some(ASK))
-                .args([END_OF_OPTIONS, &quoted(&path.to_string_lossy())]);
-        }
-        command
+            .args(REMOTE_COMMAND)
+            .args((*asks && !redial).then_some(ASK))
+            .args(redial.then_some(REDIAL))
+            .args([END_OF_OPTIONS, &quoted(&path.to_string_lossy())])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -633,6 +635,32 @@ impl Dialer for Ssh {
     async fn last_words(&self) -> Option<String> {
         self.last()?.await.last_words
     }
+
+    fn ways_out(&self) -> String {
+        let folder = self.session.path.to_string_lossy();
+        let asking = format!("{SSH} {WITH_TERMINAL}");
+        let update = on_host(&asking, &self.host, &["maki", "update"]);
+        let local = format!("local:{folder}");
+        let work_there = on_host(&asking, &self.host, &["maki", "--remote", &local]);
+        let stop = on_host(SSH, &self.host, &["maki", "serve", "stop", &folder]);
+        format!(
+            "Update the older one, there or here, or work with the maki that is there:\n  \
+             {update}\n  maki update\n  {work_there}\n\
+             If the one there is up to date, a run keeps its old host up. Wait for the end of the \
+             run, or end the host now, which saves its sessions and cuts off its runs:\n  \
+             {stop}\nThen start maki again"
+        )
+    }
+}
+
+/// `words` as a person types them here to run them on `host`: one shell reads them there, and
+/// the one here reads what is typed.
+fn on_host(ssh: &str, host: &str, words: &[&str]) -> String {
+    let command: Vec<String> = words.iter().map(|word| quoted(word)).collect();
+    let is_plain = command == words;
+    let command = command.join(" ");
+    let command = if is_plain { command } else { quoted(&command) };
+    format!("{ssh} {} {command}", quoted(host))
 }
 
 /// Listens to one ssh until it ended. Its refusal is `None` when its link was lost or let
@@ -863,8 +891,10 @@ mod tests {
     /// Says its pid, then stays until its input ends.
     const STAY: &str = "echo $$; read -r _";
     /// The two answers a dial waits for, then the link is gone.
-    const GREET: &str = r#"read -r _
-echo '{"jsonrpc":"2.0","id":0,"result":{"capabilities":{"_meta":{"sh.maki/session_api":1}}}}'
+    /// A host answers `initialize` with what a client of its own wire asks.
+    const GREET: &str = r#"read -r asked
+asked=${asked#*'"params":'}
+echo '{"jsonrpc":"2.0","id":0,"result":'"${asked%\}}"'}'
 read -r _
 echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     const INFO_PLACEHOLDER: &str = "@INFO@";
@@ -933,7 +963,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
             path: FOLDER.into(),
             asks: true,
         };
-        Ssh::to(HOST, Some(session), Arc::default())
+        Ssh::to(HOST, session, Arc::default())
     }
 
     /// One whole ssh, from its dial until it ended by itself.
@@ -1123,7 +1153,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
             fake.calls(),
             [
                 format!("-T {options} {bridge} --ask -- {QUOTED_FOLDER} [{USER_ASKPASS}]"),
-                format!("-T {options} {redial} {bridge} -- {QUOTED_FOLDER} []"),
+                format!("-T {options} {redial} {bridge} --redial -- {QUOTED_FOLDER} []"),
             ]
         );
     }
@@ -1265,6 +1295,29 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         words.listen(&b"\x1b[2Jno such identity\r\n"[..]).await;
 
         assert_eq!(words.terminal.as_deref(), Some(shown.as_bytes()));
+    }
+
+    /// Each line as he types it, whatever the folder is called.
+    #[test_case("/srv/app", [
+        "ssh -t box maki update",
+        "maki update",
+        "ssh -t box maki --remote local:/srv/app",
+        "ssh box maki serve stop /srv/app",
+    ] ; "a_plain_folder")]
+    #[test_case("/srv/my app", [
+        "ssh -t box maki update",
+        "maki update",
+        r"ssh -t box 'maki --remote '\''local:/srv/my app'\'''",
+        r"ssh box 'maki serve stop '\''/srv/my app'\'''",
+    ] ; "a_folder_two_shells_would_split")]
+    fn a_host_of_another_wire_names_the_ways_out(folder: &str, commands: [&str; 4]) {
+        let session = SessionFolder {
+            path: folder.into(),
+            asks: true,
+        };
+        let said = Ssh::to(HOST, session, Arc::default()).ways_out();
+        let typed = said.lines().filter_map(|line| line.strip_prefix("  "));
+        assert_eq!(typed.collect::<Vec<_>>(), commands, "{said}");
     }
 
     async fn client() -> Client {

@@ -687,8 +687,6 @@ mod tests {
     fn host_info() -> HostInfo {
         HostInfo {
             version: CLIENT_VERSION.into(),
-            features: BTreeMap::from([(FEATURE.into(), 1)]),
-            message_format: 3,
         }
     }
 
@@ -1197,10 +1195,7 @@ mod tests {
             ],
             ResumePoint => [resume_point()],
             SessionInfo => [session_info(), SessionInfo { history_cwd: None, ..session_info() }],
-            HostInfo => [
-                host_info(),
-                HostInfo { features: BTreeMap::new(), ..host_info() },
-            ],
+            HostInfo => [host_info()],
             ListFilter => [list_filter(), ListFilter::default()],
             SessionSummary => [
                 session_summary(),
@@ -1492,7 +1487,6 @@ mod tests {
     fn a_missing_feature_names_the_host_version(version: &str, named: bool) {
         let host = HostInfo {
             version: version.into(),
-            ..HostInfo::default()
         };
         let missing = ApiError::Unsupported {
             feature: FEATURE.into(),

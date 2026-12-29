@@ -41,8 +41,8 @@ const SESSION_VERSION: u32 = 1;
 /// 3: messages write `kind` as a bare tag with `facts` beside it, records a
 /// v2 reader would skip. Bump it only when an older build would lose data
 /// reading the new shape. Additive changes (new fields, new block types) need
-/// no bump. `HostInfo::message_format` carries it, so a remote client refuses
-/// a host that writes messages it would drop.
+/// no bump. The `WIRE` of `maki-acp` hashes it, so a remote client refuses a
+/// host that writes messages it would drop.
 pub const LOG_FORMAT_VERSION: u32 = 3;
 /// v2 only nests `kind` differently, and messages still read that.
 const OLDEST_LOG_FORMAT_VERSION: u32 = 2;

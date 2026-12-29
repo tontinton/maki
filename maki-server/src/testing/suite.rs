@@ -24,12 +24,11 @@ use maki_protocol::{
     BtwUpdate, CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
     Cursor, CursorSide, DoneReason, DraftWriters, DropReason, EndReason, EventStream,
     ExcludedTools, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin,
-    PermissionAnswer, PermissionAsk, PermissionRule, Policy, PromptInput, QuestionMode,
-    QueueItemId, RejectCode, ResumePoint, RuleEffect, RuleLayer, RunCause, RunId, RunOutcome, Seq,
-    Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionTotals,
-    SessionView, ShellId, StartConfig, SteerKind, StopReason, SubagentEnd, SubagentStatus,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TaskEnd, ToolCall, ToolCallId,
-    ToolStatus, feature,
+    PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode,
+    ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
+    SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, StopReason,
+    SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    TaskEnd, ToolCall, ToolCallId, ToolStatus, feature,
 };
 use maki_providers::{Message, Role};
 use maki_storage::id::MakiId;
@@ -80,7 +79,6 @@ const TARGET: &str = "notes.txt";
 const CLIENT: &str = "api-suite";
 const TYPE_FIELD: &str = "type";
 const FUTURE_COMMAND: &str = "_sh.maki/from_a_newer_client";
-const SHELL_COMMAND: &str = "ls";
 const OPEN_FAILED: &str = "opening a session must succeed";
 const SUBSCRIBE_FAILED: &str = "subscribing must succeed";
 const SEND_FAILED: &str = "the command must be accepted";
@@ -136,7 +134,6 @@ const NOT_STORED: &str = "what a client set is there at the next open";
 const NO_PLANS: &str = "a plan file is in a folder";
 const THE_MODE_LEADS: &str = "in plan mode the plan file is the one of the mode";
 const FORGOTTEN_ONCE: &str = "a task nobody has any more is forgotten without a word";
-const NOT_ADVERTISED: &str = "the host advertises what it runs";
 const NOT_LIVE: &str = "the output arrived while the call ran";
 const TRANSCRIPT_DIVERGED: &str = "the folded transcript differs from the stored history";
 const CAP_LOST: &str = "a resume keeps the context window the session was capped to";
@@ -1425,9 +1422,7 @@ async fn detach_is_final(api: &dyn SessionApi, cwd: &Path) {
     api.close(session).await.expect(CLOSE_FAILED);
 }
 
-/// A command this build cannot name is refused under its wire name, and one
-/// whose feature the host does not advertise under that feature's key. An open
-/// in a background mode the host lacks is refused the same way.
+/// A command this build cannot name is refused under its wire name.
 async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
     let watch = Watch::attach(api, &info.id, interactive()).await;
@@ -1435,70 +1430,6 @@ async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
     let future = Command::Unknown(json!({ TYPE_FIELD: FUTURE_COMMAND }));
     let refused = api.send(&watch.id, key(FIRST), future).await;
     assert_eq!(refused, Err(unsupported(FUTURE_COMMAND)));
-    let shell = Command::Shell {
-        command: SHELL_COMMAND.into(),
-        hide_from_model: false,
-    };
-    let cancel_shell = Command::Cancel {
-        target: CancelTarget::Shell {
-            id: ShellId(UNKNOWN_CALL.into()),
-        },
-    };
-    let remove_rule = Command::RemovePermissionRule {
-        rule: Box::new(PermissionRule {
-            layer: RuleLayer::Global,
-            tool: SHELL_COMMAND.into(),
-            scope: None,
-            effect: RuleEffect::Deny,
-        }),
-    };
-    let set_title = Command::SetTitle {
-        title: PROMPT.into(),
-    };
-    let set_cwd = Command::SetCwd {
-        cwd: cwd.to_path_buf(),
-    };
-    let set_plan_file = Command::SetPlanFile {
-        path: None,
-        shown: false,
-    };
-    let forget = Command::TaskForget {
-        call: ToolCallId(UNKNOWN_CALL.into()),
-        part: None,
-    };
-    let commands = [
-        (feature::SHELL, shell),
-        (feature::SET_TITLE, set_title),
-        (feature::SET_CWD, set_cwd),
-        (feature::SET_PLAN_FILE, set_plan_file),
-        (feature::TASK_FORGET, forget),
-        (feature::HOLD_WAKES, Command::HoldWakes { on: true }),
-        (feature::CANCEL_SHELL, cancel_shell),
-        (feature::READ_QUOTA, Command::ReadQuota),
-        (feature::READ_PERMISSION_RULES, Command::ReadPermissionRules),
-        (feature::REMOVE_PERMISSION_RULE, remove_rule),
-    ];
-    let features = &info.host.features;
-    for (feature, command) in commands {
-        if !features.contains_key(feature) {
-            let refused = api.send(&watch.id, key(feature), command).await;
-            assert_eq!(refused, Err(unsupported(feature)));
-        }
-    }
-    if !features.contains_key(feature::BACKGROUND_WAKE) {
-        let waking = OpenSession::New {
-            id: None,
-            cwd: cwd.to_path_buf(),
-            policy: Policy {
-                background: BackgroundMode::Wake,
-                ..policy()
-            },
-            config: StartConfig::default(),
-            mcp_servers: Vec::new(),
-        };
-        let refused = api.open(waking).await;
-        assert_eq!(refused, Err(unsupported(feature::BACKGROUND_WAKE)));
-    }
 
     api.close(info.id).await.expect(CLOSE_FAILED);
 }
@@ -1507,8 +1438,6 @@ async fn unknown_command_is_unsupported(api: &dyn SessionApi, cwd: &Path) {
 /// there and to one that attaches later.
 async fn draft_keeps_its_writers(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    let advertised = info.host.features.contains_key(feature::SET_DRAFT_WRITERS);
-    assert!(advertised, "{NOT_ADVERTISED}");
     let mut watch = Watch::attach(api, &info.id, interactive()).await;
 
     let drafts = [
@@ -1543,8 +1472,6 @@ async fn told_as(watch: &mut Watch, by: &SubscriptionId, event: SessionEvent) {
 /// is there at the next open. The first prompt names no session that has one.
 async fn title_is_the_sessions(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    let advertised = info.host.features.contains_key(feature::SET_TITLE);
-    assert!(advertised, "{NOT_ADVERTISED}");
     let mut sender = Watch::attach(api, &info.id, interactive()).await;
     let mut other = Watch::attach(api, &info.id, interactive()).await;
 
@@ -1576,14 +1503,18 @@ async fn title_is_the_sessions(api: &dyn SessionApi, cwd: &Path) {
     api.close(info.id).await.expect(CLOSE_FAILED);
 }
 
-/// On a host whose sessions move. Every client hears of the folder as the host
-/// resolved it, a listing goes by it, and the next open runs there.
+/// On a host whose sessions move, any other refuses it. Every client hears of the
+/// folder as the host resolved it, a listing goes by it, and the next open runs there.
 async fn folder_is_the_sessions(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    if !info.host.features.contains_key(feature::SET_CWD) {
+    let mut sender = Watch::attach(api, &info.id, interactive()).await;
+    let nowhere = Command::SetCwd {
+        cwd: ELSEWHERE.into(),
+    };
+    let refused = api.send(&sender.id, key(SEVENTH), nowhere).await;
+    if refused == Err(unsupported(feature::SET_CWD)) {
         return api.close(info.id).await.map(drop).expect(CLOSE_FAILED);
     }
-    let mut sender = Watch::attach(api, &info.id, interactive()).await;
     let mut other = Watch::attach(api, &info.id, interactive()).await;
     let elsewhere = cwd.join(ELSEWHERE);
     fs::create_dir_all(&elsewhere).expect(WRITE_FAILED);
@@ -1626,8 +1557,6 @@ async fn folder_is_the_sessions(api: &dyn SessionApi, cwd: &Path) {
 /// can name one takes a path outside the folder the host keeps plans in.
 async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    let advertised = info.host.features.contains_key(feature::SET_PLAN_FILE);
-    assert!(advertised, "{NOT_ADVERTISED}");
     let mut sender = Watch::attach(api, &info.id, interactive()).await;
     let mut other = Watch::attach(api, &info.id, interactive()).await;
     let mut sent = 0;
@@ -1727,8 +1656,6 @@ async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
 /// after a reopen, when only the file knows of it.
 async fn forgotten_task_stays_gone(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    let advertised = info.host.features.contains_key(feature::TASK_FORGET);
-    assert!(advertised, "{NOT_ADVERTISED}");
     let mut watch = Watch::attach(api, &info.id, interactive()).await;
     let forget = |call: &str| Command::TaskForget {
         call: ToolCallId(call.into()),
@@ -2731,10 +2658,6 @@ async fn fork_cuts_where_asked(api: &dyn SessionApi, cwd: &Path) {
 /// A call that is done, or was never made, is refused as not running.
 async fn cancel_tool_stops_one_call(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    assert!(
-        info.host.features.contains_key(feature::CANCEL_TOOL),
-        "{NOT_ADVERTISED}"
-    );
     let mut watch = Watch::attach(api, &info.id, interactive()).await;
     api.send(&watch.id, key(FIRST), prompt())
         .await
@@ -3127,10 +3050,6 @@ async fn background_question_outlives_another_run(api: &dyn SessionApi, cwd: &Pa
 /// announced, is refused as not running.
 async fn cancel_subagent_stops_it(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    assert!(
-        info.host.features.contains_key(feature::CANCEL_SUBAGENT),
-        "{NOT_ADVERTISED}"
-    );
     let mut watch = Watch::attach(api, &info.id, interactive()).await;
     api.send(&watch.id, key(FIRST), prompt())
         .await
@@ -3170,10 +3089,6 @@ fn send_to_subagent(child: &SessionId) -> Command {
 /// ended, or was never announced, is not running.
 async fn subagent_send_reaches_it(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    assert!(
-        info.host.features.contains_key(feature::SUBAGENT_SEND),
-        "{NOT_ADVERTISED}"
-    );
     let mut watch = Watch::attach(api, &info.id, interactive()).await;
     api.send(&watch.id, key(FIRST), prompt())
         .await
@@ -3376,10 +3291,6 @@ async fn queued_prompts_share_one_run(api: &dyn SessionApi, cwd: &Path) {
 /// sent under another mode, and never cancels the run.
 async fn steer_joins_the_run(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
-    assert!(
-        info.host.features.contains_key(feature::STEER),
-        "{NOT_ADVERTISED}"
-    );
     let mut watch = Watch::attach(api, &info.id, interactive()).await;
     api.send(&watch.id, key(FIRST), prompt())
         .await
@@ -3756,11 +3667,7 @@ async fn open_waking(api: &dyn SessionApi, cwd: &Path) -> SessionId {
         config: StartConfig::default(),
         mcp_servers: Vec::new(),
     };
-    let info = api.open(waking).await.expect(OPEN_FAILED);
-    for feature in [feature::BACKGROUND_WAKE, feature::HOLD_WAKES] {
-        assert!(info.host.features.contains_key(feature), "{NOT_ADVERTISED}");
-    }
-    info.id
+    api.open(waking).await.expect(OPEN_FAILED).id
 }
 
 /// [`moved_run`] in a session that wakes, whose client sent `before` first.

@@ -171,7 +171,13 @@ impl Serving {
         native::serve(self.host.clone(), reader, writer, own, &self.stopping).await;
     }
 
-    async fn status(&self) -> Result<Status, ApiError> {
+    /// A session that does not say in time whether it works counts as busy too.
+    async fn leaves(&self) -> bool {
+        let asked = timeout(BUSY_WAIT, self.host.leave_if_idle());
+        asked.await.unwrap_or(false)
+    }
+
+    async fn status(&self, is_busy: bool) -> Result<Status, ApiError> {
         let live = ListFilter {
             cwd: None,
             live_only: true,
@@ -181,7 +187,7 @@ impl Serving {
             version: VERSION.into(),
             folder: self.folder.clone(),
             sessions: self.host.list(live).await?.len(),
-            is_busy: self.is_busy().await,
+            is_busy,
         })
     }
 
@@ -190,15 +196,15 @@ impl Serving {
             Ok(wants) => wants,
             Err(error) => return request.respond(Err(error)),
         };
-        match self.status().await {
-            Ok(status) => {
-                let ends = wants == Wants::EndIfIdle && !status.is_busy;
-                request.respond(encode(status));
-                if ends {
-                    self.stopping.cancel();
-                }
-            }
-            Err(error) => request.respond(Err(native::rpc_error(&error))),
+        let is_busy = match wants {
+            Wants::Status => self.is_busy().await,
+            Wants::EndIfIdle => !self.leaves().await,
+        };
+        let status = self.status(is_busy).await;
+        let status = status.map_err(|error| native::rpc_error(&error));
+        request.respond(status.and_then(encode));
+        if wants == Wants::EndIfIdle && !is_busy {
+            self.stopping.cancel();
         }
     }
 }

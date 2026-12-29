@@ -1,20 +1,25 @@
 //! The TUI on a host elsewhere, with the real binary on both ends and a terminal in
 //! memory: over the fake ssh of [`crate::remote`], and beside it on this machine.
 
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fmt::Display;
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::iter::repeat_n;
 use std::mem;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
+use maki_acp::daemon::Place;
+use maki_storage::StateDir;
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{LocalModes, tcgetattr};
-use serde_json::json;
+use serde_json::{Value, json};
 use test_case::test_case;
 
 use crate::harness::{BASH_TOOL, HANG_GUARD, MODEL, Sandbox, assert_append_only};
@@ -56,6 +61,14 @@ const LOCAL: &str = "local";
 /// 128 and the number of the signal, as a shell reports one.
 const HUNG_UP: i32 = 129;
 const TERMINATED: i32 = 143;
+const STATE: &str = ".local/state/maki";
+const LOCK_EXTENSION: &str = "lock";
+const PRIVATE_DIR_MODE: u32 = 0o700;
+const SOCKET_MODE: u32 = 0o600;
+const OLDER_VERSION: &str = "0.0.7";
+/// Nobody has it, so nothing that stops the hosts hits a process.
+const NO_PID: u32 = u32::MAX;
+const HOST_STATUS: &str = "maki/host/status";
 
 const NO_TERMINAL: &str = "cannot open a terminal";
 const NO_PROJECT: &str = "the test ships a gated file";
@@ -66,6 +79,8 @@ const NEVER_ENDED: &str = "maki never exited";
 const NOT_SAVED: &str = "the first answer never got to the session file";
 const NO_WAY: &str = "the refusal names no command";
 const SSH_STAYED: &str = "an ssh outlived the TUI";
+const NO_HOST: &str = "cannot stand in for a host";
+const NOT_ONE_HOST: &str = "the folder does not have exactly one host";
 
 /// What a terminal shows, as far as the text goes.
 struct Screen {
@@ -613,4 +628,115 @@ fn a_new_session_outlives_its_host_before_the_first_answer() {
     let (left, status) = far.exits();
     assert!(status.success(), "{status}: {left}");
     assert_eq!(provider.requests().len(), 2);
+}
+
+fn place(sandbox: &Sandbox) -> Place {
+    let state = StateDir::from_path(sandbox.home().join(STATE));
+    Place::of(&state, sandbox.cwd()).expect(NO_HOST)
+}
+
+/// The lock file as a build from before the hash of the wire writes it.
+fn older_record(sandbox: &Sandbox, pid: impl Display) -> String {
+    format!("{pid}\n{}", sandbox.cwd().display())
+}
+
+/// Has the folder of the sandbox as a host of an older build does that is at work, until what
+/// it returns is dropped.
+fn older_host(sandbox: &Sandbox) -> File {
+    let place = place(sandbox);
+    let socket = place.socket();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_DIR_MODE)
+        .create(socket.parent().expect(NO_HOST))
+        .expect(NO_HOST);
+    let mut lock = File::create(socket.with_extension(LOCK_EXTENSION)).expect(NO_HOST);
+    lock.lock().expect(NO_HOST);
+    let record = older_record(sandbox, NO_PID);
+    lock.write_all(record.as_bytes()).expect(NO_HOST);
+    let listener = UnixListener::bind(socket).expect(NO_HOST);
+    fs::set_permissions(socket, Permissions::from_mode(SOCKET_MODE)).expect(NO_HOST);
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            thread::spawn(move || answer_as_older(client));
+        }
+    });
+    lock
+}
+
+fn answer_as_older(mut client: UnixStream) {
+    let asked = BufReader::new(client.try_clone().expect(NO_HOST));
+    let _ = writeln!(client);
+    for line in asked.lines().map_while(Result::ok) {
+        let asked: Value = serde_json::from_str(&line).expect(NO_HOST);
+        let result = match asked["method"] == HOST_STATUS {
+            true => json!({
+                "pid": NO_PID, "version": OLDER_VERSION, "folder": "/", "sessions": 1,
+                "is_busy": true,
+            }),
+            false => json!({
+                "protocolVersion": 2,
+                "info": {"name": "maki", "version": OLDER_VERSION},
+                "capabilities": {"_meta": {"sh.maki/session_api": 1}},
+            }),
+        };
+        let answer = json!({"jsonrpc": "2.0", "id": asked["id"], "result": result});
+        let _ = writeln!(client, "{answer}");
+    }
+}
+
+/// On the plain terminal, with each command as he types it.
+#[test_case(HOST, &["ssh -t box maki update", "ssh -t box maki --remote local:@", "ssh box maki serve stop @"] ; "over_ssh")]
+#[test_case(LOCAL, &["maki serve stop @"] ; "on_this_machine")]
+fn a_host_of_another_wire_at_work_is_refused(target: &str, ways_out: &[&str]) {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(Vec::new());
+    let remote = Remote::new(&sandbox, &provider);
+    let _older = older_host(&sandbox);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, target]);
+
+    let refused = command.output().expect(NOT_STARTED);
+
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    for version in [OLDER_VERSION, env!("CARGO_PKG_VERSION")] {
+        assert!(said.contains(version), "{said}");
+    }
+    let folder = sandbox.cwd().display().to_string();
+    for way in ways_out {
+        let way = way.replace('@', &folder);
+        assert!(said.lines().any(|line| line.trim() == way), "{way}: {said}");
+    }
+    assert!(remote.hosts().is_empty(), "{NOT_ONE_HOST}");
+}
+
+/// After an update the next client gets a host of its own wire, and the session goes on there.
+#[test]
+fn an_idle_host_of_another_wire_is_replaced() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let maki = |args: &[&str]| {
+        let mut command = remote.command(&sandbox, &provider);
+        command.args([REMOTE_FLAG, HOST]).args(args);
+        Tui::start(command)
+    };
+    let mut far = maki(&["-m", MODEL]);
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let hosts = remote.hosts();
+    assert_eq!(hosts.len(), 1, "{NOT_ONE_HOST}");
+    let record = older_record(&sandbox, hosts[0].as_raw_nonzero());
+    let lock = place(&sandbox).socket().with_extension(LOCK_EXTENSION);
+    fs::write(lock, record).expect(NO_HOST);
+
+    maki(&["-c"]).shows(FIRST_ANSWER);
+
+    remote.outlives(&hosts);
+    assert_eq!(remote.hosts().len(), 1, "{NOT_ONE_HOST}");
 }

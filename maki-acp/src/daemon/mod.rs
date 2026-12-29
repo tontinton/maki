@@ -14,7 +14,7 @@ pub use start::{HOST_COMMAND, Launcher, SOCKET_FLAG, StartError, canonical, quot
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -30,13 +30,13 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::{debug, warn};
 
 use crate::connection::{Connection, Handler};
-use crate::front::INITIALIZE;
-use crate::native::{self, LIST, Listed};
+use crate::native::{ANOTHER_WIRE, LIST, Listed};
 use crate::remote_host::{DialedReader, DialedWriter, Dialer};
 use crate::router::SHUTDOWN_GRACE;
 
 /// What a host says of itself. The `SessionApi` has no word for work in the background, and
-/// only `maki serve` and `maki trust` of the same machine ask.
+/// only makis of the same machine ask. A maki of any wire asks one of any other, so neither
+/// this nor what is in [`Wants`] and [`Status`] ever changes. Fields may join `Status`.
 const STATUS: &str = "maki/host/status";
 const HOST_PEER: &str = "the maki host";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,6 +46,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 const FAILED_STARTS_MAX: u32 = 5;
 /// How long a host may take to say something of itself.
 const ASK_LIMIT: Duration = Duration::from_secs(2);
+const SILENT: &str = "it does not answer";
 const STOP_POLL: Duration = Duration::from_millis(50);
 /// How long a killed host may take to be gone.
 const KILL_GRACE: Duration = Duration::from_secs(5);
@@ -75,6 +76,8 @@ pub struct HostDialer {
     launcher: Launcher,
     place: Place,
     folder: PathBuf,
+    /// Set by the first dial.
+    has_dialed: AtomicBool,
     failed: AtomicU32,
 }
 
@@ -85,6 +88,7 @@ impl HostDialer {
             launcher,
             place,
             folder,
+            has_dialed: AtomicBool::new(false),
             failed: AtomicU32::new(0),
         }
     }
@@ -93,7 +97,11 @@ impl HostDialer {
 #[async_trait]
 impl Dialer for HostDialer {
     async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
-        match self.launcher.reach(&self.place, &self.folder).await {
+        // Only the first dial ends a host of another wire. Else two clients of two makis would
+        // end each other's in turn, for as long as both run.
+        let renews = !self.has_dialed.swap(true, Ordering::Relaxed);
+        let reached = self.launcher.reach(&self.place, &self.folder, renews);
+        match reached.await {
             Ok(stream) => {
                 self.failed.store(0, Ordering::Relaxed);
                 let (reader, writer) = stream.into_split();
@@ -113,6 +121,13 @@ impl Dialer for HostDialer {
 
     fn handshake_timeout(&self) -> Duration {
         HANDSHAKE_TIMEOUT
+    }
+
+    fn ways_out(&self) -> String {
+        let folder = quoted(&self.folder.to_string_lossy());
+        format!(
+            "One of them is from before an update. Once no run needs that host any more, start maki again, which gets a new one. To end the host now, which saves its sessions and cuts off its runs:\n  maki serve stop {folder}\nThen start maki again"
+        )
     }
 }
 
@@ -153,6 +168,10 @@ pub async fn status(place: &Place) -> color_eyre::Result<Status> {
 
 /// The sessions that run in the host at `place`.
 pub async fn live_sessions(place: &Place) -> color_eyre::Result<Vec<SessionSummary>> {
+    let holder = place.holder().await;
+    if holder.is_some_and(|holder| !holder.is_of_this_wire()) {
+        bail!("it {ANOTHER_WIRE}");
+    }
     let live = ListFilter {
         cwd: None,
         live_only: true,
@@ -164,7 +183,17 @@ pub async fn live_sessions(place: &Place) -> color_eyre::Result<Vec<SessionSumma
 /// Ends the host at `place` unless it has work, and returns once it saved its sessions.
 /// Whether it ended.
 pub async fn stop_if_idle(place: &Place) -> color_eyre::Result<bool> {
-    let Status { is_busy, pid, .. } = ask(place, STATUS, Wants::EndIfIdle).await?;
+    let status = ask(place, STATUS, Wants::EndIfIdle).await?;
+    is_ended(place, status).await
+}
+
+/// [`stop_if_idle`] for the very host behind `stream`, never one that took its place.
+async fn renew(place: &Place, stream: UnixStream) -> color_eyre::Result<bool> {
+    let status = ask_on(stream, STATUS, Wants::EndIfIdle).await?;
+    is_ended(place, status).await
+}
+
+async fn is_ended(place: &Place, Status { is_busy, pid, .. }: Status) -> color_eyre::Result<bool> {
     if is_busy {
         return Ok(false);
     }
@@ -249,21 +278,24 @@ async fn ask<T: DeserializeOwned>(
         let Some(stream) = start::greeted(stream).await else {
             bail!("it is stopping");
         };
-        let (reader, writer) = stream.into_split();
-        let conn = Connection::new(HOST_PEER, reader, writer, |_| Quiet);
-        let answer = conn
-            .request(INITIALIZE, native::initialize())
-            .await
-            .context(INITIALIZE)?;
-        native::check_initialized(&answer, HOST_PEER)?;
-        let params = serde_json::to_value(params)?;
-        let answer = conn.request(method, params).await.context("ask the host")?;
-        conn.close();
-        Ok(serde_json::from_value(answer)?)
+        ask_on(stream, method, params).await
     };
-    timeout(ASK_LIMIT, asked)
-        .await
-        .context("it does not answer")?
+    timeout(ASK_LIMIT, asked).await.context(SILENT)?
+}
+
+/// With no `initialize`, as the host may be of another wire.
+async fn ask_on<T: DeserializeOwned>(
+    stream: UnixStream,
+    method: &str,
+    params: impl Serialize,
+) -> color_eyre::Result<T> {
+    let (reader, writer) = stream.into_split();
+    let conn = Connection::new(HOST_PEER, reader, writer, |_| Quiet);
+    let params = serde_json::to_value(params)?;
+    let answer = timeout(ASK_LIMIT, conn.request(method, params)).await;
+    conn.close();
+    let answer = answer.context(SILENT)?.context("ask the host")?;
+    Ok(serde_json::from_value(answer)?)
 }
 
 /// Takes nothing from the host but answers.

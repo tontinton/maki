@@ -2,7 +2,7 @@
 
 use futures::future::join_all;
 
-use super::{LocalHost, Request, request};
+use super::{COMMANDS_MAX, LocalHost, Request, request};
 
 impl LocalHost {
     /// Whether any session has a run, a prompt that waits, an ask, a `!`, a background task
@@ -26,12 +26,27 @@ impl LocalHost {
             .flatten()
             .any(|summary| summary.is_busy)
     }
+
+    /// Whether the host may go now. Then it takes no command any more, so no run starts
+    /// between this answer and the end of the process.
+    pub async fn leave_if_idle(&self) -> bool {
+        // Those on their way are with their sessions by then, which answer in order.
+        let commands = self.commands.acquire_many(COMMANDS_MAX).await;
+        let is_idle = !self.is_busy().await;
+        if is_idle && let Ok(commands) = commands {
+            commands.forget();
+        }
+        is_idle
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::pin::pin;
+    use std::time::Duration;
 
+    use futures::poll;
     use maki_agent::SessionMailbox;
     #[cfg(unix)]
     use maki_protocol::ShellUpdate;
@@ -42,6 +57,7 @@ mod tests {
     };
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::host::{HostSettings, mint, session_ref};
@@ -55,6 +71,9 @@ mod tests {
     const HANGS: &str = "sleep 1000";
     const TAKEN_FOR_IDLE: &str = "the host would end somebody's work";
     const NEVER_IDLE: &str = "the host would stay for good";
+    const TAKEN_BY_A_LEAVING_HOST: &str = "a host on its way out took a prompt";
+    /// Free on the paused clock.
+    const HANG_GUARD: Duration = Duration::from_secs(60 * 60);
 
     async fn open(host: &LocalHost, cwd: &Path) -> (SessionId, Watch) {
         open_with(host, cwd, BackgroundMode::Wake).await
@@ -139,6 +158,39 @@ mod tests {
         send(&host, &watch.id, prompt()).await;
         watch.run_ended().await;
         assert!(!host.is_busy().await, "{NEVER_IDLE}");
+    }
+
+    /// The prompt comes between the look and the end. Its run would be cut off.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_leaves_takes_no_prompt() {
+        let (host, _state) = scripted_host(vec![Turn::Stall(REPLY)], HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (_, watch) = open(&host, cwd.path()).await;
+        let mut leaving = pin!(host.leave_if_idle());
+        assert!(poll!(&mut leaving).is_pending());
+        let mut sent = pin!(host.send(&watch.id, CommandKey(mint()), prompt()));
+        assert!(poll!(&mut sent).is_pending());
+
+        assert!(leaving.await, "{NEVER_IDLE}");
+
+        let taken = timeout(HANG_GUARD, sent).await;
+        assert!(taken.is_err(), "{TAKEN_BY_A_LEAVING_HOST}: {taken:?}");
+        assert!(!host.is_busy().await, "{TAKEN_BY_A_LEAVING_HOST}");
+    }
+
+    /// The prompt was there first, so the host stays and goes on taking commands.
+    #[tokio::test]
+    async fn a_host_at_work_does_not_leave() {
+        let (host, _state) = scripted_host(vec![Turn::Stall(REPLY)], HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (_, watch) = open(&host, cwd.path()).await;
+        let mut sent = pin!(host.send(&watch.id, CommandKey(mint()), prompt()));
+        assert!(poll!(&mut sent).is_pending());
+
+        assert!(!host.leave_if_idle().await, "{TAKEN_FOR_IDLE}");
+
+        sent.await.unwrap();
+        send(&host, &watch.id, Command::HoldWakes { on: true }).await;
     }
 
     #[cfg(unix)]

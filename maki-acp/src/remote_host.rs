@@ -18,7 +18,6 @@ use maki_protocol::{
     OpenSession, RejectCode, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
-use maki_providers::LOG_FORMAT_VERSION;
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -34,12 +33,11 @@ use crate::connection::{Connection, Handler, Notification, ResponseFuture, RpcEr
 use crate::front::INITIALIZE;
 use crate::native::{
     self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed,
-    OPEN, SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, UPGRADE,
+    OPEN, SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged,
     api_error,
 };
 
 pub(crate) const PEER: &str = "the maki host";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The first redial is at once, the next after this, doubling up to
 /// [`RECONNECT_MAX`].
 const RECONNECT_FIRST: Duration = Duration::from_millis(100);
@@ -51,7 +49,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNREADABLE: &str = "unreadable answer";
 pub(crate) const HOST_GONE: &str = "the connection to the host is gone";
 pub(crate) const TIMED_OUT: &str = "did not answer in time";
-pub(crate) const NEWER_MESSAGES: &str = "writes messages in a newer format";
+const UPDATE_THE_OLDER: &str = "Update the older of the two";
 
 pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
 pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
@@ -85,6 +83,12 @@ pub trait Dialer: Send + Sync + 'static {
     /// connection did, as ssh says it.
     async fn last_words(&self) -> Option<String> {
         None
+    }
+
+    /// What a person can do about a host of another wire, with each command as he types it.
+    /// It ends in a sentence without its period.
+    fn ways_out(&self) -> String {
+        UPDATE_THE_OLDER.to_owned()
     }
 }
 
@@ -171,9 +175,8 @@ impl Feed {
 /// Why a dial gave no connection.
 enum Unreached {
     Lost(ApiError),
-    /// The [`Dialer`] may not reach the host, or the peer is no maki host, an
-    /// older one, or one whose messages this build cannot read, so dialing
-    /// again changes nothing.
+    /// The [`Dialer`] may not reach the host, or the peer is no maki host or
+    /// one of another wire, so dialing again changes nothing.
     Refused(ApiError),
 }
 
@@ -303,7 +306,7 @@ impl Shared {
         };
         let conn = Connection::new(PEER, reader, writer, |_| demux);
         let mut untried = Untried(Some(conn.clone()));
-        *lock(&self.info) = timeout_at(deadline, introduce(&conn))
+        *lock(&self.info) = timeout_at(deadline, introduce(&conn, dialer))
             .await
             .unwrap_or_else(|_| Err(Unreached::Lost(timed_out())))?;
         untried.0 = None;
@@ -509,30 +512,16 @@ async fn reconnect(
     }
 }
 
-/// Makes sure the peer serves the native wire, and learns what it does. A
-/// host whose `Message`s are newer than this build's is refused: `Role` and
-/// `MessageKind` have no `Unknown`, so whole messages would be dropped.
-async fn introduce(conn: &Connection) -> Result<HostInfo, Unreached> {
-    let answer = conn
-        .request(INITIALIZE, native::initialize())
-        .await
-        .map_err(|e| Unreached::Lost(api_error(INITIALIZE, e)))?;
-    native::check_initialized(&answer, PEER).map_err(Unreached::Refused)?;
-    let info: HostInfo = call(conn, INFO, Map::new())
-        .await
-        .map_err(Unreached::Lost)?;
-    if info.message_format > LOG_FORMAT_VERSION {
-        let found = info.message_format;
-        let theirs = match info.version.as_str() {
-            "" => String::new(),
-            version => format!(" (maki {version})"),
-        };
-        let message = format!(
-            "{PEER}{theirs} {NEWER_MESSAGES} ({found}), this maki {VERSION} reads up to {LOG_FORMAT_VERSION}, {UPGRADE}"
-        );
-        return Err(Unreached::Refused(ApiError::Incompatible { message }));
-    }
-    Ok(info)
+/// Makes sure the peer speaks the wire of this build, and learns who it is.
+async fn introduce(conn: &Connection, dialer: &dyn Dialer) -> Result<HostInfo, Unreached> {
+    let asked = conn.request(INITIALIZE, native::initialize()).await;
+    let answer = asked.map_err(|e| match api_error(INITIALIZE, e) {
+        lost @ ApiError::Transport { .. } => Unreached::Lost(lost),
+        // It answered, and says the same to every other dial.
+        refused => Unreached::Refused(refused),
+    })?;
+    native::check_initialized(&answer, PEER, &dialer.ways_out()).map_err(Unreached::Refused)?;
+    call(conn, INFO, Map::new()).await.map_err(Unreached::Lost)
 }
 
 impl RemoteHost {

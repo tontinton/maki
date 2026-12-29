@@ -20,8 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
+use super::renew;
 use super::socket::{self, Place, SocketError};
 
 /// The hidden command a host runs as.
@@ -112,13 +113,29 @@ impl Launcher {
     /// A connection to the host of `folder`, which is canonical, started if none answers.
     /// Any that dies or stops before it answered is replaced, unless this start began it.
     /// Two starts that race both spawn a host, and the lock leaves one to serve.
-    pub async fn reach(&self, place: &Place, folder: &Path) -> Result<UnixStream, StartError> {
-        timeout(REACH_LIMIT, self.answered(place, folder))
+    ///
+    /// If it `renews`, a host of another wire that has no work is ended for a new one. One at
+    /// work is handed out as it is, since only the client knows whether the two understand
+    /// each other, and says so if not ([`Dialer::ways_out`]).
+    ///
+    /// [`Dialer::ways_out`]: crate::Dialer::ways_out
+    pub async fn reach(
+        &self,
+        place: &Place,
+        folder: &Path,
+        renews: bool,
+    ) -> Result<UnixStream, StartError> {
+        timeout(REACH_LIMIT, self.answered(place, folder, renews))
             .await
             .unwrap_or_else(|_| Err(StartError::Silent(folder.into(), place.log())))
     }
 
-    async fn answered(&self, place: &Place, folder: &Path) -> Result<UnixStream, StartError> {
+    async fn answered(
+        &self,
+        place: &Place,
+        folder: &Path,
+        mut renews: bool,
+    ) -> Result<UnixStream, StartError> {
         let mut started: Option<Child> = None;
         loop {
             // Asked first, so one that ended has had its chance to answer.
@@ -131,7 +148,17 @@ impl Launcher {
             match socket::connect(place.socket()).await {
                 Ok(stream) => {
                     if let Some(stream) = greeted(stream).await {
-                        return Ok(stream);
+                        // Whatever a new one speaks is what the maki on the disk does.
+                        if !renews || started.is_some() || is_of_this_wire(place).await {
+                            return Ok(stream);
+                        }
+                        // Once, or a host that stays would be asked for good.
+                        renews = false;
+                        match renew(place, stream).await {
+                            Ok(ended) => info!(ended, "met a host of another wire"),
+                            Err(error) => warn!(%error, "could not end a host of another wire"),
+                        }
+                        continue;
                     }
                 }
                 Err(e) if e.is_absent() => {}
@@ -284,6 +311,13 @@ async fn says_started(shell: &mut Child) -> bool {
             Ok(0) | Err(_) => return false,
         }
     }
+}
+
+/// The host wrote its lock file before it bound its socket, so one that answers is in there.
+/// One that nobody finds there any more is left to the handshake.
+async fn is_of_this_wire(place: &Place) -> bool {
+    let holder = place.holder().await;
+    holder.is_none_or(|holder| holder.is_of_this_wire())
 }
 
 /// The host says a byte once it serves the connection. `None` if it went away before that,

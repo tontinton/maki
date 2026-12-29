@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 
 use super::{
     CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed, OPEN,
-    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialized,
+    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialize,
     rpc_error, too_long,
 };
 use crate::connection::{
@@ -129,10 +129,7 @@ struct Open {
 impl Handler for Native {
     fn request(&self, request: Request) -> Option<Request> {
         match request.method.as_str() {
-            INITIALIZE => {
-                let answer = initialized(&request.params);
-                request.respond(Ok(answer));
-            }
+            INITIALIZE => request.respond(Ok(initialize())),
             INFO => request.respond(encode(self.host.info())),
             SEND => self.send(request),
             SUBSCRIBE => self.subscribe(request),

@@ -96,7 +96,7 @@ A link can also go silent while it stays open, like when ssh stalls. So Maki ask
 
 Maki dials again for as long as the TUI runs. Only the first dial can ask you for a password, a second factor or a new host key. Later ones have no terminal and skip `SSH_ASKPASS`, so they need a key that logs in by itself, like one in your ssh agent, or a `ControlMaster` connection that already runs.
 
-Maki gives up when ssh refuses the login, or when the host takes the login and hangs up five times in a row. Then quit, and open the session again.
+Maki gives up when ssh refuses the login, when the host takes the login and hangs up five times in a row, or when the host now speaks [another wire](#versions). Then quit, and open the session again.
 
 ### What does not work yet
 
@@ -167,6 +167,17 @@ Credentials stay on the host. Sign in there, with `maki auth login` in a shell (
 
 ## Versions
 
-Both sides must speak the same session API. When they do not, the error names the maki version of both sides and which one to upgrade. A feature the host lacks fails with `<feature> is not supported by host v<version>`.
+The client and the host must speak the same wire. It changes with some releases, so update Maki on both machines together.
 
-After you upgrade Maki on a machine, the hosts that run go on with the old version, and each new one has the new version. To replace one at once, run `maki serve stop /srv/app` there.
+After an update, a host that runs keeps the old version. If the two no longer understand each other, the next client you start replaces the host, as long as nothing runs in it. The sessions are saved first. A client that was connected to the old host ends, and its session opens again with the new Maki.
+
+Maki never cuts off a run for this. When a host of another wire is still at work, or only one of the two machines was updated, Maki refuses to connect. The error names both versions and has these commands with your host and folder filled in:
+
+| Situation | Run |
+|-----------|-----|
+| The host machine is older | `ssh -t devbox maki update` |
+| This machine is older | `maki update` |
+| You cannot update now | `ssh -t devbox maki --remote local:/srv/app`, which uses the Maki on the host |
+| Both are up to date, and a run keeps the old host up | Wait for the end of the run, or `ssh devbox maki serve stop /srv/app`, which saves the session and cuts off the run |
+
+If this comes up while the TUI reconnects, the TUI stops dialing and shows the same text. The session stays on the host.

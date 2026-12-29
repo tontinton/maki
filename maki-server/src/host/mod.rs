@@ -26,7 +26,7 @@ mod shutdown;
 mod steers;
 mod stored;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::io::{self, Write as _};
@@ -54,7 +54,7 @@ use maki_protocol::{
     SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
 };
 use maki_providers::model::Model;
-use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig};
+use maki_providers::{Message, RequestOptions, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
@@ -64,7 +64,7 @@ use maki_storage::sessions::{
 use maki_storage::usage::UsageLog;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use tokio::task;
 use tokio::time::sleep_until;
 
@@ -88,42 +88,6 @@ use crate::services::rules::SavedRules;
 use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const FEATURE_VERSION: u32 = 1;
-/// What this host does beyond what every host does.
-const FEATURES: &[&str] = &[
-    feature::FORK,
-    feature::REWIND,
-    feature::COMPACT,
-    feature::SET_DRAFT,
-    feature::SET_DRAFT_WRITERS,
-    feature::SET_TITLE,
-    feature::SET_PLAN_FILE,
-    feature::TASK_FORGET,
-    feature::BACKGROUND_WAKE,
-    feature::HOLD_WAKES,
-    feature::CONFIG_MODEL,
-    feature::CONFIG_MODE,
-    feature::CONFIG_YOLO,
-    feature::CONFIG_THINKING,
-    feature::CONFIG_FAST,
-    feature::CONFIG_WORKFLOW,
-    feature::CONFIG_CONTEXT_WINDOW,
-    feature::BTW,
-    feature::CANCEL_BTW,
-    feature::SHELL,
-    feature::CANCEL_SHELL,
-    feature::READ_QUOTA,
-    feature::MCP_TOGGLE,
-    feature::READ_PERMISSION_RULES,
-    feature::REMOVE_PERMISSION_RULE,
-    feature::ATTEND,
-    feature::CANCEL_TOOL,
-    feature::CANCEL_SUBAGENT,
-    feature::SUBAGENT_SEND,
-    feature::STEER,
-];
-/// What takes plugins: only their calls move, and they run all tasks.
-const PLUGIN_FEATURES: &[&str] = &[feature::BACKGROUND, feature::TASK_STOP];
 const MS_PER_SECOND: u64 = 1000;
 const UNKNOWN_MESSAGE: &str = "the cursor names no message this session committed";
 const CUT_AT_A_CALL: &str = "the cursor cuts between a tool call and its result";
@@ -160,6 +124,8 @@ pub const ENDED_LOG_BYTES: usize = 2 * DEFAULT_RETAINED_BYTES;
 /// What a host that only takes attached sessions refuses.
 const OPEN_FEATURE: &str = "open";
 const NOT_ALLOWED: &str = "the model policy does not allow it";
+/// How many commands may be on their way to a session at once. Any more wait.
+const COMMANDS_MAX: u32 = 1 << 16;
 
 /// Builds what a session runs on: model, tools, config, MCP and the rest of
 /// the process's stack. The host applies the client's `StartConfig` over
@@ -177,21 +143,6 @@ pub trait SessionFactory: Send + Sync {
     /// process registered.
     fn connector(&self) -> Option<Arc<dyn Connector>> {
         None
-    }
-}
-
-fn host_info(plugins: bool) -> HostInfo {
-    let with_plugins = if plugins { PLUGIN_FEATURES } else { &[] };
-    let features: BTreeMap<String, u32> = FEATURES
-        .iter()
-        .chain(with_plugins)
-        .copied()
-        .map(|key| (key.to_owned(), FEATURE_VERSION))
-        .collect();
-    HostInfo {
-        version: VERSION.into(),
-        features,
-        message_format: LOG_FORMAT_VERSION,
     }
 }
 
@@ -512,8 +463,10 @@ impl Default for HostSettings {
 /// The host a process runs its own sessions on. Dropping it ends them.
 pub struct LocalHost {
     params: HostParams,
-    info: HostInfo,
     registry: Arc<Registry>,
+    /// Each command on its way to its session holds a permit.
+    /// [`LocalHost::leave_if_idle`] takes them all.
+    commands: Semaphore,
     /// The writer every live session shares, so one writer holds every
     /// session's rules. Weak, so the last session to end shuts it down (its
     /// driver's `save_last`), and the next one to open spawns another.
@@ -801,15 +754,8 @@ impl LocalHost {
             ended: Mutex::new(EndedLogs::new(params.settings.ended_log_bytes)),
             ..Registry::default()
         });
-        let mut info = host_info(params.lua.is_some());
-        // The process of a tab goes where its user goes. Any other stays in the
-        // folder it loaded its config for.
-        if params.keep == Keep::Tab {
-            info.features
-                .insert(feature::SET_CWD.to_owned(), FEATURE_VERSION);
-        }
         Self {
-            info,
+            commands: Semaphore::new(COMMANDS_MAX as usize),
             params,
             registry,
             writer: Mutex::default(),
@@ -874,7 +820,7 @@ impl LocalHost {
             id,
             cwd: hosted.cwd.clone(),
             history_cwd: hosted.history_cwd.clone(),
-            host: self.info.clone(),
+            host: self.info(),
         }
     }
 
@@ -1319,6 +1265,9 @@ impl SessionApi for LocalHost {
         key: CommandKey,
         cmd: Command,
     ) -> Result<CommandAck, ApiError> {
+        // Never closed. A host that leaves lets no command in, so one waits here
+        // until the process ends, and its client sends it to the next host.
+        let on_its_way = self.commands.acquire().await;
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;
         // Looked up while it waits its turn, so the paths of many clients hold
@@ -1341,7 +1290,7 @@ impl SessionApi for LocalHost {
             reply,
         })?;
         // An ack can wait for a plugin or a disk, and a cancel sent after it must not.
-        drop(in_order);
+        drop((in_order, on_its_way));
         answered(&hosted.requests, acked, &session).await?
     }
 
@@ -1440,7 +1389,9 @@ impl SessionApi for LocalHost {
     }
 
     fn info(&self) -> HostInfo {
-        self.info.clone()
+        HostInfo {
+            version: VERSION.into(),
+        }
     }
 }
 
@@ -1812,6 +1763,7 @@ fn unknown(parent: Option<&str>, raw: &Value) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::env;
     #[cfg(target_os = "linux")]
     use std::ffi::OsStr;

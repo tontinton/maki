@@ -14,7 +14,7 @@ use crate::session::{ApiError, Attendance, feature};
 
 /// An intent. The host answers with events, never by mutating client state.
 /// The events a command causes carry its sender in `Sequenced::by`. A host
-/// that does not know a variant, or lacks the feature it needs, answers
+/// that does not know a variant, or cannot do it by its nature, answers
 /// `ApiError::Unsupported`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, VariantNames)]
 #[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
@@ -66,9 +66,7 @@ pub enum Command {
     /// Replaces the unsent text the session keeps, whoever set the last one.
     SetDraft {
         text: String,
-        /// Who else wrote `text`, `None` when only the user did. A host
-        /// without [`feature::SET_DRAFT_WRITERS`] would hand a plugin's text
-        /// back as the user's, so a client sends it no such draft.
+        /// Who else wrote `text`, `None` when only the user did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         writers: Option<DraftWriters>,
     },
@@ -80,9 +78,9 @@ pub enum Command {
     },
     /// Makes another folder of the host the session's. One that is not
     /// absolute, or names no folder, is `RejectCode::InvalidValue`. The project
-    /// config, plugins and trust stay those the session opened with, so a host
-    /// that runs one process per folder lacks [`feature::SET_CWD`]. So does the
-    /// root of its permissions, and a write to the new folder still asks.
+    /// config, plugins and trust stay those the session opened with. So does the
+    /// root of its permissions, and a write to the new folder still asks. A host
+    /// that runs one process per folder refuses it as [`feature::SET_CWD`].
     ///
     /// Tools run in the cwd of the host's process, which the host leaves alone.
     /// The TUI shares that process, so it changes the cwd itself, for all its
