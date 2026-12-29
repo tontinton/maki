@@ -28,8 +28,8 @@ use maki_agent::tools::{
     ToolSource,
 };
 use maki_agent::{
-    AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox, SharedBuf,
-    SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
+    AgentEvent, AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox,
+    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
@@ -1066,13 +1066,20 @@ struct CallAnswer {
     /// The call's [`MAX_INFLIGHT_TOOLS`] slot. A move gives it back, so long
     /// background work never starves foreground calls.
     slot: Cell<Option<GateGuard>>,
+    /// The row the call draws on, `None` for a call without one.
+    row: Option<LiveCtx>,
 }
 
 impl CallAnswer {
-    fn new(reply: oneshot::Sender<ToolCallReply>, slot: Option<GateGuard>) -> Self {
+    fn new(
+        reply: oneshot::Sender<ToolCallReply>,
+        slot: Option<GateGuard>,
+        row: Option<LiveCtx>,
+    ) -> Self {
         Self {
             reply: RefCell::new(Some(reply)),
             slot: Cell::new(slot),
+            row,
         }
     }
 
@@ -1083,12 +1090,43 @@ impl CallAnswer {
             .is_some_and(|tx| !tx.is_closed())
     }
 
+    /// Draws what {reply} brought on the call's row. A `maki.async.run` task may
+    /// repaint the body at any time and sends it from this thread too, so the
+    /// body is read right as it is sent. Read or sent anywhere else, an old one
+    /// could land last and stay. The buf goes after its copy: the UI reads it when
+    /// it gets there, and a copy behind it would undo what it read.
+    fn show(&self, reply: &mut ToolCallReply) {
+        let Some(LiveCtx {
+            event_tx,
+            tool_use_id,
+        }) = self.row.as_ref().filter(|_| self.open())
+        else {
+            return;
+        };
+        let live_buf = reply.live_buf.take();
+        RestoreReply {
+            body: live_buf.as_ref().map(|buf| buf.take()),
+            header: reply.header.take(),
+        }
+        .emit(tool_use_id, None, event_tx);
+        if let Some(body) = live_buf {
+            let live = AgentEvent::LiveToolBuf {
+                id: tool_use_id.clone(),
+                body,
+            };
+            send_render_event(event_tx, tool_use_id, "live_buf", live);
+        }
+    }
+
     /// The final reply goes to the dispatcher, or once the call moved, to
     /// the tail dispatch runs it through before it reaches the chat. A tail
     /// that went away took the call's [`MovedEnd`] with it, which abandoned
     /// the call. {home} is where the call moved, if it did.
-    fn finish(&self, lua: &Lua, home: Option<&TaskHome>, reply: ToolCallReply) {
+    fn finish(&self, lua: &Lua, home: Option<&TaskHome>, mut reply: ToolCallReply) {
         drop(self.slot.take());
+        if home.is_none() {
+            self.show(&mut reply);
+        }
         if let Some(tx) = self.reply.take()
             && tx.send(reply).is_ok()
             && let Some(home) = home
@@ -1329,6 +1367,7 @@ impl LiveTask {
                 Box::new(move |done| end.land(done))
             },
         });
+        self.answer.show(&mut receipt);
         let delivered = self
             .answer
             .reply
@@ -6191,7 +6230,7 @@ pub fn spawn(
                                     }
                                 };
                                 let live_id = live.as_ref().map(|l| l.tool_use_id.clone());
-                                let answer = Rc::new(CallAnswer::new(reply, slot));
+                                let answer = Rc::new(CallAnswer::new(reply, slot, live.clone()));
                                 let res = covered(
                                     None,
                                     run_tool_call(
@@ -6612,7 +6651,7 @@ mod tests {
         let val = LuaValue::String(lua.create_string("ok").unwrap());
         let reply = ToolCallReply::from_lua_value(&lua, &val);
         assert_eq!(reply.result, Ok("ok".to_string()));
-        assert!(reply.snapshot.is_none());
+        assert!(reply.live_buf.is_none());
         assert!(reply.header.is_none());
     }
 
@@ -6627,7 +6666,10 @@ mod tests {
         t.set("header", hdr_handle).unwrap();
         let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t));
         assert_eq!(reply.result, Ok("text".to_string()));
-        assert_eq!(reply.snapshot.unwrap().first_line_text(), "body line");
+        assert_eq!(
+            reply.live_buf.unwrap().take().first_line_text(),
+            "body line"
+        );
         assert_eq!(reply.header.unwrap().first_line_text(), "hdr line");
     }
 
@@ -6639,7 +6681,7 @@ mod tests {
             .unwrap();
         let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t));
         assert!(reply.result.is_err());
-        assert!(reply.snapshot.is_some());
+        assert!(reply.live_buf.is_some());
     }
 
     #[test]

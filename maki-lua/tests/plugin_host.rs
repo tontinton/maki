@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
+use futures::FutureExt;
 use maki_agent::agent::tool_dispatch;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
 use maki_agent::prompt::PromptId;
@@ -2828,6 +2829,94 @@ fn warm_click_reaches_finished_tool(is_error: bool) {
         snapshot_texts(&mut fb_rx, WARM_ID).is_empty(),
         "warm hit must not trigger the fallback restore"
     );
+}
+
+/// The reply waits for its dispatcher while the task a handler left behind
+/// repaints the body, like the highlight of a quick bash command. The row keeps
+/// what it is told last, so that has to be the repaint.
+#[test]
+fn a_late_repaint_stands_over_the_body_of_the_reply() {
+    const REPAINT_ID: &str = "repaint-1";
+    const REPAINT_TOOL: &str = "repaint_probe";
+    const PLAIN_LINE: &str = "plain";
+    const COLORED_LINE: &str = "colored";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{REPAINT_TOOL}",
+            description = "repaints after its reply",
+            schema = {MINIMAL_SCHEMA},
+            handler = function(input, ctx)
+                local buf = maki.ui.buf()
+                buf:set_lines({{ "{PLAIN_LINE}" }})
+                maki.async.run(function()
+                    buf:set_lines({{ "{COLORED_LINE}" }})
+                end)
+                return {{ llm_output = "done", body = buf }}
+            end
+        }})"#,
+    );
+    host.load_source("repaint_probe_plugin", &src).unwrap();
+    let (ctx, mut rx) = warm_ctx(MakiId::generate(), REPAINT_ID);
+    let tool = &reg.get(REPAINT_TOOL).expect("tool registered").tool;
+    let inv = tool.parse(&json!({})).expect("parse failed");
+
+    let mut call = inv.execute(&ctx);
+    let early = runtime().block_on(async { (&mut call).now_or_never() });
+    barrier(&host);
+    if early.is_none() {
+        runtime().block_on(call).output.expect("the call succeeds");
+    }
+
+    let shown = snapshot_texts(&mut rx, REPAINT_ID);
+    assert_eq!(
+        shown.last().map(String::as_str),
+        Some(COLORED_LINE),
+        "{shown:?}"
+    );
+}
+
+/// The row reads a live buf when it gets to it, and a click can have repainted it
+/// by then. A copy of the body sent after the buf would undo that.
+#[test]
+fn a_click_right_after_the_reply_stands_over_its_body() {
+    const BODY_ID: &str = "body-click-1";
+    const BODY_TOOL: &str = "body_probe";
+    let chat = MakiId::generate();
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{BODY_TOOL}",
+            description = "replies with a clickable body",
+            schema = {MINIMAL_SCHEMA},
+            handler = function(input, ctx)
+                local buf = maki.ui.buf()
+                buf:set_lines({{ "{WARM_INITIAL_LINE}" }})
+                buf:on("click", function()
+                    buf:set_lines({{ "{WARM_CLICK_LINE}" }})
+                end)
+                return {{ llm_output = "done", body = buf }}
+            end
+        }})"#,
+    );
+    host.load_source("body_probe_plugin", &src).unwrap();
+    let (ctx, mut rx) = warm_ctx(chat, BODY_ID);
+    exec_warm_tool(&reg, BODY_TOOL, &ctx).expect("tool output");
+
+    host.event_handle()
+        .request_click(chat, BODY_ID.to_owned(), 0);
+    barrier(&host);
+
+    let shown = iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|env| match env.event {
+            maki_agent::AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
+            maki_agent::AgentEvent::LiveToolBuf { body, .. } => Some(body.take().text()),
+            _ => None,
+        })
+        .last();
+    assert_eq!(shown.as_deref(), Some(WARM_CLICK_LINE));
 }
 
 /// A click that misses both the live and warm maps restores from the
