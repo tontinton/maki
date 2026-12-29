@@ -461,7 +461,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         .context("run sdk mode")?;
         drop(stack.plugin_host);
         teardown.join();
-        interrupt.exit_if_caught();
+        interrupt.exit_if_caught().await;
         return Ok(());
     }
 
@@ -494,7 +494,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         .context("run print mode")?;
         drop(stack.plugin_host);
         teardown.join();
-        finished.exit_if_failed();
+        finished.exit_if_failed().await;
         return Ok(());
     }
 
@@ -608,7 +608,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                     "plugin host and teardown joined"
                 );
                 if code != 0 {
-                    crate::exit(code);
+                    crate::exit(code).await;
                 }
                 return Ok(());
             }

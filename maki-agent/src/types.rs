@@ -1703,7 +1703,7 @@ mod tests {
     use super::*;
     use arc_swap::ArcSwap;
     use maki_storage::id::MakiId;
-    use maki_storage::usage::{UsageLog, usage_scan};
+    use maki_storage::usage::{UsageLog, flush, usage_scan};
     use std::pin::pin;
     use tempfile::TempDir;
 
@@ -2340,7 +2340,8 @@ mod tests {
 
     #[test_case(false, Some(ROUNDS_PER_SESSION) ; "attached")]
     #[test_case(true, None ; "unattached")]
-    fn recorded_rounds_reach_the_session_ledger(unattached: bool, expected: Option<usize>) {
+    #[tokio::test]
+    async fn recorded_rounds_reach_the_session_ledger(unattached: bool, expected: Option<usize>) {
         let tmp = TempDir::new().unwrap();
         let id = MakiId::generate();
         let ledger = if unattached {
@@ -2361,6 +2362,7 @@ mod tests {
         // A subagent bills the session it works for, so its rounds land in the
         // same ledger as the run that spawned it.
         RunLedger::child(&Arc::new(ledger)).record(LEDGER_MODEL, usage(SECOND_INPUT), None, None);
+        flush().await;
 
         let rows = usage_scan(tmp.path()).unwrap();
         let recorded = rows.get(&id);

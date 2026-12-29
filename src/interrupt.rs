@@ -55,9 +55,9 @@ impl Interrupt {
 
     /// Call once everything is torn down: exits as the caught signal would
     /// have, and returns when none was caught.
-    pub fn exit_if_caught(&self) {
+    pub async fn exit_if_caught(&self) {
         if let Some(&signal) = self.caught.get() {
-            crate::exit(exit_code(signal));
+            crate::exit(exit_code(signal)).await;
         }
     }
 }

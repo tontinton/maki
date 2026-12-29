@@ -398,10 +398,10 @@ pub struct Finished {
 impl Finished {
     /// A caught signal picks the exit code before a failed run does, and a
     /// run that did neither returns.
-    pub fn exit_if_failed(&self) {
-        self.interrupt.exit_if_caught();
+    pub async fn exit_if_failed(&self) {
+        self.interrupt.exit_if_caught().await;
         if self.is_error {
-            crate::exit(FAILURE_EXIT_CODE);
+            crate::exit(FAILURE_EXIT_CODE).await;
         }
     }
 }

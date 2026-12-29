@@ -136,6 +136,6 @@ pub async fn run(
     })
     .await?;
     drop(plugin_host);
-    interrupt.exit_if_caught();
+    interrupt.exit_if_caught().await;
     Ok(())
 }
