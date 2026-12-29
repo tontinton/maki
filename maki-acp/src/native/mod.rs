@@ -9,6 +9,7 @@
 #[cfg(test)]
 mod contract;
 mod frontend;
+mod too_long;
 
 #[cfg(unix)]
 pub(crate) use frontend::Native;

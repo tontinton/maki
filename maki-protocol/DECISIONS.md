@@ -669,10 +669,14 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
   the live one never had the subscription.
 - Ended logs go as their grace ends, and the oldest go first once they hold more than
   `HostSettings::ended_log_bytes` together. That is 0, which keeps none, except in a
-  host with a socket (64 MiB). An in-process TUI, `-p`, the SDK or an editor on a
+  host with a socket (62 MiB). An in-process TUI, `-p`, the SDK or an editor on a
   process's stdio has no link that can drop and be dialed again.
 - The log keeps only its newest events, within a host budget of events and bytes. A
   resume from before them gets the prefix.
+- The prefix tells each transcript in pieces of about 1 MiB: a `HistoryReset` that keeps
+  none, then each one with the last id of the piece before as its `keep_through`. So a
+  transcript of any length fits the lines of a wire (decision 26). A client still holds
+  all of it, a few times over for a moment as it attaches.
 
 ## 22. Capabilities and refusals
 
@@ -877,10 +881,17 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   command's events reach the client before its ack (decision 15). It reads them outside
   tokio's coop budget, which would otherwise report a full stream as empty. A
   subscribe's answer goes out before its stream's first event.
-- **Backpressure.** Apart from that drain, which only writes what the host already holds,
-  the writer reads a stream only while less than 1 MiB of output waits for the client. A
-  slow client falls behind on the host, which drops it after `feed_capacity` events and
-  lets it resume (decision 21). The host's process never buffers its events.
+- **Long lines.** A line takes 32 MiB. A live event that is longer, like the whole
+  transcript after a rewrite, ends its stream, and the client comes back to a catch-up
+  in pieces. The log keeps less than a line, so it never replays such an event. In a
+  catch-up, a message or an output that fits no line is replaced by a text that names its
+  size, and any other event by a `Notice`. A reader that has to skip a line fails the
+  request it belongs to, or ends the connection if it names none. A client in the host's
+  process has no lines and gets everything.
+- **Backpressure.** The writer reads a stream only while less than 1 MiB of output waits
+  for the client, also as it writes what comes ahead of an answer. A slow client falls
+  behind on the host, which drops it after `feed_capacity` events and lets it resume
+  (decision 21). The host's process never buffers its events.
 - **Command order.** A subscription's commands reach the host one at a time, in the order
   they came, so a client need not wait for an ack to send the next.
 - **Detach versus drop.** `maki/detach` is final. `maki/drop`, a lost connection and the

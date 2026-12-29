@@ -10,8 +10,8 @@ use std::task::{Context, Poll};
 
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
-    ApiError, Command, EventStream, Sequenced, SessionApi, SessionId, SubscribeRequest,
-    Subscription, SubscriptionId,
+    ApiError, Command, EventStream, Sequenced, SessionApi, SessionEvent, SessionId,
+    SubscribeRequest, Subscription, SubscriptionId,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 use super::{
     CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, INFO, LIST, Listed, OPEN, SEND,
     SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialized,
-    rpc_error,
+    rpc_error, too_long,
 };
 use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
@@ -118,6 +118,7 @@ struct Open {
     subscription: SubscriptionId,
     session: SessionId,
     events: EventStream,
+    is_caught_up: bool,
 }
 
 impl Handler for Native {
@@ -330,6 +331,7 @@ async fn attach(
                 subscription: id,
                 session,
                 events,
+                is_caught_up: false,
             };
             let _ = writes.send(Write::Attach {
                 open,
@@ -401,7 +403,7 @@ impl Writer {
             tokio::select! {
                 biased;
                 write = self.writes.recv() => match write {
-                    Some(write) => self.write(write),
+                    Some(write) => self.write(write).await,
                     None => return,
                 },
                 (tag, event) = next_event(&self.conn, &mut self.streams) => self.event(tag, event),
@@ -409,14 +411,14 @@ impl Writer {
         }
     }
 
-    fn write(&mut self, write: Write) {
+    async fn write(&mut self, write: Write) {
         match write {
             Write::Answer {
                 responder,
                 answer,
                 drain,
             } => {
-                self.drain(&drain);
+                self.drain(&drain).await;
                 responder.respond(answer);
             }
             Write::Attach {
@@ -427,23 +429,25 @@ impl Writer {
                 responder.respond(answer);
                 self.streams.open.push(open);
             }
-            Write::Release(tag) => self.streams.open.retain(|open| open.tag != tag),
+            Write::Release(tag) => self.streams.release(tag),
             Write::Hangup => self.streams.open.clear(),
         }
     }
 
     /// Writes what the covered streams already hold, so a command's events
-    /// reach the client before its ack (decision 15). It skips the output
-    /// budget, since the host already holds these events. And it reads
-    /// unconstrained: once the task spent tokio's coop budget, a stream that
+    /// reach the client before its ack (decision 15). It keeps to the output
+    /// budget, or a command sent in the middle of a catch-up would put a whole
+    /// transcript of text in memory. The ack could not get there any sooner. And it
+    /// reads unconstrained: once the task spent tokio's coop budget, a stream that
     /// holds events reads as empty, and the answer would overtake them.
-    fn drain(&mut self, drain: &Drain) {
+    async fn drain(&mut self, drain: &Drain) {
         let mut index = 0;
         while let Some(open) = self.streams.open.get_mut(index) {
             if !drain.covers(open) {
                 index += 1;
                 continue;
             }
+            self.conn.below_or_gone(OUTPUT_BUDGET).await;
             let tag = open.tag;
             let next = unconstrained(open.events.next()).now_or_never();
             match next {
@@ -458,18 +462,64 @@ impl Writer {
     }
 
     /// `None` tells the client the host ended the stream.
-    fn event(&self, tag: StreamTag, event: Option<Sequenced>) {
-        let sent = match event {
-            Some(sequenced) => encode(Event {
-                stream: tag,
-                sequenced,
-            })
-            .map(|params| (EVENT, params)),
-            None => encode(Tagged { stream: tag }).map(|params| (END, params)),
+    fn event(&mut self, tag: StreamTag, event: Option<Sequenced>) {
+        let Some(told) = event else {
+            return self.end(tag);
         };
-        match sent {
-            Ok((method, params)) => self.conn.notify(method, params),
-            Err(e) => warn!(stream = tag, error = %e, "could not encode an event"),
+        let is_caught_up = matches!(told.event, SessionEvent::ReplayComplete);
+        let Err(bytes) = self.tell(tag, &told) else {
+            if is_caught_up && let Some(open) = self.streams.get_mut(tag) {
+                open.is_caught_up = true;
+            }
+            return;
+        };
+        warn!(
+            stream = tag,
+            seq = told.seq.0,
+            bytes,
+            "an event fits no line"
+        );
+        self.fits_no_line(tag, told, bytes);
+    }
+
+    /// A live event ends the stream, as for a client that fell behind. The log keeps no
+    /// event this long, so the client comes back to a catch-up, which has the
+    /// transcript in pieces. What fits no line there gets a stand-in.
+    fn fits_no_line(&mut self, tag: StreamTag, mut told: Sequenced, bytes: usize) {
+        if self
+            .streams
+            .get_mut(tag)
+            .is_some_and(|open| open.is_caught_up)
+        {
+            self.streams.release(tag);
+            return self.end(tag);
+        }
+        told.event = too_long::shortened(told.event, bytes);
+        if self.tell(tag, &told).is_err() {
+            told.event = too_long::left_out(bytes);
+            let _ = self.tell(tag, &told);
+        }
+    }
+
+    /// Fails with the length of a line the client would not read.
+    fn tell(&self, tag: StreamTag, sequenced: &Sequenced) -> Result<(), usize> {
+        let event = Event {
+            stream: tag,
+            sequenced,
+        };
+        match encode(event) {
+            Ok(params) => self.conn.notify_in_a_line(EVENT, params),
+            Err(e) => {
+                warn!(stream = tag, error = %e, "could not encode an event");
+                Ok(())
+            }
+        }
+    }
+
+    fn end(&self, tag: StreamTag) {
+        match encode(Tagged { stream: tag }) {
+            Ok(params) => self.conn.notify(END, params),
+            Err(e) => warn!(stream = tag, error = %e, "could not encode the end of a stream"),
         }
     }
 }
@@ -491,6 +541,14 @@ struct Streams {
 }
 
 impl Streams {
+    fn get_mut(&mut self, tag: StreamTag) -> Option<&mut Open> {
+        self.open.iter_mut().find(|open| open.tag == tag)
+    }
+
+    fn release(&mut self, tag: StreamTag) {
+        self.open.retain(|open| open.tag != tag);
+    }
+
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<(StreamTag, Option<Sequenced>)> {
         let count = self.open.len();
         for offset in 0..count {
@@ -509,5 +567,116 @@ impl Streams {
             return Poll::Ready((tag, event));
         }
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use futures::{StreamExt, stream};
+    use maki_protocol::testing::FakeHost;
+    use maki_protocol::{
+        AskKinds, Attendance, ClientInfo, ClientKind, HostInfo, Seq, Sequenced, SessionApi,
+        SessionEvent, SessionId, SessionInfo, SubscribeRequest, Subscriber,
+    };
+    use serde_json::json;
+    use test_case::test_case;
+    use tokio::time::{sleep, timeout};
+
+    use super::{DETACH, Detach, EVENT, OUTPUT_BUDGET, Open, encode, frontend};
+    use crate::connection::{ID, METHOD};
+    use crate::testing::{connect, request};
+
+    const NAME: &str = "frontend-tests";
+    const LETTER: &str = "x";
+    const PIECES: usize = 8;
+    /// What fills the budget, and one that was read as there was still room.
+    const PIECES_HELD: usize = 2;
+    const TAG: u64 = 1;
+    const CALL: i64 = 7;
+    const IDLE: Duration = Duration::from_secs(1);
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+    const HUNG: &str = "the writer still waits for a client that left";
+    const BUFFERED: &str = "the writer holds more text than its budget";
+    const OVERTOOK: &str = "the answer overtook the events ahead of it";
+
+    /// A client that sends a command while its catch-up is on the way does not have the
+    /// writer put all the rest of that in memory. The answer still comes last.
+    #[test_case(true ; "and_reads_on")]
+    #[test_case(false ; "and_leaves")]
+    #[tokio::test(start_paused = true)]
+    async fn a_command_in_a_catch_up_keeps_the_writer_to_its_budget(reads_on: bool) {
+        let session = SessionId(NAME.into());
+        let fake = Arc::new(FakeHost::new(
+            SessionInfo {
+                id: session.clone(),
+                cwd: NAME.into(),
+                history_cwd: None,
+                host: HostInfo::default(),
+            },
+            Vec::new(),
+        ));
+        let subscribe = SubscribeRequest {
+            session: session.clone(),
+            subscriber: Subscriber {
+                attendance: Attendance::Interactive,
+                asks: AskKinds::default(),
+                client: ClientInfo {
+                    name: NAME.into(),
+                    version: NAME.into(),
+                    kind: ClientKind::Tui,
+                },
+            },
+            resume: None,
+            rebind: None,
+        };
+        let subscription = fake.subscribe(subscribe).await.unwrap().id;
+        let mut writer = None;
+        let (conn, mut peer) = connect(|conn| {
+            let (native, built) = frontend(fake, conn.clone());
+            writer = Some(built);
+            native
+        });
+        let mut writer = writer.unwrap();
+        let read = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&read);
+        let piece = |_| Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event: SessionEvent::Title {
+                title: LETTER.repeat(OUTPUT_BUDGET),
+            },
+        };
+        let pieces = stream::iter((0..PIECES).map(piece)).chain(stream::pending());
+        writer.streams.open.push(Open {
+            tag: TAG,
+            subscription: subscription.clone(),
+            session,
+            events: Box::pin(pieces.inspect(move |_| {
+                counted.fetch_add(1, Ordering::Relaxed);
+            })),
+            is_caught_up: false,
+        });
+        let running = tokio::spawn(writer.run());
+
+        let detach = encode(Detach { subscription }).unwrap();
+        peer.send(&request(json!(CALL), DETACH, detach)).await;
+        sleep(IDLE).await;
+        let held = read.load(Ordering::Relaxed);
+        assert!(held <= PIECES_HELD, "{BUFFERED}: {held}");
+
+        if reads_on {
+            for _ in 0..PIECES {
+                assert_eq!(peer.recv().await[METHOD], EVENT, "{OVERTOOK}");
+            }
+            assert_eq!(peer.recv().await[ID], CALL);
+        }
+        drop(peer);
+        timeout(HANG_GUARD, running).await.expect(HUNG).unwrap();
+        drop(conn);
     }
 }

@@ -51,12 +51,16 @@ const WITHOUT_TERMINAL: &str = "-T";
 /// For the trust question, which is asked there.
 const WITH_TERMINAL: &str = "-t";
 /// Keepalives, so a dead link is noticed and dialed again rather than waited on for
-/// good. No agent, X11 or port forwarding, which the host would inherit.
-const SSH_ARGS: [&str; 10] = [
+/// good. No agent, X11 or port forwarding, which the host would inherit. Compressed, since
+/// a transcript is text and opening a long one waits for the link. Only a network past some
+/// 200 Mbit/s is faster than that, by a second or so for 40 MiB.
+const SSH_ARGS: [&str; 12] = [
     "-a",
     "-x",
     "-o",
     "ClearAllForwardings=yes",
+    "-o",
+    "Compression=yes",
     "-o",
     "ServerAliveInterval=15",
     "-o",
@@ -811,6 +815,7 @@ mod tests {
 
     use super::*;
 
+    const COMPRESSED: &str = "-o Compression=yes";
     const HOST: &str = "box";
     /// As the shell of the host gets it, which must read it as one word again.
     const FOLDER: &str = "/srv/it's; reboot #";
@@ -1111,6 +1116,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         );
         let bridge = format!("-- {HOST} maki attach --stdio");
         let (options, redial) = (SSH_ARGS.join(" "), REDIAL_ARGS.join(" "));
+        assert!(options.contains(COMPRESSED));
         assert_eq!(
             fake.calls(),
             [

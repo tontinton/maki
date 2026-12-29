@@ -5,6 +5,7 @@
 //! [`rtt`] runs the same at a far host's latency, and checks the budgets
 //! latency must not break.
 
+mod long;
 mod outbox;
 mod rtt;
 mod stay;

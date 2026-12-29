@@ -6,10 +6,11 @@
 //! An older resume, and history from before the epoch, reach a subscriber
 //! through the prefix the fold builds (decision 21).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
 use std::iter;
 use std::mem;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,9 +19,9 @@ use std::vec;
 
 use futures::Stream;
 use maki_protocol::{
-    AttachedClient, CallBody, ContextFill, EndReason, LogEpoch, Origin, PlanFile, ResumePoint, Seq,
-    Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, ShellRun, ShellUpdate,
-    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch,
+    AttachedClient, CallBody, CommittedMessage, ContextFill, EndReason, LogEpoch, Origin, PlanFile,
+    ResumePoint, Seq, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, ShellRun,
+    ShellUpdate, Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch,
 };
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
@@ -32,6 +33,9 @@ use crate::clock::now_ms;
 /// Each feed keeps one slot free for `SessionEnded`, so the end reaches
 /// even a subscriber whose feed is otherwise full.
 const END_SLOT: usize = 1;
+/// How much of a transcript one event of a prefix carries, so a wire that takes each
+/// event as a line of text never holds the whole as one.
+const PIECE_BYTES: usize = 1024 * 1024;
 
 pub(super) struct EventLog {
     epoch: LogEpoch,
@@ -597,16 +601,22 @@ impl Drop for GoneGuard {
     }
 }
 
+/// [`prefix_in`] the pieces every client gets.
+fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
+    prefix_in(PIECE_BYTES, view, seq)
+}
+
 /// Ordinary events, all at `seq`, that fold to `view` from an empty one
 /// (decision 11): the full-replace state, then each thread's history, runs,
 /// calls, spend and what is still streaming, then the asks. The background
 /// list follows the root's calls, as it does live, so it names only calls the
 /// client heard of. Forgotten tasks come ahead of the calls, so no client
 /// lists one for a moment. Shell commands follow the root's history, whose reset
-/// would cut them.
-fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
+/// would cut them. Each transcript comes in pieces of about `piece_bytes`.
+fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     let mut prefix = Prefix {
         seq,
+        piece_bytes,
         events: Vec::new(),
     };
     if let Some(config) = &view.config {
@@ -733,6 +743,7 @@ fn whole(body: &CallBody) -> ToolBodyPatch {
 
 struct Prefix {
     seq: Seq,
+    piece_bytes: usize,
     events: Vec<Sequenced>,
 }
 
@@ -777,6 +788,39 @@ impl Prefix {
         }
     }
 
+    /// Each reset goes on behind the last message of the one before. So one ends only at
+    /// a message whose id no earlier one has, which a stored file does not promise.
+    fn transcript(&mut self, origin: Option<&Origin>, transcript: &[CommittedMessage]) {
+        let mut ids = HashSet::new();
+        let (mut start, mut bytes, mut may_end) = (0, 0, false);
+        for (at, told) in transcript.iter().enumerate() {
+            let more = wire_bytes(told);
+            if may_end && bytes + more > self.piece_bytes {
+                self.piece(origin, transcript, start..at);
+                (start, bytes) = (at, 0);
+            }
+            bytes += more;
+            may_end = ids.insert(&told.id);
+        }
+        self.piece(origin, transcript, start..transcript.len());
+    }
+
+    fn piece(
+        &mut self,
+        origin: Option<&Origin>,
+        transcript: &[CommittedMessage],
+        piece: Range<usize>,
+    ) {
+        let before = transcript[..piece.start].last();
+        self.push(
+            origin,
+            SessionEvent::HistoryReset {
+                keep_through: before.map(|told| told.id.clone()),
+                messages: transcript[piece].to_vec(),
+            },
+        );
+    }
+
     /// Runs come before calls, since a run's end fails the calls still open.
     /// The spend rides a `Usage` that spent nothing itself, under the
     /// message the last one named.
@@ -787,13 +831,7 @@ impl Prefix {
         context: Option<&ContextFill>,
         model: &str,
     ) {
-        self.push(
-            origin,
-            SessionEvent::HistoryReset {
-                keep_through: None,
-                messages: thread.transcript.clone(),
-            },
-        );
+        self.transcript(origin, &thread.transcript);
         for record in &thread.runs {
             self.push_by(
                 origin,
@@ -893,11 +931,12 @@ mod tests {
         RunId, SessionId, ShellEnd, ShellId, SpanStyle, SteerKind, StyledLine, StyledSpan,
         ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus,
     };
-    use maki_providers::Message;
+    use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
     use proptest::prelude::any;
     use proptest::sample::Index;
     use proptest::{prop_assert, prop_assert_eq};
+    use serde_json::Value;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::time;
@@ -928,6 +967,12 @@ mod tests {
     const HOLDERS: usize = 5;
     const CASES: u32 = 256;
     const MAX_EDITS: usize = 40;
+    const MAX_MESSAGES: usize = 24;
+    /// Enough that most transcripts name no two messages alike.
+    const MESSAGE_IDS: usize = 200;
+    const MAX_TEXT: usize = 400;
+    /// Room for some of the longest messages.
+    const MAX_PIECE: usize = 2_000;
     /// What naming a range takes, at most.
     const RANGE_BYTES: usize = 24;
     const NOT_REBOUND: &str = "the ended log refused a rebind within its grace";
@@ -1246,7 +1291,63 @@ mod tests {
     #[test_case(Fixture::Cancel ; "cancel")]
     fn the_prefix_folds_to_the_view_it_was_built_from(fixture: Fixture) {
         let view = fold(load(fixture));
-        assert_eq!(fold(prefix(&view, Seq(0))), view);
+        for piece_bytes in [0, PIECE_BYTES] {
+            assert_eq!(fold(prefix_in(piece_bytes, &view, Seq(0))), view);
+        }
+    }
+
+    /// Whatever the size of the pieces, the root and a subagent keep their messages and
+    /// the calls these name. Some stored transcripts name two messages alike.
+    #[test]
+    fn a_prefix_in_pieces_folds_to_the_view_it_was_built_from() {
+        let message = (0..MESSAGE_IDS, 0..MAX_TEXT, any::<bool>(), any::<bool>());
+        let steps = (vec(message, 0..MAX_MESSAGES), 0..MAX_PIECE);
+        let outcome = body_runner(CASES).run(&steps, |(messages, piece_bytes)| {
+            let mut events = vec![at_root(announced())];
+            let mut has_twins = false;
+            let mut ids = HashSet::new();
+            for (nth, (id, length, calls, of_child)) in messages.into_iter().enumerate() {
+                let origin = of_child.then(child);
+                has_twins |= !ids.insert((id, of_child));
+                let call = format!("{CALL}-{nth}");
+                let mut content = vec![ContentBlock::Text {
+                    text: PART.repeat(length),
+                }];
+                if calls {
+                    content.push(ContentBlock::tool_use(&call, TOOL, Value::Null));
+                }
+                let told = CommittedMessage {
+                    id: MessageId(id.to_string()),
+                    message: Message {
+                        role: Role::Assistant,
+                        content,
+                        ..Message::default()
+                    },
+                };
+                events.push(at(origin.as_ref(), SessionEvent::MessageCommitted(told)));
+                if calls {
+                    let call = ToolCall {
+                        id: ToolCallId(call),
+                        ..settled_call()
+                    };
+                    events.push(at(origin.as_ref(), SessionEvent::ToolCall { call }));
+                }
+            }
+            let view = fold(events);
+
+            let prefix = prefix_in(piece_bytes, &view, Seq(0));
+
+            for told in &prefix {
+                let SessionEvent::HistoryReset { messages, .. } = &told.event else {
+                    continue;
+                };
+                let bytes: usize = messages.iter().map(wire_bytes).sum();
+                prop_assert!(messages.len() <= 1 || bytes <= piece_bytes || has_twins);
+            }
+            prop_assert_eq!(fold(prefix), view);
+            Ok(())
+        });
+        outcome.unwrap();
     }
 
     fn plain(text: &str) -> StyledLine {
