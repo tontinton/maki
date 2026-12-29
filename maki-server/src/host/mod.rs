@@ -3741,7 +3741,6 @@ maki.api.register_tool({
                 permission: true,
                 question: true,
                 auth: true,
-                plugin: true,
             },
             ..interactive()
         };

@@ -1604,9 +1604,9 @@ mod tests {
         };
         let raised = SessionEvent::Ask {
             id: AskId(ASK.into()),
-            ask: Ask::Plugin {
-                plugin: PLUGIN.into(),
-                payload: Value::Null,
+            ask: Ask::Question {
+                questions: Vec::new(),
+                tool_call: None,
             },
         };
         let log: Vec<_> = running

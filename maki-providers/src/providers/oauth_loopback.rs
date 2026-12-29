@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use futures::future::BoxFuture;
 use maki_storage::stdin;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
@@ -20,7 +19,7 @@ use super::client_builder;
 use crate::AgentError;
 use crate::browser::{
     LOGIN_PAGE_HINT, LOGIN_START_PATH, browser_env_uses_tty, is_wsl, login_redirect_response,
-    open_url,
+    login_start_url, open_url,
 };
 
 /// The budget for the whole head, so a peer trickling a byte at a time cannot
@@ -47,8 +46,6 @@ const INCOMPLETE_PASTE_MSG: &str =
     "ignored pasted OAuth input because it was not a complete redirect URL";
 const INVALID_METHOD_MSG: &str = "invalid login method";
 const SLOW_REQUEST_MSG: &str = "OAuth callback request head arrived too slowly";
-const PASTE_HINT: &str =
-    "If the redirect cannot reach this process, paste the complete redirect URL below.";
 
 pub(crate) fn side_client(timeout: Duration) -> Result<Client, AgentError> {
     client_builder()
@@ -94,90 +91,8 @@ pub(crate) struct Loopback {
     pub fallback_to_ephemeral: bool,
     pub path: &'static str,
     pub timeout: Duration,
-    /// Also accept the redirect URL the user pastes, for when the browser runs elsewhere.
+    /// Also accept the redirect URL pasted on stdin, for when the browser runs elsewhere.
     pub paste_fallback: bool,
-}
-
-/// Where the person logging in sits, which decides how a provider reaches
-/// them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoginSite {
-    /// `maki auth login` at this machine's terminal, which picks the method.
-    Terminal,
-    /// A client on this machine with no terminal to ask on, like the TUI.
-    Local,
-    /// A client on another machine, whose browser cannot reach this
-    /// machine's loopback (decision 9).
-    Remote,
-}
-
-/// Where a login sends the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoginPage {
-    pub url: String,
-    /// The page of the loopback server that redirects to `url`, see
-    /// [`login_start_url`](crate::browser::login_start_url). The one to open when the redirect has to reach
-    /// this machine.
-    pub start: Option<String>,
-    /// The code a device flow has the user enter on the page.
-    pub code: Option<String>,
-    /// The login also takes the redirect URL pasted, for a redirect that
-    /// cannot reach this machine.
-    pub paste: bool,
-}
-
-/// How a login reaches the person running it.
-pub trait LoginUi: Send + Sync {
-    fn site(&self) -> LoginSite;
-    fn show(&self, page: LoginPage);
-    /// Progress, for someone at a terminal.
-    fn say(&self, text: &str);
-    /// The next line the user pasted, `None` once nothing more can come.
-    fn paste(&self) -> BoxFuture<'_, Option<String>>;
-}
-
-/// `maki auth login`: prints the page, opens a browser flow's page, and
-/// reads pastes from stdin.
-pub struct TerminalUi;
-
-impl LoginUi for TerminalUi {
-    fn site(&self) -> LoginSite {
-        LoginSite::Terminal
-    }
-
-    fn show(&self, page: LoginPage) {
-        println!("Open this URL in your browser:\n\n  {}\n", page.url);
-        match &page.code {
-            Some(code) => println!("Enter code: {code}\n"),
-            // A text browser blocks until it exits, while the start page is only
-            // served afterwards.
-            None if page.start.is_some() && browser_env_uses_tty() => {}
-            None => match open_url(page.start.as_ref().unwrap_or(&page.url)) {
-                Ok(()) if page.start.is_some() => println!("{LOGIN_PAGE_HINT}"),
-                Ok(()) => {}
-                Err(e) => warn!(error = %e, "failed to open browser"),
-            },
-        }
-        if page.paste {
-            println!("{PASTE_HINT}");
-        }
-    }
-
-    fn say(&self, text: &str) {
-        println!("{text}");
-    }
-
-    fn paste(&self) -> BoxFuture<'_, Option<String>> {
-        Box::pin(async {
-            while let Ok(Some(line)) = stdin::read_line().await {
-                let pasted = line.trim();
-                if !pasted.is_empty() {
-                    return Some(pasted.to_owned());
-                }
-            }
-            None
-        })
-    }
 }
 
 pub(crate) struct Server {
@@ -229,13 +144,12 @@ impl Server {
         &self,
         expected_state: &str,
         authorize_url: &str,
-        ui: &dyn LoginUi,
     ) -> Result<CallbackResult, AgentError> {
         let callback = async {
             loop {
                 tokio::select! {
                     biased;
-                    Some(pasted) = next_paste(self.config.paste_fallback, ui) => {
+                    Some(pasted) = next_paste(self.config.paste_fallback) => {
                         return parse_callback_input(&pasted, expected_state);
                     }
                     accepted = accept_any(&self.listeners) => {
@@ -321,12 +235,19 @@ async fn accept_any(listeners: &[TcpListener]) -> io::Result<TcpStream> {
     .await
 }
 
-/// Without the paste fallback it never answers.
-async fn next_paste(paste_fallback: bool, ui: &dyn LoginUi) -> Option<String> {
+/// The next non-empty line typed on stdin, `None` once stdin is closed. Without
+/// the paste fallback it never answers.
+async fn next_paste(paste_fallback: bool) -> Option<String> {
     if !paste_fallback {
         return pending().await;
     }
-    ui.paste().await
+    while let Ok(Some(line)) = stdin::read_line().await {
+        let pasted = line.trim();
+        if !pasted.is_empty() {
+            return Some(pasted.to_owned());
+        }
+    }
+    None
 }
 
 /// Browsers resolve `localhost` to either stack, so both have to answer.
@@ -470,7 +391,18 @@ pub(crate) fn random_token() -> Result<String, AgentError> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Skips text browsers: they block until they exit, while the page they load is
+/// only served by [`Server::wait`] afterwards.
+pub(crate) fn open_login_page(redirect_uri: &str, state: &str, authorize_url: &str) {
+    if browser_env_uses_tty() {
+        return;
+    }
+    match open_url(&login_start_url(redirect_uri, state, authorize_url)) {
+        Ok(()) => println!("{LOGIN_PAGE_HINT}"),
+        Err(e) => warn!(error = %e, "failed to open browser"),
+    }
+}
+
 pub(crate) enum LoginMethod {
     Browser,
     Device,
@@ -478,12 +410,6 @@ pub(crate) enum LoginMethod {
 
 /// Browser login needs a browser on this machine and a reachable loopback port.
 fn prefer_device() -> bool {
-    browser_elsewhere() || !io::stdin().is_terminal()
-}
-
-/// This process is reached from another machine, or runs in a container,
-/// so the user's browser likely cannot reach its loopback.
-fn browser_elsewhere() -> bool {
     env::var_os("SSH_CONNECTION").is_some()
         || env::var_os("SSH_CLIENT").is_some()
         || env::var_os("SSH_TTY").is_some()
@@ -493,31 +419,10 @@ fn browser_elsewhere() -> bool {
         || env::var_os("CODESPACES").is_some()
         || env::var_os("REMOTE_CONTAINERS").is_some()
         || env::var_os("DEVCONTAINER").is_some()
+        || !io::stdin().is_terminal()
 }
 
-/// The single gate for loopback callbacks (decision 9): a client on another
-/// machine never gets one. Only the terminal is asked.
-pub(crate) async fn select_login_method(
-    provider: &str,
-    site: LoginSite,
-) -> Result<LoginMethod, AgentError> {
-    match unasked_method(site, browser_elsewhere()) {
-        Some(method) => Ok(method),
-        None => ask_login_method(provider).await,
-    }
-}
-
-/// `None` leaves the choice to the person at the terminal.
-fn unasked_method(site: LoginSite, browser_elsewhere: bool) -> Option<LoginMethod> {
-    match site {
-        LoginSite::Remote => Some(LoginMethod::Device),
-        LoginSite::Local if browser_elsewhere => Some(LoginMethod::Device),
-        LoginSite::Local => Some(LoginMethod::Browser),
-        LoginSite::Terminal => None,
-    }
-}
-
-async fn ask_login_method(provider: &str) -> Result<LoginMethod, AgentError> {
+pub(crate) async fn select_login_method(provider: &str) -> Result<LoginMethod, AgentError> {
     let default_device = prefer_device();
     println!("{provider} login method:");
     if default_device {
@@ -558,24 +463,10 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CallbackResult, Duration, Instant, LOGIN_START_PATH, LoginMethod, LoginSite, Loopback,
-        RAW_CODE_MSG, SLOW_REQUEST_MSG, STATE_MISMATCH, TerminalUi, bind_localhost,
-        parse_callback_input, parse_callback_query, parse_callback_target, pkce_pair,
-        read_request_head, request_path, unasked_method,
+        CallbackResult, Duration, Instant, LOGIN_START_PATH, Loopback, RAW_CODE_MSG,
+        SLOW_REQUEST_MSG, STATE_MISMATCH, bind_localhost, parse_callback_input,
+        parse_callback_query, parse_callback_target, pkce_pair, read_request_head, request_path,
     };
-
-    #[test_case(LoginSite::Remote, false, Some(LoginMethod::Device) ; "remote_never_gets_a_loopback")]
-    #[test_case(LoginSite::Remote, true, Some(LoginMethod::Device) ; "remote_over_ssh")]
-    #[test_case(LoginSite::Local, false, Some(LoginMethod::Browser) ; "local_browser_reaches_the_loopback")]
-    #[test_case(LoginSite::Local, true, Some(LoginMethod::Device) ; "local_client_of_a_machine_reached_over_ssh")]
-    #[test_case(LoginSite::Terminal, false, None ; "terminal_asks")]
-    fn login_method_follows_the_site(
-        site: LoginSite,
-        browser_elsewhere: bool,
-        expected: Option<LoginMethod>,
-    ) {
-        assert_eq!(unasked_method(site, browser_elsewhere), expected);
-    }
 
     /// A peer that keeps the connection alive but never ends the head.
     struct Trickle;
@@ -737,7 +628,7 @@ mod tests {
         });
 
         let result = server
-            .wait(EXPECTED_STATE, TEST_AUTHORIZE_URL, &TerminalUi)
+            .wait(EXPECTED_STATE, TEST_AUTHORIZE_URL)
             .await
             .unwrap();
         let start = browser.join().unwrap().unwrap();
@@ -775,7 +666,7 @@ mod tests {
         });
 
         let result = server
-            .wait(EXPECTED_STATE, TEST_AUTHORIZE_URL, &TerminalUi)
+            .wait(EXPECTED_STATE, TEST_AUTHORIZE_URL)
             .await
             .unwrap();
         assert!(

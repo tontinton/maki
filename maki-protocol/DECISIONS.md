@@ -229,10 +229,11 @@ login (decision 41).
 third-party client may log.
 
 **Consequences.**
-- A plugin provider's `login` hook reaches the user only through the `LoginUi` it is
-  handed.
-- `Ask::Auth` stays in the protocol for a session that waits on a login. No host
-  raises it yet.
+- The `login` hook of a plugin provider runs in `maki auth login` alone and talks to its
+  terminal.
+- `Ask::Auth` stays in the protocol for a session that waits on a login. It names the
+  provider, with no page or code to sign in with, and `AskAnswer::Auth` only says to try
+  again. No host raises it yet.
 
 ## 10. Trust
 
@@ -1984,8 +1985,9 @@ never shows them. In the TUI's own process they use plain channels, as on `main`
 This replaces decision 23, and with it what decisions 8, 11, 14, 15, 16, 26 and 34 said of
 `SessionEvent::Ui`, `Command::Ui`, and the keymaps and commands of plugins. Those words are
 taken out, since the types are gone: `Ui`, `Keymaps` and `Hints` of `SessionEvent`,
-`Command::Ui`, `UiRequest`, `UiEvent`, `UiSupport` with `Subscriber::ui`, the feature `ui`, and
-`plugin` and `max_args` of `CommandInfo`. No release had them.
+`Command::Ui`, `UiRequest`, `UiEvent`, `UiSupport` with `Subscriber::ui`, the feature `ui`,
+`plugin` and `max_args` of `CommandInfo`, and `Ask::Plugin`, `AskAnswer::Plugin` and
+`AskKinds::plugin`. No release had them.
 
 **Why.** No host ever fed that wire from its plugins and no client drew it. Every key in a window
 would have gone over the link and back. What a remote user misses is a handful of bundled

@@ -1,6 +1,5 @@
 use std::env;
 use std::path::Path;
-use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
@@ -16,7 +15,7 @@ use maki_config::providers::{
 use maki_providers::provider::{ProviderStatus, fetch_all_models};
 use maki_providers::spec::Owner;
 use maki_providers::{ProviderData, catalog_providers};
-use maki_providers::{TerminalUi, copilot_auth, openai_auth, plugin, xai_auth};
+use maki_providers::{copilot_auth, openai_auth, plugin, xai_auth};
 use maki_storage::StateDir;
 use maki_storage::auth::ProviderCredentials;
 use maki_storage::auth::{
@@ -74,7 +73,7 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
     // A plugin with neither has no way in, which `plugin::login` reports.
     let hooked = plugin::auth_providers().iter().any(|(s, _)| s == slug);
     if hooked || (builtin.is_none() && plugin::is_registered(slug)) {
-        plugin::login(slug, Arc::new(TerminalUi)).await?;
+        plugin::login(slug).await?;
         return Ok(());
     }
 
@@ -454,7 +453,7 @@ pub async fn auth_logout(provider: &str, storage: &StateDir) -> Result<()> {
             // cooperating. The hook goes first, while a token it may want to
             // revoke upstream still exists, and a hook that fails is reported
             // only once the local credentials are gone.
-            let hook = plugin::logout(&slug, Arc::new(TerminalUi)).await;
+            let hook = plugin::logout(&slug).await;
             let removed_key =
                 delete_provider_credentials(storage, &slug).context("delete credentials")?;
             let removed_login = {

@@ -25,13 +25,6 @@ pub enum Ask {
     },
     Auth {
         provider: String,
-        url: String,
-        /// The code a device flow shows the user, if the flow has one.
-        code: Option<String>,
-    },
-    Plugin {
-        plugin: String,
-        payload: Value,
     },
     #[serde(skip)]
     Unknown(Value),
@@ -106,14 +99,8 @@ pub enum AskAnswer {
     Question {
         answers: Vec<Vec<String>>,
     },
-    /// `code` is a pasted authorization code, `None` once the browser flow
-    /// finished on its own.
-    Auth {
-        code: Option<String>,
-    },
-    Plugin {
-        value: Value,
-    },
+    /// The user signed in on the host, so try again.
+    Auth,
     Dismissed,
     #[serde(skip)]
     Unknown(Value),
@@ -161,7 +148,6 @@ pub struct AskKinds {
     pub permission: bool,
     pub question: bool,
     pub auth: bool,
-    pub plugin: bool,
 }
 
 open_enum!(

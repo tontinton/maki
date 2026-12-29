@@ -11,11 +11,8 @@ use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
 use crate::AgentError;
-use crate::browser::login_start_url;
 use crate::providers::managed_auth::OAuthFlow;
-use crate::providers::oauth_loopback::{
-    self, LoginMethod, LoginPage, LoginSite, LoginUi, Loopback, TerminalUi,
-};
+use crate::providers::oauth_loopback::{self, LoginMethod, Loopback};
 use crate::providers::{KeyPool, ResolvedAuth, UNAUTHORIZED_STATUS, status_and_text, urlenc};
 
 use super::catalog;
@@ -61,7 +58,6 @@ const NOT_AUTHENTICATED: &str = "not authenticated, run `maki auth login xai` or
 const DEVICE_TIMEOUT: &str = "xAI device authorization timed out";
 const DEVICE_DENIED: &str = "xAI device authorization was denied";
 const DEVICE_EXPIRED: &str = "xAI device authorization expired; run `maki auth login xai` again";
-const WAITING: &str = "Waiting for authorization...";
 
 #[derive(Deserialize)]
 struct TokenResponse {
@@ -212,22 +208,13 @@ pub fn resolve(dir: &StateDir) -> Result<(ResolvedAuth, Option<OAuthTokens>), Ag
 }
 
 pub async fn login(dir: &StateDir) -> Result<(), AgentError> {
-    login_with(dir, &TerminalUi).await
-}
-
-/// Signs in through `ui`, whose site picks the method, and saves the
-/// tokens in `dir`. Only the terminal is offered the Grok CLI's own
-/// credentials, since nobody else can be asked.
-pub async fn login_with(dir: &StateDir, ui: &dyn LoginUi) -> Result<(), AgentError> {
-    if ui.site() == LoginSite::Terminal
-        && let Some(existing) = grok_cli_credentials()
-    {
+    if let Some(existing) = grok_cli_credentials() {
         println!("Found official Grok CLI credentials in ~/.grok/auth.json.");
         let answer =
             oauth_loopback::prompt("Use them instead of a new xAI OAuth login? [Y/n] ").await?;
         if answer.is_empty() || answer.to_ascii_lowercase().starts_with('y') {
             match ensure_fresh(existing).await {
-                Ok(tokens) => return finish_login(dir, tokens, ui).await,
+                Ok(tokens) => return finish_login(dir, tokens).await,
                 Err(e) => {
                     warn!(error = %e, "existing Grok CLI credentials could not be refreshed");
                     println!(
@@ -238,16 +225,17 @@ pub async fn login_with(dir: &StateDir, ui: &dyn LoginUi) -> Result<(), AgentErr
         }
     }
 
-    let method = oauth_loopback::select_login_method(DISPLAY_NAME, ui.site()).await?;
+    let method = oauth_loopback::select_login_method(DISPLAY_NAME).await?;
     let tokens = match method {
-        LoginMethod::Device => device_login(ui).await?,
-        LoginMethod::Browser => browser_login(ui).await?,
+        LoginMethod::Device => device_login().await?,
+        LoginMethod::Browser => browser_login().await?,
     };
-    finish_login(dir, tokens, ui).await
+    finish_login(dir, tokens).await
 }
 
 pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
-    if forget(dir)? {
+    catalog::invalidate();
+    if delete_tokens(dir, PROVIDER)? {
         println!("Logged out of xAI.");
     } else if maki_storage::auth::delete_provider_credentials(dir, PROVIDER)? {
         println!("Removed saved xAI API key.");
@@ -257,31 +245,17 @@ pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
     Ok(())
 }
 
-/// Drops the OAuth tokens and the catalog they fetched, `false` when there
-/// were none.
-pub fn forget(dir: &StateDir) -> Result<bool, AgentError> {
-    catalog::invalidate();
-    Ok(delete_tokens(dir, PROVIDER)?)
-}
-
-async fn finish_login(
-    dir: &StateDir,
-    tokens: OAuthTokens,
-    ui: &dyn LoginUi,
-) -> Result<(), AgentError> {
+async fn finish_login(dir: &StateDir, tokens: OAuthTokens) -> Result<(), AgentError> {
     save_tokens(dir, PROVIDER, &tokens)?;
-    ui.say("Authenticated successfully.");
+    println!("Authenticated successfully.");
     match catalog::list_models(&tokens.access, true).await {
         Ok(models) => {
-            ui.say(&format!(
-                "Loaded {} models from your xAI catalog.",
-                models.len()
-            ));
+            println!("Loaded {} models from your xAI catalog.", models.len());
         }
         Err(e) => {
             warn!(error = %e, "xAI catalog refresh failed after login");
-            ui.say(
-                "Login succeeded, but the model catalog could not be refreshed; using the curated fallback.",
+            println!(
+                "Login succeeded, but the model catalog could not be refreshed; using the curated fallback."
             );
         }
     }
@@ -295,15 +269,14 @@ async fn ensure_fresh(tokens: OAuthTokens) -> Result<OAuthTokens, AgentError> {
     refresh_tokens(&tokens).await
 }
 
-async fn device_login(ui: &dyn LoginUi) -> Result<OAuthTokens, AgentError> {
+async fn device_login() -> Result<OAuthTokens, AgentError> {
     let device = request_device_code().await?;
-    ui.show(LoginPage {
-        url: device.verification_uri.clone(),
-        start: None,
-        code: Some(device.user_code.clone()),
-        paste: false,
-    });
-    ui.say(WAITING);
+    println!(
+        "Open this URL in your browser:\n\n  {}\n",
+        device.verification_uri
+    );
+    println!("Enter code: {}\n", device.user_code);
+    println!("Waiting for authorization...");
     poll_device_token(&device).await.map_err(|e| {
         error!(error = %e, "xAI device authorization failed");
         e
@@ -456,7 +429,7 @@ async fn poll_device_token(device: &DeviceCodeResponse) -> Result<OAuthTokens, A
     }
 }
 
-async fn browser_login(ui: &dyn LoginUi) -> Result<OAuthTokens, AgentError> {
+async fn browser_login() -> Result<OAuthTokens, AgentError> {
     let (verifier, challenge) = oauth_loopback::pkce_pair()?;
     let state = oauth_loopback::random_token()?;
     let nonce = oauth_loopback::random_token()?;
@@ -480,17 +453,12 @@ async fn browser_login(ui: &dyn LoginUi) -> Result<OAuthTokens, AgentError> {
         urlenc(&nonce),
     );
 
-    ui.show(LoginPage {
-        url: authorize_url.clone(),
-        start: Some(login_start_url(&redirect_uri, &state, &authorize_url)),
-        code: None,
-        paste: true,
-    });
-    ui.say(&format!(
-        "Waiting for xAI OAuth callback on {redirect_uri}..."
-    ));
+    println!("Open this URL in your browser:\n\n  {authorize_url}\n");
+    oauth_loopback::open_login_page(&redirect_uri, &state, &authorize_url);
+    println!("Waiting for xAI OAuth callback on {redirect_uri}...");
+    println!("If the redirect cannot reach this process, paste the complete redirect URL below.");
 
-    let callback = server.wait(&state, &authorize_url, ui).await?;
+    let callback = server.wait(&state, &authorize_url).await?;
     if let Some(error) = callback.error {
         return Err(AgentError::Config {
             message: format!("xAI authorization failed: {error}"),
@@ -618,16 +586,6 @@ fn normalize_epoch_ms(value: f64) -> u64 {
 mod tests {
     use super::*;
     use test_case::test_case;
-
-    /// A local site's method depends on how this machine is reached, see
-    /// `oauth_loopback`'s own test.
-    #[tokio::test]
-    async fn a_remote_xai_login_is_a_device_flow() {
-        let method = oauth_loopback::select_login_method(DISPLAY_NAME, LoginSite::Remote)
-            .await
-            .unwrap();
-        assert_eq!(method, LoginMethod::Device);
-    }
 
     #[tokio::test]
     async fn refresh_without_refresh_token_is_a_dead_token() {

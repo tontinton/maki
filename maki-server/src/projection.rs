@@ -939,8 +939,8 @@ impl<M: FnMut() -> String> Projection<M> {
                     append_annotation(&mut call.allowed_by, &plugin);
                 });
             }
-            // The host raises `Ask::Auth` with the provider and URL this
-            // event lacks (decision 9).
+            // The host raises `Ask::Auth` with the provider this event lacks
+            // (decision 9).
             AgentEvent::AuthRequired => {}
             AgentEvent::Nudge => out.push(SessionEvent::Notice {
                 text: NUDGED.into(),

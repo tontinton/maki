@@ -31,8 +31,8 @@ use maki_providers::test_support::{
     Canned, JSON_HEADERS, Recorded, Requests, isolated_home, serve,
 };
 use maki_providers::{
-    AgentError, Effort, LoginUi, Message, ProviderEvent, RequestOptions, StopReason,
-    StreamResponse, TerminalUi, ThinkingConfig, Timeouts, plugin,
+    AgentError, Effort, Message, ProviderEvent, RequestOptions, StopReason, StreamResponse,
+    ThinkingConfig, Timeouts, plugin,
 };
 use maki_storage::StateDir;
 use maki_storage::auth::{load_plugin_auth, lock_plugin_store_async};
@@ -199,11 +199,6 @@ const OVERLOADED_SCRIPT: &[Canned] = &[Canned {
     body: OVERLOADED_BODY,
     path: None,
 }];
-
-/// `maki auth login`'s terminal, the one a hook test talks to.
-fn terminal() -> Arc<dyn LoginUi> {
-    Arc::new(TerminalUi)
-}
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider_plugin/init.lua")
@@ -511,13 +506,9 @@ fn a_login_hook_is_what_makes_the_slug_an_auth_target() {
         "{:?}",
         plugin::auth_providers()
     );
-    runtime()
-        .block_on(plugin::login(SLUG, terminal()))
-        .expect(HOOK_FAILED);
+    runtime().block_on(plugin::login(SLUG)).expect(HOOK_FAILED);
     assert!(
-        runtime()
-            .block_on(plugin::logout(SLUG, terminal()))
-            .expect(HOOK_FAILED),
+        runtime().block_on(plugin::logout(SLUG)).expect(HOOK_FAILED),
         "{HOOK_FAILED}"
     );
 }
@@ -714,13 +705,11 @@ fn a_credential_write_does_not_park_the_plugin_host() {
     let held = runtime()
         .block_on(lock_plugin_store_async(&dir, LOCKED_SLUG))
         .expect(NO_TOKEN_LOCK);
-    let locked = std::thread::spawn(|| runtime().block_on(plugin::login(LOCKED_SLUG, terminal())));
+    let locked = std::thread::spawn(|| runtime().block_on(plugin::login(LOCKED_SLUG)));
     wait_for(&entered);
 
     let (served, free_login) = sync_channel(1);
-    std::thread::spawn(move || {
-        served.send(runtime().block_on(plugin::login(FREE_SLUG, terminal())))
-    });
+    std::thread::spawn(move || served.send(runtime().block_on(plugin::login(FREE_SLUG))));
     free_login
         .recv_timeout(STUCK_AFTER)
         .expect(HOST_THREAD_PARKED)
@@ -747,7 +736,7 @@ fn an_in_flight_hook_call_survives_a_plugin_reload() {
     load_inline(&host, &parking, PARKING_HOST, &[PARKING_SLUG]);
     plugin::commit_load();
 
-    let login = std::thread::spawn(|| runtime().block_on(plugin::login(PARKING_SLUG, terminal())));
+    let login = std::thread::spawn(|| runtime().block_on(plugin::login(PARKING_SLUG)));
     wait_for(&started);
     load_inline(&host, RELOADED_SOURCE, PARKING_HOST, &[PARKING_SLUG]);
     std::fs::write(&release, "1").expect(IO_FAILED);

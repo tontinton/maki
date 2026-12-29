@@ -417,7 +417,6 @@ mod tests {
             permission: true,
             question: true,
             auth: false,
-            plugin: false,
         }
     }
 
@@ -800,8 +799,7 @@ mod tests {
             Ask as "ask" => [
                 Ask::Permission(Box::new(permission_ask())),
                 Ask::Question { questions: vec![question()], tool_call: Some(call()) },
-                Ask::Auth { provider: MODEL.into(), url: PATH.into(), code: Some(TEXT.into()) },
-                Ask::Plugin { plugin: PLUGIN.into(), payload: json!({ "text": TEXT }) },
+                Ask::Auth { provider: MODEL.into() },
             ],
             ProjectAnswers as "project_answers" => [
                 ProjectAnswers::Saved,
@@ -811,8 +809,7 @@ mod tests {
             AskAnswer as "ask_answer" => [
                 AskAnswer::Permission { answer: PermissionAnswer::AllowOnce },
                 AskAnswer::Question { answers: vec![vec![TEXT.into()]] },
-                AskAnswer::Auth { code: Some(TEXT.into()) },
-                AskAnswer::Plugin { value: json!(TEXT) },
+                AskAnswer::Auth,
                 AskAnswer::Dismissed,
             ],
             PermissionAnswer as "permission_answer" => [
@@ -926,7 +923,7 @@ mod tests {
                 SessionEvent::ToolMovable { call: call(), movable: true },
                 SessionEvent::Ask {
                     id: ask_id(),
-                    ask: Ask::Plugin { plugin: PLUGIN.into(), payload: json!({ "text": TEXT }) },
+                    ask: Ask::Auth { provider: MODEL.into() },
                 },
                 SessionEvent::AskResolved { id: ask_id(), resolver: AskResolver::Timeout },
                 SessionEvent::Retry { attempt: 1, delay_ms: 500, message: TEXT.into() },

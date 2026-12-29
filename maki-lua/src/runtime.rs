@@ -49,8 +49,8 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use maki_config::RawConfig;
 use maki_highlight::pool::{self, Lane};
+use maki_providers::Message;
 use maki_providers::plugin::DeclAuthority;
-use maki_providers::{LoginUi, Message};
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::now_epoch;
 
@@ -492,8 +492,6 @@ pub enum Request {
         payload: Value,
         cancel: CancelToken,
         deadline: Option<Instant>,
-        /// How a `login` or `logout` reaches the user.
-        ui: Option<Arc<dyn LoginUi>>,
         answer: crate::api::provider::HookAnswer,
     },
     CallTool {
@@ -6221,7 +6219,6 @@ pub fn spawn(
                             payload,
                             cancel,
                             deadline,
-                            ui,
                             answer,
                         } => {
                             let lua = rt.lua.clone();
@@ -6230,7 +6227,7 @@ pub fn spawn(
                                     &lua,
                                     cancel,
                                     deadline,
-                                    crate::api::provider::run_hook(&lua, &hook, slot, payload, ui),
+                                    crate::api::provider::run_hook(&lua, &hook, slot, payload),
                                 )
                                 .await
                                 .unwrap_or_else(|why| Err(why.to_owned()));
@@ -6661,8 +6658,6 @@ mod tests {
     use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
     use maki_agent::cancel::CancelTrigger;
     use maki_agent::{AgentEvent, event_stream};
-    use maki_providers::provider::BoxFuture;
-    use maki_providers::{LoginPage, LoginSite};
     use std::future::poll_fn;
     use std::iter;
     use std::task::{Context, Poll, Wake, Waker};
@@ -6780,7 +6775,6 @@ mod tests {
     const SLEEPING_JOB: &str = "sleep 600";
     const TEST_PLUGIN: &str = "test-plugin";
     const DEPTH_SEAM: &str = "seam";
-    const NO_PAGE_HEARD: &str = "the login must hear that no page comes";
 
     /// Every type Lua can own whose `Drop` gives something back.
     enum LuaOwned {
@@ -6793,30 +6787,7 @@ mod tests {
         Painter,
         CompactState,
         WinHandle,
-        LoginUi,
         PromptSettle,
-    }
-
-    /// What a client's login hands a hook: dropping it tells the login
-    /// waiting on its page that none comes.
-    struct PageUi(Mutex<Option<oneshot::Sender<LoginPage>>>);
-
-    impl LoginUi for PageUi {
-        fn site(&self) -> LoginSite {
-            LoginSite::Remote
-        }
-
-        fn show(&self, page: LoginPage) {
-            if let Some(shown) = self.0.lock().unwrap().take() {
-                let _ = shown.send(page);
-            }
-        }
-
-        fn say(&self, _text: &str) {}
-
-        fn paste(&self) -> BoxFuture<'_, Option<String>> {
-            Box::pin(async { None })
-        }
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6845,7 +6816,6 @@ mod tests {
     #[test_case(LuaOwned::Painter ; "painter")]
     #[test_case(LuaOwned::CompactState ; "compact_state")]
     #[test_case(LuaOwned::WinHandle ; "win_handle")]
-    #[test_case(LuaOwned::LoginUi ; "login_ui")]
     #[test_case(LuaOwned::PromptSettle ; "prompt_settle")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
@@ -7003,17 +6973,6 @@ mod tests {
                 assert!(
                     matches!(commands.try_recv(), Ok(WinCommand::Close)),
                     "the window must hear the close"
-                );
-            }
-            LuaOwned::LoginUi => {
-                let (shown, mut page) = oneshot::channel();
-                let ui: Arc<dyn LoginUi> = Arc::new(PageUi(Mutex::new(Some(shown))));
-
-                drop_in_collector(&lua, ui);
-
-                assert!(
-                    matches!(page.try_recv(), Err(TryRecvError::Closed)),
-                    "{NO_PAGE_HEARD}"
                 );
             }
             LuaOwned::PromptSettle => {

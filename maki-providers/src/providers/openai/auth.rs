@@ -10,11 +10,8 @@ use tokio::time::sleep;
 use tracing::{debug, error};
 
 use crate::AgentError;
-use crate::browser::login_start_url;
 use crate::providers::managed_auth::OAuthFlow;
-use crate::providers::oauth_loopback::{
-    self, LoginMethod, LoginPage, LoginUi, Loopback, TerminalUi,
-};
+use crate::providers::oauth_loopback::{self, LoginMethod, Loopback};
 use crate::providers::{ResolvedAuth, status_and_text, urlenc};
 
 pub(crate) const PROVIDER: &str = super::SLUG;
@@ -34,8 +31,6 @@ const POLL_SAFETY_MARGIN: Duration = Duration::from_secs(3);
 const TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_TIMEOUT: Duration = Duration::from_secs(300);
-const AUTHENTICATED: &str = "Authenticated successfully.";
-const WAITING: &str = "Waiting for authorization...";
 const DEFAULT_EXPIRES_SECS: u64 = 3600;
 const DEVICE_DEFAULT_INTERVAL_SECS: u64 = 5;
 const DEVICE_MIN_INTERVAL_SECS: u64 = 1;
@@ -312,32 +307,21 @@ pub fn resolve(dir: &StateDir) -> Result<(ResolvedAuth, Option<OAuthTokens>), Ag
 }
 
 pub async fn login(dir: &StateDir) -> Result<(), AgentError> {
-    login_with(dir, &TerminalUi).await
-}
-
-/// Signs in through `ui`, whose site picks the method, and saves the
-/// tokens in `dir`.
-pub async fn login_with(dir: &StateDir, ui: &dyn LoginUi) -> Result<(), AgentError> {
-    let method = oauth_loopback::select_login_method(DISPLAY_NAME, ui.site()).await?;
-    let token_response = match method {
-        LoginMethod::Browser => browser_login(ui).await?,
-        LoginMethod::Device => device_login(ui).await?,
+    let token_response = match oauth_loopback::select_login_method(DISPLAY_NAME).await? {
+        LoginMethod::Browser => browser_login().await?,
+        LoginMethod::Device => device_login().await?,
     };
     let tokens = into_oauth_tokens(token_response);
     save_tokens(dir, PROVIDER, &tokens)?;
-    ui.say(AUTHENTICATED);
+    println!("Authenticated successfully.");
     Ok(())
 }
 
-async fn device_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
+async fn device_login() -> Result<TokenResponse, AgentError> {
     let device = request_device_code().await?;
-    ui.show(LoginPage {
-        url: DEVICE_AUTH_URL.into(),
-        start: None,
-        code: Some(device.user_code.clone()),
-        paste: false,
-    });
-    ui.say(WAITING);
+    println!("Open this URL in your browser:\n\n  {DEVICE_AUTH_URL}\n");
+    println!("Enter code: {}\n", device.user_code);
+    println!("Waiting for authorization...");
     let device_token = poll_device_token(&device).await.map_err(|e| {
         error!(error = %e, "OpenAI device authorization failed");
         e
@@ -350,7 +334,7 @@ async fn device_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
     .await
 }
 
-async fn browser_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
+async fn browser_login() -> Result<TokenResponse, AgentError> {
     let (verifier, challenge) = oauth_loopback::pkce_pair()?;
     let state = oauth_loopback::random_token()?;
     let server = Loopback {
@@ -364,18 +348,11 @@ async fn browser_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
 
     let redirect_uri = redirect_uri();
     let authorize_url = authorization_url(&redirect_uri, &challenge, &state);
-    ui.show(LoginPage {
-        url: authorize_url.clone(),
-        start: Some(login_start_url(&redirect_uri, &state, &authorize_url)),
-        code: None,
-        paste: false,
-    });
-    ui.say(&format!(
-        "Waiting for OpenAI OAuth callback on {redirect_uri}..."
-    ));
+    println!("Open this URL in your browser:\n\n  {authorize_url}\n");
+    oauth_loopback::open_login_page(&redirect_uri, &state, &authorize_url);
+    println!("Waiting for OpenAI OAuth callback on {redirect_uri}...");
 
-    let waited = server.wait(&state, &authorize_url, ui).await;
-    let callback = waited.map_err(|e| {
+    let callback = server.wait(&state, &authorize_url).await.map_err(|e| {
         error!(error = %e, "OpenAI browser authorization failed");
         e
     })?;
@@ -397,7 +374,7 @@ async fn browser_login(ui: &dyn LoginUi) -> Result<TokenResponse, AgentError> {
 }
 
 pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
-    if forget(dir)? {
+    if delete_tokens(dir, PROVIDER)? {
         println!("Logged out of OpenAI.");
     } else {
         println!("Not currently logged in to OpenAI.");
@@ -405,25 +382,9 @@ pub fn logout(dir: &StateDir) -> Result<(), AgentError> {
     Ok(())
 }
 
-/// Drops the OAuth tokens, `false` when there were none.
-pub fn forget(dir: &StateDir) -> Result<bool, AgentError> {
-    Ok(delete_tokens(dir, PROVIDER)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::oauth_loopback::LoginSite;
-
-    /// A local site's method depends on how this machine is reached, see
-    /// `oauth_loopback`'s own test.
-    #[tokio::test]
-    async fn a_remote_openai_login_is_a_device_flow() {
-        let method = oauth_loopback::select_login_method(DISPLAY_NAME, LoginSite::Remote)
-            .await
-            .unwrap();
-        assert_eq!(method, LoginMethod::Device);
-    }
 
     #[test]
     fn extract_account_id_from_jwt() {
