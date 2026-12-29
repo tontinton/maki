@@ -21,11 +21,11 @@ end
 local function draw(lines)
   local rows, sources = {}, {}
   for i, line in ipairs(lines) do
-    local fold = line.layout and line.layout.type == "fold" and line.layout
-    if not fold then
+    local layout = line.layout or {}
+    if layout.type ~= "fold" then
       rows[#rows + 1], sources[#sources + 1] = line, i
-    elseif #rows - fold.max_lines > 1 then
-      local hidden = #rows - fold.max_lines
+    elseif #rows - layout.max_lines > 1 then
+      local hidden = #rows - layout.max_lines
       for _ = 1, hidden do
         table.remove(rows)
         table.remove(sources)
