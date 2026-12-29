@@ -80,7 +80,7 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it, and `Ctrl+P` goes to the next open session.
 
-When `maki serve` restarts on the host, the TUI opens the session again by itself. A run that was going is cut off there. Over ssh the TUI also starts a daemon that was stopped, so quit the TUI before `maki serve stop`.
+When `maki serve` restarts on the host, the TUI opens the session again by itself. A run that was going is cut off there. Prompts that waited are sent again and run once, but a queued `/compact` is not. Over ssh the TUI also starts a daemon that was stopped, so quit the TUI before `maki serve stop`.
 
 ### When the link drops
 

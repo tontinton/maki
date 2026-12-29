@@ -18,7 +18,11 @@
 //!   for what the user cut.
 //! - Each prompt is in the transcript once at most and in the order typed. It ran, waits
 //!   in the input again or was dropped by who sent it, or the user was told. That is only
-//!   for one another client dropped or a host lost, as a link that is gone is waited for.
+//!   for one another client dropped, as a link that is gone and a host that restarts are
+//!   waited for.
+//! - What the tab sent and nobody stopped is in the transcript, however often the host
+//!   restarted, also before it stored anything.
+//! - No host runs a prompt that a model answered on one before, also if a summary took it.
 //! - A cancel cut only what somebody meant to stop.
 //! - What the user stopped is over, before the model or the work of a call ends it.
 //! - The host has the settings of the tab, among them what the user picked, and its draft
@@ -44,9 +48,10 @@ use maki_config::UiConfig;
 use maki_protocol::{
     BackgroundMode, CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason,
     ExcludedTools, ListFilter, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueueItemId,
-    RunCause, RunId, RunOutcome, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
+    RunCause, RunId, RunOutcome, RunRecord, SessionApi, SessionEvent, SessionId, SessionView,
+    StartConfig,
 };
-use maki_providers::AgentError;
+use maki_providers::{AgentError, Role};
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
 use maki_server::testing::sessions::{
     Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, restart, state_dir, trace, traced,
@@ -81,7 +86,7 @@ use super::{
 };
 use crate::AppSession;
 use crate::agent::host::{DROPPED, DROPPED_ON};
-use crate::agent::remote::{Left, REOPEN_PAUSE, RemoteTab};
+use crate::agent::remote::{Left, REOPEN_PAUSE, REOPENS_MAX, RemoteTab};
 use crate::agent::shared_queue::{QueueItem, QueuedInput};
 use crate::agent::{HostUpdate, tui_subscriber};
 use crate::app::tests::enter_runtime;
@@ -108,6 +113,8 @@ const LONG: Duration = Duration::from_secs(6 * 60);
 
 /// How the client says that it refused a command itself.
 const OFFLINE: &str = "offline";
+/// And that the host may have acted on one all the same.
+const MAY_HAVE_RUN: &str = "may have run";
 const COMMAND_FILE: &str = ".maki/commands/greet.md";
 const GREET_COMMAND: &str = "/project:greet";
 const GREETING: &str = "say hello to";
@@ -174,8 +181,8 @@ enum Step {
     PlugIn,
     /// The host is out of reach until it let go of the subscription.
     Away,
-    /// The host dies with its queue, its acks and the run in flight, and the tab has it open
-    /// the session again from its file.
+    /// The host dies with its queue, its acks and the run in flight, and before the first
+    /// answer with the session. The tab has the next one open it again.
     Restart,
     /// The same, and another client has the session open before the tab is back.
     PhoneReopens,
@@ -223,7 +230,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         3 => Just(Unplug),
         4 => Just(PlugIn),
         1 => Just(Away),
-        1 => Just(Restart),
+        3 => Just(Restart),
         1 => Just(PhoneReopens),
         8 => Just(Tick),
         2 => Just(Wait),
@@ -269,11 +276,16 @@ struct Wire {
     phone_drafts: bool,
     /// The host lost all but the transcript of what had run.
     restarted: bool,
+    /// The host that has the session now found a file of it.
+    was_stored: bool,
     /// Another client opened the session after that, which knows no settings of the tab.
     forgot_settings: bool,
     /// When the tab had the host open the session again, which it does only so often.
-    reopened_at: Option<Instant>,
+    reopened_at: Vec<Instant>,
     ran_before: HashSet<QueueItemId>,
+    /// Those of them whose run ended, and those a model answered.
+    ended_before: HashSet<QueueItemId>,
+    answered_before: HashSet<QueueItemId>,
     failed: Option<String>,
     dir: TempDir,
     laptop: Laptop,
@@ -295,7 +307,7 @@ impl Wire {
         let session = host.open(open).await.expect(NOT_OPENED).id;
         let phone = Phone::attach(&host, session.clone()).await;
         let pipes = Pipes::new(host.clone(), dir.path(), latency);
-        let capacity = if feed == Feed::Kept {
+        let capacity = if matches!(feed, Feed::Kept | Feed::Lasts) {
             FEED_CAPACITY
         } else {
             FEW_LIVE
@@ -327,9 +339,12 @@ impl Wire {
             picked: None,
             phone_drafts: false,
             restarted: false,
+            was_stored: false,
             forgot_settings: false,
-            reopened_at: None,
+            reopened_at: Vec::new(),
             ran_before: HashSet::new(),
+            ended_before: HashSet::new(),
+            answered_before: HashSet::new(),
             failed: None,
             dir,
             laptop,
@@ -471,10 +486,12 @@ impl Wire {
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
             PickThinking(nth) => {
                 let level = LEVELS[usize::from(nth) % LEVELS.len()];
-                let shown = self.tab.queue.shown_config().and_then(|it| it.thinking);
+                let sent = self.tab.queue.shown_config().and_then(|it| it.thinking);
+                // Ahead of that by what the user picked since the last pass.
+                let shown = self.app.session_config().thinking;
                 self.app.set_thinking(level)?;
                 // One it has already is no change, whatever the phone set meanwhile.
-                if shown.as_deref() != Some(level) {
+                if [sent, shown].iter().any(|it| it.as_deref() != Some(level)) {
                     self.picked = Some(level);
                 }
             }
@@ -581,17 +598,22 @@ impl Wire {
                 self.pipes.plug_in();
             }
             Restart => {
-                if let Some(at) = self.reopened_at {
+                let mut newest_first = self.reopened_at.iter().rev();
+                if let Some(at) = newest_first.nth(REOPENS_MAX - 1) {
                     // The tab counts from the answer, which was still on its way then.
-                    sleep_until(at + REOPEN_PAUSE + A_REST).await;
+                    sleep_until(*at + REOPEN_PAUSE + A_REST).await;
                 }
                 self.unplug();
                 self.end_host().await?;
-                if self.is_stored() {
+                self.lose_unanswered().await?;
+                if self.is_stored() || !self.rewound {
+                    self.was_stored = self.is_stored();
                     self.pipes.plug_in();
                     self.reopens().await?;
-                    self.reopened_at = Some(Instant::now());
+                    self.reopened_at.push(Instant::now());
                 } else {
+                    // A rewind took the file, and a tab that did not hear of it takes the
+                    // session for deleted.
                     self.phone_reopens().await?;
                     self.pipes.plug_in();
                 }
@@ -630,10 +652,47 @@ impl Wire {
     /// While the link is cut, so the tab hears of no end. A host that dies tells none.
     async fn end_host(&mut self) -> Checked {
         let runs = self.phone.look().await.root.runs.iter();
-        self.ran_before
-            .extend(runs.flat_map(|record| record.cause.items().iter().cloned()));
+        let runs = runs.cloned().collect::<Vec<_>>();
+        self.check_rerun(&runs)?;
+        let mut transcript = self.phone.view.root.transcript.iter();
+        self.compacted |= transcript.any(|told| told.message.compaction.is_some());
+        for record in &runs {
+            let items = record.cause.items();
+            self.ran_before.extend(items.iter().cloned());
+            if let Some(end) = &record.ended {
+                self.ended_before.extend(items.iter().cloned());
+                let is_answer = matches!(&end.outcome, RunOutcome::Done { reason, .. } if *reason == DoneReason::EndTurn);
+                if is_answer {
+                    self.answered_before.extend(items.iter().cloned());
+                }
+            }
+        }
         let closed = self.host.close(self.session.clone()).await;
         closed.map(drop).map_err(|error| error.to_string())
+    }
+
+    /// A cut takes a prompt whose message then says no more that it ran.
+    fn check_rerun(&self, runs: &[RunRecord]) -> Checked {
+        let mut items = runs.iter().flat_map(|record| record.cause.items());
+        let again = items.find(|item| self.answered_before.contains(item));
+        ensure(self.rewound || again.is_none(), || {
+            format!("{again:?} ran again, though it was answered")
+        })
+    }
+
+    /// A host stores no session before a model answered, and one that is killed stores
+    /// nothing as it goes.
+    async fn lose_unanswered(&mut self) -> Checked {
+        let transcript = &self.phone.view.root.transcript;
+        let mut roles = transcript.iter().map(|told| &told.message.role);
+        let is_answered = roles.any(|role| *role == Role::Assistant);
+        // Each of these can leave a file without an answer.
+        let has_file = self.was_stored || self.rewound || self.compacted;
+        if is_answered || has_file || !self.is_stored() {
+            return Ok(());
+        }
+        let deleted = self.host.delete(self.session.clone()).await;
+        deleted.map_err(|error| error.to_string())
     }
 
     fn is_stored(&self) -> bool {
@@ -659,7 +718,8 @@ impl Wire {
 
     async fn phone_reopens(&mut self) -> Checked {
         self.forgot_settings = true;
-        let resume = if self.is_stored() {
+        self.was_stored = self.is_stored();
+        let resume = if self.was_stored {
             OpenSession::Resume {
                 id: self.session.clone(),
                 cwd: None,
@@ -763,7 +823,10 @@ impl Wire {
                 let is_wanted =
                     prompts.any(|prompt| prompt.items.contains(item) && prompt.fate.is_none());
                 let refused = note.as_ref().filter(|it| it.starts_with(DROPPED));
-                if refused.is_some_and(|it| is_wanted && !it.contains(DROPPED_ON)) {
+                // Nobody can tell whether one ran that a summary may have taken.
+                let is_unknown = |it: &str| self.compacted && it.contains(MAY_HAVE_RUN);
+                let is_known = |it: &str| !it.contains(DROPPED_ON) && !is_unknown(it);
+                if refused.is_some_and(|it| is_wanted && is_known(it)) {
                     self.fail(REFUSED_FOR_THE_LINK.into());
                 }
             }
@@ -1003,6 +1066,7 @@ impl Wire {
 
     /// A cancel hits only what the user saw, or another client named.
     fn check_runs(&self, view: &SessionView) -> Checked {
+        self.check_rerun(&view.root.runs)?;
         for record in &view.root.runs {
             let is_cancelled = record.ended.as_ref().is_some_and(|end| {
                 let outcome = &end.outcome;
@@ -1075,6 +1139,13 @@ impl Wire {
             let is_accounted_for = prompt.told || draft.contains(text) || prompt.is_known();
             ensure(ran || is_accounted_for || is_dropped, || {
                 format!("{text} is lost ({fate:?})")
+            })?;
+            let has_ended = prompt.items.iter().any(|it| self.ended_before.contains(it));
+            let is_owed = prompt.by_tab
+                && fate.is_none()
+                && !(has_ended || self.rewound || self.compacted || draft.contains(text));
+            ensure(!is_owed || times == 1, || {
+                format!("{text} is lost with a host: {told:?}")
             })?;
             // A cut on its way takes what the phone sends until it lands.
             let is_cut = self.rewound && !prompt.by_tab && times == 0;
@@ -1180,7 +1251,7 @@ pub(super) async fn open_tab(
 ) -> (App, RemoteTab, Arc<RemoteHost>) {
     let remote = RemoteHost::connect_to_stay(dialer, capacity).await;
     let remote = Arc::new(remote.expect(NOT_CONNECTED));
-    let opened = RemoteTab::open(Arc::clone(&remote), session.clone()).await;
+    let opened = RemoteTab::open(Arc::clone(&remote), session.clone(), cwd.to_path_buf()).await;
     let (tab, view) = opened.expect(NOT_CONNECTED);
     let app = tab.app(cwd, view, laptop.client(&remote));
     (app, tab, remote)
@@ -1260,6 +1331,9 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Unplug, Type, Type, Restart] ; "prompts_that_waited_for_a_host_that_restarted")]
 #[test_case(Feed::Kept, &[Type, RunAll, Call(MovedTask), Rest, PhoneCancelRun, Tick, EndWork(0), Run(1), PhoneCancelAll] ; "a_cancel_of_all_that_finds_a_woken_run")]
 #[test_case(Feed::Blind, &[Type, Rest, Call(Held), Cut, Cancel, Rest, Type, Call(Quick)] ; "every_event_drops_the_stream")]
+#[test_case(Feed::Kept, &[Type, Rest, Say, Type, TypeCompact, Rest, Unplug, Finish, RunAll, Finish, RunAll, Finish, RunAll, Restart] ; "a_restart_behind_a_summary_the_tab_did_not_hear_of")]
+#[test_case(Feed::Kept, &[Type, Rest, Say, TypeCompact, Rest, Finish, Rest, Finish, Rest, Restart] ; "a_restart_behind_a_summary")]
+#[test_case(Feed::Kept, &[PickThinking(1), HearAll, PickThinking(2), PickThinking(1)] ; "a_level_picked_back_at_once")]
 fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         if let Err(why) = play(feed, latency, steps) {
@@ -1515,23 +1589,46 @@ fn a_rewind_the_tab_gave_up_on_comes_too_late() {
     );
 }
 
-/// Nobody keeps what a session on another host had queued as it went.
-#[test_case(false, false ; "closed_by_another_client")]
-#[test_case(false, true ; "closed_while_the_tab_was_away")]
-#[test_case(true, true ; "lost_with_the_host")]
-fn a_prompt_that_went_with_its_host_is_told(restarts: bool, is_away: bool) {
+/// One prompt runs and one waits as the host restarts. The next host has the session with
+/// the first, or nothing at all before the first answer, and gets what it lacks.
+#[test_case(&[Type, Rest, Finish, Rest, Type, Rest, Say, Type, Rest], &[Restart] ; "once")]
+#[test_case(&[Type, Rest, Finish, Rest, Type, Rest, Say, Type, Rest], &[Restart, Restart, Restart] ; "within_a_minute")]
+#[test_case(&[Type, Rest, Say, Type, Rest], &[Restart] ; "before_the_first_answer")]
+#[test_case(&[Type, Rest, Say, Type, Rest], &[Restart, Tick, Restart, Rest, Restart] ; "before_the_first_answer_within_a_minute")]
+#[test_case(&[Type, Tick, Tick, Tick, Unplug, Type], &[Restart] ; "typed_as_the_host_was_away")]
+#[test_case(&[Type, Rest, Finish, Rest, TypeCompact, Type, Rest], &[Restart] ; "behind_a_compaction")]
+fn a_prompt_that_waits_runs_once_after_a_restart(sent: &[Step], restarts: &[Step]) {
+    for latency in [NO_LATENCY, REMOTE_LATENCY] {
+        wired(latency, sent, async |mut wire| {
+            let start = Instant::now();
+            for step in restarts {
+                wire.take(*step).await?;
+                wire.note_sent();
+                wire.check()?;
+            }
+            ensure(start.elapsed() < REOPEN_PAUSE, || "that took long".into())?;
+            wire.settle().await?;
+            let view = wire.phone.fold().await;
+            let ran = transcript_words(&view).into_iter();
+            let ran: Words = ran.filter(|word| word.starts_with('p')).collect();
+            let typed: Words = wire.prompts.iter().map(|it| it.text.clone()).collect();
+            ensure(ran == typed, || format!("{ran:?} ran, typed {typed:?}"))
+        });
+    }
+}
+
+/// Nobody keeps what a session on another host had queued as it was closed.
+#[test_case(false ; "by_another_client")]
+#[test_case(true ; "while_the_tab_was_away")]
+fn a_prompt_of_a_session_that_is_closed_is_told(is_away: bool) {
     let steps = [Type, Rest, Say, Type, Rest];
-    wired(REMOTE_LATENCY, &steps, async |mut wire| {
+    let checked = play_until(Feed::Lasts, REMOTE_LATENCY, &steps, async |mut wire| {
         if is_away {
             wire.unplug();
             sleep(A_TICK).await;
         }
-        if restarts {
-            wire.end_host().await?;
-        } else {
-            let closed = wire.host.close(wire.session.clone()).await;
-            closed.map_err(|error| error.to_string())?;
-        }
+        let closed = wire.host.close(wire.session.clone()).await;
+        closed.map_err(|error| error.to_string())?;
         wire.pipes.plug_in();
         wire.hear_for(A_WHILE).await;
         let [ran, queued] = &wire.prompts[..] else {
@@ -1540,15 +1637,15 @@ fn a_prompt_that_went_with_its_host_is_told(restarts: bool, is_away: bool) {
         ensure(!ran.told && queued.told, || {
             format!("the user is told {:?}", wire.flash())
         })?;
-        ensure(!restarts || !wire.app.is_working(), || NEVER_IDLE.into())?;
         ensure(wire.app.queue.panel_len() == 0, || PANEL_NOT_EMPTY.into())
     });
+    assert_eq!(checked, Ok(()), "{}", traced());
 }
 
 /// He quits while the tab still tries to have the session opened again.
 #[test]
 fn a_tab_that_leaves_a_host_that_restarted_says_what_went_with_it() {
-    let steps = [Type, Rest, Say, Type, Rest];
+    let steps = [Type, Rest, Finish, Rest, Type, Rest, Say, Type, Rest];
     wired(REMOTE_LATENCY, &steps, async |mut wire| {
         wire.unplug();
         let gone = wire.host.delete(wire.session.clone()).await;
@@ -1556,7 +1653,7 @@ fn a_tab_that_leaves_a_host_that_restarted_says_what_went_with_it() {
         wire.pipes.plug_in();
         wire.hear_for(A_REST).await;
         ensure(!wire.tab.is_finished(), || HOST_TASK_ENDED.into())?;
-        let queued = &wire.prompts[1].text;
+        let queued = &wire.prompts[2].text;
         let Left { notes, is_told } = wire.tab.leave().await;
         ensure(!is_told, || "the host has none of it any more".into())?;
         let told = notes.iter().filter(|note| note.contains(queued)).count();

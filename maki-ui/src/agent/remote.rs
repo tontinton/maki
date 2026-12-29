@@ -6,7 +6,7 @@
 //! and the host expands a command in it.
 
 use std::future::ready;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -17,10 +17,11 @@ use maki_acp::{LinkState, Outbox, RemoteHost, may_have_acted};
 use maki_agent::channel::try_recv;
 use maki_agent::{CancelToken, CancelTrigger, InputId};
 use maki_protocol::{
-    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, OpenSession, RejectCode,
-    ResumePoint, Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId, SessionView,
-    StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, LogEpoch, OpenSession,
+    RejectCode, ResumePoint, Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId,
+    SessionView, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
+use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
 use maki_server::LocalWork;
 use maki_server::persist::Asked;
@@ -32,7 +33,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use super::host::{HostUpdate, TabHost};
-use super::port::{Acked, SessionPort, nothing};
+use super::port::{Acked, Resent, SessionPort, nothing};
 use super::settings::Said;
 use super::shared_queue::{Start, TabQueue, mint_key, queue};
 use super::tui_subscriber;
@@ -44,7 +45,9 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How often a restarted host is asked for the session. The process before may still hold
 /// it, or have yet to store it, for some seconds.
 const REOPEN_TRIES: u32 = 10;
-/// A session that is over again this soon would only end once more.
+/// How often a tab has its session opened again within [`REOPEN_PAUSE`]. One that is over
+/// again more often than that would only end once more.
+pub(super) const REOPENS_MAX: usize = 5;
 pub(super) const REOPEN_PAUSE: Duration = Duration::from_secs(60);
 /// How long a tab that goes waits for the answers to what it posted. Many round trips to
 /// a far host, and short enough for a user who quits.
@@ -73,7 +76,8 @@ struct RemotePort {
     unanswered: Arc<Unanswered>,
     /// The draft as the tab said it last. A host that restarted has none, or an older one.
     draft: Mutex<Command>,
-    reopened_at: Mutex<Option<Instant>>,
+    /// The last times, within [`REOPEN_PAUSE`].
+    reopened_at: Mutex<Vec<Instant>>,
     told: Arc<Mutex<Told>>,
     over: Arc<OnceLock<String>>,
 }
@@ -81,7 +85,35 @@ struct RemotePort {
 /// What the host told last.
 struct Told {
     ended: Option<EndReason>,
+    /// The host restarted, and the tab has yet to send again what that lost.
+    is_behind: bool,
     config: SessionConfig,
+    cwd: PathBuf,
+    /// A model answered since the session was last empty, so its host has a file of it.
+    is_stored: bool,
+}
+
+impl Told {
+    fn hear(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::Config { config } => self.config.clone_from(config),
+            SessionEvent::Cwd { cwd } => self.cwd.clone_from(cwd),
+            SessionEvent::MessageCommitted(told) => {
+                self.is_stored |= told.message.role == Role::Assistant;
+            }
+            SessionEvent::HistoryReset {
+                keep_through,
+                messages,
+            } => {
+                let is_emptied = keep_through.is_none() && messages.is_empty();
+                let mut roles = messages.iter().map(|told| &told.message.role);
+                self.is_stored =
+                    !is_emptied && (self.is_stored || roles.any(|role| *role == Role::Assistant));
+            }
+            SessionEvent::SessionEnded { reason, .. } => self.ended = Some(reason.clone()),
+            _ => {}
+        }
+    }
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -149,11 +181,12 @@ pub(crate) struct RemoteTab {
 }
 
 impl RemoteTab {
-    /// A tab on `session`, which its host serves already, and the session as the host has
-    /// it.
+    /// A tab on `session`, which its host serves already in `cwd`, and the session as the
+    /// host has it.
     pub(crate) async fn open(
         host: Arc<RemoteHost>,
         session: SessionId,
+        cwd: PathBuf,
     ) -> Result<(Self, SessionView), ApiError> {
         let id = session.0.parse().map_err(|_| ApiError::Internal {
             message: format!("{BAD_ID}: {session}"),
@@ -180,7 +213,10 @@ impl RemoteTab {
             reopened_at: Mutex::default(),
             told: Arc::new(Mutex::new(Told {
                 ended: None,
+                is_behind: false,
                 config: config.clone(),
+                cwd,
+                is_stored: false,
             })),
             over: Arc::clone(&over),
         });
@@ -250,7 +286,7 @@ impl RemoteTab {
 }
 
 async fn serve(mut tab: TabHost, port: Arc<RemotePort>, subscription: Subscription) -> bool {
-    let subscription = port.noting_ends(subscription);
+    let subscription = port.noting(subscription);
     let (is_told, gives_up) = tokio::select! {
         biased;
         _ = tab.listen(&*port, subscription) => {
@@ -373,22 +409,18 @@ impl RemotePort {
     /// `subscription`, without the word that its host exits. That ends no session: the
     /// host has it stored, and opens it again once it is back. So the stream only breaks
     /// off, as it does when the host crashes.
-    fn noting_ends(&self, mut subscription: Subscription) -> Subscription {
+    fn noting(&self, mut subscription: Subscription) -> Subscription {
         let last = Arc::clone(&self.told);
         let events = subscription.events.filter(move |told| {
-            let is_exit = match &told.event {
-                _ if told.origin.is_some() => false,
-                SessionEvent::Config { config } => {
-                    lock(&last).config.clone_from(config);
-                    false
-                }
-                SessionEvent::SessionEnded { reason, .. } => {
-                    lock(&last).ended = Some(reason.clone());
-                    *reason == EndReason::Shutdown
-                }
-                _ => false,
-            };
-            ready(!is_exit)
+            let is_root = told.origin.is_none();
+            if is_root {
+                lock(&last).hear(&told.event);
+            }
+            let is_exit = matches!(
+                &told.event,
+                SessionEvent::SessionEnded { reason, .. } if *reason == EndReason::Shutdown
+            );
+            ready(!(is_root && is_exit))
         });
         subscription.events = events.boxed();
         subscription
@@ -415,27 +447,50 @@ impl RemotePort {
     /// Whether nothing on the host runs what it had queued. One that only lets this client
     /// in no more goes on with it, and one of another version is a new process.
     fn lost_its_queue(&self) -> bool {
-        lock(&self.told).ended.is_some()
+        let has_lost = {
+            let told = lock(&self.told);
+            told.ended.is_some() || told.is_behind
+        };
+        has_lost
             || matches!(
                 *self.host.link().borrow(),
                 LinkState::Gone(ApiError::Incompatible { .. })
             )
     }
 
-    /// Has a host that restarted open the session again, from its file and on the settings
-    /// it had. Fails with what ends the tab.
+    /// Opens the session on `config`, from its file or anew if it never had one.
+    async fn open_again(&self, config: StartConfig) -> Result<(), ApiError> {
+        let resume = OpenSession::Resume {
+            id: self.session.clone(),
+            cwd: None,
+            policy: policy(),
+            config: config.clone(),
+            mcp_servers: Vec::new(),
+        };
+        let anew = {
+            let told = lock(&self.told);
+            (!told.is_stored).then(|| OpenSession::New {
+                id: Some(self.session.clone()),
+                cwd: told.cwd.clone(),
+                policy: policy(),
+                config,
+                mcp_servers: Vec::new(),
+            })
+        };
+        let opened = match (self.host.open(resume).await, anew) {
+            (Err(ApiError::NotFound { .. }), Some(anew)) => self.host.open(anew).await,
+            (opened, _) => opened,
+        };
+        opened.map(drop)
+    }
+
+    /// Has a host that restarted open the session again, on the settings it had. Fails with
+    /// what ends the tab.
     async fn reopen(&self) -> Result<(), ApiError> {
         let mut tries = 0;
         let mut config = start_config(lock(&self.told).config.clone());
         loop {
-            let resume = OpenSession::Resume {
-                id: self.session.clone(),
-                cwd: None,
-                policy: policy(),
-                config: config.clone(),
-                mcp_servers: Vec::new(),
-            };
-            let Err(error) = self.host.open(resume).await else {
+            let Err(error) = self.open_again(config.clone()).await else {
                 return Ok(());
             };
             // One of the link, and of a host on its way down, passes.
@@ -459,8 +514,9 @@ impl RemotePort {
     fn may_reopen(&self) -> bool {
         let is_exit =
             *lock(&self.told).ended.get_or_insert(EndReason::Shutdown) == EndReason::Shutdown;
-        let reopened_at = *lock(&self.reopened_at);
-        is_exit && reopened_at.is_none_or(|at| at.elapsed() > REOPEN_PAUSE)
+        let mut reopened_at = lock(&self.reopened_at);
+        reopened_at.retain(|at| at.elapsed() <= REOPEN_PAUSE);
+        is_exit && reopened_at.len() < REOPENS_MAX
     }
 
     /// An empty one stays unsaid, or it would wipe the draft of another client.
@@ -471,9 +527,37 @@ impl RemotePort {
         }
     }
 
-    fn subscribed(&self, subscription: &Subscription) {
-        *self.subscription() = subscription.id.clone();
-        self.outbox.subscribed(subscription);
+    /// What comes of the command `key` whose `ack` the outbox owes, with the command itself if
+    /// it is a rewind.
+    fn answer(
+        &self,
+        key: CommandKey,
+        rewind: Option<Command>,
+        ack: BoxFuture<'static, Acked>,
+    ) -> BoxFuture<'static, Acked> {
+        let outbox = Arc::clone(&self.outbox);
+        let awaited = self.unanswered.wait();
+        Box::pin(async move {
+            let _awaited = awaited;
+            match ack.await {
+                Err(lost) if may_have_acted(&lost) => match rewind {
+                    Some(rewind) => ask_again(&outbox, key, rewind).await,
+                    None => {
+                        // Behind all the host told of it by then.
+                        let _ = outbox.post(mint_key(), nothing()).await;
+                        Err(lost)
+                    }
+                },
+                // No file of this process keeps what a session that ended did not take, so
+                // it is as lost as on the way there.
+                Err(ended @ ApiError::Ended { .. }) => Err(refused(ended.to_string())),
+                acked => acked,
+            }
+        })
+    }
+
+    /// Right behind each new subscription of the outbox.
+    fn say_hold(&self) {
         if self.holds_wakes.load(Ordering::Acquire) {
             let hold = Command::HoldWakes { on: true };
             drop(self.outbox.post(mint_key(), hold));
@@ -520,25 +604,26 @@ impl SessionPort for RemotePort {
         }
         let rewind = matches!(command, Command::Rewind { .. }).then(|| command.clone());
         let ack = self.outbox.post(key.clone(), command);
-        let outbox = Arc::clone(&self.outbox);
-        let awaited = self.unanswered.wait();
-        Box::pin(async move {
-            let _awaited = awaited;
-            match ack.await {
-                Err(lost) if may_have_acted(&lost) => match rewind {
-                    Some(rewind) => ask_again(&outbox, key, rewind).await,
-                    None => {
-                        // Behind all the host told of it by then.
-                        let _ = outbox.post(mint_key(), nothing()).await;
-                        Err(lost)
-                    }
-                },
-                // No file of this process keeps what a session that ended did not take, so
-                // it is as lost as on the way there.
-                Err(ended @ ApiError::Ended { .. }) => Err(refused(ended.to_string())),
-                acked => acked,
-            }
-        })
+        self.answer(key, rewind, ack)
+    }
+
+    fn restarted(
+        &self,
+        epoch: &LogEpoch,
+        lost: Vec<(CommandKey, Command)>,
+        may_have_run: bool,
+    ) -> Vec<Resent> {
+        lock(&self.told).is_behind = false;
+        let id = self.subscription().clone();
+        let resent = self
+            .outbox
+            .restarted(id, epoch.clone(), lost, may_have_run)
+            .into_iter();
+        let resent = resent.map(|(key, ack)| (key.clone(), self.answer(key, None, ack)));
+        let resent = resent.collect();
+        self.say_hold();
+        self.say_draft();
+        resent
     }
 
     fn leave(&self) -> Option<InputId> {
@@ -556,12 +641,18 @@ impl SessionPort for RemotePort {
                 let request = request(&self.session, Some(resume.clone()), rebind);
                 let mut error = match self.host.subscribe(request).await {
                     Ok(subscription) => {
-                        lock(&self.told).ended = None;
-                        self.subscribed(&subscription);
-                        if subscription.epoch != resume.epoch {
-                            self.say_draft();
+                        *self.subscription() = subscription.id.clone();
+                        let is_restarted = subscription.epoch != resume.epoch;
+                        {
+                            let mut told = lock(&self.told);
+                            told.ended = None;
+                            told.is_behind = is_restarted;
                         }
-                        return Ok(self.noting_ends(subscription));
+                        if !is_restarted {
+                            self.outbox.subscribed(&subscription);
+                            self.say_hold();
+                        }
+                        return Ok(self.noting(subscription));
                     }
                     Err(error) => error,
                 };
@@ -570,7 +661,7 @@ impl SessionPort for RemotePort {
                 if is_unknown && self.may_reopen() {
                     match self.reopen().await {
                         Ok(()) => {
-                            *lock(&self.reopened_at) = Some(Instant::now());
+                            lock(&self.reopened_at).push(Instant::now());
                             continue;
                         }
                         Err(why) => error = why,

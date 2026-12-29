@@ -20,10 +20,10 @@
 //!   still going on, and for a rewind no task beside the chat. A nested task is
 //!   reached through the call it ran under. Then the archive has it, and each
 //!   message that is gone too.
-//! - What was told longer ago than the gap between two writes, and all of a run
-//!   that ended before now, counts as flushed, on a disk that works. The paused
-//!   clock stands still while the writer is at a file, so a write takes no time
-//!   and one that began before now is done.
+//! - What was told longer ago than the gap between two writes, all of a run that
+//!   ended before now, and the chat up to a prompt that landed, counts as flushed,
+//!   on a disk that works. The paused clock stands still while the writer is at a
+//!   file, so a write takes no time and one that began before now is done.
 //! - A compaction may keep the newest messages as they were. What hangs off the
 //!   calls in them is reached like that of any other.
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
@@ -50,6 +50,7 @@ use std::iter;
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -556,6 +557,17 @@ impl Past {
         });
     }
 
+    /// A prompt that landed goes out at once. Of the rest nobody promises that.
+    fn mark_prompt(&mut self) {
+        self.marks.push(Mark {
+            due: Instant::now(),
+            transcript: self.newest_stored(),
+            spent: 0,
+            settings: 0,
+            answered: 0,
+        });
+    }
+
     /// Nothing of the task may be in the file any more, while an older archive
     /// may have it. The call that opened it stays, with its output.
     fn delete(&mut self, id: &str) {
@@ -796,6 +808,12 @@ impl World {
             true => Duration::ZERO,
             false => GAP + A_TICK,
         });
+        if let SessionEvent::MessageCommitted(told) = &told.event
+            && root
+            && !prompts_in(slice::from_ref(&told.message)).is_empty()
+        {
+            self.past.mark_prompt();
+        }
     }
 
     fn note_wakes(&mut self, told: &Sequenced) {
@@ -1951,6 +1969,8 @@ fn a_crash_loses_nothing_that_was_flushed() {
 
 /// What the test above found, shrunk.
 #[test_case(Keep::Headless, &[Prompt, Save, Crash(None)] ; "a_prompt_nobody_answered")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Turns(30), Wait(1), Crash(None)] ; "a_prompt_as_the_model_reads_it")]
+#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Held])), Turns(30), Wait(1), Crash(None)] ; "a_prompt_whose_call_is_at_work")]
 #[test_case(Keep::Headless, &[Prompt, Cancel, Save, Rewind(0), Answer(Reply::Refuse), Prompt] ; "a_rewind_to_nothing")]
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Save, Rewind(0), Answer(Reply::Refuse), Prompt, Restart] ; "a_rewind_to_nothing_and_a_restart")]
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::MovedTask])), Answer(Reply::Calls(vec![Kind::Quick])), Wait(17), Crash(Some(7380)), Prompt] ; "a_receipt_and_a_reply_cut_from_their_record")]

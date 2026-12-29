@@ -437,9 +437,19 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   another connection, is known by its message, answered `Queued { item }` and not run
   again. Any other command resent after a restart acts again, so a client checks the
   prefix before it resends one.
-- A resend is known only while its prompt is in the transcript. Once a compaction drops
-  the prompt, a resend after a restart runs again. That is fine: a client resends right
-  after a lost ack, long before a compaction.
+- **A tab on another host sends its prompts again after a restart.** Once it read the catch-up
+  of the new epoch, each prompt the transcript lacks goes out under its key, in the order typed
+  and ahead of what was typed since. That is also one whose run had no answer yet, as the host
+  may have died before it stored it (decision 36). One the user took back stays away. A
+  compaction the last host had is not sent again, as it leaves no message to know it by. Nor
+  is any prompt that went out, if the transcript has a summary the tab did not hear of, since
+  that may have taken its message. The user is told of both. A session without an answer may
+  have no file, so the tab opens it anew under its id. It has a session opened again up to 5
+  times a minute. "Not seen to run" is left for a session that is over.
+- A resend is known only while its prompt is in the transcript. Once a compaction or a rewind
+  drops the prompt, a resend after a restart runs again. So a client that was away for long
+  looks for a summary first, as a tab does. A rewind of another client that it did not hear of
+  leaves no trace, and then the prompt that cut took runs once more.
 - So a key must be unique in its session forever, never a per-process counter: a resumed
   session would take a counter's `1` for the prompt it stored under `1`. Clients mint
   `MakiId`s.
@@ -1642,8 +1652,8 @@ waiting for the next prompt.
 **Decision.** A host has one `Recorder` per session it owns. It takes in every agent event
 before the fold does, and after each step of the driver it hands the writer a snapshot when
 something changed. The first one goes out as soon as the disk had its rest and the next ones
-1 s apart. The end of a run, the start of a compaction, a rewind and the close of a session
-wait for neither.
+1 s apart. A prompt that lands, the first answer, the end of a run, the start of a compaction,
+a rewind and the close of a session wait for neither.
 
 After each flush the writer lets the disk rest for 10 times as long as its writes took, at
 most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest, but a tab
@@ -1660,6 +1670,15 @@ a tab.
 - **A crash loses** what came after the last write that reached the disk: about the last
   second, or the rest of a slow disk if that is longer. An agent that panics loses nothing,
   since its session is stored before the panic goes on.
+- **A prompt runs again** if the host crashes before it is on disk, since the client sends it once
+  more (decision 15). So it goes out as it lands, one write more for each prompt, and the write
+  and the request to the model start together. Nobody waits for the disk, so a gap is left. The
+  prompt can run a second time if the host crashes after the model was asked, or even called a
+  tool, and before the write is done. That is some milliseconds, on a slow disk as long as it
+  takes, and then only the request was paid for twice unless the model was faster than the
+  disk. In a session without an answer the first write starts with the first answer, so there
+  the first calls run beside it. To close the gap the agent would have to wait for the disk
+  before a tool runs, and give up on one that hangs.
 - **Each write is an fsync**, and every 512 of them rewrite the whole file. That is why a host
   nobody watches writes once a second and not every frame.
 - **The transcript is copied**, by the agent and not by the recorder. `History::change` copies

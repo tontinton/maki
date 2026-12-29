@@ -2,7 +2,8 @@
 
 use maki_agent::InputId;
 use maki_protocol::{
-    ApiError, CancelTarget, Command, CommandAck, CommandKey, QueueItemId, ResumePoint, Subscription,
+    ApiError, CancelTarget, Command, CommandAck, CommandKey, LogEpoch, QueueItemId, ResumePoint,
+    Subscription,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::Asked;
@@ -11,6 +12,9 @@ use maki_server::{LocalPost, LocalSession, LocalWork};
 use super::shared_queue::mint_key;
 
 pub(crate) type Acked = Result<CommandAck, ApiError>;
+
+/// A command that went out again, and its answer to come.
+pub(crate) type Resent = (CommandKey, BoxFuture<'static, Acked>);
 
 /// A command that changes nothing, for its answer. The host keeps that under the key, which
 /// then does nothing else any more.
@@ -57,7 +61,23 @@ pub(crate) trait SessionPort: Send + Sync {
     /// The tab's stream ended without an end of the session, and goes on from
     /// `resume`. This takes for as long as the host is out of reach, and fails only
     /// if the tab never hears of the session again.
+    ///
+    /// On a host that restarted, which says so by another epoch, nothing goes out until the
+    /// tab called [`Self::restarted`].
     fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>>;
+
+    /// The tab read all that the host which restarted as `epoch` has. What was posted since
+    /// goes out, and ahead of that `lost`, oldest first, but for what is still on its way.
+    /// If a prompt `may_have_run` without a trace, none that went out before does again.
+    /// Returns the answers to come. No session of this process outlives its host.
+    fn restarted(
+        &self,
+        _epoch: &LogEpoch,
+        _lost: Vec<(CommandKey, Command)>,
+        _may_have_run: bool,
+    ) -> Vec<Resent> {
+        Vec::new()
+    }
 }
 
 impl SessionPort for LocalSession {

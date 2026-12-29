@@ -31,7 +31,7 @@ use maki_protocol::{
     QueuedWork, SessionConfig, SessionEvent, SessionId, SessionView, Subagent, SubagentStatus,
     ToolCallId, ToolStatus,
 };
-use maki_providers::{Message, Model, Role, TokenUsage, add_cost, model_cost};
+use maki_providers::{ContentBlock, Message, Model, Role, TokenUsage, add_cost, model_cost};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
     HistorySnapshot, SessionClaim, SessionError, SessionMeta, StoredMode, StoredSubagent,
@@ -1026,6 +1026,10 @@ impl Record {
                 });
             }
             AgentEvent::HistoryAppended { message } => {
+                // A client sends a prompt again that a host which crashed did not store, so
+                // it goes to the disk ahead of what its run does. With the first answer the
+                // session gets its file.
+                self.is_urgent |= self.unborn || is_prompt(message);
                 self.got_going();
                 if let Some(settled) = message.settles() {
                     self.mailbox.landed(&settled.task);
@@ -1512,6 +1516,11 @@ fn stored_mode(mode: &Mode) -> StoredMode {
     }
 }
 
+fn is_prompt(message: &Message) -> bool {
+    let is_result = |block: &ContentBlock| matches!(block, ContentBlock::ToolResult { .. });
+    message.role == Role::User && !message.is_from_host() && !message.content.iter().any(is_result)
+}
+
 fn is_answered(messages: &[Message]) -> bool {
     let mut roles = messages.iter().map(|message| &message.role);
     roles.any(|role| *role == Role::Assistant)
@@ -1610,7 +1619,7 @@ mod tests {
     use maki_protocol::{
         Image, ImageMediaType, MessageId, PromptInput, Seq, Sequenced, SessionEvent, SessionTotals,
     };
-    use maki_providers::{ContentBlock, ContextGauge, ModelPricing};
+    use maki_providers::{ContextGauge, ModelPricing};
     use maki_storage::StateDir;
     use maki_storage::frame::StoredFrame;
     use maki_storage::sessions::{Effort, SESSIONS_DIR, SealedBy, StoredEffect, StoredRule};
@@ -1686,6 +1695,7 @@ mod tests {
     const TAKEN_ONCE: &str = "a session is handed back once";
     const GONE_FOR_GOOD: &str = "nothing may bring a deleted session back";
     const ANSWERED: &str = "whoever deletes a session must hear how it went";
+    const STORED_LATE: &str = "a call can run before the disk has its prompt";
     const NO_REST: &str = "a tab writes as fast as its disk can";
     const NOT_FORGOTTEN: &str = "what a forgotten task still says must not be stored";
     const TOLD_ONCE: &str = "a disk that keeps failing is told once";
@@ -3409,6 +3419,34 @@ mod tests {
         rig.answered();
         rig.written().await;
         assert_eq!(rig.load().messages(), rig.history.as_slice(), "{NO_REST}");
+    }
+
+    /// A client sends a prompt again that a host which crashed did not store. Its run may
+    /// call a tool a moment later, so it waits for neither the gap nor the rest of the disk.
+    #[test_case(true ; "of_a_new_session")]
+    #[test_case(false ; "behind_another_run")]
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_is_on_disk_before_a_call_of_its_run(is_new: bool) {
+        let mut rig = rig(Keep::Headless);
+        if !is_new {
+            rig.prompt(PROMPT);
+            rig.answered();
+            rig.end();
+            rig.settle().await;
+        }
+        stall(&rig.writer, &rig.dir, SLOW_FLUSH).await;
+
+        rig.prompt(SECOND_PROMPT);
+        rig.written().await;
+        if is_new {
+            rig.push(calling(CALL));
+            rig.written().await;
+        }
+        assert_eq!(
+            rig.load().messages(),
+            rig.history.as_slice(),
+            "{STORED_LATE}"
+        );
     }
 
     fn prompt_of(input: PromptInput) -> QueuedWork {

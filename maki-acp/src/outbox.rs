@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::future::ready;
+use std::mem;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +54,8 @@ pub fn may_have_acted(error: &ApiError) -> bool {
 }
 
 type Acked = Result<CommandAck, ApiError>;
+/// A command that went out again, and its ack to come.
+pub type Resent = (CommandKey, BoxFuture<'static, Acked>);
 type Answers = FuturesUnordered<BoxFuture<'static, (CommandKey, Result<Value, RpcError>)>>;
 
 /// Dropping it gives up on every command without an ack.
@@ -70,7 +73,7 @@ struct Inner {
 struct Queue {
     subscription: SubscriptionId,
     epoch: LogEpoch,
-    /// Oldest first. Those in flight come before the rest.
+    /// Oldest first.
     entries: Vec<Entry>,
     bytes: usize,
     /// How many there are.
@@ -147,8 +150,43 @@ impl Offline {
 }
 
 impl Entry {
+    /// The future is its ack to come. Fails for a command no line has room for.
+    fn new(
+        subscription: SubscriptionId,
+        key: CommandKey,
+        command: Command,
+    ) -> Result<(Self, BoxFuture<'static, Acked>), ApiError> {
+        let bytes = serde_json::to_vec(&command)
+            .map_err(|e| internal(&e))?
+            .len();
+        if bytes > COMMAND_BYTES_MAX {
+            return Err(transport(TOO_LONG));
+        }
+        let (reply, answer) = oneshot::channel();
+        let entry = Self {
+            params: SendParams {
+                subscription,
+                key,
+                command,
+            },
+            bytes,
+            in_flight: false,
+            sent: None,
+            reply,
+        };
+        let ack = async move { answer.await.unwrap_or_else(|_| Err(transport(CLOSED))) };
+        Ok((entry, ack.boxed()))
+    }
+
     fn offline(&self) -> Offline {
         Offline::of(&self.params.command)
+    }
+
+    fn is_prompt(&self) -> bool {
+        matches!(
+            self.params.command,
+            Command::Prompt { .. } | Command::Steer { .. }
+        )
     }
 
     /// Whether sending it again in `epoch` could do it twice: the acks of an
@@ -290,13 +328,58 @@ impl Outbox {
     /// The caller's stream ended and it subscribed again. Nothing goes out
     /// between the two, since a command needs a stream its caller reads.
     pub fn subscribed(&self, subscription: &Subscription) {
+        let (id, epoch) = (subscription.id.clone(), subscription.epoch.clone());
+        self.restarted(id, epoch, Vec::new(), false);
+    }
+
+    /// [`Self::subscribed`] on a host that restarted. It lost `lost`, oldest first, which the
+    /// last one had acked, so each goes out again under its key. One that still waits here
+    /// keeps its place and its ack, and the others go before the next one that does. Returns
+    /// the acks of those others.
+    ///
+    /// A prompt is known by its message, which a compaction takes. So if the host tells of
+    /// one the caller did not know, each prompt that went out `may_have_run`, and is refused.
+    pub fn restarted(
+        &self,
+        id: SubscriptionId,
+        epoch: LogEpoch,
+        lost: Vec<(CommandKey, Command)>,
+        may_have_run: bool,
+    ) -> Vec<Resent> {
+        let mut resent = Vec::with_capacity(lost.len());
         {
             let mut queue = lock(&self.inner.queue);
-            queue.subscription = subscription.id.clone();
-            queue.epoch = subscription.epoch.clone();
+            let queue = &mut *queue;
+            queue.subscription = id;
+            let last = mem::replace(&mut queue.epoch, epoch);
+            let mut next = 0;
+            for (key, command) in lost {
+                let mut waiting = queue.entries.iter();
+                if let Some(at) = waiting.position(|entry| entry.params.key == key) {
+                    next = next.max(at + 1);
+                    continue;
+                }
+                let made = Entry::new(queue.subscription.clone(), key.clone(), command);
+                let ack = match made {
+                    Ok((mut entry, ack)) => {
+                        entry.sent = Some(last.clone());
+                        queue.bytes += entry.bytes;
+                        queue.entries.insert(next, entry);
+                        next += 1;
+                        ack
+                    }
+                    Err(error) => refused(error),
+                };
+                resent.push((key, ack));
+            }
+            queue.count();
+            queue.settle(&Err(transport(RESTARTED)), |entry| {
+                may_have_run && entry.sent.is_some() && entry.is_prompt()
+            });
             queue.wait();
         }
         self.inner.changed.notify_one();
+        resent
     }
 
     /// Takes the command before it returns, so commands go out in the order
@@ -308,7 +391,6 @@ impl Outbox {
     /// draft that a newer one replaced counts as accepted. An item taken back
     /// before it went out never does.
     pub fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
-        let (reply, answer) = oneshot::channel();
         let mut queue = lock(&self.inner.queue);
         if let Some(gone) = &queue.gone {
             return refused(gone.clone());
@@ -321,36 +403,23 @@ impl Outbox {
         if queue.take_back(&command) {
             return answered(Ok(CommandAck::Accepted));
         }
-        let params = SendParams {
-            subscription: queue.subscription.clone(),
-            key,
-            command,
+        let (entry, ack) = match Entry::new(queue.subscription.clone(), key, command) {
+            Ok(made) => made,
+            Err(error) => return refused(error),
         };
-        let bytes = match serde_json::to_vec(&params.command) {
-            Ok(encoded) => encoded.len(),
-            Err(e) => return refused(internal(&e)),
-        };
-        if bytes > COMMAND_BYTES_MAX {
-            return refused(transport(TOO_LONG));
-        }
         // At most one draft waits, so it always fits.
-        let is_full = queue.entries.len() >= QUEUED_MAX || queue.bytes + bytes > QUEUED_BYTES_MAX;
+        let is_full =
+            queue.entries.len() >= QUEUED_MAX || queue.bytes + entry.bytes > QUEUED_BYTES_MAX;
         if is_full && offline != Offline::KeepNewest {
             return refused(transport(FULL));
         }
-        queue.bytes += bytes;
-        queue.entries.push(Entry {
-            params,
-            bytes,
-            in_flight: false,
-            sent: None,
-            reply,
-        });
+        queue.bytes += entry.bytes;
+        queue.entries.push(entry);
         queue.count();
         queue.keep_newest_draft();
         drop(queue);
         self.inner.changed.notify_one();
-        async move { answer.await.unwrap_or_else(|_| Err(transport(CLOSED))) }.boxed()
+        ack
     }
 
     /// Resolves once nothing waits for an answer.
@@ -476,7 +545,9 @@ impl Inner {
         self.host.answered(&entry.params, &acked);
         let again = match &acked {
             Err(ApiError::Transport { .. }) => is_lost || is_refusal,
-            Err(ApiError::NotSubscribed { .. }) => true,
+            // A session that ended is over, which closes this, or its host is on its way
+            // out, and then the next one takes the command.
+            Err(ApiError::NotSubscribed { .. } | ApiError::Ended { .. }) => true,
             _ => false,
         };
         let held = again && !is_lost && entry.params.subscription == queue.subscription;

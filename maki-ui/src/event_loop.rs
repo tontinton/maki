@@ -1113,7 +1113,7 @@ async fn link_changed(backend: &mut Backend) {
 /// Opens what `request` says on `host`, and a tab on it.
 async fn open_there(host: Arc<RemoteHost>, request: HostedSession) -> OpenedThere {
     let info = host.open(request).await?;
-    let (tab, view) = RemoteTab::open(host, info.id.clone()).await?;
+    let (tab, view) = RemoteTab::open(host, info.id.clone(), info.cwd.clone()).await?;
     Ok((tab, view, info))
 }
 

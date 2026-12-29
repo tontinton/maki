@@ -51,6 +51,7 @@ use crate::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY, RawPeer, notification};
 
 const THIRD: &str = "k-3";
 const OTHER_SUBSCRIPTION: &str = "scripted-subscription-2";
+const NEXT_EPOCH: &str = "the epoch of the next host";
 const OPENING: &str = "opening";
 const RUN: &str = "run-1";
 const TYPED_COMPACT: &str = " /Compact keep the plan";
@@ -946,6 +947,7 @@ async fn subscribe_as(remote: &RemoteHost, host: &mut RawPeer, id: &str) -> Subs
 /// refusal to the caller, whether the failure comes before the end or not.
 #[test_case(ApiError::Transport { message: PROMPT.into() } ; "restarting")]
 #[test_case(ApiError::NotSubscribed { subscription: SubscriptionId(SUBSCRIPTION.into()) } ; "not_subscribed")]
+#[test_case(ApiError::Ended { session: SessionId(SESSION.into()) } ; "on_its_way_out")]
 #[tokio::test(start_paused = true)]
 async fn a_command_the_daemon_had_no_worker_for_goes_to_the_next(error: ApiError) {
     let (dialer, [mut host]) = scripted::<1>();
@@ -972,6 +974,61 @@ async fn a_command_the_daemon_had_no_worker_for_goes_to_the_next(error: ApiError
     for ack in acks {
         assert_eq!(guarded(ack).await, Ok(CommandAck::Accepted));
     }
+}
+
+/// The host acked the first prompt and the compaction, and not the second prompt. The third
+/// was typed while it was away. The next host gets the prompts in the order they were typed,
+/// each once, and no compaction that may have run.
+/// Of a prompt that may have run ahead of a summary the user hears, and it does not go out
+/// again.
+#[test_case(false ; "of_a_whole_transcript")]
+#[test_case(true ; "behind_a_summary")]
+#[tokio::test(start_paused = true)]
+async fn what_a_restarted_host_lost_goes_out_ahead_of_what_waits(may_have_run: bool) {
+    let (dialer, [mut first, mut second]) = scripted::<2>();
+    let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
+    let outbox = Outbox::new(&remote, &subscription);
+    let sent = [compact(), prompt(), prompt()];
+    let posts = sent.iter().enumerate();
+    let mut posted: Vec<_> = posts
+        .map(|(nth, command)| outbox.post(nth_key(nth), command.clone()))
+        .collect();
+    for is_acked in [true, true, false] {
+        let (asked, _) = take_send(&mut first).await;
+        if is_acked {
+            accept(&mut first, &asked).await;
+        }
+    }
+    sleep(TICK).await;
+    drop((first, subscription));
+    sleep(TICK).await;
+    let _typed = outbox.post(nth_key(3), prompt());
+
+    guarded(greet(&mut second)).await;
+    let next = subscribe_as(&remote, &mut second, OTHER_SUBSCRIPTION).await;
+    let lost = sent.into_iter().chain([prompt()]).enumerate();
+    let lost = lost.map(|(nth, command)| (nth_key(nth), command)).collect();
+    let epoch = LogEpoch(NEXT_EPOCH.into());
+    let resent = outbox.restarted(next.id.clone(), epoch, lost, may_have_run);
+    let (keys, mut acks): (Vec<_>, Vec<_>) = resent.into_iter().unzip();
+    assert_eq!(keys, [nth_key(0), nth_key(1)], "{NOT_ONCE}");
+    let compacted = acks.remove(0);
+    assert_eq!(guarded(compacted).await, Err(transport(RESTARTED)));
+    if may_have_run {
+        for ack in [acks.remove(0), posted.remove(2)] {
+            assert_eq!(guarded(ack).await, Err(transport(RESTARTED)));
+        }
+    }
+    let first_sent = if may_have_run { 3 } else { 1 };
+    for nth in first_sent..=3 {
+        let (asked, sent) = guarded(take_send(&mut second)).await;
+        assert_eq!(sent.key, nth_key(nth), "{NOT_ONCE}");
+        accept(&mut second, &asked).await;
+    }
+    for ack in acks {
+        assert_eq!(guarded(ack).await, Ok(CommandAck::Accepted));
+    }
+    assert!(timeout(SETTLE, second.recv()).await.is_err(), "{NOT_ONCE}");
 }
 
 /// With its stream still open the client tries again by itself.

@@ -17,9 +17,9 @@ use maki_agent::CompactTrigger;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
-    SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
-    Subscription, SubscriptionId,
+    ApiError, Command, CommandAck, CommandKey, ConfigChange, HostInfo, ListFilter, OpenSession,
+    SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_providers::Message;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
@@ -284,7 +284,7 @@ impl Seat {
     async fn follow_request(&mut self) -> (Self, Option<String>) {
         let (request, draft) = self.opens.pop().expect(NOTHING_ASKED);
         let info = self.remote.open(request).await.expect(NOT_OPENED);
-        let opened = RemoteTab::open(Arc::clone(&self.remote), info.id).await;
+        let opened = RemoteTab::open(Arc::clone(&self.remote), info.id, info.cwd.clone()).await;
         let (tab, view) = opened.expect(NOT_OPENED);
         let laptop = Laptop::new();
         let app = tab.app(&info.cwd, view, laptop.client(&self.remote));
@@ -833,6 +833,54 @@ async fn a_tab_goes_on_after_its_host_restarted(is_away: bool) {
     there.press(KeyCode::Enter);
     there.catch_up().await;
     assert!(there.chat().contains(NEXT_REPLY), "{}", there.chat());
+}
+
+/// The host dies in the first run, so it stored nothing. The next one opens the session
+/// anew in its folder and on its settings, and gets the prompts again.
+#[tokio::test(start_paused = true)]
+async fn a_session_without_an_answer_outlives_its_host() {
+    let state = TempDir::new().unwrap();
+    let storage = StateDir::from_path(state.path().to_path_buf());
+    let provider = ScriptedProvider::new(vec![Turn::Stall(NEXT_REPLY)]);
+    let host = local_host(provider, storage, HostSettings::default());
+    let served = Arc::new(Served::new(Arc::new(host)));
+    let opened = served.open(new_session(state.path(), None)).await;
+    let session = opened.expect(NOT_OPENED).id;
+    let pipes = Pipes::new(served.clone(), state.path(), REMOTE_LATENCY);
+    let mut there = Seat::at(Arc::clone(&pipes), &session, state.path()).await;
+    let watch = Watch::attach(served.now().api(), &session, tui_subscriber()).await;
+    let workflow = Command::Config {
+        change: ConfigChange::Workflow { on: true },
+    };
+    let sent = served.send(&watch.id, CommandKey(CALL.into()), workflow);
+    sent.await.unwrap();
+    drop(watch);
+    for line in [FIRST, SECOND] {
+        there.type_line(line).await;
+    }
+
+    let next = TempDir::new().unwrap();
+    for replies in [
+        vec![Turn::Stall(NEXT_REPLY)],
+        vec![Turn::Text(REPLY), Turn::Text(REPLY)],
+    ] {
+        pipes.unplug(io::ErrorKind::ConnectionRefused);
+        served.restart(next.path(), replies);
+        pipes.plug_in();
+        for _ in 0..10 {
+            there.catch_up().await;
+        }
+    }
+
+    assert!(!there.tab.is_finished(), "{:?}", there.tab.why_over());
+    assert!(there.chat().contains(REPLY), "{}", there.chat());
+    let mut watch = Watch::attach(served.now().api(), &session, tui_subscriber()).await;
+    watch.ready();
+    let transcript = watch.view.root.transcript.iter();
+    let said = transcript.filter_map(|told| told.message.user_text());
+    let said: Vec<&str> = said.filter(|text| [FIRST, SECOND].contains(text)).collect();
+    assert_eq!(said, [FIRST, SECOND]);
+    assert!(watch.view.config.is_some_and(|config| config.workflow));
 }
 
 /// No later try changes any of it.
