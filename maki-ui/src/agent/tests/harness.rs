@@ -46,7 +46,9 @@ use crate::{AppSession, OpenSession};
 
 use super::test_deps;
 
-pub(super) const WAIT: Duration = Duration::from_secs(30);
+/// Only a hang reaches it. A Mac of the CI that runs the hunts beside this has taken over 30 s
+/// for what takes one.
+pub(super) const WAIT: Duration = Duration::from_secs(120);
 pub(super) const GATE_CLOSED: &str = "the scripted model stopped waiting for its release";
 const SCRIPT_EXHAUSTED: &str = "the model was asked for more turns than the test scripted";
 const SCRIPTED_PROVIDER: &str = "scripted-provider";
