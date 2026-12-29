@@ -225,12 +225,9 @@ impl App {
     /// prompt behind a queued item, and what the call that ends here left.
     fn about_to_replace(&mut self, told: &Sequenced) -> Option<EndOutput> {
         match &told.event {
-            // An item no longer listed went to a run that has yet to start.
-            SessionEvent::Queue { items } => {
-                let known = self.view.queue.iter();
-                for handed in known.filter(|known| !items.iter().any(|item| item.id == known.id)) {
-                    self.queue.handed(handed);
-                }
+            // The bubble of what another client sent.
+            SessionEvent::RunStarted { cause, .. } if told.origin.is_none() => {
+                self.hand_over(cause.items());
             }
             SessionEvent::ItemDropped { item, .. } => {
                 self.queue.settled(slice::from_ref(item));
@@ -274,6 +271,15 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// The open run has `running`, whose bubbles the queue still knows.
+    fn hand_over(&mut self, running: &[QueueItemId]) {
+        for queued in &self.view.queue {
+            if running.contains(&queued.id) {
+                self.queue.handed(queued);
+            }
+        }
     }
 
     /// As the document has it. The totals the host tells lack what subagents spent since
@@ -755,11 +761,9 @@ impl App {
                 note_cut(&mut self.pending_rewind, transcript, keep);
             }
         }
-        for handed in &before.queue {
-            if !self.view.queue.iter().any(|queued| queued.id == handed.id) {
-                self.queue.handed(handed);
-            }
-        }
+        let running = self.open_run().map(|record| record.cause.items().to_vec());
+        let running = running.unwrap_or_default();
+        self.hand_over(&running);
         if let Some(record) = self.view.root.runs.last()
             && self.view.root.runs.len() > before.root.runs.len()
         {
@@ -791,8 +795,6 @@ impl App {
                 }
             }
         }
-        let running = self.open_run().map(|record| record.cause.items().to_vec());
-        let running = running.unwrap_or_default();
         self.queue.lose_unnamed(&running, &self.view.queue);
         self.show_spend();
         let context = self.view.context.as_ref();

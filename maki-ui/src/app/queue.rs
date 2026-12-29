@@ -56,9 +56,8 @@ impl Bubble {
 }
 
 /// A prompt or compaction from the moment it is sent, or another client's
-/// prompt from the moment it leaves the host's queue, until its run ends or it
-/// drops. It keeps what the host's `RunStarted` leaves out, so each bubble is
-/// drawn once.
+/// prompt from the start of its run, until that run ends or it drops. It keeps what
+/// the host's `RunStarted` leaves out, so each bubble is drawn once.
 struct InFlight {
     item: QueueItemId,
     /// The run the tab sent it under, `None` for another client's.
@@ -311,8 +310,7 @@ impl MessageQueue {
         self.in_flight.retain(|sent| !is_over(&sent.item));
     }
 
-    /// Whether something waits for its run. Between leaving the host's queue
-    /// and its run it is in neither, and work started then would take a newer
+    /// Whether something waits for its run. Work started then would take a newer
     /// run id and hide that run.
     pub(super) fn awaits_run(&self) -> bool {
         self.in_flight.iter().any(|sent| sent.awaited)

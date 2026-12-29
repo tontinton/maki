@@ -1917,25 +1917,22 @@ maki.api.register_tool({
         assert!(!app.is_working());
     }
 
-    /// Another client's prompt left the queue and its run has no name yet, so
-    /// Esc stops it by its item. The run still shows as that client's, cut.
+    /// Another client's prompt shows with its picture as its run starts, which can
+    /// be long before its message. Esc stops that run, and it still shows, cut.
     #[test_case(false ; "from_idle")]
     #[test_case(true ; "with_a_prompt_typed_behind")]
-    fn esc_stops_another_clients_prompt_as_it_is_handed_over(typed: bool) {
+    fn esc_stops_another_clients_prompt_as_its_run_starts(typed: bool) {
         let mut world = world([Step::stuck()]);
         let mut app = tab_of(&world);
-        let listed = Cell::new(false);
         Phone::attach(&world.handles).prompt();
-        let handed = said_until(&mut world.handles, |update| {
-            is_told(update, |event| match event {
-                SessionEvent::Queue { items } => {
-                    listed.replace(!items.is_empty()) && items.is_empty()
-                }
-                _ => false,
+        let started = said_until(&mut world.handles, |update| {
+            is_told(update, |event| {
+                matches!(event, SessionEvent::RunStarted { .. })
             })
         });
-        let _ = take(&mut app, &world.handles, handed, Order::HostFirst);
+        let _ = take(&mut app, &world.handles, started, Order::HostFirst);
         assert!(app.is_working());
+        assert_eq!(bubbles(&mut app, SECOND_PROMPT), [1]);
         if typed {
             submit(&mut app, FIRST_PROMPT, Vec::new());
         }

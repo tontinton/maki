@@ -244,7 +244,7 @@ mod tests {
         include_str!("../../../maki-protocol/src/snapshots/maki_protocol__tests__schema.snap");
     const END_OF_HEADER: &str = "---";
     /// Change the word when something on the wire takes another meaning and keeps its shape.
-    const MEANING: &str = "first";
+    const MEANING: &str = "queued until told";
     const TAKEN_FOR_NATIVE: &str = "a host of another wire was taken for one of this";
     const LEFT_WITHOUT_A_WORD: &str = "a maki client was taken for an editor";
 

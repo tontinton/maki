@@ -121,10 +121,10 @@ pub enum SessionEvent {
         kind: SteerKind,
         text: String,
         /// The queued item that joined the run in flight at a turn boundary
-        /// (`SteerKind::Interrupted`). It leaves the queue and the open root
-        /// run's cause names it from here on, so that run's `RunEnded` is
-        /// its terminal fact, and no `Queue` restates it. `None` for a
-        /// message a subagent read, which was never in the queue.
+        /// (`SteerKind::Interrupted`). The open root run's cause names it from
+        /// here on, so that run's `RunEnded` is its terminal fact. It leaves the
+        /// queue with its message, see `Queue`. `None` for a message a subagent
+        /// read, which was never in the queue.
         item: Option<QueueItemId>,
     },
     /// The transcript line of an observation the loop accepted, like a
@@ -164,14 +164,15 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         part: Option<String>,
     },
-    /// The whole queue, replacing the last one.
+    /// The whole queue, replacing the last one. An item stays in it until the
+    /// `MessageCommitted` of its id, the `RunEnded` of the run that names it or
+    /// its `ItemDropped`, and no `Queue` restates that.
     Queue {
         items: Vec<QueueItem>,
     },
     /// The item left the queue and will never run. Each queued item ends
     /// with exactly one terminal fact: this, or the `RunEnded` of the run
-    /// that names it. It removes the item from the queue, so no `Queue`
-    /// restates it.
+    /// that names it.
     ItemDropped {
         item: QueueItemId,
         reason: DropReason,

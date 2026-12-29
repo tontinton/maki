@@ -55,8 +55,8 @@ use maki_protocol::{
 use maki_providers::{AgentError, Role};
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
 use maki_server::testing::sessions::{
-    Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, restart, state_dir, trace, traced,
-    work_as_plugins_do, work_ignores_stops,
+    Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, queue_fault, restart, state_dir,
+    trace, traced, work_as_plugins_do, work_ignores_stops,
 };
 use maki_server::testing::{ScriptedStack, Watch};
 use maki_server::{HostParams, LocalHost};
@@ -811,6 +811,11 @@ impl Wire {
         let before = chat_words(&mut self.app);
         let listed = self.app.told().queue.iter().map(|it| it.id.clone());
         self.handed.extend(listed);
+        if let HostUpdate::Session(told) = &update
+            && let Some(why) = queue_fault(self.app.told(), &told.event)
+        {
+            self.fail(why.into());
+        }
         let flashed = self.app.flash_text().map(str::to_owned);
         let mut redraws = false;
         let mut said = Words::new();

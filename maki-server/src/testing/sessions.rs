@@ -29,6 +29,7 @@ use maki_agent::{
     SessionControl, SessionMailbox, SubagentInfo, TaskEnd, TaskHome, TextOutput, ToolDoneEvent,
     ToolOutput, TurnCompleteEvent,
 };
+use maki_protocol::{QueueItemId, RunCause, Sequenced, SessionEvent, SessionView};
 use maki_providers::{ContentBlock, Message, Role, TokenUsage};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
@@ -53,6 +54,13 @@ const RECEIPT: &str = "moved to the background";
 const STOPPED: &str = "stopped";
 const HELPER_MODEL: &str = "helper-model";
 const COST: f64 = 0.5;
+
+const LEFT_UNSAID: &str = "a prompt left the queue, and nothing said why";
+const RUNS_BEHIND: &str = "a prompt is queued ahead of the one that runs";
+const STARTED_UNQUEUED: &str = "a run started with a prompt that is not in the queue";
+const JOINED_UNQUEUED: &str = "a prompt joined a run without having been in the queue";
+const JOINED_TWICE: &str = "a prompt joined the run that has it already";
+const DROPPED_IN_A_RUN: &str = "a prompt dropped while its run goes on";
 
 pub type Checked = Result<(), String>;
 
@@ -650,6 +658,43 @@ pub fn state_dir() -> TempDir {
 
 pub fn ensure(holds: bool, why: impl FnOnce() -> String) -> Checked {
     if holds { Ok(()) } else { Err(why()) }
+}
+
+/// What `told` does to the queue of `view`, the fold so far, that no host may do. A
+/// prompt is queued until its message is told, the run that names it ends or it drops,
+/// and the agent never lets go of one it has.
+pub fn queue_fault(view: &SessionView, told: &Sequenced) -> Option<&'static str> {
+    if told.origin.is_some() {
+        return None;
+    }
+    let open = view.root.runs.last().filter(|run| run.ended.is_none());
+    let runs = |item: &QueueItemId| open.is_some_and(|open| open.cause.items().contains(item));
+    let is_queued = |item: &QueueItemId| view.queue.iter().any(|queued| queued.id == *item);
+    match &told.event {
+        SessionEvent::Queue { items } => {
+            let mut known = view.queue.iter();
+            let mut waiting = items.iter().skip_while(|queued| runs(&queued.id));
+            if known.any(|known| items.iter().all(|queued| queued.id != known.id)) {
+                Some(LEFT_UNSAID)
+            } else {
+                waiting
+                    .any(|queued| runs(&queued.id))
+                    .then_some(RUNS_BEHIND)
+            }
+        }
+        SessionEvent::RunStarted {
+            cause: RunCause::Prompt { items },
+            ..
+        } => (!items.iter().all(is_queued)).then_some(STARTED_UNQUEUED),
+        SessionEvent::Steered {
+            item: Some(item), ..
+        } => match runs(item) {
+            true => Some(JOINED_TWICE),
+            false => (!is_queued(item)).then_some(JOINED_UNQUEUED),
+        },
+        SessionEvent::ItemDropped { item, .. } => runs(item).then_some(DROPPED_IN_A_RUN),
+        _ => None,
+    }
 }
 
 pub fn settles(message: &Message) -> Option<&String> {

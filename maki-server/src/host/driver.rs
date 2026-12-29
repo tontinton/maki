@@ -230,7 +230,7 @@ struct Dispatch {
     unshown: usize,
 }
 
-/// What the root run, handed over or open, takes off the queue at a turn
+/// What the root run, handed over or open, takes of the queue at a turn
 /// boundary.
 enum Joining {
     /// Nothing: no run is open, it compacts, or a cut ends it.
@@ -938,11 +938,10 @@ impl Driver {
         self.shells.go_with(prompt, &held);
     }
 
-    /// What the run takes of `queue` it has not taken already.
+    /// What the run takes of `queue`, which also lists what the agent holds until its
+    /// message is told.
     fn steering_offer(&self, queue: &[QueueItem]) -> Vec<(QueueItemId, AgentInput)> {
-        let free = queue
-            .iter()
-            .filter(|queued| !self.steering.holds(&queued.id));
+        let free = queue.iter().filter(|queued| !self.holds(&queued.id));
         self.prompts_while(free, |queued, key| self.joining.takes(queued, key))
     }
 
@@ -1233,8 +1232,8 @@ impl Driver {
         );
     }
 
-    /// An item the run holds unlanded is left to the run's end, which drops
-    /// it unless the run landed it first.
+    /// An item the agent [holds](Self::holds) is left to the end of its run. That
+    /// drops one the run took and did not land.
     fn drop_queue(&mut self, reason: DropReason, by: Option<&SubscriptionId>) {
         self.steering.withdraw();
         let queued: Vec<QueueItemId> = self
@@ -1245,7 +1244,7 @@ impl Driver {
             .map(|item| item.id.clone())
             .collect();
         for item in queued {
-            if !self.steering.cancel(&item, reason.clone()) {
+            if !self.steering.cancel(&item, reason.clone()) && !self.holds(&item) {
                 self.drop_item(item, reason.clone(), by);
             }
         }
@@ -1278,7 +1277,8 @@ impl Driver {
     /// input before, so a run's cause names exactly the items it runs. The
     /// prompts behind it that would share its run go with it, so a burst
     /// that queued up behind a run costs one run and one request. An item
-    /// that cannot run any more leaves the queue, and the next one goes.
+    /// that cannot run any more leaves the queue, and the next one goes. The
+    /// others stay in it until the fold has their messages.
     fn dispatch(&mut self) {
         while self.is_idle() && !self.log.view.queue.is_empty() {
             let mut items = self.log.view.queue.clone();
@@ -1333,7 +1333,6 @@ impl Driver {
             let queue = &self.log.view.queue;
             let handed = queue.len() - items.len();
             self.recorder.hand_over(&queue[..handed]);
-            self.log.publish(None, None, SessionEvent::Queue { items });
             self.dispatched = Some(Dispatch {
                 input: sent,
                 cause,
@@ -1850,8 +1849,8 @@ impl Driver {
     /// The item is the command's key (decision 15). A key the session
     /// already queued, runs or committed a prompt under is a resend, even
     /// one the ack cache lost, like after a reopen, so it acts once. A steer
-    /// queues behind the steers before it and ahead of the rest, and the run
-    /// in flight takes it whatever its mode. It never cuts a run.
+    /// queues behind what the agent holds and the steers before it, ahead of the
+    /// rest, and the run in flight takes it whatever its mode. It never cuts a run.
     fn enqueue(
         &mut self,
         by: &SubscriptionId,
@@ -1884,7 +1883,8 @@ impl Driver {
         }
         let mut items = self.log.view.queue.clone();
         let at = if steer {
-            items.iter().take_while(|queued| queued.steer).count()
+            let is_ahead = |queued: &&QueueItem| queued.steer || self.holds(&queued.id);
+            items.iter().take_while(is_ahead).count()
         } else {
             items.len()
         };
@@ -1896,9 +1896,10 @@ impl Driver {
         Ok(CommandAck::Queued { item: id })
     }
 
-    /// Drops `item` if it is still queued. It never cuts a run: one the run
-    /// in flight took is refused, since the run reads it unless it is cut
-    /// first, and then it drops for `reason` instead of queueing again.
+    /// Drops `item` if the agent does not hold it yet. It never cuts a run: one
+    /// the run in flight has is refused, since the run reads it unless it is cut
+    /// first. One it took and did not land then drops for `reason` instead of
+    /// queueing again.
     fn unqueue(
         &mut self,
         item: QueueItemId,
@@ -1906,7 +1907,8 @@ impl Driver {
         by: &SubscriptionId,
     ) -> Result<(), ApiError> {
         self.steering.withdraw();
-        let unqueued = if self.steering.cancel(&item, reason.clone()) {
+        let is_taken = self.steering.cancel(&item, reason.clone()) || self.holds(&item);
+        let unqueued = if is_taken {
             Err(rejected(RejectCode::ItemNotQueued, ITEM_TAKEN))
         } else if self.log.view.queue.iter().any(|queued| queued.id == item) {
             self.drop_item(item, reason, Some(by));

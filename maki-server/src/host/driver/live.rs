@@ -147,8 +147,8 @@ mod tests {
         }
     }
 
-    /// Whoever holds the ack may go by the listing: the prompt is no longer in the
-    /// queue, and its run opens only once the agent takes it.
+    /// Whoever holds the ack may go by the listing: the prompt is queued, and its run
+    /// opens only once the agent takes it.
     #[tokio::test]
     async fn an_acked_prompt_is_never_listed_as_idle() {
         let (host, _state) = scripted_host(vec![Turn::Stall(STALLED)], HostSettings::default());

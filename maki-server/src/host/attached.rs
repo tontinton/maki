@@ -508,6 +508,7 @@ async fn authenticate_mcp(mcp: McpHandle) {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use std::{fs, iter, mem};
 
@@ -550,6 +551,9 @@ mod tests {
     const NO_GRANT: &str = "a folder the session moved to must still ask for a write";
     const ONE_STEP: &str = "prompts posted together must reach the host as one request";
     const TOOK_UNHEARD: &str = "a run took a prompt its host had not heard of";
+    const OTHER_MODEL: &str = "anthropic/claude-opus-4-6";
+    const DIED: &str = "the agent is gone";
+    const LOST_WITH_IT: &str = "a prompt nobody read stays queued as the agent dies";
     const ONLY_BORROWED: &str = "a frontend must still be able to shut its writer down";
     /// The paused clock moves on only once nothing else can.
     const A_WHILE: Duration = Duration::from_secs(1);
@@ -947,6 +951,113 @@ mod tests {
             }
         }
         assert_eq!(heard, [FIRST, SECOND, REPLY]);
+    }
+
+    /// The agent has the first one by then, so a steer waits behind it.
+    #[tokio::test]
+    async fn a_steer_queues_behind_the_prompt_that_runs() {
+        let rig = rig(Vec::new());
+        let input = PromptInput {
+            text: SECOND.into(),
+            images: Vec::new(),
+        };
+        let steer = LocalPost {
+            key: CommandKey(SECOND.into()),
+            command: Command::Steer { input },
+            local: None,
+        };
+        drop(rig.attached.session.post_all(vec![prompt(FIRST, 1), steer]));
+
+        let mut events = rig.attached.events.events;
+        let queue = loop {
+            if let SessionEvent::Queue { items } = events.next().await.unwrap().event
+                && items.len() > 1
+            {
+                break items;
+            }
+        };
+        let queue: Vec<String> = queue.into_iter().map(|item| item.id.0).collect();
+        assert_eq!(queue, [FIRST, SECOND]);
+    }
+
+    /// The second prompt comes with a new offer while the queue still lists the first.
+    #[tokio::test]
+    async fn a_run_is_not_offered_the_prompt_it_has() {
+        let mut rig = rig(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
+        rig.relay();
+        let prompts = vec![prompt(FIRST, 1), prompt(SECOND, 1)];
+        drop(rig.attached.session.post_all(prompts));
+        let mut view = SessionView::default();
+        run_ended(&mut rig.attached.events, &mut view).await;
+
+        let items = [FIRST, SECOND].map(|key| QueueItemId(key.into()));
+        assert_eq!(view.root.runs[0].cause.items(), items);
+        assert_eq!(view.root.transcript.len(), 4);
+    }
+
+    /// Takes the agent down as it connects for the last time. The host hands over what it
+    /// can meanwhile.
+    struct Dies {
+        model: ScriptedProvider,
+        connects_left: AtomicUsize,
+    }
+
+    impl Connector for Dies {
+        fn connect<'a>(
+            &'a self,
+            model: &'a mut Model,
+            timeouts: Timeouts,
+        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            Box::pin(async move {
+                sleep(A_WHILE).await;
+                let left = self.connects_left.fetch_sub(1, Ordering::Relaxed);
+                assert!(left > 0, "{DIED}");
+                self.model.connect(model, timeouts).await
+            })
+        }
+    }
+
+    /// The run of a prompt has no message yet, or never started. Nothing tells the recorder
+    /// that it ended.
+    #[test_case(0 ; "ahead_of_the_run")]
+    #[test_case(1 ; "as_the_run_starts")]
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_of_an_agent_that_panics_stays_queued(connects_left: usize) {
+        let rig = rig(Vec::new());
+        let Taken { session, claim, .. } = rig.attached.saved.take().unwrap();
+        let (request, ends) = request(claim, session, Vec::new(), &rig.permissions);
+        let request = AttachRequest {
+            connector: Some(Arc::new(Dies {
+                model: ScriptedProvider::new(Vec::new()),
+                connects_left: connects_left.into(),
+            })),
+            ..request
+        };
+        let Attached {
+            session,
+            saved,
+            feed,
+            mut events,
+            ..
+        } = rig.host.attach(request);
+        tokio::spawn(pass_on(ends.spoken, feed, None));
+        // A run connects the model it finds changed.
+        let change = ConfigChange::Model {
+            model: OTHER_MODEL.into(),
+        };
+        let switched = session.post(CommandKey(SECOND.into()), Command::Config { change }, None);
+        switched.await.unwrap();
+        drop(session.post_all(vec![prompt(FIRST, 1)]));
+
+        let mut started = 0;
+        while let Some(told) = events.events.next().await {
+            started += usize::from(matches!(told.event, SessionEvent::RunStarted { .. }));
+        }
+
+        assert_eq!(started, 1);
+        let queued = saved.take().unwrap().session.meta.queued_messages.clone();
+        assert_eq!(queued, [FIRST], "{LOST_WITH_IT}");
+        drop(ends.teardown);
     }
 
     /// Two writers would not know of each other's saves, and one would bring back

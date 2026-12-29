@@ -531,6 +531,9 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Forgets, &[Type, Wait, RunAll, PhonePrompt, PhoneRemove(0), Cancel, HearAll, Say, Run(8), PhoneRewind(0), Run(7), Rewind(0)] ; "a_cut_behind_a_settled_rewind_shows")]
 #[test_case(Feed::Kept, &[PhonePrompt, Reload, Behind, Type, Run(3), RunAll, Finish, Run(7)] ; "a_prompt_a_run_took_before_the_host_heard_of_the_run")]
 #[test_case(Feed::Kept, &[PhonePrompt, Run(7), Run(8), Finish, PhonePrompt, HearAll, Ponders, Run(4), Cancel, Run(10)] ; "esc_as_a_plugin_thinks_over_another_clients_prompt")]
+#[test_case(Feed::Kept, &[Type, PhoneRemove(0), HearAll, Wait] ; "a_prompt_the_agent_has_is_not_removed")]
+#[test_case(Feed::Kept, &[PhonePrompt, PhoneCancelAll, HearAll, Wait] ; "a_prompt_the_agent_has_is_cut")]
+#[test_case(Feed::Kept, &[Type, PhoneSteer, HearAll, Wait] ; "a_steer_behind_a_prompt_the_agent_has")]
 fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
 }

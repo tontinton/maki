@@ -2101,6 +2101,30 @@ mod tests {
         assert_eq!(told.bubbles(), 2, "{DRAWN_ONCE}");
     }
 
+    /// What another client asked shows with the run, though its message is yet to come.
+    #[test_case(false, 2 ; "as_the_run_starts")]
+    #[test_case(true, 1 ; "in_a_catch_up_from_the_fold")]
+    fn another_clients_prompt_shows_ahead_of_its_message(missed: bool, bubbles: usize) {
+        let mut told = Hosted::new();
+        for item in told.sent.clone() {
+            let reason = DropReason::Cancelled;
+            told.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
+        }
+        assert_eq!(told.bubbles(), 1);
+        let item = QueueItemId(ELSEWHERE.into());
+        let events = vec![queue_of(slice::from_ref(&item)), started(RUN, &item)];
+
+        if missed {
+            told.rebuild(events);
+        } else {
+            for event in events {
+                told.hear(RESUMED_AT, event);
+            }
+        }
+
+        assert_eq!(told.bubbles(), bubbles, "{DRAWN_ONCE}");
+    }
+
     /// Esc let go of both prompts, but the host has yet to hear of it as it
     /// takes the second one off its queue. Once the tab missed what became of
     /// that one, nothing tells.

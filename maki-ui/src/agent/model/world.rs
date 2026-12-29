@@ -22,13 +22,13 @@ use maki_protocol::{
     CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
     PermissionRule as ToldRule, PlanFile, PromptInput, QueueItemId, ResumePoint, RuleEffect,
     RuleLayer, RunCause, RunId, RunRecord, Seq, Sequenced, SessionEvent, SessionId, SessionView,
-    SteerKind as Joined, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::persist::rules_to_stored;
 use maki_server::testing::sessions::{
-    Checked, WORK, Work, end_work, hosts_fall_behind, hosts_go_on, next_name, pick, restart, trace,
-    work_as_plugins_do, work_ignores_stops,
+    Checked, WORK, Work, end_work, hosts_fall_behind, hosts_go_on, next_name, pick, queue_fault,
+    restart, trace, work_as_plugins_do, work_ignores_stops,
 };
 use maki_server::{AttachingHost, LocalHost};
 use maki_storage::id::MakiId;
@@ -78,7 +78,6 @@ const PHONE_CUT_OFF: &str = "the host takes no second client";
 const NOT_JUST_TYPED: &str = "the phone sends the prompt it just typed";
 const DRAINED_WITH_PROMPTS: &str = "the tab heard the queue drained with prompts in it";
 const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
-const JOINED_UNQUEUED: &str = "a prompt joined a run without having been in the queue";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
 const GOADED_LATE: &str = "a plugin asks for a run, and the tab is behind the turn end it heard";
 const NOT_STARTED: &str = "nothing is at work, and the prompt of a plugin starts no run";
@@ -1054,6 +1053,11 @@ impl World {
         let before = chat_words(&mut self.tab.app);
         let listed = self.tab.app.told().queue.iter();
         let listed: Vec<QueueItemId> = listed.map(|it| it.id.clone()).collect();
+        if let HostUpdate::Session(told) = &update
+            && let Some(why) = queue_fault(self.tab.app.told(), &told.event)
+        {
+            self.fail(why.into());
+        }
         let redraws = matches!(
             update,
             HostUpdate::Resync(_) | HostUpdate::CutElsewhere | HostUpdate::Rewound { .. }
@@ -1072,11 +1076,6 @@ impl World {
             HostUpdate::Session(told) if told.event.origin.is_none() => match &told.event.event {
                 SessionEvent::RunEnded { .. } => self.undrained = true,
                 SessionEvent::ItemDropped { item, .. } => dropped = Some(item.clone()),
-                SessionEvent::Steered {
-                    kind: Joined::Interrupted,
-                    item: Some(item),
-                    ..
-                } if !listed.contains(item) => self.fail(JOINED_UNQUEUED.into()),
                 _ => {}
             },
             HostUpdate::Resync(resync) if !resync.attached => {

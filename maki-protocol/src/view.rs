@@ -40,6 +40,8 @@ pub struct SessionView {
     /// names the subagent that asked in `PendingAsk::origin`.
     pub asks: Vec<PendingAsk>,
     pub context: Option<ContextFill>,
+    /// What clients sent that has no message in the transcript yet. A prompt that runs
+    /// stays in here until it is told, so the open run may name some of these.
     pub queue: Vec<QueueItem>,
     pub background: Vec<BackgroundTask>,
     /// A result waits and will start a run by itself, see
@@ -396,10 +398,20 @@ impl SessionView {
             SessionEvent::ItemDropped { item, .. } => {
                 self.queue.retain(|queued| queued.id != *item)
             }
+            SessionEvent::MessageCommitted(told) => {
+                self.queue.retain(|queued| queued.id.0 != told.id.0)
+            }
+            // A compaction has no message, nor has a prompt that a plugin dropped.
+            SessionEvent::RunEnded { run, .. } => {
+                let mut newest_first = self.root.runs.iter().rev();
+                if let Some(record) = newest_first.find(|record| record.run == *run) {
+                    let ran = record.cause.items();
+                    self.queue.retain(|queued| !ran.contains(&queued.id));
+                }
+            }
             SessionEvent::Steered {
                 item: Some(item), ..
             } => {
-                self.queue.retain(|queued| queued.id != *item);
                 if let Some(RunRecord {
                     cause, ended: None, ..
                 }) = self.root.runs.last_mut()
@@ -1484,6 +1496,51 @@ mod tests {
         assert_eq!(view.queue, [queued(OTHER_ITEM)]);
     }
 
+    fn started(cause: RunCause) -> SessionEvent {
+        SessionEvent::RunStarted {
+            run: RunId(RUN.into()),
+            cause,
+        }
+    }
+
+    fn steered(item: &str) -> SessionEvent {
+        SessionEvent::Steered {
+            kind: SteerKind::Interrupted,
+            text: STEERED_TEXT.into(),
+            item: Some(QueueItemId(item.into())),
+        }
+    }
+
+    fn told(item: &str) -> SessionEvent {
+        SessionEvent::MessageCommitted(committed(item, Message::user(STEERED_TEXT.into())))
+    }
+
+    fn compacting() -> RunCause {
+        RunCause::Compact {
+            item: QueueItemId(ITEM.into()),
+        }
+    }
+
+    #[test_case(vec![started(prompt_of(&[ITEM]))], told(ITEM) ; "a_prompt")]
+    #[test_case(vec![started(RunCause::Wake), steered(ITEM)], told(ITEM) ; "a_steer")]
+    #[test_case(vec![started(prompt_of(&[ITEM]))], run_ended() ; "a_prompt_that_was_never_told")]
+    #[test_case(vec![started(compacting())], run_ended() ; "a_compaction")]
+    fn an_item_is_queued_until_its_message_is_told(runs: Vec<SessionEvent>, end: SessionEvent) {
+        let items = vec![queued(ITEM), queued(OTHER_ITEM)];
+        let mut view = SessionView::default();
+        let queue = SessionEvent::Queue {
+            items: items.clone(),
+        };
+        for event in once(queue).chain(runs) {
+            view.apply(&at(None, event));
+            assert_eq!(view.queue, items);
+        }
+
+        view.apply(&at(None, end));
+
+        assert_eq!(view.queue, [queued(OTHER_ITEM)]);
+    }
+
     fn prompt_of(items: &[&str]) -> RunCause {
         RunCause::Prompt {
             items: items
@@ -1495,10 +1552,7 @@ mod tests {
 
     #[test_case(prompt_of(&[OTHER_ITEM]), prompt_of(&[OTHER_ITEM, ITEM]) ; "of_a_prompt")]
     #[test_case(RunCause::Wake, prompt_of(&[ITEM]) ; "woken_by_a_result")]
-    fn a_steered_item_leaves_the_queue_and_joins_the_run_in_flight(
-        cause: RunCause,
-        joined: RunCause,
-    ) {
+    fn a_steered_item_joins_the_run_in_flight(cause: RunCause, joined: RunCause) {
         let view = fold(&[
             at(
                 None,
@@ -1506,23 +1560,10 @@ mod tests {
                     items: vec![queued(ITEM)],
                 },
             ),
-            at(
-                None,
-                SessionEvent::RunStarted {
-                    run: RunId(RUN.into()),
-                    cause,
-                },
-            ),
-            at(
-                None,
-                SessionEvent::Steered {
-                    kind: SteerKind::Interrupted,
-                    text: STEERED_TEXT.into(),
-                    item: Some(QueueItemId(ITEM.into())),
-                },
-            ),
+            at(None, started(cause)),
+            at(None, steered(ITEM)),
         ]);
-        assert!(view.queue.is_empty());
+        assert_eq!(view.queue, [queued(ITEM)]);
         assert_eq!(view.root.runs[0].cause, joined);
     }
 

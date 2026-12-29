@@ -1047,18 +1047,21 @@ impl QueueFeed {
             .is_some_and(|mut settings| settings.settled(key))
     }
 
-    /// The host's queue now, in its order. An item it listed before and no
-    /// longer lists went to a run. One it never listed is still on its way,
+    /// The host's queue now, in its order. What the open run has is in there too,
+    /// until its message is told, and waits no more. An item the host listed before
+    /// and no longer lists went to a run. One it never listed is still on its way,
     /// and keeps its place behind.
     pub(super) fn queued(&self, queued: &[QueueItemId]) {
         let mut entries = self.shared.entries();
+        let open = entries.open.as_ref();
+        let waits = |item: &&QueueItemId| open.is_none_or(|open| !open.items.contains(item));
+        let queued: Vec<QueueItemId> = queued.iter().filter(waits).cloned().collect();
         let (kept, handed): (Vec<Entry>, Vec<Entry>) = mem::take(&mut entries.items)
             .into_iter()
             .partition(|entry| !entry.confirmed || queued.contains(&entry.item));
         entries.items = kept;
         entries.handed.extend(handed);
-        entries.listed = queued.to_vec();
-        for item in queued {
+        for item in &queued {
             let is_known = entries.runs.contains_key(item)
                 || entries.others.iter().any(|other| other.item == *item);
             if !is_known {
@@ -1080,6 +1083,7 @@ impl QueueFeed {
                 .position(|item| *item == entry.item)
                 .unwrap_or(queued.len())
         });
+        entries.listed = queued;
     }
 
     /// One the session dropped as it ended never ran, so it stays queued for
@@ -1700,6 +1704,22 @@ mod tests {
             target: CancelTarget::Item { item },
         });
         assert_eq!(commands, Vec::from_iter(stopped));
+    }
+
+    /// The host queues a prompt until its message is told. So a queue told early in a run
+    /// lists what the run has too, and that waits no more.
+    #[test]
+    fn a_queue_told_in_a_run_lets_it_drain() {
+        let (_tab, feed) = detached();
+        let [running, next] = [FIRST, SECOND].map(|item| QueueItemId(item.into()));
+        let run = run();
+        let items = vec![running.clone()];
+        feed.queued(&items);
+        feed.run_started(run.clone(), RunCause::Prompt { items });
+        feed.queued(&[running, next.clone()]);
+        feed.dropped(&next, &DropReason::Removed);
+
+        assert_eq!(feed.run_ended(&run), Some(Drain { run_id: None }));
     }
 
     /// A message the host refuses as the session stops, or hands to a run

@@ -31,6 +31,8 @@
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
 //!   a rewind cut, and one to nothing cuts them all, also those of a summary.
 //! - A tab's prompt is in the transcript or in the queue, once.
+//! - No prompt leaves the queue but by its message, the end of its run or a drop, see
+//!   [`queue_fault`].
 //! - Who opens it is told each call of the transcript with the output the file has,
 //!   and each subagent with its chat, all of them over.
 //!
@@ -104,8 +106,8 @@ use super::{
 use crate::persist::{GAP, Keep, Recorder, Taken};
 use crate::testing::sessions::{
     self, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call, check_receipts,
-    copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick, settles, state_dir,
-    state_of, stop_work, tear, trace, traced,
+    copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick, queue_fault, settles,
+    state_dir, state_of, stop_work, tear, trace, traced,
 };
 use crate::testing::{ScriptedProvider, ScriptedStack};
 
@@ -737,6 +739,8 @@ impl World {
 
     fn hear(&mut self, told: &Sequenced) {
         trace(format!("  {:?}", told.event));
+        let fault = queue_fault(&self.view, told).map(str::to_owned);
+        self.wrong = self.wrong.take().or(fault);
         let root = told.origin.is_none();
         self.note_task(told);
         if root {
@@ -2008,6 +2012,9 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
 #[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
 #[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), Reload, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
+#[test_case(Keep::Tab, &[Prompt, Remove(0), Answer(Reply::Text)] ; "a_remove_of_a_prompt_the_agent_has")]
+#[test_case(Keep::Tab, &[Prompt, Cancel] ; "a_cancel_of_a_prompt_the_agent_has")]
+#[test_case(Keep::Tab, &[Prompt, Steer, Answer(Reply::Text), Answer(Reply::Text)] ; "a_steer_behind_a_prompt_the_agent_has")]
 #[test_case(Keep::Headless, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
 #[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Reload] ; "plan_mode_after_a_restart_and_a_reload")]
 #[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]

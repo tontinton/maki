@@ -283,11 +283,11 @@ Mutable host state kept beside the log drifts from what clients see.
 - Host-side queue, pending asks, background list, config and title derive from the same
   fold. Whether a queued item is a steer changes where it queues and what joins a run,
   so it is fold state too (`QueueItem::steer`).
-- The one exception is a hand-over between two facts: the items the run took off the
-  queue and has not landed yet, and which of those a request named. The host keeps
-  them beside the fold. A client sees only the `Steered` or `ItemDropped` they end in
-  (decision 16). Until then the fold lists the item, though the host refuses to remove
-  or move it.
+- The one exception is a hand-over between two facts: the items the host handed the agent
+  whose run has not started yet, those a run took and has not landed yet, and which of
+  the latter a request named. The host keeps them beside the fold. A client sees only the
+  `RunStarted`, `Steered` or `ItemDropped` they end in (decision 16). Until then the fold
+  lists the item as if it waited, though the host refuses to remove it.
 - Tests are trajectories: fixture events in, view out.
 - Scope is the session/host boundary. Agent loop internals stay as they are.
   Composing them over the log is listed under "Later" in the plan.
@@ -464,28 +464,33 @@ later run, which the agent's input-id watermark does today.
   read the source. Only an explicit steer crosses these lines.
 - Every queued item ends with exactly one terminal fact: the `RunEnded` of the run that
   names it, or `ItemDropped { item, reason }` when it leaves the queue without running
-  (`DropReason`: cancelled, removed, session ended, failed). The fold removes a dropped
-  item, so no `Queue` restates it. Frontends resolve their prompts on these facts and
-  never diff `Queue` snapshots.
+  (`DropReason`: cancelled, removed, session ended, failed). Frontends resolve their
+  prompts on these facts and never diff `Queue` snapshots.
+- A prompt is in the queue until its message is in the transcript, the run that names it
+  ends, or it drops. The fold takes it out by itself, so only a command that queues
+  something publishes a `Queue`. A message can be long in coming, as while its run waits
+  for an MCP server or a plugin judges the text, and a client that attaches meanwhile
+  still sees what was asked. What waits is the queue without what the open run names. A
+  compaction has no message, nor has a prompt a plugin dropped, so the end of their run
+  takes them out.
 - The queue is the host's alone, and the run in flight steers on it: the host offers the
   prompts at its front that would share the run, and the steers, to a buffer the agent
   polls at each turn boundary. One it takes is announced as
-  `Steered { kind: Interrupted, item }` once it lands, which the fold removes from the
-  queue and adds to the open run's `RunCause::Prompt::items`, so that run's `RunEnded`
-  ends it. A run a result woke has no items, so its first one makes the cause a `Prompt`
-  of that item. A client that attaches later then no longer sees that a result started
-  the run, but one that waits for the prompt hears its end. Until an item lands the fold
-  still lists it. One the agent took but never landed (its run was cut first) stays queued.
+  `Steered { kind: Interrupted, item }` once it lands, which the fold adds to the open
+  run's `RunCause::Prompt::items`, so that run's `RunEnded` ends it. A run a result woke
+  has no items, so its first one makes the cause a `Prompt` of that item. A client that attaches later then no longer sees that a result started
+  the run, but one that waits for the prompt hears its end. One the agent took but never
+  landed (its run was cut first) stays queued.
 - Nobody but the host lets a prompt into a run, not even a frontend in its own process. The
   order of its commands is then all that counts, so a prompt behind a rewind or a cancel
   cannot join the run they cut. A prompt sent in the last moment before a turn boundary, which
   the host has yet to read, joins at the next boundary. If that was the last one, the prompt
   gets a run of its own.
 - Only a `CancelTarget::Item` of a taken item cuts the run, as it cuts the run of any
-  item that run holds. `QueueRemove` never cuts a run. From the take on it is
-  refused with `ItemNotQueued`, since the run reads the item unless something else cuts
+  item that run holds. `QueueRemove` never cuts a run. From the hand-over or the take on
+  it is refused with `ItemNotQueued`, since the run reads the item unless something else cuts
   it first. The ack is due before the host knows which, so it says what is true then:
-  the run has the item. A refused remove still names it, so if the run is cut before
+  the run has the item. It still names one the run took, so if the run is cut before
   landing it, it drops `Removed` instead of queueing again. Named by a remove and a
   cancel, it drops once, for the first. What was taken and named stays host-only
   (decision 11).
@@ -497,8 +502,9 @@ later run, which the agent's input-id watermark does today.
   out together as one run, as the TUI batched them.
 - Every prompt commits its user message under its item, the one that drives a run and
   each that rides with it or joins it, so a client finds its prompt by the key it sent.
-- `Command::Steer` queues its item behind earlier steers and ahead of the rest, marked
-  `QueueItem::steer` so every client and the host's offer read it from the fold. The
+- `Command::Steer` queues its item behind earlier steers and what the agent has already,
+  ahead of the rest, marked `QueueItem::steer` so every client and the host's offer read
+  it from the fold. The
   run in flight is offered it even under another mode, workflow or sender, a run that
   resolves an MCP prompt too, since the user asked for that run to read it now. It joins
   at the next turn boundary like any steered prompt. With no run in flight it runs next.

@@ -121,6 +121,8 @@ const NOT_BATCHED: &str = "prompts that queued up behind a run go out as one run
 const NOT_JOINED: &str = "a steer joins the run in flight whatever its mode";
 const NOT_MARKED: &str = "the fold tells a steer from a prompt";
 const CUT_BY_REMOVE: &str = "a remove never cuts the run that took its item";
+const NOT_CUT: &str = "a cancel right behind a prompt cuts its run and drops nothing";
+const PROMPT_HIDDEN: &str = "a client that attaches as a run starts sees what it was asked";
 const SPEND_HIDDEN: &str = "a resumed session shows what it spent before from the first event";
 const PROMPT_UNNAMED: &str = "a prompt's message has its queue item's id";
 const IDS_CHANGED: &str = "a reopen announces the ids the session had";
@@ -210,6 +212,9 @@ pub enum Case {
     QueuedPromptsShareOneRun,
     SteerJoinsTheRun,
     RemoveNeverCutsTheRun,
+    RemoveNeverDropsAPromptThatRuns,
+    CancelStopsAPromptOnItsWayToARun,
+    LateClientSeesThePromptOfARun,
     LiveOutputStreamsWhileQuiet,
     RetryAndCancelKeepTheTranscript,
     DeclinedReplyIsTakenBack,
@@ -286,6 +291,9 @@ macro_rules! every_case {
         #[test_case::test_case(Case::QueuedPromptsShareOneRun ; "queued_prompts_share_one_run")]
         #[test_case::test_case(Case::SteerJoinsTheRun ; "steer_joins_the_run")]
         #[test_case::test_case(Case::RemoveNeverCutsTheRun ; "remove_never_cuts_the_run")]
+        #[test_case::test_case(Case::RemoveNeverDropsAPromptThatRuns ; "a_remove_never_drops_a_prompt_that_runs")]
+        #[test_case::test_case(Case::CancelStopsAPromptOnItsWayToARun ; "a_cancel_stops_a_prompt_on_its_way_to_a_run")]
+        #[test_case::test_case(Case::LateClientSeesThePromptOfARun ; "a_client_that_attaches_as_a_run_starts_sees_its_prompt")]
         #[test_case::test_case(Case::LiveOutputStreamsWhileQuiet ; "live_output_streams_while_quiet")]
         #[test_case::test_case(Case::RetryAndCancelKeepTheTranscript ; "retry_and_cancel_keep_the_transcript")]
         #[test_case::test_case(Case::DeclinedReplyIsTakenBack ; "declined_reply_is_taken_back")]
@@ -320,8 +328,15 @@ impl Case {
     /// What the model answers, request by request.
     pub fn script(self) -> Vec<Turn> {
         match self {
-            Self::PromptRunEndsWithTotals | Self::KeyActsOnce => vec![Turn::Text(REPLY)],
-            Self::CancelQueuedItemThenRun => vec![Turn::Stall(THINKING)],
+            Self::PromptRunEndsWithTotals
+            | Self::KeyActsOnce
+            | Self::RemoveNeverDropsAPromptThatRuns => vec![Turn::Text(REPLY)],
+            Self::CancelQueuedItemThenRun | Self::LateClientSeesThePromptOfARun => {
+                vec![Turn::Stall(THINKING)]
+            }
+            Self::CancelStopsAPromptOnItsWayToARun => {
+                vec![Turn::Stall(THINKING), Turn::Stall(THINKING)]
+            }
             Self::PermissionIsForwarded => guarded_then_reply(GUARDED_CALL).into(),
             Self::SubagentAskCarriesOrigin => delegate_then_reply(true).into(),
             Self::NestedAskWithoutChannelIsDenied => delegate_then_reply(false).into(),
@@ -513,6 +528,15 @@ impl Case {
             Self::QueuedPromptsShareOneRun => queued_prompts_share_one_run(api, cwd).await,
             Self::SteerJoinsTheRun => steer_joins_the_run(api, cwd).await,
             Self::RemoveNeverCutsTheRun => remove_never_cuts_the_run(api, cwd).await,
+            Self::RemoveNeverDropsAPromptThatRuns => {
+                remove_never_drops_a_prompt_that_runs(api, cwd).await;
+            }
+            Self::CancelStopsAPromptOnItsWayToARun => {
+                cancel_stops_a_prompt_on_its_way_to_a_run(api, cwd).await;
+            }
+            Self::LateClientSeesThePromptOfARun => {
+                late_client_sees_the_prompt_of_a_run(api, cwd).await;
+            }
             Self::LiveOutputStreamsWhileQuiet => live_output_streams_while_quiet(api, cwd).await,
             Self::RetryAndCancelKeepTheTranscript => {
                 retry_and_cancel_keep_the_transcript(api, cwd).await;
@@ -2964,8 +2988,8 @@ fn prompted(keys: &[&str]) -> RunCause {
 }
 
 /// A prompt queued while the model works joins the run at its next turn
-/// boundary: it leaves the queue as `Steered`, the model reads it, and the
-/// run's end is its end too.
+/// boundary: `Steered` says so, the model reads it, and the run's end is its
+/// end too.
 async fn queued_prompt_steers_the_run(api: &dyn SessionApi, cwd: &Path) {
     let session = open(api, cwd).await;
     let mut watch = Watch::attach(api, &session, interactive()).await;
@@ -3152,6 +3176,101 @@ async fn remove_never_cuts_the_run(api: &dyn SessionApi, cwd: &Path) {
         ]),
         "{NOT_ONE_END}"
     );
+}
+
+/// The remove comes while the agent has the prompt and its message is still to come, so the
+/// fold lists it. It is refused, and the prompt runs.
+async fn remove_never_drops_a_prompt_that_runs(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let mut watch = Watch::attach(api, &session, interactive()).await;
+    let remove = Command::QueueRemove {
+        item: QueueItemId(FIRST.into()),
+    };
+    let (sent, removed) = join(
+        api.send(&watch.id, key(FIRST), prompt_text(FOLLOW_UP)),
+        api.send(&watch.id, key(SECOND), remove),
+    )
+    .await;
+    assert_eq!(sent, Ok(queued(FIRST)));
+    assert!(
+        rejected_with(&removed, &RejectCode::ItemNotQueued),
+        "{removed:?}"
+    );
+
+    let (outcome, _) = watch.run_ended().await;
+    assert!(ended_on_its_own(&outcome), "{CUT_BY_REMOVE}: {outcome:?}");
+    assert!(read_under_its_key(&watch.view, FIRST), "{NOT_READ}");
+    assert_ended_with_its_run(api, session, watch).await;
+}
+
+/// Esc right after Enter, of the prompt or of all there is.
+async fn cancel_stops_a_prompt_on_its_way_to_a_run(api: &dyn SessionApi, cwd: &Path) {
+    let item = QueueItemId(FIRST.into());
+    for target in [CancelTarget::Item { item }, CancelTarget::All] {
+        let session = open(api, cwd).await;
+        let mut watch = Watch::attach(api, &session, interactive()).await;
+        let (sent, cancelled) = join(
+            api.send(&watch.id, key(FIRST), prompt()),
+            api.send(&watch.id, key(SECOND), cancel(target)),
+        )
+        .await;
+        assert_eq!(sent, Ok(queued(FIRST)));
+        assert_eq!(cancelled, Ok(CommandAck::Accepted));
+
+        let end = watch
+            .find(|event| match &event.event {
+                SessionEvent::ItemDropped { .. } => Some(None),
+                SessionEvent::RunEnded { outcome, .. } => Some(Some(outcome.clone())),
+                _ => None,
+            })
+            .await;
+        let is_cut = matches!(
+            end,
+            Some(RunOutcome::Done {
+                reason: DoneReason::Cancelled,
+                ..
+            })
+        );
+        assert!(is_cut, "{NOT_CUT}: {end:?}");
+        assert_ended_with_its_run(api, session, watch).await;
+    }
+}
+
+/// The first prompt left the queue with its run, which is its one end.
+async fn assert_ended_with_its_run(api: &dyn SessionApi, session: SessionId, mut watch: Watch) {
+    assert!(watch.view.queue.is_empty(), "{NOT_ONE_END}");
+    api.close(session).await.expect(CLOSE_FAILED);
+    assert_eq!(
+        terminal_facts(watch.rest().await),
+        HashMap::from([(QueueItemId(FIRST.into()), vec![None])]),
+        "{NOT_ONE_END}"
+    );
+}
+
+/// The message of a prompt can be long in coming, as while its run waits for an MCP server.
+/// Until then the queue has what it says.
+async fn late_client_sees_the_prompt_of_a_run(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let watch = Watch::attach(api, &session, interactive()).await;
+    let (sent, mut late) = join(
+        api.send(&watch.id, key(FIRST), prompt_text(FOLLOW_UP)),
+        Watch::attach(api, &session, interactive()),
+    )
+    .await;
+    assert_eq!(sent, Ok(queued(FIRST)));
+    if late.view.root.runs.is_empty() {
+        next_cause(&mut late).await;
+    }
+    let is_queued = late.view.queue.iter().any(|queued| queued.id.0 == FIRST);
+    let is_told = read_under_its_key(&late.view, FIRST);
+    assert!(is_queued || is_told, "{PROMPT_HIDDEN}");
+
+    api.send(&watch.id, key(SECOND), cancel(CancelTarget::All))
+        .await
+        .expect(SEND_FAILED);
+    late.run_ended().await;
+    assert!(late.view.queue.is_empty(), "{NOT_ONE_END}");
+    api.close(session).await.expect(CLOSE_FAILED);
 }
 
 /// Waits for the held call of the run in flight to start.
