@@ -37,16 +37,18 @@ use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
-use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
+use maki_agent::permissions::{
+    DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionCheck, PermissionManager,
+};
 use maki_agent::session::NOTHING_TO_STORE;
-use maki_agent::tools::ToolRegistry;
+use maki_agent::tools::{PermissionScopes, ToolRegistry};
 use maki_agent::{
-    AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, Cutter, DoneReason, EndReason,
-    HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
-    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
-    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
-    result_notice,
+    AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, CancelToken, Cutter, DoneReason,
+    EndReason, EventSender, HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors,
+    McpPromptArg, McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader,
+    RunOrigin, RunTotals, SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle,
+    SteerKind, SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    Transcript, TurnCompleteEvent, result_notice,
 };
 use maki_config::SessionDefaults;
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
@@ -70,7 +72,7 @@ use maki_providers::{
     ContentBlock, Effort, Message, Model, RequestOptions, Role, THINKING_USAGE, TaskAnswer,
     TaskSettled, ThinkingSupport, TokenUsage,
 };
-use maki_storage::id::MakiId;
+use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking, StoredTokenUsage,
@@ -92,6 +94,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::runtime::EnterGuard;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::{channel, unbounded_channel};
@@ -8487,6 +8490,68 @@ fn removing_a_saved_mcp_rule_drops_its_wildcard_session_copy() {
         saved_tool_rule("deepwiki.search", Some("*"), Effect::Deny),
         "search",
     );
+}
+
+/// Answers a prompt of this session, which saves the rule in the global file.
+fn allow_always(app: &App, tool: &ToolKey, scope: &str) {
+    const ASK_ID: &str = "ask";
+    let (answer_tx, answers) = unbounded_channel();
+    let answer = TaggedAnswer::new(ASK_ID, PermissionAnswer::AllowAlwaysGlobal);
+    answer_tx.send(answer.encode()).unwrap();
+    runtime()
+        .block_on(app.permissions.enforce(
+            tool,
+            &PermissionScopes::single(scope.to_owned()),
+            Some(&SessionRef::from(app.state.session.id)),
+            &EventSender::new(unbounded_channel().0, 0),
+            Some(&AsyncMutex::new(answers)),
+            ASK_ID,
+            &CancelToken::none(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+}
+
+/// The session goes by the rule until the next reload, so whoever takes it out of the
+/// file by hand must still find it. The picker may be open since before that.
+#[test_case("bash", "git status", RuleLayer::Session ; "of_a_command")]
+#[test_case("deepwiki.search", "{}", RuleLayer::Session ; "of_an_mcp_tool")]
+#[test_case("bash", "git status", RuleLayer::Global ; "in_a_picker_from_before")]
+fn a_saved_allow_that_left_its_file_can_be_removed(tool: &str, scope: &str, layer: RuleLayer) {
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    let _home = maki_providers::test_support::isolated_home();
+    let mut app = test_app();
+    let tool = ToolKey::parse(tool).unwrap();
+    let is_allowed = |app: &App| {
+        let session = SessionRef::from(app.state.session.id);
+        let permissions = &app.permissions;
+        let check = permissions.check_in_session(&tool, scope, None, Some(&session));
+        matches!(check, PermissionCheck::Allowed)
+    };
+
+    allow_always(&app, &tool, scope);
+    let (entries, _) = app.permission_entries();
+    let layers: Vec<_> = entries.iter().map(|entry| entry.layer).collect();
+    assert_eq!(layers, [RuleLayer::Global]);
+
+    let config = maki_storage::paths::config_dir().unwrap();
+    fs::write(config.join(PERMISSIONS_TOML), "").unwrap();
+    let (entries, _) = app.permission_entries();
+    let [entry] = entries.as_slice() else {
+        panic!("one rule still counts, {} are listed", entries.len());
+    };
+    assert_eq!(entry.layer, RuleLayer::Session);
+    assert!(is_allowed(&app));
+
+    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
+        entry.rule.clone(),
+        layer,
+    )));
+
+    assert!(!is_allowed(&app));
+    assert!(app.permission_entries().0.is_empty());
 }
 
 /// A background task must not be named twice in the confirm line, once as a

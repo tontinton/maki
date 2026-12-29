@@ -12,7 +12,8 @@ use maki_agent::command::{self, CustomCommand};
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
-    Config, ProjectConfig, install_model_settings, load_env_files, load_permissions,
+    Config, PermissionsConfig, ProjectConfig, install_model_settings, load_env_files,
+    load_permissions,
 };
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
@@ -81,11 +82,11 @@ fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
     command::discover_commands(cwd)
 }
 
+/// Without its permissions, see [`with_permissions`].
 fn load_config(
     plugin_host: &PluginHost,
     cli: &Cli,
     init_files: InitFiles,
-    project_config: &ProjectConfig,
     names: &super::KnownNames<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Config> {
@@ -97,11 +98,6 @@ fn load_config(
         .unwrap_or_default()
         .into_config(&names(plugin_host)?)
         .context("invalid config")?;
-    config.permissions = load_permissions(project_config);
-
-    if cli.yolo || config.always_yolo {
-        config.permissions.yolo = true;
-    }
     cli.apply_tool_flags(&mut config.agent)?;
     // A turn cap would cut an interactive session short, so
     // `Cli::check_run_path_flags` already refused it outside `-p` and SDK mode.
@@ -115,20 +111,44 @@ fn load_config(
     Ok(config)
 }
 
+/// Also says whether it fell back.
 fn config_or_fallback(
     loaded: Result<Config>,
     fallback: Option<Config>,
     warnings: &mut Vec<String>,
-) -> Result<Config> {
+) -> Result<(Config, bool)> {
     match (loaded, fallback) {
-        (Ok(config), _) => Ok(config),
+        (Ok(config), _) => Ok((config, false)),
         (Err(e), Some(last_good)) => {
             warnings.push(format!("{CONFIG_FALLBACK_WARNING}: {e:#}"));
-            Ok(last_good)
+            Ok((last_good, true))
         }
         (Err(e), None) => Err(e),
     }
 }
+
+/// The rules are read again for the last good config too. One the user removed since
+/// would count again there, and a deny added since would not. `last_good` is what
+/// counted until a `/reload`, and `None` at the start.
+///
+/// Whoever hears that the last good config goes on relies on its denies, so there a
+/// mistake keeps them too. After any other `/reload` a removed deny has to go.
+fn with_permissions(
+    (mut config, fell_back): (Config, bool),
+    last_good: Option<PermissionsConfig>,
+    cli: &Cli,
+    project_config: &ProjectConfig,
+) -> Config {
+    let mut read = load_permissions(project_config);
+    read.is_incomplete |= fell_back && !read.faults.is_empty();
+    config.permissions = match last_good {
+        Some(last_good) => read.keeping_denies_of(last_good),
+        None => read,
+    };
+    config.permissions.yolo = cli.yolo || config.always_yolo;
+    config
+}
+
 /// What every generation is built from, unchanged for the life of the process.
 struct Launch<'a> {
     cli: &'a Cli,
@@ -154,6 +174,9 @@ async fn build_stack(
     .context("initialize lua plugin host")?;
 
     let (fallback_config, fallback_model) = fallback.unzip();
+    let last_permissions = fallback_config
+        .as_ref()
+        .map(|config| config.permissions.clone());
     let (mut config, mut warnings) = super::load_plugins(
         &mut plugin_host,
         cli.no_plugins,
@@ -169,11 +192,17 @@ async fn build_stack(
                 host,
                 cli,
                 InitFiles::resolve(&trust.project_config, cli.no_plugins),
-                &trust.project_config,
                 names,
                 warnings,
             );
-            config_or_fallback(loaded, fallback_config, warnings)
+            let loaded = config_or_fallback(loaded, fallback_config, warnings)?;
+            let project_config = &trust.project_config;
+            Ok(with_permissions(
+                loaded,
+                last_permissions,
+                cli,
+                project_config,
+            ))
         },
     )
     .await?;
@@ -637,9 +666,11 @@ mod tests {
     use clap::Parser;
     use color_eyre::eyre::eyre;
     use maki_agent::tools::ToolRegistry;
-    use maki_config::RawConfig;
+    use maki_config::{DefaultEffect, Effect, PROJECT_DIR, PermissionRule, RawConfig, ToolKey};
     use maki_providers::Message;
+    use maki_providers::test_support::isolated_home;
     use maki_storage::id::MakiId;
+    use maki_storage::paths;
     use maki_storage::sessions::SessionClaim;
     use maki_ui::AppSession;
     use std::fs;
@@ -714,9 +745,11 @@ mod tests {
         last_good.session_defaults.fast = true;
         let mut warnings = Vec::new();
 
-        let config = config_or_fallback(Err(eyre!("boom")), Some(last_good), &mut warnings)
-            .expect("fallback config");
+        let (config, fell_back) =
+            config_or_fallback(Err(eyre!("boom")), Some(last_good), &mut warnings)
+                .expect("fallback config");
 
+        assert!(fell_back);
         assert!(config.session_defaults.fast);
         assert_eq!(warnings.len(), 1);
         assert!(
@@ -724,6 +757,72 @@ mod tests {
             "{warnings:?}"
         );
         assert!(warnings[0].contains("boom"), "{warnings:?}");
+    }
+
+    /// The config is a new one here, as after a `/reload` with an `init.lua` that loads.
+    /// A file that cannot be read now does not say that its denies are gone. Nor does a
+    /// mistake while the last good config goes on.
+    #[test_case(false, "[bash]\ndeny = [\"rm *\"]\n", &[(Effect::Deny, "rm *")] ; "the_file_of_now_counts")]
+    #[test_case(false, "", &[] ; "a_removed_rule_is_gone")]
+    #[test_case(false, "[bash\n", &[(Effect::Deny, "mv *")] ; "a_broken_file_takes_no_deny_away")]
+    #[test_case(false, "[bash]\ndeny = 5\n", &[] ; "a_mistake_keeps_no_removed_deny")]
+    #[test_case(true, "", &[] ; "a_removed_rule_is_gone_from_the_last_good_config")]
+    #[test_case(true, "[bash]\ndeny = 5\n", &[(Effect::Deny, "mv *")] ; "a_wrong_value_beside_a_broken_init_lua")]
+    #[test_case(true, "[bash]\ndenny = [\"mv *\"]\n", &[(Effect::Deny, "mv *")] ; "a_misspelled_key_beside_a_broken_init_lua")]
+    fn a_reload_goes_by_the_rules_of_now(
+        fell_back: bool,
+        content: &str,
+        expected: &[(Effect, &str)],
+    ) {
+        let dir = tempdir().expect("tempdir");
+        let maki_dir = dir.path().join(PROJECT_DIR);
+        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
+        fs::write(maki_dir.join("permissions.toml"), content).expect("write permissions");
+        let project = project::resolve_noninteractive(dir.path(), TrustMode::Session);
+        let mut last_good = PermissionsConfig::default();
+        let old = [(Effect::Allow, "git *"), (Effect::Deny, "mv *")];
+        let old = old.map(|(effect, scope)| PermissionRule {
+            tool: ToolKey::native("bash"),
+            scope: Some(scope.to_owned()),
+            effect,
+        });
+        last_good.rules = old.to_vec();
+
+        let cli = Cli::parse_from(["maki", "--yolo"]);
+        let config = with_permissions(
+            (test_config(), fell_back),
+            Some(last_good),
+            &cli,
+            &project.project_config,
+        );
+
+        let rules = config.permissions.rules.iter();
+        let rules = rules.map(|rule| (rule.effect, rule.scope.as_deref().unwrap_or_default()));
+        assert_eq!(rules.collect::<Vec<_>>(), expected);
+        assert!(config.permissions.yolo);
+    }
+
+    /// Nothing counted before, so the file of a repository that does not parse must not
+    /// make `maki -p` refuse what the user allows for all.
+    #[test]
+    fn a_broken_file_at_the_start_leaves_the_default_alone() {
+        const FILE: &str = "permissions.toml";
+        let home = isolated_home();
+        let global = paths::config_dir().expect("config dir");
+        let maki_dir = home.path().join("repo").join(PROJECT_DIR);
+        for (dir, content) in [(&global, "default = \"allow\"\n"), (&maki_dir, "[bash\n")] {
+            fs::create_dir_all(dir).expect("mkdir");
+            fs::write(dir.join(FILE), content).expect("write permissions");
+        }
+        let project =
+            project::resolve_noninteractive(&home.path().join("repo"), TrustMode::Session);
+
+        let cli = Cli::parse_from(["maki"]);
+        let loaded = (test_config(), false);
+        let config = with_permissions(loaded, None, &cli, &project.project_config);
+
+        assert_eq!(config.permissions.default, DefaultEffect::Allow);
+        assert_eq!(config.permissions.faults.len(), 1);
     }
 
     #[test]
@@ -761,7 +860,6 @@ mod tests {
             &plugin_host,
             &cli,
             InitFiles::Disabled,
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
             &no_names,
             &mut Vec::new(),
         )
@@ -802,7 +900,6 @@ mod tests {
             &plugin_host,
             &cli,
             InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
             &no_names,
             &mut Vec::new(),
         ) {

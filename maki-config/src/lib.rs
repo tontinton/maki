@@ -1432,6 +1432,31 @@ pub struct PermissionsConfig {
     /// What in the permissions files does not count, ready to show. The user has
     /// to hear of it, since a deny in there holds nothing up.
     pub faults: Vec<String>,
+    /// Denies may be missing here, since a file or a part of it could not be read.
+    pub is_incomplete: bool,
+}
+
+impl PermissionsConfig {
+    /// For a `/reload`, where `old` is what counted until now. A file that cannot be
+    /// read does not say that its denies are gone, so they stay. No allow does, as
+    /// the user may have removed it.
+    pub fn keeping_denies_of(mut self, old: Self) -> Self {
+        if !self.is_incomplete {
+            return self;
+        }
+        for (tool, was) in old.tool_defaults {
+            let now = self.tool_defaults.get(&tool).copied();
+            let now = now.unwrap_or(self.default);
+            self.tool_defaults.insert(tool, now.stricter(was));
+        }
+        self.default = self.default.stricter(old.default);
+        for rule in old.rules {
+            if rule.effect == Effect::Deny && !self.rules.contains(&rule) {
+                self.rules.push(rule);
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -2754,6 +2779,7 @@ fn build_permissions(
         rules,
         yolo: false,
         faults: Vec::new(),
+        is_incomplete: false,
     }
 }
 
@@ -2851,6 +2877,7 @@ fn load_permissions_inner(
     }
     PermissionsConfig {
         faults,
+        is_incomplete: !layers.errors.is_empty(),
         ..build_permissions(layers.global, layers.project)
     }
 }
@@ -4958,6 +4985,44 @@ mod tests {
 
         let default = config.tool_defaults.get(&ToolKey::parse(tool).unwrap());
         assert_eq!(default.copied(), expected);
+    }
+
+    /// Reloading twice must not list a deny twice, and a default that a file now says
+    /// is not loosened by the one from before.
+    #[test]
+    fn denies_outlast_a_file_that_cannot_be_read() {
+        const BROKEN: &str = "[bash\n";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        let project = session_trusted(dir.path());
+        let load = || load_permissions_inner(Some(&global), &project);
+        let scopes = |config: &PermissionsConfig| -> Vec<_> {
+            let rules = config.rules.iter();
+            rules.filter_map(|rule| rule.scope.clone()).collect()
+        };
+        write_global_permissions(
+            dir.path(),
+            "default = \"allow\"\n[bash]\ndefault = \"prompt\"\nallow = [\"ls *\"]\ndeny = [\"rm *\"]\n",
+        );
+        write_project_permissions(
+            dir.path(),
+            "[bash]\nallow = [\"git *\"]\ndeny = [\"mv *\"]\n",
+        );
+        let good = load();
+
+        write_project_permissions(dir.path(), BROKEN);
+        let mut now = load().keeping_denies_of(good);
+        now = load().keeping_denies_of(now);
+        assert_eq!(scopes(&now), ["rm *", "ls *", "mv *"]);
+        assert_eq!(now.default, DefaultEffect::Allow);
+
+        write_global_permissions(dir.path(), BROKEN);
+        write_project_permissions(dir.path(), "[bash]\ndefault = \"deny\"\n");
+        now = load().keeping_denies_of(now);
+        assert_eq!(scopes(&now), ["rm *", "mv *"]);
+        assert_eq!(now.default, DefaultEffect::Prompt);
+        let bash = now.tool_defaults.get(&ToolKey::native("bash"));
+        assert_eq!(bash, Some(&DefaultEffect::Deny));
     }
 
     #[test]

@@ -1147,10 +1147,11 @@ pub fn silent_mutation_check(ctx: &ToolContext, tool: &str, path: &str) -> Resul
             "a plugin hooks `{tool}`, so it must run as a tool call"
         ));
     }
-    match ctx
+    let (plan, session) = (ctx.mode.plan_path(), ctx.session_id.as_ref());
+    let check = ctx
         .permissions
-        .check(&ToolKey::native(tool), path, ctx.mode.plan_path())
-    {
+        .check_in_session(&ToolKey::native(tool), path, plan, session);
+    match check {
         PermissionCheck::Allowed => Ok(()),
         PermissionCheck::Denied(reason) => Err(reason),
         PermissionCheck::NeedsPrompt { .. } => Err(format!("`{tool}` on {path} needs permission")),
@@ -1549,6 +1550,7 @@ mod tests {
     use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, Permission, PermissionRule, PermissionsConfig, ToolKey};
+    use maki_providers::test_support::isolated_home;
     use maki_providers::{
         ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
     };
@@ -3391,6 +3393,39 @@ mod tests {
         };
         let result = silent_mutation_check(&ctx, WRITE_TOOL, path);
         assert_eq!(result.is_ok(), allowed, "got {result:?}");
+    }
+
+    /// Such a rule is in the file alone, and maki has not loaded it again yet.
+    #[tokio::test]
+    async fn silent_mutation_goes_by_an_allow_saved_in_its_session() {
+        let _home = isolated_home();
+        let mut ctx = rules_ctx(&AgentMode::Build, Vec::new());
+        let session = SessionRef::generate();
+        let (answer_tx, answers) = unbounded_channel();
+        let answer = TaggedAnswer::new(TEST_ID, PermissionAnswer::AllowAlwaysGlobal);
+        answer_tx.send(answer.encode()).unwrap();
+        let (event_tx, _events) = unbounded_channel();
+        ctx.permissions
+            .enforce(
+                &ToolKey::native(WRITE_TOOL),
+                &PermissionScopes::single(OUTSIDE_ROOT.to_owned()),
+                Some(&session),
+                &EventSender::new(event_tx, 0),
+                Some(&AsyncMutex::new(answers)),
+                TEST_ID,
+                &CancelToken::none(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        ctx.session_id = Some(SessionRef::generate());
+        assert!(silent_mutation_check(&ctx, WRITE_TOOL, OUTSIDE_ROOT).is_err());
+        ctx.session_id = Some(session);
+        let result = silent_mutation_check(&ctx, WRITE_TOOL, OUTSIDE_ROOT);
+        assert!(result.is_ok(), "got {result:?}");
     }
 
     #[test]

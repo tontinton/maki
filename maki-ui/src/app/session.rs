@@ -744,6 +744,8 @@ impl App {
                 return vec![];
             }
         };
+        self.permissions
+            .copy_saved_allows(self.state.session.id, session.id);
         // Without this a young session forks into "fork of New session".
         session.update_title_if_default(None);
         session.set_title(format!("{FORK_TITLE_PREFIX}{}", session.title));
