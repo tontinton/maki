@@ -7,7 +7,7 @@ use maki_protocol::{
     Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
     ClientKind, Command, CommandAck, CommandKey, ExcludedTools, OpenSession, PermissionAnswer,
     Policy, PromptInput, QuestionMode, SessionApi, SessionEvent, SessionId, StartConfig,
-    Subscriber, ToolCallId, ToolStatus, UiSupport,
+    Subscriber, ToolCallId, ToolStatus,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -63,7 +63,6 @@ impl Rig {
         let subscriber = Subscriber {
             attendance,
             asks: permissions(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),

@@ -679,7 +679,7 @@ mod tests {
 
     use maki_agent::tools::ToolRegistry;
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled, wait_next};
-    use maki_lua::{OpenedFloat, PluginHost, Split, UiAction, WinCommand};
+    use maki_lua::{PluginHost, Split, UiAction, WinCommand};
     use maki_protocol::QuestionOption;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -835,26 +835,26 @@ end)
             let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
             let mut ui = host.take_ui_action_rx().unwrap();
             load_source_as_bundled(&host, "question", &source, BundledLoad::default()).unwrap();
-            let opened = loop {
-                if let UiAction::OpenFloat(opened) =
-                    wait_next(&mut ui, LUA_TIMEOUT).expect(LUA_STUCK)
+            let (window, window_rx) = unbounded_channel();
+            let mut floats = FloatManager::new();
+            let commands = loop {
+                if let UiAction::OpenWin {
+                    buf,
+                    config,
+                    focus,
+                    event_tx,
+                    cmd_rx,
+                    ..
+                } = wait_next(&mut ui, LUA_TIMEOUT).expect(LUA_STUCK)
                 {
-                    break *opened;
+                    floats.open(buf, config, focus, event_tx, window_rx);
+                    break cmd_rx;
                 }
             };
-            let (window, commands) = unbounded_channel();
-            let mut floats = FloatManager::new();
-            floats.open(
-                opened.buf,
-                opened.config,
-                opened.focus,
-                opened.events,
-                commands,
-            );
             let mut form = Self {
                 host,
                 ui,
-                commands: opened.commands,
+                commands,
                 window,
                 floats,
                 screen: (cols, rows),
@@ -875,9 +875,7 @@ end)
                     command @ WinCommand::SetCursor(_) => {
                         self.window.send(command).unwrap();
                         while let Ok(action) = self.ui.try_recv() {
-                            if let UiAction::OpenFloat(notice) = action {
-                                self.open_notice(*notice);
-                            }
+                            self.open_notice(action);
                         }
                         let _ = self.floats.drain_commands();
                         if !self.draw() {
@@ -889,16 +887,18 @@ end)
             }
         }
 
-        fn open_notice(&mut self, notice: OpenedFloat) {
-            let OpenedFloat {
+        fn open_notice(&mut self, action: UiAction) {
+            if let UiAction::OpenWin {
                 buf,
                 config,
                 focus,
-                events,
-                commands,
+                event_tx,
+                cmd_rx,
                 ..
-            } = notice;
-            self.floats.open(buf, config, focus, events, commands);
+            } = action
+            {
+                self.floats.open(buf, config, focus, event_tx, cmd_rx);
+            }
         }
 
         /// Whether the form has another size now, which it hears of.
@@ -948,7 +948,7 @@ end)
             let keymap = self.host.keymap_reader();
             let lua = self.host.event_handle();
             let mode = keymap.sync_mode(true);
-            let bound = self.floats.on_screen_bufs().iter().any(|&(_, buf)| {
+            let bound = self.floats.on_screen_bufs().iter().any(|(_, buf)| {
                 keymap.dispatch(key, mode, Some(buf), |ticket| {
                     lua.run_keybind_callback(ticket)
                 })

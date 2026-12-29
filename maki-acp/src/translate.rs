@@ -14,7 +14,7 @@ use maki_protocol::{
     AskKinds, Attendance, CallState, ClientInfo, ClientKind, DoneReason, FileContext, Image,
     ImageMediaType as PromptMediaType, McpServerConfig, NameValue, PermissionAsk, PromptInput,
     SessionSummary, Subscriber, ThreadView, TokenUsage, ToolCall as HostToolCall,
-    ToolCallId as HostToolCallId, ToolContent, ToolOutput, ToolStatus, UiSupport,
+    ToolCallId as HostToolCallId, ToolContent, ToolOutput, ToolStatus,
 };
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
 use serde::Deserialize;
@@ -711,7 +711,6 @@ pub fn subscriber(capabilities: &ClientCapabilities, info: Option<&Implementatio
     Subscriber {
         attendance: Attendance::Interactive,
         asks,
-        ui: UiSupport::default(),
         client: ClientInfo {
             name: name.to_owned(),
             version: version.to_owned(),

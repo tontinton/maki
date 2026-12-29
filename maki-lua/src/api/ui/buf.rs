@@ -1,12 +1,9 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 
 use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
 use maki_agent::{LineLayout, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use maki_highlight::SegmentColor;
 use maki_lua_macro::{lua_class, lua_fn};
-use maki_protocol::BufId;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 
 use super::{blit, segment_color_to_lua};
@@ -17,46 +14,6 @@ const LAYOUT_KEY: &str = "layout";
 const LAYOUT_MARKDOWN: &str = "markdown";
 const LAYOUT_FOLD: &str = "fold";
 const LAYOUT_TYPE_ERR: &str = "layout.type must be \"markdown\" or \"fold\"";
-
-static NEXT_BUF: AtomicU32 = AtomicU32::new(1);
-static BUF_IDS: LazyLock<Mutex<HashMap<usize, NamedBuf>>> = LazyLock::new(Mutex::default);
-
-/// One id space for every buffer in the process, so a client never mixes up
-/// two buffers.
-pub(crate) fn next_buf_id() -> BufId {
-    BufId(NEXT_BUF.fetch_add(1, Ordering::Relaxed))
-}
-
-struct NamedBuf {
-    buf: Weak<SharedBuf>,
-    id: BufId,
-}
-
-/// The id clients know {buf} by. A buffer can reach plugins through many
-/// handles (a child tool's live buf gets a new one each time), so the id
-/// belongs to the `SharedBuf`, not the handle. Otherwise a keymap set
-/// through one handle would miss a window opened through another.
-///
-/// Keyed by address, and the entry holds a `Weak`. The `Weak` keeps the
-/// memory reserved, so no new buffer can get this address while the entry
-/// exists, but it never keeps the buffer itself alive. Entries of dead
-/// buffers are swept when a new one is named. Dropping an entry touches no
-/// Lua.
-pub fn buf_id(buf: &Arc<SharedBuf>) -> BufId {
-    let mut ids = BUF_IDS.lock().unwrap_or_else(PoisonError::into_inner);
-    let addr = Arc::as_ptr(buf).addr();
-    if let Some(named) = ids.get(&addr) {
-        return named.id;
-    }
-    ids.retain(|_, named| named.buf.strong_count() > 0);
-    let id = next_buf_id();
-    let named = NamedBuf {
-        buf: Arc::downgrade(buf),
-        id,
-    };
-    ids.insert(addr, named);
-    id
-}
 
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
@@ -684,19 +641,6 @@ mod tests {
 
     const LEGACY_TEXT: &[u8] = b"caf\xe9";
     const DISPLAY_TEXT: &str = "caf\u{fffd}";
-
-    #[test]
-    fn every_handle_of_one_buffer_names_it_alike() {
-        let buf = Arc::new(SharedBuf::new());
-        let (first, second) = (
-            BufHandle::foreign(Arc::clone(&buf)),
-            BufHandle::foreign(Arc::clone(&buf)),
-        );
-        let other = BufHandle::foreign(Arc::new(SharedBuf::new()));
-
-        assert_eq!(buf_id(&first.buf), buf_id(&second.buf));
-        assert_ne!(buf_id(&first.buf), buf_id(&other.buf));
-    }
 
     #[test_case("#ff0000", Some((255, 0, 0))   ; "red")]
     #[test_case("#00ff00", Some((0, 255, 0))    ; "green")]

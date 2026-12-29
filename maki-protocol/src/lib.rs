@@ -36,8 +36,8 @@ pub use event::{
     ToolStatus, splice_lines,
 };
 pub use ids::{
-    AskId, BtwId, BufId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId,
-    ShellId, SubscriptionId, ToolCallId, WinId,
+    AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
+    SubscriptionId, ToolCallId,
 };
 pub use session::{
     ApiError, Attendance, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream,
@@ -46,11 +46,7 @@ pub use session::{
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
     TokenUsage, feature,
 };
-pub use ui::{
-    FloatAnchor, FloatBorder, FloatOptions, FloatPatch, FloatSize, FloatSplit, Hint, KeyHint,
-    Keymap, LineLayout, Segment, SpanColor, SpanStyle, StyledLine, StyledSpan, TitlePos, UiCallId,
-    UiEvent, UiRequest, UiSupport, Viewport,
-};
+pub use ui::{LineLayout, SpanColor, SpanStyle, StyledLine, StyledSpan};
 pub use view::{
     CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, PlanFile, RunEnd, RunRecord,
     SessionView, ShellRun, StreamingMessage, Subagent, ThreadView,
@@ -104,7 +100,6 @@ mod tests {
     const PROMPT_TAG: &str = "prompt";
     const COMMAND_NAME: &str = "project:review";
     const KEY: &str = "<C-n>";
-    const MODE: &str = "n";
     const STYLE: &str = "keyword";
     const COMMAND: &str = "notify";
     const MCP_COMMAND: &str = "/usr/bin/mcp-server";
@@ -401,13 +396,6 @@ mod tests {
         }
     }
 
-    fn key_hint() -> KeyHint {
-        KeyHint {
-            key: KEY.into(),
-            label: TEXT.into(),
-        }
-    }
-
     fn styled_line() -> StyledLine {
         StyledLine {
             spans: vec![styled_span()],
@@ -425,30 +413,6 @@ mod tests {
         }
     }
 
-    fn float_options() -> FloatOptions {
-        FloatOptions {
-            width: FloatSize::Percent { n: 60 },
-            height: FloatSize::Cells { n: 10 },
-            row: Some(-1),
-            col: Some(2),
-            anchor: FloatAnchor::InputCaret,
-            border: FloatBorder::Rounded,
-            title: TEXT.into(),
-            title_pos: TitlePos::Center,
-            footer: vec![key_hint()],
-            zindex: 50,
-            cursor_line: true,
-            reserved_top: 1,
-            reserved_bottom: 0,
-            split: FloatSplit::Panel,
-            order: 50,
-            visible: true,
-            needs_input: false,
-            stack: true,
-            keys: vec![KEY.into()],
-        }
-    }
-
     fn ask_kinds() -> AskKinds {
         AskKinds {
             permission: true,
@@ -459,25 +423,10 @@ mod tests {
         }
     }
 
-    fn keymap() -> Keymap {
-        Keymap {
-            id: 4,
-            key: KEY.into(),
-            mode: MODE.into(),
-            buf: Some(BufId(1)),
-            plugin: PLUGIN.into(),
-            desc: TEXT.into(),
-        }
-    }
-
     fn subscriber() -> Subscriber {
         Subscriber {
             attendance: Attendance::AutoAllow,
             asks: ask_kinds(),
-            ui: UiSupport {
-                floats: true,
-                calls: true,
-            },
             client: ClientInfo {
                 name: CLIENT_NAME.into(),
                 version: CLIENT_VERSION.into(),
@@ -672,26 +621,6 @@ mod tests {
             name: COMMAND.into(),
             description: TEXT.into(),
             hint: Some(TEXT.into()),
-            plugin: Some(PLUGIN.into()),
-            max_args: Some(1),
-        }
-    }
-
-    fn hint() -> Hint {
-        Hint {
-            plugin: PLUGIN.into(),
-            session: Some(session()),
-            keys: vec![key_hint()],
-        }
-    }
-
-    fn segment() -> Segment {
-        Segment {
-            plugin: PLUGIN.into(),
-            id: TEXT.into(),
-            session: Some(session()),
-            text: TEXT.into(),
-            style: STYLE.into(),
         }
     }
 
@@ -791,28 +720,6 @@ mod tests {
         StyledSpan {
             text: TEXT.into(),
             style: SpanStyle::Named { name: STYLE.into() },
-        }
-    }
-
-    fn float_patch() -> FloatPatch {
-        FloatPatch {
-            width: Some(FloatSize::Cells { n: 40 }),
-            height: Some(FloatSize::Percent { n: 50 }),
-            row: Some(1),
-            col: Some(2),
-            anchor: Some(FloatAnchor::Nw),
-            border: Some(FloatBorder::Single),
-            title: Some(TEXT.into()),
-            title_pos: Some(TitlePos::Left),
-            footer: Some(vec![key_hint()]),
-            zindex: Some(60),
-            cursor_line: Some(false),
-            reserved_top: Some(2),
-            reserved_bottom: Some(1),
-            split: Some(FloatSplit::Below),
-            order: Some(10),
-            visible: Some(false),
-            needs_input: Some(true),
         }
     }
 
@@ -926,63 +833,6 @@ mod tests {
             ],
             TrustAnswer as "trust_answer" => [TrustAnswer::Trust, TrustAnswer::NotNow, TrustAnswer::Never],
             AskResolver as "ask_resolver" => [AskResolver::Answered, AskResolver::Timeout, AskResolver::Withdrawn],
-            UiRequest as "ui_request" => [
-                UiRequest::Flash { text: TEXT.into() },
-                UiRequest::SetTitle { title: TEXT.into() },
-                UiRequest::FloatOpen {
-                    win: WinId(3),
-                    buf: BufId(1),
-                    session: Some(session()),
-                    focus: true,
-                    options: float_options(),
-                    lines: vec![styled_line()],
-                },
-                UiRequest::BufLines { buf: BufId(1), start: 1, end: 2, lines: vec![styled_line()] },
-                UiRequest::FloatPatch {
-                    win: WinId(3),
-                    patch: FloatPatch { title: Some(TEXT.into()), visible: Some(false), ..FloatPatch::default() },
-                },
-                UiRequest::FloatCursor { win: WinId(3), row: 3 },
-                UiRequest::FloatClose { win: WinId(3) },
-                UiRequest::KeyReturned { win: WinId(3), key: KEY.into() },
-                UiRequest::OpenEditor { call: UiCallId(2), path: PATH.into() },
-                UiRequest::SaveView { call: UiCallId(2) },
-                UiRequest::RestoreView { scroll_top: 10 },
-                UiRequest::Cancel { call: UiCallId(2) },
-                UiRequest::KeybindDone { ticket: 9 },
-            ],
-            UiEvent as "ui_event" => [
-                UiEvent::Closed { win: WinId(3) },
-                UiEvent::Key { win: WinId(3), key: KEY.into() },
-                UiEvent::Resize { win: WinId(3), width: 80, height: 24 },
-                UiEvent::Paste { win: WinId(3), text: TEXT.into() },
-                UiEvent::Keybind { ticket: 9, keymap: 4 },
-                UiEvent::Reply { call: UiCallId(2), value: json!(0) },
-                UiEvent::Dropped { call: UiCallId(2) },
-            ],
-            FloatSize as "float_size" => [FloatSize::Cells { n: 40 }, FloatSize::Percent { n: 60 }],
-            FloatAnchor as "float_anchor" => [
-                FloatAnchor::Nw,
-                FloatAnchor::Ne,
-                FloatAnchor::Sw,
-                FloatAnchor::Se,
-                FloatAnchor::InputCaret,
-            ],
-            FloatBorder as "float_border" => [
-                FloatBorder::None,
-                FloatBorder::Single,
-                FloatBorder::Double,
-                FloatBorder::Rounded,
-            ],
-            FloatSplit as "float_split" => [
-                FloatSplit::None,
-                FloatSplit::Above,
-                FloatSplit::Below,
-                FloatSplit::Left,
-                FloatSplit::Right,
-                FloatSplit::Panel,
-            ],
-            TitlePos as "title_pos" => [TitlePos::Left, TitlePos::Center, TitlePos::Right],
             LineLayout as "line_layout" => [
                 LineLayout::Markdown { lines: 3, max_width: Some(80) },
                 LineLayout::Fold { lines: 3, max_lines: 2, open_lines: Some(9), tail: true, dropped: 4 },
@@ -1035,7 +885,6 @@ mod tests {
                 Command::ReadPermissionRules,
                 Command::RemovePermissionRule { rule: Box::new(permission_rule()) },
                 Command::McpToggle { server: PLUGIN.into(), enabled: false },
-                Command::Ui { event: UiEvent::Closed { win: WinId(3) } },
                 Command::Attend { attendance: Attendance::Unattended, asks: ask_kinds() },
             ],
             DraftWriters as "draft_writers" => [DraftWriters::Agent, DraftWriters::Unvouched],
@@ -1115,19 +964,8 @@ mod tests {
                 SessionEvent::PlanFile { path: None, shown: false, content: None },
                 SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
-                    commands: vec![
-                        CommandInfo { name: TOOL.into(), description: TEXT.into(), hint: Some(TEXT.into()), ..CommandInfo::default() },
-                        CommandInfo {
-                            name: COMMAND.into(),
-                            description: TEXT.into(),
-                            hint: None,
-                            plugin: Some(PLUGIN.into()),
-                            max_args: Some(1),
-                        },
-                    ],
+                    commands: vec![command_info(), CommandInfo { hint: None, ..command_info() }],
                 },
-                SessionEvent::Keymaps { keymaps: vec![keymap()] },
-                SessionEvent::Hints { hints: vec![hint()], segments: vec![segment()] },
                 SessionEvent::Title { title: TEXT.into() },
                 SessionEvent::Cwd { cwd: CWD.into() },
                 draft(Some(DraftWriters::Unvouched)),
@@ -1150,7 +988,6 @@ mod tests {
                     failure: Some(failure()),
                     totals: totals(),
                 },
-                SessionEvent::Ui { request: UiRequest::Flash { text: TEXT.into() } },
             ],
             RunCause as "run_cause" => [
                 RunCause::Prompt { items: vec![item()] },
@@ -1341,7 +1178,7 @@ mod tests {
             ToolInfo => [ToolInfo { name: TOOL.into() }],
             CommandInfo => [
                 command_info(),
-                CommandInfo { hint: None, plugin: None, max_args: None, ..command_info() },
+                CommandInfo { hint: None, ..command_info() },
             ],
             McpServer => [mcp_server(), McpServer { transport: None, ..mcp_server() }],
             ShellEnd => [shell_end(), ShellEnd { message: None, ..shell_end() }],
@@ -1379,25 +1216,14 @@ mod tests {
             ClientInfo => [subscriber().client],
             Policy => [policy()],
             ExcludedTools => [policy().tools],
-            UiCallId => [UiCallId(2)],
-            UiSupport => [subscriber().ui, UiSupport::default()],
-            FloatOptions => [float_options(), FloatOptions { row: None, col: None, ..float_options() }],
-            FloatPatch => [float_patch(), FloatPatch::default()],
-            KeyHint => [key_hint()],
             StyledLine => [styled_line(), markdown_line()],
             StyledSpan => [styled_span()],
-            Hint => [hint(), Hint { session: None, ..hint() }],
-            Segment => [segment(), Segment { session: None, ..segment() }],
-            Keymap => [keymap(), Keymap { buf: None, ..keymap() }],
-            Viewport => [Viewport { scroll_top: 10, line_count: 200, height: 40, auto_scroll: false }],
             SessionId => [session()],
             MessageId => [message()],
             RunId => [run()],
             ToolCallId => [call()],
             QueueItemId => [item()],
             AskId => [ask_id()],
-            BufId => [BufId(1)],
-            WinId => [WinId(3)],
             BtwId => [btw_id()],
             ShellId => [shell_id()],
             CommandKey => [CommandKey(ITEM.into())],

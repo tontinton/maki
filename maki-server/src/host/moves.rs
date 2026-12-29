@@ -216,7 +216,7 @@ mod tests {
         AskAnswer, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
         Command, ExcludedTools, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
         Sequenced, SessionApi, SessionEvent, StartConfig, SubagentStatus, Subscriber, ToolCall,
-        ToolStatus, UiSupport, feature,
+        ToolStatus, feature,
     };
     use maki_storage::StateDir;
     use serde_json::json;
@@ -421,7 +421,6 @@ maki.api.register_tool({
                     permission: true,
                     ..AskKinds::default()
                 },
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),

@@ -1255,7 +1255,7 @@ impl Drop for FeedGuard {
 mod tests {
     use futures::FutureExt;
     use futures::future::join;
-    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind, UiSupport};
+    use maki_protocol::{AskKinds, Attendance, ClientInfo, ClientKind};
     use maki_server::testing::scripted_host;
     use serde_json::json;
     use tempfile::TempDir;
@@ -1300,7 +1300,6 @@ mod tests {
             subscriber: Subscriber {
                 attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: VERSION.into(),

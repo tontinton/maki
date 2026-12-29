@@ -3,14 +3,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossterm::terminal;
+use maki_agent::UiWaker;
 use maki_agent::tools::compact_duration;
 use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_markdown::render::{self as markdown_render, Line as MarkdownLine};
-use maki_protocol::WinId;
 use maki_storage::id::{MakiId, MakiIdParseError};
 use mlua::{Lua, Result as LuaResult, Table};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::unbounded_channel;
 
 use crate::api::action::run_plugin_action;
 use crate::api::keymap::{
@@ -19,7 +20,8 @@ use crate::api::keymap::{
 use crate::api::util::command::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
     HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit,
-    SegmentEntry, TextEdit, UiAction, ui_json_roundtrip, ui_roundtrip, ui_send,
+    SegmentEntry, TextEdit, UiAction, WinCommand, WinEvent, ui_json_roundtrip, ui_roundtrip,
+    ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -27,8 +29,6 @@ use crate::key::Key;
 use crate::plugin_permissions::{PluginReach, SENDS_PROMPT, require};
 pub(crate) mod blit;
 pub(crate) mod buf;
-pub(crate) mod calls;
-pub(crate) mod float;
 pub(crate) mod layout;
 pub(crate) mod marks;
 pub(crate) mod syntax;
@@ -48,9 +48,7 @@ const CHAT_ITEM_DEFAULT_LABEL: &str = "item";
 const STATUS_SEGMENT_ID_ERR: &str = "status_segment: id must be a non-blank string";
 const STATUS_SEGMENT_TEXT_ERR: &str = "status_segment: 'text' is required unless removing";
 const STATUS_SEGMENT_DEFAULT_STYLE: &str = "status_dim";
-use float::Floats;
-use win::{WinHandle, parse_config_patch};
-use wire::{UiTarget, float_options, session_id};
+use win::{WinHandle, WinSender, parse_config_patch};
 
 /// `fg`, `bg` and six modifiers.
 const UI_STYLE_FIELDS: usize = 8;
@@ -59,7 +57,6 @@ const INPUT_DECORATE: &str = "input_decorate";
 const INPUT_SUBMIT: &str = "input_submit";
 const FALLBACK_TERMINAL: (u16, u16) = (80, 24);
 const OPEN_WIN: &str = "open_win";
-const NO_WIN_STORE_ERR: &str = "open_win: no window store on this VM";
 const SET_STATUS_HINT: &str = "set_status_hint";
 const SESSION_OPT: &str = "session";
 const SINGLE_EDIT_KEYS: [&str; 3] = ["start", "stop", "text"];
@@ -202,8 +199,8 @@ impl HintStore {
     }
 }
 
-/// The windows each plugin has open, so unloading it can take them down, and
-/// the host end of every float.
+/// The windows each plugin has open, so unloading it or the end of their
+/// session can take them down.
 ///
 /// A window is the one thing a plugin puts on screen that the host cannot
 /// otherwise revoke. The handle lives in the plugin's module table, and a
@@ -212,33 +209,40 @@ impl HintStore {
 /// with the load, and every key it claimed is swallowed on the way to a
 /// channel nobody reads: `/reload` would leave the user's `<CR>` doing
 /// nothing until a collection they cannot ask for.
+#[derive(Default)]
 pub(crate) struct WinStore {
-    pub(crate) floats: Floats,
-    open: BTreeMap<Arc<str>, Vec<WinId>>,
+    open: BTreeMap<Arc<str>, Vec<OpenWindow>>,
+}
+
+struct OpenWindow {
+    session: Option<MakiId>,
+    cmd_tx: WinSender,
 }
 
 impl WinStore {
-    pub fn new(floats: Floats) -> Self {
-        Self {
-            floats,
-            open: BTreeMap::new(),
-        }
-    }
-
     /// Drops the windows that have already gone on the way in, so a plugin
     /// opening and closing one per keystroke does not grow this for the run.
-    fn track(&mut self, plugin: Arc<str>, win: WinId) {
+    fn track(&mut self, plugin: Arc<str>, session: Option<MakiId>, cmd_tx: WinSender) {
         let windows = self.open.entry(plugin).or_default();
-        windows.retain(|&open| self.floats.is_open(open));
-        windows.push(win);
+        windows.retain(|window| !window.cmd_tx.is_disconnected());
+        windows.push(OpenWindow { session, cmd_tx });
     }
 
-    /// The same close the plugin's own `win:close()` makes, so the window
+    /// The same command the plugin's own `win:close()` sends, so the window
     /// leaves by the one path every other window leaves by and the plugin's
     /// loop still hears the close it is waiting on.
     pub fn close_plugin(&mut self, plugin: &str) {
-        for win in self.open.remove(plugin).unwrap_or_default() {
-            self.floats.close(win);
+        for window in self.open.remove(plugin).unwrap_or_default() {
+            window.cmd_tx.send(WinCommand::Close);
+        }
+    }
+
+    fn close_session(&mut self, session: MakiId) {
+        let of_session = |window: &mut OpenWindow| window.session == Some(session);
+        for windows in self.open.values_mut() {
+            for window in windows.extract_if(.., of_session) {
+                window.cmd_tx.send(WinCommand::Close);
+            }
         }
     }
 }
@@ -252,12 +256,11 @@ pub(crate) fn clear_session_hints(lua: &Lua, session: MakiId) {
     publish_hint_snapshot(lua);
 }
 
-/// So do windows, for every client: a remote client would keep them with
-/// nobody to update or close them, and a plugin parked in their `recv`
-/// hears the close.
-pub(crate) fn close_session_floats(lua: &Lua, session: MakiId) {
-    if let Some(store) = lua.app_data_ref::<WinStore>() {
-        store.floats.close_session(&session_id(session));
+/// So do windows. The tab may live on with a new chat, where the window would
+/// go on taking keys for one that is over.
+pub(crate) fn close_session_windows(lua: &Lua, session: MakiId) {
+    if let Some(mut store) = lua.app_data_mut::<WinStore>() {
+        store.close_session(session);
     }
 }
 
@@ -866,7 +869,7 @@ async fn action(
         require(&lua, caller.permissions(), perm)?;
     }
     let reply = try_pair!(
-        ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Builtin {
+        ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::Builtin {
             action: builtin,
             caller: caller.now(&lua),
             reply_tx,
@@ -1301,19 +1304,17 @@ fn text_edit(edit: &Table) -> LuaResult<TextEdit> {
 /// end
 #[lua_fn]
 async fn open_editor(
-    lua: Lua,
+    _lua: Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     path: String,
 ) -> LuaResult<i32> {
     let path = PathBuf::from(path);
-    Ok(
-        ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::OpenEditor {
-            path,
-            reply_tx,
-        })
-        .await
-        .unwrap_or(-1),
-    )
+    Ok(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::OpenEditor {
+        path,
+        reply_tx,
+    })
+    .await
+    .unwrap_or(-1))
 }
 
 /// The keys an unfocused window takes while it is on screen, read through the
@@ -1378,6 +1379,7 @@ fn parse_claimed_keys(opts: &Table, focus: bool) -> LuaResult<Vec<Key>> {
 #[lua_fn]
 fn open_win(
     lua: &Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
     #[ctx] plugin: Arc<str>,
     buf: mlua::AnyUserData,
     opts: Table,
@@ -1413,24 +1415,38 @@ fn open_win(
         .resolve(term_rows)
         .saturating_sub(border_chrome);
 
-    let to = UiTarget::of(&Lineage::current(lua));
-    let mut store = lua
-        .app_data_mut::<WinStore>()
-        .ok_or_else(|| mlua::Error::runtime(NO_WIN_STORE_ERR))?;
-    let floats = store.floats.clone();
-    let (win, events) = floats.open(
-        &buf_handle.buf,
-        to,
-        session.map(session_id),
-        focus,
-        float_options(&config),
+    // Unbounded on both sides: a full channel would silently drop keys or,
+    // worse, a Close command, leaving a zombie modal. Producers are human- or
+    // plugin-rate and both ends are drained every tick, so growth is bounded
+    // in practice.
+    let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
+    let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
+    let waker = lua.app_data_ref::<UiWaker>().map(|waker| waker.clone());
+    if let Some(waker) = &waker {
+        buf_handle.buf.wake_on_change(waker);
+    }
+    let cmd_tx = WinSender::new(cmd_tx, waker);
+
+    let _ = ui_send(
+        tx.as_ref(),
+        UiAction::OpenWin {
+            session,
+            buf: buf_handle.buf.clone(),
+            config,
+            focus,
+            event_tx,
+            cmd_rx,
+        },
     );
+
     // Stamped with the plugin that opened it so unloading that plugin closes
     // it, the way its keymaps and hints are cleared. Without the stamp the
     // host has no name on the window and nothing to revoke.
-    store.track(plugin, win);
+    if let Some(mut store) = lua.app_data_mut::<WinStore>() {
+        store.track(plugin, session, cmd_tx.clone());
+    }
 
-    Ok(WinHandle::new(win, floats, events, est_w, est_h, visible))
+    Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
 }
 
 /// Shows your plugin's key hints in the status bar, next to those of other
@@ -1711,7 +1727,7 @@ pub(crate) fn create_ui_table(
     input_decorate__register(&t, lua, ui_action_tx.clone(), Arc::clone(&plugin))?;
     input_rules__register(&t, lua, Arc::clone(&plugin))?;
     input_submit__register(&t, lua, ui_action_tx.clone(), reach)?;
-    open_win__register(&t, lua, Arc::clone(&plugin))?;
+    open_win__register(&t, lua, ui_action_tx, Arc::clone(&plugin))?;
 
     set_status_hint__register(&t, lua, plugin)?;
 
@@ -1796,19 +1812,15 @@ fn markdown_lines_to_lua(lua: &Lua, lines: Vec<MarkdownLine>) -> LuaResult<Table
 mod tests {
     use super::*;
     use crate::api::ui::marks::CONTROL_CHAR_ERR;
-    use crate::api::util::command::{
-        Anchor, HintSnapshot, NO_UI_ERR, Split, TitlePos, UiReply, WinEvent,
-    };
+    use crate::api::util::command::{Anchor, HintSnapshot, NO_UI_ERR, Split, TitlePos, UiReply};
     use crate::api::util::convert::{REQUIRED_ERR, UNKNOWN_FIELD_ERR, lua_to_json};
     use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
     use crate::runtime::mark_loaded;
-    use maki_agent::SharedBuf;
-    use maki_agent::UiWaker;
     use maki_highlight::StyledSegment;
     use mlua::Lua;
     use test_case::test_case;
+    use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
-    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
     const MISSING_KEY: &str = "missing";
     const EVERY_WIN_OPTION: &str = r#"{
@@ -2042,8 +2054,7 @@ mod tests {
     #[test_case(EVERY_WIN_OPTION, every_win_option() ; "every_option_is_read")]
     fn open_win_reads_its_config(opts: &str, expected: FloatConfig) {
         let (tx, mut rx) = unbounded_channel::<UiAction>();
-        let lua = lua_with_ui(None);
-        lua.set_app_data(WinStore::new(Floats::in_process(tx, UiWaker::default())));
+        let lua = lua_with_ui(Some(tx));
         let buf = lua.create_userdata(buf::BufHandle::scratch()).unwrap();
         lua.globals().set("buf", buf).unwrap();
 
@@ -2051,10 +2062,28 @@ mod tests {
             .exec()
             .unwrap();
 
-        let Ok(UiAction::OpenFloat(opened)) = rx.try_recv() else {
-            panic!("expected a float to open");
+        let Ok(UiAction::OpenWin { config, .. }) = rx.try_recv() else {
+            panic!("expected OpenWin action");
         };
-        assert_eq!(opened.config, expected);
+        assert_eq!(config, expected);
+    }
+
+    /// On a session host nobody draws windows, so a plugin that opens one must
+    /// go on at once rather than wait for a key.
+    #[tokio::test]
+    async fn a_window_nobody_can_show_reads_as_closed() {
+        let lua = lua_with_ui(None);
+        let buf = lua.create_userdata(buf::BufHandle::scratch()).unwrap();
+        lua.globals().set("buf", buf).unwrap();
+
+        let (open, event): (bool, mlua::Value) = lua
+            .load("local win = ui.open_win(buf, {}) return win:is_open(), win:recv()")
+            .eval_async()
+            .await
+            .unwrap();
+
+        assert!(!open);
+        assert!(event.is_nil());
     }
 
     fn seg(text: &str, bold: bool) -> StyledSegment {
@@ -2763,48 +2792,41 @@ mod tests {
         "unloading a plugin has to close the window it left on screen holding keys";
     const WINDOW_TAKEN_DOWN: &str = "another plugin's window must survive the unload";
 
-    fn open_for(store: &mut WinStore, plugin: &str) -> UnboundedReceiver<WinEvent> {
-        let (win, events) = store.floats.open(
-            &Arc::new(SharedBuf::new()),
-            UiTarget::Every,
-            None,
-            false,
-            float_options(&FloatConfig::default()),
-        );
-        store.track(Arc::from(plugin), win);
-        events
-    }
-
     /// What `/reload` costs without this: the float stays up with its key loop
     /// cancelled, so every key it claimed is taken from the user and dropped
     /// until the Lua collector happens to run.
     #[test]
     fn unloading_a_plugin_closes_the_windows_it_opened() {
-        let (floats, _ui) = Floats::recording();
-        let mut store = WinStore::new(floats);
-        let mut mine = open_for(&mut store, WIN_PLUGIN);
-        let mut theirs = open_for(&mut store, OTHER_WIN_PLUGIN);
+        let mut store = WinStore::default();
+        let (mine, mut mine_rx) = unbounded_channel::<WinCommand>();
+        let (theirs, mut theirs_rx) = unbounded_channel::<WinCommand>();
+        store.track(Arc::from(WIN_PLUGIN), None, WinSender::new(mine, None));
+        store.track(
+            Arc::from(OTHER_WIN_PLUGIN),
+            None,
+            WinSender::new(theirs, None),
+        );
 
         store.close_plugin(WIN_PLUGIN);
 
         assert!(
-            matches!(mine.try_recv(), Ok(WinEvent::Close)),
+            matches!(mine_rx.try_recv(), Ok(WinCommand::Close)),
             "{WINDOW_LEFT_OPEN}"
         );
-        assert!(theirs.try_recv().is_err(), "{WINDOW_TAKEN_DOWN}");
+        assert!(theirs_rx.try_recv().is_err(), "{WINDOW_TAKEN_DOWN}");
     }
 
     /// A popup opened and closed on every keystroke must not grow the list it
     /// is tracked in for the rest of the run.
     #[test]
     fn a_window_already_gone_is_forgotten_on_the_next_open() {
-        let (floats, _ui) = Floats::recording();
-        let mut store = WinStore::new(floats);
-        let _gone = open_for(&mut store, WIN_PLUGIN);
-        let gone = store.open[WIN_PLUGIN][0];
-        store.floats.close(gone);
+        let mut store = WinStore::default();
+        let (gone, gone_rx) = unbounded_channel::<WinCommand>();
+        store.track(Arc::from(WIN_PLUGIN), None, WinSender::new(gone, None));
+        drop(gone_rx);
 
-        let _live = open_for(&mut store, WIN_PLUGIN);
+        let (live, _live_rx) = unbounded_channel::<WinCommand>();
+        store.track(Arc::from(WIN_PLUGIN), None, WinSender::new(live, None));
 
         assert_eq!(store.open[WIN_PLUGIN].len(), 1);
     }

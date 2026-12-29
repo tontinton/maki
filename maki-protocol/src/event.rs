@@ -16,14 +16,12 @@ use crate::ids::{
 };
 use crate::open_enum::open_enum;
 use crate::session::{SessionTotals, Subscriber};
-use crate::ui::{Hint, Keymap, Segment, StyledLine, UiRequest};
+use crate::ui::StyledLine;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequenced {
     /// Within the subscription's `LogEpoch`. Events of a synthesized prefix
-    /// carry the `seq` the prefix folds up to. A `SessionEvent::Ui`, which
-    /// is never logged, carries the `seq` of the last logged event before
-    /// it, so it is still a resume point and live logged `seq`s still rise.
+    /// carry the `seq` the prefix folds up to.
     pub seq: Seq,
     /// Set on events of a descendant session, which share the root's `seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,21 +212,9 @@ pub enum SessionEvent {
     Config {
         config: SessionConfig,
     },
-    /// The slash commands the session offers now, the host's and the
-    /// plugins' in one catalog, replacing the last list.
+    /// The slash commands the session offers now, replacing the last list.
     Commands {
         commands: Vec<CommandInfo>,
-    },
-    /// Every plugin binding, newest first, replacing the last list. A key a
-    /// client matches here goes back as `UiEvent::Keybind`.
-    Keymaps {
-        keymaps: Vec<Keymap>,
-    },
-    /// The plugins' status hints and segments for this session, every-tab
-    /// ones included, replacing the last ones.
-    Hints {
-        hints: Vec<Hint>,
-        segments: Vec<Segment>,
     },
     Title {
         title: String,
@@ -330,15 +316,6 @@ pub enum SessionEvent {
         /// Set when `reason` is `Failed`.
         failure: Option<Failure>,
         totals: SessionTotals,
-    },
-    /// Plugin UI for this subscriber alone: the client whose command caused
-    /// it, or every attached one for UI nobody caused, each only if its
-    /// `UiSupport` renders it. Never logged, so no catch-up or resume
-    /// repeats it, and `SessionView` ignores it. What a reconnecting client
-    /// must get back is fold state instead (`Keymaps`, `Hints`,
-    /// `Commands`). `by` is always `None`.
-    Ui {
-        request: UiRequest,
     },
     #[serde(skip)]
     Unknown(Value),
@@ -817,16 +794,8 @@ pub struct ToolInfo {
 pub struct CommandInfo {
     pub name: String,
     pub description: String,
-    /// What its arguments look like, for a host command that takes any.
+    /// What its arguments look like, if it takes any.
     pub hint: Option<String>,
-    /// The plugin whose handler runs it for its sender, so the UI it makes
-    /// goes to that client. `None` for the host's own commands, which
-    /// expand into a prompt.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plugin: Option<String>,
-    /// How many arguments a plugin command's handler takes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_args: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -55,7 +55,7 @@ mod tests {
     use maki_protocol::{
         AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
         ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionConfig,
-        SessionEvent, SessionId, StartConfig, Subscriber, UiSupport,
+        SessionEvent, SessionId, StartConfig, Subscriber,
     };
     use maki_providers::Message;
     use maki_storage::StateDir;
@@ -131,7 +131,6 @@ mod tests {
             let subscriber = Subscriber {
                 attendance: Attendance::Interactive,
                 asks,
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: String::new(),

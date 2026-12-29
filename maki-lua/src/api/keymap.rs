@@ -6,13 +6,12 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use maki_agent::{SharedBuf, UiWaker};
 use maki_config::Permission;
 use maki_lua_macro::{lua_fn, lua_table};
-use maki_protocol::BufId;
 use mlua::{AppDataRefMut, Lua, RegistryKey, Result as LuaResult, Table, Value};
 use serde::Serialize;
 use strum::{EnumString, IntoStaticStr};
 
 use crate::api::action::ActionInfo;
-use crate::api::ui::buf::{BufHandle, buf_id};
+use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, pair};
 use crate::key::Key;
@@ -133,29 +132,14 @@ impl ModeState {
     }
 }
 
-/// The buffer a binding is scoped to, named by the `BufId` a client's float
-/// carries. The `Weak` only tells that the buffer is gone, and never keeps
-/// it alive.
-#[derive(Clone, Debug)]
-pub(crate) struct BufScope {
-    id: BufId,
-    alive: Weak<SharedBuf>,
-}
+/// The buffer a binding is scoped to, `None` for a global binding. Weak, so a
+/// binding never keeps its buffer alive. A weak pointer also keeps the memory
+/// from being reused, so comparing addresses never takes a new buffer for one
+/// that is gone.
+type Scope = Option<Weak<SharedBuf>>;
 
-impl BufScope {
-    pub(crate) fn new(buf: &Arc<SharedBuf>) -> Self {
-        Self {
-            id: buf_id(buf),
-            alive: Arc::downgrade(buf),
-        }
-    }
-}
-
-/// `None` for a global binding.
-type Scope = Option<BufScope>;
-
-fn scope_id(scope: &Scope) -> Option<BufId> {
-    scope.as_ref().map(|scope| scope.id)
+fn scope_ptr(scope: &Scope) -> Option<*const SharedBuf> {
+    scope.as_ref().map(Weak::as_ptr)
 }
 
 /// The chat input, as `maki.ui.input` reports it.
@@ -296,13 +280,8 @@ impl KeymapEntry {
         self.buffer.is_none()
     }
 
-    /// The buffer this binding is scoped to, `None` for a global one.
-    pub fn buf(&self) -> Option<BufId> {
-        scope_id(&self.buffer)
-    }
-
-    fn is_for(&self, key: Key, mode: InputMode, buffer: Option<BufId>) -> bool {
-        self.key == key && self.mode == mode && self.buf() == buffer
+    fn is_for(&self, key: Key, mode: InputMode, buffer: Option<*const SharedBuf>) -> bool {
+        self.key == key && self.mode == mode && scope_ptr(&self.buffer) == buffer
     }
 }
 
@@ -350,7 +329,7 @@ impl KeymapReader {
 
     /// Hands {key} to the binding on it in {mode} and reports whether it was
     /// taken. With {buffer}, only the bindings set for that buffer are asked,
-    /// which the host does for each float showing one before it asks the
+    /// which the host does for each window showing one before it asks the
     /// global ones with `None`.
     ///
     /// A key nothing took is reported untaken, and the host goes on to the
@@ -363,9 +342,10 @@ impl KeymapReader {
         &self,
         key: Key,
         mode: InputMode,
-        buffer: Option<BufId>,
+        buffer: Option<&Arc<SharedBuf>>,
         run: impl FnOnce(KeybindTicket) -> bool,
     ) -> bool {
+        let buffer = buffer.map(Arc::as_ptr);
         let snapshot = self.snapshot.load();
         let ticket = snapshot
             .entries
@@ -376,7 +356,7 @@ impl KeymapReader {
     }
 
     /// Whether [`Self::dispatch`] would find a binding, without running it.
-    pub fn is_bound(&self, key: Key, mode: InputMode, buffer: Option<BufId>) -> bool {
+    pub fn is_bound(&self, key: Key, mode: InputMode, buffer: Option<&Arc<SharedBuf>>) -> bool {
         self.dispatch(key, mode, buffer, |_| true)
     }
 }
@@ -510,11 +490,8 @@ impl KeymapStore {
         if !live.load(Ordering::Acquire) {
             return SetOutcome::Stale;
         }
-        self.bindings.retain(|b| {
-            b.buffer
-                .as_ref()
-                .is_none_or(|scope| scope.alive.strong_count() > 0)
-        });
+        self.bindings
+            .retain(|b| b.buffer.as_ref().is_none_or(|buf| buf.strong_count() > 0));
         let buffer = &opts.buffer;
         if opts.unique
             && let Some(owner) = modes.iter().find_map(|&m| self.owner_of(key, m, buffer))
@@ -525,7 +502,7 @@ impl KeymapStore {
         let mut shadowed = None;
         for &mode in modes {
             self.bindings
-                .retain(|b| !(b.is_for(key, mode, scope_id(buffer)) && b.plugin == plugin));
+                .retain(|b| !(b.is_for(key, mode, scope_ptr(buffer)) && b.plugin == plugin));
             shadowed = shadowed.or_else(|| self.owner_of(key, mode, buffer));
             self.bindings.insert(
                 0,
@@ -555,7 +532,7 @@ impl KeymapStore {
         let before = self.bindings.len();
         self.bindings.retain(|b| {
             !(b.plugin.as_ref() == plugin
-                && modes.iter().any(|&m| b.is_for(key, m, scope_id(buffer))))
+                && modes.iter().any(|&m| b.is_for(key, m, scope_ptr(buffer))))
         });
         self.bindings.len() != before
     }
@@ -563,7 +540,7 @@ impl KeymapStore {
     fn owner_of(&self, key: Key, mode: InputMode, buffer: &Scope) -> Option<Arc<str>> {
         self.bindings
             .iter()
-            .find(|b| b.is_for(key, mode, scope_id(buffer)))
+            .find(|b| b.is_for(key, mode, scope_ptr(buffer)))
             .map(|b| Arc::clone(&b.plugin))
     }
 
@@ -751,7 +728,7 @@ fn parse_buffer(opts: Option<&Table>) -> LuaResult<Scope> {
             let handle = ud
                 .borrow::<BufHandle>()
                 .map_err(|_| mlua::Error::runtime(BUFFER_TYPE_ERR))?;
-            Ok(Some(BufScope::new(&handle.buf)))
+            Ok(Some(Arc::downgrade(&handle.buf)))
         }
         _ => Err(mlua::Error::runtime(BUFFER_TYPE_ERR)),
     }
@@ -1081,9 +1058,8 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
-
     use super::*;
+    use test_case::test_case;
 
     const PLUGIN: &str = "plug";
     const OTHER_PLUGIN: &str = "other";
@@ -1114,10 +1090,6 @@ mod tests {
         set_with(store, lua, lhs, plugin, modes, opts)
     }
 
-    fn scope(buf: &Arc<SharedBuf>) -> Scope {
-        Some(BufScope::new(buf))
-    }
-
     fn bind_on(
         store: &mut KeymapStore,
         lua: &Lua,
@@ -1125,7 +1097,7 @@ mod tests {
         buf: &Arc<SharedBuf>,
     ) -> SetOutcome {
         let opts = SetOpts {
-            buffer: scope(buf),
+            buffer: Some(Arc::downgrade(buf)),
             ..SetOpts::default()
         };
         set_with(store, lua, TAB, plugin, &[MODE], opts)
@@ -1167,7 +1139,6 @@ mod tests {
         lhs: &str,
         buffer: Option<&Arc<SharedBuf>>,
     ) -> Option<Arc<str>> {
-        let buffer = buffer.map(buf_id);
         let mut owner = None;
         published(store).dispatch(parsed(lhs), MODE, buffer, |ticket| {
             owner = Some(Arc::clone(ticket.plugin()));
@@ -1487,27 +1458,13 @@ mod tests {
             Some(OTHER_PLUGIN)
         );
 
-        assert!(store.del(parsed(TAB), &[MODE], PLUGIN, &scope(&mine)));
+        assert!(store.del(parsed(TAB), &[MODE], PLUGIN, &Some(Arc::downgrade(&mine))));
         assert_eq!(owner_on(&store, TAB, Some(&mine)), None);
         assert_eq!(
             dispatching_owner(&store, TAB).as_deref(),
             Some(OTHER_PLUGIN),
             "the del left the global binding alone"
         );
-    }
-
-    /// A client matches a buffer's bindings by the `BufId` its float carries.
-    #[test]
-    fn a_buffer_binding_goes_out_under_its_buf_id() {
-        let lua = Lua::new();
-        let mut store = KeymapStore::new();
-        let buf = Arc::new(SharedBuf::new());
-        bind_on(&mut store, &lua, PLUGIN, &buf);
-        global(&mut store, &lua, TAB, OTHER_PLUGIN);
-
-        let keymaps = published(&store).load().wire_keymaps();
-        let scopes: Vec<_> = keymaps.iter().map(|keymap| keymap.buf).collect();
-        assert_eq!(scopes, [None, Some(buf_id(&buf))], "newest first");
     }
 
     /// No window can show a buffer that is gone, and each callback left behind

@@ -21,7 +21,6 @@ mod shell;
 #[cfg(test)]
 mod steers;
 mod stored;
-mod ui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
@@ -47,7 +46,7 @@ use maki_protocol::{
     ConfigChange, Cursor, CursorSide, EndReason, HostInfo, ListFilter, LiveState, McpServerConfig,
     Mode, OpenSession, Policy, QuestionMode, QueueItemId, RejectCode, ResumePoint, SessionApi,
     SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
-    Subscriber, Subscription, SubscriptionId, UiRequest, feature,
+    Subscriber, Subscription, SubscriptionId, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{LOG_FORMAT_VERSION, Message, RequestOptions, ThinkingConfig};
@@ -71,8 +70,6 @@ use self::lists::Lists;
 use self::log::{Ended, EndedLogs};
 use self::paths::{Found, Plans, named_plan};
 use self::shell::Shells;
-use self::ui::CallHold;
-pub use self::ui::{PluginUi, UiEvents, UiHub};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
@@ -211,14 +208,12 @@ pub struct TrustAsk {
 
 /// What a host with these parts does, as [`LocalHost`] says it. A relay
 /// of such hosts says the same.
-pub fn host_info(plugins: bool, plugin_ui: bool) -> HostInfo {
+pub fn host_info(plugins: bool) -> HostInfo {
     let with_plugins = if plugins { PLUGIN_FEATURES } else { &[] };
-    let ui = plugin_ui.then_some(feature::UI);
     let features: BTreeMap<String, u32> = FEATURES
         .iter()
         .chain(with_plugins)
         .copied()
-        .chain(ui)
         .map(|key| (key.to_owned(), FEATURE_VERSION))
         .collect();
     HostInfo {
@@ -244,9 +239,6 @@ pub struct HostParams {
     pub storage: StateDir,
     /// `None` runs sessions no plugin hears of.
     pub lua: Option<LuaHost>,
-    /// `None` serves no plugin UI: it refuses `Command::Ui` and lists no
-    /// plugin commands, since none could run.
-    pub plugin_ui: Option<PluginUi>,
     pub settings: HostSettings,
     /// What [`HostInfo::trusted`] says.
     pub trusted: Option<bool>,
@@ -265,7 +257,6 @@ impl HostParams {
             factory,
             storage,
             lua: None,
-            plugin_ui: None,
             settings: HostSettings::default(),
             trusted: None,
             keep: Keep::Headless,
@@ -735,16 +726,6 @@ enum Request {
     Transcript {
         reply: oneshot::Sender<Transcript>,
     },
-    /// Plugin UI for subscription `to`, or every subscriber with `None`.
-    Ui {
-        to: Option<SubscriptionId>,
-        request: Box<UiRequest>,
-        /// This session's share of a call, marked once a client that
-        /// answers calls got it.
-        call: Option<Arc<CallHold>>,
-    },
-    /// The plugins' lists changed, so the driver folds them in again.
-    PluginLists,
 }
 
 /// A live session's history as its clients know it, each message under its
@@ -840,12 +821,7 @@ impl LocalHost {
             ended: Mutex::new(EndedLogs::new(params.settings.ended_log_bytes)),
             ..Registry::default()
         });
-        if let Some(ui) = &params.plugin_ui {
-            ui.hub
-                .bind(Arc::downgrade(&registry), Arc::downgrade(&ui.events));
-        }
-        let (plugins, plugin_ui) = (params.lua.is_some(), params.plugin_ui.is_some());
-        let mut info = host_info(plugins, plugin_ui);
+        let mut info = host_info(params.lua.is_some());
         info.trusted = params.trusted;
         // The process of a tab goes where its user goes. Any other stays in the
         // folder it loaded its config for.
@@ -1171,7 +1147,6 @@ impl LocalHost {
             trust,
             settings,
             lua: self.params.lua.clone(),
-            plugin_ui: self.params.plugin_ui.clone(),
             wakes,
             recorder,
             writer: Some(writer),
@@ -1344,8 +1319,7 @@ impl SessionApi for LocalHost {
     /// A model switch is checked here, against the session's model policy,
     /// so warming the catalog holds up no other session, and so is a path, whose
     /// disk may never answer. The session's later commands wait for it, since
-    /// commands apply in the order they were sent. Plugin UI input skips that
-    /// line: a keystroke must never wait for a model to resolve.
+    /// commands apply in the order they were sent.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -1354,15 +1328,9 @@ impl SessionApi for LocalHost {
     ) -> Result<CommandAck, ApiError> {
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;
-        let in_order = async {
-            match &cmd {
-                Command::Ui { .. } => None,
-                _ => Some(hosted.sends.lock().await),
-            }
-        };
         // Looked up while it waits its turn, so the paths of many clients hold
         // up a command behind them no longer than one does.
-        let (in_order, path) = join(in_order, hosted.plans.look_up(&cmd)).await;
+        let (in_order, path) = join(hosted.sends.lock(), hosted.plans.look_up(&cmd)).await;
         let model = match &cmd {
             Command::Config {
                 change: ConfigChange::Model { model },
@@ -1871,7 +1839,7 @@ mod tests {
         AskAnswer, AskId, AskKinds, Attendance, ClientInfo, ClientKind, DraftWriters,
         ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
         Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
-        ToolStatus, UiEvent, UiSupport, WinId,
+        ToolStatus,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -1918,10 +1886,9 @@ mod tests {
     const ONE_PRICE: &str = "a client and the file must agree on what the session cost";
     const PANIC_STORED: &str = "an agent that panics must leave all it did on disk";
     const OVERTAKEN: &str = "a later command applied before an earlier one resolved";
-    const ACK_TAKEN: &str = "a keystroke took the ack slot of its key";
+    const ACK_TAKEN: &str = "drafts pushed out the ack of another command";
     /// Real time, since the test that waits on it runs on an unpaused clock.
     const HANG_GUARD: Duration = Duration::from_secs(10);
-    const KEYSTROKE_WAITED: &str = "a keystroke waited on a command still resolving";
     const ANSWERED: &str = "m-answered";
     const KEPT_CONTEXT: u32 = 4321;
     const FORK_MEASURED_ALL: &str = "a fork at a cursor kept the source's whole measure";
@@ -2691,7 +2658,6 @@ maki.api.register_tool({
         Subscriber {
             attendance,
             asks,
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),
@@ -3763,9 +3729,9 @@ maki.api.register_tool({
         host.close(session).await.unwrap();
     }
 
-    /// A client that renders more, answers otherwise and draws floats
-    /// attaches mid-run. The tool set and every earlier message stay as
-    /// they were, so the prompt cache holds (decision 6).
+    /// A client that renders more and answers otherwise attaches mid-run. The
+    /// tool set and every earlier message stay as they were, so the prompt
+    /// cache holds (decision 6).
     #[tokio::test(start_paused = true)]
     async fn attaching_another_client_keeps_requests_append_only() {
         let state = TempDir::new().unwrap();
@@ -3786,10 +3752,6 @@ maki.api.register_tool({
                 auth: true,
                 trust: true,
                 plugin: true,
-            },
-            ui: UiSupport {
-                floats: true,
-                calls: true,
             },
             ..interactive()
         };
@@ -3835,33 +3797,6 @@ maki.api.register_tool({
 
         drop(resolving);
         assert_eq!(later.await, Ok(CommandAck::Accepted));
-        host.close(session).await.unwrap();
-    }
-
-    /// Plugin UI input is no retried intent. A keystroke neither waits for
-    /// a command still resolving nor keeps an ack, so it never evicts a
-    /// prompt's ack, and its key stays free.
-    #[tokio::test]
-    async fn a_keystroke_skips_the_send_order_and_the_ack_cache() {
-        let state = TempDir::new().unwrap();
-        let cwd = TempDir::new().unwrap();
-        let host = scripted_host(Vec::new(), &state);
-        let (session, subscription) = subscribed(&host, &cwd).await;
-        let hosted = host.live(&session).unwrap();
-        let resolving = hosted.sends.lock().await;
-
-        let closed = Command::Ui {
-            event: UiEvent::Closed { win: WinId(0) },
-        };
-        time::timeout(HANG_GUARD, send(&host, &subscription, FIRST, closed))
-            .await
-            .expect(KEYSTROKE_WAITED);
-        drop(resolving);
-
-        let reused = host
-            .send(&subscription.id, CommandKey(FIRST.into()), draft())
-            .await;
-        assert_eq!(reused, Ok(CommandAck::Accepted), "{ACK_TAKEN}");
         host.close(session).await.unwrap();
     }
 

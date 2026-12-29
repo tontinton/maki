@@ -94,7 +94,7 @@ mod tests {
     use maki_protocol::{
         ApiError, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command,
         CommandKey, ExcludedTools, McpStatus, OpenSession, Policy, QuestionMode, Sequenced,
-        SessionApi, SessionId, SessionView, StartConfig, Subscriber, UiSupport,
+        SessionApi, SessionId, SessionView, StartConfig, Subscriber,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -193,7 +193,6 @@ command = ["/nonexistent/mcp-server"]
             let subscriber = Subscriber {
                 attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),

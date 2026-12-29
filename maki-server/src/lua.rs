@@ -17,12 +17,10 @@ use maki_agent::{AgentMode, Envelope, RunOrigin, SessionEndReason};
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_lua::{EventHandle, MoveOutcome};
-use maki_protocol::{Ask, AskId, SessionId, SubscriptionId, ToolCallId, UiEvent};
+use maki_protocol::{Ask, AskId, SessionId, ToolCallId};
 use maki_providers::provider::BoxFuture;
 use maki_storage::id::{MakiId, SessionRef};
 use tokio::sync::oneshot;
-
-use crate::host::UiEvents;
 
 const ASK_PERMISSION: &str = "permission";
 const ASK_QUESTION: &str = "question";
@@ -147,13 +145,6 @@ impl LuaHost {
             },
         );
         session
-    }
-}
-
-/// Taken off the Lua thread, as a key sent straight into a window is.
-impl UiEvents for LuaHost {
-    fn event(&self, from: Option<&SubscriptionId>, event: UiEvent) {
-        self.handle.ui_event(from, event);
     }
 }
 

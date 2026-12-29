@@ -47,19 +47,6 @@ id!(
     AskId(String)
 );
 id!(
-    /// A plugin buffer. Several windows can show one, and its lines change
-    /// in all of them at once.
-    BufId(u32),
-    Copy
-);
-id!(
-    /// One plugin window, minted by the host at each open and never reused
-    /// while it runs, so a late event for a closed window never reaches a
-    /// newer one on the same buffer.
-    WinId(u32),
-    Copy
-);
-id!(
     /// Picked by the client, like a `CommandKey`, so it can show the answer
     /// before the host has acknowledged the question.
     BtwId(String)

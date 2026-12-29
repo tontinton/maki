@@ -11,7 +11,6 @@ use crate::event::PermissionRule;
 use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ShellId, ToolCallId};
 use crate::open_enum::open_enum;
 use crate::session::{ApiError, Attendance, feature};
-use crate::ui::UiEvent;
 
 /// An intent. The host answers with events, never by mutating client state.
 /// The events a command causes carry its sender in `Sequenced::by`. A host
@@ -184,12 +183,6 @@ pub enum Command {
     McpToggle {
         server: String,
         enabled: bool,
-    },
-    /// Input to plugin UI. The sender is the client the UI it causes goes
-    /// to (decision 23). It is no retried intent: the host keeps no ack for
-    /// its key and lets it pass commands still resolving.
-    Ui {
-        event: UiEvent,
     },
     /// Changes how the sender's own subscription attends asks, as
     /// `Subscriber` set them at subscribe, with no new subscription and no

@@ -118,7 +118,7 @@ mod tests {
         AskAnswer, AskId, AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
         ConfigChange, Cursor, CursorSide, ExcludedTools, OpenSession, Policy, PromptInput,
         QuestionMode, RunOutcome, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
-        SubscribeRequest, Subscriber, Subscription, TrustAnswer, UiSupport,
+        SubscribeRequest, Subscriber, Subscription, TrustAnswer,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{AgentError, Model, Timeouts};
@@ -190,7 +190,6 @@ mod tests {
                 subscriber: Subscriber {
                     attendance: Attendance::Interactive,
                     asks,
-                    ui: UiSupport::default(),
                     client: ClientInfo {
                         name: CLIENT.into(),
                         version: CLIENT.into(),

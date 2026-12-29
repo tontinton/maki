@@ -659,7 +659,7 @@ mod tests {
     const PROMPT: &str = "run the build";
     const NEXT_PROMPT: &str = "and the tests";
     const GREET: &str = "project:greet";
-    const PLUGIN_COMMAND: &str = "review";
+    const FIX: &str = "user:fix";
     const BASH: &str = "bash";
     const CALL: &str = "toolu_bash";
     const ASK: &str = "ask-1";
@@ -1146,20 +1146,18 @@ mod tests {
 
     /// The host expands them, so they go out as they were typed.
     #[test_case(GREET, "world" ; "a_custom_command")]
-    #[test_case(PLUGIN_COMMAND, "" ; "a_command_of_a_plugin")]
+    #[test_case(FIX, "" ; "one_that_takes_no_arguments")]
     fn the_palette_offers_what_the_host_runs(name: &str, args: &str) {
-        let offered = |name: &str, hint: Option<&str>, plugin: Option<&str>| CommandInfo {
+        let offered = |name: &str, hint: Option<&str>| CommandInfo {
             name: name.into(),
             description: PROMPT.into(),
             hint: hint.map(str::to_owned),
-            plugin: plugin.map(str::to_owned),
-            max_args: plugin.map(|_| 1),
         };
         let mut there = There::open(SessionView {
             commands: vec![
-                offered("compact", Some("[what]"), None),
-                offered(GREET, Some("<who>"), None),
-                offered(PLUGIN_COMMAND, None, Some(BASH)),
+                offered("compact", Some("[what]")),
+                offered(GREET, Some("<who>")),
+                offered(FIX, None),
             ],
             ..view_with(config())
         });
@@ -1465,10 +1463,12 @@ mod tests {
     #[test]
     fn a_command_of_a_bundled_plugin_says_that_it_is_not_there() {
         for (name, _) in PLUGIN_COMMANDS.iter().skip(1) {
-            let mut there = There::open(view_with(config()));
-            let actions = there.run(&format!("/{name}"), "");
-            assert!(actions.is_empty(), "{name}");
-            assert_eq!(there.flash(), NOT_HERE_MSG, "{name}");
+            for args in ["", "more words than one"] {
+                let mut there = There::open(view_with(config()));
+                let actions = there.run(&format!("/{name}"), args);
+                assert!(actions.is_empty(), "{name} {args}");
+                assert_eq!(there.flash(), NOT_HERE_MSG, "{name} {args}");
+            }
         }
     }
 

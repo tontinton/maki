@@ -26,7 +26,7 @@ use maki_protocol::{
     CommandKey, DropReason, EventStream, HostInfo, ListFilter, LiveState, McpServerConfig,
     OpenSession, Policy, QueueItem, QueuedWork, RejectCode, Sequenced, SessionApi, SessionEvent,
     SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, UiSupport, feature,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, feature,
 };
 use maki_server::{HostSettings, host_info};
 use maki_storage::StateDir;
@@ -1497,7 +1497,6 @@ fn reader(session: &SessionId) -> SubscribeRequest {
         subscriber: Subscriber {
             attendance: Attendance::Unattended,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: DAEMON_CLIENT.into(),
                 version: VERSION.into(),
@@ -1965,7 +1964,7 @@ impl SessionApi for Supervisor {
     /// The same as a worker says, since every worker is this build's `maki
     /// acp`.
     fn info(&self) -> HostInfo {
-        host_info(true, false)
+        host_info(true)
     }
 }
 

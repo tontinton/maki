@@ -110,7 +110,6 @@ impl Offline {
             | Command::Shell { .. }
             | Command::RemovePermissionRule { .. }
             | Command::EndInput
-            | Command::Ui { .. }
             | Command::Cancel {
                 target: CancelTarget::All | CancelTarget::Unknown(_),
             }
@@ -327,11 +326,6 @@ impl Outbox {
             key,
             command,
         };
-        if let Some(conn) = &live
-            && matches!(params.command, Command::Ui { .. })
-        {
-            return keystroke(conn, &params);
-        }
         let bytes = match serde_json::to_vec(&params.command) {
             Ok(encoded) => encoded.len(),
             Err(e) => return refused(internal(&e)),
@@ -378,15 +372,6 @@ fn answered(acked: Acked) -> BoxFuture<'static, Acked> {
 
 fn refused(error: ApiError) -> BoxFuture<'static, Acked> {
     answered(Err(error))
-}
-
-/// Input to plugin UI passes the commands before it, as on the host, and is
-/// never sent again.
-fn keystroke(conn: &Connection, params: &SendParams) -> BoxFuture<'static, Acked> {
-    match request(conn, SEND, params) {
-        Ok(answer) => async move { read(SEND, answer.await) }.boxed(),
-        Err(e) => refused(e),
-    }
 }
 
 /// Serves one connection after the other, until the host is gone or the

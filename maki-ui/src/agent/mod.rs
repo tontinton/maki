@@ -25,7 +25,6 @@ use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_lua::EventHandle;
 use maki_protocol::{
     AskKinds, Attendance, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber,
-    UiSupport,
 };
 use maki_providers::Model;
 use maki_server::persist::{Asked, Recorder};
@@ -417,7 +416,6 @@ fn tui_subscriber() -> Subscriber {
             question: true,
             ..AskKinds::default()
         },
-        ui: UiSupport::default(),
         client: ClientInfo {
             name: CLIENT_NAME.into(),
             version: CLIENT_VERSION.into(),

@@ -65,7 +65,7 @@ use maki_protocol::{
     CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters,
     ExcludedTools, Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, RunCause,
     Sequenced, SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent,
-    SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus, UiSupport,
+    SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
 use maki_providers::{
@@ -1842,7 +1842,6 @@ async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
         subscriber: Subscriber {
             attendance: Attendance::Interactive,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: WORK.into(),
                 version: String::new(),

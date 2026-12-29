@@ -305,8 +305,7 @@ mod tests {
         Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo,
         ClientKind, Command, CommandKey, CommittedMessage, Cursor, CursorSide, ExcludedTools,
         ListFilter, LiveState, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
-        Seq, Sequenced, SessionApi, SessionId, StartConfig, Subscriber, TrustAnswer, UiSupport,
-        feature,
+        Seq, Sequenced, SessionApi, SessionId, StartConfig, Subscriber, TrustAnswer, feature,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -429,7 +428,6 @@ mod tests {
                     trust: true,
                     ..AskKinds::default()
                 },
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),

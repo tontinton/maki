@@ -278,7 +278,6 @@ mod tests {
         Ask, AskAnswer, AskId, AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind,
         ExcludedTools, OpenSession, PermissionAnswer, PermissionRules, Policy, PromptInput,
         QuestionMode, RejectCode, SessionApi, SessionId, StartConfig, Subscriber, ToolStatus,
-        UiSupport,
     };
     use maki_providers::test_support::isolated_home;
     use maki_storage::{StateDir, paths};
@@ -409,7 +408,6 @@ mod tests {
                     permission: true,
                     ..AskKinds::default()
                 },
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),

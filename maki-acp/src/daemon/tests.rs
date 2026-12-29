@@ -24,7 +24,7 @@ use maki_protocol::{
     LogEpoch, McpServerConfig, Mode, NameValue, OpenSession, PermissionAnswer, Policy, PromptInput,
     QuestionMode, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, Seq, Sequenced,
     SessionApi, SessionEvent, SessionId, SessionInfo, SessionSummary, SessionView, StartConfig,
-    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TrustAnswer, UiSupport,
+    SubscribeRequest, Subscriber, Subscription, SubscriptionId, TrustAnswer,
 };
 use maki_providers::Role;
 use maki_server::testing::{self, ScriptedProvider, Turn, guarded_call};
@@ -428,7 +428,6 @@ fn subscribe_request(session: &SessionId) -> SubscribeRequest {
         subscriber: Subscriber {
             attendance: Attendance::Interactive,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: String::new(),
@@ -898,12 +897,7 @@ async fn a_dropped_link_leaves_the_run_going_and_the_client_replays_it() {
         .expect(NOT_SENT);
     seen.extend(through_run_end(&mut watched.events).await);
 
-    // A `Ui` delivery is never logged and shares the seq before it.
-    let seqs: Vec<u64> = seen
-        .iter()
-        .filter(|event| !matches!(event.event, SessionEvent::Ui { .. }))
-        .map(|event| event.seq.0)
-        .collect();
+    let seqs: Vec<u64> = seen.iter().map(|event| event.seq.0).collect();
     assert!(
         seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
         "{LOST_OR_REPEATED}: {seqs:?}"

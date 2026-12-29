@@ -15,15 +15,12 @@ use crate::command::{Command, Cursor, Mode};
 use crate::event::Sequenced;
 use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, SubscriptionId};
 use crate::open_enum::open_enum;
-use crate::ui::UiSupport;
 
 pub const NOT_SUPPORTED_BY_HOST: &str = "is not supported by host";
 
-/// The logged events, with the plugin UI meant for this subscriber
-/// (`SessionEvent::Ui`) between them in the order the host made it. Ends
-/// after `SessionEnded`, on `detach`, or when a rebind takes the
-/// subscription over. Ending otherwise means the connection or the host went
-/// away, and the client subscribes again from its last resume point,
+/// The logged events. Ends after `SessionEnded`, on `detach`, or when a rebind
+/// takes the subscription over. Ending otherwise means the connection or the
+/// host went away, and the client subscribes again from its last resume point,
 /// rebinding its subscription. The host drops a subscriber that falls too
 /// far behind instead of buffering without bound, and it rebinds the same way.
 pub type EventStream = Pin<Box<dyn Stream<Item = Sequenced> + Send>>;
@@ -53,9 +50,7 @@ pub trait SessionApi: Send + Sync {
     /// log no longer holds) it is a prefix the host synthesizes from the
     /// fold: ordinary events like `HistoryReset`, the full-replace state
     /// events, open runs and pending asks, so folding it gives the current
-    /// view. There is no separate snapshot type. Neither holds a
-    /// `SessionEvent::Ui`: plugin UI reaches only the streams attached when
-    /// it is made.
+    /// view. There is no separate snapshot type.
     async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError>;
     /// Ends one subscription for good and leaves the session running. It
     /// leaves `Clients` at once and cannot be rebound. Its pending asks
@@ -305,8 +300,6 @@ pub mod feature {
     pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
     pub const REMOVE_PERMISSION_RULE: &str = "remove_permission_rule";
     pub const MCP_TOGGLE: &str = "mcp_toggle";
-    /// `Command::Ui`: the host serves plugin UI.
-    pub const UI: &str = "ui";
     pub const ATTEND: &str = "attend";
     pub const CANCEL: &str = "cancel";
     pub const CANCEL_SUBAGENT: &str = "cancel_subagent";
@@ -515,7 +508,6 @@ pub struct Subscriber {
     /// This and `asks` change by `Command::Attend`, or by a rebind.
     pub attendance: Attendance,
     pub asks: AskKinds,
-    pub ui: UiSupport,
     pub client: ClientInfo,
 }
 

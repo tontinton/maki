@@ -26,7 +26,7 @@ use maki_protocol::{
     CommandAck, CommandKey, HostInfo, ListFilter, LogEpoch, OpenSession, PermissionAnswer,
     PermissionRule, PromptInput, RejectCode, RuleEffect, RuleLayer, Seq, Sequenced, SessionApi,
     SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    Subscription, SubscriptionId, ToolCallId, UiSupport,
+    Subscription, SubscriptionId, ToolCallId,
 };
 use maki_providers::LOG_FORMAT_VERSION;
 use maki_server::testing::{Case, Turn, Watch, guarded_call, scripted_host};
@@ -303,7 +303,6 @@ fn subscriber() -> Subscriber {
             permission: true,
             ..AskKinds::default()
         },
-        ui: UiSupport::default(),
         client: ClientInfo {
             name: CLIENT.into(),
             version: CLIENT.into(),

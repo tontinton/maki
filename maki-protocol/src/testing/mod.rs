@@ -280,7 +280,7 @@ mod tests {
     use super::*;
     use crate::{
         AskKinds, Attendance, ClientInfo, ClientKind, HostInfo, PromptInput, RunCause, RunId,
-        Subscriber, UiSupport,
+        Subscriber,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -332,7 +332,6 @@ mod tests {
             subscriber: Subscriber {
                 attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),

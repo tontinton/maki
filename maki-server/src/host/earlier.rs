@@ -464,7 +464,7 @@ mod tests {
         AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, Cursor,
         CursorSide, ExcludedTools, LiveState, OpenSession, Policy, PromptInput, QuestionMode,
         Sequenced, SessionApi, SessionView, StartConfig, SubscribeRequest, Subscriber,
-        Subscription, ThreadView, ToolStatus, UiSupport,
+        Subscription, ThreadView, ToolStatus,
     };
     use maki_providers::{ImageMediaType, Role, TaskAnswer, TaskSettled};
     use maki_storage::StateDir;
@@ -717,7 +717,6 @@ mod tests {
                 subscriber: Subscriber {
                     attendance: Attendance::Interactive,
                     asks: AskKinds::default(),
-                    ui: UiSupport::default(),
                     client: ClientInfo {
                         name: CLIENT.into(),
                         version: CLIENT.into(),

@@ -304,12 +304,11 @@ fn slash_name(command: &CommandInfo) -> String {
     format!("{COMMAND_PREFIX}{}", command.name)
 }
 
-/// A command of the host itself that takes any says so with a hint.
+/// One that takes any says so with a hint.
 fn max_args(command: &CommandInfo) -> usize {
-    match (command.max_args, &command.hint) {
-        (Some(max), _) => usize::try_from(max).unwrap_or(usize::MAX),
-        (None, Some(_)) => usize::MAX,
-        (None, None) => 0,
+    match command.hint {
+        Some(_) => usize::MAX,
+        None => 0,
     }
 }
 

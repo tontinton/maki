@@ -3,32 +3,55 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
+use maki_agent::UiWaker;
 use maki_lua_macro::{lua_class, lua_fn};
-use maki_protocol::{FloatPatch, UiRequest, WinId};
 use mlua::{AnyUserData, Lua, Result as LuaResult, Table};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 
-use super::float::Floats;
-use super::wire::{float_patch, wire_count};
 use super::{parse_footer, try_parse_dimension};
-use crate::api::util::command::{Anchor, Border, FloatConfigPatch, Split, TitlePos, WinEvent};
+use crate::api::util::command::{
+    Anchor, Border, FloatConfigPatch, Split, TitlePos, WinCommand, WinEvent,
+};
 use crate::api::util::convert::TableExt;
 use crate::docs::{FnDoc, ParamDoc};
+
+/// A window's command channel that also wakes the UI. The UI drains these on a
+/// tick, so without the wake a popup redrawn on every keystroke would lag the
+/// typing by up to a whole poll.
+#[derive(Clone)]
+pub(crate) struct WinSender {
+    tx: UnboundedSender<WinCommand>,
+    waker: Option<UiWaker>,
+}
+
+impl WinSender {
+    pub fn new(tx: UnboundedSender<WinCommand>, waker: Option<UiWaker>) -> Self {
+        Self { tx, waker }
+    }
+
+    /// False once the UI side has gone.
+    pub fn send(&self, cmd: WinCommand) -> bool {
+        let sent = self.tx.send(cmd).is_ok();
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+        sent
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
 
 /// All mutable state is atomic so every Lua method takes a shared
 /// borrow and `recv` never needs to re-borrow mutably after waking.
 /// mlua's userdata lock is exclusive even for shared borrows, so `recv`
 /// additionally must not hold any borrow across its await; see below.
-///
-/// Lua owns it, so it can drop inside a GC sweep. Its drop closes the float
-/// on the host, which takes only the float table's lock (never held across
-/// a Lua call) and touches no Lua.
 pub(crate) struct WinHandle {
-    win: WinId,
-    floats: Floats,
     event_rx: Arc<AsyncMutex<UnboundedReceiver<WinEvent>>>,
+    cmd_tx: WinSender,
     closed: AtomicBool,
     visible: AtomicBool,
     init_width: u16,
@@ -37,17 +60,15 @@ pub(crate) struct WinHandle {
 
 impl WinHandle {
     pub fn new(
-        win: WinId,
-        floats: Floats,
         event_rx: UnboundedReceiver<WinEvent>,
+        cmd_tx: WinSender,
         init_width: u16,
         init_height: u16,
         visible: bool,
     ) -> Self {
         Self {
-            win,
-            floats,
             event_rx: Arc::new(AsyncMutex::new(event_rx)),
+            cmd_tx,
             closed: AtomicBool::new(false),
             visible: AtomicBool::new(visible),
             init_width,
@@ -59,24 +80,13 @@ impl WinHandle {
         if self.closed.swap(true, Relaxed) {
             return;
         }
-        self.floats.close(self.win);
+        self.cmd_tx.send(WinCommand::Close);
     }
 
-    fn send(&self, request: UiRequest) {
-        if !self.floats.send(self.win, request) {
+    fn send(&self, cmd: WinCommand) {
+        if !self.cmd_tx.send(cmd) {
             self.closed.store(true, Relaxed);
         }
-    }
-
-    fn patch(&self, patch: FloatPatch) {
-        self.send(UiRequest::FloatPatch {
-            win: self.win,
-            patch,
-        });
-    }
-
-    fn is_gone(&self) -> bool {
-        !self.floats.is_open(self.win)
     }
 }
 
@@ -242,7 +252,7 @@ fn set_config(_lua: &Lua, this: &WinHandle, opts: Table) -> LuaResult<()> {
         col: opts.opt::<i16>("col")?.map(Some),
         ..parse_config_patch(&opts)
     };
-    this.patch(float_patch(patch));
+    this.send(WinCommand::SetConfig(patch));
     Ok(())
 }
 
@@ -261,10 +271,7 @@ fn set_cursor(_lua: &Lua, this: &WinHandle, row: usize) -> LuaResult<()> {
     if this.closed.load(Relaxed) {
         return Ok(());
     }
-    this.send(UiRequest::FloatCursor {
-        win: this.win,
-        row: wire_count(row.saturating_sub(1)),
-    });
+    this.send(WinCommand::SetCursor(row.saturating_sub(1)));
     Ok(())
 }
 
@@ -291,7 +298,7 @@ fn close(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
 /// end
 #[lua_fn]
 fn is_open(_lua: &Lua, this: &WinHandle) -> LuaResult<bool> {
-    if !this.closed.load(Relaxed) && this.is_gone() {
+    if !this.closed.load(Relaxed) && this.cmd_tx.is_disconnected() {
         this.closed.store(true, Relaxed);
     }
     Ok(!this.closed.load(Relaxed))
@@ -308,10 +315,7 @@ fn show(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
         return Ok(());
     }
     this.visible.store(true, Relaxed);
-    this.patch(FloatPatch {
-        visible: Some(true),
-        ..FloatPatch::default()
-    });
+    this.send(WinCommand::SetVisible(true));
     Ok(())
 }
 
@@ -332,10 +336,7 @@ fn hide(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
         return Ok(());
     }
     this.visible.store(false, Relaxed);
-    this.patch(FloatPatch {
-        visible: Some(false),
-        ..FloatPatch::default()
-    });
+    this.send(WinCommand::SetVisible(false));
     Ok(())
 }
 
@@ -344,7 +345,7 @@ fn hide(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
 /// @return (boolean) true if visible.
 #[lua_fn]
 fn is_visible(_lua: &Lua, this: &WinHandle) -> LuaResult<bool> {
-    if !this.closed.load(Relaxed) && this.is_gone() {
+    if !this.closed.load(Relaxed) && this.cmd_tx.is_disconnected() {
         this.closed.store(true, Relaxed);
     }
     Ok(this.visible.load(Relaxed) && !this.closed.load(Relaxed))
@@ -377,78 +378,93 @@ lua_class! {
 
 #[cfg(test)]
 mod tests {
-    use std::iter;
-
-    use maki_agent::SharedBuf;
-    use maki_protocol::UiEvent;
-    use test_case::test_case;
     use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::sync::mpsc::UnboundedSender;
+    use tokio::sync::mpsc::unbounded_channel;
     use tokio::task::{LocalSet, spawn_local, yield_now};
 
     use super::*;
-    use crate::api::ui::wire::{Routed, UiTarget, float_options};
     use crate::api::util::command::FloatConfig;
     use crate::key::Key;
 
-    fn requests(ui: &mut UnboundedReceiver<Routed>) -> Vec<UiRequest> {
-        iter::from_fn(|| ui.try_recv().ok())
-            .map(|routed| routed.request)
-            .collect()
-    }
+    const NOT_WOKEN: &str = "a command the UI only reads on a tick has to wake it";
 
-    fn closes(ui: &mut UnboundedReceiver<Routed>, win: WinId) -> usize {
-        requests(ui)
-            .into_iter()
-            .filter(|request| *request == UiRequest::FloatClose { win })
-            .count()
-    }
-
-    fn make_handle() -> (Floats, UnboundedReceiver<Routed>, WinHandle) {
-        let (floats, rx) = Floats::recording();
-        let (win, events) = floats.open(
-            &Arc::new(SharedBuf::new()),
-            UiTarget::Every,
-            None,
-            true,
-            float_options(&FloatConfig::default()),
-        );
-        let handle = WinHandle::new(win, floats.clone(), events, 80, 24, true);
-        (floats, rx, handle)
+    fn make_channels() -> (
+        UnboundedSender<WinEvent>,
+        UnboundedReceiver<WinCommand>,
+        WinHandle,
+    ) {
+        let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
+        let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
+        let handle = WinHandle::new(event_rx, WinSender::new(cmd_tx, None), 80, 24, true);
+        (event_tx, cmd_rx, handle)
     }
 
     #[test]
     fn close_is_idempotent_including_drop() {
-        let (_floats, mut ui, handle) = make_handle();
-        let win = handle.win;
+        let (_event_tx, mut cmd_rx, handle) = make_channels();
         handle.close();
         assert!(handle.closed.load(Relaxed));
         handle.close();
         drop(handle);
-        assert_eq!(closes(&mut ui, win), 1);
+        assert!(matches!(cmd_rx.try_recv(), Ok(WinCommand::Close)));
+        assert!(cmd_rx.try_recv().is_err());
     }
 
     #[test]
     fn drop_auto_closes() {
-        let (floats, mut ui, handle) = make_handle();
-        let win = handle.win;
+        let (_event_tx, mut cmd_rx, handle) = make_channels();
         drop(handle);
-        assert!(!floats.is_open(win));
-        assert_eq!(closes(&mut ui, win), 1);
+        assert!(matches!(cmd_rx.try_recv(), Ok(WinCommand::Close)));
     }
 
     #[test]
-    fn a_float_the_client_closed_reads_as_closed() {
-        let (floats, _ui, handle) = make_handle();
-        floats.take_event(None, UiEvent::Closed { win: handle.win });
-        assert!(handle.is_gone());
-        handle.patch(FloatPatch::default());
+    fn close_does_not_panic_when_receiver_dropped() {
+        let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
+        let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
+        let handle = WinHandle::new(event_rx, WinSender::new(cmd_tx, None), 80, 24, true);
+        drop(cmd_rx);
+        handle.close();
+        assert!(handle.closed.load(Relaxed));
+        drop(event_tx);
+    }
+
+    #[test]
+    fn every_command_wakes_the_ui_once_until_it_looks() {
+        let (_event_tx, event_rx) = unbounded_channel::<WinEvent>();
+        let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
+        let waker = UiWaker::default();
+        let handle = WinHandle::new(
+            event_rx,
+            WinSender::new(cmd_tx, Some(waker.clone())),
+            80,
+            24,
+            true,
+        );
+
+        handle.send(WinCommand::SetVisible(false));
+        handle.send(WinCommand::SetVisible(true));
+        assert!(waker.take_wake(), "{NOT_WOKEN}");
+        assert!(!waker.take_wake(), "two commands are one frame");
+        assert_eq!(cmd_rx.len(), 2);
+
+        handle.close();
+        assert!(waker.take_wake(), "{NOT_WOKEN}");
+    }
+
+    #[test]
+    fn send_detects_disconnect() {
+        let (_event_tx, cmd_rx, handle) = make_channels();
+        drop(cmd_rx);
+        assert!(!handle.closed.load(Relaxed));
+        handle.send(WinCommand::SetVisible(true));
         assert!(handle.closed.load(Relaxed));
     }
 
     #[tokio::test]
     async fn recv_timeout_returns_timeout_event() {
         let lua = mlua::Lua::new();
-        let (_floats, _ui, handle) = make_handle();
+        let (_event_tx, _cmd_rx, handle) = make_channels();
         lua.globals().set("win", handle).unwrap();
         let ty: String = lua
             .load("return win:recv(5).type")
@@ -461,14 +477,12 @@ mod tests {
     #[tokio::test]
     async fn recv_timeout_delivers_pending_event() {
         let lua = mlua::Lua::new();
-        let (floats, _ui, handle) = make_handle();
-        floats.take_event(
-            None,
-            UiEvent::Key {
-                win: handle.win,
-                key: "<CR>".into(),
-            },
-        );
+        let (event_tx, _cmd_rx, handle) = make_channels();
+        event_tx
+            .send(WinEvent::Key {
+                key: Key::parse("<CR>").unwrap(),
+            })
+            .unwrap();
         lua.globals().set("win", handle).unwrap();
         let got: String = lua
             .load("local ev = win:recv(1000) return ev.type .. ':' .. ev.key")
@@ -481,8 +495,7 @@ mod tests {
     #[tokio::test]
     async fn win_methods_work_while_recv_is_parked() {
         let lua = mlua::Lua::new();
-        let (floats, mut ui, handle) = make_handle();
-        let win = handle.win;
+        let (event_tx, mut cmd_rx, handle) = make_channels();
         lua.globals().set("win", handle).unwrap();
         LocalSet::new()
             .run_until(async {
@@ -494,48 +507,51 @@ mod tests {
                     yield_now().await;
                 }
                 lua.load("win:set_cursor(3)").exec_async().await.unwrap();
-                floats.take_event(
-                    None,
-                    UiEvent::Key {
-                        win,
-                        key: Key::parse("x").unwrap().notation(),
-                    },
-                );
+                event_tx
+                    .send(WinEvent::Key {
+                        key: Key::parse("x").unwrap(),
+                    })
+                    .unwrap();
                 assert_eq!(recv_task.await.unwrap().unwrap(), "key");
             })
             .await;
-        assert!(requests(&mut ui).contains(&UiRequest::FloatCursor { win, row: 2 }));
-    }
-
-    fn patch_of(source: &str) -> FloatPatch {
-        let lua = mlua::Lua::new();
-        let (_floats, mut ui, handle) = make_handle();
-        lua.globals().set("win", handle).unwrap();
-        lua.load(source).exec().unwrap();
-        requests(&mut ui)
-            .into_iter()
-            .find_map(|request| match request {
-                UiRequest::FloatPatch { patch, .. } => Some(patch),
-                _ => None,
-            })
-            .expect("expected a float patch")
-    }
-
-    #[test_case("win:set_config({ title = \"t\" })", None ; "absent_key_keeps_the_flag")]
-    #[test_case("win:set_config({ needs_input = false })", Some(false) ; "false_clears_the_flag")]
-    fn set_config_touches_needs_input_only_when_given(source: &str, needs_input: Option<bool>) {
-        assert_eq!(patch_of(source).needs_input, needs_input);
+        assert!(matches!(cmd_rx.try_recv(), Ok(WinCommand::SetCursor(2))));
     }
 
     #[test]
-    fn hide_patches_visibility_only() {
-        let patch = patch_of("win:hide()");
+    fn set_config_without_needs_input_keeps_flag() {
+        let lua = mlua::Lua::new();
+        let (_event_tx, mut cmd_rx, handle) = make_channels();
+        lua.globals().set("win", handle).unwrap();
+        lua.load("win:set_config({ title = \"t\" })")
+            .exec()
+            .unwrap();
+        let Ok(WinCommand::SetConfig(patch)) = cmd_rx.try_recv() else {
+            panic!("expected SetConfig command");
+        };
         assert_eq!(
-            patch,
-            FloatPatch {
-                visible: Some(false),
-                ..FloatPatch::default()
-            }
+            patch.needs_input, None,
+            "absent key must not touch the flag"
         );
+        let mut cfg = FloatConfig {
+            needs_input: true,
+            ..FloatConfig::default()
+        };
+        cfg.apply_patch(patch);
+        assert!(cfg.needs_input, "patch without the key must keep the flag");
+    }
+
+    #[test]
+    fn set_config_with_needs_input_false_clears_flag() {
+        let lua = mlua::Lua::new();
+        let (_event_tx, mut cmd_rx, handle) = make_channels();
+        lua.globals().set("win", handle).unwrap();
+        lua.load("win:set_config({ needs_input = false })")
+            .exec()
+            .unwrap();
+        let Ok(WinCommand::SetConfig(patch)) = cmd_rx.try_recv() else {
+            panic!("expected SetConfig command");
+        };
+        assert_eq!(patch.needs_input, Some(false));
     }
 }

@@ -126,7 +126,6 @@ mod tests {
         AskKinds, Attendance, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command,
         CommandKey, ConfigChange, Cursor, CursorSide, ExcludedTools, OpenSession, PlanFile, Policy,
         PromptInput, QuestionMode, Sequenced, SessionApi, SessionId, StartConfig, Subscriber,
-        UiSupport,
     };
     use tempfile::TempDir;
     use test_case::test_case;
@@ -270,7 +269,6 @@ mod tests {
         let subscriber = Subscriber {
             attendance: Attendance::Interactive,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),

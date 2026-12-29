@@ -16,7 +16,6 @@ use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
     EventStream, LogEpoch, MessageId, OpenSession, PromptInput, QueueItemId, RunId, Seq,
     SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subscription, SubscriptionId,
-    UiEvent, WinId,
 };
 use maki_providers::Role;
 use maki_server::testing::{Turn, Watch, body_runner, scripted_host};
@@ -478,12 +477,6 @@ fn cancel(target: CancelTarget) -> Command {
     Command::Cancel { target }
 }
 
-fn keystroke() -> Command {
-    Command::Ui {
-        event: UiEvent::Closed { win: WinId(1) },
-    }
-}
-
 fn compact() -> Command {
     Command::Compact { instructions: None }
 }
@@ -700,7 +693,6 @@ async fn an_ack_lost_to_a_restart(command: Command, expected: Acked) {
 #[test_case(Command::Shell { command: PROMPT.into(), hide_from_model: false } ; "shell")]
 #[test_case(Command::EndInput ; "end_input")]
 #[test_case(cancel(CancelTarget::All) ; "cancel_all")]
-#[test_case(keystroke() ; "keystroke")]
 #[tokio::test(start_paused = true)]
 async fn what_must_not_act_late_is_refused_at_once(command: Command) {
     let rig = Rig::new(0, NO_LATENCY).await;
@@ -1080,10 +1072,9 @@ async fn a_dropped_client_answers_what_waits() {
     assert_eq!(guarded(after).await, Err(transport(HOST_GONE)));
 }
 
-/// So many go out without an ack and no more, while a keystroke passes them
-/// all, as it does on the host.
+/// So many go out without an ack and no more.
 #[tokio::test(start_paused = true)]
-async fn a_keystroke_passes_a_full_window() {
+async fn a_full_window_waits_for_an_ack() {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
     let outbox = Outbox::new(&remote, &subscription);
@@ -1099,9 +1090,6 @@ async fn a_keystroke_passes_a_full_window() {
     }
     assert!(timeout(SETTLE, host.recv()).await.is_err(), "{NO_WINDOW}");
 
-    let _typed = outbox.post(key(FIRST), keystroke());
-    let (_, sent) = take_send(&mut host).await;
-    assert_eq!(sent.command, keystroke());
     accept(&mut host, &asked[0]).await;
     let (_, sent) = guarded(take_send(&mut host)).await;
     assert_eq!(sent.key, nth_key(IN_FLIGHT_MAX), "{NOT_RESENT}");

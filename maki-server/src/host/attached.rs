@@ -296,7 +296,6 @@ impl AttachingHost {
             trust: None,
             settings: host.params.settings.clone(),
             lua: None,
-            plugin_ui: None,
             wakes,
             recorder: saved.clone(),
             writer: None,
@@ -525,7 +524,7 @@ mod tests {
     use maki_protocol::{
         ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
         ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
-        SessionApi, SessionEvent, SessionView, SubscribeRequest, UiSupport, feature,
+        SessionApi, SessionEvent, SessionView, SubscribeRequest, feature,
     };
     use maki_providers::ThinkingConfig;
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
@@ -578,7 +577,6 @@ mod tests {
         Subscriber {
             attendance: Attendance::Interactive,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),

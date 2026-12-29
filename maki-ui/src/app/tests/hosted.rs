@@ -12,7 +12,7 @@ use maki_agent::{EventSender, RunLedger, TextOutput};
 use maki_protocol::{
     AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
     ExcludedTools, OpenSession as HostOpen, Policy, PromptInput, QuestionMode, SessionApi,
-    SessionEvent, StartConfig, SubscribeRequest, Subscriber, UiSupport,
+    SessionEvent, StartConfig, SubscribeRequest, Subscriber,
 };
 use maki_server::testing::{ScriptedProvider, ScriptedStack, Turn};
 use maki_server::{HostParams, LocalHost};
@@ -161,7 +161,6 @@ async fn print(dir: &StateDir) -> MakiId {
         subscriber: Subscriber {
             attendance: Attendance::Interactive,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: PRINT.into(),
                 version: String::new(),

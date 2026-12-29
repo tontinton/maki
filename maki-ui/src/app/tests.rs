@@ -57,7 +57,7 @@ use maki_config::{
 };
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
-    HintWriterHandle, RequestProbe, TestBinding, buf_id, hint_writer_pair, keymap_reader_from,
+    HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
     move_probed_event_handle, probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
@@ -65,7 +65,7 @@ use maki_lua::{
     InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
     LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
     Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
-    Split, TextEdit, UiAction, WinCommand, WinEvent, WinEventTx,
+    Split, TextEdit, UiAction, WinCommand, WinEvent,
 };
 use maki_protocol::{
     Ask, AskId, CommandKey, CommittedMessage, Cursor, CursorSide, MessageId, PermissionAsk,
@@ -8329,9 +8329,8 @@ fn open_window(
         zindex,
         ..FloatConfig::default()
     };
-    let events = WinEventTx::channel(buf_id(buf), event_tx);
     app.float_mgr
-        .open(Arc::clone(buf), config, focus, events, cmd_rx);
+        .open(Arc::clone(buf), config, focus, event_tx, cmd_rx);
     let _ = draw_to_buffer(app);
     (event_rx, cmd_tx)
 }
@@ -10560,16 +10559,12 @@ fn serve_until_popup(ui: &mut UnboundedReceiver<UiAction>) -> UnboundedReceiver<
             UiAction::Session { reply_tx, .. } => {
                 let _ = reply_tx.send(Ok(serde_json::json!({ "cwd": "/" })));
             }
-            UiAction::OpenFloat(opened) => {
-                let mut commands = opened.commands;
-                loop {
-                    let command =
-                        wait_next(&mut commands, HANDLER_TIMEOUT).expect(POPUP_NEVER_SHOWN);
-                    if matches!(command, WinCommand::SetVisible(true)) {
-                        return commands;
-                    }
+            UiAction::OpenWin { mut cmd_rx, .. } => loop {
+                let cmd = wait_next(&mut cmd_rx, HANDLER_TIMEOUT).expect(POPUP_NEVER_SHOWN);
+                if matches!(cmd, WinCommand::SetVisible(true)) {
+                    return cmd_rx;
                 }
-            }
+            },
             _ => {}
         }
     }

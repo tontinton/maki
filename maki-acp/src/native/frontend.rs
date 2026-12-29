@@ -64,21 +64,14 @@ pub(crate) struct Native {
     subscribing: Arc<Mutex<HashSet<StreamTag>>>,
 }
 
-/// The commands that wait behind the one the host is applying, per lane.
-/// A lane is here only while it has work, so idle ones cost nothing.
-type Lanes = Arc<Mutex<HashMap<Lane, VecDeque<Queued>>>>;
+/// The commands that wait behind the one the host is applying, per subscription.
+/// One is here only while it has work, so idle ones cost nothing.
+type Lanes = Arc<Mutex<HashMap<SubscriptionId, VecDeque<Queued>>>>;
 
 /// A subscription's commands reach the host one at a time, in the order
 /// the client sent them, so the client may send the next before the last
 /// is acked. One whose ack waits for a plugin or for the permissions files holds
-/// up none, see [`send_apart`]. Keystrokes keep their own order and never wait
-/// behind a command.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Lane {
-    subscription: SubscriptionId,
-    keystrokes: bool,
-}
-
+/// up none, see [`send_apart`].
 type Queued = (SendParams, Responder);
 
 enum Write {
@@ -172,10 +165,7 @@ impl Native {
             Ok(sent) => sent,
             Err(e) => return responder.respond(Err(e)),
         };
-        let lane = Lane {
-            subscription: sent.subscription.clone(),
-            keystrokes: matches!(sent.command, Command::Ui { .. }),
-        };
+        let lane = sent.subscription.clone();
         let mut lanes = lock(&self.lanes);
         match lanes.entry(lane) {
             Entry::Occupied(mut waiting) => waiting.get_mut().push_back((sent, responder)),
@@ -263,7 +253,7 @@ async fn run_lane(
     host: Arc<dyn SessionApi>,
     writes: UnboundedSender<Write>,
     lanes: Lanes,
-    lane: Lane,
+    lane: SubscriptionId,
     mut next: Queued,
 ) {
     loop {

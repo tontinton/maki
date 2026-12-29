@@ -16,7 +16,7 @@ use crate::event::{
 };
 use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
-use crate::ui::{Hint, Keymap, Segment, StyledLine};
+use crate::ui::StyledLine;
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -27,8 +27,7 @@ pub trait Encoder {
 
 /// Session state as `fold(events)`. `apply` reads no clock, does no I/O and
 /// mints no ids, so folding a prefix, or a replay from a resume point, gives
-/// the view staying connected gives. It skips `SessionEvent::Ui`, which is
-/// one stream's delivery and no state.
+/// the view staying connected gives.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionView {
     /// Its `totals` are the session's spend, subagents included.
@@ -51,9 +50,6 @@ pub struct SessionView {
     pub plan_file: Option<PlanFile>,
     pub config: Option<SessionConfig>,
     pub commands: Vec<CommandInfo>,
-    pub keymaps: Vec<Keymap>,
-    pub hints: Vec<Hint>,
-    pub segments: Vec<Segment>,
     pub title: Option<String>,
     /// `None` until the session moved: it runs where `SessionInfo::cwd` said.
     pub cwd: Option<PathBuf>,
@@ -437,11 +433,6 @@ impl SessionView {
                 self.follow_plan_mode();
             }
             SessionEvent::Commands { commands } => self.commands.clone_from(commands),
-            SessionEvent::Keymaps { keymaps } => self.keymaps.clone_from(keymaps),
-            SessionEvent::Hints { hints, segments } => {
-                self.hints.clone_from(hints);
-                self.segments.clone_from(segments);
-            }
             SessionEvent::Title { title } => self.title = Some(title.clone()),
             SessionEvent::Cwd { cwd } => self.cwd = Some(cwd.clone()),
             SessionEvent::Draft { text, writers } => {
@@ -749,7 +740,6 @@ mod tests {
         EventStream, HostInfo, PermissionRule, QueueItemId, QueuedWork, QuotaState, ResumePoint,
         RuleEffect, RuleLayer, Seq, SessionApi, SessionInfo, SpanStyle, SteerKind, StyledSpan,
         SubagentStatus, SubscribeRequest, Subscriber, Subscription, TokenUsage, ToolPart,
-        UiSupport,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -1671,7 +1661,6 @@ mod tests {
             subscriber: Subscriber {
                 attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),

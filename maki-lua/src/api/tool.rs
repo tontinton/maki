@@ -1262,7 +1262,7 @@ async fn run_command(
 ) -> LuaResult<Pair<bool>> {
     let depth = Lineage::current(&lua).command_depth.saturating_add(1);
     let reply = try_pair!(
-        ui_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::RunCommand {
+        ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::RunCommand {
             cmdline,
             depth,
             caller: caller.now(&lua),

@@ -48,7 +48,6 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use maki_config::RawConfig;
 use maki_highlight::pool::{self, Lane};
-use maki_protocol::SubscriptionId;
 use maki_providers::plugin::DeclAuthority;
 use maki_providers::{LoginUi, Message};
 use maki_storage::id::{MakiId, SessionRef};
@@ -77,10 +76,9 @@ use crate::api::tool::{
     normalize_header, resolve_rules,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
-use crate::api::ui::float::Floats;
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
 use crate::api::ui::{
-    HintStore, WinStore, clear_session_hints, close_session_floats, publish_hint_snapshot,
+    HintStore, WinStore, clear_session_hints, close_session_windows, publish_hint_snapshot,
 };
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
 use crate::api::util::command::{
@@ -891,11 +889,6 @@ pub(crate) struct Lineage {
     /// windows go to that session's tab, which is not always the one on
     /// screen, and an id-less `maki.session.read` answers for it.
     pub(crate) session: Option<MakiId>,
-    /// The client whose keystroke, command or answer this task serves. The
-    /// UI it makes goes to that client alone, see
-    /// [`UiTarget`](crate::api::ui::wire::UiTarget). `None` is UI
-    /// nobody asked for, which every client gets.
-    pub(crate) client: Option<SubscriptionId>,
 }
 
 impl Lineage {
@@ -2738,7 +2731,7 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             // Nothing can pick from this session's plan form again.
             clear_session_rows(lua, &end.session.to_string());
             clear_session_hints(lua, end.session);
-            close_session_floats(lua, end.session);
+            close_session_windows(lua, end.session);
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
             }
@@ -2994,8 +2987,7 @@ pub(crate) fn enqueue_async_task(
 /// cycle could hop through a spawn and start counting from zero again. The
 /// session stays behind. A loop started from one tool call would open every
 /// later window in that call's tab otherwise, and lose them all when the
-/// session leaves. So does the client: a spawned loop outlives the keystroke
-/// that started it, and its UI is every client's.
+/// session leaves.
 ///
 /// It never goes to `inline_spawn`. A restore runs those tasks to the end
 /// before it snapshots, and a spawned loop has no end.
@@ -3027,7 +3019,6 @@ pub(crate) fn enqueue_spawned_task(
             owner: None,
             lineage: Lineage {
                 session: None,
-                client: None,
                 ..Lineage::current(lua)
             },
             ceiling,
@@ -4037,6 +4028,7 @@ impl LuaRuntime {
         lua.set_app_data(ActionStore::default());
         lua.set_app_data(keymap_writer);
         lua.set_app_data(HintStore::default());
+        lua.set_app_data(WinStore::default());
         lua.set_app_data(hint_writer);
         lua.set_app_data(PlanRowHandlers::default());
         lua.set_app_data(Arc::clone(&registry));
@@ -5966,9 +5958,6 @@ pub(crate) struct LuaThread {
     /// Shared with the runtime too: Esc on a plugin task closes its session
     /// from the event loop, with no Lua-thread hop.
     pub background: BackgroundTasks,
-    /// The host end of plugin floats, which takes a client's float input
-    /// with no Lua-thread hop, as fast as a key into a channel.
-    pub floats: Floats,
     pub join: Option<JoinHandle<()>>,
     pub shutdown: Arc<AtomicBool>,
     pub command_reader: LuaCommandReader,
@@ -6010,11 +5999,6 @@ pub fn spawn(
     let ui_claimed_thread = Arc::clone(&ui_claimed);
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
-    let floats = match interaction {
-        Interaction::Tty => Floats::in_process(ui_action_tx.clone(), ui_waker.clone()),
-        Interaction::None => Floats::headless(),
-    };
-    let floats_thread = floats.clone();
     let (command_writer, command_reader) = LuaCommandWriter::new();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
     let (hint_writer, hint_reader) = HintWriter::new();
@@ -6050,7 +6034,6 @@ pub fn spawn(
                 Ok(r) => {
                     r.lua.set_app_data(key_lint_thread);
                     r.lua.set_app_data(background_thread);
-                    r.lua.set_app_data(WinStore::new(floats_thread));
                     r.lua.set_app_data(input_rule_store);
                     r.lua.set_app_data(ui_waker_thread);
                     let _ = init_tx.send(Ok(()));
@@ -6579,7 +6562,6 @@ pub fn spawn(
         moves,
         layered,
         background,
-        floats,
         join: Some(handle),
         shutdown,
         command_reader,
@@ -6632,10 +6614,8 @@ mod tests {
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
     use crate::api::ui::buf::{click_fn, default_click};
-    use crate::api::ui::calls;
-    use crate::api::ui::win::WinHandle;
-    use crate::api::ui::wire::{UiTarget, float_options};
-    use crate::api::util::command::{FloatConfig, WinCommand};
+    use crate::api::ui::win::{WinHandle, WinSender};
+    use crate::api::util::command::WinCommand;
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::background::tests::{entry, live};
     use crate::jobs::JobSpec;
@@ -6644,7 +6624,6 @@ mod tests {
     use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
     use maki_agent::cancel::CancelTrigger;
     use maki_agent::{AgentEvent, event_stream};
-    use maki_protocol::UiRequest;
     use maki_providers::provider::BoxFuture;
     use maki_providers::{LoginPage, LoginSite};
     use std::future::poll_fn;
@@ -6774,7 +6753,6 @@ mod tests {
         Painter,
         CompactState,
         WinHandle,
-        PendingCall,
         LoginUi,
         PromptSettle,
     }
@@ -6827,7 +6805,6 @@ mod tests {
     #[test_case(LuaOwned::Painter ; "painter")]
     #[test_case(LuaOwned::CompactState ; "compact_state")]
     #[test_case(LuaOwned::WinHandle ; "win_handle")]
-    #[test_case(LuaOwned::PendingCall ; "pending_call")]
     #[test_case(LuaOwned::LoginUi ; "login_ui")]
     #[test_case(LuaOwned::PromptSettle ; "prompt_settle")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
@@ -6977,44 +6954,15 @@ mod tests {
                 );
             }
             LuaOwned::WinHandle => {
-                let (ui, mut actions) = unbounded_channel();
-                let floats = Floats::in_process(ui, UiWaker::default());
-                let (win, events) = floats.open(
-                    &Arc::new(SharedBuf::new()),
-                    UiTarget::Every,
-                    None,
-                    true,
-                    float_options(&FloatConfig::default()),
-                );
-                let Ok(UiAction::OpenFloat(mut opened)) = actions.try_recv() else {
-                    panic!("the float must open");
-                };
+                let (_events, event_rx) = unbounded_channel();
+                let (cmd_tx, mut commands) = unbounded_channel();
+                let sender = WinSender::new(cmd_tx, None);
 
-                drop_in_collector(
-                    &lua,
-                    WinHandle::new(win, floats.clone(), events, 0, 0, true),
-                );
+                drop_in_collector(&lua, WinHandle::new(event_rx, sender, 0, 0, true));
 
-                assert!(!floats.is_open(win), "the float must close on the host");
                 assert!(
-                    matches!(opened.commands.try_recv(), Ok(WinCommand::Close)),
+                    matches!(commands.try_recv(), Ok(WinCommand::Close)),
                     "the window must hear the close"
-                );
-            }
-            LuaOwned::PendingCall => {
-                let (ui, mut requests) = unbounded_channel();
-                let (reply, pending) = calls::open::<i32>(UiTarget::Every, Some(ui));
-
-                drop_in_collector(&lua, pending);
-
-                assert!(reply.is_closed(), "the call must be withdrawn");
-                assert!(
-                    matches!(
-                        requests.try_recv(),
-                        Ok(UiAction::Ui(routed))
-                            if matches!(routed.request, UiRequest::Cancel { .. })
-                    ),
-                    "the client must hear the cancel"
                 );
             }
             LuaOwned::LoginUi => {
@@ -7611,18 +7559,15 @@ mod tests {
         );
     }
 
-    const LINEAGE_CLIENT: &str = "s-1";
-
     /// Without this a `run_command` cycle could hop through `maki.async.run`
-    /// and start over at depth 0, a window opened from it would land in the
-    /// wrong tab, and its UI would miss the client that pressed the key.
+    /// and start over at depth 0, and a window opened from it would land in
+    /// the wrong tab.
     #[test]
     fn enqueue_async_task_inherits_lineage() {
         let lua = enqueue_test_lua();
         let lineage = Lineage {
             command_depth: 3,
             session: Some(MakiId::generate()),
-            client: Some(SubscriptionId(LINEAGE_CLIENT.into())),
         };
         let mut cell = TaskCell::new(CancelToken::none(), None, None);
         cell.lineage = lineage.clone();
@@ -7824,7 +7769,6 @@ mod tests {
         cell.lineage = Lineage {
             command_depth: SPAWN_COMMAND_DEPTH,
             session: Some(MakiId::generate()),
-            client: Some(SubscriptionId(LINEAGE_CLIENT.into())),
         };
         cell.inline_spawn = Some(Vec::new());
         let scope = TaskScope::new(&lua, cell);
@@ -7844,7 +7788,6 @@ mod tests {
             Lineage {
                 command_depth: SPAWN_COMMAND_DEPTH,
                 session: None,
-                client: None,
             }
         );
         assert!(matches!(&task.lifetime, TaskLifetime::Spawned(s) if &*s.plugin == SPAWN_PLUGIN));

@@ -12,7 +12,7 @@ use maki_protocol::{
     ApiError, AskKinds, Attendance, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
     EventStream, ExcludedTools, HostInfo, Policy, QuestionMode, Sequenced, SessionApi,
     SessionEvent, SessionId, SessionTotals, SessionView, StartConfig, SubscribeRequest, Subscriber,
-    SubscriptionId, UiSupport,
+    SubscriptionId,
 };
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
@@ -174,7 +174,6 @@ fn subscriber(attendance: Attendance, answers: bool, client: ClientInfo) -> Subs
     Subscriber {
         asks: asks(&attendance, answers),
         attendance,
-        ui: UiSupport::default(),
         client,
     }
 }

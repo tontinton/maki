@@ -41,10 +41,9 @@ use maki_lua::session_snapshot::{
     SessionSnapshot,
 };
 use maki_lua::{
-    CallReply, EventHandle, HintReader, InputMode, InputRequest, InputRulesReader, Key,
-    KeymapReader, LuaCommandReader, ModelRequest, OpenedFloat, PackCommand, PackPreparation,
-    PlanRequest, SessionEndReason, SessionRequest, TaskRequest, UiAction, UiReply, WinEvent,
-    fetch_provider_usage,
+    EventHandle, HintReader, InputMode, InputRequest, InputRulesReader, Key, KeymapReader,
+    LuaCommandReader, ModelRequest, PackCommand, PackPreparation, PlanRequest, SessionEndReason,
+    SessionRequest, TaskRequest, UiAction, UiReply, WinEvent, fetch_provider_usage,
 };
 use maki_protocol::{
     ApiError, CompactionStage, OpenSession as HostedSession, RunCause, RunOutcome, SessionApi,
@@ -60,9 +59,8 @@ use maki_storage::sessions::SessionError;
 use maki_storage::{StateDir, blocking};
 use ratatui::layout::Rect;
 use serde_json::json;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
@@ -972,7 +970,7 @@ pub(crate) struct EventLoop<'t> {
     /// requests in `queued_focus`, so they land in the order they were made,
     /// as they did when each one read inline.
     opening: Option<AbortOnDropHandle<Box<OpenedSession>>>,
-    queued_focus: VecDeque<(MakiId, CallReply<UiReply>)>,
+    queued_focus: VecDeque<(MakiId, oneshot::Sender<UiReply>)>,
     /// Writes to sessions no tab has open, which shutdown waits for like it
     /// waits for the storage writer.
     stored_writes: TaskTracker,
@@ -1000,7 +998,7 @@ struct OpeningThere {
 
 /// A focus that reads a stored session.
 struct PendingFocus {
-    reply_tx: CallReply<UiReply>,
+    reply_tx: oneshot::Sender<UiReply>,
     /// The tab focused when it was asked, the only one it may take over.
     from: MakiId,
 }
@@ -1018,7 +1016,7 @@ enum PickOrigin {
         thinking: Option<String>,
         fast: Option<bool>,
         context_window: Option<Option<u32>>,
-        reply_tx: CallReply<UiReply>,
+        reply_tx: oneshot::Sender<UiReply>,
     },
 }
 
@@ -1027,7 +1025,7 @@ struct CreatedSession {
     open: OpenSession,
     prompt: Option<String>,
     focus: bool,
-    reply_tx: CallReply<UiReply>,
+    reply_tx: oneshot::Sender<UiReply>,
 }
 
 /// One item from any of the event loop's sources; `None` from `next_wake`
@@ -1861,9 +1859,23 @@ impl<'t> EventLoop<'t> {
                 let code = self.open_editor(self.focused, &path);
                 let _ = reply_tx.send(code);
             }
-            UiAction::OpenFloat(float) => self.open_float(*float),
-            UiAction::Ui(routed) => {
-                debug!(request = ?routed.request, "ui request with nothing to do in process");
+            UiAction::OpenWin {
+                session,
+                buf,
+                config,
+                focus,
+                event_tx,
+                cmd_rx,
+            } => {
+                let Some(idx) = self.tab_of(session) else {
+                    debug!(session = ?session, "open_win for a session open in no tab, closed");
+                    let _ = event_tx.send(WinEvent::Close);
+                    return;
+                };
+                self.sessions[idx]
+                    .app
+                    .float_mgr
+                    .open(buf, config, focus, event_tx, cmd_rx);
             }
             UiAction::Session { req, reply_tx } => {
                 self.handle_session_request(req, reply_tx);
@@ -1956,21 +1968,6 @@ impl<'t> EventLoop<'t> {
             // The end of the call comes on the session's stream.
             UiAction::PluginTaskEvent { .. } => {}
         }
-    }
-
-    fn open_float(&mut self, float: OpenedFloat) {
-        let Some(idx) = self.tab_of(float.session) else {
-            debug!(session = ?float.session, "open_win for a session open in no tab, closed");
-            float.events.send(WinEvent::Close);
-            return;
-        };
-        self.sessions[idx].app.float_mgr.open(
-            float.buf,
-            float.config,
-            float.focus,
-            float.events,
-            float.commands,
-        );
     }
 
     /// Exits with the editor's status code; `-1` (flashed on the session's
@@ -2169,7 +2166,7 @@ impl<'t> EventLoop<'t> {
     /// `List` replies from a background task (the scan can be slow); every
     /// other request is answered synchronously by the event loop, which owns
     /// the live runtimes.
-    fn handle_session_request(&mut self, req: SessionRequest, reply_tx: CallReply<UiReply>) {
+    fn handle_session_request(&mut self, req: SessionRequest, reply_tx: oneshot::Sender<UiReply>) {
         match req {
             SessionRequest::List => {
                 let storage = self.ctx.storage.clone();
@@ -2358,7 +2355,7 @@ impl<'t> EventLoop<'t> {
 
     /// Lua acts on the focused session, the same target the model picker
     /// writes to.
-    fn handle_model_request(&mut self, req: ModelRequest, reply_tx: CallReply<UiReply>) {
+    fn handle_model_request(&mut self, req: ModelRequest, reply_tx: oneshot::Sender<UiReply>) {
         let reply = match req {
             ModelRequest::Get => Ok(self.focused_app().model_state()),
             ModelRequest::Available => {
@@ -2439,7 +2436,7 @@ impl<'t> EventLoop<'t> {
         transcript: Transcript,
         prompt: Option<String>,
         focus: bool,
-        reply_tx: CallReply<UiReply>,
+        reply_tx: oneshot::Sender<UiReply>,
     ) {
         let inherits_model = transcript.model.is_none();
         let open = match self.sessions[self.focused].app.session_from(transcript) {
@@ -2502,7 +2499,7 @@ impl<'t> EventLoop<'t> {
     fn answer_from_disk<T: Send + 'static>(
         &self,
         id: MakiId,
-        reply_tx: CallReply<Result<T, String>>,
+        reply_tx: oneshot::Sender<Result<T, String>>,
         answer: impl FnOnce(AppSession) -> Result<T, String> + Send + 'static,
     ) {
         let storage = self.ctx.storage.clone();
@@ -2605,7 +2602,7 @@ impl<'t> EventLoop<'t> {
 
     /// Focus a live session, or read a stored one off the loop and bring it up
     /// once [`Wake::SessionOpened`] lands, see [`Self::show_opened`].
-    fn focus_session(&mut self, id: MakiId, reply_tx: CallReply<UiReply>) {
+    fn focus_session(&mut self, id: MakiId, reply_tx: oneshot::Sender<UiReply>) {
         if self.opening.is_some() {
             self.queued_focus.push_back((id, reply_tx));
             return;
@@ -3493,7 +3490,6 @@ mod tests {
 
     use crate::components::test_model;
     use maki_agent::TaskEnd;
-    use maki_lua::test_support::call_reply;
     use maki_protocol::{
         CommittedMessage, DoneReason, EndReason, Failure, FailureKind, MessageId, RunId,
         SessionTotals,
@@ -3973,7 +3969,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_open_wait_keeps_the_read() {
         let (go_tx, go_rx) = oneshot::channel::<()>();
-        let (reply_tx, _reply_rx) = call_reply();
+        let (reply_tx, _reply_rx) = oneshot::channel();
         let mut opening = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             go_rx.await.unwrap();
             Box::new(OpenedSession(

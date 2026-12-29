@@ -268,7 +268,6 @@ fn available(custom: &[CustomCommand], prompts: &[McpPromptInfo]) -> Vec<Command
             hint: command.takes_args().then(|| command.hint()),
             description: command.description().to_owned(),
             name,
-            ..CommandInfo::default()
         });
     }
     available

@@ -621,7 +621,7 @@ pub(crate) mod tests {
     use futures::future::join;
     use maki_agent::tools::test_support::stub_ctx_with;
     use maki_agent::{AgentMode, CancelToken, EventSender, TaskHome};
-    use maki_protocol::{ClientInfo, ClientKind, SessionId, TrustAnswer, UiSupport};
+    use maki_protocol::{ClientInfo, ClientKind, SessionId, TrustAnswer};
     use maki_storage::id::MakiId;
     use serde_json::json;
     use tempfile::TempDir;
@@ -695,7 +695,6 @@ pub(crate) mod tests {
         Subscriber {
             attendance,
             asks,
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),

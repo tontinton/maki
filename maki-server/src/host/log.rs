@@ -4,8 +4,7 @@
 //! The log keeps the newest events of its epoch, within the host's
 //! retention budget, so a resume inside that tail replays a slice of it.
 //! An older resume, and history from before the epoch, reach a subscriber
-//! through the prefix the fold builds (decision 21). Plugin UI goes to the
-//! streams it is for beside the log, never into it (decision 23).
+//! through the prefix the fold builds (decision 21).
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -21,7 +20,7 @@ use futures::Stream;
 use maki_protocol::{
     AttachedClient, CallBody, ContextFill, EndReason, LogEpoch, Origin, PlanFile, ResumePoint, Seq,
     Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, ShellRun, ShellUpdate,
-    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiRequest,
+    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch,
 };
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
@@ -168,51 +167,22 @@ impl EventLog {
             event,
         });
         self.view.apply(&sequenced);
-        self.feed(&sequenced, reserve, |_| true);
+        self.feed(&sequenced, reserve);
         self.retain(sequenced);
     }
 
-    /// Plugin UI for `to`'s stream, or every stream with `None`, if its
-    /// subscriber renders that kind. Never logged: only the streams
-    /// attached now get it, under the head's `seq`. `false` when no stream
-    /// took it.
-    pub(super) fn deliver(&mut self, to: Option<&SubscriptionId>, request: UiRequest) -> bool {
-        let delivery = Arc::new(Sequenced {
-            seq: self.head,
-            origin: None,
-            by: None,
-            event: SessionEvent::Ui { request },
-        });
-        let SessionEvent::Ui { request } = &delivery.event else {
-            return false;
-        };
-        self.feed(&delivery, END_SLOT, |client| {
-            to.is_none_or(|to| *to == client.id) && client.subscriber.ui.renders(request)
-        }) > 0
-    }
-
-    /// Hands `event` to the live streams `reaches` picks, and counts those
-    /// that took it. A stream that would keep fewer than `reserve` free
-    /// slots is dropped instead.
-    fn feed(
-        &mut self,
-        event: &Arc<Sequenced>,
-        reserve: usize,
-        reaches: impl Fn(&Client) -> bool,
-    ) -> usize {
+    /// Hands `event` to the live streams. One that would keep fewer than
+    /// `reserve` free slots is dropped instead.
+    fn feed(&mut self, event: &Arc<Sequenced>, reserve: usize) {
         let until = grace_end(self.rebind_grace);
-        let mut took = 0;
-        for client in self.clients.iter_mut().filter(|client| reaches(client)) {
+        for client in &mut self.clients {
             let Link::Live(feed) = &client.link else {
                 continue;
             };
-            if feed.capacity() > reserve && feed.try_send(Arc::clone(event)).is_ok() {
-                took += 1;
-            } else {
+            if feed.capacity() <= reserve || feed.try_send(Arc::clone(event)).is_err() {
                 client.link = Link::Dropped { until };
             }
         }
-        took
     }
 
     /// Drops the oldest events past either budget.
@@ -696,16 +666,6 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
     prefix.replace(&view.commands, |commands| SessionEvent::Commands {
         commands,
     });
-    prefix.replace(&view.keymaps, |keymaps| SessionEvent::Keymaps { keymaps });
-    if !view.hints.is_empty() || !view.segments.is_empty() {
-        prefix.push(
-            None,
-            SessionEvent::Hints {
-                hints: view.hints.clone(),
-                segments: view.segments.clone(),
-            },
-        );
-    }
     if !view.mcp.is_empty() || view.mcp_error.is_some() {
         prefix.push(
             None,
@@ -931,7 +891,7 @@ mod tests {
         AskKinds, Attendance, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer,
         McpStatus, MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause,
         RunId, SessionId, ShellEnd, ShellId, SpanStyle, SteerKind, StyledLine, StyledSpan,
-        ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus, UiSupport,
+        ToolCall, ToolCallId, ToolOutput, ToolPart, ToolStatus,
     };
     use maki_providers::Message;
     use proptest::collection::vec;
@@ -990,7 +950,6 @@ mod tests {
         Subscriber {
             attendance: Attendance::Interactive,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),

@@ -704,8 +704,8 @@ impl App {
             .map(|(name, description)| CommandInfo {
                 name: (*name).to_owned(),
                 description: (*description).to_owned(),
-                max_args: Some(1),
-                ..CommandInfo::default()
+                // Says that it takes any, so the line never goes to the model.
+                hint: Some(String::new()),
             });
         self.view.commands.iter().cloned().chain(missing).collect()
     }

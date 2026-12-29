@@ -29,7 +29,7 @@ mod tests {
     use maki_protocol::{
         AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, Cursor,
         CursorSide, ExcludedTools, ListFilter, OpenSession, Policy, PromptInput, QuestionMode,
-        SessionApi, SessionId, StartConfig, Subscriber, UiSupport,
+        SessionApi, SessionId, StartConfig, Subscriber,
     };
     use tempfile::TempDir;
 
@@ -66,7 +66,6 @@ mod tests {
         let subscriber = Subscriber {
             attendance: Attendance::Interactive,
             asks: AskKinds::default(),
-            ui: UiSupport::default(),
             client: ClientInfo {
                 name: CLIENT.into(),
                 version: CLIENT.into(),

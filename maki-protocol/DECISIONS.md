@@ -177,8 +177,7 @@ progress over waiting can opt into a timed deny.
 ## 8. Which side applies each setting
 
 **Decision.**
-- Server: providers and auth, permissions and trust, plugins, init.lua tools, Lua
-  keymaps and commands.
+- Server: providers and auth, permissions and trust, plugins, init.lua tools.
 - Client: theme, notifications, editor, clipboard, image paste, terminal and keyboard
   protocol.
 - A remote client reads its settings from the client machine's global `init.lua`, which
@@ -263,11 +262,6 @@ Mutable host state kept beside the log drifts from what clients see.
   ordinary events the host synthesizes from the fold (history, full-replace state
   events, open runs, pending asks), ending in `ReplayComplete` (decision 21). Folding the
   prefix, or replaying from a valid `seq`, gives the same view as staying connected.
-- `SessionEvent::Ui` is the one variant that is no fact. It is a plugin UI delivery to
-  one stream (decision 23): never logged, never in a catch-up, skipped by the fold. It
-  carries the `seq` of the last logged event before it, so it is a valid resume point
-  and live logged `seq`s still rise. Anything a reconnecting client needs back is fold
-  state instead.
 - No event restates what others imply. Running or idle follows from `RunStarted` and
   `RunEnded`, waiting on a person from `Ask` and `AskResolved`, the stop reason from
   `RunOutcome`. There is no `State` event. `Background` is the one exception
@@ -375,7 +369,6 @@ exists: prompt editing is the same temp file round trip.
   temp file and flashes its path. User edits are never dropped.
 - Non-UTF-8 or oversized files are refused with `-1`, as is a client that detaches
   mid-edit.
-- The request goes to the client that caused it (`Lineage.client`, WP16).
 
 ## 15. Commands carry their sender and key
 
@@ -426,10 +419,7 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   sent right behind a removal can still run under the rule. Only the ack says that it is gone.
 - **The ack of a cancel** says that the stop is on its way, for a run, a call and a command line
   alike. Their end follows once the work is really over.
-- `Command::Ui` is the exception to both rules above. A keystroke is no retried
-  intent, so it keeps no ack and never evicts a prompt's. And it does not wait behind a
-  command still resolving, so typing in a float never stalls on a model switch.
-- `Command::HoldWakes` keeps no ack either. The hold went with its subscription, so a client that
+- `Command::HoldWakes` keeps no ack. The hold went with its subscription, so a client that
   comes back as a new one and sends it again must not hear that it holds already.
 - Acks last one epoch (decision 21), but a prompt outlives it: its message keeps its key
   as `Message.message_id` (decision 17). A prompt resent after a host restart, or from
@@ -512,13 +502,9 @@ later run, which the agent's input-id watermark does today.
   resolves an MCP prompt too, since the user asked for that run to read it now. It joins
   at the next turn boundary like any steered prompt. With no run in flight it runs next.
   It never cancels a run, that takes a `Cancel`.
-- Slash commands are the host's. It publishes `Commands` (full replace) at open, when
-  its MCP prompts arrive and when plugins change theirs. It is the one catalog: plugin
-  commands ride it with `CommandInfo::plugin` and `max_args`, behind the host's own,
-  and a plugin command whose name a host command has (case-blind) is left out. Only a
-  host that serves plugin UI lists them, so an ACP v1 or SDK client is never offered a
-  command that cannot run. A prompt led by a plugin command runs its handler for the
-  sender and queues nothing (WP14 wires it). `PromptInput` stays plain text: the host queues a leading
+- Slash commands are the host's. It publishes `Commands` (full replace) at open and when
+  its MCP prompts arrive. The commands of plugins are not among them (decision 42), so no
+  client is offered one that cannot run. `PromptInput` stays plain text: the host queues a leading
   `/compact` as a compaction, expands any other command when the item runs, and refuses
   one that cannot run as typed with `RejectCode::CommandUsage`. A queued prompt names the
   command it was read as (`QueuedWork::Prompt::command`). If that command stopped being
@@ -709,94 +695,7 @@ tell a lost answer race from a bad cursor without parsing text.
 
 ## 23. Plugin UI is data the host owns
 
-**Decision.** Plugin UI crosses as `UiRequest` (host to client) and `UiEvent` (client to
-host). Both are plain data, with no shared buffer, channel or callback.
-- **Windows over buffers**, as in neovim. A float is a window (`WinId`) showing a buffer
-  (`BufId`), and one buffer can show in several windows. `FloatOpen` carries the
-  buffer's lines. `BufLines` replaces a line range and changes the buffer in every
-  window showing it. `FloatPatch`, `FloatCursor` and `FloatClose` change one window.
-  Window ids are never reused, so a late `Closed` for an old window never closes a new
-  one on the same buffer.
-- **One order.** The host diffs a buffer against what it last sent, so streaming output
-  sends only the new lines, and line changes in a row coalesce into one `BufLines`. All
-  requests go out in the order the host made them, so lines a plugin changed go out
-  before any later request about a window showing them. `set_lines` then `set_cursor`
-  never lands the cursor on the old lines.
-- **Keys and closes.** A key a client sends to a window that has closed comes back as
-  `KeyReturned`, and the client handles it as if no window had taken it. The in-process
-  client folds the host's requests as they are made, so a plugin's close reaches its
-  window before the next key does.
-- **Session end.** A session that ends closes its floats on the host, for every client.
-- **Delivery.** Requests are not session facts. Each goes to the streams it is for as
-  `SessionEvent::Ui`, never into the log (decision 11), so it is not replayed to other
-  clients or after a reconnect. One stream keeps the order of requests and events, the
-  wire needs no second channel, and `SessionApi` keeps its shape for `RemoteHost`. A
-  request made while a subscription's stream is dropped is lost to it.
-- **Only what a client renders.** A request goes only to subscribers whose `UiSupport`
-  renders its kind (`UiSupport::renders`): floats need `floats`, calls and what
-  follows them need `calls`, and a flash or title goes to all. A call that no client it
-  reached can answer is refused at once, as if answered `Dropped`, so its caller never
-  waits on clients that cannot answer. For UI nobody caused, that means no session had
-  such a client attached.
-- **Lists are fold state.** What a client reads (keymaps, hints and segments, plugin
-  commands) is session state: logged full-replace `Keymaps`, `Hints` and `Commands`
-  events the view folds and the prefix carries, so a reconnecting client gets them
-  back. The plugin host's lists are process-wide. The session host keeps the last of
-  each, starts every session with them, and publishes a change into every session's
-  log. `Hints` of a session leave out the hints other sessions own. Input rules join
-  as their own event once WP16 commit 2 gives them a wire type (a syntax rule is a
-  compiled query today).
-- **One catalog.** Plugin commands merge into `Commands` (decision 16). There is no
-  second list.
-- **Calls.** A question to a client (`OpenEditor`, `SaveView`) names a `UiCallId`. The
-  client answers with `UiEvent::Reply { call, value }` or refuses with
-  `Dropped { call }`. The host keeps one pending entry per id, with the client it asked.
-  - An answer or refusal from another client is ignored, so one client cannot answer
-    another's question.
-  - A caller that stops waiting (its task is cancelled or collected) removes the entry
-    and sends `Cancel { call }` to that client, so a late answer is dropped.
-  - There is no deadline, because `$EDITOR` can rightly hold a call for minutes. A
-    client that detaches fails the calls it was asked (WP10).
-  - So a new call kind sits behind a new `UiSupport` flag that defaults to `false`.
-    `UiRequest::call()` is `None` for a kind this build cannot name, so an older client
-    would neither answer nor refuse it, and its caller would wait for good.
-- **Keymaps.** A buffer-scoped keymap names the `BufId`, one per buffer however many
-  handles wrap it, and reaches every window showing that buffer. Float events name the
-  `WinId`. A key a client matches in the `Keymaps` snapshot goes back as
-  `Keybind { ticket, keymap }`, and the host resolves the id. A binding removed in
-  between takes the key and does nothing. The client holds the keys typed after a
-  ticket until `KeybindDone { ticket }`, which the host sends to it after all the
-  binding's own requests, as the in-process TUI waits for `UiAction::KeybindDone`.
-  Until the host runs remote keybinds (WP16 commit 2), it answers each with
-  `KeybindDone` at once, as for a removed binding.
-- **Routing.** The host tags each request with the client that caused it
-  (`Lineage.client` in maki-lua), through a keystroke, a command or a reply. A
-  client's `UiEvent` comes as `Command::Ui` on its subscription, which names it.
-  - UI with a cause goes to that client only.
-  - UI with no cause (a spawned loop, a timer, a hook) goes to every subscriber of
-    every session. A client attached to several sessions gets it once per
-    subscription, and WP17 decides how it shows it once.
-  - `BufLines` goes to every client with a window on the buffer.
-  - `FloatClose` and `Closed` always go to every subscriber.
-- **Plumbing.** The session host takes plugin UI through `maki_server::PluginUi`: a
-  `UiHub` plugins publish requests and lists into, and a `UiEvents` sink that gets each
-  client's input with its subscription, and the host's own refusals. `LuaHost` is that
-  sink. Feeding the hub from
-  the Lua side, which the in-process TUI still reads directly, is WP16 commit 2 and
-  WP14. A host without plugin UI refuses `Command::Ui` as `ui`.
-
-**Why.** A remote TUI cannot share an `Arc<SharedBuf>`, a `oneshot` or a Lua registry
-key. And a `oneshot` owned by Lua is a hold the Lua collector can drop at any time.
-
-**Consequences.**
-- Completion and pickers (WP11 budget): the input text a client sends carries its input
-  version as `seq`. A plugin answer planned against an older version is stale, and the
-  client drops it with no round trip.
-- Input rules, the input mode and cursor shape, and the host requests still left in
-  `maki_lua::UiAction` (session, model, plan, task) move to the wire in WP16 commit 2
-  and WP14.
-- Open floats are not re-sent to a client that reconnects. WP17 decides whether a
-  rebind re-opens the windows meant for it.
+Replaced by decision 42.
 
 ## 24. A session starts from the open request alone
 
@@ -961,8 +860,7 @@ ignores the fields it does not know. `ListFilter` defaults every field, so `{}` 
   slow client falls behind on the host, which drops it after `feed_capacity` events and
   lets it resume (decision 21). The host's process never buffers its events.
 - **Command order.** A subscription's commands reach the host one at a time, in the order
-  they came, so a client need not wait for an ack to send the next. Keystrokes
-  (`Command::Ui`) keep their own order and never wait behind a command.
+  they came, so a client need not wait for an ack to send the next.
 - **Detach versus drop.** `maki/detach` is final. `maki/drop`, a lost connection and the
   end of the client's input only drop the host's stream, and the subscription stays
   rebindable for the grace period (decision 4).
@@ -1546,15 +1444,15 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
   source, and the note its own line. Plugins count the same lines: `Buf:len()` and
   `Buf:get_lines()` give them as they were set, never the rows somebody drew.
 - **Errors and headers** have no layout. A header is one line.
-- **Floats** carry `StyledLine`s too. The client lays them out for the width of the window.
-  `FloatCursor::row`, `reserved_top` and `reserved_bottom` are lines of the buffer, and the
-  client finds the rows they drew.
+- **Plugin windows** of the TUI's own process show such lines too, laid out for the width of
+  the window. Its cursor, `reserved_top` and `reserved_bottom` are lines of the buffer, and
+  the TUI finds the rows they drew.
 - **Size.** A folded body carries its whole source, since the count needs all of it. Every
   line is a list of styled spans, which makes a source 2 to 3.5 times its size in JSON. So a
   change costs what changed, by `ToolBodyPatch::Splice { head, start, end, lines }`: the lines
   `start..end` of the body make way for `lines`. A `batch` of 24 finished children of 10 KB
   sends 176 bytes for a line of the one that still runs, instead of 424 KB.
-- **The range** is 0-based with `end` exclusive, like that of `UiRequest::BufLines`, and names
+- **The range** is 0-based with `end` exclusive, and names
   lines of the body as the last patch left it. `head` is the one of the body after the splice,
   as in `Replace`, so an empty range with no lines moves the head alone. An `Append` leaves the
   head as it is.
@@ -2151,3 +2049,27 @@ server for every change of the protocol. maki processes speak the native wire.
   `maki serve restart` on the host reads config and plugins anew. The new worker of a folder
   does too, after a trust change, a crash or 30 seconds without a session.
 - The todo list is in the last `todo_write` call (`ToolContent::TodoList`).
+
+## 42. Plugin UI stays in the process of its plugins
+
+**Decision.** The windows, keymaps, status hints and slash commands of plugins show only in a
+TUI that runs the plugins itself. Nothing of them is on the wire, and a session on another host
+never shows them. In the TUI's own process they use plain channels, as on `main`.
+
+This replaces decision 23, and with it what decisions 8, 11, 14, 15, 16, 26 and 34 said of
+`SessionEvent::Ui`, `Command::Ui`, and the keymaps and commands of plugins. Those words are
+taken out, since the types are gone: `Ui`, `Keymaps` and `Hints` of `SessionEvent`,
+`Command::Ui`, `UiRequest`, `UiEvent`, `UiSupport` with `Subscriber::ui`, the feature `ui`, and
+`plugin` and `max_args` of `CommandInfo`. No release had them.
+
+**Why.** No host ever fed that wire from its plugins and no client drew it. Every key in a window
+would have gone over the link and back. What a remote user misses is a handful of bundled
+windows, and the TUI can draw those itself from events it already has.
+
+**Consequences.**
+- **Tools of plugins** work on any session. A call, its output, its live body with styles and
+  layout (decision 34), and the asks it raises (decision 7) are session events.
+- **On a host without a TUI** a window reads as closed at once and `recv` answers `nil`, so a
+  plugin that opens one goes on. A question to the UI fails with "no interactive UI attached".
+- **Bundled windows** come to a remote session one by one, built into the TUI, as the form of
+  `question` did.

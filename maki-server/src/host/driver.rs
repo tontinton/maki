@@ -26,12 +26,12 @@ use maki_agent::{
 };
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, Attendance, BackgroundTask, BtwId, BtwUpdate,
-    CancelTarget, ClientKind, Command, CommandAck, CommandInfo, CommandKey, CommittedMessage,
-    ConfigChange, Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin,
-    PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode,
-    ResumePoint, RunCause, RunId, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals,
-    SessionView, ShellId, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall,
-    ToolCallId, ToolInfo, ToolStatus, feature,
+    CancelTarget, ClientKind, Command, CommandAck, CommandKey, CommittedMessage, ConfigChange,
+    Cursor, DropReason, EndReason, ImageMediaType, MessageId, Mode, Origin, PermissionAsk,
+    ProjectAnswers, PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint,
+    RunCause, RunId, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
+    ShellId, SteerKind, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo,
+    ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, RequestOptions, Role};
@@ -52,7 +52,6 @@ use super::moves::Moves;
 use super::paths::Found;
 use super::rules::{Rules, Work};
 use super::shell::Shells;
-use super::ui::{PluginLists, PluginUi};
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript, TrustAsk,
     TrustGate, agent_mode, chat_options, cut_at, ended, internal, looked_up, mint, not_subscribed,
@@ -152,7 +151,6 @@ pub(super) struct Opening {
     pub(super) settings: HostSettings,
     /// Hears of asks nobody attends.
     pub(super) lua: Option<LuaHost>,
-    pub(super) plugin_ui: Option<PluginUi>,
     /// See [`BackgroundMode::Wake`].
     ///
     /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
@@ -275,7 +273,6 @@ pub(super) struct Driver {
     /// Streams their readers dropped, which start a rebind grace.
     gone: UnboundedReceiver<Gone>,
     lua: Option<LuaHost>,
-    plugin_ui: Option<PluginUi>,
     projection: Projection<fn() -> String>,
     lifecycle: Lifecycle,
     events: RuntimeEvents,
@@ -456,7 +453,6 @@ impl Driver {
             trust,
             settings,
             lua,
-            plugin_ui,
             wakes,
             recorder,
             writer,
@@ -480,8 +476,7 @@ impl Driver {
             context_window: context_cap,
         };
         log.publish(None, None, SessionEvent::Config { config });
-        let plugin_commands = lists_of(plugin_ui.as_ref()).commands;
-        let offered = catalog(commands.list().0, &plugin_commands);
+        let offered = commands.list().0;
         log.publish(None, None, SessionEvent::Commands { commands: offered });
         lists.tell(&mut log);
         let messages: Vec<CommittedMessage> = history
@@ -543,7 +538,6 @@ impl Driver {
             log,
             gone,
             lua,
-            plugin_ui,
             projection: Projection::new(mint as fn() -> String, settled.clone()),
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
@@ -596,7 +590,6 @@ impl Driver {
             end_reason: None,
             closers: Vec::new(),
         };
-        driver.publish_plugin_lists();
         if let Some(TrustAsk { ask, apply }) = trust.and_then(|gate| gate.ask)
             && let Some(admitted) = driver.admit(AskKind::Trust, Vec::new(), Waiter::Trust(apply))
         {
@@ -1200,46 +1193,11 @@ impl Driver {
 
     /// Each change replaces the whole list, so an unchanged one says nothing.
     fn publish_commands(&mut self) {
-        let plugin_commands = lists_of(self.plugin_ui.as_ref()).commands;
-        self.publish_catalog(&plugin_commands);
-    }
-
-    fn publish_catalog(&mut self, plugin_commands: &[CommandInfo]) {
-        let commands = catalog(self.commands.list().0, plugin_commands);
+        let commands = self.commands.list().0;
         if commands != self.log.view.commands {
             self.log
                 .publish(None, None, SessionEvent::Commands { commands });
         }
-    }
-
-    /// The plugins' lists as this session shows them, each published only
-    /// when it changed. Hints another session owns stay out.
-    fn publish_plugin_lists(&mut self) {
-        let PluginLists {
-            keymaps,
-            hints,
-            segments,
-            commands,
-        } = lists_of(self.plugin_ui.as_ref());
-        if keymaps != self.log.view.keymaps {
-            self.log
-                .publish(None, None, SessionEvent::Keymaps { keymaps });
-        }
-        let session = &self.session;
-        let shown = |owner: &Option<SessionId>| owner.as_ref().is_none_or(|owner| owner == session);
-        let hints: Vec<_> = hints
-            .into_iter()
-            .filter(|hint| shown(&hint.session))
-            .collect();
-        let segments: Vec<_> = segments
-            .into_iter()
-            .filter(|segment| shown(&segment.session))
-            .collect();
-        if hints != self.log.view.hints || segments != self.log.view.segments {
-            self.log
-                .publish(None, None, SessionEvent::Hints { hints, segments });
-        }
-        self.publish_catalog(&commands);
     }
 
     /// The carried spend's cost came in, so the root's totals grow by it, on
@@ -1695,14 +1653,6 @@ impl Driver {
             Request::Transcript { reply } => {
                 let _ = reply.send(self.transcript());
             }
-            Request::Ui { to, request, call } => {
-                if self.log.deliver(to.as_ref(), *request)
-                    && let Some(call) = call
-                {
-                    call.delivered();
-                }
-            }
-            Request::PluginLists => self.publish_plugin_lists(),
         }
     }
 
@@ -1857,10 +1807,9 @@ impl Driver {
         found: Resolved,
         queued: Queuing,
     ) -> Result<Option<CommandAck>, ApiError> {
-        // Plugin UI input is no retried intent, so keystrokes never take the
-        // slots a prompt's ack needs. A hold ends with its subscription, so one
-        // sent again under a new one has to hold again.
-        if matches!(command, Command::Ui { .. } | Command::HoldWakes { .. }) {
+        // A hold ends with its subscription, so one sent again under a new one
+        // has to hold again.
+        if matches!(command, Command::HoldWakes { .. }) {
             return self.act(&by, &key, command, found, queued).map(Some);
         }
         let sent = digest(&command);
@@ -1971,14 +1920,6 @@ impl Driver {
                     .as_ref()
                     .ok_or_else(|| unsupported(feature::MCP_TOGGLE))?;
                 mcp.send(McpCommand::Toggle { server, enabled });
-                Ok(CommandAck::Accepted)
-            }
-            Command::Ui { event } => {
-                let ui = self
-                    .plugin_ui
-                    .as_ref()
-                    .ok_or_else(|| unsupported(feature::UI))?;
-                ui.events.event(Some(by), event);
                 Ok(CommandAck::Accepted)
             }
             Command::Attend { attendance, asks } => self.attend(by, attendance, asks),
@@ -2784,26 +2725,6 @@ impl Driver {
             self.raise(ask, None, call, admitted);
         }
     }
-}
-
-/// Empty on a host that serves no plugin UI. Plugin commands could not run
-/// there, so the catalog offers none of them until plugin UI is wired in.
-fn lists_of(plugin_ui: Option<&PluginUi>) -> PluginLists {
-    plugin_ui.map(|ui| ui.hub.lists()).unwrap_or_default()
-}
-
-/// The host's commands, then each plugin command whose name none before it
-/// took, case-blind, as the host's own lookup matches (decision 16).
-fn catalog(mut commands: Vec<CommandInfo>, plugin_commands: &[CommandInfo]) -> Vec<CommandInfo> {
-    for command in plugin_commands {
-        if !commands
-            .iter()
-            .any(|known| known.name.eq_ignore_ascii_case(&command.name))
-        {
-            commands.push(command.clone());
-        }
-    }
-    commands
 }
 
 fn allowed(log: &EventLog, audience: &Audience) -> bool {

@@ -8,7 +8,6 @@ mod provider;
 pub mod sessions;
 mod suite;
 mod tools;
-mod ui;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,8 +36,8 @@ pub const EXCLUDED_MODEL: &str = "scripted/excluded-model";
 const INVALID_POLICY: &str = "the scripted model policy compiles";
 const NO_STATE_DIR: &str = "a temporary folder for the host's sessions";
 
-/// A host whose sessions run on `provider`, the suite's tools and its
-/// scripted plugin UI, keeping their files in `storage`.
+/// A host whose sessions run on `provider` and the suite's tools, keeping their
+/// files in `storage`.
 pub fn local_host(
     provider: ScriptedProvider,
     storage: StateDir,
@@ -46,7 +45,6 @@ pub fn local_host(
 ) -> LocalHost {
     LocalHost::new(HostParams {
         settings,
-        plugin_ui: Some(ui::plugin_ui()),
         ..HostParams::new(Arc::new(ScriptedStack::new(provider)), storage)
     })
 }
@@ -72,7 +70,6 @@ pub fn asking_trust_host(provider: ScriptedProvider, storage: StateDir, cwd: &Pa
         ..ScriptedStack::new(provider)
     };
     LocalHost::new(HostParams {
-        plugin_ui: Some(ui::plugin_ui()),
         trusted: Some(trusted),
         ..HostParams::new(Arc::new(stack), storage)
     })

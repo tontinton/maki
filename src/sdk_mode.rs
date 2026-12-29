@@ -766,7 +766,6 @@ mod tests {
                 name: COMMAND_NAME.into(),
                 description: COMMAND_DESCRIPTION.into(),
                 hint: hint.map(Into::into),
-                ..CommandInfo::default()
             }],
             ..SessionView::default()
         };

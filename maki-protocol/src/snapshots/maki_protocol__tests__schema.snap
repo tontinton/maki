@@ -175,10 +175,6 @@ expression: catalog()
           "kind": "acp",
           "name": "maki",
           "version": "0.8.0"
-        },
-        "ui": {
-          "calls": true,
-          "floats": true
         }
       },
       "subscription": "s-1"
@@ -233,9 +229,6 @@ expression: catalog()
       "message": "hello",
       "type": "failed"
     }
-  ],
-  "BufId": [
-    1
   ],
   "CancelTarget": [
     {
@@ -441,13 +434,6 @@ expression: catalog()
       "type": "mcp_toggle"
     },
     {
-      "event": {
-        "type": "closed",
-        "win": 3
-      },
-      "type": "ui"
-    },
-    {
       "asks": {
         "auth": false,
         "permission": true,
@@ -472,9 +458,7 @@ expression: catalog()
     {
       "description": "hello",
       "hint": "hello",
-      "max_args": 1,
-      "name": "notify",
-      "plugin": "notify"
+      "name": "notify"
     },
     {
       "description": "hello",
@@ -627,140 +611,6 @@ expression: catalog()
       "path": "/work/src/main.rs"
     }
   ],
-  "FloatAnchor": [
-    "nw",
-    "ne",
-    "sw",
-    "se",
-    "input_caret"
-  ],
-  "FloatBorder": [
-    "none",
-    "single",
-    "double",
-    "rounded"
-  ],
-  "FloatOptions": [
-    {
-      "anchor": "input_caret",
-      "border": "rounded",
-      "col": 2,
-      "cursor_line": true,
-      "footer": [
-        {
-          "key": "<C-n>",
-          "label": "hello"
-        }
-      ],
-      "height": {
-        "n": 10,
-        "type": "cells"
-      },
-      "keys": [
-        "<C-n>"
-      ],
-      "needs_input": false,
-      "order": 50,
-      "reserved_bottom": 0,
-      "reserved_top": 1,
-      "row": -1,
-      "split": "panel",
-      "stack": true,
-      "title": "hello",
-      "title_pos": "center",
-      "visible": true,
-      "width": {
-        "n": 60,
-        "type": "percent"
-      },
-      "zindex": 50
-    },
-    {
-      "anchor": "input_caret",
-      "border": "rounded",
-      "col": null,
-      "cursor_line": true,
-      "footer": [
-        {
-          "key": "<C-n>",
-          "label": "hello"
-        }
-      ],
-      "height": {
-        "n": 10,
-        "type": "cells"
-      },
-      "keys": [
-        "<C-n>"
-      ],
-      "needs_input": false,
-      "order": 50,
-      "reserved_bottom": 0,
-      "reserved_top": 1,
-      "row": null,
-      "split": "panel",
-      "stack": true,
-      "title": "hello",
-      "title_pos": "center",
-      "visible": true,
-      "width": {
-        "n": 60,
-        "type": "percent"
-      },
-      "zindex": 50
-    }
-  ],
-  "FloatPatch": [
-    {
-      "anchor": "nw",
-      "border": "single",
-      "col": 2,
-      "cursor_line": false,
-      "footer": [
-        {
-          "key": "<C-n>",
-          "label": "hello"
-        }
-      ],
-      "height": {
-        "n": 50,
-        "type": "percent"
-      },
-      "needs_input": true,
-      "order": 10,
-      "reserved_bottom": 1,
-      "reserved_top": 2,
-      "row": 1,
-      "split": "below",
-      "title": "hello",
-      "title_pos": "left",
-      "visible": false,
-      "width": {
-        "n": 40,
-        "type": "cells"
-      },
-      "zindex": 60
-    },
-    {}
-  ],
-  "FloatSize": [
-    {
-      "n": 40,
-      "type": "cells"
-    },
-    {
-      "n": 60,
-      "type": "percent"
-    }
-  ],
-  "FloatSplit": [
-    "none",
-    "above",
-    "below",
-    "left",
-    "right",
-    "panel"
-  ],
   "GrepFile": [
     {
       "groups": [
@@ -782,28 +632,6 @@ expression: catalog()
       "is_match": true,
       "line": 3,
       "text": "hello"
-    }
-  ],
-  "Hint": [
-    {
-      "keys": [
-        {
-          "key": "<C-n>",
-          "label": "hello"
-        }
-      ],
-      "plugin": "notify",
-      "session": "3n1JkqdKt4wRBXkNUyC5Ev"
-    },
-    {
-      "keys": [
-        {
-          "key": "<C-n>",
-          "label": "hello"
-        }
-      ],
-      "plugin": "notify",
-      "session": null
     }
   ],
   "HostInfo": [
@@ -839,30 +667,6 @@ expression: catalog()
     {
       "content": "hello",
       "path": "/work/src/main.rs"
-    }
-  ],
-  "KeyHint": [
-    {
-      "key": "<C-n>",
-      "label": "hello"
-    }
-  ],
-  "Keymap": [
-    {
-      "buf": 1,
-      "desc": "hello",
-      "id": 4,
-      "key": "<C-n>",
-      "mode": "n",
-      "plugin": "notify"
-    },
-    {
-      "buf": null,
-      "desc": "hello",
-      "id": 4,
-      "key": "<C-n>",
-      "mode": "n",
-      "plugin": "notify"
     }
   ],
   "LineLayout": [
@@ -1473,22 +1277,6 @@ expression: catalog()
       "type": "error"
     }
   ],
-  "Segment": [
-    {
-      "id": "hello",
-      "plugin": "notify",
-      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
-      "style": "keyword",
-      "text": "hello"
-    },
-    {
-      "id": "hello",
-      "plugin": "notify",
-      "session": null,
-      "style": "keyword",
-      "text": "hello"
-    }
-  ],
   "Seq": [
     7
   ],
@@ -1853,54 +1641,15 @@ expression: catalog()
         {
           "description": "hello",
           "hint": "hello",
-          "name": "bash"
+          "name": "notify"
         },
         {
           "description": "hello",
           "hint": null,
-          "max_args": 1,
-          "name": "notify",
-          "plugin": "notify"
+          "name": "notify"
         }
       ],
       "type": "commands"
-    },
-    {
-      "keymaps": [
-        {
-          "buf": 1,
-          "desc": "hello",
-          "id": 4,
-          "key": "<C-n>",
-          "mode": "n",
-          "plugin": "notify"
-        }
-      ],
-      "type": "keymaps"
-    },
-    {
-      "hints": [
-        {
-          "keys": [
-            {
-              "key": "<C-n>",
-              "label": "hello"
-            }
-          ],
-          "plugin": "notify",
-          "session": "3n1JkqdKt4wRBXkNUyC5Ev"
-        }
-      ],
-      "segments": [
-        {
-          "id": "hello",
-          "plugin": "notify",
-          "session": "3n1JkqdKt4wRBXkNUyC5Ev",
-          "style": "keyword",
-          "text": "hello"
-        }
-      ],
-      "type": "hints"
     },
     {
       "title": "hello",
@@ -2021,10 +1770,6 @@ expression: catalog()
               "kind": "acp",
               "name": "maki",
               "version": "0.8.0"
-            },
-            "ui": {
-              "calls": true,
-              "floats": true
             }
           },
           "subscription": "s-1"
@@ -2117,13 +1862,6 @@ expression: catalog()
         }
       },
       "type": "session_ended"
-    },
-    {
-      "request": {
-        "text": "hello",
-        "type": "flash"
-      },
-      "type": "ui"
     }
   ],
   "SessionId": [
@@ -2375,10 +2113,6 @@ expression: catalog()
           "kind": "acp",
           "name": "maki",
           "version": "0.8.0"
-        },
-        "ui": {
-          "calls": true,
-          "floats": true
         }
       }
     },
@@ -2399,10 +2133,6 @@ expression: catalog()
           "kind": "acp",
           "name": "maki",
           "version": "0.8.0"
-        },
-        "ui": {
-          "calls": true,
-          "floats": true
         }
       }
     }
@@ -2421,10 +2151,6 @@ expression: catalog()
         "kind": "acp",
         "name": "maki",
         "version": "0.8.0"
-      },
-      "ui": {
-        "calls": true,
-        "floats": true
       }
     }
   ],
@@ -2436,11 +2162,6 @@ expression: catalog()
     "failed",
     "cancelled",
     "lost"
-  ],
-  "TitlePos": [
-    "left",
-    "center",
-    "right"
   ],
   "TokenUsage": [
     {
@@ -2717,191 +2438,5 @@ expression: catalog()
     "trust",
     "not_now",
     "never"
-  ],
-  "UiCallId": [
-    2
-  ],
-  "UiEvent": [
-    {
-      "type": "closed",
-      "win": 3
-    },
-    {
-      "key": "<C-n>",
-      "type": "key",
-      "win": 3
-    },
-    {
-      "height": 24,
-      "type": "resize",
-      "width": 80,
-      "win": 3
-    },
-    {
-      "text": "hello",
-      "type": "paste",
-      "win": 3
-    },
-    {
-      "keymap": 4,
-      "ticket": 9,
-      "type": "keybind"
-    },
-    {
-      "call": 2,
-      "type": "reply",
-      "value": 0
-    },
-    {
-      "call": 2,
-      "type": "dropped"
-    }
-  ],
-  "UiRequest": [
-    {
-      "text": "hello",
-      "type": "flash"
-    },
-    {
-      "title": "hello",
-      "type": "set_title"
-    },
-    {
-      "buf": 1,
-      "focus": true,
-      "lines": [
-        {
-          "spans": [
-            {
-              "style": {
-                "name": "keyword",
-                "type": "named"
-              },
-              "text": "hello"
-            }
-          ]
-        }
-      ],
-      "options": {
-        "anchor": "input_caret",
-        "border": "rounded",
-        "col": 2,
-        "cursor_line": true,
-        "footer": [
-          {
-            "key": "<C-n>",
-            "label": "hello"
-          }
-        ],
-        "height": {
-          "n": 10,
-          "type": "cells"
-        },
-        "keys": [
-          "<C-n>"
-        ],
-        "needs_input": false,
-        "order": 50,
-        "reserved_bottom": 0,
-        "reserved_top": 1,
-        "row": -1,
-        "split": "panel",
-        "stack": true,
-        "title": "hello",
-        "title_pos": "center",
-        "visible": true,
-        "width": {
-          "n": 60,
-          "type": "percent"
-        },
-        "zindex": 50
-      },
-      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
-      "type": "float_open",
-      "win": 3
-    },
-    {
-      "buf": 1,
-      "end": 2,
-      "lines": [
-        {
-          "spans": [
-            {
-              "style": {
-                "name": "keyword",
-                "type": "named"
-              },
-              "text": "hello"
-            }
-          ]
-        }
-      ],
-      "start": 1,
-      "type": "buf_lines"
-    },
-    {
-      "patch": {
-        "title": "hello",
-        "visible": false
-      },
-      "type": "float_patch",
-      "win": 3
-    },
-    {
-      "row": 3,
-      "type": "float_cursor",
-      "win": 3
-    },
-    {
-      "type": "float_close",
-      "win": 3
-    },
-    {
-      "key": "<C-n>",
-      "type": "key_returned",
-      "win": 3
-    },
-    {
-      "call": 2,
-      "path": "/work/src/main.rs",
-      "type": "open_editor"
-    },
-    {
-      "call": 2,
-      "type": "save_view"
-    },
-    {
-      "scroll_top": 10,
-      "type": "restore_view"
-    },
-    {
-      "call": 2,
-      "type": "cancel"
-    },
-    {
-      "ticket": 9,
-      "type": "keybind_done"
-    }
-  ],
-  "UiSupport": [
-    {
-      "calls": true,
-      "floats": true
-    },
-    {
-      "calls": false,
-      "floats": false
-    }
-  ],
-  "Viewport": [
-    {
-      "auto_scroll": false,
-      "height": 40,
-      "line_count": 200,
-      "scroll_top": 10
-    }
-  ],
-  "WinId": [
-    3
   ]
 }

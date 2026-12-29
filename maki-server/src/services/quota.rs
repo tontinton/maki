@@ -208,7 +208,7 @@ mod tests {
     use maki_protocol::{
         AskKinds, Attendance, BackgroundMode, ClientInfo, ClientKind, Command, CommandAck,
         CommandKey, ExcludedTools, OpenSession, Policy, QuestionMode, SessionApi, SessionEvent,
-        SessionId, StartConfig, Subscriber, UiSupport,
+        SessionId, StartConfig, Subscriber,
     };
     use maki_providers::{
         AgentError, Message, Model, ModelInfo, ProviderEvent, RequestOptions, StreamResponse,
@@ -345,7 +345,6 @@ mod tests {
             let subscriber = Subscriber {
                 attendance: Attendance::Interactive,
                 asks: AskKinds::default(),
-                ui: UiSupport::default(),
                 client: ClientInfo {
                     name: CLIENT.into(),
                     version: CLIENT.into(),

@@ -38,7 +38,8 @@ use maki_lua::{
     INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, Interaction, KEY_WARNING,
     MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_NAME_WARNING, PERMISSION_SHAPE_ERR,
     PluginError, PluginHost, PluginPermissions, SKIPPED_PLUGIN_WARNING, SessionEndReason,
-    UNDECLARED_REACH, UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP, set_allowed_private_hosts,
+    UNDECLARED_REACH, UNPAID_REACH_ERR, UiAction, WARM_TOOL_CAP, WinCommand,
+    set_allowed_private_hosts,
 };
 use maki_providers::Timeouts;
 use maki_providers::provider::{BoxFuture, Provider};
@@ -9802,20 +9803,21 @@ mod session_owned_ui {
     }
 
     /// Waits, since a `maki.async.run` window opens after the call returns.
-    /// {ui} is the in-process client: dropping it detaches the client and
-    /// every window with it.
-    fn opened_float(ui: &mut UnboundedReceiver<maki_lua::UiAction>) -> maki_lua::OpenedFloat {
+    fn opened_window(
+        ui: &mut UnboundedReceiver<maki_lua::UiAction>,
+    ) -> (Option<MakiId>, UnboundedReceiver<WinCommand>) {
         loop {
-            if let maki_lua::UiAction::OpenFloat(opened) =
-                wait_next(ui, OPEN_WIN_TIMEOUT).expect(NO_OPEN_WIN)
+            if let maki_lua::UiAction::OpenWin {
+                session, cmd_rx, ..
+            } = wait_next(ui, OPEN_WIN_TIMEOUT).expect(NO_OPEN_WIN)
             {
-                return *opened;
+                return (session, cmd_rx);
             }
         }
     }
 
     fn opened_in(host: &mut PluginHost) -> Option<MakiId> {
-        opened_float(&mut host.take_ui_action_rx().unwrap()).session
+        opened_window(&mut host.take_ui_action_rx().unwrap()).0
     }
 
     fn hint_owners(host: &PluginHost) -> Vec<Option<MakiId>> {
@@ -9903,24 +9905,24 @@ mod session_owned_ui {
         assert_eq!(hint_owners(&host), [None, Some(kept)]);
     }
 
-    /// A remote client keeps a window until the host closes it, so the end
-    /// of its session must close it on the host, even with the plugin
-    /// still holding its handle.
+    /// The tab lives on after `/new`, and the plugin may hold its handle for
+    /// good, so the window goes with the session.
     #[test]
-    fn ending_a_session_closes_its_windows() {
+    fn ending_a_session_closes_its_windows_alone() {
         let (reg, mut host) = host();
-        let ended = MakiId::generate();
-        exec_with_ctx(&reg, OPEN_TOOL, for_session(ended), &ctx_in(ended)).unwrap();
+        let [ended, kept] = [(); 2].map(|()| MakiId::generate());
         let mut ui = host.take_ui_action_rx().unwrap();
-        let mut opened = opened_float(&mut ui);
-        assert!(opened.commands.try_recv().is_err(), "the window is up");
+        let mut open = |session| {
+            exec_with_ctx(&reg, OPEN_TOOL, for_session(session), &ctx_in(session)).unwrap();
+            opened_window(&mut ui).1
+        };
+        let [mut ended_window, mut kept_window] = [ended, kept].map(&mut open);
+        assert!(ended_window.try_recv().is_err(), "the window is up");
 
         end_session(&host, ended, SessionEndReason::Delete);
 
-        assert!(matches!(
-            opened.commands.try_recv(),
-            Ok(maki_lua::WinCommand::Close)
-        ));
+        assert!(matches!(ended_window.try_recv(), Ok(WinCommand::Close)));
+        assert!(kept_window.try_recv().is_err());
     }
 }
 
