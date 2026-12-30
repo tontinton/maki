@@ -27,7 +27,7 @@ use maki_protocol::{Mode, ProjectAnswers, SessionConfig, SessionId, Subscriber, 
 use maki_providers::model::Model;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::Provider;
-use maki_providers::{ContextGauge, ProviderUsage, Timeouts};
+use maki_providers::{ContextGauge, Timeouts};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, StoredThinking};
@@ -429,11 +429,6 @@ impl AttachingHost {
     /// The provider a live session runs `slug` on, else a fresh one.
     pub async fn provider(&self, slug: &str) -> Result<Arc<dyn Provider>, String> {
         quota::provider(&self.host.registry.live(), slug, self.stack.timeouts).await
-    }
-
-    /// The quota at the provider of `slug`, `None` when it has no way to ask.
-    pub async fn usage(&self, slug: &str) -> Result<Option<ProviderUsage>, String> {
-        quota::usage(&self.host.registry.live(), slug, self.stack.timeouts).await
     }
 }
 

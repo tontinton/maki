@@ -380,7 +380,6 @@ pub enum Action {
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
     RefreshModels,
-    RefreshUsage,
     Compact(Option<String>),
     ToggleMcp(String, bool),
     OpenEditor(PathBuf),
@@ -434,7 +433,6 @@ impl Action {
             | Self::AssignTier(..)
             | Self::UnassignTier(..)
             | Self::RefreshModels
-            | Self::RefreshUsage
             | Self::OpenEditor(_)
             | Self::OpenUrl(_)
             | Self::PreparePack(_) => Reach::NotYet,

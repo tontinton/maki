@@ -22,7 +22,6 @@ use crate::components::rewind_picker::RewindEntry;
 use crate::components::scrollbar::ScrollOwner;
 use crate::components::scrollbar::test_support as scrollbar_test;
 use crate::components::split_layout::MIN_CHAT_ROWS;
-use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{
     BackgroundOutcome, DisplayRole, ExitRequest, NoticeDetail, ToolStatus, buffer_text, key,
     test_model,
@@ -3502,24 +3501,6 @@ fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
 }
 
-/// `/usage` spawns a detached fetch that stores its answer with nothing
-/// listening, so an unpolled modal sits on `Loading` until the user presses
-/// some unrelated key.
-#[test]
-fn usage_quota_arriving_in_the_background_owes_a_frame() {
-    let mut app = test_app();
-    app.execute_command(cmd("/usage"), 0);
-    let slot = Arc::clone(&app.usage_slot);
-
-    assert_owes_one_frame(&mut app, || {
-        slot.store(Some(Arc::new(vec![ProviderQuota {
-            slug: "test".into(),
-            name: None,
-            state: UsageFetchState::Loading,
-        }])));
-    });
-}
-
 /// Providers publish their model list into a shared slot that wakes nothing,
 /// so an open picker keeps showing the stale list until the user happens to
 /// press a key.
@@ -6318,36 +6299,10 @@ fn resetting_the_session_drops_what_the_last_one_was_granted(seed: bool) -> (boo
 fn usage_command_toggles_modal() {
     let mut app = test_app();
     assert!(!app.usage_modal.is_open());
-    let open_actions = app.execute_command(cmd("/usage"), 0);
-    assert!(app.usage_modal.is_open());
-    assert!(
-        open_actions
-            .iter()
-            .any(|a| matches!(a, Action::RefreshUsage)),
-        "opening should request a quota refresh"
-    );
-    let close_actions = app.execute_command(cmd("/usage"), 0);
-    assert!(!app.usage_modal.is_open());
-    assert!(
-        !close_actions
-            .iter()
-            .any(|a| matches!(a, Action::RefreshUsage)),
-        "closing should not trigger a refresh"
-    );
-}
-
-#[test]
-fn ctrl_r_refreshes_usage_while_modal_open() {
-    let mut app = test_app();
     app.execute_command(cmd("/usage"), 0);
     assert!(app.usage_modal.is_open());
-
-    let actions = app.update(Msg::Key(kb::REFRESH.to_key_event()));
-    assert!(
-        actions.iter().any(|a| matches!(a, Action::RefreshUsage)),
-        "Ctrl+R should emit RefreshUsage"
-    );
-    assert!(app.usage_modal.is_open(), "modal should stay open");
+    app.execute_command(cmd("/usage"), 0);
+    assert!(!app.usage_modal.is_open());
 }
 
 #[test]

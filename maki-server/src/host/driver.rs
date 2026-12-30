@@ -2270,13 +2270,9 @@ impl Driver {
             .start(id, command, hide_from_model, cwd, by, &mut self.log)
     }
 
-    /// The ack comes before any provider answered. A read that runs answers this
-    /// one too.
+    /// The ack comes before any provider answered.
     fn read_quota(&mut self, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
         let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
-        if self.quotas.is_reading() {
-            return Ok(CommandAck::Accepted);
-        }
         let slot = runtime.connection().borrow().clone();
         let stored = self.recorder.session();
         let billed = stored
@@ -2289,9 +2285,10 @@ impl Driver {
             billed: billed.map(String::as_str).collect(),
             live: self.registration.live(),
         };
-        let providers = self.quotas.read(asked, by);
-        self.log
-            .publish(None, Some(by.clone()), SessionEvent::Quota { providers });
+        if let Some(providers) = self.quotas.read(asked, by) {
+            self.log
+                .publish(None, Some(by.clone()), SessionEvent::Quota { providers });
+        }
         Ok(CommandAck::Accepted)
     }
 

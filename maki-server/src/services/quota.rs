@@ -1,8 +1,9 @@
-//! What is left of the user's quota at the providers a session used. One read at
-//! a time asks them all at once, apart from the session, so a provider that
-//! hangs holds up neither the session nor the answers of the others.
+//! What is left of the user's quota at the providers a session used. A read asks
+//! them all at once, apart from the session, so a provider that hangs holds up
+//! neither the session nor the answers of the others.
 
 use std::future::{Future, pending};
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,8 @@ use tokio::time::timeout;
 
 use super::models::provider_name;
 
-/// Every read joins the one that runs, so none may run for good.
+/// A provider is not asked again while it still owes an answer, so none may owe it
+/// for good.
 const READ_LIMIT: Duration = Duration::from_secs(30);
 const NO_ANSWER: &str = "the provider did not answer in time";
 const LOST: &str = "the host lost track of the request";
@@ -46,10 +48,6 @@ pub(crate) async fn provider(
 }
 
 /// `None` from a provider that has no way to ask.
-pub(crate) async fn usage(live: &[MakiId], slug: &str, timeouts: Timeouts) -> Usage {
-    fetch(provider(live, slug, timeouts).await?).await
-}
-
 async fn fetch(provider: Arc<dyn Provider>) -> Usage {
     let usage = provider.fetch_usage().await;
     usage.map_err(|e| e.user_message())
@@ -82,7 +80,7 @@ pub(crate) struct Asked<'a> {
 
 pub(crate) struct Quotas {
     timeouts: Timeouts,
-    /// Who asked for the read that runs.
+    /// Who asked last.
     by: Option<SubscriptionId>,
     providers: Vec<ProviderQuota>,
     reading: JoinSet<(String, Usage)>,
@@ -98,12 +96,13 @@ impl Quotas {
         }
     }
 
-    pub(crate) fn is_reading(&self) -> bool {
-        !self.reading.is_empty()
-    }
-
-    /// Who is asked, all of them still loading.
-    pub(crate) fn read(&mut self, asked: Asked<'_>, by: &SubscriptionId) -> Vec<ProviderQuota> {
+    /// Who is asked, all of them still loading. `None` if each was asked already and
+    /// has yet to answer.
+    pub(crate) fn read(
+        &mut self,
+        asked: Asked<'_>,
+        by: &SubscriptionId,
+    ) -> Option<Vec<ProviderQuota>> {
         let Asked {
             model,
             slot,
@@ -121,7 +120,7 @@ impl Quotas {
             let read = async move {
                 match own {
                     Some(own) => fetch(own).await,
-                    None => usage(&live, &asked, timeouts).await,
+                    None => fetch(provider(&live, &asked, timeouts).await?).await,
                 }
             };
             (slug, read)
@@ -133,21 +132,29 @@ impl Quotas {
         &mut self,
         reads: impl Iterator<Item = (String, impl Future<Output = Usage> + Send + 'static)>,
         by: &SubscriptionId,
-    ) -> Vec<ProviderQuota> {
+    ) -> Option<Vec<ProviderQuota>> {
         self.by = Some(by.clone());
-        self.providers.clear();
+        let before = mem::take(&mut self.providers);
+        let is_owed = |provider: &str| {
+            let mut owed = before.iter().filter(|it| it.state == QuotaState::Loading);
+            owed.any(|it| it.provider == provider)
+        };
         for (provider, read) in reads {
+            let is_owed = is_owed(&provider);
             self.providers.push(ProviderQuota {
                 provider_name: provider_name(&provider),
                 provider: provider.clone(),
                 state: QuotaState::Loading,
             });
+            if is_owed {
+                continue;
+            }
             self.reading.spawn(async move {
                 let usage = timeout(READ_LIMIT, read).await;
                 (provider, usage.unwrap_or_else(|_| Err(NO_ANSWER.into())))
             });
         }
-        self.providers.clone()
+        (self.providers != before).then(|| self.providers.clone())
     }
 
     /// The whole list again, once one more provider answered, and who asked.
@@ -241,7 +248,9 @@ mod tests {
     const FAILING: &str = "failing";
     const HANGING: &str = "hanging";
     const PANICKING: &str = "panicking";
+    const LATER: &str = "later";
     const NOT_ASKED: &str = "nobody of this session asked";
+    const NEWS: &str = "a provider that was not asked yet is news";
 
     fn left() -> ProviderUsage {
         ProviderUsage {
@@ -432,11 +441,11 @@ mod tests {
             (READY.into(), ready(Ok(Some(left()))).boxed()),
         ];
         let by = SubscriptionId(CLIENT.into());
-        let told = quotas.start(reads.into_iter(), &by);
+        let told = quotas.start(reads.into_iter(), &by).expect(NEWS);
         assert!(told.iter().all(|quota| quota.state == QuotaState::Loading));
 
         let mut last = told;
-        while quotas.is_reading() {
+        while !quotas.reading.is_empty() {
             let (told, sender) = quotas.heard().await;
             assert_eq!(sender.as_ref(), Some(&by));
             last = told;
@@ -459,6 +468,47 @@ mod tests {
         assert!(quotas.heard().now_or_never().is_none());
     }
 
+    fn answers(provider: &str) -> (String, BoxFuture<'static, Usage>) {
+        (provider.to_owned(), ready(Ok(Some(left()))).boxed())
+    }
+
+    fn hangs() -> (String, BoxFuture<'static, Usage>) {
+        (HANGING.to_owned(), pending().boxed())
+    }
+
+    /// The user reloads while one provider hangs, or picks a model of another one. A
+    /// provider that still owes an answer is not asked twice.
+    #[tokio::test]
+    async fn a_read_asks_all_but_those_that_owe_an_answer() {
+        let mut quotas = Quotas::new(Timeouts::default());
+        let by = SubscriptionId(CLIENT.into());
+        let states = |told: Vec<ProviderQuota>| -> Vec<(String, QuotaState)> {
+            let told = told.into_iter();
+            told.map(|quota| (quota.provider, quota.state)).collect()
+        };
+        let loading = |provider: &str| (provider.to_owned(), QuotaState::Loading);
+        let answered = |provider: &str| (provider.to_owned(), state(Ok(Some(left()))));
+
+        let first = [hangs(), answers(READY)];
+        quotas.start(first.into_iter(), &by).expect(NEWS);
+        let (told, _) = quotas.heard().await;
+        assert_eq!(states(told), [loading(HANGING), answered(READY)]);
+
+        let second = [hangs(), answers(READY), answers(LATER)];
+        let told = quotas.start(second.into_iter(), &by).expect(NEWS);
+        let all = [HANGING, READY, LATER];
+        assert_eq!(states(told), all.map(loading));
+        assert_eq!(quotas.reading.len(), all.len());
+        quotas.heard().await;
+        let (told, _) = quotas.heard().await;
+        let expected = [loading(HANGING), answered(READY), answered(LATER)];
+        assert_eq!(states(told), expected);
+
+        assert!(quotas.start([hangs()].into_iter(), &by).is_some());
+        assert!(quotas.start([hangs()].into_iter(), &by).is_none());
+        assert_eq!(quotas.reading.len(), 1);
+    }
+
     /// Told ahead of the answer, so the name does not change as that comes in.
     #[tokio::test]
     async fn a_provider_is_told_with_its_name() {
@@ -474,7 +524,8 @@ mod tests {
 
         let mut quotas = Quotas::new(Timeouts::default());
         let read = (READY.to_owned(), ready(Ok(Some(left()))));
-        let told = quotas.start([read].into_iter(), &SubscriptionId(CLIENT.into()));
+        let by = SubscriptionId(CLIENT.into());
+        let told = quotas.start([read].into_iter(), &by).expect(NEWS);
         assert_eq!(told[0].provider_name.as_deref(), Some(LABEL));
         assert_eq!(
             quotas.heard().await.0[0].provider_name,

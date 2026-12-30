@@ -1816,10 +1816,10 @@ session is the wrong machine.
 
 **Consequences.**
 - **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
-  cancel and `ReadQuota`, that of a TUI too. The `/usage` of a remote tab uses it, that of a local
-  tab does not yet. The `!` of every tab goes this way. The keys are the wire `type`s and
-  `cancel_shell`. `shell` was never served before its field came, so `hide_from_model` needs no key
-  of its own.
+  cancel and `ReadQuota`, that of a TUI too. The `/usage` and the `!` of every tab go this way.
+  The keys are the wire `type`s and
+  `cancel_shell`. `shell` was never served before its field came, so `hide_from_model` needs no
+  key of its own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
   session that reads maki's events, also one that attaches later. Both say more than the session
   does: what the account spent everywhere, and which commands and paths the user allowed. But
@@ -1872,10 +1872,11 @@ session is the wrong machine.
 - **The end repeats no output.** `message` says what the output does not, like an exit code, a
   time limit or a command that never started.
 - **Quota** is the last answer and replaces the one before. `Loading` says which providers were
-  asked. It is not the session's state and gets old, so a client asks each time it shows it. A read
-  while another one runs joins it. The host asks the provider of the current model and those of the
-  session's bill at once, and says the list again as each answers. The ack comes before any did. One
-  that says nothing for 30 s is `failed`, or every later read would join a dead one.
+  asked. It is not the session's state and gets old, so a client asks each time it shows it. The
+  host asks the provider of the current model and those of the session's bill at once, and says the
+  list again as each answers. The ack comes before any did. A read while another one runs asks no
+  provider that still owes an answer, and every other one again. One that says nothing for 30 s is
+  `failed`, or every later read would wait for a dead one.
 - **Rules** are `None` in the view until somebody asked, which an empty list is not. The host reads
   no permissions file for a session nobody asks about, unless a rule is removed. Once somebody
   did, it says the list again when it changes, by an answer or a removal.

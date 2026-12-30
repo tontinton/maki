@@ -67,10 +67,9 @@ impl App {
             "/usage" => {
                 self.toggle_prompt(self.usage_modal.is_open(), |app| app.usage_modal.toggle());
                 if self.usage_modal.is_open() {
-                    self.refresh_usage()
-                } else {
-                    vec![]
+                    self.refresh_usage();
                 }
+                vec![]
             }
             "/btw" => {
                 let question = cmd.args.trim().to_string();

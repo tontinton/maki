@@ -66,7 +66,7 @@ use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::session_picker::SessionPicker;
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
-use crate::components::usage_modal::{ProviderQuota, UsageModal};
+use crate::components::usage_modal::UsageModal;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Reach, RetryInfo, Status, is_ctrl,
 };
@@ -688,7 +688,6 @@ pub struct App {
     /// purpose: a kind the project adds mid-session is not something the user
     /// was shown, so `/trust` must not cover it and the next start asks.
     pub(crate) trust: TrustState,
-    pub(crate) usage_slot: Arc<ArcSwapOption<Vec<ProviderQuota>>>,
     /// The side question the modal shows, and where its answer goes.
     pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
     pub(crate) shared_history: Option<SharedMessages>,
@@ -854,7 +853,6 @@ impl App {
             projection: agent_events::projection(),
             storage,
             trust: TrustState::Inert,
-            usage_slot: Arc::new(ArcSwapOption::empty()),
             btw: None,
             shared_history: None,
             paste_rx: vec![],
@@ -1668,9 +1666,10 @@ impl App {
             }
             KeyboardOwner::Usage => {
                 if key::REFRESH.matches(key) {
-                    return Some(self.refresh_usage());
+                    self.refresh_usage();
+                } else {
+                    self.usage_modal.handle_key(key);
                 }
-                self.usage_modal.handle_key(key);
                 Some(vec![])
             }
             KeyboardOwner::Btw => {
@@ -2969,7 +2968,6 @@ impl App {
             | self.command_palette.refresh(&self.input_box.buffer)
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
-            | self.usage_modal.poll(&self.usage_slot)
             | self.hints.poll(self.hint_reader.load_full())
             | self.poll_input_rules()
             | Dirty::from(self.input_box.poll_decor())

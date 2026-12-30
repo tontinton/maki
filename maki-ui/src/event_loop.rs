@@ -24,7 +24,6 @@ use crossterm::event::{
     Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, join_all, select_all};
-use futures::stream::{FuturesUnordered, StreamExt};
 use maki_acp::{LinkState, RemoteHost};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
@@ -84,7 +83,6 @@ use crate::components::command::ParsedCommand;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
-use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{Action, ExitRequest, Reach, Reply};
 use crate::decor_worker;
 use crate::input::InputReader;
@@ -905,15 +903,6 @@ fn resolve_model(policy: &ModelPolicy, spec: &str) -> Result<Model, String> {
 async fn provider_usage_reply(host: Arc<AttachingHost>, slug: String) -> UiReply {
     let provider = host.provider(&slug).await?;
     fetch_provider_usage(provider.as_ref(), &slug).await
-}
-
-/// One provider's quota for the `/usage` modal.
-async fn provider_quota_for_slug(host: &AttachingHost, slug: &str) -> UsageFetchState {
-    match host.usage(slug).await {
-        Ok(Some(usage)) => UsageFetchState::Ready(usage),
-        Ok(None) => UsageFetchState::Unsupported,
-        Err(message) => UsageFetchState::Error(message),
-    }
 }
 
 pub(crate) struct EventLoop<'t> {
@@ -2621,7 +2610,6 @@ impl<'t> EventLoop<'t> {
             let idx = self.focused;
             let app = &mut self.sessions[idx].app;
             let claimed = app.apply_loaded_session(open, model);
-            app.usage_slot.store(None);
             self.sessions[idx].attach(claimed);
         } else if let Some(host) = self.ctx.here() {
             let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
@@ -2770,13 +2758,10 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// The only writer of a tab's model, so the app that draws
-    /// it, the host the next pass tells and the per provider usage panel all
-    /// move together. Spread over callers, one of them always forgets a piece.
+    /// The only writer of a tab's model, so the app that draws it and the host the next
+    /// pass tells move together.
     fn apply_model(&mut self, idx: usize, model: &Model) {
-        let app = &mut self.sessions[idx].app;
-        app.state.update_model(model);
-        app.usage_slot.store(None);
+        self.sessions[idx].app.state.update_model(model);
     }
 
     /// `maki.model.set`'s answer, with whatever model the session is on by now.
@@ -2988,7 +2973,6 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::RefreshModels => self.refresh_models(),
-            Action::RefreshUsage => self.refresh_usage(),
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
         }
     }
@@ -3077,53 +3061,6 @@ impl<'t> EventLoop<'t> {
             self.warn_tx.clone(),
             Arc::clone(&self.models_fetched),
         );
-    }
-
-    fn refresh_usage(&mut self) {
-        let Some(host) = self.ctx.here().cloned() else {
-            return;
-        };
-        let rt = &self.sessions[self.focused];
-        let current = Arc::clone(&rt.app.state.model.provider);
-        let mut slugs: Vec<Arc<str>> = vec![Arc::clone(&current)];
-        // Providers named by the session's rows, keyed `provider/id`. Dedup: a
-        // provider with several models must yield one quota entry, or the merge
-        // loop fills the first copy twice and the rest sit on `Loading` forever.
-        for key in rt.app.state.session.usage_by_spec().keys() {
-            if let Some((provider, _)) = key.split_once('/')
-                && !slugs.iter().any(|s| &**s == provider)
-            {
-                slugs.push(Arc::from(provider));
-            }
-        }
-        let slot = Arc::clone(&rt.app.usage_slot);
-        slot.store(Some(Arc::new(
-            slugs
-                .iter()
-                .map(|slug| ProviderQuota {
-                    slug: Arc::clone(slug),
-                    name: None,
-                    state: UsageFetchState::Loading,
-                })
-                .collect::<Vec<_>>(),
-        )));
-        tokio::spawn(async move {
-            let mut pending = FuturesUnordered::new();
-            for slug in slugs {
-                let host = Arc::clone(&host);
-                pending.push(async move {
-                    let state = provider_quota_for_slug(&host, &slug).await;
-                    (slug, state)
-                });
-            }
-            let mut merged = slot.load_full().map(|v| (*v).clone()).unwrap_or_default();
-            while let Some((slug, state)) = pending.next().await {
-                if let Some(q) = merged.iter_mut().find(|q| q.slug == slug) {
-                    q.state = state;
-                }
-                slot.store(Some(Arc::new(merged.clone())));
-            }
-        });
     }
 
     /// Re-login reconnects every tab on the provider, not just the focused

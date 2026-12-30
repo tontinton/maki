@@ -16,9 +16,9 @@
 //! **`view` stays a pure render.** A poller hidden inside a widget's `view`
 //! only runs when a frame happens, so the only way to keep it fed is to claim
 //! the screen is animating, which pins the loop at full frame rate. Same story
-//! for a shared slot read mid render, like the model list or the provider
-//! quota: it puts data on screen that no poller ever saw. Put a [`Watch`] on
-//! the slot, poll it in `App::tick`, render from the [`Watch`].
+//! for a shared slot read mid render, like the model list: it puts data on screen
+//! that no poller ever saw. Put a [`Watch`] on the slot, poll it in `App::tick`,
+//! render from the [`Watch`].
 //!
 //! **Whatever draws the motion reports the [`Cadence`]**, next to the span,
 //! instead of some condition in `app` that slowly stops meaning what it used
@@ -101,9 +101,8 @@ impl BitOrAssign for Dirty {
 ///
 /// Every publish stores a fresh `Arc`, and holding the last one alive is what
 /// stops its address being reused, so comparing pointers is exact. That asks
-/// nothing of the slot: no `PartialEq` (`ProviderUsage` has none), no
-/// generation to remember to bump, and no stand-in like a length, which misses
-/// a same-sized republish.
+/// nothing of the slot: no `PartialEq`, no generation to remember to bump, and no
+/// stand-in like a length, which misses a same-sized republish.
 pub struct Watch<T>(Option<Arc<T>>);
 
 impl<T> Watch<T> {

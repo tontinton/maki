@@ -982,7 +982,6 @@ mod tests {
             | Action::AssignTier(..)
             | Action::UnassignTier(..)
             | Action::RefreshModels
-            | Action::RefreshUsage
             | Action::OpenEditor(_)
             | Action::OpenUrl(_)
             | Action::PreparePack(_) => true,
@@ -1788,7 +1787,6 @@ mod tests {
             Action::AssignTier(name(), tier),
             Action::UnassignTier(name(), tier),
             Action::RefreshModels,
-            Action::RefreshUsage,
             Action::Compact(None),
             Action::ToggleMcp(name(), true),
             Action::OpenEditor(CWD.into()),

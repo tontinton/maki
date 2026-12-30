@@ -456,8 +456,8 @@ mod tests {
     use maki_protocol::{
         Ask, CancelTarget, Command, Cursor, CursorSide, Image, ListFilter, MessageId,
         Mode as SessionMode, PermissionRule as ToldRule, PermissionRules, PromptInput, QueuedWork,
-        RuleEffect, RuleLayer, RunCause, SessionApi, SessionEvent, SessionId, SessionView,
-        SubscribeRequest, SubscriptionId, ToolCallId,
+        QuotaState, RuleEffect, RuleLayer, RunCause, SessionApi, SessionEvent, SessionId,
+        SessionView, SubscribeRequest, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::isolated_home;
@@ -1653,6 +1653,38 @@ maki.api.register_tool({
         let shown = row.and_then(|row| row.tool_output).expect(NO_OUTPUT);
         let stored = &app.state.session.tool_outputs()[ECHO_CALL];
         assert!(Arc::ptr_eq(&shown, stored));
+    }
+
+    /// `/usage` asks it, and so does each reload.
+    #[test]
+    fn the_quota_of_a_tab_comes_from_its_host() {
+        let mut world = world([Step::new(answer(FIRST_ANSWER))]);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let said = told_until(&mut world.handles, is_drained(app.run_id));
+        take(&mut app, &world.handles, said);
+
+        let is_answer = |event: &SessionEvent| {
+            let SessionEvent::Quota { providers } = event else {
+                return false;
+            };
+            let mut states = providers.iter().map(|quota| &quota.state);
+            states.all(|state| *state == QuotaState::Unsupported)
+        };
+        let command = ParsedCommand {
+            name: "/usage".into(),
+            args: String::new(),
+            bang: false,
+        };
+        assert!(app.execute_command(command, 0).is_empty());
+        for _ in 0..2 {
+            let said = told_until(&mut world.handles, |update| is_told(update, is_answer));
+            take(&mut app, &world.handles, said);
+            let asked = app.told().quota.iter().map(|quota| quota.provider.as_str());
+            assert!(asked.eq([&*app.state.model.provider]));
+            let reload = bound::REFRESH.to_key_event();
+            assert!(app.update(Msg::Key(reload)).is_empty());
+        }
     }
 
     /// The host may have told the start of the run by the Esc, or the tab has

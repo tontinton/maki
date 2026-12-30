@@ -432,6 +432,7 @@ impl App {
                     total_cost: self.state.cost,
                     total_list_cost: self.state.subsidised_list_cost,
                     by_model: self.state.session.usage_by_spec(),
+                    quotas: &self.view.quota,
                     model: &self.state.model,
                     fast: self.state.fast,
                     clock_format: self.ui_config.clock_format,

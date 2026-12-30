@@ -1,14 +1,12 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-
-use arc_swap::ArcSwapOption;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use maki_config::ClockFormat;
-use maki_providers::{Model, ModelUsageRow, ProviderUsage, TokenUsage, format_tokens, model_cost};
+use maki_protocol::{ModelSpend, ProviderQuota, QuotaState};
+use maki_providers::{Model, TokenUsage, format_tokens, model_cost};
 use maki_storage::sessions::StoredTokenUsage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -19,8 +17,8 @@ use ratatui::widgets::Paragraph;
 use crate::components::ModalScroll;
 use crate::components::keybindings::key;
 use crate::components::modal::{BORDER, Modal};
+use crate::components::question_form::one_line;
 use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
-use crate::repaint::{Dirty, Watch};
 use crate::theme;
 
 const TITLE: &str = " Token usage ";
@@ -47,27 +45,6 @@ const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
 
-/// Live provider quota fetch, shared from the event loop. A detached task
-/// drops the answer into the slot, and [`UsageModal::poll`] is what notices.
-#[derive(Clone)]
-pub enum UsageFetchState {
-    Loading,
-    Ready(ProviderUsage),
-    Unsupported,
-    Error(String),
-}
-
-/// One provider's quota, keyed by slug, so `/usage` can show a balance for every
-/// provider a session billed, not just the active one.
-#[derive(Clone)]
-pub struct ProviderQuota {
-    pub slug: Arc<str>,
-    /// What another host calls its provider. `None` for one of this machine, which
-    /// [`provider_display`] names.
-    pub name: Option<String>,
-    pub state: UsageFetchState,
-}
-
 pub struct UsageModalContext<'a> {
     pub total: &'a TokenUsage,
     /// What the session billed, from [`maki_providers::session_cost`]. `None`
@@ -77,6 +54,8 @@ pub struct UsageModalContext<'a> {
     /// price, shown next to `total_cost` only when `model` is subsidised.
     pub total_list_cost: Option<f64>,
     pub by_model: &'a HashMap<String, StoredTokenUsage>,
+    /// What the host told last, one for each provider it asked.
+    pub quotas: &'a [ProviderQuota],
     pub model: &'a Model,
     pub fast: bool,
     pub clock_format: ClockFormat,
@@ -85,7 +64,6 @@ pub struct UsageModalContext<'a> {
 pub struct UsageModal {
     open: bool,
     scroll: ModalScroll,
-    quota: Watch<Vec<ProviderQuota>>,
 }
 
 impl UsageModal {
@@ -93,18 +71,7 @@ impl UsageModal {
         Self {
             open: false,
             scroll: ModalScroll::new_top(),
-            quota: Watch::default(),
         }
-    }
-
-    /// Picks up a finished quota fetch. Nothing wakes the loop when the task
-    /// stores its result, so an unpolled modal sits on `Loading` until the
-    /// user happens to press a key.
-    pub fn poll(&mut self, slot: &ArcSwapOption<Vec<ProviderQuota>>) -> Dirty {
-        if !self.open {
-            return Dirty::NO;
-        }
-        self.quota.poll(slot.load_full())
     }
 
     pub fn is_open(&self) -> bool {
@@ -116,8 +83,6 @@ impl UsageModal {
         self.scroll.reset();
     }
 
-    /// Keeps the last answer: `/usage` refetches on every open, and until that
-    /// lands it beats a blank panel.
     pub fn close(&mut self) {
         self.open = false;
         self.scroll.reset();
@@ -144,7 +109,7 @@ impl UsageModal {
         }
 
         let theme = theme::current();
-        let lines = build_lines(ctx, self.quota.get(), &theme);
+        let lines = build_lines(ctx, &theme);
 
         let total = lines.len() as u16;
         let content_cols = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
@@ -189,11 +154,32 @@ impl UsageModal {
     }
 }
 
-fn build_lines(
-    ctx: &UsageModalContext,
-    quotas: Option<&Vec<ProviderQuota>>,
-    theme: &crate::theme::Theme,
-) -> Vec<Line<'static>> {
+/// Another machine may have sent it, so each text takes one line.
+fn cleaned(quota: &ProviderQuota) -> ProviderQuota {
+    let mut quota = quota.clone();
+    let clean = |text: &mut String| *text = one_line(text);
+    match &mut quota.state {
+        QuotaState::Loading | QuotaState::Unsupported => {}
+        QuotaState::Failed { message } => clean(message),
+        QuotaState::Ready {
+            plan,
+            limits,
+            models_today,
+        } => {
+            plan.iter_mut().for_each(clean);
+            for limit in limits {
+                clean(&mut limit.label);
+                limit.detail.iter_mut().for_each(clean);
+            }
+            for spend in models_today {
+                clean(&mut spend.model);
+            }
+        }
+    }
+    quota
+}
+
+fn build_lines(ctx: &UsageModalContext, theme: &crate::theme::Theme) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
     let fg = Style::new().fg(theme.foreground);
 
@@ -223,15 +209,11 @@ fn build_lines(
         groups.entry(provider).or_default().push((id, usage));
     }
 
+    let quotas: Vec<ProviderQuota> = ctx.quotas.iter().map(cleaned).collect();
     let mut order: Vec<(&str, String)> = Vec::new();
-    if let Some(quotas) = quotas {
-        for q in quotas {
-            let slug: &str = &q.slug;
-            if !order.iter().any(|(known, _)| *known == slug) {
-                let name = q.name.clone();
-                order.push((slug, name.unwrap_or_else(|| provider_display(slug))));
-            }
-        }
+    for quota in &quotas {
+        let name = quota.provider_name.as_ref().unwrap_or(&quota.provider);
+        order.push((quota.provider.as_str(), one_line(name)));
     }
     for provider in groups.keys().copied() {
         if !order.iter().any(|(known, _)| *known == provider) {
@@ -241,7 +223,7 @@ fn build_lines(
     order.sort_by(|a, b| a.1.cmp(&b.1));
 
     for (provider, name) in order {
-        let quota = quotas.and_then(|qs| qs.iter().find(|q| &*q.slug == provider));
+        let quota = quotas.iter().find(|quota| quota.provider == provider);
         let rows = groups.get_mut(provider).filter(|rows| !rows.is_empty());
         if quota.is_none() && rows.is_none() {
             continue;
@@ -255,14 +237,14 @@ fn build_lines(
 
         if let Some(q) = quota {
             lines.extend(quota_block(&q.state, theme, ctx.clock_format));
-            if let UsageFetchState::Ready(ready) = &q.state
-                && !ready.by_model_today.is_empty()
+            if let QuotaState::Ready { models_today, .. } = &q.state
+                && !models_today.is_empty()
             {
-                let model_w = model_col_width(ready.by_model_today.iter().map(|row| &row.model));
+                let model_w = model_col_width(models_today.iter().map(|row| &row.model));
                 lines.push(Line::default());
                 lines.push(sublabel(TODAY_LABEL, theme));
                 lines.push(Line::from(provider_by_model_header(model_w, theme)));
-                for row in &ready.by_model_today {
+                for row in models_today {
                     lines.push(Line::from(provider_by_model_row(row, model_w, fg)));
                 }
             }
@@ -293,7 +275,7 @@ fn build_lines(
 /// The provider's quota under its `quota` sub-label: the label rides the
 /// first line, later lines align under the value column.
 fn quota_block(
-    state: &UsageFetchState,
+    state: &QuotaState,
     theme: &crate::theme::Theme,
     clock: ClockFormat,
 ) -> Vec<Line<'static>> {
@@ -444,7 +426,7 @@ fn provider_by_model_header(model_w: usize, theme: &crate::theme::Theme) -> Vec<
     ]
 }
 
-fn provider_by_model_row(row: &ModelUsageRow, model_w: usize, fg: Style) -> Vec<Span<'static>> {
+fn provider_by_model_row(row: &ModelSpend, model_w: usize, fg: Style) -> Vec<Span<'static>> {
     let num = |v: u64| Span::styled(format!("{:>NUM_COL$}", format_tokens(v)), fg);
     let gap = || Span::raw(" ".repeat(COL_GAP));
     let dollars = row.spend_microdollars as f64 / 1_000_000.0;
@@ -511,28 +493,27 @@ impl crate::components::Overlay for UsageModal {
 }
 
 fn quota_lines(
-    state: &UsageFetchState,
+    state: &QuotaState,
     theme: &crate::theme::Theme,
     clock: ClockFormat,
 ) -> Vec<Line<'static>> {
     let fg = Style::new().fg(theme.foreground);
     let dim = theme.status_dim;
     match state {
-        UsageFetchState::Loading => {
+        QuotaState::Loading => {
             vec![Line::from(Span::styled("loading…", dim))]
         }
-        UsageFetchState::Unsupported => vec![Line::from(Span::styled(NO_USAGE_ENDPOINT, dim))],
-        UsageFetchState::Error(msg) => {
-            vec![Line::from(Span::styled(msg.clone(), dim))]
+        QuotaState::Unsupported => vec![Line::from(Span::styled(NO_USAGE_ENDPOINT, dim))],
+        QuotaState::Failed { message } => {
+            vec![Line::from(Span::styled(message.clone(), dim))]
         }
-        UsageFetchState::Ready(usage) => {
-            let mut out = Vec::with_capacity(usage.limits.len() + 1);
-            if let Some(plan) = &usage.plan {
+        QuotaState::Ready { plan, limits, .. } => {
+            let mut out = Vec::with_capacity(limits.len() + 1);
+            if let Some(plan) = plan {
                 out.push(Line::from(Span::styled(format!("plan: {plan}"), fg)));
             }
             let tz = TimeZone::system();
-            let label_w = usage
-                .limits
+            let label_w = limits
                 .iter()
                 .map(|l| l.label.chars().count())
                 .max()
@@ -543,8 +524,7 @@ fn quota_lines(
             // still reads its detail under the rows that share a percentage.
             // The share number keeps its {pct:>3} padding so "used" stays a
             // column of its own down the list, whatever the digit count.
-            let share_w = usage
-                .limits
+            let share_w = limits
                 .iter()
                 .filter_map(|l| {
                     l.percentage
@@ -553,7 +533,7 @@ fn quota_lines(
                 .max()
                 .unwrap_or(0);
             let pad = |n: usize| Span::raw(" ".repeat(n));
-            for limit in &usage.limits {
+            for limit in limits {
                 let mut spans = vec![Span::styled(format!("{:<label_w$}", limit.label), fg)];
                 if let Some(pct) = limit.percentage {
                     spans.push(pad(QUOTA_GAP));
@@ -629,13 +609,11 @@ fn relative(seconds: i64) -> String {
 mod tests {
     use super::*;
     use crate::components::{buffer_text, test_model};
-    use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::KeyModifiers;
     use maki_config::providers::{ProviderDef, ProvidersConfig};
-    use maki_providers::UsageLimit;
+    use maki_protocol::QuotaLimit;
     use maki_providers::test_support::{isolated_home, register_bundled};
     use serde_json::json;
-    use std::sync::Arc;
     use test_case::test_case;
 
     const RECORDED_COST: f64 = 0.123;
@@ -694,25 +672,25 @@ mod tests {
     #[test]
     fn quota_ready_lines_include_labels_and_percentages() {
         let theme = crate::theme::current();
-        let usage = ProviderUsage {
+        let usage = QuotaState::Ready {
             plan: Some("lite".into()),
             limits: vec![
-                UsageLimit {
+                QuotaLimit {
                     label: "Current session".into(),
                     percentage: Some(16),
                     reset_at: Some(0),
                     detail: None,
                 },
-                UsageLimit {
+                QuotaLimit {
                     label: "Usage credits".into(),
                     percentage: Some(4),
                     reset_at: None,
                     detail: Some("$2.33 spent".into()),
                 },
             ],
-            by_model_today: vec![],
+            models_today: vec![],
         };
-        let lines = quota_lines(&UsageFetchState::Ready(usage), &theme, ClockFormat::Hour24);
+        let lines = quota_lines(&usage, &theme, ClockFormat::Hour24);
         assert_eq!(lines.len(), 3);
         assert!(
             lines[0]
@@ -751,31 +729,31 @@ mod tests {
     #[test]
     fn quota_rows_share_their_detail_column_with_or_without_a_percentage() {
         let theme = crate::theme::current();
-        let usage = ProviderUsage {
+        let usage = QuotaState::Ready {
             plan: None,
             limits: vec![
-                UsageLimit {
+                QuotaLimit {
                     label: "Monthly allowance".into(),
                     percentage: Some(63),
                     reset_at: None,
                     detail: Some("$9.50 spent of $15.00".into()),
                 },
-                UsageLimit {
+                QuotaLimit {
                     label: "Credit packs".into(),
                     percentage: None,
                     reset_at: None,
                     detail: Some("$0.00 spent this cycle, $10.50 left".into()),
                 },
-                UsageLimit {
+                QuotaLimit {
                     label: "Window".into(),
                     percentage: Some(100),
                     reset_at: None,
                     detail: None,
                 },
             ],
-            by_model_today: vec![],
+            models_today: vec![],
         };
-        let lines = quota_lines(&UsageFetchState::Ready(usage), &theme, ClockFormat::Hour24);
+        let lines = quota_lines(&usage, &theme, ClockFormat::Hour24);
         let rows = line_texts(&lines);
 
         assert!(rows[1].starts_with("Credit packs"), "{rows:?}");
@@ -801,29 +779,25 @@ mod tests {
     #[test]
     fn quota_block_indents_continuation_rows_under_the_first_row() {
         let theme = crate::theme::current();
-        let usage = ProviderUsage {
+        let usage = QuotaState::Ready {
             plan: None,
             limits: vec![
-                UsageLimit {
+                QuotaLimit {
                     label: "Monthly allowance".into(),
                     percentage: Some(64),
                     reset_at: Some(0),
                     detail: Some("$9.62 spent of $15.00".into()),
                 },
-                UsageLimit {
+                QuotaLimit {
                     label: "Credit packs".into(),
                     percentage: None,
                     reset_at: None,
                     detail: Some("$0.00 spent this cycle, $10.50 left".into()),
                 },
             ],
-            by_model_today: vec![],
+            models_today: vec![],
         };
-        let rows = line_texts(&quota_block(
-            &UsageFetchState::Ready(usage),
-            &theme,
-            ClockFormat::Hour24,
-        ));
+        let rows = line_texts(&quota_block(&usage, &theme, ClockFormat::Hour24));
 
         assert!(rows[0].starts_with("  quota   "), "{rows:?}");
         assert_eq!(
@@ -845,29 +819,25 @@ mod tests {
     #[test]
     fn quota_resets_of_detail_less_rows_own_the_detail_column() {
         let theme = crate::theme::current();
-        let usage = ProviderUsage {
+        let usage = QuotaState::Ready {
             plan: None,
             limits: vec![
-                UsageLimit {
+                QuotaLimit {
                     label: "Current session".into(),
                     percentage: Some(14),
                     reset_at: Some(0),
                     detail: None,
                 },
-                UsageLimit {
+                QuotaLimit {
                     label: "Usage credits".into(),
                     percentage: Some(2),
                     reset_at: None,
                     detail: Some("$2.33 spent".into()),
                 },
             ],
-            by_model_today: vec![],
+            models_today: vec![],
         };
-        let rows = line_texts(&quota_block(
-            &UsageFetchState::Ready(usage),
-            &theme,
-            ClockFormat::Hour24,
-        ));
+        let rows = line_texts(&quota_block(&usage, &theme, ClockFormat::Hour24));
 
         assert_eq!(
             rows[0].find("Resets"),
@@ -883,21 +853,17 @@ mod tests {
     #[test]
     fn quota_block_indents_the_plan_line_with_the_limit_rows() {
         let theme = crate::theme::current();
-        let usage = ProviderUsage {
+        let usage = QuotaState::Ready {
             plan: Some("member".into()),
-            limits: vec![UsageLimit {
+            limits: vec![QuotaLimit {
                 label: "Monthly allowance".into(),
                 percentage: Some(64),
                 reset_at: None,
                 detail: None,
             }],
-            by_model_today: vec![],
+            models_today: vec![],
         };
-        let rows = line_texts(&quota_block(
-            &UsageFetchState::Ready(usage),
-            &theme,
-            ClockFormat::Hour24,
-        ));
+        let rows = line_texts(&quota_block(&usage, &theme, ClockFormat::Hour24));
 
         assert!(rows[0].starts_with("  quota   "), "{rows:?}");
         assert_eq!(
@@ -911,11 +877,8 @@ mod tests {
     fn quota_non_terminal_states_render_single_line() {
         let theme = crate::theme::current();
         let clock = ClockFormat::Hour24;
-        assert_eq!(
-            quota_lines(&UsageFetchState::Loading, &theme, clock).len(),
-            1
-        );
-        let unsupported = quota_lines(&UsageFetchState::Unsupported, &theme, clock);
+        assert_eq!(quota_lines(&QuotaState::Loading, &theme, clock).len(), 1);
+        let unsupported = quota_lines(&QuotaState::Unsupported, &theme, clock);
         assert_eq!(unsupported.len(), 1);
         assert!(
             unsupported[0]
@@ -923,7 +886,10 @@ mod tests {
                 .iter()
                 .any(|s| s.content.contains(NO_USAGE_ENDPOINT))
         );
-        let err = quota_lines(&UsageFetchState::Error("nope".into()), &theme, clock);
+        let failed = QuotaState::Failed {
+            message: "nope".into(),
+        };
+        let err = quota_lines(&failed, &theme, clock);
         assert_eq!(err.len(), 1);
         assert!(err[0].spans.iter().any(|s| s.content.contains("nope")));
     }
@@ -947,11 +913,12 @@ mod tests {
             total_cost,
             total_list_cost: None,
             by_model,
+            quotas: &[],
             model,
             fast: false,
             clock_format: ClockFormat::Hour24,
         };
-        line_texts(&build_lines(&ctx, None, &crate::theme::current()))
+        line_texts(&build_lines(&ctx, &crate::theme::current()))
     }
 
     /// A recorded cost is what the turn was billed, and re-pricing its tokens
@@ -1081,11 +1048,12 @@ mod tests {
             total_cost: None,
             total_list_cost: None,
             by_model: &by_model,
+            quotas: &[],
             model: &model,
             fast: false,
             clock_format: ClockFormat::Hour24,
         };
-        let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()));
+        let rows = line_texts(&build_lines(&ctx, &crate::theme::current()));
 
         let header = |p: &str| {
             format!(
@@ -1207,18 +1175,6 @@ mod tests {
         assert!(rows.contains(&header), "plugin section: {rows:?}");
     }
 
-    fn slot(state: UsageFetchState) -> ArcSwapOption<Vec<ProviderQuota>> {
-        ArcSwapOption::from_pointee(vec![ProviderQuota {
-            slug: Arc::from("test"),
-            name: None,
-            state,
-        }])
-    }
-
-    fn render(modal: &mut UsageModal) -> String {
-        render_rows(modal, &HashMap::new())
-    }
-
     fn render_rows(modal: &mut UsageModal, by_model: &HashMap<String, StoredTokenUsage>) -> String {
         let backend = ratatui::backend::TestBackend::new(120, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -1228,6 +1184,7 @@ mod tests {
             total_cost: None,
             total_list_cost: None,
             by_model,
+            quotas: &[],
             model: &model,
             fast: false,
             clock_format: ClockFormat::Hour24,
@@ -1252,65 +1209,6 @@ mod tests {
 
         let text = render_rows(&mut modal, &by_model);
         assert!(text.contains(RECORDED_TEXT), "cost column clipped: {text}");
-    }
-
-    /// Nothing wakes the loop when the fetch stores its answer, so the modal
-    /// has to notice on its own, and exactly once: the slot keeps holding the
-    /// same `Arc` for as long as the modal stays open, and a poll that cannot
-    /// tell "still there" from "just arrived" repaints on every tick. A closed
-    /// modal is not on screen, so it must not pick anything up.
-    #[test]
-    fn poll_owes_a_frame_only_for_a_value_the_open_modal_has_not_seen() {
-        let slot = slot(UsageFetchState::Loading);
-        let mut modal = UsageModal::new();
-
-        assert_eq!(
-            modal.poll(&slot),
-            Dirty::NO,
-            "a closed modal ignores the slot"
-        );
-        assert!(modal.quota.get().is_none());
-
-        modal.toggle();
-        assert_eq!(modal.poll(&slot), Dirty::YES, "{OWED}");
-        assert_eq!(modal.poll(&slot), Dirty::NO, "{QUIET}");
-
-        slot.store(Some(Arc::new(vec![ProviderQuota {
-            slug: Arc::from("test"),
-            name: None,
-            state: UsageFetchState::Unsupported,
-        }])));
-        assert_eq!(
-            modal.poll(&slot),
-            Dirty::YES,
-            "a refetch owes a frame, whatever it holds"
-        );
-    }
-
-    /// `view` renders what the modal owns, never the shared slot. Reading the
-    /// slot mid render is what forced the old loop to paint constantly. Closing
-    /// keeps the last answer, so a reopen has something to show while the
-    /// refetch is on its way, and owes no frame for what is already drawn.
-    #[test]
-    fn quota_reaches_the_screen_only_after_a_poll_and_survives_a_reopen() {
-        let slot = slot(UsageFetchState::Unsupported);
-        let mut modal = UsageModal::new();
-        modal.toggle();
-
-        assert!(
-            !render(&mut modal).contains(NO_USAGE_ENDPOINT),
-            "an unpolled quota must not appear on screen"
-        );
-        assert_eq!(modal.poll(&slot), Dirty::YES, "{OWED}");
-        assert!(render(&mut modal).contains(NO_USAGE_ENDPOINT));
-
-        modal.close();
-        modal.toggle();
-        assert_eq!(modal.poll(&slot), Dirty::NO, "{QUIET}");
-        assert!(
-            render(&mut modal).contains(NO_USAGE_ENDPOINT),
-            "a reopened modal still shows the last answer it saw"
-        );
     }
 
     #[test]
