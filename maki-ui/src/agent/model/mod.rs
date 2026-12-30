@@ -315,8 +315,6 @@ impl Step {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Feed {
     Kept,
-    /// The log of a session that ended is kept too, as `maki serve` does.
-    Lasts,
     /// It drops often, and the log has all the tab missed.
     Drops,
     /// It drops often, and the log has only some of it.
@@ -331,10 +329,6 @@ impl Feed {
         let settings = &mut params.settings;
         let (capacity, retained) = match self {
             Self::Kept => return params,
-            Self::Lasts => {
-                settings.ended_log_bytes = settings.retained_bytes;
-                return params;
-            }
             Self::Drops => (FEW_LIVE, settings.retained_events),
             Self::Forgets => (FEW_LIVE, FEW_RETAINED),
             Self::Blind => (0, 0),

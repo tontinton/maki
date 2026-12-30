@@ -593,9 +593,7 @@ impl SessionPort for RemotePort {
         Box::pin(async move {
             let _awaited = self.unanswered.wait();
             loop {
-                // A host that exits would only tell its end again.
-                let exits = lock(&self.told).ended == Some(EndReason::Shutdown);
-                let rebind = (!exits).then(|| self.subscription().clone());
+                let rebind = Some(self.subscription().clone());
                 let request = request(&self.session, Some(resume.clone()), rebind);
                 let mut error = match self.host.subscribe(request).await {
                     Ok(subscription) => {

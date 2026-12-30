@@ -8,8 +8,8 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use maki_acp::daemon::{IDLE_LIMIT, Listening, Place, say_started};
+use maki_server::LocalHost;
 use maki_server::services::models;
-use maki_server::{ENDED_LOG_BYTES, LocalHost};
 
 use super::acp::host_params;
 use crate::bootstrap::{Bootstrap, Mode};
@@ -36,7 +36,6 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     let mut params = host_params(&stack, &launch);
     params.models = models::discover(params.factory.model_policy());
     params.settings.folder = Some(folder);
-    params.settings.ended_log_bytes = ENDED_LOG_BYTES;
     let host = Arc::new(LocalHost::new(params));
     listening.serve(host, IDLE_LIMIT, interrupt.stop()).await;
     teardown.finish(stack.plugin_host);

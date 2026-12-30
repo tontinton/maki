@@ -712,16 +712,9 @@ impl Driver {
         projection::add(&mut totals, &projection::spent(self.spend.totals()));
         // Nobody ended it, so it was stopped from outside.
         let reason = self.end_reason.unwrap_or(EndReason::Shutdown);
-        let subscriptions: Vec<SubscriptionId> = self
-            .log
-            .clients()
-            .iter()
-            .map(|client| client.id.clone())
-            .collect();
-        self.registration.ended(&self.session, &subscriptions, || {
-            self.log.end(reason, totals.clone());
-            self.log.close()
-        });
+        let subscriptions = self.log.clients().iter().map(|client| &client.id);
+        self.registration.ended(&self.session, subscriptions);
+        self.log.end(reason, totals.clone());
         for closer in self.closers {
             let _ = closer.send(totals.clone());
         }

@@ -14,13 +14,12 @@ use futures::future::{BoxFuture, join};
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
-    LogEpoch, MessageId, OpenSession, PromptInput, QueueItemId, ResumePoint, RunId, Seq, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, SubscribeRequest, Subscription,
-    SubscriptionId,
+    LogEpoch, MessageId, OpenSession, PromptInput, QueueItemId, RunId, Seq, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionView, StartConfig, Subscription, SubscriptionId,
 };
 use maki_providers::Role;
 use maki_server::testing::{Turn, Watch, body_runner, scripted_host};
-use maki_server::{ENDED_LOG_BYTES, HostSettings, LocalHost};
+use maki_server::{HostSettings, LocalHost};
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy};
 use proptest::{bool, prop_oneof};
@@ -321,11 +320,7 @@ impl Rig {
     async fn new(prompts: usize, latency: Duration) -> Self {
         let cwd = TempDir::new().unwrap();
         let script = (0..=prompts).map(|_| Turn::Text(REPLY)).collect();
-        let settings = HostSettings {
-            ended_log_bytes: ENDED_LOG_BYTES,
-            ..HostSettings::default()
-        };
-        let (host, state) = scripted_host(script, settings);
+        let (host, state) = scripted_host(script, HostSettings::default());
         let pipes = Pipes::new(host.clone(), latency);
         let leaky = Leaky::new(Arc::clone(&pipes));
         let remote = RemoteHost::connect_to_stay(leaky.clone(), FEED_CAPACITY)
@@ -1216,8 +1211,6 @@ enum LetsGo {
     Deletes,
     /// Another client may not name it, but this one may have asked for that itself.
     Detaches,
-    /// The client took back a stream of a session that was over already.
-    ClosedBefore,
 }
 
 /// Nothing tries such a command again but the next subscription. So the stream has to end
@@ -1225,7 +1218,6 @@ enum LetsGo {
 #[test_case(LetsGo::Closes ; "closed")]
 #[test_case(LetsGo::Deletes ; "deleted")]
 #[test_case(LetsGo::Detaches ; "detached")]
-#[test_case(LetsGo::ClosedBefore ; "closed_before")]
 #[tokio::test(start_paused = true)]
 async fn a_host_that_knows_no_subscription_ends_its_stream(how: LetsGo) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
@@ -1234,27 +1226,12 @@ async fn a_host_that_knows_no_subscription_ends_its_stream(how: LetsGo) {
             .await
             .expect(CONNECT_FAILED);
         let request = subscribe_request(&rig.session);
-        let mut subscription = remote.subscribe(request).await.expect(SUBSCRIBE_FAILED);
+        let subscription = remote.subscribe(request).await.expect(SUBSCRIBE_FAILED);
         let outbox = Outbox::new(&remote, &subscription);
         match how {
             LetsGo::Closes => drop(rig.host.close(rig.session.clone()).await),
             LetsGo::Deletes => rig.host.delete(rig.session.clone()).await.unwrap(),
             LetsGo::Detaches => rig.host.detach(&subscription.id).await.unwrap(),
-            LetsGo::ClosedBefore => {
-                let resume = Some(ResumePoint {
-                    epoch: subscription.epoch.clone(),
-                    seq: rig.beside.replayed_at(),
-                });
-                let rebind = Some(subscription.id.clone());
-                rig.host.close(rig.session.clone()).await.unwrap();
-                let again = SubscribeRequest {
-                    resume,
-                    rebind,
-                    ..subscribe_request(&rig.session)
-                };
-                subscription = remote.subscribe(again).await.expect(SUBSCRIBE_FAILED);
-                outbox.subscribed(&subscription);
-            }
         }
         let refused = remote.send(&subscription.id, key(FIRST), title(1)).await;
         assert!(

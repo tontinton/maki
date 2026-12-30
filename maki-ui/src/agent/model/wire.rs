@@ -328,7 +328,7 @@ impl Wire {
         let session = host.open(open).await.expect(NOT_OPENED).id;
         let phone = Phone::attach(&host, session.clone()).await;
         let pipes = Pipes::new(host.clone(), latency);
-        let capacity = if matches!(feed, Feed::Kept | Feed::Lasts) {
+        let capacity = if feed == Feed::Kept {
             FEED_CAPACITY
         } else {
             FEW_LIVE
@@ -1860,20 +1860,15 @@ fn a_prompt_that_waits_runs_once_after_a_restart(sent: &[Step], restarts: &[Step
     }
 }
 
-/// What a session on another host had queued as it was closed is in its file, and the user
-/// hears that it did not run.
-#[test_case(false ; "by_another_client")]
-#[test_case(true ; "while_the_tab_was_away")]
-fn a_prompt_of_a_session_that_is_closed_is_told(is_away: bool) {
+/// What a session on another host had queued as another client closed it is in its file, and
+/// the user hears that it did not run. A tab that was away has the session opened again
+/// instead, see [`a_prompt_that_waits_runs_once_after_a_restart`].
+#[test]
+fn a_prompt_of_a_session_that_is_closed_is_told() {
     let steps = [Type, Rest, Say, Type, Rest];
-    let checked = play_until(Feed::Lasts, REMOTE_LATENCY, &steps, async |mut wire| {
-        if is_away {
-            wire.unplug();
-            sleep(A_TICK).await;
-        }
+    wired(REMOTE_LATENCY, &steps, async |mut wire| {
         let closed = wire.host.close(wire.session.clone()).await;
         closed.map_err(|error| error.to_string())?;
-        wire.pipes.plug_in();
         wire.hear_for(A_WHILE).await;
         let [ran, queued] = &wire.prompts[..] else {
             return Err("two were typed".into());
@@ -1883,7 +1878,6 @@ fn a_prompt_of_a_session_that_is_closed_is_told(is_away: bool) {
         })?;
         ensure(wire.app.queue.panel_len() == 0, || PANEL_NOT_EMPTY.into())
     });
-    assert_eq!(checked, Ok(()), "{}", traced());
 }
 
 /// He quits while the tab still tries to have the session opened again.

@@ -656,16 +656,11 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
   any dropped connection.
 - Each feed keeps a slot for `SessionEnded`, so a subscriber still attached at the end
   always reads it.
-- A session that ended keeps its log for the rebind grace. A link can fail with neither
-  end noticing, so even a stream live at the end may have lost it. Its subscription
-  rebinds within its grace and reads the rest of the log, `SessionEnded` included. Only
-  a resume point the log still holds is served, since no session is left to fold a new
-  view. That log answers first even when the session was resumed under its id since, as
-  the live one never had the subscription.
-- Ended logs go as their grace ends, and the oldest go first once they hold more than
-  `HostSettings::ended_log_bytes` together. That is 0, which keeps none, except in a
-  host with a socket (62 MiB). An in-process TUI, `-p`, the SDK or an editor on a
-  process's stdio has no link that can drop and be dialed again.
+- The log goes with its session. A link can fail just as the session ends, with neither end
+  noticing. That client subscribes again and hears `Ended`, or `NotFound` once the session is
+  deleted, or gets the prefix of one opened under the id since. A tab has the session opened
+  again, at most 5 times a minute (decision 15), or else ends with a reason. An editor does not
+  subscribe again. Its prompt fails as its stream ends, and it loads the session again.
 - The log keeps only its newest events, within a host budget of events and bytes. A
   resume from before them gets the prefix.
 - The prefix tells each transcript in pieces of about 1 MiB: a `HistoryReset` that keeps
@@ -1925,8 +1920,9 @@ session is the wrong machine.
   its model once it answered or a client picked it. The next host reads the config anew, and if that
   has the model no more, the session goes on with the model of the config, and `Config` says so. Its
   runs and the output of its `!` are gone (decision 35), and its draft and what waited are there
-  (decision 36). A TUI that stayed says `yolo`, `fast` and the thinking level again as it opens the session. A host that
-  crashed told nobody the path of a plan file it made itself, so the session plans in a new one.
+  (decision 36). A TUI that stayed says `yolo`, `fast` and the thinking level again as it opens the
+  session. A host that crashed told nobody the path of a plan file it made itself, so the session
+  plans in a new one.
 - **Nobody tells the text of a plan.** A client says where the file is, on the host. A host that read
   it after each run and sent it had no client that showed it. It comes back with the first client that
   offers the plan of a remote session.

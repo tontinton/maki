@@ -21,7 +21,7 @@ use maki_protocol::{
     SessionEvent, SessionId, StartConfig, Subscriber, SubscriptionId,
 };
 use maki_server::testing::{ScriptedProvider, Turn, Watch, guarded_call, local_host};
-use maki_server::{ENDED_LOG_BYTES, HostSettings, LocalHost};
+use maki_server::{HostSettings, LocalHost};
 use maki_storage::StateDir;
 use rustix::process::Signal;
 use serde_json::json;
@@ -108,7 +108,6 @@ impl Rig {
     fn host(&self, script: Vec<Turn>) -> Arc<LocalHost> {
         let settings = HostSettings {
             folder: Some(self.folder()),
-            ended_log_bytes: ENDED_LOG_BYTES,
             ..HostSettings::default()
         };
         let provider = ScriptedProvider::new(script);
