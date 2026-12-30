@@ -862,12 +862,12 @@ fn register_tool(
     let handler: Function = spec
         .get("handler")
         .map_err(|_| mlua::Error::runtime("register_tool: missing 'handler'"))?;
-    let schema_table: LuaValue = spec
+    let schema_table: Table = spec
         .get("schema")
         .map_err(|_| mlua::Error::runtime("register_tool: missing 'schema'"))?;
     let audiences: Option<mlua::Table> = spec.opt("audiences").ok().flatten();
 
-    let schema_val: Value = lua.from_value(schema_table)?;
+    let schema_val: Value = lua.from_value(LuaValue::Table(schema_table))?;
     let schema_val = normalize_properties(schema_val).map_err(mlua::Error::runtime)?;
     let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
 
