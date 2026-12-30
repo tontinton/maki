@@ -473,7 +473,7 @@ Use a custom slug if you need the rest.
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `display_name` | string | Shown in pickers and auth status |
+| `display_name` | string | Shown in pickers, auth status and /usage section headings |
 | `protocol` | string | `openai`, `openai-responses`, `anthropic`, or `google`. Required for custom slugs |
 | `base_url` | string | API address. Include the version path, such as `/v1`, except for `anthropic`, `ollama`, `llama-cpp` and `aperture` |
 | `plan` | string | Built-in plan key, see [Plans](#plans). Sets base URL and default model |

@@ -1212,8 +1212,12 @@ impl Model {
         self.subsidised_by.as_deref()
     }
 
-    pub fn provider_display_name(&self) -> &'static str {
-        ProviderRegistry::for_slug(&self.provider).map_or("Unknown", |m| m.display_name)
+    /// The name a user sees for this model's provider: its entry's
+    /// `display_name`, the compiled or plugin spec's, or the slug. Taken from
+    /// the entry, never from the spec a custom entry borrows, which names the
+    /// wire protocol.
+    pub fn provider_display_name(&self) -> String {
+        ProviderRegistry::display_name(&self.provider)
     }
 
     /// The model for a tier within given provider. This function only picks a
@@ -2244,20 +2248,50 @@ mod tests {
         }
     }
 
+    fn write_entry(slug: &str, def: ProviderDef) {
+        let mut config = ProvidersConfig::load_or_default();
+        config.upsert(slug.to_string(), def);
+        config.save().expect("save providers.toml");
+    }
+
     fn write_limits(slug: &str, ceiling: Option<u32>, row: Option<(&str, u32)>) {
         let models = row.into_iter().map(|(id, window)| ModelDef {
             id: id.into(),
             context_window: Some(window),
             ..ModelDef::default()
         });
-        let def = ProviderDef {
-            context_window: ceiling,
-            models: models.collect(),
-            ..ProviderDef::default()
+        write_entry(
+            slug,
+            ProviderDef {
+                context_window: ceiling,
+                models: models.collect(),
+                ..ProviderDef::default()
+            },
+        );
+    }
+
+    const GATEWAY_SLUG: &str = "rail-gateway";
+    const GATEWAY_LABEL: &str = "Rail Gateway";
+
+    /// The provider a model names for display reads its entry in
+    /// `providers.toml`, with the slug as the fallback. The base spec a custom
+    /// entry borrows names a wire protocol, so those labels never come from it.
+    #[test_case(Some(GATEWAY_LABEL) => GATEWAY_LABEL.to_owned() ; "entry_label_shows")]
+    #[test_case(None => GATEWAY_SLUG.to_owned() ; "unnamed_entry_shows_the_slug")]
+    fn provider_display_name_reads_the_providers_toml_entry(label: Option<&str>) -> String {
+        let _home = isolated_home();
+        write_entry(
+            GATEWAY_SLUG,
+            ProviderDef {
+                display_name: label.map(str::to_owned),
+                ..ProviderDef::default()
+            },
+        );
+        let model = Model {
+            provider: Arc::from(GATEWAY_SLUG),
+            ..ladder_model(ThinkingSupport::Yes, Some(ROOMY_OUTPUT))
         };
-        let mut config = ProvidersConfig::load_or_default();
-        config.upsert(slug.to_string(), def);
-        config.save().expect("save providers.toml");
+        model.provider_display_name()
     }
 
     #[test]

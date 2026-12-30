@@ -220,23 +220,23 @@ fn build_lines(
         groups.entry(provider).or_default().push((id, usage));
     }
 
-    let mut order: Vec<&str> = Vec::new();
+    let mut order: Vec<(&str, String)> = Vec::new();
     if let Some(quotas) = quotas {
         for q in quotas {
             let slug: &str = &q.slug;
-            if !order.contains(&slug) {
-                order.push(slug);
+            if !order.iter().any(|(known, _)| *known == slug) {
+                order.push((slug, provider_display(slug)));
             }
         }
     }
     for provider in groups.keys().copied() {
-        if !order.contains(&provider) {
-            order.push(provider);
+        if !order.iter().any(|(known, _)| *known == provider) {
+            order.push((provider, provider_display(provider)));
         }
     }
-    order.sort_by_key(|provider| provider_display(provider));
+    order.sort_by(|a, b| a.1.cmp(&b.1));
 
-    for provider in order {
+    for (provider, name) in order {
         let quota = quotas.and_then(|qs| qs.iter().find(|q| &*q.slug == provider));
         let rows = groups.get_mut(provider).filter(|rows| !rows.is_empty());
         if quota.is_none() && rows.is_none() {
@@ -245,11 +245,7 @@ fn build_lines(
         let active = provider == current;
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            format!(
-                "{PREFIX}{}{}",
-                provider_display(provider),
-                if active { ACTIVE_MARK } else { "" }
-            ),
+            format!("{PREFIX}{}{}", name, if active { ACTIVE_MARK } else { "" }),
             theme.keybind_section,
         )));
 
@@ -409,8 +405,13 @@ fn header_row(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>>
     ]
 }
 
-fn provider_display(slug: &str) -> &str {
-    maki_providers::spec::ProviderRegistry::for_slug(slug).map_or(slug, |spec| spec.display_name)
+/// The section header names the provider the way the rest of the UI does: the
+/// entry's `display_name`, then the compiled or plugin spec's, then the slug.
+/// The base spec a custom entry borrows names its wire protocol, not its
+/// endpoint, so routing the name through it would show every
+/// OpenAI-compatible gateway as "OpenAI".
+fn provider_display(slug: &str) -> String {
+    maki_providers::spec::ProviderRegistry::display_name(slug)
 }
 
 /// A row key is a `provider/id` spec; the section heading already names the
@@ -626,7 +627,10 @@ mod tests {
     use crate::components::{buffer_text, test_model};
     use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::KeyModifiers;
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
     use maki_providers::UsageLimit;
+    use maki_providers::test_support::{isolated_home, register_bundled};
+    use serde_json::json;
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -1133,6 +1137,70 @@ mod tests {
             header("anthropic"),
             "a bare-id row joins the current provider: {group_of:?}",
         );
+    }
+
+    const GATEWAY_SLUG: &str = "rail-gateway";
+    const GATEWAY_NAME: &str = "Rail Gateway";
+    const GATEWAY_HOST: &str = "rail-gateway.example";
+    const GATEWAY_MODEL: &str = "rail-fast";
+
+    /// A custom entry names its own section out of `providers.toml`: its
+    /// `display_name`, or the slug when it names nothing. Its base spec names
+    /// the wire protocol instead, so the label cannot come from it.
+    #[test_case(true ; "named_entry_shows_its_label")]
+    #[test_case(false ; "unnamed_entry_shows_its_slug")]
+    fn a_custom_entry_names_its_section(labelled: bool) {
+        let _home = isolated_home();
+        let config = ProvidersConfig {
+            providers: HashMap::from([(
+                GATEWAY_SLUG.to_string(),
+                ProviderDef {
+                    display_name: labelled.then(|| GATEWAY_NAME.to_string()),
+                    ..Default::default()
+                },
+            )]),
+        };
+        config.save().expect("write providers.toml");
+
+        let model = test_model();
+        let by_model = HashMap::from([(
+            format!("{GATEWAY_SLUG}/{GATEWAY_MODEL}"),
+            stored(Some(RECORDED_COST)),
+        )]);
+        let expected = if labelled { GATEWAY_NAME } else { GATEWAY_SLUG };
+        let header = format!("{PREFIX}{expected}");
+
+        let rows = modal_rows(&TokenUsage::default(), None, &by_model, &model);
+        assert!(
+            rows.contains(&header),
+            "section headed by {expected:?}: {rows:?}"
+        );
+    }
+
+    /// A plugin provider spells its section out of its declaration, like a
+    /// compiled-in one. Its name rides the spec, not a login row, so the chain
+    /// has to reach the registry.
+    #[test]
+    fn a_plugin_entry_names_its_section() {
+        let _home = isolated_home();
+        register_bundled(
+            json!({
+                "slug": GATEWAY_SLUG,
+                "display_name": GATEWAY_NAME,
+                "codec": "openai",
+            }),
+            GATEWAY_HOST,
+        );
+
+        let model = test_model();
+        let by_model = HashMap::from([(
+            format!("{GATEWAY_SLUG}/{GATEWAY_MODEL}"),
+            stored(Some(RECORDED_COST)),
+        )]);
+        let header = format!("{PREFIX}{GATEWAY_NAME}");
+
+        let rows = modal_rows(&TokenUsage::default(), None, &by_model, &model);
+        assert!(rows.contains(&header), "plugin section: {rows:?}");
     }
 
     fn slot(state: UsageFetchState) -> ArcSwapOption<Vec<ProviderQuota>> {

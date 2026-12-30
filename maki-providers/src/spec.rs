@@ -252,13 +252,28 @@ impl ProviderRegistry {
     }
 
     /// Like [`Self::get`], but a `providers.toml` slug resolves to its base
-    /// provider's spec, so thinking support, display name and tier defaults
-    /// still answer for a stub that declares no models.
+    /// provider's spec, so thinking support and tier defaults still answer for
+    /// a stub that declares no models. A name shown to the user comes from the
+    /// entry itself, see [`Self::display_name`].
     ///
     /// The fallback resolves through [`Self::compiled`], never back through
     /// here, so the lookup cannot recurse.
     pub fn for_slug(slug: &str) -> Option<&'static ProviderSpec> {
         Self::get(slug).or_else(|| custom::base_spec(slug))
+    }
+
+    /// The name shown for `slug`: its entry's `display_name`, then the
+    /// compiled or plugin spec's, then the slug. A custom slug has no spec
+    /// here, and its base spec names the wire protocol instead, so an entry
+    /// that names nothing reads as its slug.
+    pub fn display_name(slug: &str) -> String {
+        let config = maki_config::providers::ProvidersConfig::load_or_default();
+        if let Some(name) = config.get(slug).and_then(|def| def.display_name.as_ref()) {
+            return name.clone();
+        }
+        Self::get(slug)
+            .map(|spec| spec.display_name.to_string())
+            .unwrap_or_else(|| slug.to_owned())
     }
 
     /// Every row [`Self::get`] answers for: the compiled-in ones in their
@@ -344,7 +359,11 @@ impl Owner {
 mod tests {
     use super::*;
     use crate::providers::catalog::CATALOG_BACKED_BUILTINS;
+    use crate::test_support::{isolated_home, register_bundled};
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
+    use serde_json::json;
     use std::collections::HashSet;
+    use test_case::test_case;
 
     /// `provider.rs` skips a catalog row for any slug the registry knows. That
     /// is only the right filter while the registry is exactly what maki builds
@@ -455,5 +474,49 @@ mod tests {
         assert!(matches!(Owner::of(CATALOG_SLUG), Owner::Plugin));
         plugin::release_granted("broken-package");
         assert!(matches!(Owner::of(CATALOG_SLUG), Owner::Unknown));
+    }
+
+    const GATEWAY_SLUG: &str = "rail-gateway";
+    const GATEWAY_LABEL: &str = "Rail Gateway";
+    const GATEWAY_HOST: &str = "rail-gateway.example";
+
+    fn write_display_name(slug: &str, label: Option<&str>) {
+        let def = ProviderDef {
+            display_name: label.map(str::to_owned),
+            ..ProviderDef::default()
+        };
+        let mut config = ProvidersConfig::load_or_default();
+        config.upsert(slug.to_owned(), def);
+        config.save().expect("save providers.toml");
+    }
+
+    /// The name shown for a slug follows its own entry label, then the
+    /// compiled or plugin spec's, then the slug. The base spec a custom entry
+    /// borrows never steps in, since it names the wire protocol.
+    #[test_case(GATEWAY_SLUG, Some(GATEWAY_LABEL) => GATEWAY_LABEL.to_owned() ; "entry_label_wins")]
+    #[test_case(GATEWAY_SLUG, None => GATEWAY_SLUG.to_owned() ; "unnamed_custom_slug_reads_itself")]
+    #[test_case("anthropic", None => "Anthropic".to_owned() ; "builtin_reads_its_spec")]
+    #[test_case("unknown", None => "unknown".to_owned() ; "unknown_slug_reads_itself")]
+    fn display_name_tests(slug: &str, label: Option<&str>) -> String {
+        let _home = isolated_home();
+        write_display_name(GATEWAY_SLUG, label);
+        ProviderRegistry::display_name(slug)
+    }
+
+    /// A plugin provider without an `api_key_env` keeps its declaration name.
+    /// No login row for it reaches the builtin table, so the chain has to read
+    /// the spec out of the registry itself.
+    #[test]
+    fn a_plugin_names_itself_out_of_its_declaration_without_a_key() {
+        let _home = isolated_home();
+        register_bundled(
+            json!({
+                "slug": GATEWAY_SLUG,
+                "display_name": GATEWAY_LABEL,
+                "codec": "openai",
+            }),
+            GATEWAY_HOST,
+        );
+        assert_eq!(ProviderRegistry::display_name(GATEWAY_SLUG), GATEWAY_LABEL);
     }
 }
