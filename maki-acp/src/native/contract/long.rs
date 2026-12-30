@@ -15,9 +15,7 @@ use maki_storage::StateDir;
 use maki_storage::sessions::SessionClaim;
 use tempfile::TempDir;
 
-use super::{
-    FEED_CAPACITY, FIRST, OPEN_FAILED, REPLY, SEND_FAILED, guarded, key, remote_host, subscriber,
-};
+use super::{FIRST, OPEN_FAILED, REPLY, SEND_FAILED, guarded, key, remote_host, subscriber};
 use crate::front;
 use crate::testing::{NO_LATENCY, Pipes};
 
@@ -98,7 +96,7 @@ async fn a_long_transcript_opens_whole() {
     let session = store(&state, cwd.path(), long_transcript());
     let pipes = Pipes::new(host.clone(), NO_LATENCY);
     guarded(async {
-        let remote = remote_host(&pipes, FEED_CAPACITY).await;
+        let remote = remote_host(&pipes).await;
         resume(&remote, session.clone()).await;
 
         let far = Watch::attach(&remote, &session, subscriber()).await;
@@ -118,7 +116,7 @@ async fn prompted(messages: Vec<Message>, text: String) -> (ThreadView, ThreadVi
     let session = store(&state, cwd.path(), messages);
     let pipes = Pipes::new(host.clone(), NO_LATENCY);
     guarded(async {
-        let remote = remote_host(&pipes, FEED_CAPACITY).await;
+        let remote = remote_host(&pipes).await;
         resume(&remote, session.clone()).await;
         let mut far = Watch::attach(&remote, &session, subscriber()).await;
         let mut near = Watch::attach(&*host, &session, subscriber()).await;

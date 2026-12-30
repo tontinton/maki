@@ -85,8 +85,7 @@ use super::world::{
     transcript_words, words_of,
 };
 use super::{
-    CASES_VAR, FEW_LIVE, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed,
-    outline,
+    CASES_VAR, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed, outline,
 };
 use crate::AppSession;
 use crate::agent::host::{DROPPED, DROPPED_ON};
@@ -107,8 +106,6 @@ const LEVELS: [&str; 2] = ["off", "high"];
 const PHONE_DRAFT: &str = "typed on the phone";
 const REFUSED: &str = "the model refused";
 const OVERLOADED: u16 = 529;
-/// Of the client, as a tab reads at once.
-const FEED_CAPACITY: usize = 4096;
 /// A part of a round trip.
 const A_MOMENT: Duration = Duration::from_millis(70);
 /// Longer than a round trip and any wait before a redial or another subscribe.
@@ -328,13 +325,8 @@ impl Wire {
         let session = host.open(open).await.expect(NOT_OPENED).id;
         let phone = Phone::attach(&host, session.clone()).await;
         let pipes = Pipes::new(host.clone(), latency);
-        let capacity = if feed == Feed::Kept {
-            FEED_CAPACITY
-        } else {
-            FEW_LIVE
-        };
         let laptop = Laptop::new();
-        let (app, tab, _) = open_tab(pipes.clone(), &session, dir.path(), &laptop, capacity).await;
+        let (app, tab, _) = open_tab(pipes.clone(), &session, dir.path(), &laptop).await;
         Self {
             pipes,
             host,
@@ -1347,9 +1339,8 @@ pub(super) async fn open_tab(
     session: &SessionId,
     cwd: &Path,
     laptop: &Laptop,
-    capacity: usize,
 ) -> (App, RemoteTab, Arc<RemoteHost>) {
-    let remote = RemoteHost::connect_to_stay(dialer, capacity).await;
+    let remote = RemoteHost::connect_to_stay(dialer).await;
     let remote = Arc::new(remote.expect(NOT_CONNECTED));
     let opened = RemoteTab::open(Arc::clone(&remote), session.clone(), cwd.to_path_buf()).await;
     let (tab, view) = opened.expect(NOT_CONNECTED);

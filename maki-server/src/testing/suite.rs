@@ -1061,28 +1061,15 @@ async fn prompt_run_ends_with_totals(api: &dyn SessionApi, cwd: &Path) {
     assert!(ended_with(watch.rest().await, &EndReason::Closed, &totals));
 }
 
-/// A resend gets the first ack and acts no more. The same key with another
-/// command is refused.
+/// A resend gets the first ack and acts no more.
 async fn key_acts_once(api: &dyn SessionApi, cwd: &Path) {
     let session = open(api, cwd).await;
     let mut watch = Watch::attach(api, &session, interactive()).await;
 
     let first = api.send(&watch.id, key(FIRST), prompt()).await;
     let again = api.send(&watch.id, key(FIRST), prompt()).await;
-    let draft = set_draft(DRAFT.into(), None);
-    let reused = api.send(&watch.id, key(FIRST), draft).await;
     assert_eq!(first, Ok(queued(FIRST)));
     assert_eq!(again, first);
-    assert!(
-        matches!(
-            reused,
-            Err(ApiError::Rejected {
-                code: RejectCode::KeyReused,
-                ..
-            })
-        ),
-        "{reused:?}"
-    );
     watch.run_ended().await;
 
     api.close(session).await.expect(CLOSE_FAILED);

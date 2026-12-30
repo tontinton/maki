@@ -24,7 +24,6 @@ use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::CancelToken;
 use maki_agent::child_guard::sigkill_process_group;
 use maki_protocol::{ApiError, StartConfig};
-use maki_server::HostSettings;
 use maki_storage::StateDir;
 use maki_ui::{LeftRemote, RemoteParams};
 use rustix::process::{Pid, Signal, kill_process, setsid};
@@ -244,7 +243,6 @@ impl Client {
         folder: &Path,
         can_answer: bool,
     ) -> Result<RemoteHost> {
-        let feed_capacity = HostSettings::default().feed_capacity;
         let host = match target {
             Target::Local { .. } => {
                 let folder = canonical(folder)?;
@@ -253,10 +251,7 @@ impl Client {
                     self.ask_here(&storage, &folder).await?;
                 }
                 let dialer = self.local_dialer(&storage, folder)?;
-                return reached(
-                    target,
-                    RemoteHost::connect_to_stay(dialer, feed_capacity).await,
-                );
+                return reached(target, RemoteHost::connect_to_stay(dialer).await);
             }
             Target::Ssh { host, .. } => host,
         };
@@ -270,10 +265,10 @@ impl Client {
         };
         let first = ssh(can_answer);
         let dialer = Arc::clone(&first);
-        let mut connected = RemoteHost::connect_to_stay(dialer, feed_capacity).await;
+        let mut connected = RemoteHost::connect_to_stay(dialer).await;
         if can_answer && connected.is_err() && first.found_a_question().await {
             ask_there(host, folder).await?;
-            connected = RemoteHost::connect_to_stay(ssh(false), feed_capacity).await;
+            connected = RemoteHost::connect_to_stay(ssh(false)).await;
         }
         let connected = reached(target, connected)?;
         hushed.store(true, Ordering::Release);

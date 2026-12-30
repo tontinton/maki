@@ -43,7 +43,7 @@ use tokio::time;
 use unicode_segmentation::UnicodeSegmentation;
 
 use self::wake::due;
-use super::acks::{Acks, digest};
+use super::acks::Acks;
 use super::inboxes::Inboxes;
 use super::lists::Lists;
 use super::log::{EventLog, Gone};
@@ -302,7 +302,8 @@ pub(super) struct Driver {
     registration: Registration,
     acks: Acks,
     /// The acks of drafts, which come with every keystroke and would push out
-    /// those of prompts.
+    /// those of prompts. Kept, as a draft that acts twice undoes what was typed
+    /// since on another client.
     draft_acks: Acks,
     dispatched: Option<Dispatch>,
     /// Who asked for each rewind the agent has yet to take, oldest first,
@@ -1623,19 +1624,17 @@ impl Driver {
         if matches!(command, Command::HoldWakes { .. }) {
             return self.act(&by, &key, command, found, local).map(Some);
         }
-        let sent = digest(&command);
         let is_draft = matches!(command, Command::SetDraft { .. });
         for acks in [&self.acks, &self.draft_acks] {
-            if let Some(resent) = acks.resend(&key, sent) {
-                return resent.map(Some);
+            if let Some(resent) = acks.resend(&key) {
+                return Ok(Some(resent));
             }
         }
-        let waiting = self.moves.resend(&key, sent);
-        if let Some(waits) = waiting.or_else(|| self.rules.resend(&key, sent)) {
-            return waits.map(|()| None);
+        if self.moves.has(&key) || self.rules.has(&key) {
+            return Ok(None);
         }
         if let Some(work) = Work::of(&command) {
-            self.rules.start(work, (key, sent), by);
+            self.rules.start(work, key, by);
             return Ok(None);
         }
         if let Command::Background { call } = &command
@@ -1644,7 +1643,7 @@ impl Driver {
             let chat = session_ref(&self.session)?.id();
             let ask = |call: &ToolCallId| lua.move_call(chat, call);
             let view = &self.log.view;
-            self.moves.start(view, (key, sent), by, call.clone(), ask)?;
+            self.moves.start(view, key, by, call.clone(), ask)?;
             return Ok(None);
         }
         let ack = self.act(&by, &key, command, found, local)?;
@@ -1652,7 +1651,7 @@ impl Driver {
             true => &mut self.draft_acks,
             false => &mut self.acks,
         };
-        acks.keep(key, sent, ack.clone());
+        acks.keep(key, ack.clone());
         Ok(Some(ack))
     }
 

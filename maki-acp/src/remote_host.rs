@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -15,8 +14,8 @@ use async_trait::async_trait;
 use futures::Stream;
 use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, ListFilter,
-    OpenSession, RejectCode, Sequenced, SessionApi, SessionEvent, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    OpenSession, RejectCode, Sequenced, SessionApi, SessionId, SessionInfo, SessionSummary,
+    SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -120,9 +119,6 @@ pub(crate) struct Shared {
     state: watch::Sender<LinkState>,
     info: Mutex<HostInfo>,
     feeds: Mutex<Feeds>,
-    /// Live events a caller may leave unread on one stream before it is let
-    /// go, as a host drops a subscriber that falls behind (decision 21).
-    feed_capacity: usize,
 }
 
 enum Link {
@@ -137,40 +133,11 @@ struct Feeds {
     open: HashMap<StreamTag, Feed>,
 }
 
-/// One stream, as its caller reads it.
+/// One stream. Its caller hands each event on at once, so it is not bounded.
 struct Feed {
-    items: UnboundedSender<Item>,
-    /// How many live events the caller has yet to read, so one that never reads is let go
-    /// before it buffers without bound.
-    unread: Arc<AtomicUsize>,
+    events: UnboundedSender<Sequenced>,
     /// Set once the host answered the subscribe.
     subscription: Option<SubscriptionId>,
-    /// The catch-up came through.
-    is_live: bool,
-}
-
-struct Item {
-    event: Sequenced,
-    is_live: bool,
-}
-
-impl Feed {
-    /// `false` lets the stream go. A catch-up counts against no capacity, as
-    /// the host's does not: it came in one burst, so the caller could not have
-    /// read it yet. `SessionEnded` always gets through, so a caller still
-    /// attached at the end reads it (decision 21).
-    fn take(&mut self, event: Sequenced, capacity: usize) -> bool {
-        let is_live = self.is_live;
-        if is_live {
-            let is_last = matches!(event.event, SessionEvent::SessionEnded { .. });
-            if !is_last && self.unread.load(Ordering::Acquire) >= capacity {
-                return false;
-            }
-            self.unread.fetch_add(1, Ordering::AcqRel);
-        }
-        self.is_live |= matches!(event.event, SessionEvent::ReplayComplete);
-        self.items.send(Item { event, is_live }).is_ok()
-    }
 }
 
 /// Why a dial gave no connection.
@@ -215,14 +182,13 @@ impl Backoff {
 }
 
 impl Shared {
-    fn new(feed_capacity: usize) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         let since = Instant::now();
         Arc::new(Self {
             link: watch::channel(Link::Down).0,
             state: watch::channel(LinkState::Down { since, why: None }).0,
             info: Mutex::default(),
             feeds: Mutex::default(),
-            feed_capacity,
         })
     }
 
@@ -315,21 +281,17 @@ impl Shared {
     }
 
     fn open_feed(self: &Arc<Self>) -> (StreamTag, FeedStream) {
-        let (items, received) = unbounded_channel();
-        let unread = Arc::<AtomicUsize>::default();
+        let (events, received) = unbounded_channel();
         let mut feeds = lock(&self.feeds);
         feeds.last_tag += 1;
         let tag = feeds.last_tag;
         let feed = Feed {
-            items,
-            unread: Arc::clone(&unread),
+            events,
             subscription: None,
-            is_live: false,
         };
         feeds.open.insert(tag, feed);
         let stream = FeedStream {
             received,
-            unread,
             _guard: FeedGuard {
                 shared: Arc::downgrade(self),
                 tag,
@@ -345,15 +307,9 @@ impl Shared {
     }
 
     fn event(&self, Event { stream, sequenced }: Event<Sequenced>) {
-        let is_taken = {
-            let mut feeds = lock(&self.feeds);
-            let Some(feed) = feeds.open.get_mut(&stream) else {
-                return;
-            };
-            feed.take(sequenced, self.feed_capacity)
-        };
-        if !is_taken {
-            self.release(stream);
+        if let Some(feed) = lock(&self.feeds).open.get(&stream) {
+            // A caller that let go of the stream releases it by itself.
+            let _ = feed.events.send(sequenced);
         }
     }
 
@@ -521,33 +477,22 @@ async fn introduce(conn: &Connection, dialer: &dyn Dialer) -> Result<HostInfo, U
 }
 
 impl RemoteHost {
-    /// `feed_capacity` is how many live events a caller may leave unread on
-    /// one stream before the stream is let go, like
-    /// `HostSettings::feed_capacity` on the host.
-    ///
     /// This is one connection. Once it is lost every stream ends and every
     /// call fails.
-    pub async fn connect(dialer: Arc<dyn Dialer>, feed_capacity: usize) -> Result<Self, ApiError> {
-        Self::dial(dialer, feed_capacity, false).await
+    pub async fn connect(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
+        Self::dial(dialer, false).await
     }
 
     /// Like [`RemoteHost::connect`], for a client that goes on without its
     /// host: a lost one is dialed until this is dropped. The streams end all
     /// the same, and a call, like the next subscribe, waits until the host is
     /// back. Only one that refuses this client is given up on.
-    pub async fn connect_to_stay(
-        dialer: Arc<dyn Dialer>,
-        feed_capacity: usize,
-    ) -> Result<Self, ApiError> {
-        Self::dial(dialer, feed_capacity, true).await
+    pub async fn connect_to_stay(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
+        Self::dial(dialer, true).await
     }
 
-    async fn dial(
-        dialer: Arc<dyn Dialer>,
-        feed_capacity: usize,
-        stays: bool,
-    ) -> Result<Self, ApiError> {
-        let shared = Shared::new(feed_capacity);
+    async fn dial(dialer: Arc<dyn Dialer>, stays: bool) -> Result<Self, ApiError> {
+        let shared = Shared::new();
         let conn = shared.handshake(&*dialer).await?;
         shared.set_link(Link::Up(conn.clone()));
         let link = tokio::spawn(keep_link(Arc::clone(&shared), dialer, stays, conn));
@@ -753,8 +698,7 @@ impl Handler for Demux {
 }
 
 struct FeedStream {
-    received: UnboundedReceiver<Item>,
-    unread: Arc<AtomicUsize>,
+    received: UnboundedReceiver<Sequenced>,
     _guard: FeedGuard,
 }
 
@@ -762,15 +706,7 @@ impl Stream for FeedStream {
     type Item = Sequenced;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Sequenced>> {
-        let this = self.get_mut();
-        this.received.poll_recv(cx).map(|item| {
-            item.map(|Item { event, is_live }| {
-                if is_live {
-                    this.unread.fetch_sub(1, Ordering::AcqRel);
-                }
-                event
-            })
-        })
+        self.get_mut().received.poll_recv(cx)
     }
 }
 
@@ -831,7 +767,7 @@ mod tests {
         let (closed, peer) = connect(idle);
         drop(peer);
         closed.closed().await;
-        let shared = Shared::new(0);
+        let shared = Shared::new();
         shared.set_link(Link::Up(closed));
         let mut waiting = Box::pin(shared.connection());
         assert!(waiting.as_mut().now_or_never().is_none(), "{HANDED_OUT}");
@@ -846,7 +782,7 @@ mod tests {
     /// else is left to close what it reached.
     #[tokio::test(start_paused = true)]
     async fn a_host_reached_as_the_client_goes_is_hung_up_on() {
-        let shared = Shared::new(0);
+        let shared = Shared::new();
         let (reached, mut peer) = connect(idle);
         shared.set_link(Link::Up(reached));
 

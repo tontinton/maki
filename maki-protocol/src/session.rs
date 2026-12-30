@@ -30,10 +30,9 @@ pub trait SessionApi: Send + Sync {
     /// Commands go through a subscription, which names the session and the
     /// sender, whom the events it causes name. The host keeps
     /// the ack of each recent `key` and answers a resend with it, without
-    /// acting again. The same key with a different command is rejected with
-    /// `RejectCode::KeyReused`. Keys do not outlive the `LogEpoch`, and a host
-    /// keeps a bounded number of them, oldest out first: a resend of a key it
-    /// no longer keeps acts as a new command.
+    /// acting again, so a key names one command for good. Keys do not outlive
+    /// the `LogEpoch`, and a host keeps a bounded number of them, oldest out
+    /// first: a resend of a key it no longer keeps acts as a new command.
     async fn send(
         &self,
         sub: &SubscriptionId,
@@ -390,7 +389,8 @@ pub enum RejectCode {
     /// The cursor names no message the session committed, so the host never
     /// announced it.
     InvalidCursor,
-    /// The `CommandKey` was sent before with a different command.
+    /// The `CommandKey` was sent before with a different command. A host does not
+    /// look, only the fake one of the tests does.
     KeyReused,
     /// The item already left the queue.
     ItemNotQueued,

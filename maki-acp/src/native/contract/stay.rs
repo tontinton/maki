@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
 use super::{
-    CONNECT_FAILED, FEED_CAPACITY, FIRST, OPEN_FAILED, REPLY, RESUME_DIVERGED, SECOND, SEND_FAILED,
+    CONNECT_FAILED, FIRST, OPEN_FAILED, REPLY, RESUME_DIVERGED, SECOND, SEND_FAILED,
     SUBSCRIBE_FAILED, V1_OFFERED, acp, expect, greet, guarded, key, new_session, prompt, refuse,
     scripted, subscribe_request, subscriber,
 };
@@ -39,7 +39,7 @@ const GAVE_UP: &str = "the host was no longer dialed";
 const OUTLIVED: &str = "a handshake outlived the client that made it";
 
 async fn stay(dialer: Arc<dyn Dialer>) -> RemoteHost {
-    RemoteHost::connect_to_stay(dialer, FEED_CAPACITY)
+    RemoteHost::connect_to_stay(dialer)
         .await
         .expect(CONNECT_FAILED)
 }
@@ -177,7 +177,7 @@ async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool, dial
     let pipes = Pipes::new(host, NO_LATENCY);
     let remote = match stays {
         true => stay(pipes.clone()).await,
-        false => RemoteHost::connect(pipes.clone(), FEED_CAPACITY)
+        false => RemoteHost::connect(pipes.clone())
             .await
             .expect(CONNECT_FAILED),
     };

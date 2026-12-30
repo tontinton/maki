@@ -33,10 +33,10 @@ use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    CONNECT_FAILED, FEED_CAPACITY, FIRST, OPEN_FAILED, PROMPT, REPLY, RESUME_DIVERGED, SECOND,
-    SEND_FAILED, SESSION, SUBSCRIBE_FAILED, SUBSCRIPTION, acp, expect, front, greet, guarded, key,
-    new_session, prompt, refuse, scripted, serve_subscribe, subscribe_request, subscribed_remote,
-    subscriber, to_value,
+    CONNECT_FAILED, FIRST, OPEN_FAILED, PROMPT, REPLY, RESUME_DIVERGED, SECOND, SEND_FAILED,
+    SESSION, SUBSCRIBE_FAILED, SUBSCRIPTION, acp, expect, front, greet, guarded, key, new_session,
+    prompt, refuse, scripted, serve_subscribe, subscribe_request, subscribed_remote, subscriber,
+    to_value,
 };
 use crate::connection::{
     ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, PARAMS, RpcError, lock,
@@ -323,7 +323,7 @@ impl Rig {
         let (host, state) = scripted_host(script, HostSettings::default());
         let pipes = Pipes::new(host.clone(), latency);
         let leaky = Leaky::new(Arc::clone(&pipes));
-        let remote = RemoteHost::connect_to_stay(leaky.clone(), FEED_CAPACITY)
+        let remote = RemoteHost::connect_to_stay(leaky.clone())
             .await
             .expect(CONNECT_FAILED);
         let session = remote
@@ -1222,7 +1222,7 @@ enum LetsGo {
 async fn a_host_that_knows_no_subscription_ends_its_stream(how: LetsGo) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         let rig = Rig::new(1, latency).await;
-        let remote = RemoteHost::connect_to_stay(rig.leaky.clone(), FEED_CAPACITY)
+        let remote = RemoteHost::connect_to_stay(rig.leaky.clone())
             .await
             .expect(CONNECT_FAILED);
         let request = subscribe_request(&rig.session);

@@ -2027,19 +2027,11 @@ maki.api.register_tool({
         for nth in 0..=ACK_CACHE_CAP {
             send(&host, &subscription, &format!("{DRAFT}-{nth}"), draft()).await;
         }
-        let reused = host
+        // The key alone says what it is, so a prompt under it shows whose ack is there.
+        let resent = host
             .send(&subscription.id, CommandKey(FIRST.into()), prompt())
             .await;
-        assert!(
-            matches!(
-                reused,
-                Err(ApiError::Rejected {
-                    code: RejectCode::KeyReused,
-                    ..
-                })
-            ),
-            "{ACK_TAKEN}: {reused:?}"
-        );
+        assert_eq!(resent, Ok(CommandAck::Accepted), "{ACK_TAKEN}");
         host.close(session).await.unwrap();
     }
 

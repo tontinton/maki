@@ -18,7 +18,7 @@ use maki_protocol::{
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 
-use super::acks::{Acks, key_reused};
+use super::acks::Acks;
 use super::internal;
 use super::log::EventLog;
 use crate::services::rules::{SavedRules, read_again, remove_own, told, unreadable};
@@ -50,8 +50,6 @@ struct Job {
 struct Sent {
     by: SubscriptionId,
     key: CommandKey,
-    /// Of its command, see [`super::acks::digest`].
-    digest: u64,
     /// More than one once the command was sent again.
     replies: Vec<Reply>,
 }
@@ -122,28 +120,18 @@ impl Rules {
         rules
     }
 
-    /// `Some` for a key that waits here already. Its command does nothing again
-    /// and gets the ack of the first, while any other is refused.
-    pub(super) fn resend(&self, key: &CommandKey, digest: u64) -> Option<Result<(), ApiError>> {
+    /// Whether `key` waits here already. Its command does nothing again and gets
+    /// the ack of the first.
+    pub(super) fn has(&self, key: &CommandKey) -> bool {
         let mut waiting = self.jobs.iter().filter_map(|job| job.sent.as_ref());
-        let first = waiting.find(|sent| sent.key == *key)?;
-        Some(match first.digest == digest {
-            true => Ok(()),
-            false => Err(key_reused()),
-        })
+        waiting.any(|sent| sent.key == *key)
     }
 
-    pub(super) fn start(
-        &mut self,
-        work: Work,
-        (key, digest): (CommandKey, u64),
-        by: SubscriptionId,
-    ) {
+    pub(super) fn start(&mut self, work: Work, key: CommandKey, by: SubscriptionId) {
         self.asked |= matches!(work, Work::List);
         let sent = Sent {
             by,
             key,
-            digest,
             replies: Vec::new(),
         };
         self.push(work, Some(sent));
@@ -242,7 +230,7 @@ impl Rules {
         if let Some(sent) = sent {
             let acked = outcome.map(|()| CommandAck::Accepted);
             if let Ok(ack) = &acked {
-                acks.keep(sent.key, sent.digest, ack.clone());
+                acks.keep(sent.key, ack.clone());
             }
             for reply in sent.replies {
                 let _ = reply.send(acked.clone());

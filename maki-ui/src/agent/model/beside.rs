@@ -58,7 +58,6 @@ use crate::event_loop::{RunNotificationState, follow_host};
 
 const CASES: u32 = 30;
 const SEED: u64 = 19;
-const FEED_CAPACITY: usize = 4096;
 /// Room for all a case says, so nothing is scrolled away.
 const SCREEN: (u16, u16) = (100, 120);
 /// Past a few round trips and the pace of what live bodies tell.
@@ -213,7 +212,7 @@ impl Seat {
 
     async fn at(pipes: Arc<Pipes>, session: &SessionId, cwd: &Path) -> Self {
         let laptop = Laptop::new();
-        let (app, tab, remote) = open_tab(pipes, session, cwd, &laptop, FEED_CAPACITY).await;
+        let (app, tab, remote) = open_tab(pipes, session, cwd, &laptop).await;
         Self {
             app,
             tab,

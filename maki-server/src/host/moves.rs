@@ -15,7 +15,7 @@ use maki_protocol::{
 };
 use tokio::sync::oneshot;
 
-use super::acks::{Acks, key_reused};
+use super::acks::Acks;
 use super::rejected;
 use crate::projection::is_open;
 
@@ -32,8 +32,6 @@ pub(super) struct Moves(Vec<Move>);
 
 struct Move {
     key: CommandKey,
-    /// Of its command, see [`super::acks::digest`].
-    digest: u64,
     by: SubscriptionId,
     call: ToolCallId,
     /// The subagent that made the call, `None` for the root. An old session can
@@ -52,21 +50,17 @@ enum State {
 }
 
 impl Moves {
-    /// `Some` for a key that waits here already. Its command moves nothing
-    /// again and gets the ack of the first, while any other is refused.
-    pub(super) fn resend(&self, key: &CommandKey, digest: u64) -> Option<Result<(), ApiError>> {
-        let waiting = self.0.iter().find(|asked| asked.key == *key)?;
-        Some(match waiting.digest == digest {
-            true => Ok(()),
-            false => Err(key_reused()),
-        })
+    /// Whether `key` waits here already. Its command moves nothing again and gets
+    /// the ack of the first.
+    pub(super) fn has(&self, key: &CommandKey) -> bool {
+        self.0.iter().any(|asked| asked.key == *key)
     }
 
     /// `ask` puts it to the plugin, unless the fold rules the move out.
     pub(super) fn start(
         &mut self,
         view: &SessionView,
-        (key, digest): (CommandKey, u64),
+        key: CommandKey,
         by: SubscriptionId,
         call: ToolCallId,
         ask: impl FnOnce(&ToolCallId) -> oneshot::Receiver<MoveOutcome>,
@@ -78,7 +72,6 @@ impl Moves {
         self.0.push(Move {
             state: State::Asked(ask(&call)),
             key,
-            digest,
             by,
             call,
             child,
@@ -130,7 +123,7 @@ impl Moves {
                 continue;
             };
             if let Ok(ack) = &acked {
-                acks.keep(asked.key, asked.digest, ack.clone());
+                acks.keep(asked.key, ack.clone());
             }
             for reply in asked.replies {
                 let _ = reply.send(acked.clone());
@@ -224,7 +217,6 @@ mod tests {
     use test_case::test_case;
     use tokio::time::timeout;
 
-    use super::super::acks::digest;
     use super::*;
     use crate::host::{HostParams, LocalHost, ended, session_ref};
     use crate::lua::LuaHost;
@@ -692,8 +684,6 @@ maki.api.register_tool({
         // The hook says so as it starts to hang.
         told_movable(&mut watch, false).await;
 
-        let reused = rig.send(&mover, SECOND, draft()).await;
-        assert_eq!(reused, Err(key_reused()));
         let drafted = rig.send(&mover, THIRD, draft()).await;
         assert_eq!(drafted, Ok(CommandAck::Accepted));
         let target = CancelTarget::All;
@@ -737,11 +727,10 @@ maki.api.register_tool({
         let mut view = watch.view.clone();
         let (mut moves, mut acks) = (Moves::default(), Acks::default());
         let (key, call) = (CommandKey(SECOND.into()), ToolCallId(JOB_CALL.into()));
-        let digest = digest(&move_call(JOB_CALL));
         let (outcome, answer) = oneshot::channel();
         let by = watch.id.clone();
         moves
-            .start(&view, (key.clone(), digest), by, call.clone(), |_| answer)
+            .start(&view, key.clone(), by, call.clone(), |_| answer)
             .unwrap();
         let (reply, mut acked) = oneshot::channel();
         moves.wait(&key, reply);
@@ -752,7 +741,7 @@ maki.api.register_tool({
         moves.settle(&view, &mut acks);
 
         assert_eq!(acked.try_recv().ok().map(|acked| acked.is_ok()), expected);
-        let is_kept = acks.resend(&key, digest).is_some();
+        let is_kept = acks.resend(&key).is_some();
         assert_eq!(is_kept, expected == Some(true));
         drop(rig);
     }
@@ -766,7 +755,7 @@ maki.api.register_tool({
         let mut moves = Moves::default();
         let [declined, _moving] = [FIRST, SECOND].map(|mover| {
             let (outcome, answer) = oneshot::channel();
-            let sent = (CommandKey(mover.into()), digest(&move_call(JOB_CALL)));
+            let sent = CommandKey(mover.into());
             let (by, call) = (SubscriptionId(mover.into()), ToolCallId(JOB_CALL.into()));
             moves
                 .start(&watch.view, sent, by, call, |_| answer)

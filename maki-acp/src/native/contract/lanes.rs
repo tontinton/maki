@@ -22,9 +22,9 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    DRAFT, FEED_CAPACITY, FIRST, KEPT_STREAM, OPEN_FAILED, REPLY, SECOND, SESSION,
-    SUBSCRIBE_FAILED, guarded, key, native_client, native_client_beside, new_session, prompt,
-    remote_host, subscribe_request, subscriber, to_value,
+    DRAFT, FIRST, KEPT_STREAM, OPEN_FAILED, REPLY, SECOND, SESSION, SUBSCRIBE_FAILED, guarded, key,
+    native_client, native_client_beside, new_session, prompt, remote_host, subscribe_request,
+    subscriber, to_value,
 };
 use crate::connection::{ERROR, ID, RESULT, RpcError};
 use crate::native::{
@@ -171,7 +171,7 @@ async fn what_waits_as_its_link_drops_never_acts(older: Command, newer: Command)
     let fake = fake();
     let (host, opened) = gated(fake.clone());
     let pipes = Pipes::new(host, NO_LATENCY);
-    let remote = remote_host(&pipes, FEED_CAPACITY).await;
+    let remote = remote_host(&pipes).await;
     let Subscription { id, events, .. } = subscribe(&remote, &session).await;
     let mut sent = Box::pin(join(
         remote.send(&id, key(FIRST), title()),
@@ -198,7 +198,7 @@ async fn a_prompt_taken_back_on_the_next_link_never_runs() {
     let (local, _state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
     let (host, opened) = gated(local.clone());
     let pipes = Pipes::new(host, NO_LATENCY);
-    let remote = remote_host(&pipes, FEED_CAPACITY).await;
+    let remote = remote_host(&pipes).await;
     let info = remote.open(new_session(cwd.path())).await;
     let session = info.expect(OPEN_FAILED).id;
     let mut beside = Watch::attach(&*local, &session, subscriber()).await;
@@ -334,7 +334,7 @@ async fn a_rebind_on_the_same_link_keeps_the_order(older: Command, newer: Comman
     let fake = fake();
     let (host, opened) = gated(fake.clone());
     let pipes = Pipes::new(host, NO_LATENCY);
-    let remote = remote_host(&pipes, FEED_CAPACITY).await;
+    let remote = remote_host(&pipes).await;
     let id = subscribe(&remote, &session).await.id;
     let mut sent = Box::pin(join(
         remote.send(&id, key(FIRST), title()),
@@ -359,7 +359,7 @@ async fn what_waits_under_an_id_that_was_let_go_never_acts() {
     let (local, _state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
     let (host, opened) = gated(local.clone());
     let pipes = Pipes::new(host, NO_LATENCY);
-    let remote = remote_host(&pipes, FEED_CAPACITY).await;
+    let remote = remote_host(&pipes).await;
     let info = remote.open(new_session(cwd.path())).await;
     let session = info.expect(OPEN_FAILED).id;
     let mut beside = Watch::attach(&*local, &session, subscriber()).await;

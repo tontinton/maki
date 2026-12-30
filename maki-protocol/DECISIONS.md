@@ -387,8 +387,9 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   began, whatever each waits on first (a model switch warming the catalog, a path on a
   slow disk). A remote host keeps the order its connection delivered them in. Commands of different
   sessions do not wait for each other.
-- The host caches the ack per key and answers a resend with it, acting once. The same
-  key with a different command is rejected with `RejectCode::KeyReused`.
+- The host caches the ack per key and answers a resend with it, acting once. The key alone
+  says that it is a resend. Every client is maki's and mints a new key for each command, so
+  nobody looks whether the command is the same one.
 - The host puts the events a command caused on the streams before it returns the
   command's ack. So a frontend that holds the ack finds those events in its stream
   already, and once it read what its stream holds, its fold tells what the command did.
@@ -448,8 +449,9 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
 - So a key must be unique in its session forever, never a per-process counter: a resumed
   session would take a counter's `1` for the prompt it stored under `1`. Clients mint
   `MakiId`s.
-- The cache holds a digest of each command, not the command, and a bounded number of
-  keys, oldest out first. A resend of a key that left the cache acts as a new command,
+- The cache holds a bounded number of keys, oldest out first, and those of drafts apart, as
+  they come with every keystroke. A draft needs its ack too: one sent again after another
+  client typed would undo that. A resend of a key that left the cache acts as a new command,
   unless the key names an item still queued, one the agent runs, or a committed prompt.
   So a client resends only right after a lost ack. How many commands wait has no limit of its
   own, since a person makes each of them, and far fewer than the host keeps acks for.
@@ -917,9 +919,8 @@ the wire at once. `ListFilter` defaults every field, so `{}` lists all.
   peer that answers without the native wire (ACP v1 or v2) or with another one is refused for
   good with `ApiError::Incompatible`, which no resend changes: `RemoteHost` stops dialing, and
   every call fails with that error. An `initialize` answered with an error is as final.
-- A caller that leaves `feed_capacity` live events unread loses its stream, and
-  `RemoteHost` drops it on the host too (decision 21). A catch-up is not live, so its length
-  never costs the stream.
+- **Unread events** are not counted on the client. Its callers, the tab and the pump of ACP,
+  hand each event on at once, so a slow client shows on the wire, where the host drops it.
 - A native connection serves the host of its own process. Relaying a maki peer to another
   folder is nobody's job: each folder has a host of its own (decision 27).
 

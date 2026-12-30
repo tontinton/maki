@@ -10,7 +10,6 @@ use maki_protocol::{
     SessionId, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
     SubscriptionId,
 };
-use maki_server::HostSettings;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::connection::lock;
@@ -24,7 +23,7 @@ pub(crate) struct FreshHost {
 
 impl FreshHost {
     pub(crate) async fn connect(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
-        let host = dial(&dialer).await?;
+        let host = RemoteHost::connect(Arc::clone(&dialer)).await?;
         Ok(Self {
             dialer,
             host: Mutex::new(Arc::new(host)),
@@ -40,16 +39,11 @@ impl FreshHost {
     async fn fresh(&self) -> Result<Arc<RemoteHost>, ApiError> {
         let _one_at_a_time = self.dialing.lock().await;
         if self.host().is_gone() {
-            let fresh = Arc::new(dial(&self.dialer).await?);
-            *lock(&self.host) = fresh;
+            let fresh = RemoteHost::connect(Arc::clone(&self.dialer)).await?;
+            *lock(&self.host) = Arc::new(fresh);
         }
         Ok(self.host())
     }
-}
-
-async fn dial(dialer: &Arc<dyn Dialer>) -> Result<RemoteHost, ApiError> {
-    let feed_capacity = HostSettings::default().feed_capacity;
-    RemoteHost::connect(Arc::clone(dialer), feed_capacity).await
 }
 
 #[async_trait]

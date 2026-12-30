@@ -44,7 +44,6 @@ use crate::front::INITIALIZE;
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
 use crate::testing::PIPE_CAPACITY;
 
-const FEED_CAPACITY: usize = 4096;
 const CLIENT: &str = "daemon-tests";
 const REPLY: &str = "fixed";
 const LOCK_EXTENSION: &str = "lock";
@@ -128,7 +127,7 @@ impl Rig {
             links: Mutex::default(),
         });
         let dialer: Arc<dyn Dialer> = bridged.clone();
-        let remote = RemoteHost::connect_to_stay(dialer, FEED_CAPACITY).await;
+        let remote = RemoteHost::connect_to_stay(dialer).await;
         (remote.expect(NOT_REACHED), bridged)
     }
 

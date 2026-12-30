@@ -19,9 +19,9 @@ use test_case::test_case;
 use tokio::time::Instant;
 
 use super::{
-    CLOSE_FAILED, DRAFT, FEED_CAPACITY, FIRST, OPEN_FAILED, REPLY, SECOND, SEND_FAILED,
-    STREAM_ENDED, SUBSCRIBE_FAILED, guarded, key, new_session, prompt, remote_host, run_case,
-    subscribe_request, subscriber,
+    CLOSE_FAILED, DRAFT, FIRST, OPEN_FAILED, REPLY, SECOND, SEND_FAILED, STREAM_ENDED,
+    SUBSCRIBE_FAILED, guarded, key, new_session, prompt, remote_host, run_case, subscribe_request,
+    subscriber,
 };
 use crate::remote_host::RemoteHost;
 use crate::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY};
@@ -30,10 +30,6 @@ const LIVE_CALL: &str = "toolu_chatty";
 const CHATTY_LINES: usize = 100;
 /// Half way, so the rest is still to come and some of it on the wire.
 const CUT_AT: usize = CHATTY_LINES / 2;
-/// Below the lines left after [`CUT_AT`], which a cut at
-/// [`REMOTE_LATENCY`] leaves to the rebind's catch-up, so a catch-up that
-/// counted against it would cost the stream.
-const REBIND_FEED_CAPACITY: usize = (CHATTY_LINES - CUT_AT) / 4;
 /// Frames a second, at least, in which a chatty call's output reaches a
 /// remote subscriber. A client that waited a round trip per frame would
 /// get about three at [`REMOTE_LATENCY`], so only a stream clears it.
@@ -67,7 +63,7 @@ async fn a_commands_events_reach_the_stream_before_its_ack(latency: Duration) {
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let pipes = Pipes::new(host, latency);
     guarded(async {
-        let remote = remote_host(&pipes, FEED_CAPACITY).await;
+        let remote = remote_host(&pipes).await;
         let session = remote
             .open(new_session(cwd.path()))
             .await
@@ -107,7 +103,7 @@ async fn a_resumed_stream_replays_exactly_what_came_after_its_resume_point(laten
     let (host, _state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
     let pipes = Pipes::new(host, latency);
     guarded(async {
-        let remote = remote_host(&pipes, FEED_CAPACITY).await;
+        let remote = remote_host(&pipes).await;
         let session = remote
             .open(new_session(cwd.path()))
             .await
@@ -159,14 +155,13 @@ async fn a_resumed_stream_replays_exactly_what_came_after_its_resume_point(laten
 
 /// A connection cut while a chatty call streams, with frames still on the
 /// wire: the client subscribes again from the last event it took, and never reads
-/// one at or below it again. What the cut lost comes back from the log, in
-/// a catch-up longer than the feed holds.
+/// one at or below it again. What the cut lost comes back from the log.
 #[test_case(NO_LATENCY ; "no_latency")]
 #[test_case(REMOTE_LATENCY ; "remote_latency")]
 #[tokio::test(start_paused = true)]
 async fn a_client_that_comes_back_never_reads_past_events_again(latency: Duration) {
     guarded(async {
-        let mut chatty = Chatty::start(latency, REBIND_FEED_CAPACITY).await;
+        let mut chatty = Chatty::start(latency).await;
         chatty.read_lines(CUT_AT).await;
         chatty.pipes.cut();
         let (remote, session) = (&chatty.remote, &chatty.session);
@@ -198,7 +193,7 @@ async fn a_client_that_comes_back_never_reads_past_events_again(latency: Duratio
 #[tokio::test(start_paused = true)]
 async fn live_output_streams_above_the_frame_rate_floor(latency: Duration) {
     guarded(async {
-        let mut chatty = Chatty::start(latency, FEED_CAPACITY).await;
+        let mut chatty = Chatty::start(latency).await;
         chatty.watch.find(call_running).await;
         let started = Instant::now();
         let frames = chatty.read_lines(CHATTY_LINES).await;
@@ -244,13 +239,12 @@ struct Chatty {
 }
 
 impl Chatty {
-    /// `feed_capacity` is the remote client's.
-    async fn start(latency: Duration, feed_capacity: usize) -> Self {
+    async fn start(latency: Duration) -> Self {
         let cwd = TempDir::new().unwrap();
         let script = vec![chatty_call(LIVE_CALL, CHATTY_LINES), Turn::Text(REPLY)];
         let (host, state) = scripted_host(script, HostSettings::default());
         let pipes = Pipes::new(host, latency);
-        let remote = remote_host(&pipes, feed_capacity).await;
+        let remote = remote_host(&pipes).await;
         let session = remote
             .open(new_session(cwd.path()))
             .await

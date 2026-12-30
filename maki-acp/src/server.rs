@@ -821,7 +821,6 @@ mod tests {
     const HOW_TO_TRUST: &str = "maki trust add";
     const NO_ASK: &str = "the other client sees the ask the session waits on";
     const NOT_ANSWERED: &str = "the other client's answer is taken";
-    const FEED_CAPACITY: usize = 64;
     const WHAT_IT_REACHED: &str = "plain `maki acp`, which only serves editors";
     const SERVED_ANYWAY: &str = "a maki client was served by an agent for editors";
 
@@ -1298,7 +1297,7 @@ mod tests {
         let (host, _cwd, _state) = scripted(Vec::new());
         let dialer = Arc::new(PlainAcp(host));
 
-        let refused = RemoteHost::connect(dialer, FEED_CAPACITY).await;
+        let refused = RemoteHost::connect(dialer).await;
 
         let Some(ApiError::Incompatible { message }) = refused.err() else {
             panic!("{SERVED_ANYWAY}");
