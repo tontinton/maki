@@ -7,12 +7,13 @@ use color_eyre::eyre::{Context, bail};
 use maki_agent::HostPrompt;
 use maki_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use maki_agent::tools::ToolRegistry;
+use maki_config::ModelPolicy;
 use maki_config::project::{self, TrustMode};
 use maki_config::providers::{
     ProviderDef, ProvidersConfig, all_builtins, builtin_provider, resolve_api_key_env,
     resolve_base_url, resolve_default_model, resolve_login_url, slugify,
 };
-use maki_providers::provider::{ProviderStatus, fetch_all_models};
+use maki_providers::provider::{ProviderStatus, fetch_all_models, login_model};
 use maki_providers::spec::{Owner, ProviderRegistry};
 use maki_providers::{ProviderData, catalog_providers};
 use maki_providers::{copilot_auth, openai_auth, plugin, xai_auth};
@@ -130,7 +131,10 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
     let default_model = if needs_url {
         None
     } else {
-        resolve_default_model(slug, config.get(slug))
+        match resolve_default_model(slug, config.get(slug)) {
+            None if builtin.is_some() => login_model(slug, &ModelPolicy::default()).await.ok(),
+            named => named,
+        }
     };
     if let Some(model) = &default_model {
         persist_model(storage, model);

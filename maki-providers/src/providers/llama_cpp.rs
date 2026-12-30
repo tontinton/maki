@@ -45,7 +45,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     login: Some(LoginConfig {
         protocol: Protocol::Openai,
         default_base_url: LLAMACPP.default_host,
-        default_model: LLAMACPP.default_model,
+        default_model: Some(LLAMACPP.default_model),
         plans: None,
         login_url: None,
         needs_url: true,
