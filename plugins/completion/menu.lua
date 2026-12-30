@@ -1,7 +1,7 @@
 -- The completion popup: what it shows, the keys it takes while it is up,
 -- and the edit that accepts a row.
 
-local ListPicker = require("maki.list_picker")
+local ListPicker = require("@maki/list_picker")
 local Sources = require("sources")
 local Trigger = require("trigger")
 

@@ -1,6 +1,6 @@
 -- Synthetic, as a declaration plus the one hook the openai codec cannot spell.
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 
 local MODELS_PATH = "/models"
 local REASONING_FEATURE = "reasoning"
