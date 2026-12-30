@@ -1414,6 +1414,7 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Forgets, &[Type, Type, Rest, Rewind(0), Finish, Tick, Tick, Tick, Away] ; "a_rewind_whose_cut_the_tab_never_saw")]
 #[test_case(Feed::Kept, &[Type, PhonePrompt, Run(8), Cancel, Away, Finish] ; "an_esc_whose_prompt_the_host_had")]
 #[test_case(Feed::Kept, &[Type, Tick, Tick, PhonePrompt, Tick, Finish, Cut, Cancel] ; "an_esc_as_the_prompt_goes_out_again")]
+#[test_case(Feed::Kept, &[Type, Run(6), Cut, Type, Run(5), Cancel] ; "an_esc_on_a_cut_link_whose_prompt_the_host_runs")]
 #[test_case(Feed::Kept, &[Type, Run(1), PhonePrompt, PhoneCancelAll, Cancel] ; "an_esc_ahead_of_the_first_catch_up")]
 #[test_case(Feed::Drops, &[Type, Type, Cancel, Type, Cancel, Tick] ; "an_esc_whose_prompt_waits_its_turn_as_the_stream_drops")]
 #[test_case(Feed::Drops, &[Type, Type, Cancel, PhonePrompt, Type, Cancel, Tick] ; "an_esc_behind_the_phone_as_the_stream_drops")]

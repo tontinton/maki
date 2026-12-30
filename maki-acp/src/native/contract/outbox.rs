@@ -982,12 +982,13 @@ async fn a_prompt_taken_back_after_a_lost_ack_is_not_sent_again() {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
     let outbox = Outbox::new(&remote, &subscription);
-    let prompted = outbox.post(key(FIRST), prompt());
+    let mut prompted = outbox.post(key(FIRST), prompt());
     take_send(&mut first).await;
     drop(first);
     sleep(TICK).await;
     let removal = remove(QueueItemId(FIRST.into()));
     let _removed = outbox.post(key(SECOND), removal.clone());
+    assert_eq!((&mut prompted).now_or_never(), None, "{OVER_TOO_EARLY}");
 
     let _next = come_back(&remote, &mut second, &outbox).await;
     let (asked, sent) = guarded(take_send(&mut second)).await;
