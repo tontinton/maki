@@ -1167,7 +1167,7 @@ async fn permission_is_forwarded(api: &dyn SessionApi, cwd: &Path) {
     let guarded = watch.call(GUARDED_CALL);
     assert_eq!(guarded.status, ToolStatus::Done);
     let output = guarded.output.as_ref().expect(NO_SUCH_CALL);
-    assert!(output.text.contains(GUARDED_RAN), "{output:?}");
+    assert!(output.as_text().contains(GUARDED_RAN), "{output:?}");
 
     let late = api.send(&watch.id, key(THIRD), allow).await;
     assert!(
@@ -1222,7 +1222,7 @@ async fn subagent_ask_carries_origin(api: &dyn SessionApi, cwd: &Path) {
         .as_ref()
         .expect(NO_SUCH_CALL);
     assert!(
-        output.text.contains(&AgentAnswer::AllowOnce.encode()),
+        output.as_text().contains(&AgentAnswer::AllowOnce.encode()),
         "{output:?}"
     );
 
@@ -1245,7 +1245,7 @@ async fn nested_ask_without_channel_is_denied(api: &dyn SessionApi, cwd: &Path) 
         .output
         .as_ref()
         .expect(NO_SUCH_CALL);
-    assert!(output.text.contains(NO_ANSWER), "{output:?}");
+    assert!(output.as_text().contains(NO_ANSWER), "{output:?}");
 
     api.close(session).await.expect(CLOSE_FAILED);
 }
@@ -2804,7 +2804,7 @@ async fn background_question_outlives_another_run(api: &dyn SessionApi, cwd: &Pa
         .expect(SEND_FAILED);
     moved_call_ended(&mut other).await;
     let output = other.call(MOVED_CALL).output.as_ref().expect(NO_SUCH_CALL);
-    assert!(output.text.contains(COLOR), "{output:?}");
+    assert!(output.as_text().contains(COLOR), "{output:?}");
 
     api.close(session).await.expect(CLOSE_FAILED);
 }
@@ -2877,7 +2877,7 @@ async fn subagent_send_reaches_it(api: &dyn SessionApi, cwd: &Path) {
     let output = held.output.as_ref().expect(NO_SUCH_CALL);
     let options = subagent_options();
     let consumed = took(PROMPT, options.thinking, options.fast);
-    assert!(output.text.contains(&consumed), "{output:?}");
+    assert!(output.as_text().contains(&consumed), "{output:?}");
     let late = api
         .send(&watch.id, key(FOURTH), send_to_subagent(&child))
         .await;
@@ -3409,10 +3409,8 @@ fn assert_ended_once(watch: &Watch, status: &ToolStatus, text: &str) {
     assert_eq!(ends, 1, "{NOT_ONE_FINAL}");
     let call = watch.call(MOVED_CALL);
     assert_eq!(call.status, *status);
-    assert_eq!(
-        call.output.as_ref().map(|output| output.text.as_str()),
-        Some(text)
-    );
+    let output = call.output.as_ref().map(|output| output.as_text());
+    assert_eq!(output.as_deref(), Some(text));
     assert!(!call.backgrounded);
     assert!(call.moved_at.is_some() && call.moved_at <= call.ended_at);
     let lists: Vec<Vec<(&str, Option<u64>)>> = watch

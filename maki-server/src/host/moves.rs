@@ -442,7 +442,7 @@ maki.api.register_tool({
         async fn heard(&self, watch: &mut Watch) -> String {
             let told = |event: &Sequenced| match &event.event {
                 SessionEvent::ToolCall { call } if call.id.0 == HEARD_CALL => {
-                    Some(Some(call.output.as_ref()?.text.clone()))
+                    Some(Some(call.output.as_ref()?.as_text()))
                 }
                 SessionEvent::RunEnded { .. } if event.origin.is_none() => Some(None),
                 _ => None,
@@ -535,11 +535,11 @@ maki.api.register_tool({
     }
 
     /// Each move of the job on the log, with its receipt.
-    fn moves(told: &[Sequenced]) -> Vec<(&Sequenced, &str)> {
+    fn moves(told: &[Sequenced]) -> Vec<(&Sequenced, String)> {
         told.iter()
             .filter_map(|event| match &event.event {
                 SessionEvent::ToolCall { call } if call.id.0 == JOB_CALL && call.backgrounded => {
-                    Some((event, &*call.output.as_ref()?.text))
+                    Some((event, call.output.as_ref()?.as_text()))
                 }
                 _ => None,
             })
@@ -567,7 +567,7 @@ maki.api.register_tool({
         );
         let mover = watch.id.clone();
         let told = moves(watch.ready());
-        let [(event, receipt)] = told[..] else {
+        let [(event, receipt)] = &told[..] else {
             panic!("{ACK_FIRST}: {told:?}");
         };
         assert_eq!(event.by, Some(mover));

@@ -1287,7 +1287,7 @@ mod tests {
     use maki_lua::ChatItemStatus;
     use maki_protocol::{
         Origin, QueueItemId, SessionId, SessionTotals, SteerKind as WireSteer, Subagent,
-        ToolCallId, ToolOutput as WireOutput, ToolStatus as WireStatus,
+        ToolCallId, ToolStatus as WireStatus,
     };
     use maki_providers::{ImageMediaType, TaskAnswer, TaskEnd, TaskSettled};
     use maki_server::projection::{Child, Input, Projected, Projection};
@@ -2859,12 +2859,7 @@ mod tests {
 
     fn with_output(call: ToolCall, text: &str) -> ToolCall {
         ToolCall {
-            output: Some(Arc::new(WireOutput {
-                text: text.into(),
-                content: None,
-                instructions: Vec::new(),
-                images: Vec::new(),
-            })),
+            output: Some(Arc::new(ToolOutput::Plain(text.into()))),
             ..call
         }
     }

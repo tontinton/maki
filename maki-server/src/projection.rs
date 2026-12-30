@@ -13,21 +13,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use maki_agent::tools::is_timeout_annotation;
-use maki_agent::types::{TodoItem, TodoPriority, TodoStatus, append_annotation};
+use maki_agent::types::append_annotation;
 use maki_agent::{
     AgentEvent, BufWatch, BufferSnapshot, DoneReason as AgentDoneReason, EndReason as ControlEnd,
-    GrepFileEntry, GrepLine as AgentGrepLine, InstructionBlock, PartStatus, RunOrigin, RunTotals,
-    SessionControl, SharedBuf, SnapshotLine, SteerKind as AgentSteerKind, SubagentInfo, TaskEnd,
-    ToolDoneEvent, ToolOutput as AgentToolOutput, ToolPart as AgentToolPart, ToolStartEvent,
-    TurnCompleteEvent, UiWaker, WriteId,
+    PartStatus, RunOrigin, RunTotals, SessionControl, SharedBuf, SnapshotLine,
+    SteerKind as AgentSteerKind, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput,
+    ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId,
 };
 use maki_lua::{changed_lines, styled_line};
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
-    GrepFile, GrepLine, Image, InstructionFile, MessageId, Origin, PlanEntry, PlanPriority,
-    PlanStatus, QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId, SessionTotals,
-    SteerKind, StyledLine, Subagent, SubagentEnd, SubagentOptions, SubagentStatus, ToolBodyPatch,
-    ToolCall, ToolCallId, ToolContent, ToolOutput, ToolPart, ToolStatus,
+    MessageId, Origin, QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId,
+    SessionTotals, SteerKind, StyledLine, Subagent, SubagentEnd, SubagentOptions, SubagentStatus,
+    ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus,
 };
 use maki_providers::{Message, RequestOptions, Role};
 
@@ -279,7 +277,7 @@ pub(crate) fn settled_call(
     if let Some((at, _)) = &moved {
         call.leave_turn(*at);
     }
-    call.take_result(done, Vec::new());
+    call.take_result(done, false);
     if let Some((_, end)) = moved {
         call.end_moved(end);
     }
@@ -354,8 +352,8 @@ impl Call {
 
     /// What a result says of the call, a receipt and a final one alike. A
     /// final one carries no record, so the time the receipt measured stands.
-    /// `images` are those no committed message will have.
-    fn take_result(&mut self, done: ToolDoneEvent, images: Vec<Image>) {
+    /// The call `has_images` of its own when no committed message will have them.
+    fn take_result(&mut self, done: ToolDoneEvent, has_images: bool) {
         let written_path = done.written_path().map(PathBuf::from);
         let ToolDoneEvent {
             id: _,
@@ -383,10 +381,7 @@ impl Call {
             told.raw_input = Some(record.input);
         }
         told.written_path = written_path;
-        told.output = Some(Arc::new(ToolOutput {
-            images,
-            ..tool_output(&output)
-        }));
+        told.output = Some(told_output(output, has_images));
     }
 
     /// The end of a moved call. One that left no result keeps its receipt as
@@ -395,8 +390,7 @@ impl Call {
         if let Some(done) = done {
             // The notice to the model is text alone, so no committed message
             // has them.
-            let images = images_beside_text(&done.output);
-            self.take_result(*done, images);
+            self.take_result(*done, true);
         }
         let told = &mut self.told;
         told.status = match end {
@@ -1238,7 +1232,7 @@ impl<M: FnMut() -> String> Projection<M> {
         if backgrounded {
             call.leave_turn(at);
         }
-        call.take_result(done, Vec::new());
+        call.take_result(done, false);
         call.told.backgrounded = backgrounded;
         out.push(call.event());
         if !backgrounded {
@@ -1449,144 +1443,35 @@ pub(crate) fn is_open(call: &ToolCall) -> bool {
     matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
 }
 
-/// A text output keeps the instructions it loaded apart from its text. Any
-/// other kind says it all in `text`, and what a frontend renders in its
-/// content. Images beside a text output are left to the message that commits
-/// it. A moved call's final result has none, see `Call::end_moved`.
-fn tool_output(output: &AgentToolOutput) -> ToolOutput {
-    let (text, instructions) = match output {
-        AgentToolOutput::Plain(out)
-        | AgentToolOutput::Markdown(out)
-        | AgentToolOutput::ReadDir(out) => {
-            let loaded = out.instructions.as_deref().map(instruction_files);
-            (out.text.clone(), loaded.unwrap_or_default())
+/// What crosses the wire of `output`, which is shared when that is all of it. The
+/// state of a plugin stays with the session, and images stay with the message
+/// that carries them unless the call `has_images` of its own.
+fn told_output(mut output: Arc<ToolOutput>, has_images: bool) -> Arc<ToolOutput> {
+    let crosses_whole = match &*output {
+        ToolOutput::Plain(out) | ToolOutput::Markdown(out) | ToolOutput::ReadDir(out) => {
+            // Every field by name, so a new one has to say here whether it crosses.
+            let TextOutput {
+                text: _,
+                instructions: _,
+                state,
+                loaded_tools,
+                images,
+            } = out;
+            state.is_none() && loaded_tools.is_empty() && (has_images || images.is_empty())
         }
-        _ => (output.as_text(), Vec::new()),
+        _ => true,
     };
-    ToolOutput {
-        text,
-        content: tool_content(output),
-        instructions,
-        images: Vec::new(),
-    }
-}
-
-/// `ToolContent::Image` carries the image of an output that is one.
-fn images_beside_text(output: &AgentToolOutput) -> Vec<Image> {
-    match output {
-        AgentToolOutput::Plain(out)
-        | AgentToolOutput::Markdown(out)
-        | AgentToolOutput::ReadDir(out) => out.images.iter().map(Image::from).collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// The kinds a frontend renders from fields. A diff comes only from the edit
-/// tools, which change a file that exists, so `old_text` is always there.
-/// `write`, the one tool that creates files, answers in plain text.
-fn tool_content(output: &AgentToolOutput) -> Option<ToolContent> {
-    let content = match output {
-        AgentToolOutput::Diff {
-            path,
-            before,
-            after,
-            summary,
-        } => ToolContent::Diff {
-            path: PathBuf::from(path),
-            old_text: Some(before.clone()),
-            new_text: after.clone(),
-            summary: summary.clone(),
-        },
-        AgentToolOutput::ReadCode {
-            path,
-            start_line,
-            lines,
-            total_lines,
-            instructions,
-        } => ToolContent::ReadCode {
-            path: PathBuf::from(path),
-            start_line: saturate(*start_line),
-            lines: lines.clone(),
-            total_lines: saturate(*total_lines),
-            instructions: instructions
-                .as_deref()
-                .map(instruction_files)
-                .unwrap_or_default(),
-        },
-        AgentToolOutput::WriteCode {
-            path,
-            byte_count,
-            lines,
-        } => ToolContent::WriteCode {
-            path: PathBuf::from(path),
-            byte_count: u64::try_from(*byte_count).unwrap_or(u64::MAX),
-            lines: lines.clone(),
-        },
-        AgentToolOutput::TodoList(items) => ToolContent::TodoList {
-            entries: items.iter().map(plan_entry).collect(),
-        },
-        AgentToolOutput::GrepResult { entries } => ToolContent::GrepResult {
-            files: entries.iter().map(grep_file).collect(),
-        },
-        AgentToolOutput::Image { source, text: _ } => ToolContent::Image {
-            image: Image::from(source),
-        },
-        AgentToolOutput::Markdown(_) => ToolContent::Markdown,
-        AgentToolOutput::Instructions { blocks } => ToolContent::Instructions {
-            files: instruction_files(blocks),
-        },
-        AgentToolOutput::Plain(_) | AgentToolOutput::ReadDir(_) | AgentToolOutput::Batch { .. } => {
-            return None;
+    if !crosses_whole
+        && let ToolOutput::Plain(out) | ToolOutput::Markdown(out) | ToolOutput::ReadDir(out) =
+            Arc::make_mut(&mut output)
+    {
+        out.state = None;
+        out.loaded_tools.clear();
+        if !has_images {
+            out.images.clear();
         }
-    };
-    Some(content)
-}
-
-fn instruction_files(blocks: &[InstructionBlock]) -> Vec<InstructionFile> {
-    blocks
-        .iter()
-        .map(|block| InstructionFile {
-            path: PathBuf::from(&block.path),
-            content: block.content.clone(),
-        })
-        .collect()
-}
-
-fn plan_entry(item: &TodoItem) -> PlanEntry {
-    PlanEntry {
-        content: item.content.clone(),
-        status: match item.status {
-            TodoStatus::Pending => PlanStatus::Pending,
-            TodoStatus::InProgress => PlanStatus::InProgress,
-            TodoStatus::Completed => PlanStatus::Completed,
-            TodoStatus::Cancelled => PlanStatus::Cancelled,
-        },
-        priority: match item.priority {
-            TodoPriority::High => PlanPriority::High,
-            TodoPriority::Medium => PlanPriority::Medium,
-            TodoPriority::Low => PlanPriority::Low,
-        },
     }
-}
-
-fn grep_file(entry: &GrepFileEntry) -> GrepFile {
-    GrepFile {
-        path: PathBuf::from(&entry.path),
-        groups: entry
-            .groups
-            .iter()
-            .map(|group| group.lines.iter().map(grep_line).collect())
-            .collect(),
-    }
-}
-
-fn grep_line(line: &AgentGrepLine) -> GrepLine {
-    GrepLine {
-        line: saturate(line.line_nr),
-        text: line.text.clone(),
-        is_match: line.is_match,
-        cut: line.cut,
-    }
+    output
 }
 
 fn subagent_options(opts: RequestOptions) -> SubagentOptions {
@@ -1687,14 +1572,14 @@ mod tests {
     use futures::FutureExt;
     use maki_agent::types::{ANNOTATION_SEP, tool_results};
     use maki_agent::{
-        CallRecord, Cutter, GrepMatchGroup, ImageMediaType, ImageSource, InputId, LineLayout,
-        TextOutput, USER_CANCEL_MARKER,
+        CallRecord, Cutter, ImageMediaType, ImageSource, InputId, InstructionBlock, LineLayout,
+        USER_CANCEL_MARKER,
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
     use maki_protocol::{Seq, Sequenced, SessionView, SpanStyle, StopReason, StyledSpan};
     use maki_providers::{ContentBlock, StopReason as ProviderStopReason, TokenUsage};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use test_case::test_case;
 
     use super::*;
@@ -1800,15 +1685,6 @@ mod tests {
     const PROMPT_PROGRESS: &str = "prompt_progress";
     const SUBAGENT: &str = "subagent";
     const SESSION_ENDED: &str = "session_ended";
-
-    const DIFF: &str = "diff";
-    const READ_CODE: &str = "read_code";
-    const WRITE_CODE: &str = "write_code";
-    const TODO_LIST: &str = "todo_list";
-    const GREP_RESULT: &str = "grep_result";
-    const IMAGE: &str = "image";
-    const MARKDOWN: &str = "markdown";
-    const INSTRUCTIONS: &str = "instructions";
 
     /// One input of a trajectory, owned, so a trajectory needs no
     /// `SubagentInfo` to borrow until it is projected.
@@ -2042,7 +1918,7 @@ mod tests {
         ToolDoneEvent::new(
             id.into(),
             Arc::from(tool),
-            AgentToolOutput::Plain(output.into()),
+            ToolOutput::Plain(output.into()),
             false,
         )
     }
@@ -2196,12 +2072,9 @@ mod tests {
         ]
     }
 
-    fn tag_of(value: Value) -> String {
-        value[TAG].as_str().unwrap_or_default().to_owned()
-    }
-
     fn kind(event: &SessionEvent) -> String {
-        tag_of(serde_json::to_value(event).unwrap())
+        let value = serde_json::to_value(event).unwrap();
+        value[TAG].as_str().unwrap_or_default().to_owned()
     }
 
     fn kinds(projected: &[Projected]) -> Vec<String> {
@@ -2955,7 +2828,7 @@ mod tests {
         ]);
         let last = calls(&projected).pop().unwrap();
         assert_eq!(last.status, status);
-        assert_eq!(last.output.as_ref().unwrap().text, text);
+        assert_eq!(last.output.as_ref().unwrap().as_text(), text);
         assert!(!last.backgrounded);
     }
 
@@ -2963,40 +2836,32 @@ mod tests {
         ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
     }
 
-    fn text_with_image(kind: fn(TextOutput) -> AgentToolOutput) -> AgentToolOutput {
+    fn text_with_image(kind: fn(TextOutput) -> ToolOutput) -> ToolOutput {
         kind(TextOutput {
             images: vec![pixels()],
             ..TextOutput::from(ANSWER)
         })
     }
 
-    fn picture() -> AgentToolOutput {
-        AgentToolOutput::Image {
+    fn picture() -> ToolOutput {
+        ToolOutput::Image {
             source: pixels(),
             text: SUMMARY.into(),
         }
     }
 
-    /// The images a client reads off the call: beside its text, and as its
-    /// content.
-    fn images_on(call: &ToolCall) -> (usize, usize) {
-        let output = call.output.as_ref().unwrap();
-        let content = matches!(output.content, Some(ToolContent::Image { .. }));
-        (output.images.len(), usize::from(content))
-    }
-
     /// No committed message has the images of a moved call's final result, so
     /// they ride the call, each once. The committed result of any other call
     /// has them, so a text output's never double on the call.
-    #[test_case(text_with_image(AgentToolOutput::Plain), (0, 0), (1, 0) ; "beside_plain_text")]
-    #[test_case(text_with_image(AgentToolOutput::Markdown), (0, 0), (1, 0) ; "beside_markdown")]
-    #[test_case(text_with_image(AgentToolOutput::ReadDir), (0, 0), (1, 0) ; "beside_a_listing")]
-    #[test_case(picture(), (0, 1), (0, 1) ; "an_image_output")]
-    #[test_case(AgentToolOutput::Plain(ANSWER.into()), (0, 0), (0, 0) ; "no_image")]
+    #[test_case(text_with_image(ToolOutput::Plain), 0, 1 ; "beside_plain_text")]
+    #[test_case(text_with_image(ToolOutput::Markdown), 0, 1 ; "beside_markdown")]
+    #[test_case(text_with_image(ToolOutput::ReadDir), 0, 1 ; "beside_a_listing")]
+    #[test_case(picture(), 1, 1 ; "an_image_output")]
+    #[test_case(ToolOutput::Plain(ANSWER.into()), 0, 0 ; "no_image")]
     fn only_a_moved_calls_final_result_carries_the_images_beside_its_text(
-        output: AgentToolOutput,
-        in_place: (usize, usize),
-        moved: (usize, usize),
+        output: ToolOutput,
+        in_place: usize,
+        moved: usize,
     ) {
         let done = ToolDoneEvent::new(CALL.into(), Arc::from(TOOL), output, false);
         let finals = [
@@ -3012,7 +2877,8 @@ mod tests {
         for (results, expected) in finals {
             let steps = once(start(CALL, TOOL)).chain(results).map(root).collect();
             let projected = project_all(steps);
-            assert_eq!(images_on(calls(&projected).pop().unwrap()), expected);
+            let told = calls(&projected).pop().unwrap().output.as_ref().unwrap();
+            assert_eq!(told.images().len(), expected);
         }
     }
 
@@ -3020,7 +2886,7 @@ mod tests {
     #[test]
     fn a_committed_result_names_the_call_of_each_image() {
         let images = |id: &str, count| {
-            let output = AgentToolOutput::Plain(TextOutput {
+            let output = ToolOutput::Plain(TextOutput {
                 images: vec![pixels(); count],
                 ..TextOutput::from(ANSWER)
             });
@@ -3233,7 +3099,7 @@ mod tests {
         let projected = project_all(steps);
         let last = calls(&projected).pop().unwrap();
         assert_eq!(last.parts[0].status, ToolStatus::Done);
-        assert_eq!(last.output.as_ref().unwrap().text, FILE_TEXT);
+        assert_eq!(last.output.as_ref().unwrap().as_text(), FILE_TEXT);
         assert_eq!(part_bodies(&projected), [(PART, replaced(&[OUTPUT_FIRST]))]);
     }
 
@@ -3583,72 +3449,35 @@ mod tests {
         );
     }
 
-    fn todo() -> AgentToolOutput {
-        AgentToolOutput::TodoList(vec![TodoItem {
-            content: SUMMARY.into(),
-            status: TodoStatus::InProgress,
-            priority: TodoPriority::High,
-        }])
-    }
-
-    fn grep() -> AgentToolOutput {
-        AgentToolOutput::GrepResult {
-            entries: vec![GrepFileEntry {
+    #[test_case(ToolOutput::Plain ; "plain")]
+    #[test_case(ToolOutput::Markdown ; "markdown")]
+    #[test_case(ToolOutput::ReadDir ; "read_dir")]
+    fn a_client_gets_no_state_of_a_plugin(kind: fn(TextOutput) -> ToolOutput) {
+        let told = TextOutput {
+            instructions: Some(vec![InstructionBlock {
                 path: FILE_PATH.into(),
-                groups: vec![GrepMatchGroup::single(1, FILE_TEXT)],
-            }],
-        }
-    }
-
-    #[test_case(AgentToolOutput::Diff { path: FILE_PATH.into(), before: String::new(), after: FILE_TEXT.into(), summary: SUMMARY.into() }, Some(DIFF) ; "diff")]
-    #[test_case(AgentToolOutput::ReadCode { path: FILE_PATH.into(), start_line: 1, lines: vec![FILE_TEXT.into()], total_lines: 1, instructions: None }, Some(READ_CODE) ; "read_code")]
-    #[test_case(AgentToolOutput::WriteCode { path: FILE_PATH.into(), byte_count: FILE_TEXT.len(), lines: vec![FILE_TEXT.into()] }, Some(WRITE_CODE) ; "write_code")]
-    #[test_case(todo(), Some(TODO_LIST) ; "todo_list")]
-    #[test_case(grep(), Some(GREP_RESULT) ; "grep_result")]
-    #[test_case(AgentToolOutput::Image { source: ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA)), text: SUMMARY.into() }, Some(IMAGE) ; "image")]
-    #[test_case(AgentToolOutput::Markdown(TextOutput::from(ANSWER)), Some(MARKDOWN) ; "markdown")]
-    #[test_case(AgentToolOutput::Instructions { blocks: vec![InstructionBlock { path: FILE_PATH.into(), content: FILE_TEXT.into() }] }, Some(INSTRUCTIONS) ; "instructions")]
-    #[test_case(AgentToolOutput::Plain(TextOutput::from(ANSWER)), None ; "plain")]
-    fn tool_output_keeps_what_frontends_render(output: AgentToolOutput, expected: Option<&str>) {
-        let content = tool_output(&output).content;
-        let tag = content.map(|content| tag_of(serde_json::to_value(content).unwrap()));
-        assert_eq!(tag.as_deref(), expected);
-    }
-
-    fn instruction() -> InstructionBlock {
-        InstructionBlock {
-            path: FILE_PATH.into(),
-            content: FILE_TEXT.into(),
-        }
-    }
-
-    #[test_case(AgentToolOutput::Plain ; "plain")]
-    #[test_case(AgentToolOutput::Markdown ; "markdown")]
-    #[test_case(AgentToolOutput::ReadDir ; "read_dir")]
-    fn a_text_output_carries_its_instructions_apart(kind: fn(TextOutput) -> AgentToolOutput) {
-        let output = tool_output(&kind(TextOutput {
-            instructions: Some(vec![instruction()]),
+                content: FILE_TEXT.into(),
+            }]),
             ..TextOutput::from(ANSWER)
-        }));
-        assert_eq!(output.text, ANSWER);
-        assert_eq!(output.instructions, instruction_files(&[instruction()]));
+        };
+        let stored = TextOutput {
+            state: Some(json!({ TAG: PLUGIN })),
+            loaded_tools: vec![TOOL.into()],
+            images: vec![pixels()],
+            ..told.clone()
+        };
+        assert_eq!(*told_output(Arc::new(kind(stored)), false), kind(told));
     }
 
-    #[test]
-    fn read_code_keeps_its_own_instructions() {
-        let output = tool_output(&AgentToolOutput::ReadCode {
-            path: FILE_PATH.into(),
-            start_line: 1,
-            lines: vec![ANSWER.into()],
-            total_lines: 1,
-            instructions: Some(vec![instruction()]),
-        });
-        assert!(output.instructions.is_empty());
-        assert!(output.text.contains(FILE_TEXT), "{output:?}");
-        assert!(matches!(
-            output.content,
-            Some(ToolContent::ReadCode { instructions, .. })
-                if instructions == instruction_files(&[instruction()])
+    /// An output can be megabytes, and the session holds it anyway.
+    #[test_case(ToolOutput::Plain(ANSWER.into()), false ; "text")]
+    #[test_case(text_with_image(ToolOutput::Plain), true ; "text_with_images_of_its_own")]
+    #[test_case(picture(), false ; "an_image")]
+    fn an_output_that_crosses_whole_is_shared(output: ToolOutput, has_images: bool) {
+        let output = Arc::new(output);
+        assert!(Arc::ptr_eq(
+            &told_output(Arc::clone(&output), has_images),
+            &output
         ));
     }
 

@@ -26,18 +26,18 @@ pub const NO_FILES_FOUND: &str = "No files found";
 const UNPRICED_UNDER_CAP: &str =
     "maki has no price for this model, so --max-budget-usd does not count its turns";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrepFileEntry {
     pub path: String,
     pub groups: Vec<GrepMatchGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrepMatchGroup {
     pub lines: Vec<GrepLine>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrepLine {
     pub line_nr: usize,
     pub text: String,
@@ -138,28 +138,23 @@ pub enum ToolInput {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstructionBlock {
     pub path: String,
     pub content: String,
 }
 
+/// How the model reads the instruction files after a call's own text.
 fn append_instructions(out: &mut String, blocks: &[InstructionBlock]) {
-    for block in blocks {
-        append_instruction_file(out, &block.path, &block.content);
+    for InstructionBlock { path, content } in blocks {
+        out.push_str("\n\n---\nInstructions from: ");
+        out.push_str(path);
+        out.push('\n');
+        out.push_str(content);
     }
 }
 
-/// How the model reads an instruction file after a call's own text. Public
-/// for a host client that shows the two as one, like the model saw them.
-pub fn append_instruction_file(out: &mut String, path: &str, content: &str) {
-    out.push_str("\n\n---\nInstructions from: ");
-    out.push_str(path);
-    out.push('\n');
-    out.push_str(content);
-}
-
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TextOutput {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,7 +228,7 @@ impl<'de> Deserialize<'de> for TextOutput {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToolOutput {
     Plain(TextOutput),
     Markdown(TextOutput),

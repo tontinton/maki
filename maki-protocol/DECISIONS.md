@@ -63,9 +63,10 @@ snapshot changed in 21 commits in the 12 days the protocol was built.
 - What a client passes on from others gets a name of its own. `StopReason::Refusal` is a model
   that declines, and `McpServerConfig::Unspoken { name, transport }` is an MCP server of an editor
   that maki does not speak, `sse` above all. No other `Unknown` carried anything.
-- No protocol type is read from a session file, an editor, a plugin or the SDK. Each of these has
-  its own types, which take what they do not know as they always did: `ContentBlock::Unknown` in a
-  session file, `Inbound::Unknown` of the SDK, and the schema crate of ACP.
+- No protocol type is read from a session file, an editor, a plugin or the SDK, but for the two of
+  decision 18. Each of these has its own types, which take what they do not know as they always
+  did: `ContentBlock::Unknown` in a session file, `Inbound::Unknown` of the SDK, and the schema
+  crate of ACP.
 - A test reads the variants of each enum out of serde's own error, and wants an example of each.
   Without one the hash of the schema would not see the variant.
 
@@ -608,20 +609,29 @@ cursors and a client can never hold one nobody told it about.
 ## 18. Protocol types own their data
 
 **Decision.** No foreign closed enum and no pointer sits inside a protocol type, except an
-immutable `Arc` around our own data, as in `ToolCall::output`. It saves copies in the process
-and does not show on the wire. `TaskEnd`, `ImageMediaType` and `TokenUsage` have protocol
-copies with `From` the `maki-providers` types. Prompt and queue images are plain
-`Image { media_type, data }`. `Message` is the one foreign type (its own
-`LOG_FORMAT_VERSION` rule).
+immutable `Arc`, as in `ToolCall::output`. It saves copies in the process and does not show on
+the wire. `TaskEnd`, `ImageMediaType` and `TokenUsage` have protocol copies with `From` the
+`maki-providers` types. Prompt and queue images are plain `Image { media_type, data }`.
+
+Two foreign types cross as they are: `Message` (its own `LOG_FORMAT_VERSION` rule) and, since
+Dec 30, `ToolOutput` of `maki-agent`, with all it holds.
 
 **Why.** A foreign enum is no part of our schema, so a new variant upstream would change the
-wire and not its hash (decision 2). `ImageSource` carries `Arc`/`Mutex` caches that mean
-nothing across a wire.
+wire and not its hash (decision 2). For `ToolOutput` the schema test closes that hole: it lists
+the types of the agent beside our own, and fails on a kind of output without an example.
 
-**Consequences.** Tool results carry `ToolOutput { text, content }`: `text` is always there, so a
-client that shows only text still shows the result.
-`ToolContent` has a plain copy of every output kind a frontend renders or saves (diff,
-read, write, todo list, grep, image, markdown, instructions).
+The copy of `ToolOutput` cost a conversion in the host and one back in the TUI, whose rows draw
+the agent's type, and each output twice in memory. The other direction, rows that draw a type of
+the protocol, would have kept two types: session files have the agent's, and their bytes do not
+change.
+
+**Consequences.**
+- What is written of `ToolOutput` is a session file first. So it changes by the rules of those,
+  and a change is a change of the wire too.
+- `told_output` in `maki-server/src/projection.rs` takes out what must not cross: the state of a
+  plugin, the names of loaded tools, and images that a message carries. An output that has none
+  of these is shared by the session, the log and the clients of the process.
+- `ToolOutput::as_text` is what the model read, for a client that shows only text.
 
 ## 19. Unit enums stay unit
 
@@ -1090,16 +1100,14 @@ so a client can draw a call's row, its task tabs and its subagents from the fold
   it moved to the background.
 - `ToolCall::moved_at: Option<u64>` and `ToolCall::ended_at: Option<u64>` are when the call
   moved and when a moved call ended, in epoch milliseconds by the host's clock.
-- `ToolOutput::instructions: Vec<InstructionFile>` is what a text output loaded beside its
-  text.
-- `ToolOutput::images: Vec<Image>` is what a moved call's final result returned beside its
-  text (decision 31).
+- `TextOutput::instructions` is what a text output loaded beside its text.
+- `TextOutput::images` is what a moved call's final result returned beside its text
+  (decision 31).
 - `SessionEvent::Subagent::plugin: Option<String>` is the plugin that opened the subagent.
 - `SessionEvent::PartBody { call, part, body: ToolBodyPatch }` is a change to the body of one
   part of a moved call.
 
-This extends decision 18, whose `ToolOutput` had `text` and `content` alone. All of it is
-additive: each field is left out when empty.
+All of it is additive: each field is left out when empty.
 
 **Why.** Until now a client had to guess these or go without. A row drawn from the fold
 would have lost its colors, its time, the files its call loaded and the tabs of its parts.
@@ -1108,11 +1116,9 @@ would have lost its colors, its time, the files its call loaded and the tabs of 
 - **Text and instructions.** `text` leaves out what `instructions` carries. If `text` held
   the files too, each client would have to strip a suffix the host built, and would show
   them twice whenever it got that wrong. A client that knows no `instructions` shows less,
-  never something wrong. Only text outputs (plain, markdown, a folder listing) use the
-  field. `ToolContent::ReadCode` keeps its own `instructions`, and there `text` still ends
-  with them, since a client that reads the content never shows `text`.
+  never something wrong. `ToolOutput::ReadCode` has `instructions` of its own.
 - On ACP the standard fields join the two again in the words the model read
-  (`maki_agent::types::append_instruction_file`), so what other clients see does not change.
+  (`ToolOutput::as_text`), so what other clients see does not change.
 - **Images.** Images beside a text output are not on the call. A client reads them from the
   committed message, where each names its call (decision 31). A copy on the call would put
   each one twice in the retained log and in the prefix, and would keep those that compaction
@@ -1217,7 +1223,7 @@ and without a UI the model's notice was the one trace of it, or nothing was when
 **Decision.** Three additions let a client draw from the fold what a tab drew from agent
 events, for as long as the transcript shows it:
 - `ContentBlock::Image::tool_use_id: Option<String>` is the call that returned the image,
-  whose result is in the same message. `ToolOutput::images` holds those of a moved call's
+  whose result is in the same message. `TextOutput::images` holds those of a moved call's
   final result.
 - `SubagentEnd::ended_at: Option<u64>` is when the subagent ended, in epoch milliseconds by
   the host's clock.
@@ -1247,7 +1253,7 @@ ran, also after a resync, and a long session would keep every call it ever made.
 - **Moved calls.** The final result of a moved call reaches the model as a notice of text
   alone, so its images were in no message. They ride the call's last upserts. Putting them in
   the notice would have changed what the model reads and pays for.
-- **An image output** (`ToolContent::Image`) carries its image on the call already, moved or
+- **An image output** (`ToolOutput::Image`) carries its image on the call already, moved or
   not. The committed result of one that did not move holds it too, and names the call. So a
   client draws the images on the call when it has any, and the linked ones otherwise, and
   shows each once. After a reload only the linked ones are left.
@@ -1363,7 +1369,7 @@ This extends decision 18. The field is additive (decision 2) and left out when e
 drawn. A plugin drew them for the terminal of the host's process, which is wrong for a
 client with another width, for two clients at once, after a resize, and on a host with no
 terminal. A body can hold several documents between plain lines, as a `batch` does, so
-`ToolContent::Markdown`, which speaks for a whole output, is not enough.
+`ToolOutput::Markdown`, which speaks for a whole output, is not enough.
 
 **Consequences.**
 - **Folding moves along.** Only the client knows how many lines a document takes, so it also
@@ -2038,7 +2044,7 @@ server for every change of the protocol. maki processes speak the native wire.
 - `/reload` and `/login` in the TUI of a remote session say that they are not there.
   `maki serve stop <folder>` on the host reads config and plugins anew, as the TUI starts the next
   host of the folder by itself.
-- The todo list is in the last `todo_write` call (`ToolContent::TodoList`).
+- The todo list is in the last `todo_write` call (`ToolOutput::TodoList`).
 
 ## 42. Plugin UI stays in the process of its plugins
 

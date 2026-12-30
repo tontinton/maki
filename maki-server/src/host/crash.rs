@@ -777,7 +777,7 @@ impl World {
                     let is_cut =
                         self.past.cut.contains(id) || by.is_some_and(|by| self.past.is_cut(by));
                     let told = self.past.outputs.entry(id.clone());
-                    told.or_insert_with(|| output.text.clone());
+                    told.or_insert_with(|| output.as_text());
                     if !is_cut && !self.past.answered.contains(id) {
                         self.past.answered.push(id.clone());
                     }

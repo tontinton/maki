@@ -20,7 +20,7 @@ use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
 use maki_protocol::{
     LineLayout as WireLayout, SessionEvent, SessionTotals, SpanStyle as WireStyle, StyledLine,
-    StyledSpan, ToolCall, ToolCallId, ToolOutput as WireOutput, ToolStatus as WireStatus,
+    StyledSpan, ToolCall, ToolCallId, ToolStatus as WireStatus,
 };
 use maki_providers::ImageMediaType;
 use maki_server::clock::now_ms;
@@ -3337,12 +3337,7 @@ fn header_text(panel: &MessagesPanel, id: &str) -> String {
 
 fn receive_receipt(panel: &mut MessagesPanel, receipt: &str) {
     let moved = ToolCall {
-        output: Some(Arc::new(WireOutput {
-            text: receipt.into(),
-            content: None,
-            instructions: Vec::new(),
-            images: Vec::new(),
-        })),
+        output: Some(Arc::new(ToolOutput::Plain(receipt.into()))),
         backgrounded: true,
         moved_at: Some(now_ms()),
         ..call(MOVABLE_ID, BASH_TOOL_NAME, WireStatus::Done)
@@ -3381,6 +3376,15 @@ fn a_stored_output_is_copied_only_to_add_images(has_images: bool) {
     let shown = panel.messages[0].tool_output.as_ref().unwrap();
     assert_eq!(shown.images().len(), images.len());
     assert_eq!(stored.images().len(), usize::from(has_images));
+}
+
+/// As in a tab whose session is on another host.
+#[test]
+fn a_row_with_nothing_stored_shares_the_output_of_its_call() {
+    let mut panel = panel_with_tools(&[(MOVABLE_ID, BASH_TOOL_NAME)]);
+    let call = finished(MOVABLE_ID);
+    show(&mut panel, &call);
+    assert!(shares_output(&panel, call.output.as_ref().unwrap()));
 }
 
 fn shares_output(panel: &MessagesPanel, stored: &Arc<ToolOutput>) -> bool {

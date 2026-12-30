@@ -2,22 +2,13 @@
 //! because the fold lets go of settled calls that are still on screen, so
 //! painting must never read them back from there.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use maki_agent::types::{
-    ALLOWED_BY, ANNOTATION_SEP, TodoItem, TodoPriority, TodoStatus, append_annotation,
-};
-use maki_agent::{
-    BufferSnapshot, GrepFileEntry, GrepLine, GrepMatchGroup, ImageSource, InstructionBlock,
-    TextOutput, ToolOutput,
-};
+use maki_agent::types::{ALLOWED_BY, ANNOTATION_SEP, append_annotation};
+use maki_agent::{BufferSnapshot, ToolOutput};
 use maki_lua::snapshot_line;
-use maki_protocol::{
-    GrepFile, InstructionFile, PlanEntry, PlanPriority, PlanStatus, Subagent, ToolCall,
-    ToolContent, ToolOutput as WireOutput, ToolStatus as WireStatus,
-};
+use maki_protocol::{Subagent, ToolCall, ToolStatus as WireStatus};
 use maki_server::clock::now_ms;
 use serde_json::Value;
 
@@ -65,7 +56,7 @@ impl CallRow {
             raw_input: call.raw_input.clone().map(Arc::new),
             output: call
                 .output
-                .as_deref()
+                .as_ref()
                 .map(|output| row_output(call, output, facts.stored)),
             badge: badge(call),
         }
@@ -131,136 +122,21 @@ fn badge(call: &ToolCall) -> Option<BackgroundBadge> {
 /// can be the receipt while `output` is the result.
 fn row_output(
     call: &ToolCall,
-    output: &WireOutput,
+    output: &Arc<ToolOutput>,
     stored: Option<&Arc<ToolOutput>>,
 ) -> Arc<ToolOutput> {
-    match stored {
-        Some(stored) if call.moved_at.is_none() => Arc::clone(stored),
-        _ => {
-            let state = stored.and_then(|stored| stored.state()).cloned();
-            Arc::new(agent_output(output, state))
-        }
-    }
-}
-
-/// The output as the agent's own type, which the rows still render. It goes
-/// once they render `maki_protocol::ToolOutput`.
-fn agent_output(output: &WireOutput, state: Option<Value>) -> ToolOutput {
-    let text = output.text.clone();
-    let beside_text = |text| TextOutput {
-        text,
-        instructions: blocks(&output.instructions),
-        state,
-        loaded_tools: Vec::new(),
-        images: output
-            .images
-            .iter()
-            .cloned()
-            .map(ImageSource::from)
-            .collect(),
+    let Some(stored) = stored else {
+        return Arc::clone(output);
     };
-    match &output.content {
-        None => ToolOutput::Plain(beside_text(text)),
-        Some(ToolContent::Markdown) => ToolOutput::Markdown(beside_text(text)),
-        Some(ToolContent::Diff {
-            path,
-            old_text,
-            new_text,
-            summary,
-        }) => ToolOutput::Diff {
-            path: shown_path(path),
-            before: old_text.clone().unwrap_or_default(),
-            after: new_text.clone(),
-            summary: summary.clone(),
-        },
-        Some(ToolContent::ReadCode {
-            path,
-            start_line,
-            lines,
-            total_lines,
-            instructions,
-        }) => ToolOutput::ReadCode {
-            path: shown_path(path),
-            start_line: *start_line as usize,
-            lines: lines.clone(),
-            total_lines: *total_lines as usize,
-            instructions: blocks(instructions),
-        },
-        Some(ToolContent::WriteCode {
-            path,
-            byte_count,
-            lines,
-        }) => ToolOutput::WriteCode {
-            path: shown_path(path),
-            byte_count: usize::try_from(*byte_count).unwrap_or(usize::MAX),
-            lines: lines.clone(),
-        },
-        Some(ToolContent::TodoList { entries }) => {
-            ToolOutput::TodoList(entries.iter().map(todo).collect())
-        }
-        Some(ToolContent::GrepResult { files }) => ToolOutput::GrepResult {
-            entries: files.iter().map(grep_entry).collect(),
-        },
-        Some(ToolContent::Image { image }) => ToolOutput::Image {
-            source: image.clone().into(),
-            text,
-        },
-        Some(ToolContent::Instructions { files }) => ToolOutput::Instructions {
-            blocks: blocks(files).unwrap_or_default(),
-        },
+    if call.moved_at.is_none() {
+        return Arc::clone(stored);
     }
-}
-
-fn shown_path(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-fn blocks(files: &[InstructionFile]) -> Option<Vec<InstructionBlock>> {
-    (!files.is_empty()).then(|| {
-        files
-            .iter()
-            .map(|file| InstructionBlock {
-                path: shown_path(&file.path),
-                content: file.content.clone(),
-            })
-            .collect()
-    })
-}
-
-fn todo(entry: &PlanEntry) -> TodoItem {
-    TodoItem {
-        content: entry.content.clone(),
-        status: match entry.status {
-            PlanStatus::Pending => TodoStatus::Pending,
-            PlanStatus::InProgress => TodoStatus::InProgress,
-            PlanStatus::Completed => TodoStatus::Completed,
-            PlanStatus::Cancelled => TodoStatus::Cancelled,
-        },
-        priority: match entry.priority {
-            PlanPriority::High => TodoPriority::High,
-            PlanPriority::Medium => TodoPriority::Medium,
-            PlanPriority::Low => TodoPriority::Low,
-        },
+    let mut output = Arc::clone(output);
+    if let Some(state) = stored.state()
+        && let ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text) =
+            Arc::make_mut(&mut output)
+    {
+        text.state = Some(state.clone());
     }
-}
-
-fn grep_entry(file: &GrepFile) -> GrepFileEntry {
-    GrepFileEntry {
-        path: shown_path(&file.path),
-        groups: file
-            .groups
-            .iter()
-            .map(|lines| GrepMatchGroup {
-                lines: lines
-                    .iter()
-                    .map(|line| GrepLine {
-                        line_nr: line.line as usize,
-                        text: line.text.clone(),
-                        is_match: line.is_match,
-                        cut: line.cut,
-                    })
-                    .collect(),
-            })
-            .collect(),
-    }
+    output
 }

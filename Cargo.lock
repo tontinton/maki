@@ -4169,6 +4169,7 @@ dependencies = [
  "async-trait",
  "futures",
  "insta",
+ "maki-agent",
  "maki-providers",
  "serde",
  "serde_json",

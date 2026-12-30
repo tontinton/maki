@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
 
+use maki_agent::ToolOutput;
 use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ask::{Ask, AskResolver};
-use crate::command::{DraftWriters, Image, Mode, PromptInput};
+use crate::command::{DraftWriters, Mode, PromptInput};
 use crate::ids::{
     AskId, BtwId, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId, SubscriptionId,
     ToolCallId,
@@ -440,8 +441,12 @@ pub struct ToolCall {
     pub backgrounded: bool,
     /// The pieces of a moved call, like the `bash` children of a `batch`.
     pub parts: Vec<ToolPart>,
-    /// Set once the call ended. One output can be megabytes, so the log, the
-    /// folds and the subscribers of a process share it.
+    /// Set once the call ended. One output can be megabytes, so the session, the
+    /// log, the folds and the subscribers of a process share it. It lacks what a
+    /// client has no use for, like the state of a plugin, and the images beside a
+    /// text, which the message that commits the result has, each naming the call
+    /// in its `tool_use_id`. No message has those of a moved call's final result,
+    /// so they are here.
     pub output: Option<Arc<ToolOutput>>,
     /// `summary` as the tool styled it, for a tool that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -459,92 +464,6 @@ pub struct ToolCall {
     /// never moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolOutput {
-    /// What the model read, less `instructions`, so a frontend that knows no
-    /// `content` still shows the result.
-    pub text: String,
-    /// A richer form of `text`, when the tool has one.
-    pub content: Option<ToolContent>,
-    /// Instruction files the call loaded beside a text output, which the
-    /// model read after `text`. `ToolContent::ReadCode` carries its own, and
-    /// there `text` holds them too.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instructions: Vec<InstructionFile>,
-    /// The images beside the text of a moved call's final result, which no
-    /// committed message carries. Any other call's are in the message that
-    /// commits its result, each naming the call in its `tool_use_id`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<Image>,
-}
-
-/// What a frontend renders and saves in place of `ToolOutput::text`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolContent {
-    Diff {
-        path: PathBuf,
-        /// `None` when the call created the file.
-        old_text: Option<String>,
-        new_text: String,
-        /// The tool's own line about the edit.
-        summary: String,
-    },
-    ReadCode {
-        path: PathBuf,
-        /// 1-based, of `lines[0]`.
-        start_line: u32,
-        lines: Vec<String>,
-        total_lines: u32,
-        /// Instruction files the read loaded beside the file.
-        instructions: Vec<InstructionFile>,
-    },
-    WriteCode {
-        path: PathBuf,
-        byte_count: u64,
-        lines: Vec<String>,
-    },
-    TodoList {
-        entries: Vec<PlanEntry>,
-    },
-    GrepResult {
-        files: Vec<GrepFile>,
-    },
-    /// `ToolOutput::text` is its caption.
-    Image {
-        image: Image,
-    },
-    /// `ToolOutput::text` is markdown.
-    Markdown,
-    Instructions {
-        files: Vec<InstructionFile>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InstructionFile {
-    pub path: PathBuf,
-    pub content: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GrepFile {
-    pub path: PathBuf,
-    /// Runs of adjacent lines, each with its context.
-    pub groups: Vec<Vec<GrepLine>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GrepLine {
-    /// 1-based.
-    pub line: u32,
-    pub text: String,
-    /// Context lines are not.
-    pub is_match: bool,
-    /// `text` lost its end to the line limit.
-    pub cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -685,30 +604,6 @@ impl From<ProviderTaskEnd> for TaskEnd {
             ProviderTaskEnd::Lost => Self::Lost,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlanEntry {
-    pub content: String,
-    pub status: PlanStatus,
-    pub priority: PlanPriority,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanStatus {
-    Pending,
-    InProgress,
-    Completed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanPriority {
-    High,
-    Medium,
-    Low,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -9,15 +8,13 @@ use agent_client_protocol_schema::v1::{
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use maki_agent::tools::ToolRegistry;
-use maki_agent::types::append_instruction_file;
-use maki_agent::{Cutter, DisplayItem, display_order};
+use maki_agent::{Cutter, DisplayItem, ToolOutput, display_order};
 use maki_protocol::{
-    AskKinds, CallState, ClientInfo, ClientKind, DoneReason, Image,
-    ImageMediaType as PromptMediaType, McpServerConfig, NameValue, PermissionAsk, PromptInput,
-    SessionSummary, Subscriber, ThreadView, TokenUsage, ToolCall as HostToolCall,
-    ToolCallId as HostToolCallId, ToolContent, ToolOutput, ToolStatus,
+    AskKinds, CallState, ClientInfo, ClientKind, DoneReason, Image, ImageMediaType,
+    McpServerConfig, NameValue, PermissionAsk, PromptInput, SessionSummary, Subscriber, ThreadView,
+    TokenUsage, ToolCall as HostToolCall, ToolCallId as HostToolCallId, ToolStatus,
 };
-use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use maki_providers::{ContentBlock as MsgBlock, ImageSource, Message, Role as MsgRole};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::fs;
@@ -244,14 +241,6 @@ struct FileSpot {
     line: Option<u32>,
 }
 
-/// A file change a finished call reports.
-struct FileChange<'a> {
-    path: &'a Path,
-    /// `None` when the call created the file.
-    old_text: Option<&'a str>,
-    new_text: &'a str,
-}
-
 /// File locations the tool call touches, per ACP "Following the Agent". v1
 /// lines are 0-based.
 fn tool_locations(
@@ -380,34 +369,18 @@ fn written_path(
 }
 
 /// An empty old text reads as a file the call created.
-fn file_change(content: Option<&ToolContent>) -> Option<FileChange<'_>> {
-    let Some(ToolContent::Diff {
+fn file_diff(output: &ToolOutput) -> Option<Diff> {
+    let ToolOutput::Diff {
         path,
-        old_text,
-        new_text,
+        before,
+        after,
         ..
-    }) = content
+    } = output
     else {
         return None;
     };
-    Some(FileChange {
-        path,
-        old_text: old_text.as_deref().filter(|old| !old.is_empty()),
-        new_text,
-    })
-}
-
-/// The output as the model read it. A client that reads no maki extension
-/// has no other place for the instruction files.
-fn output_text(output: &ToolOutput) -> Cow<'_, str> {
-    if output.instructions.is_empty() {
-        return Cow::Borrowed(&output.text);
-    }
-    let mut text = output.text.clone();
-    for file in &output.instructions {
-        append_instruction_file(&mut text, &file.path.to_string_lossy(), &file.content);
-    }
-    Cow::Owned(text)
+    let old_text = (!before.is_empty()).then(|| before.clone());
+    Some(Diff::new(path, after).old_text(old_text))
 }
 
 /// An image's base64 and its mime type.
@@ -454,7 +427,7 @@ fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Picture<'_>>) {
                 .iter_mut()
                 .find(|result| tool_use_id.as_deref() == Some(result.id))
                 .map_or(&mut attached, |result| &mut result.images)
-                .push((source.data.as_ref(), source.media_type.mime()));
+                .push(picture(source));
         }
     }
     (results, attached)
@@ -463,23 +436,12 @@ fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Picture<'_>>) {
 /// The images on the call itself: an image output's own, or those a moved
 /// call ended with.
 fn carried_images(call: &HostToolCall) -> impl Iterator<Item = Picture<'_>> {
-    let output = call.output.as_deref();
-    let content = output.and_then(|output| match &output.content {
-        Some(ToolContent::Image { image }) => Some(image),
-        _ => None,
-    });
-    content
-        .into_iter()
-        .chain(output.into_iter().flat_map(|output| &output.images))
-        .map(|image| {
-            let media_type = match image.media_type {
-                PromptMediaType::Png => ImageMediaType::Png,
-                PromptMediaType::Jpeg => ImageMediaType::Jpeg,
-                PromptMediaType::Gif => ImageMediaType::Gif,
-                PromptMediaType::Webp => ImageMediaType::Webp,
-            };
-            (image.data.as_str(), media_type.mime())
-        })
+    let output = call.output.iter();
+    output.flat_map(|output| output.images()).map(picture)
+}
+
+fn picture(source: &ImageSource) -> Picture<'_> {
+    (&*source.data, source.media_type.mime())
 }
 
 fn image_block((data, mime): Picture<'_>) -> ContentBlock {
@@ -523,16 +485,12 @@ pub fn moved_ends(thread: &ThreadView, cwd: &Path, home: Option<&Path>) -> Vec<S
 
 /// A diff for a file change, else the text fenced, and then the images.
 fn done_content<'a>(
-    change: Option<FileChange<'_>>,
+    diff: Option<Diff>,
     text: &str,
     images: impl IntoIterator<Item = Picture<'a>>,
 ) -> Vec<ToolCallContent> {
-    let shown = match change {
-        Some(change) => {
-            let diff = Diff::new(change.path, change.new_text)
-                .old_text(change.old_text.map(str::to_owned));
-            Some(ToolCallContent::Diff(diff))
-        }
+    let shown = match diff {
+        Some(diff) => Some(ToolCallContent::Diff(diff)),
         None => (!text.is_empty()).then(|| ToolCallContent::from(fenced(text))),
     };
     let images = images.into_iter().map(image_block);
@@ -550,13 +508,13 @@ fn tool_done(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUpd
         ToolCallStatus::Completed
     };
     let output = call.output.as_deref();
-    let text = output.map(output_text).unwrap_or_default();
-    let change = file_change(output.and_then(|output| output.content.as_ref()));
-    let content = done_content(change, &text, carried_images(call));
+    let text = output.map(ToolOutput::as_text).unwrap_or_default();
+    let diff = output.and_then(file_diff);
+    let content = done_content(diff, &text, carried_images(call));
 
     let mut fields = ToolCallUpdateFields::new().status(status).content(content);
     if !text.is_empty() {
-        fields = fields.raw_output(Value::String(text.into_owned()));
+        fields = fields.raw_output(Value::String(text));
     }
 
     let locations = done_locations(call, failed, cwd, home);
@@ -769,12 +727,12 @@ fn append(text: &mut String, part: &str) {
     text.push_str(part);
 }
 
-fn image_media_type(mime: &str) -> PromptMediaType {
+fn image_media_type(mime: &str) -> ImageMediaType {
     match mime {
-        "image/png" => PromptMediaType::Png,
-        "image/gif" => PromptMediaType::Gif,
-        "image/webp" => PromptMediaType::Webp,
-        _ => PromptMediaType::Jpeg,
+        "image/png" => ImageMediaType::Png,
+        "image/gif" => ImageMediaType::Gif,
+        "image/webp" => ImageMediaType::Webp,
+        _ => ImageMediaType::Jpeg,
     }
 }
 
@@ -880,11 +838,11 @@ mod tests {
     use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::NewSessionRequest;
+    use maki_agent::{InstructionBlock, TextOutput};
     use maki_protocol::{
-        CommittedMessage, InstructionFile, MessageId, ProjectAnswers, Seq, Sequenced, SessionEvent,
-        SessionView,
+        CommittedMessage, MessageId, ProjectAnswers, Seq, Sequenced, SessionEvent, SessionView,
     };
-    use maki_providers::ImageSource;
+    use maki_providers::ImageMediaType as MsgMediaType;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1084,7 +1042,7 @@ mod tests {
     fn replay_user_image_keeps_mime_type() {
         let msg = Message::user_with_images(
             String::new(),
-            vec![ImageSource::new(ImageMediaType::Png, Arc::from("b64data"))],
+            vec![ImageSource::new(MsgMediaType::Png, Arc::from("b64data"))],
         );
         let json = updates_json(&[msg]);
         assert_eq!(json.len(), 1);
@@ -1095,7 +1053,7 @@ mod tests {
     }
 
     fn pixels() -> ImageSource {
-        ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
+        ImageSource::new(MsgMediaType::Png, Arc::from(IMAGE_DATA))
     }
 
     /// The result of [`CALL_ID`], with an image linked to `linked`.
@@ -1160,24 +1118,20 @@ mod tests {
         })
     }
 
+    fn with_an_image() -> ToolOutput {
+        ToolOutput::Plain(TextOutput {
+            images: vec![pixels()],
+            ..REPLY.into()
+        })
+    }
+
     /// The images a call carries show as it ends. The others only come with
     /// the message that commits its result, and the output stays beside them.
-    #[test_case(None, Vec::new(), 0, 1 ; "beside_its_text")]
-    #[test_case(Some(ToolContent::Image { image: Image::from(&pixels()) }), Vec::new(), 1, 0 ; "an_image_output")]
-    #[test_case(None, vec![Image::from(&pixels())], 1, 0 ; "a_moved_calls_final_result")]
-    fn a_calls_images_are_told_once(
-        content: Option<ToolContent>,
-        images: Vec<Image>,
-        at_its_end: usize,
-        with_its_result: usize,
-    ) {
-        let mut done = done_call(IMAGE_TOOL, REPLY, false, None);
-        done.output = Some(Arc::new(ToolOutput {
-            text: REPLY.into(),
-            content,
-            instructions: Vec::new(),
-            images,
-        }));
+    #[test_case(ToolOutput::Plain(REPLY.into()), 0, 1 ; "beside_its_text")]
+    #[test_case(ToolOutput::Image { source: pixels(), text: REPLY.into() }, 1, 0 ; "an_image_output")]
+    #[test_case(with_an_image(), 1, 0 ; "a_moved_calls_final_result")]
+    fn a_calls_images_are_told_once(output: ToolOutput, at_its_end: usize, with_result: usize) {
+        let done = done_with(IMAGE_TOOL, output);
         let ended = update_json(&done, Some(&ToolStatus::Running)).unwrap();
         assert_eq!(images_shown(&ended), at_its_end);
 
@@ -1191,7 +1145,7 @@ mod tests {
             .map(|update| serde_json::to_value(update).unwrap())
             .collect();
 
-        assert_eq!(told.len(), with_its_result);
+        assert_eq!(told.len(), with_result);
         for update in &told {
             assert_eq!(images_shown(update), 1);
             assert_eq!(update["content"][0]["content"]["text"], fenced(REPLY));
@@ -1201,10 +1155,8 @@ mod tests {
     #[test_case(CALL_ID, &[1] ; "with_its_images")]
     #[test_case(OTHER_CALL, &[] ; "unless_its_card_is_gone")]
     fn a_load_tells_how_a_moved_call_ended(named: &str, images: &[usize]) {
-        let mut ended = done_call(IMAGE_TOOL, REPLY, false, None);
+        let mut ended = done_with(IMAGE_TOOL, with_an_image());
         ended.ended_at = Some(MOVED_AT);
-        let output = Arc::make_mut(ended.output.as_mut().unwrap());
-        output.images = vec![Image::from(&pixels())];
         let calling = assistant(vec![MsgBlock::tool_use(named, IMAGE_TOOL, json!({}))]);
         let thread = thread(vec![
             committed(calling),
@@ -1341,14 +1293,16 @@ mod tests {
             ToolStatus::Done
         };
         HostToolCall {
+            status,
             written_path: written.map(PathBuf::from),
-            output: Some(Arc::new(ToolOutput {
-                text: text.into(),
-                content: None,
-                instructions: Vec::new(),
-                images: Vec::new(),
-            })),
-            ..call(tool, status, None)
+            ..done_with(tool, ToolOutput::Plain(text.into()))
+        }
+    }
+
+    fn done_with(tool: &str, output: ToolOutput) -> HostToolCall {
+        HostToolCall {
+            output: Some(Arc::new(output)),
+            ..call(tool, ToolStatus::Done, None)
         }
     }
 
@@ -1373,15 +1327,13 @@ mod tests {
 
     #[test]
     fn a_finished_edit_is_a_diff() {
-        let mut done = done_call(READ_TOOL, REPLY, false, None);
-        if let Some(output) = &mut done.output {
-            Arc::make_mut(output).content = Some(ToolContent::Diff {
-                path: ABS_PATH.into(),
-                old_text: Some(OLD_TEXT.into()),
-                new_text: NEW_TEXT.into(),
-                summary: REPLY.into(),
-            });
-        }
+        let edit = ToolOutput::Diff {
+            path: ABS_PATH.into(),
+            before: OLD_TEXT.into(),
+            after: NEW_TEXT.into(),
+            summary: REPLY.into(),
+        };
+        let done = done_with(EDIT_TOOL, edit);
         let update = update_json(&done, Some(&ToolStatus::Running)).unwrap();
         assert_eq!(
             update["content"],
@@ -1390,17 +1342,17 @@ mod tests {
         assert_eq!(update["rawOutput"], REPLY);
     }
 
-    /// An ACP client knows no `instructions`, so its output reads as it did
-    /// when `text` held them.
+    /// An ACP client has no other place for them.
     #[test]
     fn done_output_ends_with_the_instructions_it_loaded() {
-        let mut apart = done_call(READ_TOOL, REPLY, false, None);
-        if let Some(output) = &mut apart.output {
-            Arc::make_mut(output).instructions = vec![InstructionFile {
+        let apart = TextOutput {
+            instructions: Some(vec![InstructionBlock {
                 path: INSTRUCTIONS_PATH.into(),
                 content: INSTRUCTIONS_TEXT.into(),
-            }];
-        }
+            }]),
+            ..REPLY.into()
+        };
+        let apart = done_with(READ_TOOL, ToolOutput::Plain(apart));
         let joined = done_call(READ_TOOL, REPLY_WITH_INSTRUCTIONS, false, None);
         let before = Some(&ToolStatus::Running);
         assert_eq!(update_json(&apart, before), update_json(&joined, before));
@@ -1643,7 +1595,7 @@ mod tests {
         assert_eq!(
             input.images,
             [Image {
-                media_type: PromptMediaType::Png,
+                media_type: ImageMediaType::Png,
                 data: "aGk=".into(),
             }]
         );

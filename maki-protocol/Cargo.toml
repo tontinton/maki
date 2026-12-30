@@ -8,6 +8,7 @@ license.workspace = true
 testing = []
 
 [dependencies]
+maki-agent = { workspace = true }
 maki-providers = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }

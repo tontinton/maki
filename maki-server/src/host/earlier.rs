@@ -18,7 +18,7 @@ use maki_agent::{
 };
 use maki_protocol::{
     CommittedMessage, MessageId, Origin, SessionEvent, SessionId, SessionTotals, SubagentEnd,
-    SubagentOptions, SubagentStatus, ToolCall, ToolCallId, ToolContent,
+    SubagentOptions, SubagentStatus, ToolCall, ToolCallId,
 };
 use maki_providers::{ContentBlock, Message};
 use maki_storage::sessions::StoredSubagent;
@@ -435,12 +435,10 @@ fn started_at(task: &StoredSubagent, stored: &StoredSession) -> u64 {
         * MS_PER_SECOND
 }
 
-/// The transcript has it, and it is by far the most of the call.
+/// The transcript has it, and it is by far the most of the call. Its caption stays.
 fn leave_out_image(call: &mut ToolCall) {
-    if let Some(output) = &mut call.output {
-        Arc::make_mut(output)
-            .content
-            .take_if(|content| matches!(content, ToolContent::Image { .. }));
+    if let Some(ToolOutput::Image { text, .. }) = call.output.as_deref() {
+        call.output = Some(Arc::new(ToolOutput::Plain(text.as_str().into())));
     }
 }
 
@@ -785,21 +783,20 @@ mod tests {
         let told: Vec<_> = calls
             .map(|call| {
                 let output = call.output.as_ref().unwrap();
-                (
-                    call.id.0.as_str(),
-                    call.status.clone(),
-                    output.text.as_str(),
-                )
+                (call.id.0.as_str(), call.status.clone(), output.as_text())
             })
             .collect();
-        assert_eq!(told, expected);
+        assert_eq!(
+            told,
+            expected.map(|(id, status, text)| (id, status, text.to_owned()))
+        );
 
         let first = call(&view.root, CALL);
         assert_eq!(first.summary.as_deref(), Some(TOOL));
         assert_eq!(first.raw_input, Some(json!({ "of": CALL })));
         assert_eq!(first.annotation.as_deref(), Some(NAMED_LINES));
         let edit = call(&view.root, EDIT).output.as_ref().unwrap();
-        assert!(matches!(edit.content, Some(ToolContent::Diff { .. })));
+        assert!(matches!(**edit, ToolOutput::Diff { .. }));
         for id in [CALL, MOVED, STOPPED, LOST] {
             let call = call(&view.root, id);
             assert!(!call.backgrounded, "{id}");
@@ -820,7 +817,7 @@ mod tests {
         let (_, view) = rig.attach().await;
 
         let output = call(&view.root, PICTURE).output.as_ref().unwrap();
-        assert_eq!(output.content, None);
+        assert_eq!(**output, plain(SAID));
         let mut said = view.root.transcript.iter();
         assert!(
             said.any(|told| told.message.content.iter().any(|block| matches!(

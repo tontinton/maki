@@ -2367,7 +2367,10 @@ maki.api.register_tool({
             SessionEvent::ToolCall { call } => call.output.as_ref(),
             _ => None,
         });
-        assert_eq!(outputs.next().unwrap().text, format!("{KNOWN}\n{KNOWN}"));
+        assert_eq!(
+            outputs.next().unwrap().as_text(),
+            format!("{KNOWN}\n{KNOWN}")
+        );
         host.close(session).await.unwrap();
     }
 
@@ -2826,10 +2829,10 @@ maki.api.register_tool({
             .as_ref()
             .is_some_and(|why| why.contains(STOPPED_BY_USER));
         assert_eq!(is_a_stop, stopped, "{summary:?}");
-        let told: Vec<&str> = heard
+        let told: Vec<String> = heard
             .iter()
             .filter_map(|event| match &event.event {
-                SessionEvent::ToolCall { call } => Some(&*call.output.as_ref()?.text),
+                SessionEvent::ToolCall { call } => Some(call.output.as_ref()?.as_text()),
                 _ => None,
             })
             .collect();
@@ -2899,10 +2902,8 @@ maki.api.register_tool({
             panic!("{NOT_ONE_END}: {ends:?}");
         };
         assert_eq!(end.status, ToolStatus::Cancelled);
-        assert_eq!(
-            end.output.as_ref().map(|output| output.text.as_str()),
-            Some(PARK_STOPPED)
-        );
+        let output = end.output.as_ref().map(|output| output.as_text());
+        assert_eq!(output.as_deref(), Some(PARK_STOPPED));
         assert_eq!(background_lists(&stopped), [Vec::<&str>::new()]);
         host.close(session).await.unwrap();
     }

@@ -2,9 +2,10 @@
 //! that can cross a wire, so no channel, closure or pointer. Both sides speak
 //! the same schema, so what one of them cannot read is an error (decision 2).
 //! An immutable `Arc` around our own data is allowed: it saves copies in the
-//! process and does not show on the wire (decision 18). `Message` is the one
-//! exception: it is provider data already on disk, and it follows its own
-//! `LOG_FORMAT_VERSION` rule.
+//! process and does not show on the wire (decision 18). `Message` and
+//! `ToolOutput` are the exceptions: they are on disk already and cross as they
+//! are stored. The schema test has a sample of each kind of output, and
+//! `Message` follows its own `LOG_FORMAT_VERSION` rule.
 
 mod ask;
 mod command;
@@ -26,12 +27,11 @@ pub use command::{
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
-    CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, GrepFile, GrepLine,
-    InstructionFile, McpServer, McpStatus, ModelInfo, ModelSpend, Origin, PermissionRule,
-    PermissionRules, PlanEntry, PlanPriority, PlanStatus, ProviderQuota, QueueItem, QueuedWork,
-    QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig,
-    SessionEvent, ShellEnd, ShellUpdate, SteerKind, StopReason, SubagentEnd, SubagentOptions,
-    SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolContent, ToolInfo, ToolOutput, ToolPart,
+    CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, McpServer, McpStatus,
+    ModelInfo, ModelSpend, Origin, PermissionRule, PermissionRules, ProviderQuota, QueueItem,
+    QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced,
+    SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SteerKind, StopReason, SubagentEnd,
+    SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo, ToolPart,
     ToolStatus, splice_lines,
 };
 pub use ids::{
@@ -59,6 +59,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use maki_agent::types::{TodoItem, TodoPriority, TodoStatus};
+    use maki_agent::{
+        GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, TextOutput, ToolOutput,
+    };
     use maki_providers::{ContentBlock, Message};
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -105,6 +109,8 @@ mod tests {
     const LOGIN_PROVIDER: &str = "openai";
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     const SOURCE_EXTENSION: &str = "rs";
+    /// Where the agent declares the types that cross the wire as they are.
+    const AGENT_TYPES: &str = include_str!("../../maki-agent/src/types.rs");
     const ATTRIBUTE: &str = "#[";
     const COMMENT: &str = "//";
     const VISIBILITY: &str = "pub";
@@ -365,16 +371,16 @@ mod tests {
         }
     }
 
-    fn plan_entry() -> PlanEntry {
-        PlanEntry {
+    fn todo_item() -> TodoItem {
+        TodoItem {
             content: TEXT.into(),
-            status: PlanStatus::InProgress,
-            priority: PlanPriority::High,
+            status: TodoStatus::InProgress,
+            priority: TodoPriority::High,
         }
     }
 
-    fn instruction_file() -> InstructionFile {
-        InstructionFile {
+    fn instruction_block() -> InstructionBlock {
+        InstructionBlock {
             path: PATH.into(),
             content: TEXT.into(),
         }
@@ -507,17 +513,13 @@ mod tests {
         }
     }
 
-    fn tool_output() -> ToolOutput {
-        ToolOutput {
+    fn text_output() -> TextOutput {
+        TextOutput {
             text: TEXT.into(),
-            content: Some(ToolContent::Diff {
-                path: PATH.into(),
-                old_text: None,
-                new_text: TEXT.into(),
-                summary: TEXT.into(),
-            }),
-            instructions: vec![instruction_file()],
-            images: vec![image()],
+            instructions: Some(vec![instruction_block()]),
+            state: Some(json!({ "command": TEXT })),
+            loaded_tools: vec![TOOL.into()],
+            images: vec![image().into()],
         }
     }
 
@@ -533,7 +535,7 @@ mod tests {
             written_path: Some(PATH.into()),
             backgrounded: true,
             parts: vec![tool_part()],
-            output: Some(Arc::new(tool_output())),
+            output: Some(Arc::new(ToolOutput::Plain(text_output()))),
             header: Some(styled_line()),
             duration_ms: Some(1500),
             moved_at: Some(1_700_000_000_000),
@@ -558,17 +560,23 @@ mod tests {
 
     fn grep_line() -> GrepLine {
         GrepLine {
-            line: 3,
+            line_nr: 3,
             text: TEXT.into(),
             is_match: true,
-            cut: false,
+            cut: true,
         }
     }
 
-    fn grep_file() -> GrepFile {
-        GrepFile {
+    fn grep_group() -> GrepMatchGroup {
+        GrepMatchGroup {
+            lines: vec![grep_line()],
+        }
+    }
+
+    fn grep_file() -> GrepFileEntry {
+        GrepFileEntry {
             path: PATH.into(),
-            groups: vec![vec![grep_line()]],
+            groups: vec![grep_group()],
         }
     }
 
@@ -1004,26 +1012,29 @@ mod tests {
                 DropReason::Failed { message: TEXT.into() },
             ],
             ChunkKind as "chunk_kind" => [ChunkKind::Text, ChunkKind::Thinking, ChunkKind::Progress],
-            ToolContent as "tool_content" => [
-                ToolContent::Diff {
-                    path: PATH.into(),
-                    old_text: Some(TEXT.into()),
-                    new_text: TEXT.into(),
-                    summary: TEXT.into(),
-                },
-                ToolContent::ReadCode {
+            ToolOutput as "tool_output" => [
+                ToolOutput::Plain(text_output()),
+                ToolOutput::Markdown(TEXT.into()),
+                ToolOutput::ReadCode {
                     path: PATH.into(),
                     start_line: 3,
                     lines: vec![TEXT.into()],
                     total_lines: 40,
-                    instructions: vec![instruction_file()],
+                    instructions: Some(vec![instruction_block()]),
                 },
-                ToolContent::WriteCode { path: PATH.into(), byte_count: 5, lines: vec![TEXT.into()] },
-                ToolContent::TodoList { entries: vec![plan_entry()] },
-                ToolContent::GrepResult { files: vec![grep_file()] },
-                ToolContent::Image { image: image() },
-                ToolContent::Markdown,
-                ToolContent::Instructions { files: vec![instruction_file()] },
+                ToolOutput::ReadDir(TEXT.into()),
+                ToolOutput::Diff {
+                    path: PATH.into(),
+                    before: TEXT.into(),
+                    after: TEXT.into(),
+                    summary: TEXT.into(),
+                },
+                ToolOutput::TodoList(vec![todo_item()]),
+                ToolOutput::WriteCode { path: PATH.into(), byte_count: 5, lines: vec![TEXT.into()] },
+                ToolOutput::GrepResult { entries: vec![grep_file()] },
+                ToolOutput::Batch { text: TEXT.into() },
+                ToolOutput::Instructions { blocks: vec![instruction_block()] },
+                ToolOutput::Image { source: image().into(), text: TEXT.into() },
             ],
             ToolStatus as "tool_status" => [
                 ToolStatus::Pending,
@@ -1055,13 +1066,13 @@ mod tests {
                 QueuedWork::Compact { instructions: Some(TEXT.into()) },
             ],
             TaskEnd as "task_end" => [TaskEnd::Finished, TaskEnd::Failed, TaskEnd::Cancelled, TaskEnd::Lost],
-            PlanStatus as "plan_status" => [
-                PlanStatus::Pending,
-                PlanStatus::InProgress,
-                PlanStatus::Completed,
-                PlanStatus::Cancelled,
+            TodoStatus as "todo_status" => [
+                TodoStatus::Pending,
+                TodoStatus::InProgress,
+                TodoStatus::Completed,
+                TodoStatus::Cancelled,
             ],
-            PlanPriority as "plan_priority" => [PlanPriority::High, PlanPriority::Medium, PlanPriority::Low],
+            TodoPriority as "todo_priority" => [TodoPriority::High, TodoPriority::Medium, TodoPriority::Low],
             McpStatus as "mcp_status" => [
                 McpStatus::Connecting,
                 McpStatus::Connected { tools: 3, prompts: 2 },
@@ -1145,17 +1156,15 @@ mod tests {
                     ..tool_call()
                 },
             ],
-            ToolOutput => [
-                tool_output(),
-                ToolOutput { content: None, instructions: Vec::new(), images: Vec::new(), ..tool_output() },
-            ],
-            InstructionFile => [instruction_file()],
-            GrepFile => [grep_file()],
-            GrepLine => [grep_line()],
+            TextOutput => [text_output(), TEXT.into()],
+            InstructionBlock => [instruction_block()],
+            GrepFileEntry => [grep_file()],
+            GrepMatchGroup => [grep_group()],
+            GrepLine => [grep_line(), GrepLine { cut: false, ..grep_line() }],
             ToolPart => [tool_part()],
             BackgroundTask => [background_task()],
             QueueItem => [queue_item(), QueueItem { by: None, steer: false, ..queue_item() }],
-            PlanEntry => [plan_entry()],
+            TodoItem => [todo_item(), TodoItem { priority: TodoPriority::default(), ..todo_item() }],
             SessionConfig => [
                 session_config(),
                 SessionConfig { thinking: None, context_window: None, ..session_config() },
@@ -1243,7 +1252,7 @@ mod tests {
     }
 
     #[test_case(|| reads_without(&tool_call(), &["header", "duration_ms", "moved_at", "ended_at"]) ; "tool_call")]
-    #[test_case(|| reads_without(&tool_output(), &["instructions", "images"]) ; "tool_output")]
+    #[test_case(|| reads_without(&text_output(), &["instructions", "state", "loaded_tools", "images"]) ; "text_output")]
     #[test_case(|| reads_without(&subagent(), &["plugin"]) ; "subagent")]
     #[test_case(|| reads_without(&subagent_end(), &["ended_at"]) ; "subagent_end")]
     #[test_case(|| reads_without(&markdown_line(), &["layout"]) ; "styled_line")]
@@ -1270,7 +1279,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<T>(raw).unwrap(), *value);
     }
 
-    #[test_case(|| reads_past_a_newer_field(&tool_output(), "") ; "tool_output")]
+    #[test_case(|| reads_past_a_newer_field(&text_output(), "") ; "text_output")]
     #[test_case(|| reads_past_a_newer_field(&subagent_end(), "") ; "subagent_end")]
     #[test_case(|| reads_past_a_newer_field(&styled_line(), "") ; "styled_line")]
     #[test_case(|| reads_past_a_newer_field(&committed_image(), IMAGE_BLOCK) ; "image_block")]
@@ -1300,7 +1309,9 @@ mod tests {
     }
 
     fn tag(raw: &Value) -> &str {
-        raw.as_str().or_else(|| raw[TAG].as_str()).unwrap()
+        let only_key = || raw.as_object()?.keys().next().map(String::as_str);
+        let named = raw.as_str().or_else(|| raw[TAG].as_str());
+        named.or_else(only_key).unwrap()
     }
 
     /// A tag nobody knows is an error, and serde names all it does know. So a
@@ -1309,9 +1320,9 @@ mod tests {
         let encoded = encoded::<T>();
         let mut tags: Vec<&str> = encoded.iter().map(tag).collect();
         tags.dedup();
-        let raw = match encoded[0].is_string() {
-            true => json!(FUTURE_TAG),
-            false => json!({ TAG: FUTURE_TAG }),
+        let raw = match encoded[0].get(TAG) {
+            Some(_) => json!({ TAG: FUTURE_TAG }),
+            None => json!(FUTURE_TAG),
         };
 
         let refused = serde_json::from_value::<T>(raw).unwrap_err().to_string();
@@ -1440,7 +1451,11 @@ mod tests {
             .into_iter()
             .map(|(name, examples)| (name.to_owned(), examples.len()))
             .collect();
-        let declared: BTreeMap<String, usize> = declared_wire_types()
+        let mut declared = BTreeMap::new();
+        scan_wire_types(AGENT_TYPES, &mut declared);
+        declared.retain(|name, _| listed.contains_key(name));
+        declared.append(&mut declared_wire_types());
+        let declared: BTreeMap<String, usize> = declared
             .into_iter()
             .map(|(name, examples)| {
                 let examples = examples.or_else(|| listed.get(&name).copied());

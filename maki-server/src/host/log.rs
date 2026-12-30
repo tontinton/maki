@@ -791,12 +791,13 @@ mod tests {
     use std::pin::pin;
 
     use futures::StreamExt;
+    use maki_agent::ToolOutput;
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer, McpStatus,
         MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause, RunId,
         SessionId, ShellEnd, ShellId, SpanStyle, SteerKind, StyledLine, StyledSpan, ToolCall,
-        ToolCallId, ToolOutput, ToolPart, ToolStatus,
+        ToolCallId, ToolPart, ToolStatus,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -936,12 +937,7 @@ mod tests {
             epoch: log.epoch.clone(),
             seq: log.head,
         };
-        let output = Arc::new(ToolOutput {
-            text: TITLE.into(),
-            content: None,
-            instructions: Vec::new(),
-            images: Vec::new(),
-        });
+        let output = Arc::new(ToolOutput::Plain(TITLE.into()));
         let call = ToolCall {
             output: Some(Arc::clone(&output)),
             ..moved_call()
