@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use arc_swap::ArcSwap;
 use maki_config::{
-    ConfigRuleView, DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule,
+    ConfigRuleView, DefaultEffect, Defaults, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule,
     PermissionTarget, PermissionsConfig, ProjectConfig, RuleOrigin, ToolKey,
     append_permission_rules,
 };
@@ -382,7 +382,7 @@ impl PluginRuleStore {
 }
 
 pub struct PermissionManager {
-    session_rules: Mutex<Vec<PermissionRule>>,
+    session_rules: Arc<Mutex<Vec<PermissionRule>>>,
     /// Told when the session's own rules changed, or an answer of its user
     /// reached a permissions file.
     changed: watch::Sender<()>,
@@ -442,7 +442,7 @@ impl PermissionManager {
 
         Self {
             builtin_rules,
-            session_rules: Mutex::new(Vec::new()),
+            session_rules: Arc::default(),
             changed: watch::Sender::default(),
             yolo: AtomicBool::new(config.yolo),
             yolo_explicit: AtomicBool::new(false),
@@ -462,7 +462,7 @@ impl PermissionManager {
     /// restoring one session never clobbers another's grants.
     pub fn fork(&self) -> Self {
         Self {
-            session_rules: Mutex::new(Vec::new()),
+            session_rules: Arc::default(),
             changed: watch::Sender::default(),
             config: Arc::clone(&self.config),
             builtin_rules: self.builtin_rules.clone(),
@@ -504,11 +504,8 @@ impl PermissionManager {
             .collect()
     }
 
-    fn session_rules(&self) -> std::sync::MutexGuard<'_, Vec<PermissionRule>> {
-        self.session_rules.lock().unwrap_or_else(|e| {
-            warn!("permission mutex was poisoned, recovering");
-            e.into_inner()
-        })
+    fn session_rules(&self) -> MutexGuard<'_, Vec<PermissionRule>> {
+        lock_rules(&self.session_rules)
     }
 
     /// The order of the checks below is the policy itself, not an accident of
@@ -772,8 +769,13 @@ impl PermissionManager {
     }
 
     /// What the files say a tool falls back to, see [`PermissionsConfig::defaults`].
-    pub fn saved_defaults(&self) -> HashMap<Option<ToolKey>, (DefaultEffect, RuleOrigin)> {
+    pub fn saved_defaults(&self) -> Defaults {
         self.config.load().defaults()
+    }
+
+    /// The files as they count now, with the rules this process saved and removed.
+    pub fn saved_config(&self) -> PermissionsConfig {
+        PermissionsConfig::clone(&self.config.load())
     }
 
     /// Whether both go by the same copy of the files, as forks do.
@@ -795,11 +797,11 @@ impl PermissionManager {
     }
 
     /// Why {file} cannot be read now, or what in it does not count. Blocks on the disk.
-    pub fn saved_rules_fault(&self, file: RuleOrigin) -> Option<String> {
+    pub fn saved_rules_faults(&self, file: RuleOrigin) -> Vec<String> {
         let config = self.config.load_full();
         match config.reread(file, &self.project_config) {
-            Ok(read) => read.fault(file),
-            Err(e) => Some(e),
+            Ok(read) => read.faults_of(file).to_vec(),
+            Err(e) => vec![e],
         }
     }
 
@@ -911,13 +913,20 @@ impl PermissionManager {
         }
     }
 
-    /// Moves the rules of an always-answer from the session to a file, or leaves them
+    /// Moves the allows of an always-answer from the session to a file, or leaves them
     /// all here. One that stayed behind would be stored with the session, and count
-    /// again there after the user removed it.
+    /// again there after the user removed it. A deny stays all the same. One that comes
+    /// back is safe, and one that is lost with its file is not.
     async fn save(&self, pending: PendingRules) -> Result<(), String> {
-        let saved = pending.write(Arc::clone(&self.config)).await?;
-        self.drop_session_rules(|rule| saved.contains(rule));
-        Ok(())
+        let config = Arc::clone(&self.config);
+        let own = Arc::clone(&self.session_rules);
+        let changed = self.changed.clone();
+        let moved = move |rules: &[PermissionRule], file| {
+            config.rcu(|config| Arc::new(config.with_saved(rules, file)));
+            lock_rules(&own).retain(|rule| rule.effect == Effect::Deny || !rules.contains(rule));
+            changed.send_replace(());
+        };
+        pending.write(moved).await
     }
 
     /// For a call a plugin escalated. Allow rules, defaults and yolo all turn
@@ -1094,12 +1103,11 @@ impl PermissionManager {
         // so its re-check already sees them.
         let saved = self.apply_decision(&t2, &s2, &answer);
         drop(guard);
-        if let Some(saved) = saved {
-            if let Err(e) = self.save(saved).await {
-                let text = format!("{RULE_NOT_SAVED}: {e}");
-                let _ = event_tx.send(AgentEvent::Notice { text });
-            }
-            self.changed.send_replace(());
+        if let Some(saved) = saved
+            && let Err(e) = self.save(saved).await
+        {
+            let text = format!("{RULE_NOT_SAVED}: {e}");
+            let _ = event_tx.send(AgentEvent::Notice { text });
         }
         let source = answer.decision_source();
         if answer.is_allow() {
@@ -1115,6 +1123,13 @@ impl PermissionManager {
     }
 }
 
+fn lock_rules(rules: &Mutex<Vec<PermissionRule>>) -> MutexGuard<'_, Vec<PermissionRule>> {
+    rules.lock().unwrap_or_else(|e| {
+        warn!("permission mutex was poisoned, recovering");
+        e.into_inner()
+    })
+}
+
 /// The rules an always-answer still has to save to a permissions file.
 struct PendingRules {
     rules: Vec<PermissionRule>,
@@ -1122,26 +1137,21 @@ struct PendingRules {
 }
 
 impl PendingRules {
-    /// Hands back the rules `config` has once the file has them. Both in one job, which
-    /// ends also if the call that asked is cancelled meanwhile.
+    /// Runs `moved` once the file has the rules. Both in one job, which ends also if the
+    /// call that asked is cancelled meanwhile.
     async fn write(
         self,
-        config: Arc<ArcSwap<PermissionsConfig>>,
-    ) -> Result<Vec<PermissionRule>, String> {
+        moved: impl FnOnce(&[PermissionRule], RuleOrigin) + Send + 'static,
+    ) -> Result<(), String> {
         blocking(move || {
             let Self { rules, target } = self;
             let file = match target {
                 PermissionTarget::Global => RuleOrigin::Global,
                 PermissionTarget::Project(_) => RuleOrigin::Project,
             };
-            let keep = || {
-                config.rcu(|config| Arc::new(config.with_saved(&rules, file)));
-            };
-            if let Err(e) = append_permission_rules(&rules, &target, keep) {
-                warn!(error = %e, ?rules, ?target, "failed to persist permission rules");
-                return Err(e);
-            }
-            Ok(rules)
+            append_permission_rules(&rules, &target, || moved(&rules, file)).inspect_err(
+                |e| warn!(error = %e, ?rules, ?target, "failed to persist permission rules"),
+            )
         })
         .await
     }
@@ -1360,6 +1370,7 @@ fn write_rule_dir(scope: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::Envelope;
+    use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1983,9 +1994,11 @@ mod tests {
             mgr.save(saved).await.unwrap();
         }
 
-        // Only one of them has it, or a stored session would bring a removed one back.
         assert_eq!(mgr.saved_rules().len(), usize::from(trusted));
-        assert_eq!(mgr.session_rules_snapshot().len(), usize::from(!trusted));
+        // An allow in both places would come back with a stored session once removed.
+        let is_stored = !(allowed && trusted);
+        let stored = mgr.session_rules_snapshot();
+        assert_eq!(stored.len(), usize::from(is_stored), "{stored:?}");
         assert_eq!(project.path().join(PROJECT_DIR).exists(), trusted);
         assert_eq!(project.path().join(PROJECT_PERMISSIONS).is_file(), trusted);
         let check = mgr.check(&ToolKey::native("bash"), "cargo test", None);
@@ -2392,12 +2405,12 @@ mod tests {
         assert_eq!(outcome(check), PROMPTS);
     }
 
-    /// The file of an MCP rule keeps no scope, and the session's copy has a `*`. A fork
-    /// goes by the rule as well.
+    /// Both go by it at once. The copy of a deny is stored with the session, so that
+    /// nobody loses it with the file.
     #[test_case("deepwiki.search", MCP_ARGS ; "of_a_server")]
     #[test_case(BASH_TOOL, "rm -rf build" ; "of_a_command")]
     #[tokio::test]
-    async fn a_saved_deny_leaves_no_copy_and_holds_in_every_tab(tool: &str, scope: &str) {
+    async fn a_saved_deny_stays_in_its_session_and_holds_in_every_tab(tool: &str, scope: &str) {
         let project = tempfile::tempdir().unwrap();
         let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
         let fork = mgr.fork();
@@ -2407,10 +2420,61 @@ mod tests {
 
         mgr.save(pending).await.unwrap();
 
-        assert!(mgr.session_rules_snapshot().is_empty());
+        assert_eq!(mgr.session_rules_snapshot().len(), 1);
+        assert!(fork.session_rules_snapshot().is_empty());
+        assert_eq!(fork.saved_config().rules.len(), 1);
         for mgr in [&mgr, &fork] {
             assert_eq!(outcome(mgr.check(&tool, scope, None)), DENIED);
         }
+    }
+
+    /// The file has the rule, so a copy stored with the session would bring it back
+    /// after the user removed it. It counts in each tab, whichever session that opens,
+    /// so a `/fork` and a resume have it too.
+    #[test_case("deepwiki.search", MCP_ARGS ; "of_a_server")]
+    #[test_case(BASH_TOOL, "cargo test" ; "of_a_command")]
+    #[tokio::test]
+    async fn a_saved_allow_holds_in_every_tab_but_is_not_stored(tool: &str, scope: &str) {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let fork = mgr.fork();
+        let tool = ToolKey::parse(tool).unwrap();
+        let answer = PermissionAnswer::AllowAlwaysProject;
+        let pending = mgr.apply_decision(&tool, &[scope.into()], &answer).unwrap();
+
+        mgr.save(pending).await.unwrap();
+
+        assert!(mgr.session_rules_snapshot().is_empty());
+        mgr.load_session_rules(Vec::new());
+        for mgr in [&mgr, &fork] {
+            assert_eq!(outcome(mgr.check(&tool, scope, None)), ALLOWED);
+        }
+        let saved = mgr.saved_rules();
+        let [view] = saved.as_slice() else {
+            panic!("one rule was saved: {saved:?}");
+        };
+        fork.drop_saved_rule(view);
+        for mgr in [&mgr, &fork] {
+            assert_eq!(outcome(mgr.check(&tool, scope, None)), PROMPTS);
+        }
+    }
+
+    /// The file gets the rule all the same, so the copy must not be stored with the
+    /// session either.
+    #[tokio::test]
+    async fn an_allow_leaves_the_session_also_if_its_call_is_cancelled() {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let bash = ToolKey::native(BASH_TOOL);
+        let answer = PermissionAnswer::AllowAlwaysProject;
+        let pending = mgr.apply_decision(&bash, &["cargo test".into()], &answer);
+        let mut changes = mgr.changes();
+
+        let _ = mgr.save(pending.unwrap()).now_or_never();
+        changes.changed().await.unwrap();
+
+        assert!(mgr.session_rules_snapshot().is_empty());
+        assert_eq!(mgr.saved_rules().len(), 1);
     }
 
     /// The answer still counts here, and the user hears that it will not last.
@@ -2437,6 +2501,7 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), NOT_UTF8);
         let check = mgr.check(&ToolKey::native(BASH_TOOL), command, None);
         assert_eq!(outcome(check), ALLOWED);
+        assert_eq!(mgr.session_rules_snapshot().len(), 1);
         drop(event_tx);
         let mut told = Vec::new();
         while let Some(Envelope { event, .. }) = events.recv().await {

@@ -417,9 +417,9 @@ pub struct HostSettings {
     /// `false` (`--no-commands`) offers only `/compact` and MCP prompts, no
     /// custom commands from disk.
     pub custom_commands: bool,
-    /// Whether a session tells its first user that nobody answered for its folder yet,
-    /// so the project files stayed out. A process that says so before it opens a
-    /// session leaves it off.
+    /// Whether a session tells its first user what of a permissions file does not
+    /// count, and that nobody answered for its folder yet, so the project files stayed
+    /// out. A process that says so before it opens a session leaves it off.
     pub tells_open_trust: bool,
 }
 
@@ -941,8 +941,11 @@ impl LocalHost {
             })
             .await?;
         setup.model_policy = Arc::clone(&model_policy);
-        let faults = setup.permissions_config.faults();
-        let mut notices: Vec<_> = faults.map(|fault| sanitize_message(&fault)).collect();
+        let mut notices = Vec::new();
+        if self.params.settings.tells_open_trust {
+            let faults = setup.permissions_config.faults.iter();
+            notices.extend(faults.map(|fault| sanitize_message(fault)));
+        }
         match (model, &stored) {
             (Some(model), _) => setup.model = model,
             (None, Some(stored)) => {

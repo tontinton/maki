@@ -3002,6 +3002,48 @@ fn a_late_repaint_stands_over_the_body_of_the_reply() {
     );
 }
 
+/// The row reads a live buf when it gets to it, and a click can have repainted it
+/// by then. A copy of the body sent after the buf would undo that.
+#[test]
+fn a_click_right_after_the_reply_stands_over_its_body() {
+    const BODY_ID: &str = "body-click-1";
+    const BODY_TOOL: &str = "body_probe";
+    let chat = MakiId::generate();
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{BODY_TOOL}",
+            description = "replies with a clickable body",
+            schema = {MINIMAL_SCHEMA},
+            handler = function(input, ctx)
+                local buf = maki.ui.buf()
+                buf:set_lines({{ "{WARM_INITIAL_LINE}" }})
+                buf:on("click", function()
+                    buf:set_lines({{ "{WARM_CLICK_LINE}" }})
+                end)
+                return {{ llm_output = "done", body = buf }}
+            end
+        }})"#,
+    );
+    host.load_source("body_probe_plugin", &src).unwrap();
+    let (ctx, mut rx) = warm_ctx(chat, BODY_ID);
+    exec_warm_tool(&reg, BODY_TOOL, &ctx).expect("tool output");
+
+    host.event_handle()
+        .request_click(chat, BODY_ID.to_owned(), 0);
+    barrier(&host);
+
+    let shown = iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|env| match env.event {
+            maki_agent::AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
+            maki_agent::AgentEvent::LiveToolBuf { body, .. } => Some(body.take().text()),
+            _ => None,
+        })
+        .last();
+    assert_eq!(shown.as_deref(), Some(WARM_CLICK_LINE));
+}
+
 /// A click that misses both the live and warm maps restores from the
 /// fallback item (replaying its recorded clicks), so an evicted or
 /// desynced warm cache costs latency, never a dropped click.

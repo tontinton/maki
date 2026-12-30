@@ -1589,6 +1589,7 @@ mod tests {
     use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, Permission, PermissionRule, PermissionsConfig, ToolKey};
+    use maki_providers::test_support::isolated_home;
     use maki_providers::{
         ContentBlock, ImageMediaType, ImageSource, Message, Role, StreamResponse,
     };
@@ -3507,6 +3508,38 @@ mod tests {
         };
         let result = silent_mutation_check(&ctx, WRITE_TOOL, path);
         assert_eq!(result.is_ok(), allowed, "got {result:?}");
+    }
+
+    /// Such a rule is no rule of the session any more, and maki has not loaded the file
+    /// again.
+    #[tokio::test]
+    async fn silent_mutation_goes_by_an_allow_that_was_just_saved() {
+        let _home = isolated_home();
+        let ctx = rules_ctx(&AgentMode::Build, Vec::new());
+        assert!(silent_mutation_check(&ctx, WRITE_TOOL, OUTSIDE_ROOT).is_err());
+        let (answer_tx, answers) = unbounded_channel();
+        let answer = TaggedAnswer::new(TEST_ID, PermissionAnswer::AllowAlwaysGlobal);
+        answer_tx.send(answer.encode()).unwrap();
+        let (event_tx, _events) = unbounded_channel();
+        ctx.permissions
+            .enforce(
+                &ToolKey::native(WRITE_TOOL),
+                &PermissionScopes::single(OUTSIDE_ROOT.to_owned()),
+                None,
+                &EventSender::new(event_tx, 0),
+                Some(&AsyncMutex::new(answers)),
+                TEST_ID,
+                &CancelToken::none(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(ctx.permissions.session_rules_snapshot().is_empty());
+        let result = silent_mutation_check(&ctx, WRITE_TOOL, OUTSIDE_ROOT);
+        assert!(result.is_ok(), "got {result:?}");
     }
 
     #[test]

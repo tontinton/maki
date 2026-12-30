@@ -553,8 +553,7 @@ fn mailbox_wake_starts_without_an_empty_user_bubble() {
 
     assert!(matches!(
         &actions[..],
-        [Action::SendMessage(input)]
-            if input.message.is_empty()
+        [Action::SendMessage(input)] if input.message.is_empty()
     ));
     assert_eq!(app.status, Status::Streaming);
     assert!(app.main_chat().segment_search_texts().is_empty());
@@ -5911,7 +5910,8 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
 #[test_case(|app| app.queue_compact(CompactTrigger::Manual(None)), true, false ; "queued_input_runs_first")]
 #[test_case(|app| app.recoverable_queue = vec![recovered_prompt()], false, false ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
-#[test_case(|app| app.exit_request = ExitRequest::Reload, false, false ; "reload_holds_the_wake")]
+#[test_case(|app| drop(app.execute_command(cmd("/reload"), 0)), false, false ; "reload_holds_the_wake")]
+#[test_case(|app| drop(app.quit_with(ExitRequest::Success)), false, false ; "quit_holds_the_wake")]
 #[test_case(exit_once_done, true, true ; "exit_on_done_lets_the_wake_go_first")]
 #[test_case(|app| { login_lapses(app, None); }, false, false ; "prompt_holds_the_wake")]
 #[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
@@ -5926,9 +5926,16 @@ fn a_pending_wake_is_work_only_while_it_may_run(
     SessionMailbox::notify(app.state.session.id, NOTICE_LINE.into(), None, true).unwrap();
     hold(&mut app);
 
+    let exit = app.exit_request.clone();
+
     assert_eq!(app.is_working(), working);
     assert_eq!(!app.start_woken_run().is_empty(), starts_run);
+    if !starts_run {
+        assert_eq!(app.exit_request, exit, "{EXIT_KEPT}");
+    }
 }
+
+const EXIT_KEPT: &str = "a result must not make maki forget that the user leaves";
 
 fn exit_once_done(app: &mut App) {
     app.exit_when_done(None);
@@ -5938,11 +5945,12 @@ fn exit_once_done(app: &mut App) {
 /// The run of a wake goes out well before it reads the results, as it may wait for an
 /// MCP server first. A `/reload` in between must not leave them unread until the user
 /// says something. If he stopped the run himself, they do wait for him.
-#[test_case(|_, _| {}, true ; "cut_before_it_read_them")]
-#[test_case(|_, mailbox| drop(mailbox.drain()), false ; "it_read_them")]
-#[test_case(|app, _| cancel_app(app), false ; "the_user_stopped_it")]
+#[test_case(|_, _| {}, 1, true ; "cut_before_it_read_them")]
+#[test_case(|_, mailbox| drop(mailbox.drain()), 0, false ; "it_read_them")]
+#[test_case(|app, _| cancel_app(app), 1, false ; "the_user_stopped_it")]
 fn a_reload_starts_the_run_of_a_wake_again(
     meanwhile: fn(&mut App, &SessionMailbox),
+    unread: usize,
     starts_run: bool,
 ) {
     let mut app = test_app();
@@ -5957,6 +5965,7 @@ fn a_reload_starts_the_run_of_a_wake_again(
     hold_mailbox(&mut next);
 
     assert_eq!(!next.start_woken_run().is_empty(), starts_run);
+    assert_eq!(mailbox.drain().len(), unread);
 }
 
 /// Receipts the stored session left unanswered come back as lost notices,

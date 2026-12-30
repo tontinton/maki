@@ -371,8 +371,11 @@ mod tests {
                 trusts,
             };
             let storage = StateDir::from_path(state.path().to_path_buf());
+            let mut params = HostParams::new(Arc::new(factory), storage);
+            // As a process does that has no user of its own to tell.
+            params.settings.tells_open_trust = true;
             Self {
-                host: LocalHost::new(HostParams::new(Arc::new(factory), storage)),
+                host: LocalHost::new(params),
                 cwd,
                 _state: state,
                 _home: home,

@@ -911,17 +911,14 @@ impl App {
     }
 
     pub(crate) fn start_woken_run(&mut self) -> Vec<Action> {
-        if !self.takes_wake() {
-            return Vec::new();
-        }
-        if !self.live_mailbox().is_some_and(SessionMailbox::claim_wake) {
+        if !self.takes_wake() || !self.live_mailbox().is_some_and(SessionMailbox::claim_wake) {
             return Vec::new();
         }
         info!(session = %self.state.session.id, "a background result starts a run");
         self.start_mailbox_run()
     }
 
-    /// The run reads the results out of the mailbox itself.
+    /// The input is empty, as the run reads the notices out of the mailbox.
     pub(super) fn start_mailbox_run(&mut self) -> Vec<Action> {
         let input = self.build_agent_input(&QueuedMessage {
             text: String::new(),

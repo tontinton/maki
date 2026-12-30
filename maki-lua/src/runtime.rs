@@ -1114,7 +1114,8 @@ impl CallAnswer {
     /// Draws what {reply} brought on the call's row. A `maki.async.run` task may
     /// repaint the body at any time and sends it from this thread too, so the
     /// body is read right as it is sent. Read or sent anywhere else, an old one
-    /// could land last and stay.
+    /// could land last and stay. The buf goes after its copy: the UI reads it when
+    /// it gets there, and a copy behind it would undo what it read.
     fn show(&self, reply: &mut ToolCallReply) {
         let Some(LiveCtx {
             event_tx,
@@ -1123,17 +1124,19 @@ impl CallAnswer {
         else {
             return;
         };
-        let body = reply.live_buf.take().map(|buf| {
-            let snapshot = buf.take();
+        let live_buf = reply.live_buf.take();
+        RestoreReply {
+            body: live_buf.as_ref().map(|buf| buf.take()),
+            header: reply.header.take(),
+        }
+        .emit(tool_use_id, None, event_tx);
+        if let Some(body) = live_buf {
             let live = AgentEvent::LiveToolBuf {
                 id: tool_use_id.clone(),
-                body: buf,
+                body,
             };
             send_render_event(event_tx, tool_use_id, "live_buf", live);
-            snapshot
-        });
-        let header = reply.header.take();
-        RestoreReply { body, header }.emit(tool_use_id, None, event_tx);
+        }
     }
 
     /// The final reply goes to the dispatcher, or once the call moved, to

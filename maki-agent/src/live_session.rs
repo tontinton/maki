@@ -36,9 +36,9 @@ const UNATTENDED_RUN_ID: u64 = 0;
 static LIVE_SESSIONS: LazyLock<Mutex<HashMap<MakiId, Weak<LiveSession>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Subagent mailboxes by the session that opened the task and the task's id,
-/// which is unique within that session alone. A plugin that only sees the id in
-/// an event reaches one through it.
+/// Subagent mailboxes by the session that opened the task and the task id, so a
+/// plugin that only sees the id in an event can reach one. Another session can
+/// have a task of the same id.
 static LIVE_TASKS: LazyLock<Mutex<HashMap<(MakiId, String), SessionMailbox>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -161,6 +161,7 @@ impl Mailbox {
     /// for it, and nothing would tell it the result was lost. Each one comes
     /// from a moved call, so there are never many.
     fn push(&mut self, notice: Message, mut wake: bool) {
+        let mut claimed = false;
         if self.pending.len() >= MAILBOX_CAPACITY
             && let Some(oldest) = self
                 .pending
@@ -169,11 +170,12 @@ impl Mailbox {
             && let Some(evicted) = self.pending.remove(oldest)
         {
             wake |= evicted.wake;
+            claimed = evicted.claimed;
         }
         self.pending.push_back(Queued {
             notice,
             wake,
-            claimed: false,
+            claimed,
         });
     }
 
@@ -1178,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn waking_notification_claims_all_pending_messages() {
+    fn a_claimed_wake_leaves_every_message_to_its_run() {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         SessionMailbox::notify(id, "quiet".into(), None, false).unwrap();
@@ -1191,7 +1193,6 @@ mod tests {
             messages.iter().map(text).collect::<Vec<_>>(),
             ["quiet", "wake"]
         );
-        assert!(mailbox.drain().is_empty());
     }
 
     #[test]
@@ -1331,25 +1332,47 @@ mod tests {
 
         assert!(mailbox.claim_wake());
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
+
         assert_eq!(text(&mailbox.drain()[0]), NOTICE_BODY);
         assert!(mailbox.unsettled().is_empty());
     }
 
-    #[test_case(false, true  ; "never_landed")]
-    #[test_case(true,  false ; "landed")]
-    fn a_wake_given_back_starts_a_run_for_what_never_landed(landed: bool, wakes: bool) {
+    #[test_case(|_| {}, true ; "never_landed")]
+    #[test_case(|mailbox| drop(mailbox.drain()), false ; "landed")]
+    #[test_case(|mailbox| mailbox.forget(TASK_ID), false ; "forgotten")]
+    fn a_wake_given_back_starts_a_run_for_what_never_landed(
+        meanwhile: fn(&SessionMailbox),
+        wakes: bool,
+    ) {
         let mailbox = SessionMailbox::register(MakiId::generate());
         mailbox.track(TASK_ID);
         mailbox.settle(TASK_ID, result(true));
         assert!(mailbox.claim_wake());
-        if landed {
-            mailbox.drain();
-        }
+        meanwhile(&mailbox);
         SessionMailbox::notify(mailbox.session_id(), QUIET_NOTICE.into(), None, false).unwrap();
 
         mailbox.give_back_wake();
 
         assert_eq!(mailbox.claim_wake(), wakes);
+    }
+
+    /// The model has yet to read what is left, whichever notice asked for the run.
+    #[test_case(false ; "waiting")]
+    #[test_case(true ; "claimed")]
+    fn a_full_mailbox_keeps_the_wake_of_the_notice_it_drops(claimed: bool) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::notify(id, NOTICE_BODY.into(), None, true).unwrap();
+        if claimed {
+            assert!(mailbox.claim_wake());
+        }
+        for _ in 0..MAILBOX_CAPACITY {
+            SessionMailbox::notify(id, QUIET_NOTICE.into(), None, false).unwrap();
+        }
+
+        mailbox.give_back_wake();
+
+        assert!(mailbox.claim_wake());
     }
 
     /// Between a run taking an answer and its history having it, a crash would
@@ -1522,6 +1545,7 @@ mod tests {
 
         assert!(mailbox.report_part(TASK_ID, result(true).unwrap()));
 
+        assert!(mailbox.claim_wake());
         let part = mailbox.drain().remove(0);
         assert_eq!(
             part.answers,

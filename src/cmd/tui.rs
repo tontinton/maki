@@ -208,11 +208,12 @@ async fn run_ui(
                 startup_notice: notice.take(),
                 // The scripts are read per run: plugins have just (re)loaded,
                 // and a script one of them now replaces is no longer worth a
-                // word. An alert, not a status-bar flash: both say where the
-                // user's files are, and a 1.5s flash is too short to read.
+                // word. An alert, not a status-bar flash: all of them say where
+                // the user's files are, and a 1.5s flash is too short to read.
                 startup_alert: [legacy_notice.take(), provider_scripts::startup_warning()]
                     .into_iter()
                     .flatten()
+                    .chain(stack.config.permissions.faults.iter().cloned())
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),
                 pick_session: std::mem::take(&mut pick_session),
                 storage: launch.storage.clone(),
@@ -273,7 +274,10 @@ async fn run_ui(
                 // only there.
                 handed_over = mailboxes;
                 let started = Instant::now();
-                let last_good = (stack.config.clone(), stack.model.clone());
+                let mut last_good = stack.config.clone();
+                // With what answers and removals changed since it was loaded.
+                last_good.permissions = host.permissions().saved_config();
+                let last_good = (last_good, stack.model.clone());
                 let was_trusted = trust.project_config.is_trusted();
                 // Re-read the store: a `/trust` grant, or a `maki trust add`
                 // run in another terminal, only takes effect from here.

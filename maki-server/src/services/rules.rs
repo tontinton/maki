@@ -95,7 +95,7 @@ impl SavedRules {
         let forget = || self.forget(session, &view);
         let scope = rule.scope.as_deref();
         remove_permission_rule(&rule.tool, scope, rule.effect, &target, forget)
-            .map_err(|message| ApiError::Internal { message })?;
+            .map_err(|e| invalid(&e))?;
         self.tell();
         Ok(())
     }
@@ -132,10 +132,16 @@ pub(crate) fn told(session: &PermissionManager, error: Option<String>) -> Permis
 }
 
 /// Why a file cannot be read, and its rules count as they did, or what in it does not
-/// count.
+/// count. The picker has one line for it, so that is the first and how many there are.
 pub(crate) fn unreadable(session: &PermissionManager) -> Option<String> {
-    let mut files = FILES.iter();
-    files.find_map(|file| session.saved_rules_fault(*file))
+    let files = FILES.into_iter();
+    let faults = files.flat_map(|file| session.saved_rules_faults(file));
+    let faults: Vec<_> = faults.collect();
+    Some(match faults.as_slice() {
+        [] => return None,
+        [only] => only.clone(),
+        [first, ..] => format!("(1 of {}) {first}", faults.len()),
+    })
 }
 
 /// For a session that read its files as a rule was on its way out of them.
@@ -559,6 +565,28 @@ default = "deny"
         fs::remove_file(&file).unwrap();
         drop(disk);
         assert_eq!(hanging.join().unwrap(), Ok(()));
+    }
+
+    /// Without the mistake the allows beside it would count, and nobody said yes to that.
+    #[test]
+    fn a_section_with_a_mistake_is_told_and_not_changed() {
+        const MISTAKES: &str = "[bash]\nallow = [\"git *\"]\ndeny = \"rm *\"\ndenny = [\"mv *\"]\n";
+        let _home = isolated_home();
+        let cwd = TempDir::new().unwrap();
+        write_global(&saved());
+        let rules = SavedRules::default();
+        let session = opened(&rules, trusted(cwd.path()));
+        write_global(MISTAKES);
+
+        let told = unreadable(&session).unwrap();
+        assert!(told.contains(FILE) && told.contains("1 of 2"), "{told}");
+        let refused = rules.remove(&session, &listed(&allow(), RuleLayer::Global));
+
+        assert!(matches!(refused, Err(ApiError::Rejected { .. })));
+        assert!(is_allowed(&session));
+        let file = fs::read_to_string(paths::config_dir().unwrap().join(FILE)).unwrap();
+        assert_eq!(file, MISTAKES);
+        assert!(!is_allowed(&opened(&rules, trusted(cwd.path()))));
     }
 
     /// Its project broke the file since, which must not take its denies away.

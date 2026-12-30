@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::iter;
@@ -33,9 +33,17 @@ const MAX_DENY_AFTER: Duration = Duration::from_secs(MAX_DENY_AFTER_HOURS * SECS
 const PERMISSION_FILES_BUSY: &str = "another change to the permissions files has not ended yet";
 pub const UNTRUSTED_PROJECT_WRITE: &str =
     "folder is not trusted, so nothing was saved to .maki/permissions.toml";
-pub const RULES_SKIPPED: &str =
-    "permissions file skipped, so none of its rules apply, deny rules included";
-pub const RULES_PARTLY_SKIPPED: &str = "part of a permissions file does not count";
+const FILE_SKIPPED: &str = "permissions file not loaded, correct it for its rules to count";
+const MISTAKE_IN: &str = "mistake in";
+/// Ends the fault of a section that is [`PermissionsFileConfig::in_doubt`].
+const ONLY_DENIES: &str = ". Until you correct it, only what this section denies counts";
+const SECTION_IN_DOUBT: &str = "has a mistake that you have to correct in the file first";
+const MAX_FAULT_CHARS: usize = 400;
+const NOT_A_SECTION: &str = "not a [section]";
+const NOT_A_DEFAULT: &str = "not one of allow, deny and prompt";
+const NOT_PATTERNS: &str = "needs a list like [\"git *\", \"ls *\"], or true for every call";
+const NOT_MCP_TOOLS: &str = "needs a list like [\"search\"], or [\"*\"] for every tool";
+const UNKNOWN_KEY: &str = "unknown key";
 
 /// Held across each read-modify-write of [`change_permission_files`], so always-answers
 /// from any session or tab of this process land one after another instead of
@@ -1138,94 +1146,23 @@ struct PermissionsFileConfig {
     tools: HashMap<String, ToolPermissions>,
     mcp_rules: Vec<PermissionRule>,
     mcp_defaults: HashMap<ToolKey, DefaultEffect>,
-    /// Why the file was skipped, or what in it does not count. For the user, who may
-    /// think that he forbade something there.
-    fault: Option<String>,
+    /// Sections with a wrong value. It may have been to forbid what the rest of the
+    /// section allows, so no allow in there counts.
+    in_doubt: HashSet<ToolKey>,
+    /// The mistakes in the file. The user may think that they forbid something.
+    faults: Vec<String>,
+    /// The file cannot be read. Its only fault says why.
+    is_skipped: bool,
 }
 
 impl PermissionsFileConfig {
-    /// What `table` says, and a line for each part of it that does not count. The rest
-    /// does, or a typo would take the other denies along.
-    fn parse(table: &toml::Table) -> (Self, Vec<String>) {
-        let (mut file, mut faults) = (Self::default(), Vec::new());
-        for (key, value) in table {
-            match (key.as_str(), value) {
-                (DEFAULT_KEY, _) => {
-                    file.default = DefaultEffect::read(value);
-                    if file.default.is_none() {
-                        faults.push(format!("{DEFAULT_KEY} is none of allow, deny and prompt"));
-                    }
-                }
-                (MCP_TABLE, toml::Value::Table(servers)) => {
-                    for (server, value) in servers {
-                        file.add_server(server, value, &mut faults);
-                    }
-                }
-                (_, toml::Value::Table(section)) => file.add_tool(key, section, &mut faults),
-                _ => faults.push(format!("{} is no section", key.escape_debug())),
-            }
-        }
-        (file, faults)
-    }
-
-    fn add_tool(&mut self, tool: &str, section: &toml::Table, faults: &mut Vec<String>) {
-        let name = tool.escape_debug().to_string();
-        if tool != WILDCARD_TABLE && !is_valid_wire_name(tool) {
-            faults.push(format!(
-                "[{name}] is no tool name (one of an MCP server goes in [mcp.<server>])"
-            ));
-            return;
-        }
-        if let Some(meant) = misspelled_tool(tool) {
-            faults.push(format!(
-                "[{name}] is no tool of maki (did you mean [{meant}]?)"
-            ));
-        }
-        let mut perms = ToolPermissions::parse(section, &name, faults);
-        if tool == WILDCARD_TABLE && perms.default.take().is_some() {
-            faults.push(format!(
-                "[{name}] {DEFAULT_KEY} (the one for every tool goes above all sections)"
-            ));
-        }
-        self.tools.insert(tool.to_owned(), perms);
-    }
-
-    fn add_server(&mut self, server: &str, value: &toml::Value, faults: &mut Vec<String>) {
-        let name = format!("{MCP_TABLE}.{}", server.escape_debug());
-        let Some(section) = value.as_table() else {
-            faults.push(format!("{name} is no section"));
-            return;
-        };
-        if !is_valid_server_name(server) {
-            faults.push(format!(
-                "[{name}] is no server name (letters, digits and hyphens)"
-            ));
-            return;
-        }
-        let perms = ToolPermissions::parse(section, &name, faults);
-        if let Some(default) = perms.default {
-            let server = ToolKey::McpServer {
-                server: server.into(),
-            };
-            self.mcp_defaults.insert(server, default);
-        }
-        for (effect, scopes) in [(Effect::Deny, perms.deny), (Effect::Allow, perms.allow)] {
-            let tools = match scopes {
-                None | Some(ScopeSet::All(false)) => continue,
-                Some(ScopeSet::All(true)) => vec![WILDCARD_TABLE.to_owned()],
-                Some(ScopeSet::Scopes(tools)) => tools,
-            };
-            for tool in tools {
-                match ToolKey::parse(&format!("{server}.{tool}")) {
-                    Ok(tool) => self.mcp_rules.push(PermissionRule {
-                        tool,
-                        scope: None,
-                        effect,
-                    }),
-                    Err(e) => faults.push(format!("[{name}] {}: {e}", effect_key(effect))),
-                }
-            }
-        }
+    /// Its rules proper. The default of a server is none of them, though a viewer
+    /// lists it as one.
+    fn rules(&self) -> Vec<PermissionRule> {
+        let mut rules = self.mcp_rules.clone();
+        push_rules(&mut rules, &self.tools, Effect::Deny);
+        push_rules(&mut rules, &self.tools, Effect::Allow);
+        rules
     }
 
     /// An untrusted project may only restrict the agent, never widen it: keep
@@ -1290,14 +1227,85 @@ impl PermissionsFileConfig {
     }
 }
 
-/// The tool of maki whose name `section` only writes another way, like `Bash` or
-/// `TodoWrite`. A plugin may have one of that name, so the section still counts.
-fn misspelled_tool(section: &str) -> Option<&'static str> {
-    let bare = |name: &str| name.replace(['_', '-'], "").to_lowercase();
-    let mut tools = DEFAULT_BUILTINS.iter().chain(EDIT_SUB_TOOLS);
-    tools
-        .find(|tool| **tool != section && bare(tool) == bare(section))
-        .copied()
+impl<'de> Deserialize<'de> for PermissionsFileConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut table = toml::Table::deserialize(deserializer)?;
+        drop_leftovers(&mut table);
+        let mut file = Self::default();
+        let faults = &mut file.faults;
+
+        for (k, v) in &table {
+            let name = k.escape_debug();
+            if k == "default" {
+                file.default = v.clone().try_into().ok();
+                if file.default.is_none() {
+                    faults.push(format!("{name} ({NOT_A_DEFAULT})"));
+                }
+                continue;
+            }
+            let Some(section) = v.as_table() else {
+                faults.push(format!("{name} ({NOT_A_SECTION})"));
+                continue;
+            };
+            if k == "mcp" {
+                // TOML [mcp.server] creates nested table: mcp → {server → {...}}
+                for (server, value) in section {
+                    if let Some(server_table) = value.as_table() {
+                        let is_in_doubt = parse_mcp_server_table(
+                            server,
+                            server_table,
+                            &mut file.mcp_rules,
+                            &mut file.mcp_defaults,
+                            faults,
+                        );
+                        if is_in_doubt {
+                            let server = server.as_str().into();
+                            file.in_doubt.insert(ToolKey::McpServer { server });
+                        }
+                    } else {
+                        faults.push(format!("[mcp] {} ({NOT_A_SECTION})", server.escape_debug()));
+                    }
+                }
+                continue;
+            }
+            if k != WILDCARD_TABLE && !is_valid_wire_name(k) {
+                faults.push(format!(
+                    "[{name}] (not a tool name, an MCP server goes in [mcp.<server>])"
+                ));
+                continue;
+            }
+            let (mut perms, is_in_doubt) = ToolPermissions::parse(k, section, faults);
+            if is_in_doubt {
+                file.in_doubt.insert(ToolKey::native(k));
+            }
+            if k == WILDCARD_TABLE
+                && let Some(default) = perms.default.take()
+                && default != DefaultEffect::Allow
+            {
+                faults.push(format!(
+                    "[{name}] default (the one for every tool goes above all sections)"
+                ));
+            }
+            file.tools.insert(k.clone(), perms);
+        }
+        Ok(file)
+    }
+}
+
+/// Takes out `deny = false`, empty lists and what is empty without them. They never
+/// made a rule, so nobody can think that they forbid something.
+fn drop_leftovers(table: &mut toml::Table) {
+    table.retain(|key, value| match (key, value) {
+        ("allow" | "deny", toml::Value::Boolean(is_on)) => *is_on,
+        ("allow" | "deny", toml::Value::Array(items)) => !items.is_empty(),
+        // A section here is a wrong value, so it has to stay one.
+        ("allow" | "deny" | "default", _) => true,
+        (_, toml::Value::Table(section)) => {
+            drop_leftovers(section);
+            !section.is_empty()
+        }
+        _ => true,
+    });
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1308,36 +1316,33 @@ struct ToolPermissions {
 }
 
 impl ToolPermissions {
-    /// With a value in it that nobody can read, only what the section denies counts.
-    /// That value may have been to forbid what the rest allows.
-    fn parse(section: &toml::Table, name: &str, faults: &mut Vec<String>) -> Self {
+    /// Also says whether the section is [`PermissionsFileConfig::in_doubt`].
+    fn parse(tool: &str, section: &toml::Table, faults: &mut Vec<String>) -> (Self, bool) {
         let mut perms = Self::default();
-        let mut is_broken = false;
+        let mut is_in_doubt = false;
         for (key, value) in section {
-            let is_read = match key.as_str() {
-                "allow" => ScopeSet::read(value, &mut perms.allow),
-                "deny" => ScopeSet::read(value, &mut perms.deny),
-                DEFAULT_KEY => {
-                    perms.default = DefaultEffect::read(value);
-                    perms.default.is_some()
+            let (is_read, problem) = match key.as_str() {
+                "allow" => (ScopeSet::read(value, &mut perms.allow), NOT_PATTERNS),
+                "deny" => (ScopeSet::read(value, &mut perms.deny), NOT_PATTERNS),
+                "default" => {
+                    perms.default = value.clone().try_into().ok();
+                    (perms.default.is_some(), NOT_A_DEFAULT)
                 }
                 _ => {
-                    faults.push(format!("[{name}] has no key {}", key.escape_debug()));
+                    faults.push(format!("[{tool}] {} ({UNKNOWN_KEY})", key.escape_debug()));
                     continue;
                 }
             };
             if !is_read {
-                is_broken = true;
-                faults.push(format!(
-                    "[{name}] {key} has a wrong value (so only the denies of this section count)"
-                ));
+                is_in_doubt = true;
+                faults.push(format!("[{tool}] {key} ({problem}){ONLY_DENIES}"));
             }
         }
-        if is_broken {
+        if is_in_doubt {
             perms.allow = None;
-            perms.default = perms.default.filter(|it| *it == DefaultEffect::Deny);
+            perms.default = perms.default.filter(|it| *it != DefaultEffect::Allow);
         }
-        perms
+        (perms, is_in_doubt)
     }
 
     fn scopes_mut(&mut self, effect: Effect) -> &mut Option<ScopeSet> {
@@ -1355,14 +1360,12 @@ enum ScopeSet {
 }
 
 impl ScopeSet {
-    /// Puts what can be read of `value` in `scopes`. `false` if that is not all of it.
+    /// Puts what can be read of `value` in `scopes`. `false` if there is a mistake in
+    /// it. A string is read as one pattern, but `"rm *, sudo *"` was to be two.
     fn read(value: &toml::Value, scopes: &mut Option<Self>) -> bool {
         let (read, is_whole) = match value {
             toml::Value::Boolean(all) => (Self::All(*all), true),
-            // A quoted `true` would be the pattern for just that one command.
-            toml::Value::String(one) if one.parse::<bool>().is_err() => {
-                (Self::Scopes(vec![one.clone()]), true)
-            }
+            toml::Value::String(one) => (Self::Scopes(vec![one.clone()]), false),
             toml::Value::Array(items) => {
                 let patterns = items.iter().filter_map(toml::Value::as_str);
                 let patterns: Vec<_> = patterns.map(str::to_owned).collect();
@@ -1393,8 +1396,12 @@ pub enum DefaultEffect {
 }
 
 impl DefaultEffect {
-    fn read(value: &toml::Value) -> Option<Self> {
-        value.clone().try_into().ok()
+    fn stricter(self, other: Self) -> Self {
+        if self == Self::Deny || other == Self::Allow {
+            self
+        } else {
+            other
+        }
     }
 }
 
@@ -1565,7 +1572,7 @@ pub enum RuleOrigin {
     Project,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigRuleView {
     pub rule: PermissionRule,
     pub origin: RuleOrigin,
@@ -1577,11 +1584,35 @@ pub struct PermissionsConfig {
     pub tool_defaults: HashMap<ToolKey, DefaultEffect>,
     pub rules: Vec<PermissionRule>,
     pub yolo: bool,
+    /// What in the permissions files does not count, ready to show. The user has
+    /// to hear of it, since a deny in there holds nothing up.
+    pub faults: Vec<String>,
+    /// Denies may be missing here, since a file or a part of it could not be read.
+    pub is_incomplete: bool,
     /// What the rest was built from. Empty unless it came from the files.
     pub layers: PermissionLayers,
 }
 
 impl PermissionsConfig {
+    /// For a `/reload`, where `old` is what counted until now. A file that cannot be
+    /// read does not say that its denies are gone, so they stay. No allow does, as
+    /// the user may have removed it.
+    pub fn keeping_denies_of(self, old: Self) -> Self {
+        if !self.is_incomplete {
+            return self;
+        }
+        let mut defaults = old.layers.defaults();
+        defaults
+            .entry(None)
+            .or_insert((DefaultEffect::Prompt, RuleOrigin::Global));
+        let mut layers = self.layers.clone();
+        layers.before = Before {
+            denies: old.layers.denies(),
+            defaults,
+        };
+        self.rebuilt(layers)
+    }
+
     /// These permissions with what `file` says by now, or why it cannot be read.
     /// The file of a project that nobody vouched for is not read a second time:
     /// the denies hold that the session opened with.
@@ -1609,7 +1640,7 @@ impl PermissionsConfig {
             ),
         };
         if let Some(path) = path {
-            *layer = read_permissions_strict(&path)?;
+            *layer = read_permissions_strict(&path).map_err(|e| printable(&e))?;
         }
         Ok(self.rebuilt(layers))
     }
@@ -1635,7 +1666,7 @@ impl PermissionsConfig {
     /// either.
     pub fn without_saved(&self, gone: &ConfigRuleView) -> Self {
         let mut layers = self.layers.clone();
-        layers.of(gone.origin).remove(&gone.rule);
+        layers.remove(gone);
         self.rebuilt(layers)
     }
 
@@ -1648,24 +1679,16 @@ impl PermissionsConfig {
 
     /// What a tool falls back to that no rule matches, and the file that says so. `None`
     /// is for every tool without one of its own.
-    pub fn defaults(&self) -> HashMap<Option<ToolKey>, (DefaultEffect, RuleOrigin)> {
+    pub fn defaults(&self) -> Defaults {
         self.layers.defaults()
     }
 
     /// Why `file` was skipped, or what in it does not count.
-    pub fn fault(&self, file: RuleOrigin) -> Option<String> {
-        let layer = match file {
-            RuleOrigin::Global => &self.layers.global,
-            RuleOrigin::Project => &self.layers.project,
-        };
-        layer.fault.clone()
-    }
-
-    /// The [`Self::fault`] of each file. Its user has to hear of it, since a deny in
-    /// there holds nothing up.
-    pub fn faults(&self) -> impl Iterator<Item = String> {
-        let files = [RuleOrigin::Global, RuleOrigin::Project];
-        files.into_iter().filter_map(move |file| self.fault(file))
+    pub fn faults_of(&self, file: RuleOrigin) -> &[String] {
+        match file {
+            RuleOrigin::Global => &self.layers.global.faults,
+            RuleOrigin::Project => &self.layers.project.faults,
+        }
     }
 }
 
@@ -2738,6 +2761,29 @@ pub fn is_valid_server_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn push_mcp_tool_rule(
+    rules: &mut Vec<PermissionRule>,
+    server_name: &str,
+    tool_name: &str,
+    effect: Effect,
+    faults: &mut Vec<String>,
+) {
+    let qualified = format!("{server_name}.{tool_name}");
+    match ToolKey::parse(&qualified) {
+        Ok(key) => {
+            rules.push(PermissionRule {
+                tool: key,
+                scope: None,
+                effect,
+            });
+        }
+        Err(e) => faults.push(format!(
+            "[mcp.{server_name}] {} (one name skipped, {e})",
+            effect_key(effect)
+        )),
+    }
+}
+
 /// The table under `key`, made if missing. A new one in an inline table is inline
 /// too, since any other kind would be lost when the file is written.
 fn child_table<'a>(
@@ -2759,7 +2805,7 @@ fn child_table<'a>(
 
 fn push_unique(table: &mut toml_edit::Item, key: &str, value: &str) -> Result<(), String> {
     let scopes = table[key].or_insert(toml_edit::value(toml_edit::Array::new()));
-    // A string counts as a list of one, and now there are two.
+    // One tool of a server needs no list, and now there are two.
     if let Some(value) = scopes.as_value_mut()
         && let Some(one) = value.as_str()
     {
@@ -2779,6 +2825,119 @@ fn push_unique(table: &mut toml_edit::Item, key: &str, value: &str) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Says whether the section is [`PermissionsFileConfig::in_doubt`]. One string for
+/// the name of one tool is no mistake here, and an invalid name is only skipped.
+fn parse_mcp_server_table(
+    server_name: &str,
+    table: &toml::Table,
+    rules: &mut Vec<PermissionRule>,
+    mcp_defaults: &mut HashMap<ToolKey, DefaultEffect>,
+    faults: &mut Vec<String>,
+) -> bool {
+    if !is_valid_server_name(server_name) {
+        faults.push(format!(
+            "[mcp.{}] (a server name has only letters, digits and hyphens)",
+            server_name.escape_debug()
+        ));
+        return false;
+    }
+
+    let first_rule = rules.len();
+    let mut wrong = Vec::new();
+    for (key, value) in table {
+        match key.as_str() {
+            "allow" | "deny" => {
+                let effect = if key == "allow" {
+                    Effect::Allow
+                } else {
+                    Effect::Deny
+                };
+                match value {
+                    toml::Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(tool_name) = item.as_str() {
+                                if tool_name == "*" {
+                                    // `allow = ["*"]` / `deny = ["*"]` means server-wide.
+                                    // Create an McpServer rule so deny-wins logic applies:
+                                    // McpServer deny blocks all tools on the server.
+                                    // No allow can override a deny — any deny wins.
+                                    rules.push(PermissionRule {
+                                        tool: ToolKey::McpServer {
+                                            server: server_name.into(),
+                                        },
+                                        scope: None,
+                                        effect,
+                                    });
+                                    continue;
+                                }
+                                push_mcp_tool_rule(rules, server_name, tool_name, effect, faults);
+                            } else {
+                                wrong.push((key, NOT_MCP_TOOLS));
+                            }
+                        }
+                    }
+                    toml::Value::String(s) => {
+                        let tool_name = s.as_str();
+                        if tool_name == "*" {
+                            // Treat `allow = "*"` the same as `allow = ["*"]` —
+                            // create a hard McpServer rule, not a default.
+                            rules.push(PermissionRule {
+                                tool: ToolKey::McpServer {
+                                    server: server_name.into(),
+                                },
+                                scope: None,
+                                effect,
+                            });
+                        } else {
+                            tracing::info!(
+                                server = server_name,
+                                tool = tool_name,
+                                "{key} = \"{tool_name}\" coerced to {key} = [\"{tool_name}\"]: \
+                                 consider using array syntax"
+                            );
+                            push_mcp_tool_rule(rules, server_name, tool_name, effect, faults);
+                        }
+                    }
+                    _ => wrong.push((key, NOT_MCP_TOOLS)),
+                }
+            }
+            "default" => {
+                if let Ok(d) = value.clone().try_into::<DefaultEffect>() {
+                    mcp_defaults.insert(
+                        ToolKey::McpServer {
+                            server: server_name.into(),
+                        },
+                        d,
+                    );
+                } else {
+                    wrong.push((key, NOT_A_DEFAULT));
+                }
+            }
+            other => {
+                faults.push(format!(
+                    "[mcp.{server_name}] {} ({UNKNOWN_KEY})",
+                    other.escape_debug()
+                ));
+            }
+        }
+    }
+    let is_in_doubt = !wrong.is_empty();
+    for (key, problem) in wrong {
+        faults.push(format!(
+            "[mcp.{server_name}] {key} ({problem}){ONLY_DENIES}"
+        ));
+    }
+    if is_in_doubt {
+        let read = rules.split_off(first_rule);
+        rules.extend(read.into_iter().filter(|rule| rule.effect == Effect::Deny));
+        let server = ToolKey::McpServer {
+            server: server_name.into(),
+        };
+        mcp_defaults.retain(|key, default| *key != server || *default != DefaultEffect::Allow);
+    }
+    is_in_doubt
 }
 
 fn push_mcp_rules(rules: &mut Vec<PermissionRule>, mcp_rules: &[PermissionRule]) {
@@ -2804,7 +2963,11 @@ fn build_permissions(layers: PermissionLayers) -> PermissionsConfig {
         }
     }
 
-    let PermissionLayers { global, project } = &layers;
+    let PermissionLayers {
+        global,
+        project,
+        before,
+    } = &layers;
     let mut rules = Vec::new();
     push_mcp_rules(&mut rules, &global.mcp_rules);
     for tools in [&global.tools, &project.tools] {
@@ -2812,11 +2975,22 @@ fn build_permissions(layers: PermissionLayers) -> PermissionsConfig {
         push_rules(&mut rules, tools, Effect::Allow);
     }
     push_mcp_rules(&mut rules, &project.mcp_rules);
+    for ConfigRuleView { rule, .. } in &before.denies {
+        if !rules.contains(rule) {
+            rules.push(rule.clone());
+        }
+    }
+    // One that is skipped comes first, since a dialog may have no room for the last.
+    let mut files = [global, project];
+    files.sort_by_key(|file| !file.is_skipped);
+    let faults = files.iter().flat_map(|file| file.faults.clone()).collect();
     PermissionsConfig {
         default,
         tool_defaults,
         rules,
         yolo: false,
+        faults,
+        is_incomplete: global.is_skipped || project.is_skipped,
         layers,
     }
 }
@@ -2855,12 +3029,25 @@ pub fn load_permissions(project_config: &ProjectConfig) -> PermissionsConfig {
     load_permissions_inner(paths::config_dir().ok().as_deref(), project_config)
 }
 
+/// What a tool falls back to, and the file that says so. `None` is for every tool
+/// without one of its own.
+pub type Defaults = HashMap<Option<ToolKey>, (DefaultEffect, RuleOrigin)>;
+
 /// Both permissions files as they will be enforced. The only reader of them,
 /// so anything that lists rules cannot drift from what the manager applies.
 #[derive(Debug, Clone, Default)]
 pub struct PermissionLayers {
     global: PermissionsFileConfig,
     project: PermissionsFileConfig,
+    before: Before,
+}
+
+/// What held until a `/reload` that could not read each file, see
+/// [`PermissionsConfig::keeping_denies_of`]. It only makes things stricter.
+#[derive(Debug, Clone, Default)]
+struct Before {
+    denies: Vec<ConfigRuleView>,
+    defaults: Defaults,
 }
 
 impl PermissionLayers {
@@ -2871,42 +3058,136 @@ impl PermissionLayers {
         }
     }
 
+    fn files(&self) -> [(&PermissionsFileConfig, RuleOrigin); 2] {
+        [
+            (&self.global, RuleOrigin::Global),
+            (&self.project, RuleOrigin::Project),
+        ]
+    }
+
+    fn remove(&mut self, gone: &ConfigRuleView) {
+        let ConfigRuleView { rule, origin } = gone;
+        self.of(*origin).remove(rule);
+        self.before.denies.retain(|deny| deny != gone);
+        // The default of a server is listed as a rule of it.
+        let default = (DefaultEffect::from(rule.effect), *origin);
+        self.before
+            .defaults
+            .retain(|tool, was| tool.as_ref() != Some(&rule.tool) || *was != default);
+    }
+
     fn views(&self) -> Vec<ConfigRuleView> {
         let mut views = Vec::new();
-        push_file_views(&mut views, RuleOrigin::Global, &self.global);
-        push_file_views(&mut views, RuleOrigin::Project, &self.project);
+        for (file, origin) in self.files() {
+            push_file_views(&mut views, origin, file);
+        }
+        push_new(&mut views, self.before.denies.iter().cloned());
+        let defaults = self.before.defaults.iter();
+        let servers = defaults.filter_map(|(tool, (effect, origin))| match (tool, effect) {
+            (Some(tool @ ToolKey::McpServer { .. }), DefaultEffect::Deny) => Some(ConfigRuleView {
+                rule: PermissionRule {
+                    tool: tool.clone(),
+                    scope: None,
+                    effect: Effect::Deny,
+                },
+                origin: *origin,
+            }),
+            _ => None,
+        });
+        push_new(&mut views, servers);
         views
     }
 
+    /// The deny rules that count, without the defaults of servers.
+    fn denies(&self) -> Vec<ConfigRuleView> {
+        let mut denies = self.before.denies.clone();
+        for (file, origin) in self.files() {
+            let rules = file.rules().into_iter();
+            let rules = rules.filter(|rule| rule.effect == Effect::Deny);
+            push_new(
+                &mut denies,
+                rules.map(|rule| ConfigRuleView { rule, origin }),
+            );
+        }
+        denies
+    }
+
     /// See [`PermissionsConfig::defaults`]. The project wins, but it may not widen one,
-    /// so an `allow` of it does not count.
-    fn defaults(&self) -> HashMap<Option<ToolKey>, (DefaultEffect, RuleOrigin)> {
-        let mut defaults = HashMap::new();
-        for (file, origin) in [
-            (&self.global, RuleOrigin::Global),
-            (&self.project, RuleOrigin::Project),
-        ] {
-            let every = file.default.map(|default| (None, default));
-            let tools = file.tools.iter().filter_map(|(tool, perms)| {
-                let default = perms.default?;
-                Some((Some(ToolKey::native(tool)), default))
-            });
+    /// so an `allow` of it does not count. One of a section in doubt may not widen what
+    /// would count without it either.
+    fn defaults(&self) -> Defaults {
+        let counts = |(effect, origin): (DefaultEffect, RuleOrigin)| {
+            origin == RuleOrigin::Global || effect != DefaultEffect::Allow
+        };
+        let every = self.files().into_iter().rev().find_map(|(file, origin)| {
+            let default = (file.default?, origin);
+            counts(default).then_some(default)
+        });
+        let mut defaults: Defaults = every.map(|default| (None, default)).into_iter().collect();
+        for (file, origin) in self.files() {
+            let tools = file.tools.iter();
+            let tools =
+                tools.filter_map(|(tool, perms)| Some((ToolKey::native(tool), perms.default?)));
             let servers = file.mcp_defaults.iter();
-            let servers = servers.map(|(server, default)| (Some(server.clone()), *default));
-            for (tool, default) in every.into_iter().chain(tools).chain(servers) {
-                if origin == RuleOrigin::Global || default != DefaultEffect::Allow {
-                    defaults.insert(tool, (default, origin));
+            let servers = servers.map(|(server, effect)| (server.clone(), *effect));
+            for (tool, effect) in tools.chain(servers) {
+                let mut default = (effect, origin);
+                if !counts(default) {
+                    continue;
                 }
+                let is_in_doubt = file.in_doubt.contains(&tool);
+                let tool = Some(tool);
+                if is_in_doubt && let Some(other) = defaults.get(&tool).copied().or(every) {
+                    default = stricter(other, default);
+                }
+                defaults.insert(tool, default);
             }
+        }
+        for (tool, was) in &self.before.defaults {
+            let now = defaults.get(tool).copied().or(every);
+            let now = now.unwrap_or((DefaultEffect::Prompt, was.1));
+            defaults.insert(tool.clone(), stricter(now, *was));
         }
         defaults
     }
 }
 
+/// Keeps the file with the default that counts.
+fn stricter(
+    one: (DefaultEffect, RuleOrigin),
+    other: (DefaultEffect, RuleOrigin),
+) -> (DefaultEffect, RuleOrigin) {
+    if one.0.stricter(other.0) == one.0 {
+        one
+    } else {
+        other
+    }
+}
+
+fn push_new(views: &mut Vec<ConfigRuleView>, more: impl Iterator<Item = ConfigRuleView>) {
+    for view in more {
+        if !views.contains(&view) {
+            views.push(view);
+        }
+    }
+}
+
+/// It quotes a file, and a repository may put terminal codes in its own.
+fn printable(fault: &str) -> String {
+    let is_code = |c: char| c.is_control() && c != '\n';
+    let mut fault = fault.trim_end().replace(is_code, " ");
+    if let Some((end, _)) = fault.char_indices().nth(MAX_FAULT_CHARS) {
+        fault.truncate(end);
+        fault.push('…');
+    }
+    fault
+}
+
 /// A file that cannot be read has no rule, but says why.
 fn read_layer(path: &Path) -> PermissionsFileConfig {
     read_permissions_strict(path).unwrap_or_else(|e| PermissionsFileConfig {
-        fault: Some(format!("{RULES_SKIPPED}: {e}")),
+        faults: vec![printable(&format!("{FILE_SKIPPED}: {e}"))],
+        is_skipped: true,
         ..PermissionsFileConfig::default()
     })
 }
@@ -2927,6 +3208,7 @@ fn read_permission_layers(
     PermissionLayers {
         global: global.unwrap_or_default(),
         project,
+        before: Before::default(),
     }
 }
 
@@ -2935,7 +3217,7 @@ fn load_permissions_inner(
     project_config: &ProjectConfig,
 ) -> PermissionsConfig {
     let permissions = build_permissions(read_permission_layers(global_dir, project_config));
-    for fault in permissions.faults() {
+    for fault in &permissions.faults {
         warn!(%fault, "failed to load permissions");
     }
     permissions
@@ -2946,7 +3228,7 @@ fn push_file_views(
     origin: RuleOrigin,
     perms: &PermissionsFileConfig,
 ) {
-    let mut rules = perms.mcp_rules.clone();
+    let mut rules = perms.rules();
     for (tool, default) in &perms.mcp_defaults {
         let effect = match default {
             DefaultEffect::Allow => Effect::Allow,
@@ -2964,8 +3246,6 @@ fn push_file_views(
             effect,
         });
     }
-    push_rules(&mut rules, &perms.tools, Effect::Deny);
-    push_rules(&mut rules, &perms.tools, Effect::Allow);
     views.extend(
         rules
             .into_iter()
@@ -2975,15 +3255,10 @@ fn push_file_views(
 
 fn read_permissions_strict(path: &Path) -> Result<PermissionsFileConfig, String> {
     let content = read_permissions_file(path)?.unwrap_or_default();
-    let table: toml::Table =
+    let mut file: PermissionsFileConfig =
         toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
-    let (mut file, faults) = PermissionsFileConfig::parse(&table);
-    if !faults.is_empty() {
-        let faults = faults.join(", ");
-        file.fault = Some(format!(
-            "{RULES_PARTLY_SKIPPED}: {}: {faults}",
-            path.display()
-        ));
+    for fault in &mut file.faults {
+        *fault = printable(&format!("{MISTAKE_IN} {}: {fault}", path.display()));
     }
     Ok(file)
 }
@@ -3007,6 +3282,30 @@ fn read_permissions_doc(path: &Path) -> Result<Option<toml_edit::DocumentMut>, S
         })
     };
     read_permissions_file(path)?.map(parse).transpose()
+}
+
+/// For whoever is about to change the section of `tool`. If the change took the
+/// mistake out of it, what the section allows would count without a word.
+fn refuse_in_doubt(
+    path: &Path,
+    doc: &toml_edit::DocumentMut,
+    tool: &ToolKey,
+) -> Result<(), String> {
+    let section = match tool {
+        ToolKey::McpTool { server, .. } => ToolKey::McpServer {
+            server: Arc::clone(server),
+        },
+        other => other.clone(),
+    };
+    let file: PermissionsFileConfig = toml::from_str(&doc.to_string())
+        .map_err(|e| format!("failed to parse {}: {}", path.display(), e.message()))?;
+    if file.in_doubt.contains(&section) {
+        return Err(format!(
+            "cannot change {}: the section of {section} {SECTION_IN_DOUBT}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn write_permissions_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<(), String> {
@@ -3074,6 +3373,7 @@ fn append_permission_rules_with_global(
     let is_new = existing.is_none();
     let mut doc = existing.unwrap_or_default();
     for rule in rules {
+        refuse_in_doubt(&path, &doc, &rule.tool)?;
         insert_permission_entry(&mut doc, &rule.tool, rule.scope.as_deref(), rule.effect)
             .map_err(|e| format!("cannot change {}: {e}", path.display()))?;
     }
@@ -3170,6 +3470,7 @@ fn remove_permission_rule_with_global(
     let Some(mut doc) = read_permissions_doc(&path)? else {
         return Ok(false);
     };
+    refuse_in_doubt(&path, &doc, tool)?;
     if !remove_permission_entry(&mut doc, tool, scope, effect)? {
         return Ok(false);
     }
@@ -3192,7 +3493,7 @@ fn remove_permission_entry(
             remove_scope_entry(server_table, key, tool)
         }
         // Saved server rules use the `default` key, while a hand-written file
-        // may spell one as `allow = ["*"]` or `allow = true`. Clear them all.
+        // may spell one as `allow = ["*"]`. Clear both spellings.
         ToolKey::McpServer { server } => {
             let Some(server_table) = mcp_server_table(doc, server) else {
                 return Ok(false);
@@ -3206,7 +3507,6 @@ fn remove_permission_entry(
                 server_table.remove(DEFAULT_KEY);
                 removed = true;
             }
-            removed |= remove_blanket(server_table, key);
             removed |= remove_scope_entry(server_table, key, WILDCARD_TABLE)?;
             Ok(removed)
         }
@@ -4986,6 +5286,7 @@ mod tests {
     }
 
     #[test_case("bash = { allow = [\"git *\", \"ls *\"], deny = true }\n" ; "a_tool")]
+    #[test_case("mcp = { github = { allow = \"search\" } }\n" ; "a_string")]
     #[test_case("\"*\" = { deny = [\"rm *\"] }\n" ; "every_tool")]
     #[test_case("[mcp]\ngithub = { default = \"deny\", allow = [\"search\"] }\n" ; "a_server")]
     #[test_case("mcp = { github = { allow = [\"*\", \"search\"] } }\n" ; "all_servers")]
@@ -5011,7 +5312,245 @@ mod tests {
         }
     }
 
-    #[test_case("default = \"prompt\"\nbash = { deny = [\"rm *\"] }", "bash" ; "a_tool")]
+    /// Whoever wrote it thinks that it forbids something, so each part counts or is
+    /// named. A mistake takes the allows of its section along, and no deny.
+    #[test_case("[bash]\nallow = true\ndeny = \"rm *, sudo *\"\n", &["deny bash rm *, sudo *"], Some("[bash] deny") ; "two_patterns_in_one_string")]
+    #[test_case("[bash]\nallow = \"git *\"\ndeny = [\"rm *\"]\n", &["deny bash rm *"], Some("[bash] allow") ; "a_string_allows_nothing")]
+    #[test_case("[bash]\ndeny = [\"rm *\", 5]\nallow = [\"git *\"]\n", &["deny bash rm *"], Some("[bash] deny") ; "a_number_in_a_list")]
+    #[test_case("[bash]\ndeny = 5\nallow = true\n[webfetch]\ndeny = true\n", &["deny webfetch"], Some("[bash] deny") ; "a_number_for_a_list")]
+    #[test_case("[bash]\nallow = [\"git *\"]\ndeny = \"true\"\n", &["deny bash true"], Some("[bash] deny") ; "true_in_quotes")]
+    #[test_case("[bash]\ndenny = [\"rm *\"]\nallow = [\"git *\"]\n", &["allow bash git *"], Some("[bash] denny") ; "a_misspelled_key")]
+    #[test_case("[Bash]\ndeny = [\"rm *\"]\n", &["deny Bash rm *"], None ; "a_plugin_may_have_a_tool_of_that_name")]
+    #[test_case("[mcp.github]\nallow = true\n", &[], Some("[mcp.github] allow") ; "an_allow_of_a_whole_server_still_does_not_count")]
+    #[test_case("[mcp.github]\nallow = [\"*\"]\ndeny = [\"push\", 5]\n", &["deny github.push"], Some("[mcp.github] deny") ; "a_number_in_the_tools_of_a_server")]
+    #[test_case("[mcp.github]\nallow = [\"search\"]\ndefault = \"dney\"\n", &[], Some("[mcp.github] default") ; "a_misspelled_default_of_a_server")]
+    #[test_case("[mcp.github]\nallow = \"search\"\n", &["allow github.search"], None ; "one_tool_of_a_server_needs_no_list")]
+    #[test_case("[mcp.github]\ndenny = [\"push\"]\n", &[], Some("[mcp.github] denny") ; "a_misspelled_key_of_a_server")]
+    #[test_case("[mcp.github]\nallow = [\"search\"]\ndeny = [\"push\", \"a b\"]\n", &["deny github.push", "allow github.search"], Some("\"a b\"") ; "only_the_invalid_name_of_a_tool_is_skipped")]
+    #[test_case("[mcp.github]\nallow = [\"search\"]\ndeny = false\n", &["allow github.search"], None ; "no_deny_of_a_server")]
+    #[test_case("deny = false\n[mcp]\nallow = []\n[mcp.github]\nallow = false\n[\"mcp:github\"]\ndeny = []\n", &[], None ; "leftovers_that_say_nothing")]
+    #[test_case("[\"*\"]\ndefault = \"allow\"\n", &[], None ; "an_allow_in_the_wrong_place_forbids_nothing")]
+    #[test_case("[bash]\nallow = [\"git *\"]\ndeny = {}\n", &[], Some("[bash] deny") ; "an_empty_section_is_no_list")]
+    #[test_case("[\"mcp:github\"]\ndeny = true\n", &[], Some("[mcp.<server>]") ; "a_server_as_it_was_spelled_once")]
+    #[test_case("deny = [\"rm *\"]\n", &[], Some("deny (not a [section])") ; "a_deny_of_no_tool")]
+    #[test_case("default = \"dney\"\n", &[], Some("default (") ; "a_misspelled_default")]
+    #[test_case("[\"*\"]\ndefault = \"deny\"\n", &[], Some("[*] default") ; "a_default_in_the_wrong_place")]
+    fn what_does_not_count_in_a_file_is_named(
+        content: &str,
+        expected: &[&str],
+        named: Option<&str>,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), content);
+
+        let config = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
+
+        let rules = config.rules.iter().map(|rule| {
+            let scope = rule.scope.as_deref().unwrap_or_default();
+            let rule = format!("{} {} {scope}", effect_key(rule.effect), rule.tool);
+            rule.trim_end().to_owned()
+        });
+        assert_eq!(rules.collect::<Vec<_>>(), expected);
+        assert!(config.tool_defaults.is_empty());
+        let file = global.join(PERMISSIONS_FILE).display().to_string();
+        let faults = config.faults;
+        assert_eq!(faults.len(), named.iter().len(), "{faults:?}");
+        for (fault, named) in faults.iter().zip(named) {
+            assert!(fault.starts_with(MISTAKE_IN), "{fault}");
+            assert!(fault.contains(&file) && fault.contains(named), "{fault}");
+        }
+    }
+
+    /// Nobody can be sure of it, so it may tighten what would count without it, but
+    /// not loosen it.
+    #[test_case("bash", "[bash]\ndeny = 5\ndefault = \"allow\"\n", "", None ; "an_allow_goes")]
+    #[test_case("bash", "[bash]\ndeny = 5\ndefault = \"deny\"\n", "", Some(DefaultEffect::Deny) ; "a_deny_stays")]
+    #[test_case("bash", "default = \"allow\"\n[bash]\ndeny = 5\ndefault = \"prompt\"\n", "", Some(DefaultEffect::Prompt) ; "a_prompt_beats_the_allow_for_all")]
+    #[test_case("bash", "default = \"deny\"\n[bash]\ndeny = 5\ndefault = \"prompt\"\n", "", Some(DefaultEffect::Deny) ; "the_deny_for_all_beats_a_prompt")]
+    #[test_case("bash", "[bash]\ndefault = \"deny\"\n", "[bash]\ndeny = 5\ndefault = \"prompt\"\n", Some(DefaultEffect::Deny) ; "the_global_deny_beats_a_prompt")]
+    #[test_case("github.*", "[mcp.github]\ndefault = \"deny\"\n", "[mcp.github]\ndeny = 5\ndefault = \"prompt\"\n", Some(DefaultEffect::Deny) ; "the_global_deny_of_a_server_beats_a_prompt")]
+    #[test_case("github.*", "[mcp.github]\ndeny = 5\ndefault = \"allow\"\n", "", None ; "an_allow_of_a_server_goes")]
+    fn the_default_beside_a_wrong_value(
+        tool: &str,
+        global_content: &str,
+        project_content: &str,
+        expected: Option<DefaultEffect>,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), global_content);
+        write_project_permissions(dir.path(), project_content);
+
+        let config = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
+
+        let default = config.tool_defaults.get(&ToolKey::parse(tool).unwrap());
+        assert_eq!(default.copied(), expected);
+    }
+
+    /// Reloading twice must not list a deny twice, and a default that a file now says
+    /// is not loosened by the one from before.
+    #[test]
+    fn denies_outlast_a_file_that_cannot_be_read() {
+        const BROKEN: &str = "[bash\n";
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        let project = session_trusted(dir.path());
+        let load = || load_permissions_inner(Some(&global), &project);
+        let scopes = |config: &PermissionsConfig| -> Vec<_> {
+            let rules = config.rules.iter();
+            rules.filter_map(|rule| rule.scope.clone()).collect()
+        };
+        write_global_permissions(
+            dir.path(),
+            "default = \"allow\"\n[bash]\ndefault = \"prompt\"\nallow = [\"ls *\"]\ndeny = [\"rm *\"]\n",
+        );
+        write_project_permissions(
+            dir.path(),
+            "[bash]\nallow = [\"git *\"]\ndeny = [\"mv *\"]\n",
+        );
+        let good = load();
+
+        write_project_permissions(dir.path(), BROKEN);
+        let mut now = load().keeping_denies_of(good);
+        now = load().keeping_denies_of(now);
+        assert_eq!(scopes(&now), ["rm *", "ls *", "mv *"]);
+        assert_eq!(now.default, DefaultEffect::Allow);
+
+        write_global_permissions(dir.path(), BROKEN);
+        write_project_permissions(dir.path(), "[bash]\ndefault = \"deny\"\n");
+        now = load().keeping_denies_of(now);
+        assert_eq!(scopes(&now), ["rm *", "mv *"]);
+        assert_eq!(now.default, DefaultEffect::Prompt);
+        let bash = now.tool_defaults.get(&ToolKey::native("bash"));
+        assert_eq!(bash, Some(&DefaultEffect::Deny));
+    }
+
+    /// A rule that is saved or removed must not take them away, and each of them can be
+    /// removed on its own.
+    #[test]
+    fn denies_of_before_outlast_a_saved_rule_and_can_be_removed() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        let project = session_trusted(dir.path());
+        let load = || load_permissions_inner(Some(&global), &project);
+        write_global_permissions(
+            dir.path(),
+            "default = \"deny\"\n[bash]\ndeny = [\"rm *\"]\n[mcp.github]\ndefault = \"deny\"\n",
+        );
+        let good = load();
+        write_global_permissions(dir.path(), "[bash\n");
+        let kept = load().keeping_denies_of(good);
+        let saved = PermissionRule {
+            tool: ToolKey::native("bash"),
+            scope: Some("git *".into()),
+            effect: Effect::Allow,
+        };
+
+        let mut now = kept.with_saved(from_ref(&saved), RuleOrigin::Project);
+
+        assert_eq!(scopes(&now), ["git *", "rm *"]);
+        assert_eq!(now.default, DefaultEffect::Deny);
+        let every = (DefaultEffect::Deny, RuleOrigin::Global);
+        assert_eq!(now.defaults().get(&None), Some(&every));
+        let github = ToolKey::parse("github.*").unwrap();
+        assert_eq!(now.tool_defaults.get(&github), Some(&DefaultEffect::Deny));
+        let denies = now.rule_views().into_iter();
+        let denies: Vec<_> = denies.filter(|view| view.rule != saved).collect();
+        assert_eq!(denies.len(), 2, "{denies:?}");
+        for deny in &denies {
+            now = now.without_saved(deny);
+        }
+        assert_eq!(now.rules, from_ref(&saved));
+        assert!(!now.tool_defaults.contains_key(&github));
+    }
+
+    /// With the project file broken, what the global one says by now may still be
+    /// looser than what held.
+    #[test_case("default = \"deny\"\n", "default = \"prompt\"\n" ; "a_prompt_for_a_deny")]
+    #[test_case("", "default = \"allow\"\n" ; "an_allow_for_what_no_file_said")]
+    fn no_default_is_looser_beside_a_broken_file(before: &str, by_now: &str) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        let project = session_trusted(dir.path());
+        let load = || load_permissions_inner(Some(&global), &project);
+        write_global_permissions(dir.path(), before);
+        let good = load();
+        let held = good.default;
+
+        write_global_permissions(dir.path(), by_now);
+        write_project_permissions(dir.path(), "[bash\n");
+
+        assert_eq!(load().keeping_denies_of(good).default, held);
+    }
+
+    #[test]
+    fn a_fault_is_not_longer_than_a_dialog_can_show() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        let key = "x".repeat(MAX_FAULT_CHARS);
+        write_global_permissions(dir.path(), &format!("[bash]\n{key} = 1\n"));
+
+        let config = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
+
+        let shown = config.faults.iter().map(|fault| fault.chars().count());
+        assert_eq!(shown.collect::<Vec<_>>(), [MAX_FAULT_CHARS + 1]);
+    }
+
+    /// The other file still counts. What the broken one holds may come from a
+    /// repository, and is shown on a terminal.
+    #[test]
+    fn a_file_that_does_not_parse_is_named() {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), "[bash]\ndeny = [\"rm *\"]\n");
+        write_project_permissions(dir.path(), "[bash \u{1b}[2J\ndeny = [\"mv *\"]\n");
+
+        let config = load_permissions_inner(Some(&global), &untrusted_project(dir.path()));
+
+        assert_eq!(config.rules.len(), 1);
+        let [fault] = config.faults.as_slice() else {
+            panic!("one file is broken: {:?}", config.faults);
+        };
+        assert!(fault.starts_with(FILE_SKIPPED), "{fault}");
+        assert!(fault.contains(PROJECT_DIR), "{fault}");
+        assert!(!fault.contains('\u{1b}'), "{fault:?}");
+    }
+
+    /// With the mistake gone the allows beside it would count, and nobody said yes to
+    /// that.
+    #[test_case("[bash]\nallow = [\"git *\"]\ndeny = \"true\"\n", "bash", "true", Effect::Deny ; "a_deny_beside_a_string")]
+    #[test_case("[bash]\nallow = \"ls *\"\n", "bash", "ls *", Effect::Allow ; "an_allow_beside_a_string")]
+    #[test_case("[bash]\nallow = [\"ls *\"]\ndeny = 5\n", "bash", "ls *", Effect::Allow ; "an_allow_beside_a_number")]
+    #[test_case("[mcp.github]\nallow = [\"search\"]\ndeny = true\n", "github.push", "*", Effect::Deny ; "a_tool_of_a_server")]
+    fn neither_an_answer_nor_a_removal_mends_a_section(
+        content: &str,
+        tool: &str,
+        scope: &str,
+        effect: Effect,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let global = global_config_dir(dir.path());
+        write_global_permissions(dir.path(), content);
+        let tool = ToolKey::parse(tool).unwrap();
+        let target = PermissionTarget::Global;
+
+        let dir_of = Some(global.clone());
+        let saved =
+            append_permission_rule_with_global(&tool, Some("rm *"), effect, &target, dir_of);
+        let dir_of = Some(global.clone());
+        let removed =
+            remove_permission_rule_with_global(&tool, Some(scope), effect, &target, dir_of);
+
+        assert!(saved.unwrap_err().ends_with(SECTION_IN_DOUBT));
+        assert!(removed.unwrap_err().ends_with(SECTION_IN_DOUBT));
+        let file = fs::read_to_string(global.join(PERMISSIONS_FILE)).unwrap();
+        assert_eq!(file, content);
+        let config = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
+        assert!(config.rules.iter().all(|rule| rule.effect == Effect::Deny));
+    }
+
+    #[test_case("a = 1\nbash = { deny = [\"rm *\"] }", "bash" ; "a_tool")]
     #[test_case("mcp = { github = { deny = [\"push\"] } }", "github.search" ; "a_server")]
     #[test_case("mcp = { github = { deny = [\"push\"] } }", "gitlab.search" ; "a_new_server")]
     fn an_answer_joins_an_inline_table(content: &str, tool: &str) {
@@ -5125,84 +5664,24 @@ mod tests {
         assert!(!content.contains(GONE), "{content}");
     }
 
-    /// Whoever wrote it thinks that he forbade something, so each part counts or is
-    /// named. A mistake takes no deny along that can be read.
-    #[test_case("[bash]\ndeny = \"rm *\"\nallow = \"git *\"\n", &["deny bash rm *", "allow bash git *"], None ; "a_string_is_a_list_of_one")]
-    #[test_case("[mcp.github]\ndeny = true\n", &["deny github.*"], None ; "a_whole_server")]
-    #[test_case("[bash]\ndeny = [\"rm *\", 5]\nallow = [\"git *\"]\n", &["deny bash rm *"], Some("[bash] deny") ; "a_number_in_a_list")]
-    #[test_case("[bash]\ndeny = 5\nallow = true\n[webfetch]\ndeny = true\n", &["deny webfetch"], Some("[bash] deny") ; "a_number_for_a_list")]
-    #[test_case("[bash]\ndeny = \"true\"\n", &[], Some("[bash] deny") ; "true_in_quotes")]
-    #[test_case("[mcp.github]\ndeny = 5\nallow = [\"push\"]\n", &[], Some("[mcp.github] deny") ; "a_number_for_the_tools_of_a_server")]
-    #[test_case("[bash]\ndenny = [\"rm *\"]\nallow = [\"git *\"]\n", &["allow bash git *"], Some("[bash] has no key denny") ; "a_misspelled_key")]
-    #[test_case("[mcp.github]\ndenny = [\"push\"]\n", &[], Some("[mcp.github] has no key denny") ; "a_misspelled_key_of_a_server")]
-    #[test_case("[Bash]\ndeny = [\"rm *\"]\n", &["deny Bash rm *"], Some("[bash]") ; "a_misspelled_tool")]
-    #[test_case("[TodoWrite]\ndeny = true\n", &["deny TodoWrite"], Some("[todo_write]") ; "a_tool_as_others_spell_it")]
-    #[test_case("[\"mcp:github\"]\ndeny = true\n", &[], Some("[mcp.<server>]") ; "a_server_as_it_was_spelled_once")]
-    #[test_case("deny = [\"rm *\"]\n", &[], Some("deny is no section") ; "a_deny_of_no_tool")]
-    #[test_case("default = \"dney\"\n", &[], Some("default is none") ; "a_misspelled_default")]
-    #[test_case("[\"*\"]\ndefault = \"deny\"\n", &[], Some("[*] default") ; "a_default_in_the_wrong_place")]
-    fn what_does_not_count_of_a_file_is_named(
-        content: &str,
-        expected: &[&str],
-        named: Option<&str>,
+    /// The project wins, but not with an `allow`, nor with a looser one beside a mistake.
+    #[test_case("[bash]\ndefault = \"allow\"\n", "[bash]\ndefault = \"deny\"\n", RuleOrigin::Project ; "the_project_wins")]
+    #[test_case("[bash]\ndefault = \"deny\"\n", "[bash]\ndeny = 5\ndefault = \"prompt\"\n", RuleOrigin::Global ; "beside_a_mistake")]
+    fn a_default_is_told_with_the_file_it_counts_from(
+        global_bash: &str,
+        project_bash: &str,
+        origin: RuleOrigin,
     ) {
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
-        write_global_permissions(dir.path(), content);
-
-        let config = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-
-        let rules = config.rules.iter().map(|rule| {
-            let scope = rule.scope.iter().map(|scope| format!(" {scope}"));
-            let scope: String = scope.collect();
-            format!("{} {}{scope}", effect_key(rule.effect), rule.tool)
-        });
-        assert_eq!(rules.collect::<Vec<_>>(), expected);
-        assert!(config.tool_defaults.is_empty());
-        let file = global.join(PERMISSIONS_FILE).display().to_string();
-        match (config.fault(RuleOrigin::Global), named) {
-            (Some(fault), Some(named)) => {
-                assert!(fault.starts_with(RULES_PARTLY_SKIPPED), "{fault}");
-                assert!(fault.contains(&file) && fault.contains(named), "{fault}");
-            }
-            (fault, named) => assert_eq!(fault.as_deref(), named),
-        }
-    }
-
-    /// An `allow` nobody can be sure of is worse than none, and a `deny` is not.
-    #[test_case("allow", None ; "an_allow_goes")]
-    #[test_case("deny", Some(DefaultEffect::Deny) ; "a_deny_stays")]
-    fn the_default_beside_a_mistake(default: &str, expected: Option<DefaultEffect>) {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        let content = format!("[bash]\ndeny = 5\ndefault = \"{default}\"\n");
-        write_global_permissions(dir.path(), &content);
-
-        let config = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
-
-        let bash = config.tool_defaults.get(&ToolKey::native("bash"));
-        assert_eq!(bash.copied(), expected);
-    }
-
-    /// The project wins, but its `allow` does not count.
-    #[test]
-    fn a_default_is_told_with_the_file_it_counts_from() {
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        write_global_permissions(
-            dir.path(),
-            "default = \"deny\"\n[bash]\ndefault = \"allow\"\n",
-        );
-        write_project_permissions(
-            dir.path(),
-            "default = \"allow\"\n[bash]\ndefault = \"deny\"\n",
-        );
+        write_global_permissions(dir.path(), &format!("default = \"deny\"\n{global_bash}"));
+        write_project_permissions(dir.path(), &format!("default = \"allow\"\n{project_bash}"));
 
         let config = load_permissions_inner(Some(&global), &session_trusted(dir.path()));
 
         let every = (None, (DefaultEffect::Deny, RuleOrigin::Global));
         let bash = Some(ToolKey::native("bash"));
-        let bash = (bash, (DefaultEffect::Deny, RuleOrigin::Project));
+        let bash = (bash, (DefaultEffect::Deny, origin));
         assert_eq!(config.defaults(), HashMap::from([every, bash]));
     }
 
@@ -5212,10 +5691,10 @@ mod tests {
         project_config: &ProjectConfig,
     ) -> Result<Vec<ConfigRuleView>, String> {
         let config = load_permissions_inner(global_dir, project_config);
-        match config.faults().next() {
-            Some(fault) => Err(fault),
-            None => Ok(config.rule_views()),
+        if config.is_incomplete {
+            return Err(config.faults.concat());
         }
+        Ok(config.rule_views())
     }
 
     fn sorted_views(config: &PermissionsConfig) -> Vec<String> {
@@ -5231,8 +5710,7 @@ mod tests {
     #[test_case("[\"*\"]\ndeny = [\"rm *\"]\n" ; "every_tool")]
     #[test_case("[mcp.github]\ndefault = \"deny\"\nallow = [\"search\"]\n" ; "a_server")]
     #[test_case("[mcp.github]\ndeny = [\"*\", \"search\"]\n" ; "a_server_by_a_star")]
-    #[test_case("[bash]\nallow = \"git *\"\n" ; "a_string")]
-    #[test_case("[mcp.github]\ndeny = true\nallow = \"search\"\n" ; "a_server_by_true")]
+    #[test_case("[mcp.github]\ndeny = [\"push\"]\nallow = \"search\"\n" ; "a_string")]
     fn a_rule_that_leaves_its_file_leaves_the_session_alike(content: &str) {
         let dir = TempDir::new().unwrap();
         let global = global_config_dir(dir.path());
@@ -5283,7 +5761,7 @@ mod tests {
     /// Saved twice, as by two tabs that both asked for it.
     #[test_case("", "bash" ; "the_first_rule")]
     #[test_case("[bash]\nallow = [\"ls *\"]\n", "bash" ; "one_more_of_a_tool")]
-    #[test_case("[bash]\nallow = \"ls *\" # mine\n", "bash" ; "one_more_than_a_string")]
+    #[test_case("[mcp.github]\nallow = \"push\" # mine\n", "github.search" ; "one_more_than_a_string")]
     #[test_case("[mcp.github]\ndeny = [\"push\"]\n", "github.search" ; "of_a_server")]
     fn a_saved_answer_counts_as_a_later_start_reads_it(content: &str, tool: &str) {
         let dir = TempDir::new().unwrap();
