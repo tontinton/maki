@@ -1465,9 +1465,10 @@ waiting for the next prompt.
   terminals as it is. Marks that turn the text around go too, and those nobody sees, unless
   they join an emoji or two letters. The host keeps at most 256 bytes of it. A blank one is
   `invalid_value`. The event says what the host kept. A title the host takes from the first
-  prompt is not told. `New session` stands for no title, so a client that sets it leaves the next
-  prompt to name the session. Plugins read the new title, but only the TUI fires
-  `SessionTitleChanged`.
+  prompt is told too, `by` nobody, so a listing, a notification and every client have the one that
+  is stored. An older host does not tell it. `New session` stands for no title, so a client that
+  sets it leaves the next prompt to name the session. Plugins read the new title, but only the TUI
+  fires `SessionTitleChanged`.
 - **A path** is looked up before its command reaches the session's driver, since the disk of one
   may never answer. After 2 s it is `invalid_value`. Later commands of the session wait for it,
   while its saves, its close and all other sessions do not. A look that hangs keeps its thread,

@@ -646,9 +646,9 @@ impl Recorder {
         (recorder, unpriced)
     }
 
-    /// What the fold has to start from, since the recorder stores the draft and the plan
-    /// file as the fold has them. A session that opens in `mode` on another plan file has
-    /// left the stored one.
+    /// What the fold has to start from: the title, and the draft and the plan file, which
+    /// the recorder stores as the fold has them. A session that opens in `mode` on another
+    /// plan file has left the stored one.
     pub fn told_at_open(&self, mode: &Mode) -> Vec<SessionEvent> {
         self.with(|record| {
             let meta = &record.session.meta;
@@ -660,9 +660,23 @@ impl Recorder {
             let draft = record.held.whole().unwrap_or_else(|| Draft::load(meta));
             let draft = Some(draft).filter(|draft| !draft.text.is_empty());
             let plan = plan_of(meta).filter(|_| !is_left);
-            draft.map(Draft::told).into_iter().chain(plan).collect()
+            let title = record.title().cloned();
+            let title = title.map(|title| SessionEvent::Title { title });
+            let told = [title, draft.map(Draft::told), plan];
+            told.into_iter().flatten().collect()
         })
         .unwrap_or_default()
+    }
+
+    /// The title of the session if `told` has another, as after the first prompt. One the
+    /// frontend set is told as its command gets to the host, which says whose it is.
+    pub fn untold_title(&self, told: &SessionView) -> Option<String> {
+        self.with(|record| {
+            let title = record.title()?;
+            let is_told = told.title.as_ref() == Some(title);
+            (!is_told && record.ahead.title.is_none()).then(|| title.clone())
+        })
+        .flatten()
     }
 
     /// The fold is up. What opening alone changed, like a model that is gone or a
@@ -1529,6 +1543,10 @@ impl Record {
             Keep::Headless => writer.offer(session, claim),
         }
         self.sent = Sent::of(&self.session, Some(now));
+    }
+
+    fn title(&self) -> Option<&String> {
+        (!self.session.is_untitled()).then_some(&self.session.title)
     }
 
     fn edit(&mut self) -> &mut StoredSession {

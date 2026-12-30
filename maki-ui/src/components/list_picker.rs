@@ -21,6 +21,8 @@ use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const NO_MATCHES: &str = "No matches";
+/// As wide as the spinner that takes its place.
+const NO_MARKER: &str = "  ";
 const ERROR_LABEL: &str = "Error: ";
 const MIN_WIDTH_PERCENT: u16 = 65;
 /// Fits a long model id next to its tier and price columns.
@@ -837,13 +839,13 @@ fn render_list<T: PickerItem>(
             };
             Span::styled(sym, sty)
         });
-        let label = format!("  {}", item.label());
-        let suffix = item.suffix();
-        let detail: Option<&str> = if item.is_spinning() {
-            Some(spinner_str(animation_elapsed_ms()))
-        } else {
-            item.detail()
+        let marker = match item.is_spinning() {
+            true => spinner_str(animation_elapsed_ms()),
+            false => NO_MARKER,
         };
+        let label = format!("{marker}{}", item.label());
+        let suffix = item.suffix();
+        let detail = item.detail();
         let suffix_gap = 2usize;
         let suffix_w = suffix.map(|s| s.width()).unwrap_or(0);
         let trailing_gap = suffix_w + if suffix_w > 0 { suffix_gap } else { 0 };

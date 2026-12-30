@@ -2968,6 +2968,11 @@ where
         &mut self.usage_by_spec
     }
 
+    /// Nothing named it yet, so the next prompt does.
+    pub fn is_untitled(&self) -> bool {
+        self.title == DEFAULT_TITLE
+    }
+
     pub fn set_title(&mut self, title: String) {
         if self.title == title {
             return;

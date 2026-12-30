@@ -284,7 +284,6 @@ impl AttachingHost {
             history: prefix,
             // Its frontend draws them from the session itself.
             earlier: Vec::new(),
-            title: None,
             context_window,
             context_cap: config.context_window,
             carried: None,

@@ -134,7 +134,6 @@ pub(super) struct Opening {
     ///
     /// [`earlier::told`]: super::earlier::told
     pub(super) earlier: Vec<Projected>,
-    pub(super) title: Option<String>,
     /// The window it runs with.
     pub(super) context_window: u32,
     /// The session's own cap on that window.
@@ -420,7 +419,6 @@ impl Driver {
             usage_cwd,
             history,
             earlier,
-            title,
             context_window,
             context_cap,
             carried,
@@ -470,9 +468,6 @@ impl Driver {
         }
         for Projected { origin, event } in earlier {
             log.publish(origin, None, event);
-        }
-        if let Some(title) = title {
-            log.publish(None, None, SessionEvent::Title { title });
         }
         for event in told_at_open {
             log.publish(None, None, event);
@@ -671,6 +666,9 @@ impl Driver {
             self.shells.settle(&self.log.view);
             let is_cutting = !self.rewinds.is_empty();
             self.recorder.checkpoint(&self.log.view, is_cutting);
+            if let Some(title) = self.recorder.untold_title(&self.log.view) {
+                self.log.publish(None, None, SessionEvent::Title { title });
+            }
             // Every command ends before the session does.
             let is_over = self.events_ended && self.shells.is_idle();
             if is_over && matches!(self.lifecycle, Lifecycle::Finished) {

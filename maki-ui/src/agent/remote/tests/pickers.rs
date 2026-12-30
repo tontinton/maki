@@ -163,6 +163,25 @@ fn a_picked_session_is_asked_of_the_host() {
     assert_eq!((id.0.as_str(), config), (OTHER, &StartConfig::default()));
 }
 
+/// The spinner goes ahead of the title, as in the list on this machine.
+#[test]
+fn the_open_session_is_marked_while_it_runs() {
+    let mut there = There::open(view_with(config()));
+    let asked = there.press(ctrl('p'));
+    let title = "this very one";
+    let running = SessionSummary {
+        state: Some(LiveState::Running),
+        ..summary(SESSION, title, 1)
+    };
+    sessions_asked(asked).send(Ok(vec![running])).unwrap();
+    let _ = there.app.tick();
+    let screen = there.screen();
+    let (before, after) = screen.split_once(title).expect(title);
+    assert!(!before.ends_with("  "), "{screen}");
+    let row = after.split('│').next().unwrap_or_default();
+    assert_eq!(row.trim(), "current");
+}
+
 #[test]
 fn the_picker_starts_a_new_session_and_stays_in_this_one() {
     let mut there = There::open(view_with(config()));

@@ -915,7 +915,6 @@ impl LocalHost {
         let stored = resumed.session.clone();
         let session = SessionId(resumed.id.to_string());
         resumed.history = opened_history(mem::take(&mut resumed.history), resumed.id.id());
-        let title = stored.as_ref().map(|stored| stored.title.clone());
         let history_cwd = stored
             .as_ref()
             .map(|stored| PathBuf::from(&stored.cwd))
@@ -1046,7 +1045,6 @@ impl LocalHost {
             usage_cwd: (self.params.keep == Keep::Tab).then_some(cell),
             history,
             earlier,
-            title,
             context_window,
             context_cap,
             carried,
@@ -2396,6 +2394,44 @@ maki.api.register_tool({
         assert!((200..=256).contains(&title.len()), "{}", title.len());
         let kept = title.strip_prefix(start).unwrap();
         assert_eq!(kept.replace(emoji, ""), "");
+        host.close(session).await.unwrap();
+    }
+
+    /// The host tells the title it takes from the prompt, ahead of any answer, so a
+    /// listing says the same of the session while it is live and after it.
+    #[test_case(Keep::Headless ; "of_a_headless_session")]
+    #[test_case(Keep::Tab ; "of_a_tab")]
+    #[tokio::test]
+    async fn the_first_prompt_names_a_session_for_all(keep: Keep) {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let script = vec![Turn::Text(ANSWER)];
+        let host = match keep {
+            Keep::Tab => tabs_host(script, HostSettings::default(), &state),
+            Keep::Headless => scripted_host(script, &state),
+        };
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        assert_eq!(host.list(live()).await.unwrap()[0].title, None);
+
+        send(&host, &subscription, FIRST, prompt()).await;
+        let told = events_until(&mut subscription, root_run_ended).await;
+        let told = told.iter().filter_map(|told| match &told.event {
+            SessionEvent::Title { title } => Some(title.as_str()),
+            SessionEvent::Usage { .. } => Some(ANSWER),
+            _ => None,
+        });
+        assert_eq!(told.collect::<Vec<_>>(), [REPLY, ANSWER]);
+        let listed = host.list(live()).await.unwrap().remove(0);
+        assert_eq!(listed.title.as_deref(), Some(REPLY));
+
+        host.close(session.clone()).await.unwrap();
+        let listed = host.list(ListFilter::default()).await.unwrap().remove(0);
+        assert_eq!((&listed.id, listed.state), (&session, None));
+        assert_eq!(listed.title.as_deref(), Some(REPLY));
+
+        resume_id(&host, session.clone()).await;
+        let listed = host.list(live()).await.unwrap().remove(0);
+        assert_eq!(listed.title.as_deref(), Some(REPLY));
         host.close(session).await.unwrap();
     }
 
