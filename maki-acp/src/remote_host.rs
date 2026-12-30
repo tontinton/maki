@@ -721,7 +721,7 @@ fn timed_out() -> ApiError {
     transport(&format!("{PEER} {TIMED_OUT}"))
 }
 
-pub(crate) fn internal(error: &serde_json::Error) -> ApiError {
+fn internal(error: &serde_json::Error) -> ApiError {
     ApiError::Internal {
         message: error.to_string(),
     }

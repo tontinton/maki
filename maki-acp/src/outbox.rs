@@ -20,14 +20,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::connection::{Connection, MAX_LINE_BYTES, RpcError, lock};
+use crate::connection::{Connection, RpcError, lock};
 use crate::native::{API_ERROR, SEND, SendParams, StreamTag};
-use crate::remote_host::{RemoteHost, Shared, internal, read, request, transport};
+use crate::remote_host::{RemoteHost, Shared, read, request, transport};
 
-/// The longest command a line has room for, beside its key, its subscription and the call.
-const COMMAND_BYTES_MAX: usize = MAX_LINE_BYTES - 512;
 pub(crate) const OFFLINE: &str = "offline, and this command is not kept until the host is back";
-pub(crate) const TOO_LONG: &str = "more than the 32 MiB that go to the host at once";
 pub(crate) const UNANSWERED: &str =
     "the link dropped before the host answered, so the command may have run";
 pub(crate) const RESTARTED: &str =
@@ -220,9 +217,8 @@ impl Outbox {
     /// nothing back.
     ///
     /// Out of reach of the host, a command that must not act late is refused
-    /// at once. So is one too long for a line, before it holds up the rest. A
-    /// draft that a newer one replaced counts as accepted. An item taken back
-    /// before it went out never does.
+    /// at once. A draft that a newer one replaced counts as accepted. An item
+    /// taken back before it went out never does.
     pub fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
         let mut queue = lock(&self.inner.queue);
         if let Some(gone) = &queue.gone {
@@ -231,13 +227,6 @@ impl Outbox {
         let live = self.inner.host.live(&queue.subscription);
         if live.is_none() && must_not_wait(&command) {
             return answered(Err(transport(OFFLINE)));
-        }
-        match serde_json::to_vec(&command) {
-            Ok(line) if line.len() > COMMAND_BYTES_MAX => {
-                return answered(Err(transport(TOO_LONG)));
-            }
-            Ok(_) => {}
-            Err(error) => return answered(Err(internal(&error))),
         }
         // The host never heard of the item, so there is nothing to tell it.
         if let Some(item) = taken_back_by(&command)
@@ -342,8 +331,7 @@ impl Inner {
         let acked: Acked = read(SEND, answer);
         let mut queue = lock(&self.queue);
         let stays = match &acked {
-            // Any other failure on a link that is up, like of a line too long, would only
-            // come back.
+            // Any other failure on a link that is up would only come back.
             Err(ApiError::Transport { .. }) => is_refusal || conn.is_closed(),
             Err(ApiError::NotSubscribed { .. } | ApiError::Ended { .. }) => true,
             _ => false,

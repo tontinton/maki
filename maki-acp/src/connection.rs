@@ -11,7 +11,6 @@
 //! answers and notifications produced after it still reach the peer.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::future::ready;
 use std::io;
 use std::mem;
@@ -20,13 +19,11 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
-use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-    ReadBuf, Take,
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Notify, oneshot};
@@ -43,9 +40,6 @@ pub const METHOD_NOT_FOUND: i32 = -32601;
 pub const INVALID_PARAMS: i32 = -32602;
 pub const INTERNAL_ERROR: i32 = -32603;
 pub const REQUEST_CANCELLED: i32 = -32800;
-/// A longer line is answered unparsed, or ends the connection. ACP prompts carry
-/// their images inline, in base64.
-pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const JSONRPC_VERSION: &str = "2.0";
 pub(crate) const JSONRPC: &str = "jsonrpc";
 pub(crate) const ID: &str = "id";
@@ -56,14 +50,17 @@ pub(crate) const ERROR: &str = "error";
 pub(crate) const REQUEST_ID: &str = "requestId";
 const NEWLINE: u8 = b'\n';
 const NOT_JSON: &str = "invalid JSON";
-const LINE_TOO_LONG: &str = "message longer than the line limit";
+/// How much a peer may say ahead of its first message, like the greeting of a shell behind
+/// ssh. One that never says any may be another program, which must not fill the memory.
+/// After that a line is as long as it is.
+const NOISE_BYTES_MAX: usize = 1024 * 1024;
+const ONLY_NOISE: &str = "said a lot and no message, so another program may be there";
 const NO_BATCHES: &str = "batches are not supported";
 const METHOD_NOT_STRING: &str = "method is not a string";
 const UNKNOWN_METHOD: &str = "method not found";
 const CANCELLED: &str = "request cancelled";
 const UNANSWERED: &str = "the request was dropped without an answer";
 const MALFORMED_ERROR: &str = "the peer answered with a malformed error";
-const EXPECTING_MESSAGE: &str = "a JSON-RPC message";
 
 type Reply = Box<dyn FnOnce(Result<Value, RpcError>) + Send>;
 type Callback = Box<dyn FnOnce() + Send>;
@@ -311,10 +308,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Noted<T> {
 
 impl Inner {
     fn write(&self, message: &Value) {
-        self.write_line(message.to_string());
-    }
-
-    fn write_line(&self, mut line: String) {
+        let mut line = message.to_string();
         line.push('\n');
         self.backlog.bytes.fetch_add(line.len(), Ordering::AcqRel);
         let _ = self.out.send(line);
@@ -530,17 +524,6 @@ impl Connection {
         self.inner.write(&message(None, method, params));
     }
 
-    /// [`Connection::notify`], unless a peer like this one would skip the line for its
-    /// length. Then nothing is sent, and the length comes back.
-    pub(crate) fn notify_in_a_line(&self, method: &str, params: Value) -> Result<(), usize> {
-        let line = message(None, method, params).to_string();
-        if line.len() > MAX_LINE_BYTES {
-            return Err(line.len());
-        }
-        self.inner.write_line(line);
-        Ok(())
-    }
-
     /// Resolves once fewer than `budget` bytes wait to be written to the
     /// peer. A peer that stopped reading never lets it resolve.
     pub(crate) async fn below(&self, budget: usize) {
@@ -639,49 +622,47 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-enum Frame {
-    Line,
-    /// The line holds only its first `MAX_LINE_BYTES + 1` bytes. The rest was
-    /// skipped.
-    TooLong,
-    End,
-}
-
 async fn read_lines(
     inner: Arc<Inner>,
     reader: impl AsyncRead + Unpin,
     handler: impl Handler,
     exit: impl Future<Output = String>,
 ) {
-    let mut reader = BufReader::new(reader).take(0);
-    let mut line = Vec::new();
-    let mut unreadable = None;
+    let mut reader = BufReader::new(reader);
+    let mut noise_left = NOISE_BYTES_MAX as u64;
     loop {
-        let frame = tokio::select! {
-            frame = next_frame(&mut reader, &mut line) => frame,
+        let mut line = Vec::new();
+        let mut limited = (&mut reader).take(noise_left);
+        let read = tokio::select! {
+            read = limited.read_until(NEWLINE, &mut line) => read,
             () = inner.given_up.cancelled() => break,
         };
-        match frame {
-            Ok(Frame::Line) => dispatch(&inner, &handler, &line),
-            Ok(Frame::TooLong) => {
-                if !reject_oversized(&inner, &line) {
-                    inner.closing.cancel();
-                    unreadable = Some(format!("sent a {}", line_too_long()));
-                    break;
-                }
+        match read {
+            Ok(0) => break,
+            Ok(read) => {
+                noise_left = match dispatch(&inner, &handler, &line) {
+                    true => u64::MAX,
+                    false => noise_left - read as u64,
+                };
             }
-            Ok(Frame::End) => break,
             Err(e) => {
                 warn!(peer = %inner.name, error = %e, "could not read from peer");
                 break;
             }
         }
     }
+    let is_only_noise = noise_left == 0;
+    if is_only_noise {
+        inner.closing.cancel();
+    }
     // A peer that still writes would else wait for this side before it exits.
     drop(reader);
     handler.output_ended();
     let exit = exit.await;
-    let reason = unreadable.unwrap_or(exit);
+    let reason = match is_only_noise {
+        true => ONLY_NOISE,
+        false => exit.as_str(),
+    };
     let error = RpcError::internal(format!("{} {reason}", inner.name));
     debug!(peer = %inner.name, reason = %error.message, "peer gone");
     handler.closed(&error);
@@ -689,47 +670,16 @@ async fn read_lines(
     inner.closed.cancel();
 }
 
-async fn next_frame<R: AsyncRead + Unpin>(
-    reader: &mut Take<BufReader<R>>,
-    line: &mut Vec<u8>,
-) -> io::Result<Frame> {
-    line.clear();
-    reader.set_limit(MAX_LINE_BYTES as u64 + 1);
-    if reader.read_until(NEWLINE, line).await? == 0 {
-        return Ok(Frame::End);
-    }
-    if line.last() == Some(&NEWLINE) {
-        line.pop();
-        return Ok(Frame::Line);
-    }
-    if line.len() <= MAX_LINE_BYTES {
-        return Ok(Frame::Line);
-    }
-    skip_line(reader.get_mut()).await?;
-    Ok(Frame::TooLong)
-}
-
-async fn skip_line(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<()> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(());
-        }
-        let newline = available.iter().position(|&byte| byte == NEWLINE);
-        let skipped = newline.map_or(available.len(), |at| at + 1);
-        reader.consume(skipped);
-        if newline.is_some() {
-            return Ok(());
-        }
-    }
-}
-
-fn dispatch(inner: &Arc<Inner>, handler: &impl Handler, line: &[u8]) {
+/// Whether `line` is a message.
+fn dispatch(inner: &Arc<Inner>, handler: &impl Handler, line: &[u8]) -> bool {
     if line.trim_ascii().is_empty() {
-        return;
+        return false;
     }
     match serde_json::from_slice::<Value>(line) {
-        Ok(Value::Object(message)) => dispatch_message(inner, handler, message),
+        Ok(Value::Object(message)) => {
+            dispatch_message(inner, handler, message);
+            return true;
+        }
         Ok(Value::Array(batch)) => {
             warn!(peer = %inner.name, len = batch.len(), "batch from peer");
             batch
@@ -744,6 +694,7 @@ fn dispatch(inner: &Arc<Inner>, handler: &impl Handler, line: &[u8]) {
             inner.reject(Value::Null, PARSE_ERROR, NOT_JSON);
         }
     }
+    false
 }
 
 fn dispatch_message(inner: &Arc<Inner>, handler: &impl Handler, mut message: Map<String, Value>) {
@@ -772,89 +723,6 @@ fn answer(mut message: Map<String, Value>) -> Result<Value, RpcError> {
             Err(serde_json::from_value(error)
                 .unwrap_or_else(|_| RpcError::internal(MALFORMED_ERROR)))
         }
-    }
-}
-
-fn line_too_long() -> String {
-    format!("{LINE_TOO_LONG} of {MAX_LINE_BYTES} bytes")
-}
-
-/// When the start of the line names the id, a request gets an error answer
-/// and an answer fails its request. `false` for anything else: nobody would hear
-/// of the gap, so the connection has to end.
-fn reject_oversized(inner: &Inner, start: &[u8]) -> bool {
-    let head = Head::read(start);
-    warn!(peer = %inner.name, id = ?head.id, limit = MAX_LINE_BYTES, "line from peer too long");
-    let error = RpcError::new(INVALID_REQUEST, line_too_long());
-    match head {
-        Head {
-            id: Some(id),
-            request: true,
-            ..
-        } => inner.write(&response(id, Err(error))),
-        Head {
-            id: Some(id),
-            response: true,
-            ..
-        } => inner.settle(&id, Err(error)),
-        _ => return false,
-    }
-    true
-}
-
-/// What the start of a line too long to parse says about it.
-#[derive(Default)]
-struct Head {
-    id: Option<Value>,
-    request: bool,
-    response: bool,
-}
-
-impl Head {
-    /// Reads keys only until the id and the kind are known, so the line may
-    /// be cut off after them.
-    fn read(start: &[u8]) -> Self {
-        let mut head = Self::default();
-        let _ = (&mut head).deserialize(&mut serde_json::Deserializer::from_slice(start));
-        head
-    }
-
-    fn known(&self) -> bool {
-        self.id.is_some() && (self.request || self.response)
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for &mut Head {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for &mut Head {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(EXPECTING_MESSAGE)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                ID => self.id = Some(map.next_value()?),
-                METHOD => self.request = true,
-                RESULT | ERROR => self.response = true,
-                _ => {}
-            }
-            if self.known() {
-                break;
-            }
-            if key != ID {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -929,15 +797,18 @@ fn response(id: Value, result: Result<Value, RpcError>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use serde_json::{Value, json};
     use test_case::test_case;
+    use tokio::io::sink;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::sync::oneshot;
 
     use super::{
         CLOSED_OUTPUT, Connection, Handler, ID, INVALID_PARAMS, INVALID_REQUEST, JSONRPC,
-        JSONRPC_VERSION, LINE_TOO_LONG, MALFORMED_ERROR, MAX_LINE_BYTES, METHOD, METHOD_NOT_FOUND,
-        Notification, PARAMS, PARSE_ERROR, REQUEST_CANCELLED, Request, RpcError,
+        JSONRPC_VERSION, MALFORMED_ERROR, METHOD, METHOD_NOT_FOUND, NOISE_BYTES_MAX, Notification,
+        ONLY_NOISE, PARAMS, PARSE_ERROR, REQUEST_CANCELLED, Request, RpcError,
     };
     use crate::testing::{PEER, RawPeer, cancel_request, connect, notification, request};
 
@@ -950,8 +821,6 @@ mod tests {
     const FOLLOW_UP_ID: i64 = 8;
     const UNKNOWN_ID: i64 = 99;
     const NOTIFICATION_COUNT: i64 = 5;
-    const PAD_MARK: &str = "@pad@";
-    const PAD_BYTE: u8 = b'x';
     const NOT_A_REQUEST: &str = "the handler expected a request";
     const NOT_A_NOTIFICATION: &str = "the handler expected a notification";
     const STILL_WRITING: &str = "the output ends once every handle is gone";
@@ -1000,17 +869,6 @@ mod tests {
 
     fn peer_gone() -> RpcError {
         RpcError::internal(format!("{PEER} {CLOSED_OUTPUT}"))
-    }
-
-    /// A line one byte over the limit, padded where `head` holds [`PAD_MARK`].
-    fn oversized(head: &Value) -> Vec<u8> {
-        let head = head.to_string();
-        let (before, after) = head.split_once(PAD_MARK).unwrap();
-        let mut line = Vec::with_capacity(MAX_LINE_BYTES + 1);
-        line.extend_from_slice(before.as_bytes());
-        line.resize(MAX_LINE_BYTES + 1 - after.len(), PAD_BYTE);
-        line.extend_from_slice(after.as_bytes());
-        line
     }
 
     /// The follow-up request is answered, so the connection still reads.
@@ -1143,45 +1001,18 @@ mod tests {
         assert_follow_up_served(&mut peer, &mut seen).await;
     }
 
+    /// As behind an ssh that runs something else there.
+    #[test_case(b"x" ; "without_a_line_break")]
+    #[test_case(b"Welcome to the machine that you did not want\n" ; "line_by_line")]
     #[tokio::test]
-    async fn an_oversized_request_is_answered_and_reading_goes_on() {
-        let (_conn, mut peer, mut seen) = recorded();
-        let head = request(json!(PEER_ID), ECHO, json!({ "text": PAD_MARK }));
-        peer.send_line(&oversized(&head)).await;
+    async fn a_peer_that_only_makes_noise_is_given_up(noise: &[u8]) {
+        let said = noise.repeat(NOISE_BYTES_MAX / noise.len() + 1);
+        let ignored = Recorder(unbounded_channel().0);
+        let conn = Connection::new(PEER, Cursor::new(said), sink(), |_| ignored);
 
-        let answer = peer.recv().await;
-        assert_eq!(answer["id"], PEER_ID);
-        assert_eq!(answer["error"]["code"], INVALID_REQUEST);
-        assert_follow_up_served(&mut peer, &mut seen).await;
-    }
+        let error = conn.request(ECHO, Value::Null).await.unwrap_err();
 
-    /// Nobody waits for an answer to it, so only the end of the connection tells of the
-    /// gap.
-    #[tokio::test]
-    async fn an_oversized_notification_ends_the_connection() {
-        let (conn, mut peer, mut seen) = recorded();
-        let pending = conn.request(ECHO, Value::Null);
-        peer.recv().await;
-        let head = notification(ECHO, json!({ "text": PAD_MARK }));
-        peer.send_line(&oversized(&head)).await;
-
-        let error = pending.await.unwrap_err();
-        assert!(error.message.contains(LINE_TOO_LONG), "{error}");
-        assert!(matches!(seen.recv().await, Some(Seen::Closed(told)) if told == error));
-        assert!(peer.ended().await, "{NOT_SHUT}");
-    }
-
-    #[tokio::test]
-    async fn oversized_answer_fails_its_request() {
-        let (conn, mut peer, _seen) = recorded();
-        let pending = conn.request(ECHO, Value::Null);
-        let sent = peer.recv().await;
-
-        let head =
-            json!({"id": sent["id"], "jsonrpc": JSONRPC_VERSION, "result": {"text": PAD_MARK}});
-        peer.send_line(&oversized(&head)).await;
-
-        assert_eq!(pending.await.unwrap_err().code, INVALID_REQUEST);
+        assert!(error.message.contains(ONLY_NOISE), "{error}");
     }
 
     #[tokio::test]

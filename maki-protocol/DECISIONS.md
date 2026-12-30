@@ -879,13 +879,13 @@ the wire at once. `ListFilter` defaults every field, so `{}` lists all.
   command's events reach the client before its ack (decision 15). It reads them outside
   tokio's coop budget, which would otherwise report a full stream as empty. A
   subscribe's answer goes out before its stream's first event.
-- **Long lines.** A line takes 32 MiB. A live event that is longer, like the whole
-  transcript after a rewrite, ends its stream, and the client comes back to a catch-up
-  in pieces. The log keeps less than a line, so it never replays such an event. In a
-  catch-up, a message or an output that fits no line is replaced by a text that names its
-  size, and any other event by a `Notice`. A reader that has to skip a line fails the
-  request it belongs to, or ends the connection if it names none. A client in the host's
-  process has no lines and gets everything.
+- **Long lines.** Dec 30. A line is as long as its message. Both ends are the user's own, and a
+  limit cost him the message. Only a catch-up comes in pieces, so one message or output is the
+  longest line there is. Nothing else crosses in its direction meanwhile. The probe of the link
+  counts bytes that move, so it does not take that for a dead link.
+- **Noise.** A peer may say 1 MiB ahead of its first message, like the greeting of a shell behind
+  ssh. If no message is in it, the connection ends and says so. That bounds what another program
+  there can fill the memory with. Only the user can get to the socket (decision 27).
 - **Backpressure.** The writer reads a stream only while less than 1 MiB of output waits
   for the client, also as it writes what comes ahead of an answer. A slow client falls
   behind on the host, which drops it after `feed_capacity` events and lets it resume

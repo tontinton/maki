@@ -10,7 +10,6 @@
 mod contract;
 mod frontend;
 mod serve;
-mod too_long;
 
 pub(crate) use frontend::Seats;
 pub(crate) use serve::serve;
@@ -31,7 +30,7 @@ const CAPABILITY: &str = "sh.maki/session_api";
 /// What this build speaks: the hash of all that crosses between two makis, so
 /// nobody can forget to raise it. Two builds of one wire understand each other,
 /// and no others try. `the_wire_is_the_hash_of_its_schema` says what to set.
-pub(crate) const WIRE: u64 = 0xa4ae_79f5_7698_9673;
+pub(crate) const WIRE: u64 = 0x0787_5a85_e391_8eb7;
 /// The ACP version a maki peer's `initialize` names, so a host that only
 /// speaks ACP still answers it, and says which version it picked.
 const ACP_VERSION: u64 = 2;
@@ -252,7 +251,7 @@ mod tests {
         include_str!("../../../maki-protocol/src/snapshots/maki_protocol__tests__schema.snap");
     const END_OF_HEADER: &str = "---";
     /// Change the word when something on the wire takes another meaning and keeps its shape.
-    const MEANING: &str = "queued until told";
+    const MEANING: &str = "lines of any length";
     const TAKEN_FOR_NATIVE: &str = "a host of another wire was taken for one of this";
     const LEFT_WITHOUT_A_WORD: &str = "a maki client was taken for an editor";
 

@@ -39,10 +39,10 @@ use super::{
     subscriber, to_value,
 };
 use crate::connection::{
-    ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, MAX_LINE_BYTES, PARAMS, RpcError, lock,
+    ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, PARAMS, RpcError, lock,
 };
 use crate::native::{END, SEND, SendParams, Tagged, rpc_error};
-use crate::outbox::{CLOSED, OFFLINE, Outbox, RESTARTED, TAKEN_BACK, TOO_LONG, UNANSWERED};
+use crate::outbox::{CLOSED, OFFLINE, Outbox, RESTARTED, TAKEN_BACK, UNANSWERED};
 use crate::remote_host::{DialedReader, DialedWriter, Dialer, HOST_GONE, RemoteHost, transport};
 use crate::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY, RawPeer, notification};
 
@@ -1247,8 +1247,8 @@ async fn a_host_that_knows_no_subscription_ends_its_stream(how: LetsGo) {
     }
 }
 
-/// A failure that would only come back, like of a line over the limit, is
-/// the command's end and holds up none behind it.
+/// A failure that would only come back is the command's end and holds up none
+/// behind it.
 #[tokio::test(start_paused = true)]
 async fn a_command_the_wire_cannot_carry_is_refused() {
     let (dialer, [mut host]) = scripted::<1>();
@@ -1262,17 +1262,6 @@ async fn a_command_the_wire_cannot_carry_is_refused() {
     accept(&mut host, &asked).await;
     assert_eq!(guarded(ack).await, Err(transport(PROMPT)));
     assert_eq!(guarded(next).await, Ok(CommandAck::Accepted));
-}
-
-/// The host would refuse it only once all of it got there, with an Esc waiting behind it.
-#[tokio::test(start_paused = true)]
-async fn a_command_longer_than_a_line_is_refused_at_once() {
-    let (dialer, [mut host]) = scripted::<1>();
-    let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
-    let long = text(PROMPT[..1].repeat(MAX_LINE_BYTES));
-    let refused = outbox.post(key(FIRST), long).now_or_never();
-    assert_eq!(refused, Some(Err(transport(TOO_LONG))));
 }
 
 /// The client went away first, and the peer never ends its side.

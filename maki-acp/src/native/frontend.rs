@@ -11,8 +11,8 @@ use std::task::{Context, Poll};
 
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
-    ApiError, Command, EventStream, Sequenced, SessionApi, SessionEvent, SessionId,
-    SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Command, EventStream, Sequenced, SessionApi, SessionId, SubscribeRequest,
+    Subscription, SubscriptionId,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -23,7 +23,7 @@ use tracing::{debug, warn};
 use super::{
     CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed, OPEN,
     SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialize,
-    rpc_error, too_long,
+    rpc_error,
 };
 use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
@@ -171,7 +171,6 @@ struct Open {
     subscription: SubscriptionId,
     session: SessionId,
     events: EventStream,
-    is_caught_up: bool,
 }
 
 impl Handler for Native {
@@ -399,7 +398,6 @@ async fn attach(
                 subscription: id,
                 session,
                 events,
-                is_caught_up: false,
             };
             let _ = writes.send(Write::Attach {
                 open,
@@ -531,64 +529,20 @@ impl Writer {
     }
 
     /// `None` tells the client the host ended the stream.
-    fn event(&mut self, tag: StreamTag, event: Option<Sequenced>) {
-        let Some(told) = event else {
-            return self.end(tag);
-        };
-        let is_caught_up = matches!(told.event, SessionEvent::ReplayComplete);
-        let Err(bytes) = self.tell(tag, &told) else {
-            if is_caught_up && let Some(open) = self.streams.get_mut(tag) {
-                open.is_caught_up = true;
+    fn event(&self, tag: StreamTag, event: Option<Sequenced>) {
+        let (method, params) = match event {
+            Some(sequenced) => {
+                let event = Event {
+                    stream: tag,
+                    sequenced,
+                };
+                (EVENT, encode(event))
             }
-            return;
+            None => (END, encode(Tagged { stream: tag })),
         };
-        warn!(
-            stream = tag,
-            seq = told.seq.0,
-            bytes,
-            "an event fits no line"
-        );
-        self.fits_no_line(tag, told, bytes);
-    }
-
-    /// A live event ends the stream, as for a client that fell behind. The log keeps no
-    /// event this long, so the client comes back to a catch-up, which has the
-    /// transcript in pieces. What fits no line there gets a stand-in.
-    fn fits_no_line(&mut self, tag: StreamTag, mut told: Sequenced, bytes: usize) {
-        if self
-            .streams
-            .get_mut(tag)
-            .is_some_and(|open| open.is_caught_up)
-        {
-            self.streams.release(tag);
-            return self.end(tag);
-        }
-        told.event = too_long::shortened(told.event, bytes);
-        if self.tell(tag, &told).is_err() {
-            told.event = too_long::left_out(bytes);
-            let _ = self.tell(tag, &told);
-        }
-    }
-
-    /// Fails with the length of a line the client would not read.
-    fn tell(&self, tag: StreamTag, sequenced: &Sequenced) -> Result<(), usize> {
-        let event = Event {
-            stream: tag,
-            sequenced,
-        };
-        match encode(event) {
-            Ok(params) => self.conn.notify_in_a_line(EVENT, params),
-            Err(e) => {
-                warn!(stream = tag, error = %e, "could not encode an event");
-                Ok(())
-            }
-        }
-    }
-
-    fn end(&self, tag: StreamTag) {
-        match encode(Tagged { stream: tag }) {
-            Ok(params) => self.conn.notify(END, params),
-            Err(e) => warn!(stream = tag, error = %e, "could not encode the end of a stream"),
+        match params {
+            Ok(params) => self.conn.notify(method, params),
+            Err(e) => warn!(stream = tag, method, error = %e, "could not encode a notification"),
         }
     }
 }
@@ -610,10 +564,6 @@ struct Streams {
 }
 
 impl Streams {
-    fn get_mut(&mut self, tag: StreamTag) -> Option<&mut Open> {
-        self.open.iter_mut().find(|open| open.tag == tag)
-    }
-
     fn release(&mut self, tag: StreamTag) {
         self.open.retain(|open| open.tag != tag);
     }
@@ -727,7 +677,6 @@ mod tests {
             events: Box::pin(pieces.inspect(move |_| {
                 counted.fetch_add(1, Ordering::Relaxed);
             })),
-            is_caught_up: false,
         });
         let running = tokio::spawn(writer.run());
 
