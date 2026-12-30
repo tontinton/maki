@@ -569,7 +569,9 @@ impl App {
         };
         let (outcome, text) = match call.status {
             ToolStatus::Done => (TaskOutcome::Done, DONE_TEXT),
-            ToolStatus::Error | ToolStatus::Cancelled => (TaskOutcome::Error, ERROR_TEXT),
+            ToolStatus::Error | ToolStatus::Cancelled | ToolStatus::Lost => {
+                (TaskOutcome::Error, ERROR_TEXT)
+            }
             _ => return,
         };
         self.chats[idx].mark_finished(outcome, text);
@@ -1470,7 +1472,7 @@ mod tests {
     #[test_case(None ; "on_the_turn")]
     #[test_case(Some((TaskEnd::Finished, TaskStatus::Done, BackgroundOutcome::Done)) ; "moved_and_done")]
     #[test_case(Some((TaskEnd::Cancelled, TaskStatus::Cancelled, BackgroundOutcome::Cancelled)) ; "moved_and_cancelled")]
-    #[test_case(Some((TaskEnd::Lost, TaskStatus::Error, BackgroundOutcome::Error)) ; "moved_and_lost")]
+    #[test_case(Some((TaskEnd::Lost, TaskStatus::Error, BackgroundOutcome::Lost)) ; "moved_and_lost")]
     fn the_same_call_id_in_a_subagent_is_another_call(
         moved: Option<(TaskEnd, TaskStatus, BackgroundOutcome)>,
     ) {

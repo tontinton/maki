@@ -395,8 +395,9 @@ impl Call {
         let told = &mut self.told;
         told.status = match end {
             TaskEnd::Finished => ToolStatus::Done,
-            TaskEnd::Failed | TaskEnd::Lost => ToolStatus::Error,
+            TaskEnd::Failed => ToolStatus::Error,
             TaskEnd::Cancelled => ToolStatus::Cancelled,
+            TaskEnd::Lost => ToolStatus::Lost,
         };
         told.backgrounded = false;
         // An end that beat its receipt was taken in before the move.
@@ -1544,7 +1545,7 @@ fn model_spec(provider: &str, model: &str) -> String {
     }
 }
 
-fn saturate(count: impl TryInto<u32>) -> u32 {
+pub(crate) fn saturate(count: impl TryInto<u32>) -> u32 {
     count.try_into().unwrap_or(u32::MAX)
 }
 
@@ -2797,7 +2798,7 @@ mod tests {
     #[test_case(TaskEnd::Finished, true, ToolStatus::Done, FILE_TEXT ; "finished")]
     #[test_case(TaskEnd::Failed, true, ToolStatus::Error, FILE_TEXT ; "failed")]
     #[test_case(TaskEnd::Cancelled, true, ToolStatus::Cancelled, FILE_TEXT ; "cancelled")]
-    #[test_case(TaskEnd::Lost, false, ToolStatus::Error, RECEIPT ; "lost")]
+    #[test_case(TaskEnd::Lost, false, ToolStatus::Lost, RECEIPT ; "lost")]
     fn a_moved_calls_end_sets_its_status_and_output(
         end: TaskEnd,
         replied: bool,

@@ -571,12 +571,12 @@ impl BackgroundOutcome {
         }
     }
 
-    /// The status of a moved call that ended. A lost one reads as failed,
-    /// since only its observation says more.
+    /// The status of a moved call that ended.
     pub fn of_ended_call(status: &WireToolStatus) -> Self {
         match status {
             WireToolStatus::Error => Self::Error,
             WireToolStatus::Cancelled => Self::Cancelled,
+            WireToolStatus::Lost => Self::Lost,
             _ => Self::Done,
         }
     }

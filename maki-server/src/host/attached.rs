@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
+use futures::{StreamExt, stream};
 #[cfg(any(test, feature = "testing"))]
 use maki_agent::Envelope;
 use maki_agent::headless::{AttachedParams, Connector};
@@ -295,6 +296,7 @@ impl AttachingHost {
             history: prefix,
             // Its frontend draws them from the session itself.
             earlier: Vec::new(),
+            rows: stream::empty().boxed(),
             context_window,
             context_cap: config.context_window,
             carried: None,

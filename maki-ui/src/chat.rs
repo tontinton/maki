@@ -2900,6 +2900,7 @@ mod tests {
     #[test_case(WireStatus::Done, BackgroundOutcome::Done ; "finished")]
     #[test_case(WireStatus::Error, BackgroundOutcome::Error ; "failed")]
     #[test_case(WireStatus::Cancelled, BackgroundOutcome::Cancelled ; "stopped")]
+    #[test_case(WireStatus::Lost, BackgroundOutcome::Lost ; "lost")]
     fn a_moved_row_keeps_its_receipt_and_learns_the_outcome(
         status: WireStatus,
         outcome: BackgroundOutcome,

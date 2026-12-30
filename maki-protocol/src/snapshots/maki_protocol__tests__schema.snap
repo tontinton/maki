@@ -44,10 +44,6 @@ expression: catalog()
   ],
   "Ask": [
     {
-      "file_context": {
-        "old_text": "hello",
-        "path": "/work/src/main.rs"
-      },
       "project_answers": "session_until_trusted",
       "raw_input": {
         "command": "hello"
@@ -551,16 +547,6 @@ expression: catalog()
     "auth",
     "other"
   ],
-  "FileContext": [
-    {
-      "old_text": "hello",
-      "path": "/work/src/main.rs"
-    },
-    {
-      "old_text": null,
-      "path": "/work/src/main.rs"
-    }
-  ],
   "FileSearch": [
     {
       "cwd": "/work",
@@ -575,27 +561,47 @@ expression: catalog()
       ]
     }
   ],
-  "GrepFile": [
+  "GrepFileEntry": [
     {
       "groups": [
-        [
-          {
-            "cut": false,
-            "is_match": true,
-            "line": 3,
-            "text": "hello"
-          }
-        ]
+        {
+          "lines": [
+            {
+              "cut": true,
+              "is_match": true,
+              "line_nr": 3,
+              "text": "hello"
+            }
+          ]
+        }
       ],
       "path": "/work/src/main.rs"
     }
   ],
   "GrepLine": [
     {
+      "cut": true,
+      "is_match": true,
+      "line_nr": 3,
+      "text": "hello"
+    },
+    {
       "cut": false,
       "is_match": true,
-      "line": 3,
+      "line_nr": 3,
       "text": "hello"
+    }
+  ],
+  "GrepMatchGroup": [
+    {
+      "lines": [
+        {
+          "cut": true,
+          "is_match": true,
+          "line_nr": 3,
+          "text": "hello"
+        }
+      ]
     }
   ],
   "HostInfo": [
@@ -615,7 +621,33 @@ expression: catalog()
     "image/gif",
     "image/webp"
   ],
-  "InstructionFile": [
+  "InlineStyle": [
+    {
+      "bg": 4,
+      "bold": true,
+      "dim": false,
+      "fg": [
+        255,
+        0,
+        0
+      ],
+      "italic": false,
+      "reversed": false,
+      "strikethrough": false,
+      "underline": false
+    },
+    {
+      "bg": null,
+      "bold": false,
+      "dim": false,
+      "fg": null,
+      "italic": false,
+      "reversed": false,
+      "strikethrough": false,
+      "underline": false
+    }
+  ],
+  "InstructionBlock": [
     {
       "content": "hello",
       "path": "/work/src/main.rs"
@@ -623,22 +655,25 @@ expression: catalog()
   ],
   "LineLayout": [
     {
-      "lines": 3,
-      "max_width": 80,
-      "type": "markdown"
+      "Markdown": {
+        "lines": 3,
+        "max_width": 80
+      }
     },
     {
-      "dropped": 4,
-      "lines": 3,
-      "max_lines": 2,
-      "open_lines": 9,
-      "tail": true,
-      "type": "fold"
+      "Fold": {
+        "dropped": 4,
+        "lines": 3,
+        "max_lines": 2,
+        "open_lines": 9,
+        "tail": true
+      }
     },
     {
-      "flush": true,
-      "tail": 2,
-      "type": "row"
+      "Row": {
+        "flush": true,
+        "tail": 2
+      }
     }
   ],
   "ListFilter": [
@@ -895,10 +930,6 @@ expression: catalog()
   ],
   "PermissionAsk": [
     {
-      "file_context": {
-        "old_text": "hello",
-        "path": "/work/src/main.rs"
-      },
       "project_answers": "session_until_trusted",
       "raw_input": {
         "command": "hello"
@@ -911,7 +942,6 @@ expression: catalog()
       "tool_call": "toolu_01"
     },
     {
-      "file_context": null,
       "project_answers": "session_until_trusted",
       "raw_input": {
         "command": "hello"
@@ -961,24 +991,6 @@ expression: catalog()
         }
       ]
     }
-  ],
-  "PlanEntry": [
-    {
-      "content": "hello",
-      "priority": "high",
-      "status": "in_progress"
-    }
-  ],
-  "PlanPriority": [
-    "high",
-    "medium",
-    "low"
-  ],
-  "PlanStatus": [
-    "pending",
-    "in_progress",
-    "completed",
-    "cancelled"
   ],
   "Policy": [
     {
@@ -1370,8 +1382,7 @@ expression: catalog()
           "spans": [
             {
               "style": {
-                "name": "keyword",
-                "type": "named"
+                "Named": "keyword"
               },
               "text": "hello"
             }
@@ -1380,26 +1391,28 @@ expression: catalog()
         "id": "toolu_01",
         "moved_at": 1700000000000,
         "output": {
-          "content": {
-            "new_text": "hello",
-            "old_text": null,
-            "path": "/work/src/main.rs",
-            "summary": "hello",
-            "type": "diff"
-          },
-          "images": [
-            {
-              "data": "iVBORw0KGgo=",
-              "media_type": "image/png"
-            }
-          ],
-          "instructions": [
-            {
-              "content": "hello",
-              "path": "/work/src/main.rs"
-            }
-          ],
-          "text": "hello"
+          "Plain": {
+            "images": [
+              {
+                "data": "iVBORw0KGgo=",
+                "media_type": "image/png",
+                "type": "base64"
+              }
+            ],
+            "instructions": [
+              {
+                "content": "hello",
+                "path": "/work/src/main.rs"
+              }
+            ],
+            "loaded_tools": [
+              "bash"
+            ],
+            "state": {
+              "command": "hello"
+            },
+            "text": "hello"
+          }
         },
         "parts": [
           {
@@ -1427,8 +1440,7 @@ expression: catalog()
             "spans": [
               {
                 "style": {
-                  "name": "keyword",
-                  "type": "named"
+                  "Named": "keyword"
                 },
                 "text": "hello"
               }
@@ -1447,8 +1459,7 @@ expression: catalog()
             "spans": [
               {
                 "style": {
-                  "name": "keyword",
-                  "type": "named"
+                  "Named": "keyword"
                 },
                 "text": "hello"
               }
@@ -1594,7 +1605,6 @@ expression: catalog()
       "type": "notice"
     },
     {
-      "content": "hello",
       "path": "/work/src/main.rs",
       "shown": true,
       "type": "plan_file"
@@ -1937,44 +1947,71 @@ expression: catalog()
       "type": "ended"
     }
   ],
-  "SpanColor": [
+  "SnapshotLine": [
     {
-      "b": 0,
-      "g": 0,
-      "r": 255,
-      "type": "rgb"
+      "spans": [
+        {
+          "style": {
+            "Named": "keyword"
+          },
+          "text": "hello"
+        }
+      ]
     },
     {
-      "index": 4,
-      "type": "ansi"
-    },
-    {
-      "type": "terminal"
+      "layout": {
+        "Markdown": {
+          "lines": 1,
+          "max_width": 80
+        }
+      },
+      "spans": [
+        {
+          "style": {
+            "Named": "keyword"
+          },
+          "text": "hello"
+        }
+      ]
     }
   ],
-  "SpanStyle": [
+  "SnapshotSpan": [
     {
-      "type": "default"
-    },
-    {
-      "name": "keyword",
-      "type": "named"
-    },
-    {
-      "bg": null,
-      "bold": true,
-      "dim": false,
-      "fg": {
-        "b": 0,
-        "g": 0,
-        "r": 255,
-        "type": "rgb"
+      "style": {
+        "Named": "keyword"
       },
-      "italic": false,
-      "reversed": false,
-      "strikethrough": false,
-      "type": "inline",
-      "underline": false
+      "text": "hello"
+    }
+  ],
+  "SpanColor": [
+    [
+      255,
+      0,
+      0
+    ],
+    4,
+    "default"
+  ],
+  "SpanStyle": [
+    "Default",
+    {
+      "Named": "keyword"
+    },
+    {
+      "Inline": {
+        "bg": 4,
+        "bold": true,
+        "dim": false,
+        "fg": [
+          255,
+          0,
+          0
+        ],
+        "italic": false,
+        "reversed": false,
+        "strikethrough": false,
+        "underline": false
+      }
     }
   ],
   "StartConfig": [
@@ -2002,44 +2039,6 @@ expression: catalog()
     "tool_use",
     "max_tokens",
     "refusal"
-  ],
-  "StyledLine": [
-    {
-      "spans": [
-        {
-          "style": {
-            "name": "keyword",
-            "type": "named"
-          },
-          "text": "hello"
-        }
-      ]
-    },
-    {
-      "layout": {
-        "lines": 1,
-        "max_width": 80,
-        "type": "markdown"
-      },
-      "spans": [
-        {
-          "style": {
-            "name": "keyword",
-            "type": "named"
-          },
-          "text": "hello"
-        }
-      ]
-    }
-  ],
-  "StyledSpan": [
-    {
-      "style": {
-        "name": "keyword",
-        "type": "named"
-      },
-      "text": "hello"
-    }
   ],
   "SubagentEnd": [
     {
@@ -2125,6 +2124,56 @@ expression: catalog()
     "cancelled",
     "lost"
   ],
+  "TextOutput": [
+    {
+      "images": [
+        {
+          "data": "iVBORw0KGgo=",
+          "media_type": "image/png",
+          "type": "base64"
+        }
+      ],
+      "instructions": [
+        {
+          "content": "hello",
+          "path": "/work/src/main.rs"
+        }
+      ],
+      "loaded_tools": [
+        "bash"
+      ],
+      "state": {
+        "command": "hello"
+      },
+      "text": "hello"
+    },
+    {
+      "text": "hello"
+    }
+  ],
+  "TodoItem": [
+    {
+      "content": "hello",
+      "priority": "high",
+      "status": "in_progress"
+    },
+    {
+      "content": "hello",
+      "priority": "medium",
+      "status": "in_progress"
+    }
+  ],
+  "TodoPriority": [
+    "high",
+    "medium",
+    "low"
+  ],
+  "TodoStatus": [
+    "pending",
+    "in_progress",
+    "completed",
+    "cancelled"
+  ],
   "TokenUsage": [
     {
       "cache_creation": 5,
@@ -2140,8 +2189,7 @@ expression: catalog()
           "spans": [
             {
               "style": {
-                "name": "keyword",
-                "type": "named"
+                "Named": "keyword"
               },
               "text": "hello"
             }
@@ -2157,8 +2205,7 @@ expression: catalog()
           "spans": [
             {
               "style": {
-                "name": "keyword",
-                "type": "named"
+                "Named": "keyword"
               },
               "text": "hello"
             }
@@ -2175,8 +2222,7 @@ expression: catalog()
           "spans": [
             {
               "style": {
-                "name": "keyword",
-                "type": "named"
+                "Named": "keyword"
               },
               "text": "hello"
             }
@@ -2198,8 +2244,7 @@ expression: catalog()
         "spans": [
           {
             "style": {
-              "name": "keyword",
-              "type": "named"
+              "Named": "keyword"
             },
             "text": "hello"
           }
@@ -2208,26 +2253,28 @@ expression: catalog()
       "id": "toolu_01",
       "moved_at": 1700000000000,
       "output": {
-        "content": {
-          "new_text": "hello",
-          "old_text": null,
-          "path": "/work/src/main.rs",
-          "summary": "hello",
-          "type": "diff"
-        },
-        "images": [
-          {
-            "data": "iVBORw0KGgo=",
-            "media_type": "image/png"
-          }
-        ],
-        "instructions": [
-          {
-            "content": "hello",
-            "path": "/work/src/main.rs"
-          }
-        ],
-        "text": "hello"
+        "Plain": {
+          "images": [
+            {
+              "data": "iVBORw0KGgo=",
+              "media_type": "image/png",
+              "type": "base64"
+            }
+          ],
+          "instructions": [
+            {
+              "content": "hello",
+              "path": "/work/src/main.rs"
+            }
+          ],
+          "loaded_tools": [
+            "bash"
+          ],
+          "state": {
+            "command": "hello"
+          },
+          "text": "hello"
+        }
       },
       "parts": [
         {
@@ -2269,85 +2316,6 @@ expression: catalog()
   "ToolCallId": [
     "toolu_01"
   ],
-  "ToolContent": [
-    {
-      "new_text": "hello",
-      "old_text": "hello",
-      "path": "/work/src/main.rs",
-      "summary": "hello",
-      "type": "diff"
-    },
-    {
-      "instructions": [
-        {
-          "content": "hello",
-          "path": "/work/src/main.rs"
-        }
-      ],
-      "lines": [
-        "hello"
-      ],
-      "path": "/work/src/main.rs",
-      "start_line": 3,
-      "total_lines": 40,
-      "type": "read_code"
-    },
-    {
-      "byte_count": 5,
-      "lines": [
-        "hello"
-      ],
-      "path": "/work/src/main.rs",
-      "type": "write_code"
-    },
-    {
-      "entries": [
-        {
-          "content": "hello",
-          "priority": "high",
-          "status": "in_progress"
-        }
-      ],
-      "type": "todo_list"
-    },
-    {
-      "files": [
-        {
-          "groups": [
-            [
-              {
-                "cut": false,
-                "is_match": true,
-                "line": 3,
-                "text": "hello"
-              }
-            ]
-          ],
-          "path": "/work/src/main.rs"
-        }
-      ],
-      "type": "grep_result"
-    },
-    {
-      "image": {
-        "data": "iVBORw0KGgo=",
-        "media_type": "image/png"
-      },
-      "type": "image"
-    },
-    {
-      "type": "markdown"
-    },
-    {
-      "files": [
-        {
-          "content": "hello",
-          "path": "/work/src/main.rs"
-        }
-      ],
-      "type": "instructions"
-    }
-  ],
   "ToolInfo": [
     {
       "name": "bash"
@@ -2355,30 +2323,126 @@ expression: catalog()
   ],
   "ToolOutput": [
     {
-      "content": {
-        "new_text": "hello",
-        "old_text": null,
-        "path": "/work/src/main.rs",
-        "summary": "hello",
-        "type": "diff"
-      },
-      "images": [
-        {
-          "data": "iVBORw0KGgo=",
-          "media_type": "image/png"
-        }
-      ],
-      "instructions": [
-        {
-          "content": "hello",
-          "path": "/work/src/main.rs"
-        }
-      ],
-      "text": "hello"
+      "Plain": {
+        "images": [
+          {
+            "data": "iVBORw0KGgo=",
+            "media_type": "image/png",
+            "type": "base64"
+          }
+        ],
+        "instructions": [
+          {
+            "content": "hello",
+            "path": "/work/src/main.rs"
+          }
+        ],
+        "loaded_tools": [
+          "bash"
+        ],
+        "state": {
+          "command": "hello"
+        },
+        "text": "hello"
+      }
     },
     {
-      "content": null,
-      "text": "hello"
+      "Markdown": {
+        "text": "hello"
+      }
+    },
+    {
+      "ReadCode": {
+        "instructions": [
+          {
+            "content": "hello",
+            "path": "/work/src/main.rs"
+          }
+        ],
+        "lines": [
+          "hello"
+        ],
+        "path": "/work/src/main.rs",
+        "start_line": 3,
+        "total_lines": 40
+      }
+    },
+    {
+      "ReadDir": {
+        "text": "hello"
+      }
+    },
+    {
+      "Diff": {
+        "after": "hello",
+        "before": "hello",
+        "path": "/work/src/main.rs",
+        "summary": "hello"
+      }
+    },
+    {
+      "TodoList": [
+        {
+          "content": "hello",
+          "priority": "high",
+          "status": "in_progress"
+        }
+      ]
+    },
+    {
+      "WriteCode": {
+        "byte_count": 5,
+        "lines": [
+          "hello"
+        ],
+        "path": "/work/src/main.rs"
+      }
+    },
+    {
+      "GrepResult": {
+        "entries": [
+          {
+            "groups": [
+              {
+                "lines": [
+                  {
+                    "cut": true,
+                    "is_match": true,
+                    "line_nr": 3,
+                    "text": "hello"
+                  }
+                ]
+              }
+            ],
+            "path": "/work/src/main.rs"
+          }
+        ]
+      }
+    },
+    {
+      "Batch": {
+        "text": "hello"
+      }
+    },
+    {
+      "Instructions": {
+        "blocks": [
+          {
+            "content": "hello",
+            "path": "/work/src/main.rs"
+          }
+        ]
+      }
+    },
+    {
+      "Image": {
+        "source": {
+          "data": "iVBORw0KGgo=",
+          "media_type": "image/png",
+          "type": "base64"
+        },
+        "text": "hello"
+      }
     }
   ],
   "ToolPart": [

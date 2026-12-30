@@ -88,7 +88,7 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `/tasks` (`Ctrl+X`) lists the main chat, the tasks that run and those that ended. `Enter` opens the tab of one, and `Ctrl+S` stops it. A call of a moved `batch` cannot stop alone, so Maki asks before it stops the whole batch.
 
-`@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it.
+`@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it. After the host restarted, it shows again once the agent writes the list anew.
 
 `/usage` shows the tokens and the cost of the session, and what is left of your plans. The host asks the providers for that with its own login. Providers go by the names that the `providers.toml` of the host [gives them](/docs/providers/).
 
@@ -119,13 +119,16 @@ Maki says so when you try something that does not work on a remote session yet:
 | Delete in `/tasks`, and the jobs, times and costs it lists on this machine | Run Maki on the host |
 | `Ctrl+Q` on a message to a subagent | The message shows above the input until the subagent reads it. Only what you sent from this terminal shows |
 | The plan panel | The file is on the host |
+| The "Plan complete" form | Press `Tab` for build mode and ask for the plan to be carried out |
 | A click that unfolds the output of a call | Ask the model for the part you need |
 | Tiers in `/model`, `/context model` | Run Maki on the host |
 | The spend by model in `/usage` | `/usage` has the tokens and the cost of the whole session |
 
 The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines, commands and `@` sources never show in a remote TUI.
 
-Code in the output of a call has the colors of your terminal's palette, not of your theme. The calls of an earlier process show their output as plain text, without diffs or colors.
+Code in the output of a call has the colors of your terminal's palette, not of your theme.
+
+When a host opens a stored session, its plugins draw the newest 100 calls again, so they look as they did before. They fill in shortly after the session shows. Older calls show their output as plain text. Notes that a plugin put beside a result, like the number of matches of a `grep`, are not stored and become a count of lines.
 
 ## Editors
 

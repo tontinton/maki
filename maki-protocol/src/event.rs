@@ -482,6 +482,8 @@ pub enum ToolStatus {
     Done,
     Error,
     Cancelled,
+    /// It moved to the background, and what ran it died before it had a result.
+    Lost,
 }
 
 /// A change to a call's rendered body, the ops of the agent's live tool

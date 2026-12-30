@@ -112,7 +112,7 @@ impl CallRow {
 fn row_status(status: &WireStatus) -> ToolStatus {
     match status {
         WireStatus::Done => ToolStatus::Success,
-        WireStatus::Error | WireStatus::Cancelled => ToolStatus::Error,
+        WireStatus::Error | WireStatus::Cancelled | WireStatus::Lost => ToolStatus::Error,
         WireStatus::Pending | WireStatus::Running => ToolStatus::InProgress,
     }
 }

@@ -39,6 +39,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use futures::future::join;
+use futures::{StreamExt, stream};
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
@@ -864,6 +865,7 @@ impl LocalHost {
         } = start;
         let stored = resumed.session.clone();
         let session = SessionId(resumed.id.to_string());
+        let reference = resumed.id.clone();
         resumed.history = opened_history(mem::take(&mut resumed.history), resumed.id.id());
         let history_cwd = stored
             .as_ref()
@@ -976,6 +978,12 @@ impl LocalHost {
             }
             None => Vec::new(),
         };
+        // Only a host that serves a wire has clients that cannot draw them.
+        let lua = self.params.lua.as_ref();
+        let rows = match (&settled, lua.filter(|_| settings.folder.is_some())) {
+            (Some(settled), Some(lua)) => earlier::rows(&earlier, settled, &reference, lua),
+            _ => stream::empty().boxed(),
+        };
         let carried = settled.map(|settled| carried(&settled, unpriced));
         let opening = Opening {
             session: session.clone(),
@@ -995,6 +1003,7 @@ impl LocalHost {
             usage_cwd: (self.params.keep == Keep::Tab).then_some(cell),
             history,
             earlier,
+            rows,
             context_window,
             context_cap,
             carried,

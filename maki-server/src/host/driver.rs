@@ -15,7 +15,8 @@ use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use futures::FutureExt;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use maki_agent::agent::{live_snapshot, retitle_live};
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
@@ -126,6 +127,10 @@ pub(super) struct Opening {
     ///
     /// [`earlier::told`]: super::earlier::told
     pub(super) earlier: Vec<Projected>,
+    /// The rows of those calls, see [`earlier::rows`].
+    ///
+    /// [`earlier::rows`]: super::earlier::rows
+    pub(super) rows: BoxStream<'static, Projected>,
     /// The window it runs with.
     pub(super) context_window: u32,
     /// The session's own cap on that window.
@@ -259,6 +264,8 @@ pub(super) struct Driver {
     gone: UnboundedReceiver<Gone>,
     lua: Option<LuaHost>,
     projection: Projection<fn() -> String>,
+    /// See [`Opening::rows`].
+    rows: BoxStream<'static, Projected>,
     lifecycle: Lifecycle,
     events: RuntimeEvents,
     events_ended: bool,
@@ -400,6 +407,7 @@ impl Driver {
             usage_cwd,
             history,
             earlier,
+            rows,
             context_window,
             context_cap,
             carried,
@@ -488,6 +496,7 @@ impl Driver {
             gone,
             lua,
             projection: Projection::new(mint as fn() -> String, settled.clone()),
+            rows,
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
             steering: runtime.steering(),
@@ -549,7 +558,8 @@ impl Driver {
     /// after requests, so an answer that arrives with its `deny_after` still
     /// wins. A wake comes after requests too, so a prompt or a hold sent before
     /// it goes first. A live tool body comes after them all, so a chatty call
-    /// can't starve them. The end comes last, once the session said everything.
+    /// can't starve them, and the rows of earlier turns after that. The end comes last,
+    /// once the session said everything.
     ///
     /// Each step ends in a checkpoint, but one that only streamed a piece of
     /// something, which stores nothing and comes by the thousand.
@@ -628,6 +638,13 @@ impl Driver {
                 () = self.projection.changed() => {
                     let projected = self.projection.sample();
                     self.publish_projected(projected, None);
+                }
+                // The file has none of it, so there is nothing to checkpoint.
+                Some(Projected { origin, event }) = self.rows.next(),
+                    if matches!(self.lifecycle, Lifecycle::Running(_)) =>
+                {
+                    self.log.publish(origin, None, event);
+                    continue;
                 }
                 finished = finished(&mut self.lifecycle) => {
                     panicked = panicked.or(finished.err());

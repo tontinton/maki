@@ -1037,6 +1037,7 @@ mod tests {
                 ToolStatus::Done,
                 ToolStatus::Error,
                 ToolStatus::Cancelled,
+                ToolStatus::Lost,
             ],
             ToolBodyPatch as "tool_body_patch" => [
                 ToolBodyPatch::Append { lines: vec![styled_line()] },

@@ -305,7 +305,7 @@ pub(crate) fn count_phrase(count: usize, one: &str, many_suffix: &str) -> String
 fn end_part(chat: &mut Chat, id: &str, status: &CallStatus, call_end: Option<TaskOutcome>) {
     let ending = match status {
         CallStatus::Done => Some(TaskOutcome::Done),
-        CallStatus::Error => Some(TaskOutcome::Error),
+        CallStatus::Error | CallStatus::Lost => Some(TaskOutcome::Error),
         CallStatus::Cancelled => Some(TaskOutcome::Cancelled),
         CallStatus::Pending | CallStatus::Running => call_end,
     };

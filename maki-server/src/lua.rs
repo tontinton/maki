@@ -13,11 +13,13 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(any(test, feature = "testing"))]
+use maki_agent::SessionEvents;
 use maki_agent::headless::PromptSlots;
 use maki_agent::prompt::ResolvedPrompts;
-#[cfg(any(test, feature = "testing"))]
-use maki_agent::{AgentEvent, SessionEvents};
-use maki_agent::{AgentMode, Envelope, EventSender, RunOrigin, SessionEndReason};
+use maki_agent::{
+    AgentEvent, AgentMode, BufferSnapshot, Envelope, EventSender, RunOrigin, SessionEndReason,
+};
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_lua::{EventHandle, MoveOutcome, RestoreItem};
@@ -30,6 +32,8 @@ use tokio::sync::oneshot;
 const ASK_PERMISSION: &str = "permission";
 const ASK_QUESTION: &str = "question";
 const ASK_AUTH: &str = "auth";
+/// Of what is said outside any run.
+const NO_RUN: u64 = 0;
 
 /// Hears all a session says, for tests that know it by that alone.
 #[cfg(any(test, feature = "testing"))]
@@ -125,6 +129,22 @@ impl LuaHost {
         while let Some(envelope) = drawn.recv().await {
             let _ = events.send_envelope(envelope);
         }
+    }
+
+    /// The body a call of a stored session had, as its plugin draws it again. `None` when no
+    /// plugin has such a tool, or it draws none. Waits for good on a plugin host that hangs.
+    pub(crate) async fn restored(&self, call: RestoreItem) -> Option<BufferSnapshot> {
+        let (reply, mut drawn) = unbounded_channel();
+        let reply = EventSender::new(reply, NO_RUN);
+        self.handle.request_restore(call, reply);
+        let mut body = None;
+        // To the end, as the header behind the body would be logged as undelivered.
+        while let Some(envelope) = drawn.recv().await {
+            if let AgentEvent::ToolSnapshot { snapshot, .. } = envelope.event {
+                body = Some(snapshot);
+            }
+        }
+        body
     }
 
     /// An install is a queued request, so this never waits on the Lua thread.

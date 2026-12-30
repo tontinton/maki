@@ -1167,8 +1167,8 @@ and without a UI the model's notice was the one trace of it, or nothing was when
 **Consequences.**
 - **Status.** The upsert sets `ended_at`, clears `backgrounded` and carries the final output.
   A call that finished is `Done`, one that failed `Error`, and one that anybody stopped
-  `Cancelled`, though a killed process mostly exits with an error. A lost call, whose work
-  died with its plugin host, is `Error`, and the observation its next run commits says
+  `Cancelled`, though a killed process mostly exits with an error. One whose work died with
+  its plugin host is `Lost`, as the observation its next run commits says with
   `TaskEnd::Lost`. A call that left no result keeps its receipt as its output.
 - **One end.** Whatever takes the call's entry out of the plugins' registry tells the host
   and settles the receipt. Only one taker finds the entry, so a cancel, a waiter or a dying
@@ -1980,7 +1980,7 @@ no subagent at all. The TUI reads those from the file, which no remote client ca
 - **They are settled.** Each call is over and each subagent has an `ended`, so a reset drops them as
   any other (decision 31), and nobody can cancel them or write to them. A call that moved has its
   `moved_at` and `ended_at`. The one that answered it says how it ended, and its text is the output.
-  One the session still owed an answer was lost with its process, which is `Error`. One that nobody
+  One the session still owed an answer was lost with its process, which is `Lost`. One that nobody
   answered and nobody waits for was stopped by the model, which is `Cancelled`.
 - **They are no work of this process.** They only go to the log. The recorder, the projection and
   the plugins hear nothing of them, so no file changes, no autocmd fires, nothing is billed and no
@@ -1991,8 +1991,14 @@ no subagent at all. The TUI reads those from the file, which no remote client ca
 - **Over the budget** the oldest have no `ToolCall`. A client shows the result the transcript has, as
   for a call whose output was never stored. One output that is too large by itself is left out and
   the ones before it still go. A subagent goes with its whole chat or not at all.
+- **Rows.** A host that serves clients over a wire has its plugins draw the newest 100 calls again,
+  as a TUI does for a tab on its own machine, those of the session ahead of those of its subagents.
+  It asks for one at a time, behind the opening, and each comes as a `ToolBody` once it is drawn. So
+  no client waits for them, and one that attaches later has them in its prefix. A plugin that hangs
+  leaves the plain output. No client asks for a row, as each would ask for the same ones and wait a
+  round trip for them. A diff has none, since clients draw it.
 - **What the file does not have** is left out: how long a call ran, who allowed it, the parts of a
-  moved call and its body as a plugin drew it. A subagent that failed says why, and of any other the
+  moved call and the note its plugin gave its result. A subagent that failed says why, and of any other the
   file knows only that it ended. One whose process went first is `Cancelled` and has no `ended_at`.
 - **Names.** The host asks the plugins for the headers of the newest 200 calls, as a live call does,
   for half a second in all. Any other call goes by its tool, and a client has its input.

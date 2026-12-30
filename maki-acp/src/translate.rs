@@ -143,7 +143,9 @@ pub fn tool_call(
         (ToolStatus::Running, None | Some(ToolStatus::Pending)) => {
             Some(tool_start(call, cwd, home))
         }
-        (ToolStatus::Done | ToolStatus::Error | ToolStatus::Cancelled, _) if was_open => {
+        (ToolStatus::Done | ToolStatus::Error | ToolStatus::Cancelled | ToolStatus::Lost, _)
+            if was_open =>
+        {
             Some(tool_done(call, cwd, home))
         }
         _ => None,
@@ -1229,6 +1231,7 @@ mod tests {
     #[test_case(ToolStatus::Done, "completed" ; "finished")]
     #[test_case(ToolStatus::Error, "failed" ; "failed")]
     #[test_case(ToolStatus::Cancelled, "failed" ; "cancelled")]
+    #[test_case(ToolStatus::Lost, "failed" ; "lost")]
     fn a_moved_calls_end_updates_the_call(status: ToolStatus, told: &str) {
         let receipt = HostToolCall {
             backgrounded: true,

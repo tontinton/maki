@@ -549,7 +549,7 @@ impl Case {
             Self::MovedCallIsCancelled => moved_call_is_cancelled(api, cwd).await,
             Self::MovedCallIsLost => moved_call_is_lost(api, cwd).await,
             Self::MovedCallEndsAsItMoves => {
-                moved_call_ends_on_its_own(api, cwd, ToolStatus::Error, DETACHED_RECEIPT).await;
+                moved_call_ends_on_its_own(api, cwd, ToolStatus::Lost, DETACHED_RECEIPT).await;
             }
             Self::MovedCallEndsWithItsSession => {
                 moved_call_ends_with_its_session(api, cwd).await;
@@ -3480,7 +3480,7 @@ async fn moved_call_is_cancelled(api: &dyn SessionApi, cwd: &Path) {
 async fn moved_call_is_lost(api: &dyn SessionApi, cwd: &Path) {
     let (session, mut watch) = moved_run(api, cwd).await;
     moved_call_ended(&mut watch).await;
-    assert_ended_once(&watch, &ToolStatus::Error, DETACHED_RECEIPT);
+    assert_ended_once(&watch, &ToolStatus::Lost, DETACHED_RECEIPT);
 
     api.send(&watch.id, key(SECOND), prompt_text(FOLLOW_UP))
         .await
