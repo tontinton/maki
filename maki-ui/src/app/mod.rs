@@ -666,6 +666,9 @@ pub struct App {
     /// The session is in a run the tab stopped following, or between that and
     /// the next.
     root_cut: bool,
+    /// The text of a finished plan that is offered once the run of a result, which goes
+    /// first, is over.
+    plan_due: Option<String>,
     /// The line Esc and a rewind move: the tab follows no run of its own under
     /// it. Not the newest run, since another client can reorder the queue.
     first_live: u64,
@@ -836,6 +839,7 @@ impl App {
             background_moves: BackgroundMoves::default(),
             view: SessionView::default(),
             root_cut: false,
+            plan_due: None,
             first_live: 0,
             #[cfg(test)]
             alone: alone::Alone::default(),
@@ -901,7 +905,7 @@ impl App {
     /// background task is not, since a prompt starts right away.
     pub(super) fn active_chat_working(&self) -> bool {
         if self.is_main_chat() {
-            self.in_turn()
+            self.is_stoppable()
         } else {
             self.chats[self.active_chat].task_status() == TaskStatus::Working
         }
@@ -1543,7 +1547,7 @@ impl App {
                 return Some(vec![]);
             }
             return Some(if !self.chat_accepts_input() || self.input_box.is_empty() {
-                if self.in_turn() {
+                if self.is_stoppable() {
                     return Some(self.handle_cancel());
                 }
                 self.quit()
@@ -2224,7 +2228,7 @@ impl App {
     /// above, so the popup takes the first `Esc` and the next one, with the
     /// popup gone, arms the cancel.
     fn reserved_by_host(&self, key: KeyEvent) -> bool {
-        is_reserved(key) || (self.in_turn() && key.code == KeyCode::Esc)
+        is_reserved(key) || (self.is_stoppable() && key.code == KeyCode::Esc)
     }
 
     /// Whether a plugin binding in {buffer}'s scope, or a global one when it is
@@ -2535,20 +2539,15 @@ impl App {
     /// blocks input: the bar spins and the session reads "working", but a new
     /// prompt still starts right away.
     ///
-    /// Receipts count, so a task whose tab already closed leaves no idle gap
-    /// before its result wakes the agent. A wake that
-    /// [`Self::start_woken_run`] is about to claim counts for the same reason. The
-    /// host of a session elsewhere claims it itself, and says ahead that it will.
+    /// The calls that owe a result count, so a task whose tab already closed leaves
+    /// no idle gap. As one ends, the host says ahead that its result starts a run.
     pub(crate) fn is_working(&self) -> bool {
         if self.is_over() {
             return false;
         }
         self.runs_turn()
             || self.running_background_tasks().next().is_some()
-            || !self.receipts().is_empty()
-            || self
-                .live_mailbox()
-                .is_some_and(|mailbox| mailbox.backlog().wake && self.takes_wake())
+            || !self.view.background.is_empty()
             || self.view.wakes && !self.holds_wakes()
     }
 
@@ -2559,29 +2558,21 @@ impl App {
         self.in_turn() || !self.queue.is_empty()
     }
 
-    /// Whether a pending wake may start its run now. [`Self::is_working`] and
-    /// [`Self::start_woken_run`] both ask here, so the session never looks
-    /// busy for a wake that will not run, or idle for one that will.
-    ///
-    /// A turn that runs or is queued picks up the notices by itself, and a
-    /// prompt means the user goes first. A woken run would also wipe two
-    /// things the user still needs: the text kept for recovery after an agent
-    /// error (`start_run` clears it), and the error a failed `--exit-on-done`
-    /// turn exits with. While a rewind is on its way, the notices may answer calls
-    /// it cuts, which [`Self::rewound`] forgets. A quit or a `/reload` the user just
-    /// asked for would be forgotten over the run ([`Self::start_run`] clears it), so the
-    /// next tab on the session starts it. Only an `--exit-on-done` lets it go first.
-    fn takes_wake(&self) -> bool {
-        let goes_on = match self.exit_request {
-            ExitRequest::None => true,
-            ExitRequest::Success => self.exits_on_done(),
-            ExitRequest::Error | ExitRequest::Reload | ExitRequest::Pack(_) => false,
-        };
-        goes_on
-            && !self.runs_turn()
-            && !self.awaiting_input()
-            && self.recoverable_queue.is_empty()
-            && self.pending_rewind.is_none()
+    /// Whether Esc has something to stop in the main chat.
+    fn is_stoppable(&self) -> bool {
+        self.in_turn() || self.awaits_wake()
+    }
+
+    /// Whether the host is about to start the run of a result, or did and the tab has yet to
+    /// hear of it. Only a cancel of all stops that one, so it does not count while another
+    /// client has a prompt queued, which would drop too.
+    fn awaits_wake(&self) -> bool {
+        let mut queued = self.view.queue.iter();
+        self.view.wakes
+            && !self.is_over()
+            && !self.holds_wakes()
+            && self.open_run().is_none()
+            && queued.all(|queued| self.queue.is_own(queued))
     }
 
     fn status_motion(&self) -> Motion<'_> {
@@ -2593,9 +2584,13 @@ impl App {
         }
     }
 
-    /// The part of [`Self::takes_wake`] that the host of a session elsewhere cannot know,
-    /// so the tab tells it, see [`TabQueue::sync_hold`]. Its own asks, its queue and a
-    /// rewind that host knows itself.
+    /// Whether a result has to wait for the user, for a reason that the host cannot know.
+    /// So the tab tells it, see [`TabQueue::sync_hold`]. The host knows its own asks, the
+    /// queue and a rewind on its way.
+    ///
+    /// The user goes first at a form, and as long as there is text to recover after an
+    /// agent error. A failed `--exit-on-done` turn ends the tab, which would only cut the
+    /// run.
     ///
     /// [`TabQueue::sync_hold`]: crate::agent::shared_queue::TabQueue::sync_hold
     pub(super) fn holds_wakes(&self) -> bool {
@@ -2691,7 +2686,7 @@ impl App {
 
     /// An exit the user asks for goes now, never held by
     /// [`Self::awaits_background`].
-    fn quit_with(&mut self, req: ExitRequest) -> Vec<Action> {
+    pub(crate) fn quit_with(&mut self, req: ExitRequest) -> Vec<Action> {
         self.save_input_history();
         self.exit_request = req;
         self.exit_on_done = None;
@@ -2702,13 +2697,16 @@ impl App {
     /// background is out: its result wakes a run, and that run's drain exits.
     /// A failed turn exits with its error. Once the deadline lapses the exit
     /// goes, the work stops with the process and the meta keeps its receipts.
+    /// A result that is in still gets its run, unless that waits for a user. A compaction
+    /// a plugin asked for goes on to its end, which says whether a result waits behind it.
     pub(crate) fn awaits_background(&self, now: Instant) -> bool {
+        let has_result = self.view.wakes && !self.awaiting_input();
+        let is_in_time = self.background_deadline.is_some_and(|until| now < until);
         self.exits_on_done()
             && self.exit_request == ExitRequest::Success
-            && self
-                .background_deadline
-                .is_some_and(|deadline| now < deadline)
-            && !self.receipts().is_empty()
+            && (has_result
+                || self.open_run().is_some()
+                || is_in_time && !self.view.background.is_empty())
     }
 
     pub(crate) fn exit_when_done(&mut self, background_wait: Option<Duration>) {
@@ -2763,6 +2761,7 @@ impl App {
     }
 
     fn handle_cancel(&mut self) -> Vec<Action> {
+        let stops_wake = self.awaits_wake();
         let cancelled_run = self.queue_run();
         self.leave_run(cancelled_run);
         self.retry_info = None;
@@ -2776,7 +2775,17 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         let open = self.open_run().map(|record| record.run.clone());
-        self.queue.cancel(open);
+        self.queue.cancel(open, stops_wake);
+        // Its host may hear of the Esc only once a `/reload` is through.
+        if let Some(mailbox) = self.live_mailbox() {
+            match stops_wake {
+                true => mailbox.drop_due(),
+                false => mailbox.end_wake(),
+            }
+        }
+        // Nothing is due for the user any more, so the next key meets an idle tab. If the
+        // host could not stop it, its run still shows.
+        self.view.wakes &= !stops_wake;
         self.recoverable_queue.clear();
         self.status = Status::Idle;
         vec![Action::CancelAgent {

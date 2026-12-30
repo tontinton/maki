@@ -166,12 +166,12 @@ impl AttachingHost {
     ///
     /// The host stores the session through the writer of
     /// [`Self::save_through`], and nothing without one.
+    ///
+    /// A result wakes the session once the frontend sent [`Command::HoldWakes`] with
+    /// `false`, behind what it queues again.
+    ///
+    /// [`Command::HoldWakes`]: maki_protocol::Command::HoldWakes
     pub fn attach(&self, request: AttachRequest) -> Attached {
-        // Its frontend still starts the runs its results wake.
-        self.attach_with(request, false)
-    }
-
-    fn attach_with(&self, request: AttachRequest, wakes: bool) -> Attached {
         let AttachRequest {
             claim,
             stored,
@@ -291,7 +291,7 @@ impl AttachingHost {
             project_answers,
             settings: host.params.settings.clone(),
             lua: None,
-            wakes,
+            wakes: true,
             recorder: saved.clone(),
             writer: None,
         };
@@ -547,6 +547,8 @@ mod tests {
     const ONCE: &str = "a round is billed once, where the session was by then";
     const TAKEN_BY_THE_OLD: &str = "a host that lets go of its session starts no more runs";
     const GIVEN_TWICE: &str = "a host that was left gave out a wake the next one has";
+    const AHEAD_OF_THE_QUEUE: &str = "a result ran ahead of what the tab had waiting";
+    const UNTOLD: &str = "nobody says that a result waits";
     const HELD_ON: &str = "nobody but the frontend holds on to a session that is over";
     const WROTE_LATE: &str = "a session taken back is nobody else's to write";
     const PICKED: StoredThinking = StoredThinking::Effort {
@@ -617,14 +619,10 @@ mod tests {
     }
 
     fn rig(script: Vec<Turn>) -> Rig {
-        rig_that(script, false)
+        rig_heard_by(EventHandle::disconnected_for_test(), script)
     }
 
-    fn rig_that(script: Vec<Turn>, wakes: bool) -> Rig {
-        rig_heard_by(EventHandle::disconnected_for_test(), script, wakes)
-    }
-
-    fn rig_heard_by(plugins: EventHandle, script: Vec<Turn>, wakes: bool) -> Rig {
+    fn rig_heard_by(plugins: EventHandle, script: Vec<Turn>) -> Rig {
         let state = TempDir::new().unwrap();
         let cwd = state.path().to_path_buf();
         let permissions = Arc::new(PermissionManager::new(
@@ -653,7 +651,7 @@ mod tests {
         session.id = id;
         let (request, teardown) = request(claim, Arc::new(session), script, &permissions);
         let request = AttachRequest { plugins, ..request };
-        let attached = host.attach_with(request, wakes);
+        let attached = host.attach(request);
         Rig {
             host,
             attached,
@@ -681,17 +679,25 @@ mod tests {
         SessionMailbox::notify(id, REPLY.into(), None, true).unwrap();
     }
 
+    /// What a tab says once its restored queue is in.
+    async fn let_wake(session: &LocalSession) {
+        let command = Command::HoldWakes { on: false };
+        let sent = session.post(CommandKey(SECOND.into()), command, None);
+        sent.await.unwrap();
+    }
+
     /// Runs named by their inputs end like any other, so the session is idle
     /// after one that no client sent.
     #[tokio::test(start_paused = true)]
     async fn a_woken_run_leaves_a_tab_idle() {
-        let rig = rig_that(vec![Turn::Text(REPLY), Turn::Text(REPLY)], true);
+        let rig = rig(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
         let Attached {
             session,
             mut events,
             ..
         } = rig.attached;
         let mut view = SessionView::default();
+        let_wake(&session).await;
 
         notify(rig.id);
         run_ended(&mut events, &mut view).await;
@@ -714,7 +720,8 @@ mod tests {
     /// sleep all the same, or the paused clock would never move on.
     #[tokio::test(start_paused = true)]
     async fn a_reload_leaves_the_wake_to_the_new_host() {
-        let old = rig_that(Vec::new(), true);
+        let old = rig(Vec::new());
+        let_wake(&old.attached.session).await;
         let mut old_events = old.attached.events;
         old.attached.session.withdraw();
         notify(old.id);
@@ -722,7 +729,8 @@ mod tests {
         let script = vec![Turn::Text(REPLY)];
         let Taken { session, claim, .. } = old.attached.saved.take().unwrap();
         let (request, teardown) = request(claim, session, script, &old.permissions);
-        let new = old.host.attach_with(request, true);
+        let new = old.host.attach(request);
+        let_wake(&new.session).await;
         let mut events = new.events;
 
         let mut view = SessionView::default();
@@ -736,6 +744,57 @@ mod tests {
         }
         assert!(old_view.root.runs.is_empty(), "{TAKEN_BY_THE_OLD}");
         drop(teardown);
+    }
+
+    /// A tab sends what waited in the file again, which takes its time. The result goes
+    /// along with that and starts no run of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_waits_for_the_restored_queue() {
+        let rig = rig(vec![Turn::Text(REPLY)]);
+        notify(rig.id);
+        sleep(A_WHILE).await;
+        drop(rig.attached.session.post_all(vec![prompt(FIRST, 1)]));
+        let_wake(&rig.attached.session).await;
+
+        let mut events = rig.attached.events;
+        let mut view = SessionView::default();
+        run_ended(&mut events, &mut view).await;
+        sleep(A_WHILE).await;
+        while let Some(Some(told)) = events.events.next().now_or_never() {
+            view.apply(&told);
+        }
+
+        let causes: Vec<&RunCause> = view.root.runs.iter().map(|run| &run.cause).collect();
+        let items = vec![QueueItemId(FIRST.into())];
+        assert_eq!(
+            causes,
+            [&RunCause::Prompt { items }],
+            "{AHEAD_OF_THE_QUEUE}"
+        );
+        assert!(!view.wakes);
+        drop(rig.teardown);
+    }
+
+    /// The first catch-up says so, or the tab would read as idle until the next event.
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_opens_knowing_of_the_result_that_waits() {
+        let rig = rig(Vec::new());
+        rig.attached.session.withdraw();
+        notify(rig.id);
+        let Taken { session, claim, .. } = rig.attached.saved.take().unwrap();
+        let (request, _teardown) = request(claim, session, Vec::new(), &rig.permissions);
+
+        let mut next = rig.host.attach(request);
+        let mut view = SessionView::default();
+        loop {
+            let told = next.events.events.next().await.unwrap();
+            if matches!(told.event, SessionEvent::ReplayComplete) {
+                break;
+            }
+            view.apply(&told);
+        }
+
+        assert!(view.wakes, "{UNTOLD}");
     }
 
     /// A session that connects through it takes no input until then, so it reads no result.
@@ -767,7 +826,8 @@ mod tests {
             connector: Some(Arc::new(Hangs(Arc::clone(&connects)))),
             ..request
         };
-        let left = rig.host.attach_with(request, true);
+        let left = rig.host.attach(request);
+        let_wake(&left.session).await;
         notify(rig.id);
         sleep(A_WHILE).await;
         assert!(mailbox.has_notices());
@@ -1096,7 +1156,7 @@ mod tests {
     async fn plugins_hear_a_tab_until_it_ends_for_them() {
         let (plugins, probe) = probed_event_handle();
         let script = vec![Turn::Text(REPLY), Turn::Text(REPLY)];
-        let mut rig = rig_heard_by(plugins, script, false);
+        let mut rig = rig_heard_by(plugins, script);
         let feed = rig.attached.plugins.clone();
 
         let heard = rig.heard(&probe, FIRST).await;
@@ -1114,7 +1174,7 @@ mod tests {
     async fn a_run_takes_no_prompt_its_host_has_not_heard_of() {
         let (plugins, probe) = probed_event_handle();
         let script = vec![Turn::Text(REPLY), Turn::Text(REPLY)];
-        let mut rig = rig_heard_by(plugins, script, false);
+        let mut rig = rig_heard_by(plugins, script);
         drop(rig.attached.session.post_all(vec![prompt(FIRST, 1)]));
         sleep(A_WHILE).await;
 

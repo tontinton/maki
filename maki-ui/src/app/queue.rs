@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl, SessionMailbox};
+use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem, QueueItemId,
@@ -15,12 +15,12 @@ use maki_protocol::{
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
-use tracing::info;
 
 use super::{Action, App, Status};
 
 use crate::agent::DRAFT_GAP;
 use crate::agent::shared_queue::{Compaction, QueueItem, QueuedInput, TabQueue};
+use crate::components::ExitRequest;
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
 
@@ -45,13 +45,11 @@ pub(super) struct Bubble {
 }
 
 impl Bubble {
-    /// `None` for a wake, which asks nothing.
-    fn of(prompt: &QueuedInput) -> Option<Self> {
-        let images = &prompt.input.images;
-        (!prompt.text.is_empty() || !images.is_empty()).then(|| Self {
+    fn of(prompt: &QueuedInput) -> Self {
+        Self {
             text: prompt.text.clone(),
-            images: images.clone(),
-        })
+            images: prompt.input.images.clone(),
+        }
     }
 }
 
@@ -62,7 +60,7 @@ struct InFlight {
     item: QueueItemId,
     /// The run the tab sent it under, `None` for another client's.
     sent_under: Option<u64>,
-    /// `None` for a compaction and a wake, which have none.
+    /// `None` for a compaction, which has none.
     bubble: Option<Bubble>,
     /// Drawn as it was typed, or since a run took it.
     drawn: bool,
@@ -78,7 +76,7 @@ struct InFlight {
 impl InFlight {
     fn of(item: QueueItemId, queued: &QueueItem) -> Self {
         let (bubble, drawn) = match queued {
-            QueueItem::Message(prompt) => (Bubble::of(prompt), prompt.displayed),
+            QueueItem::Message(prompt) => (Some(Bubble::of(prompt)), prompt.displayed),
             QueueItem::Compact(_) => (None, false),
         };
         Self {
@@ -137,10 +135,15 @@ impl MessageQueue {
         self.in_flight.extend(sent);
     }
 
+    /// Whether the tab sent `queued`.
+    pub(super) fn is_own(&self, queued: &HostItem) -> bool {
+        let shared = self.shared.as_ref();
+        shared.is_some_and(|shared| shared.is_own(queued.by.as_ref()))
+    }
+
     /// A run takes `queued`. What the tab sent itself it knows already, or let go of.
     pub(super) fn handed(&mut self, queued: &HostItem) {
-        let shared = self.shared.as_ref();
-        if shared.is_some_and(|shared| shared.is_own(queued.by.as_ref())) {
+        if self.is_own(queued) {
             return;
         }
         let input = match &queued.work {
@@ -317,10 +320,13 @@ impl MessageQueue {
 
     /// Esc: nothing in flight is waited for. The run another client's prompt
     /// went to is cut too, but still shows, like any run of that client. `open` is
-    /// the run on screen.
-    pub(super) fn cancel(&mut self, open: Option<RunId>) {
+    /// the run on screen, and `stops_wake` if a result is about to start one instead.
+    pub(super) fn cancel(&mut self, open: Option<RunId>, stops_wake: bool) {
         if let Some(shared) = &self.shared {
             shared.shows(open);
+            if stops_wake {
+                shared.stop_wake();
+            }
         }
         self.leave(u64::MAX);
         self.give_up(|_| true);
@@ -698,6 +704,9 @@ impl App {
     /// nothing.
     pub(crate) fn sync_host(&self) {
         self.sync_host_within(DRAFT_GAP);
+        if let Some(shared) = self.attached_queue() {
+            shared.sync_hold(self.holds_wakes());
+        }
     }
 
     /// With the draft of a keystroke ago too, for a session the tab is about to
@@ -710,9 +719,6 @@ impl App {
         if let Some(shared) = self.attached_queue() {
             shared.sync_config(self.session_config());
             shared.sync_kept(self.kept(), draft_gap);
-            if self.elsewhere.is_some() {
-                shared.sync_hold(self.holds_wakes());
-            }
         }
     }
 
@@ -741,7 +747,8 @@ impl App {
         if waiting.is_empty() && !stored.is_empty() {
             self.saved.queue_to_draft(self.kept().draft);
         }
-        self.sync_host();
+        // The host holds wakes until the next pass, so all of it runs ahead of a result.
+        self.sync_host_within(DRAFT_GAP);
         self.queue.post_all(waiting);
     }
 
@@ -897,10 +904,21 @@ impl App {
     /// prompts, compactions, another client's. The end of the run before set
     /// the tab idle, so this is where it learns the agent is busy.
     pub(super) fn run_began(&mut self) {
-        if self.exits_on_done() {
+        if self.exits_on_done() && !self.exits_all_the_same() {
             self.clear_exit_request();
         }
         self.status = Status::Streaming;
+    }
+
+    /// Whether `--exit-on-done` goes by the run before, and not by the last one. The result
+    /// of a background task makes no success of a run that failed, and a compaction behind
+    /// a run changes nothing about how that went.
+    pub(super) fn exits_all_the_same(&self) -> bool {
+        match self.view.root.runs.last().map(|record| &record.cause) {
+            Some(RunCause::Wake) => self.exit_request == ExitRequest::Error,
+            Some(RunCause::Compact { .. }) => self.exit_request != ExitRequest::None,
+            _ => false,
+        }
     }
 
     /// Immediate path: kick off the agent and draw the bubble in the same
@@ -908,23 +926,6 @@ impl App {
     pub(super) fn start_from_queue(&mut self, msg: &QueuedMessage) -> Vec<Action> {
         let input = self.build_agent_input(msg);
         self.start_run(input, msg.text.clone())
-    }
-
-    pub(crate) fn start_woken_run(&mut self) -> Vec<Action> {
-        if !self.takes_wake() || !self.live_mailbox().is_some_and(SessionMailbox::claim_wake) {
-            return Vec::new();
-        }
-        info!(session = %self.state.session.id, "a background result starts a run");
-        self.start_mailbox_run()
-    }
-
-    /// The input is empty, as the run reads the notices out of the mailbox.
-    pub(super) fn start_mailbox_run(&mut self) -> Vec<Action> {
-        let input = self.build_agent_input(&QueuedMessage {
-            text: String::new(),
-            images: Vec::new(),
-        });
-        self.start_run(input, String::new())
     }
 
     /// The one place a fresh run starts: every path that emits

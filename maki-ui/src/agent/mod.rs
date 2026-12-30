@@ -368,7 +368,7 @@ fn attach_session(
     let (queue, queue_feed, posted) = shared_queue::queue(Some(shared_queue::Start {
         host: Arc::clone(&session) as _,
         config,
-        said: Said::starting(&opened.meta, asked),
+        said: Said::starting(&opened.meta, asked).holding_wakes(),
     }));
     let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
@@ -1833,12 +1833,11 @@ maki.api.register_tool({
         submit(app, SECOND_PROMPT, Vec::new());
     }
 
-    /// The event loop looks for a wake on every pass, and claims it once the
-    /// compaction is over.
-    fn wake(world: &World, app: &mut App) {
+    /// The host says so ahead of the end of the compaction.
+    fn wake(world: &World, _app: &mut App) {
+        world.handles.queue.sync_hold(false);
         let session = world.handles.mailbox().session_id();
         SessionMailbox::notify(session, PROBE_TEXT.into(), None, true).unwrap();
-        assert!(app.start_woken_run().is_empty(), "{READS_IDLE}");
     }
 
     /// The compaction runs under the id of the run it was queued in, whose end
@@ -1871,9 +1870,6 @@ maki.api.register_tool({
         next(&world, &mut app);
         release_summary.send(()).expect(GATE_CLOSED);
         stay_busy_until(&mut app, &mut world.handles, is_nth_end(1));
-        for action in app.start_woken_run() {
-            send_out(&mut app, action);
-        }
         assert!(app.is_working(), "{READS_IDLE}");
         stay_busy_until(&mut app, &mut world.handles, is_nth_end(1));
 

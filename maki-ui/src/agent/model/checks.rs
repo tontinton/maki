@@ -186,7 +186,7 @@ impl World {
             .map(|item| {
                 let mut prompts = self.prompts.iter();
                 let prompt = prompts.find(|prompt| prompt.items.contains(item));
-                prompt.map_or("a compaction or a wake", |prompt| &prompt.text)
+                prompt.map_or("a compaction", |prompt| &prompt.text)
             })
             .collect();
         names.join(", ")
@@ -197,6 +197,8 @@ impl World {
         self.disk.unblock();
         hosts_go_on();
         self.censor.decide();
+        self.tab.app.close_all_overlays();
+        self.is_held = false;
         let mut rested = 0;
         let mut wound_up = false;
         for _ in 0..MAX_ROUNDS {
@@ -506,8 +508,11 @@ impl World {
                 let name = self.named([item]);
                 return Err(format!("{name} went with a run the user cut before"));
             }
+            // A stop of what else was there hits the run of a result that nobody saw yet.
+            let is_woken = record.cause == RunCause::Wake && !self.stopped_items.is_empty();
             check!(
-                self.stopped_runs.contains(&record.run)
+                is_woken
+                    || self.stopped_runs.contains(&record.run)
                     || items.iter().any(|item| self.stopped_items.contains(item)),
                 "the run of {} was cut, though nobody meant it",
                 self.named(items)

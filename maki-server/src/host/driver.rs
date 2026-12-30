@@ -561,6 +561,9 @@ impl Driver {
             end_reason: None,
             closers: Vec::new(),
         };
+        // A result can wait from before, as over a reload. The first catch-up says so, or
+        // a client would take the session for idle until the next event.
+        driver.tell_wakes();
         driver.recorder.opened(&driver.log.view);
         driver.log.opened();
         driver
@@ -583,8 +586,6 @@ impl Driver {
     /// goes on, and nobody is told that the session ended well.
     pub(super) async fn run(mut self) {
         let mut panicked = None;
-        // A result can wait from before, as over a reload.
-        self.tell_wakes();
         #[cfg(any(test, feature = "testing"))]
         let mut gate = Gate::new();
         while !matches!(self.lifecycle, Lifecycle::Saved) {
@@ -592,6 +593,7 @@ impl Driver {
             gate.pass().await;
             let deadline = self.next_deadline();
             let mailbox = self.waking_mailbox();
+            let untold = self.untold_mailbox();
             tokio::select! {
                 biased;
                 envelope = self.events.next(), if !self.events_ended => match envelope {
@@ -650,6 +652,8 @@ impl Driver {
                     }
                 },
                 () = due(mailbox.as_ref()), if mailbox.is_some() => self.start_wake(),
+                // Told below, like every change of it.
+                () = due(untold.as_ref()), if untold.is_some() => {}
                 () = until(deadline) => self.on_deadline(),
                 () = self.projection.changed() => {
                     let projected = self.projection.sample();
@@ -973,6 +977,7 @@ impl Driver {
     /// Cancels the run in flight, or the work handed over for one. A cut
     /// run takes nothing more off the queue.
     fn cut_run(&mut self) {
+        self.end_wake();
         self.joining = Joining::Closed;
         self.steering.withdraw();
         self.canceller.cancel();
@@ -1021,6 +1026,7 @@ impl Driver {
                     let root = origin.is_none();
                     // Work already handed over keeps what may join its run.
                     if root && self.dispatched.is_none() {
+                        self.end_wake();
                         self.joining = Joining::Closed;
                     }
                     if root {
@@ -1548,9 +1554,11 @@ impl Driver {
         }
     }
 
-    /// The first subscriber of a session whose frontend is in this process.
+    /// The first subscriber of a session whose frontend is in this process. It holds
+    /// wakes until it says otherwise, as it has yet to queue what waited in the file.
     pub(super) fn subscribe_frontend(&mut self, subscriber: Subscriber) -> Subscription {
         let subscription = self.subscribe(subscriber, None, None);
+        self.log.hold_wakes(&subscription.id, true);
         self.frontend.push(subscription.id.clone());
         subscription
     }
@@ -1898,8 +1906,9 @@ impl Driver {
         unqueued
     }
 
-    /// `All` stops the work in flight and drops every queued item. No run holds a
-    /// side question or a command of the user, so those go on.
+    /// `All` stops the work in flight and drops every queued item. With no run open it
+    /// stops the one a result is about to start as well, which has no name yet. No run
+    /// holds a side question or a command of the user, so those go on.
     fn cancel(
         &mut self,
         target: CancelTarget,
@@ -1924,6 +1933,9 @@ impl Driver {
             CancelTarget::All => {
                 if self.root_running() || self.dispatched.is_some() {
                     self.cut_run();
+                }
+                if !self.root_running() {
+                    self.drop_due();
                 }
                 self.drop_queue(DropReason::Cancelled, Some(by));
                 self.end_if_drained();

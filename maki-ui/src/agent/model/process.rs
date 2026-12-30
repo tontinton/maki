@@ -180,6 +180,9 @@ impl World {
         self.committed.clear();
         self.said.clear();
         self.undrained = false;
+        self.has_rested = false;
+        self.left_wake = false;
+        self.is_held = false;
         self.compacted = false;
         self.rewound = false;
         self.phone_drafts = false;
@@ -286,6 +289,7 @@ impl World {
         if end == End::Hung {
             hosts_fall_behind();
         }
+        self.tab.session().queue.sync_hold(true);
         self.tab.app.silence_plugins();
         self.tab.app.leave();
         self.tab.session().cancel_all();

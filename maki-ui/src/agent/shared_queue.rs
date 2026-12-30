@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
-use maki_agent::{AgentInput, CompactRequest, CompactTrigger, ImageSource, SessionControl};
+use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
@@ -62,7 +62,7 @@ pub(crate) struct QueuedInput {
 #[derive(Clone)]
 pub(crate) struct Compaction {
     pub(crate) run_id: u64,
-    /// A `/compact` or a plugin's request: only those two are queued.
+    /// A `/compact`. The host starts what a plugin asks for by itself.
     pub(crate) trigger: CompactTrigger,
     /// The session's workflow mode when it was asked for: the frame left
     /// behind must carry the tools the next run sends.
@@ -72,12 +72,8 @@ pub(crate) struct Compaction {
 impl Compaction {
     pub(crate) fn instructions(&self) -> Option<&str> {
         match &self.trigger {
-            CompactTrigger::Manual(extra)
-            | CompactTrigger::Requested(CompactRequest {
-                instructions: extra,
-                ..
-            }) => extra.as_deref(),
-            CompactTrigger::Auto | CompactTrigger::Overflow => None,
+            CompactTrigger::Manual(extra) => extra.as_deref(),
+            CompactTrigger::Requested(_) | CompactTrigger::Auto | CompactTrigger::Overflow => None,
         }
     }
 
@@ -120,8 +116,8 @@ impl QueueItem {
         }
     }
 
-    /// What the session file keeps of it. `None` for a compaction and a wake, and for
-    /// images alone, which the file has no place for.
+    /// What the session file keeps of it. `None` for a compaction, and for images alone,
+    /// which the file has no place for.
     fn prompt(&self) -> Option<String> {
         match self {
             Self::Message(message) => Some(message.text.clone()).filter(|text| !text.is_empty()),
@@ -667,6 +663,13 @@ impl TabQueue {
         self.stop_together(commands);
     }
 
+    /// Stops the run a result is about to start. Nobody can name that one yet, so the host
+    /// is told to stop all.
+    pub(crate) fn stop_wake(&self) {
+        let target = CancelTarget::All;
+        self.stop(Command::Cancel { target });
+    }
+
     /// Stops the subagent the call {tool_use_id} opened, or the call itself
     /// before its subagent spoke.
     pub(crate) fn cancel_subagent(&self, tool_use_id: String) {
@@ -983,6 +986,16 @@ impl QueueFeed {
     /// The tab's commands reach the host as `id` from here on.
     pub(super) fn subscribed(&self, id: SubscriptionId) {
         self.shared.entries().own.push(id);
+    }
+
+    /// A hold goes with its subscription, so a new one needs it said again. That goes out
+    /// under the lock, or it could follow the word of the tab that it holds no more.
+    pub(super) fn hold_again(&self) {
+        if let (Some(said), Some(host)) = (self.shared.said(), self.shared.host())
+            && said.is_holding_wakes()
+        {
+            drop(host.post(mint_key(), Command::HoldWakes { on: true }, None));
+        }
     }
 
     /// The session's settings as the host announced them.

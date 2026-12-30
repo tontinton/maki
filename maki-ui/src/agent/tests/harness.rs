@@ -40,7 +40,7 @@ use crate::agent::shared_queue::{QueueItem, QueuedInput};
 use crate::agent::{AgentHandles, Respawn};
 use crate::app::tests::enter_runtime;
 use crate::app::{App, Msg};
-use crate::components::{Action, key, test_model};
+use crate::components::{key, test_model};
 use crate::storage_writer::StorageWriter;
 use crate::{AppSession, OpenSession};
 
@@ -57,7 +57,6 @@ const PLUGINS_LOAD: &str = "the bundled plugins and the test tools load";
 const STATE_DIR: &str = "a temporary state dir for the session files";
 const NO_REQUEST: &str = "the model was never asked";
 const NO_EVENT: &str = "the agent never reported the event the test waits for";
-const NO_WAKE: &str = "the tab found no wake to start a run for";
 const SERIALIZES: &str = "messages serialize";
 const NOT_IDLE: &str = "check for extra requests only once the loop reported it is idle";
 const EXTRA_REQUEST: &str = "an extra request went out";
@@ -474,18 +473,10 @@ impl World {
         until_host_read(&self.handles);
     }
 
-    /// What the event loop does for an idle tab whose mailbox holds a wake.
-    pub(super) fn start_woken_run(&mut self) {
-        let input = self
-            .tab
-            .start_woken_run()
-            .into_iter()
-            .find_map(|action| match action {
-                Action::SendMessage(input) => Some(*input),
-                _ => None,
-            })
-            .expect(NO_WAKE);
-        self.push(self.tab.run_id, input, true);
+    /// What the event loop says on the first pass over a tab. The host starts a run for
+    /// each result from then on.
+    pub(super) fn let_wakes(&self) {
+        self.handles.queue.sync_hold(false);
     }
 
     /// Text typed into the tab's input box and left there unsent.

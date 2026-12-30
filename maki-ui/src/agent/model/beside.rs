@@ -40,8 +40,8 @@ use tokio::time::{Instant, sleep};
 
 use super::Feed;
 use super::Step::{
-    self, Call, EndWork, Fail, Finish, ForgetTask, Overload, PhonePrompt, Rest, Rewind, Say, Type,
-    TypeCompact,
+    self, Call, EndWork, Fail, Finish, ForgetTask, Form, Overload, PhonePrompt, Reload, Rest,
+    Rewind, Say, Type, TypeCompact,
 };
 use super::wire::{KNOWN_MODEL, Laptop, open_tab};
 use super::world::{A_WHILE, CWD, World};
@@ -76,14 +76,13 @@ const SPINS: &str = "*";
 /// What starts the line over the input box, or in place of it, and the panel of the
 /// prompts this very tab has queued.
 const BELOW: [&str; 2] = ["\u{2500}\u{2500}", "\u{256d} Queue"];
-const WAKE: &str = "you>";
 const HALVES: [&str; 2] = ["AM", "PM"];
 const IS_BILL: [char; 3] = ['\u{2191}', '\u{2193}', '$'];
 const UNANNOUNCED: &str = "you> for ";
 /// The live row of a subagent's call has no summary, a stored one that of its tool.
 const NAMED_BY_THE_CALL: &str = "work> work";
 const NAMELESS: &str = "work>";
-const TAKES_TABS: &str = "it takes a tab from one screen alone";
+const OF_ONE_SCREEN: &str = "it changes one screen alone";
 const NO_SCREEN: &str = "a screen in memory takes every frame";
 const NO_TASK: &str = "the app lists its own tasks";
 const ACTS_HERE: &str = "a tab on another host asks its own machine for something";
@@ -361,10 +360,7 @@ fn screens(app: &mut App) -> BTreeMap<String, Vec<String>> {
         let rows = drawn(app, SCREEN).into_iter();
         let rows = rows.take_while(|row| !BELOW.iter().any(|below| row.starts_with(below)));
         let rows = rows.map(|row| timeless(&row));
-        // The local tab wakes its session with a prompt that says nothing, which no tab of
-        // a session with other clients does.
-        let is_shown = |row: &String| !row.is_empty() && row != WAKE;
-        screens.insert(tab, rows.filter(is_shown).collect());
+        screens.insert(tab, rows.filter(|row| !row.is_empty()).collect());
     }
     app.focus_task(MAIN_TASK_ID).expect(NO_TASK);
     let chat = app.main_chat();
@@ -484,9 +480,10 @@ fn play(steps: &[Step]) -> Checked {
 }
 
 /// Whoever cuts a call or deletes its task loses the tab of it. On any other screen it
-/// stays, and says that it ended.
-fn takes_tabs(step: &Step) -> bool {
-    matches!(step, Rewind(_) | ForgetTask(_))
+/// stays, and says that it ended. A form belongs to one terminal, and a `/reload` ends the
+/// host that the other one is on.
+fn is_of_one_screen(step: &Step) -> bool {
+    matches!(step, Rewind(_) | ForgetTask(_) | Form | Reload)
 }
 
 #[test]
@@ -500,7 +497,7 @@ fn a_remote_tab_draws_what_a_local_one_does_in_any_order() {
     };
     hunt.run(
         &vec(
-            quiet_step().prop_filter(TAKES_TABS, |step| !takes_tabs(step)),
+            quiet_step().prop_filter(OF_ONE_SCREEN, |step| !is_of_one_screen(step)),
             1..=MAX_STEPS,
         ),
         |steps| play(steps),

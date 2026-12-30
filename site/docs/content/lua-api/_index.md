@@ -9377,6 +9377,11 @@ does this for you with `append_markdown`:
   `open_lines` is the cap once somebody opens the fold, and makes the note
   offer a click. Leave it out when the fold is open. `dropped` counts lines
   you no longer have, so the note can tell of them.
+- `{ type = "row", tail, flush? }`: this line is one row of the screen. Its
+  last `tail` spans always show, and the spans before them are cut with an
+  ellipsis if they do not fit. With `flush` the tail sits at the right edge.
+  Start such a tail with the least gap you want. Use this layout instead of
+  padding a row yourself, since only the client knows how wide it is.
 
 **Parameters:**
 

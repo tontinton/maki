@@ -92,18 +92,45 @@ impl App {
     /// `run_id` is the tab's own id of it, `None` for a run it did not send. It
     /// is newer than the run the tab is at when that one read a prompt typed
     /// behind a rewind the host then refused.
-    pub(crate) fn follows_drain(&self, run_id: Option<u64>) -> bool {
+    fn follows_drain(&self, run_id: Option<u64>) -> bool {
         run_id.map_or(!self.root_cut, |run_id| run_id >= self.first_live)
+    }
+
+    /// The run `run_id` left nothing to run, see [`Self::follows_drain`].
+    pub(crate) fn drained(&mut self, run_id: Option<u64>) {
+        match self.follows_drain(run_id) {
+            true => self.on_queue_drained(),
+            false => self.offer_due_plan(),
+        }
     }
 
     /// The agent has nothing left to do, so the plan on disk is the one it
     /// hands over. Waiting for this instead of the first write means the user
     /// never approves a half-edited plan. After an error the user has that to
-    /// deal with first.
+    /// deal with first, and the run of a result that waits may edit it again.
     pub(crate) fn on_queue_drained(&mut self) {
         if self.state.mode == Mode::Plan && self.status == Status::Idle {
+            self.plan_due = self.plan_text();
+        }
+        self.offer_due_plan();
+    }
+
+    /// Offers the plan that is due once no run goes ahead of it. One that failed or was
+    /// stopped on the way may have left another text half edited, and nobody is offered that.
+    pub(super) fn offer_due_plan(&mut self) {
+        let is_ahead =
+            self.view.wakes || self.status == Status::Streaming || self.open_run().is_some();
+        if self.state.mode != Mode::Plan || is_ahead {
+            return;
+        }
+        let due = self.plan_due.take();
+        if due.is_some() && due == self.plan_text() {
             self.offer_plan_revision();
         }
+    }
+
+    fn plan_text(&self) -> Option<String> {
+        self.read_plan(self.state.plan.path()?).ok()
     }
 
     /// We read the file instead of watching tool results, because a plan can

@@ -44,10 +44,10 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, CompactTrigger, Cutter, DoneReason,
     EndReason, HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg,
-    McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunTotals,
-    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
-    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
-    result_notice,
+    McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin,
+    RunTotals, SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind,
+    SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript,
+    TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -67,8 +67,9 @@ use maki_lua::{
     Split, TextEdit, UiAction, WinCommand, WinEvent,
 };
 use maki_protocol::{
-    Ask, AskAnswer, AskId, AskResolver, CommandKey, CommittedMessage, Cursor, CursorSide,
-    MessageId, PermissionAsk, ProjectAnswers as HostProjectAnswers, Question, QueueItemId, Seq,
+    Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandKey, CommittedMessage, Cursor,
+    CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId, PermissionAsk,
+    ProjectAnswers as HostProjectAnswers, Question, QueueItemId, RunCause, RunId, RunOutcome, Seq,
     Sequenced, SessionConfig, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate,
     SubagentEnd, SubagentStatus, ToolCallId, ToolStatus as WireToolStatus,
 };
@@ -117,7 +118,6 @@ const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved"
 const TASK_ID: &str = "task1";
 /// The child session the host runs for the subagent of [`TASK_ID`].
 const HELD_INPUT: &str = "hi";
-const COMPACT_INSTRUCTIONS: &str = "keep tests";
 pub(crate) const STARTED_AT_KEY: &str = "started_at";
 const ENDED_AT_KEY: &str = "ended_at";
 const COST_KEY: &str = "cost";
@@ -547,14 +547,10 @@ fn typing_and_submit() {
 }
 
 #[test]
-fn mailbox_wake_starts_without_an_empty_user_bubble() {
+fn a_woken_run_starts_without_an_empty_user_bubble() {
     let mut app = test_app();
-    let actions = app.start_mailbox_run();
+    wake(&mut app);
 
-    assert!(matches!(
-        &actions[..],
-        [Action::SendMessage(input)] if input.message.is_empty()
-    ));
     assert_eq!(app.status, Status::Streaming);
     assert!(app.main_chat().segment_search_texts().is_empty());
 }
@@ -568,7 +564,7 @@ fn labelled_notice(line: &str) -> Message {
 #[test]
 fn a_notice_line_appears_when_the_loop_accepts_it() {
     let mut app = test_app();
-    app.start_mailbox_run();
+    wake(&mut app);
     assert!(
         app.main_chat().segment_search_texts().is_empty(),
         "the line waits for the loop to accept the notice"
@@ -646,7 +642,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
                 continue;
             }
             LiveStep::Wake => {
-                app.start_mailbox_run();
+                wake(&mut app);
                 continue;
             }
             LiveStep::Consumed(text) => AgentEvent::QueueItemConsumed {
@@ -5337,11 +5333,12 @@ fn the_host_knows_what_enter_runs(text: &str) {
 }
 
 const LOST_ID: &str = "toolu_lost";
+const HOSTS_RUN: &str = "run-of-the-host";
 const STORED_RECEIPT_ID: &str = "toolu_stored";
 const RECEIPTS_KEPT: &str = "a checkpoint must never erase receipts it cannot read";
 
 /// What the agent hands the app, see `TabSession::apply_to_app`.
-pub(crate) fn hold_mailbox(app: &mut App) -> SessionMailbox {
+fn hold_mailbox(app: &mut App) -> SessionMailbox {
     let mailbox = SessionMailbox::register(app.state.session.id);
     app.mailbox = Some(mailbox.clone());
     mailbox
@@ -5620,6 +5617,58 @@ fn a_lost_rewind_takes_no_later_one_with_it() {
     assert!(app.pending_rewind.is_some());
     app.rewind_lost(&CommandKey(REWIND_KEY.into()), String::new());
     assert!(app.pending_rewind.is_none());
+}
+
+/// The host says which calls owe a result, and whether one is in that starts a run.
+pub(crate) fn tell_background(app: &mut App, calls: &[&str], wakes: bool) {
+    let owing = |call: &&str| BackgroundTask {
+        call: ToolCallId((*call).into()),
+        tool: SLOW_TOOL.into(),
+        name: SLOW_TOOL.into(),
+        status: WireToolStatus::Running,
+        started_at: 0,
+    };
+    let tasks = calls.iter().map(owing).collect();
+    let told = told_alone(SessionEvent::Background { tasks, wakes });
+    app.follow(told, |_| {});
+}
+
+/// The host starts a run nobody sent.
+fn host_starts(app: &mut App, cause: RunCause) {
+    let run = RunId(HOSTS_RUN.into());
+    app.follow(told_alone(SessionEvent::RunStarted { run, cause }), |_| {});
+}
+
+fn end_hosts_run(app: &mut App, outcome: RunOutcome) {
+    let ended = SessionEvent::RunEnded {
+        run: RunId(HOSTS_RUN.into()),
+        outcome,
+        spent: SessionTotals::default(),
+    };
+    app.follow(told_alone(ended), |_| {});
+}
+
+fn ran_well() -> RunOutcome {
+    RunOutcome::Done {
+        reason: WireDoneReason::EndTurn,
+        num_turns: 1,
+    }
+}
+
+fn ran_into_an_error() -> RunOutcome {
+    RunOutcome::Error(Failure {
+        message: AGENT_ERROR_MSG.into(),
+        kind: FailureKind::Other,
+    })
+}
+
+/// The host starts the run of a result.
+fn wake(app: &mut App) {
+    host_starts(app, RunCause::Wake);
+}
+
+fn end_woken_run(app: &mut App) {
+    end_hosts_run(app, ran_well());
 }
 
 fn told_alone(event: SessionEvent) -> Told {
@@ -5904,35 +5953,161 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
 
 /// Between a result settling and its run starting, the session must still look
 /// busy, or the turn would notify just before the agent works again. Whatever
-/// holds the wake back leaves Maki waiting on the user, except queued input,
-/// which runs on its own and takes the notices with it.
-#[test_case(|_| {}, true, true ; "wake_starts_a_run")]
-#[test_case(|app| app.queue_compact(CompactTrigger::Manual(None)), true, false ; "queued_input_runs_first")]
-#[test_case(|app| app.recoverable_queue = vec![recovered_prompt()], false, false ; "recovery_text_holds_the_wake")]
-#[test_case(|app| app.exit_request = ExitRequest::Error, false, false ; "failed_exit_holds_the_wake")]
-#[test_case(|app| drop(app.execute_command(cmd("/reload"), 0)), false, false ; "reload_holds_the_wake")]
-#[test_case(|app| drop(app.quit_with(ExitRequest::Success)), false, false ; "quit_holds_the_wake")]
-#[test_case(exit_once_done, true, true ; "exit_on_done_lets_the_wake_go_first")]
-#[test_case(|app| { login_lapses(app, None); }, false, false ; "prompt_holds_the_wake")]
-#[test_case(open_plan_form, false, false ; "plan_form_holds_the_wake")]
-#[test_case(open_pack_review, false, false ; "pack_review_holds_the_wake")]
-fn a_pending_wake_is_work_only_while_it_may_run(
-    hold: fn(&mut App),
-    working: bool,
-    starts_run: bool,
-) {
+/// holds the wake back leaves Maki waiting on the user. The host lets what is queued
+/// go first by itself.
+#[test_case(|_| {}, false ; "wake_starts_a_run")]
+#[test_case(|app| app.queue_compact(CompactTrigger::Manual(None)), false ; "queued_input_runs_first")]
+#[test_case(|app| app.recoverable_queue = vec![recovered_prompt()], true ; "recovery_text_holds_the_wake")]
+#[test_case(|app| app.exit_request = ExitRequest::Error, true ; "failed_exit_holds_the_wake")]
+#[test_case(exit_once_done, false ; "exit_on_done_lets_the_wake_go_first")]
+#[test_case(open_plan_form, true ; "plan_form_holds_the_wake")]
+#[test_case(open_pack_review, true ; "pack_review_holds_the_wake")]
+fn a_pending_wake_is_work_only_while_it_may_run(hold: fn(&mut App), holds: bool) {
     let mut app = test_app();
-    hold_mailbox(&mut app);
-    SessionMailbox::notify(app.state.session.id, NOTICE_LINE.into(), None, true).unwrap();
+    tell_background(&mut app, &[], true);
     hold(&mut app);
 
-    let exit = app.exit_request.clone();
+    assert_eq!(app.holds_wakes(), holds);
+    assert_eq!(app.is_working(), !holds);
+}
 
-    assert_eq!(app.is_working(), working);
-    assert_eq!(!app.start_woken_run().is_empty(), starts_run);
-    if !starts_run {
-        assert_eq!(app.exit_request, exit, "{EXIT_KEPT}");
+/// A result that is in as the user leaves can still start its run.
+#[test_case(ExitRequest::Success ; "quit")]
+#[test_case(ExitRequest::Reload ; "reload")]
+fn a_woken_run_does_not_keep_the_user_from_leaving(exit: ExitRequest) {
+    let mut app = test_app();
+    app.exit_when_done(None);
+    let _ = app.quit_with(exit.clone());
+
+    wake(&mut app);
+
+    assert_eq!(app.exit_request, exit, "{EXIT_KEPT}");
+}
+
+/// The host may start the run of a result before it can know that the turn before failed
+/// for good. Only a turn that went well waits for that run and exits with how it ends.
+#[test_case(done(), ExitRequest::None, ExitRequest::Success ; "a_good_exit_waits")]
+#[test_case(agent_error(AGENT_ERROR_MSG), ExitRequest::Error, ExitRequest::Error ; "a_failed_one_stays_failed")]
+fn a_woken_run_leaves_a_failed_exit_failed(
+    end: AgentEvent,
+    meanwhile: ExitRequest,
+    after: ExitRequest,
+) {
+    let mut app = exit_on_done_app(Some(BACKGROUND_WAIT));
+    app.update(agent_msg(end));
+
+    wake(&mut app);
+    assert_eq!(app.exit_request, meanwhile);
+
+    end_woken_run(&mut app);
+    assert_eq!(app.exit_request, after);
+}
+
+/// The host may have handed that run to the agent already. The result waits for the next
+/// prompt, and nothing starts by itself.
+#[test_case(|_| {}, key(KeyCode::Esc) ; "esc")]
+#[test_case(|app| drop(type_and_submit(app, HELD_INPUT)), key(KeyCode::Esc) ; "esc_behind_a_prompt")]
+#[test_case(|_| {}, kb::QUIT.to_key_event() ; "ctrl_c")]
+fn the_run_a_result_is_about_to_start_stops(typed: fn(&mut App), stop: KeyEvent) {
+    let mut app = test_app();
+    let mailbox = hold_mailbox(&mut app);
+    SessionMailbox::notify(mailbox.session_id(), NOTICE_LINE.into(), None, true).unwrap();
+    tell_background(&mut app, &[], true);
+    typed(&mut app);
+
+    app.last_esc = Some(Instant::now());
+    let actions = app.update(Msg::Key(stop));
+
+    assert!(matches!(&actions[..], [Action::CancelAgent { .. }]));
+    assert!(!app.is_working());
+    assert!(!mailbox.claim_wake());
+    assert!(mailbox.has_notices());
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(matches!(&actions[..], [Action::ManualExit]));
+}
+
+/// It starts no run before the user is done with the text, so Esc has none to stop.
+#[test]
+fn esc_leaves_a_result_that_is_held_alone() {
+    let mut app = test_app();
+    app.recoverable_queue = vec![recovered_prompt()];
+    tell_background(&mut app, &[], true);
+
+    app.last_esc = Some(Instant::now());
+    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
+
+    assert!(actions.is_empty());
+    assert!(app.view.wakes);
+}
+
+/// A plan that is finished as a result is due, whose run goes first.
+fn app_with_a_due_plan() -> (TempDir, App) {
+    let mut app = test_app();
+    let dir = draft_plan(&mut app, PLAN_V1);
+    start_turn(&mut app);
+    tell_background(&mut app, &[], true);
+    end_turn(&mut app);
+    app.on_queue_drained();
+    assert!(!app.plan_form.is_visible());
+    (dir, app)
+}
+
+fn fail_woken_run(app: &mut App) {
+    end_hosts_run(app, ran_into_an_error());
+    app.drained(None);
+}
+
+fn cut_woken_run(app: &mut App) {
+    let outcome = RunOutcome::Done {
+        reason: WireDoneReason::Cancelled,
+        num_turns: 0,
+    };
+    end_hosts_run(app, outcome);
+    app.drained(None);
+}
+
+/// That run left the plan as it was, so it is as finished as before, and offered once.
+#[test_case(|app| { wake(app); fail_woken_run(app); } ; "it_failed")]
+#[test_case(|app| { wake(app); cancel_app(app); cut_woken_run(app); } ; "esc_stopped_it")]
+#[test_case(|app| { cancel_app(app); wake(app); cut_woken_run(app); } ; "esc_stopped_it_on_its_way")]
+#[test_case(|app| { cancel_app(app); tell_background(app, &[], false); } ; "esc_stopped_it_before_it_started")]
+fn a_plan_is_offered_if_the_woken_run_comes_to_nothing(end: fn(&mut App)) {
+    let (_dir, mut app) = app_with_a_due_plan();
+
+    end(&mut app);
+    assert!(app.plan_form.is_visible());
+
+    app.plan_form.hide();
+    app.drained(None);
+    assert!(!app.plan_form.is_visible());
+    assert_eq!(plan_cards(&app), [PLAN_V1]);
+}
+
+/// Nobody knows whether the run was done with what it wrote.
+#[test_case(Some(PLAN_V2) ; "changed")]
+#[test_case(None ; "gone")]
+fn a_plan_the_failed_run_touched_is_not_offered(left: Option<&str>) {
+    let (_dir, mut app) = app_with_a_due_plan();
+    wake(&mut app);
+    match left {
+        Some(content) => rewrite_plan(&app, content),
+        None => fs::remove_file(app.state.plan.path().unwrap()).unwrap(),
     }
+
+    fail_woken_run(&mut app);
+
+    assert!(!app.plan_form.is_visible());
+}
+
+/// The run of a result may write the plan once more.
+#[test]
+fn the_plan_is_offered_after_the_woken_run() {
+    let (_dir, mut app) = app_with_a_due_plan();
+
+    wake(&mut app);
+    end_woken_run(&mut app);
+    app.on_queue_drained();
+    assert!(app.plan_form.is_visible());
 }
 
 const EXIT_KEPT: &str = "a result must not make maki forget that the user leaves";
@@ -5944,10 +6119,12 @@ fn exit_once_done(app: &mut App) {
 
 /// The run of a wake goes out well before it reads the results, as it may wait for an
 /// MCP server first. A `/reload` in between must not leave them unread until the user
-/// says something. If he stopped the run himself, they do wait for him.
-#[test_case(|_, _| {}, 1, true ; "cut_before_it_read_them")]
+/// says something, also if the tab has yet to hear of that run. If he stopped the run
+/// himself, they do wait for him.
+#[test_case(|_, _| {}, 1, true ; "cut_before_the_tab_heard_of_it")]
+#[test_case(|app, _| wake(app), 1, true ; "cut_before_it_read_them")]
 #[test_case(|_, mailbox| drop(mailbox.drain()), 0, false ; "it_read_them")]
-#[test_case(|app, _| cancel_app(app), 1, false ; "the_user_stopped_it")]
+#[test_case(|app, _| { wake(app); cancel_app(app); }, 1, false ; "the_user_stopped_it")]
 fn a_reload_starts_the_run_of_a_wake_again(
     meanwhile: fn(&mut App, &SessionMailbox),
     unread: usize,
@@ -5956,15 +6133,12 @@ fn a_reload_starts_the_run_of_a_wake_again(
     let mut app = test_app();
     let mailbox = hold_mailbox(&mut app);
     SessionMailbox::notify(mailbox.session_id(), NOTICE_LINE.into(), None, true).unwrap();
-    assert!(!app.start_woken_run().is_empty());
+    assert!(mailbox.claim_wake(), "the host does, as it starts the run");
     meanwhile(&mut app, &mailbox);
 
     app.leave();
-    let mut next = test_app();
-    next.state.session_mut().id = mailbox.session_id();
-    hold_mailbox(&mut next);
 
-    assert_eq!(!next.start_woken_run().is_empty(), starts_run);
+    assert_eq!(mailbox.claim_wake(), starts_run);
     assert_eq!(mailbox.drain().len(), unread);
 }
 
@@ -8110,9 +8284,14 @@ fn assert_unsent(app: &App, actions: &[Action], left: &str) {
     assert_eq!(app.input_box.buffer.value(), left);
 }
 
+/// The host tells the start of a run ahead of all that happens in it. An end without one
+/// opens its run late, and that forgets a result told before.
 fn start_turn(app: &mut App) {
-    app.status = Status::Streaming;
-    app.run_id = 1;
+    let origin = RunOrigin::Prompt {
+        input: app.run_id,
+        text: HELD_INPUT.into(),
+    };
+    app.update(agent_msg(AgentEvent::RunStarted { origin }));
 }
 
 /// The agent's own request, which the host raises as its ask.
@@ -13793,9 +13972,7 @@ fn esc_says_background_tasks_keep_running() {
 #[test_case(Status::Streaming, None    ; "streaming_queues")]
 fn the_main_input_tells_what_the_agent_waits_on(status: Status, waiting: Option<usize>) {
     let mut app = test_app();
-    let mailbox = hold_mailbox(&mut app);
-    mailbox.track(MOVED_ID);
-    mailbox.track(LOST_ID);
+    tell_background(&mut app, &[MOVED_ID, LOST_ID], false);
     app.status = status;
 
     let shown = match app.input_placeholder() {
@@ -13847,7 +14024,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
         ..labelled_notice(NOTICE_LINE)
     };
     let mut app = test_app();
-    app.start_mailbox_run();
+    wake(&mut app);
     app.update(agent_msg_with_run_id(
         AgentEvent::ObservationLine {
             text: NOTICE_LINE.into(),
@@ -13883,7 +14060,6 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
 
 const RECEIPT_TURN_ID: &str = "tool-1";
 const CUT_TURN_ID: &str = "tool-2";
-const REWIND_IS_QUIET: &str = "after a rewind the user speaks first";
 
 /// The seeded history names [`RECEIPT_TURN_ID`] in its first turn, so a
 /// rewind to that turn drops the receipt and one to the second keeps it. A
@@ -13924,39 +14100,6 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
         "a kept receipt row still leads to its running task"
     );
     assert_eq!(mailbox.unsettled().is_empty(), stops);
-}
-
-/// The result of a call the rewind cuts would start a run. The one the agent
-/// gives back is quiet, so nothing runs before the user says something.
-#[test]
-fn a_rewind_starts_no_run_by_itself() {
-    let mut app = app_with_an_answered_receipt();
-    let mailbox = hold_mailbox(&mut app);
-    let session = app.state.session_mut();
-    let mut messages = session.messages().to_vec();
-    let call = ContentBlock::tool_use(CUT_TURN_ID, SLOW_TOOL, serde_json::json!({}));
-    messages[3].content.push(call);
-    session.replace_messages(messages.clone());
-    mailbox.track(CUT_TURN_ID);
-
-    let entry = rewind_to_second_turn();
-    let (kept, cut) = messages.split_at(entry.turn_index);
-    app.rewind_to(entry);
-    let result = BackgroundNotice {
-        text: NOTICE_BODY.into(),
-        display: None,
-        wake: true,
-        end: TaskEnd::Finished,
-        markdown: false,
-    };
-    mailbox.settle(CUT_TURN_ID, Some(result));
-    mailbox.put_back(kept, cut);
-    assert!(app.start_woken_run().is_empty(), "{REWIND_IS_QUIET}");
-    app.host_cuts(SMALL_HISTORY);
-    app.rewound(SMALL_HISTORY);
-
-    assert!(app.start_woken_run().is_empty(), "{REWIND_IS_QUIET}");
-    assert_eq!(mailbox.unsettled(), [RECEIPT_TURN_ID]);
 }
 
 fn move_receipt_turn_call(app: &mut App, subagent: bool) {
@@ -14640,9 +14783,9 @@ fn a_call_moved_out_of_a_subagent_gets_its_own_task() {
 #[test_case(false, false, false ; "settled")]
 #[test_case(true,  true,  false ; "quit_by_hand")]
 fn exit_on_done_awaits_background_work(outstanding: bool, quit: bool, awaits: bool) {
-    let (mut app, mailbox) = exit_on_done_app(Some(BACKGROUND_WAIT));
+    let mut app = exit_on_done_app(Some(BACKGROUND_WAIT));
     if !outstanding {
-        mailbox.settle(MOVED_ID, None);
+        tell_background(&mut app, &[], false);
     }
     end_turn(&mut app);
     if quit {
@@ -14656,19 +14799,60 @@ fn exit_on_done_awaits_background_work(outstanding: bool, quit: bool, awaits: bo
 const BACKGROUND_WAIT: Duration = Duration::from_secs(600);
 
 /// An `--exit-on-done` app whose run holds a receipt for [`MOVED_ID`].
-fn exit_on_done_app(background_wait: Option<Duration>) -> (App, SessionMailbox) {
-    let mut app = streaming_app();
-    let mailbox = hold_mailbox(&mut app);
+fn exit_on_done_app(background_wait: Option<Duration>) -> App {
+    let mut app = test_app();
+    start_turn(&mut app);
     app.exit_when_done(background_wait);
-    mailbox.track(MOVED_ID);
-    (app, mailbox)
+    tell_background(&mut app, &[MOVED_ID], false);
+    app
+}
+
+/// The result is in, so its run goes first, however long the wait was meant to be. Nobody
+/// may be there to answer what else is open.
+#[test_case(Some(BACKGROUND_WAIT), |_| {}, true ; "in_time")]
+#[test_case(None, |_| {}, true ; "without_any_wait")]
+#[test_case(Some(BACKGROUND_WAIT), open_pack_review, false ; "a_form_is_open")]
+fn exit_on_done_waits_for_a_wake_that_is_due(
+    background_wait: Option<Duration>,
+    meanwhile: fn(&mut App),
+    awaits: bool,
+) {
+    let mut app = exit_on_done_app(background_wait);
+    tell_background(&mut app, &[], true);
+    end_turn(&mut app);
+    meanwhile(&mut app);
+
+    assert_eq!(app.exit_request, ExitRequest::Success);
+    assert_eq!(app.awaits_background(Instant::now()), awaits);
+}
+
+/// A plugin can ask for one as the turn ends. Its start says nothing of a result that waits
+/// behind it, only its end does. How it went is not how the turn went.
+#[test_case(ran_well() ; "that_went_well")]
+#[test_case(ran_into_an_error() ; "that_failed")]
+fn exit_on_done_waits_for_what_is_behind_a_compaction(outcome: RunOutcome) {
+    let mut app = exit_on_done_app(Some(BACKGROUND_WAIT));
+    tell_background(&mut app, &[], true);
+    end_turn(&mut app);
+
+    let item = QueueItemId(HOSTS_RUN.into());
+    host_starts(&mut app, RunCause::Compact { item });
+    assert!(app.awaits_background(Instant::now()));
+
+    tell_background(&mut app, &[], true);
+    end_hosts_run(&mut app, outcome);
+    assert_eq!(app.exit_request, ExitRequest::Success);
+    assert!(app.awaits_background(Instant::now()));
+
+    tell_background(&mut app, &[], false);
+    assert!(!app.awaits_background(Instant::now()));
 }
 
 /// A failed turn exits with its error. The background wait must not hold it
 /// until a woken run turns it into a success.
 #[test]
 fn exit_on_done_exits_a_failed_turn_without_waiting() {
-    let (mut app, _mailbox) = exit_on_done_app(Some(BACKGROUND_WAIT));
+    let mut app = exit_on_done_app(Some(BACKGROUND_WAIT));
     app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
 
     assert_eq!(app.exit_request, ExitRequest::Error);
@@ -14680,7 +14864,7 @@ fn exit_on_done_exits_a_failed_turn_without_waiting() {
 #[test_case(Some(BACKGROUND_WAIT) ; "lapses")]
 #[test_case(None ; "zero_timeout_does_not_wait")]
 fn exit_on_done_stops_waiting_for_background_work(background_wait: Option<Duration>) {
-    let (mut app, _mailbox) = exit_on_done_app(background_wait);
+    let mut app = exit_on_done_app(background_wait);
     end_turn(&mut app);
     let first_exit = Instant::now();
     assert_eq!(app.awaits_background(first_exit), background_wait.is_some());
@@ -15107,29 +15291,4 @@ fn the_escape_that_closes_the_palette_stays_out_of_the_chat() {
 
     assert!(!palette_open(&mut app));
     assert_eq!(app.status_bar.flash_text(), None, "{PALETTE_ESC_LEAKED}");
-}
-
-#[test_case(Status::Idle, true ; "quiescence_claims")]
-#[test_case(Status::Streaming, false ; "a_live_run_claims_first")]
-fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
-    let mut app = test_app();
-    app.status = status;
-    let mailbox = hold_mailbox(&mut app);
-    SessionMailbox::request_compact(app.state.session.id, Some(COMPACT_INSTRUCTIONS.into()))
-        .unwrap();
-
-    let claim = app.take_requested_compact();
-
-    assert_eq!(claim.is_some(), claimed);
-    if claimed {
-        assert_eq!(
-            claim.unwrap().instructions.as_deref(),
-            Some(COMPACT_INSTRUCTIONS)
-        );
-    } else {
-        assert_eq!(
-            mailbox.take_compact().unwrap().instructions.as_deref(),
-            Some(COMPACT_INSTRUCTIONS)
-        );
-    }
 }

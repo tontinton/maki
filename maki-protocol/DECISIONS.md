@@ -1433,8 +1433,8 @@ waiting for the next prompt.
 **Consequences.**
 - **What is served.** Every host does `SetTitle`, `SetPlanFile`, `TaskForget`, `HoldWakes` and
   an open with `Wake`, and the host of a TUI does `SetCwd` too. A TUI opens its sessions on
-  another host with `Wake`, without a look at the key, as no released build lacks it. Of a session
-  in its own process it still starts the woken runs by itself. A host that can name `Wake` and
+  another host with `Wake`, without a look at the key, as no released build lacks it. The host in
+  its own process starts the woken runs of its tabs the same way. A host that can name `Wake` and
   cannot start those runs must refuse the open as `background_wake`, or it would leave a client
   waiting for runs that never start.
 - **What is stored.** A title, a folder and the end of a forgotten task reach the file of any
@@ -1549,12 +1549,16 @@ waiting for the next prompt.
   and stays owed in the file until the transcript has it (decision 36). So a wake that never runs
   loses no result, the next run reads it, and one whose call a rewind cut on the way goes with that.
   A wake that finds nothing any more ends without asking the model. A run that fails or is stopped
-  starts no second one. A result the user stopped, or whose call a rewind cut, wakes nobody. Once
+  starts no second one. A result the user stopped, or whose call a rewind cut, wakes nobody. A run
+  that is due or on its way has no name yet, so only `CancelTarget::All` stops it, and with no run
+  open that also has what is due wait for the next prompt. A TUI sends it on Esc, but not while
+  another client has a prompt queued, which would drop too. Once
   the input ended nothing wakes, and the session ends with a compaction that is still queued, held
   or not. A session that closes hands no run over, so after a reload the new host takes what is
   left. If it closes under a woken run that has yet to read its result, as while that waits for an
   MCP server, the host gives the wake back (`SessionMailbox::give_back_wake`), and the new one starts
-  the run again. Not so for a run a client stopped. A frontend in the process of the host gives the
+  the run again. Not so for a run that ended or that a client stopped, as the host ends the wake with
+  it (`SessionMailbox::end_wake`). A frontend in the process of the host gives the
   wake back itself, right after it told the host to take nothing more (`LocalSession::withdraw`)
   and before another can attach. The old host hears of its end later, when the next one may have
   claimed the wake, so it gives none back.
@@ -1568,8 +1572,11 @@ waiting for the next prompt.
   task and no run, take the session for idle and notify its user. So `Background` has `wakes: bool`,
   left out when `false`: a result waits and will start a run by itself. The event that takes the
   task off the list says so. One ahead of a `RunEnded` says it for a run that left a result unread,
-  and one ahead of any other woken run for a result of no task on the list. The next `RunStarted`
-  of the root clears it in the fold. The host says `false` when the result is gone, as after a
+  and one ahead of any other woken run for a result of no task on the list, also while a hold or an
+  ask puts that run off. The next `RunStarted`
+  of the root clears it in the fold. It says the same of a compaction a plugin asked for, and the
+  first catch-up of a session says it for what waited from before, as after a reload. The host says
+  `false` when the result is gone, as after a
   rewind that cut its call, or when a run read what was said to wait. It is derived from the
   mailbox (`Driver::has_wake`), which no client sees, so it is no second word on what the calls say
   (decision 30). A client that holds wakes itself may well read as idle meanwhile.
@@ -1579,9 +1586,11 @@ waiting for the next prompt.
   `deny_after` limits it.
 - **Holding wakes.** A TUI starts no woken run while a form or question of its own is open, or
   while the user has text to recover after an error. A compaction a plugin asked for waits for
-  the same moments, so a hold covers it too. Only the client knows of those. A tab on another host
+  the same moments, so a hold covers it too. Only the client knows of those. A tab
   looks on each pass whether one of them began or ended since it last said so, so no way out of a
-  form leaves a hold behind. The host
+  form leaves a hold behind. A tab in the process of its host starts with a hold, which it lifts
+  behind the prompts of its restored queue, or a result would run ahead of them. As the process
+  ends or reloads it holds wakes again, since the end would only cut their runs. The host
   keeps the hold beside the fold, as nothing a client draws changes with it. A hold is not
   counted, and wakes wait while any subscription has one. It ends with its subscription, after
   the rebind grace if only the stream dropped, so a client that is gone never holds a session for
@@ -1633,8 +1642,8 @@ a tab.
   and the transcript lacks, so each write holds a prompt once. While a rewind is on its way the
   file takes in no message, and once the frontend left, the session is told to end or the agent is
   gone, the end of a run says nothing of what the user wants. So a prompt the fold lets go of then
-  stays queued in the file until its message is there or the cut came. One without a text, which a
-  tab sends to wake its session, is not stored, and the file keeps no images of what waits.
+  stays queued in the file until its message is there or the cut came. The file keeps no images of
+  what waits, so one of images alone is not stored.
 - **What waited does not run by itself** in the next process. A TUI that starts and a host that
   opens a session put it into the input, behind the draft (`hold_queued_prompts`), and so does a
   TUI that opens one of its list. Only `--exit-on-done` sends it, as nobody is there to press Enter.

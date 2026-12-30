@@ -342,8 +342,8 @@ enum Work {
 /// Where an interactive session's turns come from.
 struct Inputs {
     host: UnboundedReceiver<(InputId, SessionInput)>,
-    /// `None` when the frontend reads the mailbox itself: it wakes its own
-    /// turns and queues plugins' compaction requests behind its prompts.
+    /// `None` for a session of a frontend in this process. Its host starts every
+    /// run, and leaves the mailbox open for the host that takes it over.
     keep_alive: Option<KeepAlive>,
     /// Ends the session at once, whatever is still out.
     stop: CancelToken,

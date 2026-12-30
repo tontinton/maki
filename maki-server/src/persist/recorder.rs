@@ -1558,9 +1558,7 @@ fn ids_of(messages: &[Message]) -> impl Iterator<Item = &str> {
 }
 
 /// What the `prompts` say that have not `landed` and are not over, each once. One without
-/// a text says nothing: a tab sends that to wake its session, and the next process would
-/// send it again as if the user had. One of images alone goes with it, as the file keeps
-/// no images of what waits.
+/// a text has images alone, and the file keeps none of what waits.
 fn unplaced<'a>(
     prompts: Vec<&'a Waiting>,
     mut landed: HashSet<&'a str>,

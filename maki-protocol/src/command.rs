@@ -305,8 +305,10 @@ pub enum CancelTarget {
     Shell {
         id: ShellId,
     },
-    /// The run in flight, and every queued item as `DropReason::Cancelled`. No
-    /// run holds a side question or a command line, so those go on.
+    /// The run in flight, and every queued item as `DropReason::Cancelled`. With
+    /// no run open also the one that `SessionEvent::Background` said would start
+    /// by itself, and its result waits for the next prompt. No run holds a side
+    /// question or a command line, so those go on.
     All,
 }
 

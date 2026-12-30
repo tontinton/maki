@@ -16,6 +16,10 @@
 //!   it sends then starts a run, unless something else is at work or the tab took a fold.
 //! - The tab reads as streaming while it knows of an open run, unless the user
 //!   cut that run.
+//! - It never reads as idle between the end of a task and the run of its result, nor on
+//!   any pass on which it knows of a run or of a result that waits, also right after a
+//!   reload. At a form it waits for the user, and no result starts a run under one that
+//!   its host heard of.
 //! - It reads as working while something it sent is not over, unless the user
 //!   cut it or took it out.
 //! - No prompt, word of a reply or call shows twice, and none is of a session
@@ -56,6 +60,8 @@
 //! The host stores the sessions, and the tab writes nothing. What each must hold comes from
 //! what the world saw by itself: what the user did, what the agents said, which it hears
 //! ahead of their hosts, and what the model and the work of the calls billed.
+//!
+//! At each [`Rest`] no result waits to start a run, unless a form is open or a run is.
 //!
 //! At each [`Rest`] and once all is settled, for the document of the session on screen:
 //! - Its messages are those the agent has and the clients were told of. Nothing in there or
@@ -102,6 +108,7 @@ mod world;
 
 use std::ops::Range;
 
+use maki_protocol::RunCause;
 use maki_server::HostParams;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
 use maki_server::testing::sessions::{Checked, Hunt, Kind, ensure, trace, traced};
@@ -114,12 +121,12 @@ use tokio::runtime::Builder;
 
 use self::Step::{
     Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
-    Finish, ForgetTask, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
+    Finish, ForgetTask, Form, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
     PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt,
     PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest,
     Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
 };
-use self::world::{CWD, DRAFT_KEY, World};
+use self::world::{CWD, DRAFT_KEY, NEVER_WOKEN, WOKEN_UNDER_A_HOLD, World, open_run};
 use super::HostUpdate;
 use crate::OpenSession;
 use crate::components::test_model;
@@ -143,6 +150,12 @@ const SOME_TAILS: [u32; 3] = [0, 10, 12];
 /// So few events a stream that lags holds, and a log that forgets keeps.
 const FEW_LIVE: usize = 2;
 const FEW_RETAINED: usize = 3;
+/// More turns than a result takes from the end of its work into the chat.
+const RACES: u8 = 40;
+const AHEAD_OF_THE_QUEUE: &str = "the restored prompt has to run first, and take the result along";
+const NOT_TOLD_ONCE: &str = "the model has to read a result once";
+const WOKEN_AFTER_ESC: &str = "the run of a result goes on, though the user stopped it";
+const NEVER_AHEAD: &str = "the tab knows of a result at some moment before its run";
 
 /// What a client, the model or the clock does next. A number picks from what
 /// is there, so a step still means something once others were dropped.
@@ -172,6 +185,8 @@ enum Step {
     UnblockDisk,
     /// The user types a key into the input and leaves it there.
     Draft,
+    /// Opens a form only the tab knows of, or closes it.
+    Form,
     Rename,
     Cd(u8),
     ShowPlan,
@@ -260,11 +275,17 @@ impl Step {
         )
     }
 
+    /// Whether the user types it. A form has the keys, so he closes that first.
+    fn is_typed(self) -> bool {
+        matches!(self, TypeCompact | New | Load(_) | Cd(_) | Draft)
+    }
+
     /// Whether it can change the session. All others only let it go on.
     fn is_of_a_client(self) -> bool {
         !matches!(
             self,
             New | Load(_)
+                | Form
                 | Say
                 | Finish
                 | Call(_)
@@ -396,6 +417,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => Just(BlockDisk),
         1 => Just(UnblockDisk),
         2 => Just(Draft),
+        2 => Just(Form),
         1 => Just(Rename),
         1 => PICKS.prop_map(Cd),
         1 => Just(ShowPlan),
@@ -452,6 +474,8 @@ fn quiet_step() -> impl Strategy<Value = Step> {
         3 => PICKS.prop_map(ForgetTask),
         1 => Just(TypeCompact),
         1 => PICKS.prop_map(Rewind),
+        1 => Just(Form),
+        1 => Just(Reload),
     ]
 }
 
@@ -736,4 +760,106 @@ fn a_tab_opens_with_the_stored_draft_in_the_input(steps: &[Step], is_loaded: boo
         )
     });
     assert_eq!(checked, Ok(()), "{}", traced());
+}
+
+/// The result waits for him and not for his next prompt.
+#[test]
+fn a_form_of_the_user_holds_the_wake() {
+    let ran = [Type, Rest, Call(Moved), Rest, Finish, Rest];
+    let steps = [&ran[..], &[Form, Rest, EndWork(0), Rest]].concat();
+    let checked = play_until(Feed::Kept, SOME_TAILS[0], &steps, async |mut world| {
+        let causes = world.causes().await;
+        ensure(causes.len() == 1, || {
+            format!("{WOKEN_UNDER_A_HOLD}: {causes:?}")
+        })?;
+        for step in [Form, Rest] {
+            world.take(step).await?;
+        }
+        let causes = world.causes().await;
+        ensure(causes.len() == 2 && causes[1] == RunCause::Wake, || {
+            format!("{NEVER_WOKEN}: {causes:?}")
+        })?;
+        world.settle().await?;
+        world.quit_for_good().await
+    });
+    assert_eq!(checked, Ok(()), "{}", traced());
+}
+
+/// The reload cuts a run that has yet to read the result, with a prompt behind it.
+#[test]
+fn a_reload_runs_the_restored_queue_before_the_wake() {
+    let steps = [
+        Type,
+        Rest,
+        Call(Moved),
+        Rest,
+        EndWork(0),
+        RunAll,
+        Type,
+        Reload,
+        Rest,
+        Finish,
+        Rest,
+    ];
+    for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
+        let checked = play_until(feed, SOME_TAILS[0], &steps, async |mut world| {
+            let causes = world.causes().await;
+            let is_first = matches!(&causes[..], [RunCause::Prompt { .. }]);
+            ensure(is_first, || format!("{AHEAD_OF_THE_QUEUE}: {causes:?}"))?;
+            let told = world.results_told().await;
+            ensure(told == 1, || format!("{NOT_TOLD_ONCE}, not {told} times"))?;
+            world.settle().await?;
+            world.quit_for_good().await
+        });
+        assert_eq!(checked, Ok(()), "{}", traced());
+    }
+}
+
+/// The user hits Esc at any moment at which the tab knows of the result and not of its run.
+#[test]
+fn esc_stops_the_run_a_result_is_about_to_start() {
+    let ran = [Type, Rest, Call(Moved), Rest, Finish, Rest, EndWork(0)];
+    let mut was_ahead = false;
+    for turns in 0..RACES {
+        let steps = [&ran[..], &[Run(turns), HearAll]].concat();
+        let checked = play_until(Feed::Kept, SOME_TAILS[0], &steps, async |mut world| {
+            let is_ahead = world.tab.app.told().wakes;
+            was_ahead |= is_ahead;
+            for step in [Cancel, Rest] {
+                world.take(step).await?;
+            }
+            let is_open = open_run(world.tab.app.told()).is_some();
+            ensure(!(is_ahead && is_open), || WOKEN_AFTER_ESC.into())?;
+            world.settle().await?;
+            world.quit_for_good().await
+        });
+        assert_eq!(checked, Ok(()), "after {turns} turns: {}", traced());
+    }
+    assert!(was_ahead, "{NEVER_AHEAD}");
+}
+
+/// The host takes the wake, tells of it, starts its run and lands the result, and the user
+/// reloads anywhere in between. No prompt follows that could bring the result along.
+#[test]
+fn a_reload_loses_no_result_on_its_way() {
+    let ran = [Type, Rest, Call(Moved), Rest, Finish, Rest, EndWork(0)];
+    for turns in 0..RACES {
+        for hears in [Pass, HearAll] {
+            let steps = [&ran[..], &[Run(turns), hears]].concat();
+            let checked = play_until(Feed::Kept, SOME_TAILS[0], &steps, async |mut world| {
+                if world.tab.session().mailbox().outstanding() > 0 {
+                    // The reload would stop the work itself.
+                    return Ok(());
+                }
+                for step in [Reload, Rest] {
+                    world.take(step).await?;
+                }
+                let told = world.results_told().await;
+                ensure(told == 1, || format!("{NOT_TOLD_ONCE}, not {told} times"))?;
+                world.settle().await?;
+                world.quit_for_good().await
+            });
+            assert_eq!(checked, Ok(()), "after {turns} turns: {}", traced());
+        }
+    }
 }

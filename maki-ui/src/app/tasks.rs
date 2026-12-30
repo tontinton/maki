@@ -9,7 +9,6 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use maki_agent::SessionMailbox;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
@@ -699,30 +698,19 @@ impl App {
     }
 
     /// What the agent still waits on, counted the way `/tasks` lists it. Only
-    /// receipts the model holds count, since a plugin's own sessions wake
-    /// nobody. A moved batch is its running parts, and a receipt with no tab,
+    /// the calls that owe the model a result count, since a plugin's own sessions
+    /// wake nobody. A moved batch is its running parts, and a call with no tab,
     /// like a moved `bash`, is still one.
     pub(crate) fn awaited_tasks(&self) -> usize {
-        self.receipts()
-            .iter()
-            .map(|receipt| {
+        let owing = self.view.background.iter();
+        owing
+            .map(|owed| {
                 self.running_background_tasks()
-                    .filter(|task| task.receipt().is_some_and(|call| **call == **receipt))
+                    .filter(|task| task.receipt().is_some_and(|call| **call == *owed.call.0))
                     .count()
                     .max(1)
             })
             .sum()
-    }
-
-    /// The calls that moved to the background and still owe the model a result.
-    pub(super) fn receipts(&self) -> Vec<String> {
-        if self.elsewhere.is_some() {
-            let tasks = self.view.background.iter();
-            return tasks.map(|task| task.call.0.clone()).collect();
-        }
-        self.live_mailbox()
-            .map(SessionMailbox::outstanding_receipts)
-            .unwrap_or_default()
     }
 
     /// One rule decides what `/tasks` lists and what every count counts, so
@@ -1032,9 +1020,9 @@ mod tests {
         MONITOR_ID, MONITOR_PLUGIN, MOVE_RECEIPT, MOVED_ID, NESTED_ID, RESEARCH_NAME, SLOW_TOOL,
         STARTED_AT_KEY, agent_msg, app_with_moved_call, app_with_plugin_task,
         app_with_subagent_call, app_with_subagent_id, cancel_app, close_subagent_transcript, done,
-        end_moved_call, end_turn, error_app, finish_subagent, hold_mailbox, host_asks,
-        monitor_turn, moved_done, moved_subagent_event, nested_event, open_plugin_task,
-        plugin_event, reload, start_subagent, streaming_app, subagent_info, test_app, tool_start,
+        end_moved_call, end_turn, error_app, finish_subagent, host_asks, monitor_turn, moved_done,
+        moved_subagent_event, nested_event, open_plugin_task, plugin_event, reload, start_subagent,
+        streaming_app, subagent_info, tell_background, test_app, tool_start,
     };
     use crate::chat::{DONE_TEXT, ERROR_TEXT};
     use crate::components::input::Placeholder;
@@ -1354,7 +1342,7 @@ mod tests {
             .count();
         assert_eq!(listed, expected, "/tasks lists what the flash counts");
 
-        hold_mailbox(&mut app).track(MOVED_ID);
+        tell_background(&mut app, &[MOVED_ID], false);
         app.status = Status::Idle;
         let Placeholder::Background(waiting_on) = app.input_placeholder() else {
             panic!("the input does not say the agent waits");

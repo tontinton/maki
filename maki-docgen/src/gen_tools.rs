@@ -138,8 +138,6 @@ fn extract_params(schema: &Value) -> Vec<Param> {
             description,
         });
     }
-    // A dependency can have `serde_json` keep the order of the Lua table, which is random.
-    params.sort_by(|a, b| a.name.cmp(&b.name));
     params
 }
 

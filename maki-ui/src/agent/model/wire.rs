@@ -80,8 +80,9 @@ use self::Step::{
 };
 use super::script::Script;
 use super::world::{
-    A_TICK, A_WHILE, DRAFT_KEY, Fate, MAX_ROUNDS, Phone, Prompt, Words, chat_words, is_prompt,
-    message_words, open_run, rewind_entry, transcript_words, words_of,
+    A_TICK, A_WHILE, DRAFT_KEY, Fate, IDLE_AHEAD_OF_A_WAKE, MAX_ROUNDS, NEVER_WOKEN, Phone, Prompt,
+    WOKEN_UNDER_A_HOLD, Words, chat_words, is_prompt, message_words, open_run, rewind_entry,
+    transcript_words, words_of,
 };
 use super::{
     CASES_VAR, FEW_LIVE, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed,
@@ -150,9 +151,6 @@ const REFUSED_FOR_THE_LINK: &str = "a prompt that could wait for the link was re
 const OTHER_DOCUMENT: &str = "the app reads another session than the host has";
 const LEFT_BEHIND: &str = "a session of another host left files here";
 const DRAINED_IN_A_RUN: &str = "the tab heard the queue drained in a run";
-const IDLE_AHEAD_OF_A_WAKE: &str = "the tab read as idle ahead of the run of a result";
-const NEVER_WOKEN: &str = "the result starts no run";
-const WOKEN_UNDER_A_HOLD: &str = "a held wake ran";
 const WOKEN_BY_A_LOST_RESULT: &str = "a result that went with its host started a run";
 const HOST_OUTLIVED: &str = "the work of a host that is gone goes on";
 /// More turns than a call takes from its receipt to the end of its run.
@@ -286,6 +284,9 @@ struct Wire {
     said_in: HashMap<String, RunId>,
     /// The tab read as idle since it last knew of a run or a task.
     has_rested: bool,
+    /// The user stopped the run a result was about to start, and no other result waits
+    /// since. The host may have started it by then, or never hear of that.
+    left_wake: bool,
     /// The tab took a fold, which tells no single end.
     resynced: bool,
     compacted: bool,
@@ -354,6 +355,7 @@ impl Wire {
             left_runs: HashSet::new(),
             said_in: HashMap::new(),
             has_rested: false,
+            left_wake: false,
             resynced: false,
             compacted: false,
             rewound: false,
@@ -504,8 +506,17 @@ impl Wire {
                 }
             }
             Cancel => {
+                let was_due = self.app.told().wakes;
                 self.press(KeyCode::Esc);
                 self.press(KeyCode::Esc);
+                if was_due && !self.app.told().wakes {
+                    // Nobody can name that run, so all goes that the host has by then.
+                    self.left_wake = true;
+                    self.note_stop();
+                    for prompt in &mut self.prompts {
+                        prompt.doom(Fate::Dropped);
+                    }
+                }
                 if self.app.any_overlay_open() {
                     self.press(KeyCode::Esc);
                 }
@@ -864,7 +875,10 @@ impl Wire {
                 SessionEvent::RunStarted {
                     cause: RunCause::Wake,
                     ..
-                } if self.has_rested => self.fail(IDLE_AHEAD_OF_A_WAKE.into()),
+                } if !mem::take(&mut self.left_wake) && self.has_rested => {
+                    self.fail(IDLE_AHEAD_OF_A_WAKE.into());
+                }
+                SessionEvent::Background { wakes: true, .. } => self.left_wake = false,
                 _ => {}
             },
             HostUpdate::Resync(resync) => {
@@ -1157,7 +1171,10 @@ impl Wire {
             let items = record.cause.items();
             let is_own = items.iter().any(|item| self.known.contains(item));
             // A cut hits what it finds there, which nobody knew as they asked for it.
+            // A stop of what else was there hits the run of a result that nobody saw yet.
+            let is_woken = record.cause == RunCause::Wake && !self.stopped_items.is_empty();
             let is_meant = self.rewound && !is_own
+                || is_woken
                 || self.stopped_runs.contains(&record.run)
                 || items.iter().any(|item| self.stopped_items.contains(item));
             ensure(!is_cancelled || is_meant, || {

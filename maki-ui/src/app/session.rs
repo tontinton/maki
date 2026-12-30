@@ -14,7 +14,7 @@ use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::{SessionHeader, tool_use_ids};
-use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript, cut_size, owe_cut_answers};
+use maki_agent::{SessionMailbox, TaskEnd, Transcript, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
@@ -179,12 +179,12 @@ impl App {
     /// Tells the host what only the tab knows, right before the tab lets go of the
     /// session. The host stores it at once and may still work on it for a while.
     pub(crate) fn leave(&mut self) {
-        let is_cut = self.in_turn();
         self.sync_host_now();
         let mut leaving = self.queue.leave_session();
-        // A `/reload` can cut the run of a wake before it read the results. Only once the
-        // host takes nothing more, or it could claim the wake again.
-        if is_cut && let Some(mailbox) = self.live_mailbox() {
+        // A `/reload` can cut the run of a wake before it read the results, and before the
+        // tab heard of it. Only once the host takes nothing more, or it could claim the wake
+        // again.
+        if let Some(mailbox) = self.live_mailbox() {
             mailbox.give_back_wake();
         }
         let Kept { draft, asked, .. } = self.kept();
@@ -470,15 +470,6 @@ impl App {
             .filter(|mailbox| mailbox.session_id() == self.state.session.id)
     }
 
-    /// Takes a plugin's compaction request, but only at quiescence: a live
-    /// run claims it before its next request, and one taker wins.
-    pub(crate) fn take_requested_compact(&self) -> Option<CompactRequest> {
-        if !self.takes_wake() {
-            return None;
-        }
-        self.live_mailbox()?.take_compact()
-    }
-
     /// The session ends for plugins, ahead of its agent, which goes on until the host
     /// stopped it. For before a swap, since a handler that cleans up after the session
     /// needs its id.
@@ -516,6 +507,7 @@ impl App {
             self.projection = agent_events::projection();
         }
         self.root_cut = false;
+        self.plan_due = None;
     }
 
     /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab
@@ -821,6 +813,7 @@ impl App {
         };
         self.leave_run(through);
         self.queue.leave(through);
+        self.plan_due = None;
 
         let cost = self.main_chat().cost;
         self.reset_ui_chrome_keeping(stays);

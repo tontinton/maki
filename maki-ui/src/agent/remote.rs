@@ -667,9 +667,9 @@ mod tests {
         Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
         Mode, ModelInfo, OpenSession, Origin, PermissionAsk, PermissionRule, PermissionRules,
-        PlanFile, ProjectAnswers, Question, QuestionOption, RejectCode, RuleEffect, RuleLayer,
-        SessionConfig, ShellEnd, ShellId, ShellUpdate, SpanStyle, StartConfig, StyledLine,
-        StyledSpan, ToolCall, ToolCallId, ToolStatus,
+        PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
+        RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate,
+        SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -1615,6 +1615,19 @@ mod tests {
         assert_eq!(there.posts(), []);
     }
 
+    /// The host let go of a tab that was gone for too long, and of its hold with it.
+    #[test]
+    fn a_new_subscription_is_told_of_the_form_that_is_open() {
+        let mut there = There::open(view_with(config()));
+        let hold = |on| Command::HoldWakes { on };
+        there.feed.hold_again();
+        assert_eq!(there.posts(), []);
+        open_pack_review(&mut there.app);
+        assert_eq!(there.posts(), [hold(true)]);
+        there.feed.hold_again();
+        assert_eq!(there.posts(), [hold(true)]);
+    }
+
     /// The host says ahead that a result starts a run, so the tab never reads as idle
     /// before it. A user at a form of the tab is waited for, and no run comes.
     #[test]
@@ -1626,6 +1639,30 @@ mod tests {
         assert!(there.app.is_working());
         open_pack_review(&mut there.app);
         assert!(!there.app.is_working());
+    }
+
+    /// The tab knows no run it could name. A cancel of all would drop what another client
+    /// has queued, so there Esc leaves the run alone.
+    #[test_case(false ; "alone")]
+    #[test_case(true ; "beside_the_prompt_of_another_client")]
+    fn esc_stops_the_run_a_result_is_about_to_start(is_beside: bool) {
+        let queued = QueueItem {
+            id: QueueItemId(PROMPT.into()),
+            by: None,
+            work: QueuedWork::Compact { instructions: None },
+            steer: false,
+        };
+        let mut there = There::open(SessionView {
+            wakes: true,
+            queue: Vec::from_iter(is_beside.then_some(queued)),
+            ..view_with(config())
+        });
+        for _ in 0..2 {
+            there.app.update(Msg::Key(key(KeyCode::Esc)));
+        }
+        let target = CancelTarget::All;
+        let stop = (!is_beside).then_some(Command::Cancel { target });
+        assert_eq!(there.posts(), Vec::from_iter(stop));
     }
 
     /// The box has it back, so the tab does not wipe it on the host either.

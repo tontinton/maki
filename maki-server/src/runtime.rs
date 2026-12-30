@@ -154,6 +154,15 @@ impl Steering {
         Some(sent)
     }
 
+    /// Lets the host `act` on what the next host shares with it, unless the frontend
+    /// [closed](Self::close) the session, which waits meanwhile.
+    pub(crate) fn while_open(&self, act: impl FnOnce()) {
+        let offer = self.offer_guard();
+        if !offer.closed {
+            act();
+        }
+    }
+
     /// Nothing more is taken until the next offer.
     pub(crate) fn withdraw(&self) {
         self.offer_guard().offered.clear();
@@ -1296,6 +1305,7 @@ maki.api.register_tool({
 
         let handed = steering.hand_over(offered(&[FIRST_ITEM]), || Ok::<InputId, ()>(1));
         assert!(handed.is_none(), "{CLOSED_TAKEN}");
+        steering.while_open(|| panic!("{CLOSED_TAKEN}"));
         steering.offer(offered(&[SECOND_ITEM]));
         assert!(taken(&steering).is_empty(), "{CLOSED_TAKEN}");
     }

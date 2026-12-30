@@ -595,15 +595,18 @@ impl SessionMailbox {
         }
     }
 
-    /// Waits until a wake or a compaction is queued, and takes neither.
+    /// Whether a wake or a compaction is queued, which starts a run of an idle session.
+    pub fn is_due(&self) -> bool {
+        let mailbox = lock(&self.live.mailbox);
+        mailbox.compact.is_some() || mailbox.wakes()
+    }
+
+    /// Waits until something [is due](Self::is_due), and takes nothing.
     pub async fn due(&self) {
         loop {
             let notified = self.live.changed.notified();
-            {
-                let mailbox = lock(&self.live.mailbox);
-                if mailbox.compact.is_some() || mailbox.wakes() {
-                    return;
-                }
+            if self.is_due() {
+                return;
             }
             notified.await;
         }
@@ -634,15 +637,34 @@ impl SessionMailbox {
         lock(&self.live.mailbox).claim_wake()
     }
 
-    /// The session ends under the run that [`Self::claim_wake`] was asked for. What
-    /// that run never lands starts one again for whoever takes the mailbox over. Not
-    /// for a run its user stopped, whose notices wait for his next prompt.
+    /// The session ends. If the run that [`Self::claim_wake`] was asked for is still on
+    /// its way, what it never lands starts one again for whoever takes the mailbox over.
     pub fn give_back_wake(&self) {
         self.change(|state| {
             for queued in &mut state.pending {
                 queued.wake |= mem::take(&mut queued.claimed);
             }
         });
+    }
+
+    /// The run that [`Self::claim_wake`] was asked for is over, or its user stopped it.
+    /// What it did not land waits for his next prompt, and nobody gives that wake back.
+    pub fn end_wake(&self) {
+        let mut mailbox = lock(&self.live.mailbox);
+        for queued in &mut mailbox.pending {
+            queued.claimed = false;
+        }
+    }
+
+    /// The user stopped what [is due](Self::is_due), or the run on its way to it. The
+    /// notices wait for his next prompt, and nothing compacts.
+    pub fn drop_due(&self) {
+        let mut mailbox = lock(&self.live.mailbox);
+        mailbox.compact = None;
+        for queued in &mut mailbox.pending {
+            queued.wake = false;
+            queued.claimed = false;
+        }
     }
 
     pub fn has_notices(&self) -> bool {
@@ -1340,6 +1362,7 @@ mod tests {
     #[test_case(|_| {}, true ; "never_landed")]
     #[test_case(|mailbox| drop(mailbox.drain()), false ; "landed")]
     #[test_case(|mailbox| mailbox.forget(TASK_ID), false ; "forgotten")]
+    #[test_case(SessionMailbox::end_wake, false ; "over")]
     fn a_wake_given_back_starts_a_run_for_what_never_landed(
         meanwhile: fn(&SessionMailbox),
         wakes: bool,
@@ -1354,6 +1377,24 @@ mod tests {
         mailbox.give_back_wake();
 
         assert_eq!(mailbox.claim_wake(), wakes);
+    }
+
+    #[test_case(false ; "waiting")]
+    #[test_case(true ; "claimed")]
+    fn what_was_due_and_dropped_starts_nothing(claimed: bool) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::notify(id, NOTICE_BODY.into(), None, true).unwrap();
+        SessionMailbox::request_compact(id, None).unwrap();
+        if claimed {
+            assert!(mailbox.claim_wake());
+        }
+
+        mailbox.drop_due();
+        mailbox.give_back_wake();
+
+        assert!(!mailbox.is_due());
+        assert!(mailbox.has_notices());
     }
 
     /// The model has yet to read what is left, whichever notice asked for the run.

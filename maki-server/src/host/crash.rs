@@ -444,6 +444,8 @@ struct Past {
     starting: Option<String>,
     /// The results that may still start a run.
     waking: HashSet<String>,
+    /// Those of them that were in as a client stopped all, and then none has to.
+    stopped: HashSet<String>,
     /// The results some run told, unless a rewind cut them since.
     told: HashSet<String>,
 }
@@ -1023,6 +1025,11 @@ impl World {
             Cancel => {
                 let target = CancelTarget::All;
                 self.send(Command::Cancel { target }, None).await;
+                self.look();
+                let Past {
+                    waking, stopped, ..
+                } = &mut self.past;
+                stopped.extend(waking.iter().cloned());
             }
             Remove(nth) => {
                 if let Some(at) = pick(*nth, self.view.queue.len()) {
@@ -1968,7 +1975,10 @@ fn play(keep: Keep, wakes: bool, tail: u32, steps: &[Step]) -> Checked {
         }
         trace("settle".into());
         world.settle().await;
-        let untold = world.past.waking.iter().find(|_| world.wakes);
+        let Past {
+            waking, stopped, ..
+        } = &world.past;
+        let untold = waking.difference(stopped).find(|_| world.wakes);
         ensure(untold.is_none(), || format!("{untold:?} woke nobody"))?;
         world.save().await?;
         world.check_settled()?;
@@ -2095,6 +2105,7 @@ fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
 #[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), EndWork(0), Turns(4), Rewind(3), Turns(30)] ; "a_rewind_behind_a_wake")]
 #[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Stop(0), Turns(30), AskCompact, Hold(true), Prompt, Answer(Reply::Text), Turns(30)] ; "a_stopped_call_and_a_compaction")]
 #[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Hold(true), Wait(1), EndWork(0), Turns(30), Restart] ; "a_held_result_at_the_close")]
+#[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Hold(true), Wait(1), EndWork(0), Turns(30), Cancel, Hold(false), Turns(30)] ; "a_held_result_a_cancel_stopped")]
 fn a_waking_session_tells_each_result_once(steps: &[Step]) {
     for keep in [Keep::Headless, Keep::Tab] {
         for tail in SOME_TAILS {

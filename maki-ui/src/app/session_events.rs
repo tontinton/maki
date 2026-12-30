@@ -198,6 +198,8 @@ impl App {
                         item: Some(item), ..
                     } => self.queue.stop_awaiting(slice::from_ref(item)),
                     SessionEvent::ItemDropped { .. } => self.settle_status(),
+                    // What was due is gone, and no run of it ends to say so.
+                    SessionEvent::Background { wakes: false, .. } => self.offer_due_plan(),
                     SessionEvent::RunEnded { run, .. } => {
                         let mut newest_first = self.view.root.runs.iter().rev();
                         if let Some(record) = newest_first.find(|record| record.run == *run) {
@@ -1103,7 +1105,9 @@ impl App {
                 self.status_bar.clear_flash();
                 self.terminalize_turn(MISSING_TOOL_COMPLETION);
                 self.status = Status::Idle;
-                if let Some(ExitOnDone { background_wait }) = self.exit_on_done {
+                if let Some(ExitOnDone { background_wait }) = self.exit_on_done
+                    && !self.exits_all_the_same()
+                {
                     self.exit_request = ExitRequest::Success;
                     self.background_deadline = self
                         .background_deadline
@@ -1122,7 +1126,7 @@ impl App {
                 if is_over {
                     self.recoverable_queue = self.queue.recover();
                 }
-                if self.exits_on_done() {
+                if self.exits_on_done() && (is_over || !self.exits_all_the_same()) {
                     self.exit_request = ExitRequest::Error;
                 }
             }

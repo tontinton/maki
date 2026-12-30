@@ -147,7 +147,8 @@ pub enum SessionEvent {
         /// `RunEnded` of a run that left a result unread. So a client that goes by
         /// it never takes the session for idle in between. The next `RunStarted` of
         /// the root clears it, and a rewind that takes the result away says `false`.
-        /// Never set where results wait for a prompt.
+        /// Also set for a compaction a plugin asked for. Never where results wait for a
+        /// prompt.
         #[serde(default, skip_serializing_if = "Not::not")]
         wakes: bool,
     },

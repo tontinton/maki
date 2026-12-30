@@ -239,10 +239,11 @@ fn a_moved_call_whose_turn_ends_wakes_the_chat_with_its_result() {
     world.wait_idle();
     world.assert_row_moved();
     world.assert_no_wake_left();
+    world.let_wakes();
 
+    // The loop may sit in `$EDITOR` from here on.
     world.finish_moved_call();
     assert_eq!(world.task_done().output.as_text(), FINAL_REPLY);
-    world.start_woken_run();
     let woken = world.next_request();
     world.wait_idle();
 
@@ -331,7 +332,7 @@ fn a_task_stop_by_the_model_returns_the_partial_output_and_sends_no_notice() {
 }
 
 /// Esc does not touch moved work, which keeps running and reports like any
-/// other.
+/// other. The host holds the wake, as the tab has yet to say that it need not.
 #[test]
 fn esc_leaves_moved_work_running() {
     let (mut world, _) = moved(vec![Step::stuck()]);

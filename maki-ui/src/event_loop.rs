@@ -681,20 +681,6 @@ impl SessionTab {
             session.attach(claimed, &mut self.app);
         }
     }
-
-    /// The compaction a plugin asked for, then the run of a pending wake.
-    /// `None` when neither is due.
-    pub(crate) fn wake(&mut self) -> Option<Vec<Action>> {
-        self.app.sync_host();
-        let request = self.app.take_requested_compact();
-        let compacts = request.is_some();
-        if let Some(request) = request {
-            self.app.mark_compacting();
-            self.queue_compact(CompactTrigger::Requested(request));
-        }
-        let actions = self.app.start_woken_run();
-        (compacts || !actions.is_empty()).then_some(actions)
-    }
 }
 
 /// What a tab does about an update of its host, short of the actions it
@@ -716,9 +702,7 @@ pub(crate) fn follow_host(
         HostUpdate::Drained { run_id } => {
             // Also after a run Esc cut: an end the user saw may wait for this.
             notifications.on_drain();
-            if app.follows_drain(run_id) {
-                app.on_queue_drained();
-            }
+            app.drained(run_id);
         }
         HostUpdate::CutElsewhere => app.redraw(),
         HostUpdate::ItemGone { item, note } => {
@@ -1603,19 +1587,11 @@ impl<'t> EventLoop<'t> {
                     && !rt.notifications.waiting_for_drain()
                     && !rt.app.awaits_background(Instant::now())
             }) {
-                // A result settling since the drain above both clears its
-                // receipt and wakes the session, so the wake is claimed after
-                // the read: its run goes first, and that run's drain exits.
-                if self.sessions[i].app.exits_on_done() {
-                    dirty |= self.start_woken_runs();
-                }
-                if self.sessions[i].app.exit_request != ExitRequest::None {
-                    // A backgrounded session can finish an `exit_on_done` turn.
-                    // Focus it so shutdown reports its exit code and id.
-                    self.set_focused(i);
-                    self.emit_notifications();
-                    break Ok(());
-                }
+                // A backgrounded session can finish an `exit_on_done` turn.
+                // Focus it so shutdown reports its exit code and id.
+                self.set_focused(i);
+                self.emit_notifications();
+                break Ok(());
             }
 
             // Sleeping a whole frame instead of a fraction of one is what
@@ -1706,9 +1682,8 @@ impl<'t> EventLoop<'t> {
             Wake::OpenedThere(opened) => self.finish_open_there(*opened),
             Wake::Stop => {
                 self.stop = CancelToken::none();
-                let rt = &mut self.sessions[self.focused];
-                rt.app.exit_request = ExitRequest::Success;
-                rt.notifications.on_manual_exit();
+                let actions = self.focused_app().quit_with(ExitRequest::Success);
+                self.dispatch(self.focused, actions);
             }
         }
         Ok(())
@@ -1804,7 +1779,6 @@ impl<'t> EventLoop<'t> {
         self.sessions[self.focused]
             .app
             .announce_mode(&mut self.last_mode);
-        dirty |= self.start_woken_runs();
         self.emit_status_changes();
         self.emit_title_changes();
         for rt in &mut self.sessions {
@@ -1814,11 +1788,12 @@ impl<'t> EventLoop<'t> {
         self.emit_notifications();
         self.emit_program_status();
         self.emit_program_resume();
-        // An `exit_on_done` exit waits on `Drained`. A dead host task can
-        // never send it, so fail instead of hanging forever.
+        // An `exit_on_done` exit waits on `Drained`, or on the run of a result. A dead
+        // host task can never send either, so fail instead of hanging forever.
+        let now = Instant::now();
         if let Some(runtime) = self.sessions.iter().find(|rt| {
             rt.app.exit_request != ExitRequest::None
-                && rt.notifications.waiting_for_drain()
+                && (rt.notifications.waiting_for_drain() || rt.app.awaits_background(now))
                 && rt.end.is_over()
         }) {
             return Err(eyre!(
@@ -2134,17 +2109,6 @@ impl<'t> EventLoop<'t> {
         if switched {
             self.focused_app().announce_input();
         }
-    }
-
-    fn start_woken_runs(&mut self) -> Dirty {
-        let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            if let Some(actions) = self.sessions[index].wake() {
-                self.dispatch(index, actions);
-                dirty = Dirty::YES;
-            }
-        }
-        dirty
     }
 
     /// `List` replies from a background task (the scan can be slow); every
@@ -3198,6 +3162,11 @@ impl<'t> EventLoop<'t> {
         // a handler touching the UI would otherwise park until the shared
         // deadline, taking every later tab's `SessionEnd` down with it.
         self.ui_action_rx.close();
+        // The handlers below take their time, and the end would cut a run that a result
+        // starts meanwhile. After a `/reload` the next generation starts it.
+        for rt in &self.sessions {
+            rt.end.queue().sync_hold(true);
+        }
         // `/reload` hands these same sessions to the next generation, so
         // their handlers must not hear that the process is quitting.
         let reason = match exit {

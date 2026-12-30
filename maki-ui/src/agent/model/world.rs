@@ -19,15 +19,16 @@ use maki_config::{Effect, PermissionRule, ToolKey};
 use maki_lua::agent_autocmd::host_event_for;
 use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
-    CancelTarget, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide, MessageId,
-    PermissionRule as ToldRule, PlanFile, PromptInput, QueueItemId, ResumePoint, RuleEffect,
-    RuleLayer, RunCause, RunId, RunRecord, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
-    SessionView, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    CancelTarget, ClientInfo, ClientKind, Command, CommandKey, CommittedMessage, Cursor,
+    CursorSide, MessageId, PermissionRule as ToldRule, PlanFile, PromptInput, QueueItemId,
+    ResumePoint, RuleEffect, RuleLayer, RunCause, RunId, RunRecord, Seq, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, Subscription,
+    SubscriptionId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::persist::rules_to_stored;
 use maki_server::testing::sessions::{
-    Censor, Checked, WORK, Work, end_work, hosts_fall_behind, hosts_go_on, next_name, pick,
+    Censor, Checked, WORK, Work, end_work, ensure, hosts_fall_behind, hosts_go_on, next_name, pick,
     queue_fault, restart, trace, work_as_plugins_do, work_ignores_stops,
 };
 use maki_server::{AttachingHost, LocalHost};
@@ -40,7 +41,7 @@ use tokio::time::sleep;
 
 use super::Step::{
     Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
-    Finish, ForgetTask, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
+    Finish, ForgetTask, Form, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
     PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt,
     PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest,
     Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
@@ -54,6 +55,7 @@ use super::{Feed, Step, TRACE_VAR, outline};
 use crate::OpenSession;
 use crate::agent::shared_queue::mint_key;
 use crate::agent::{DRAFT_GAP, HostUpdate, tui_subscriber};
+use crate::app::tests::open_pack_review;
 use crate::app::{App, Mode, Msg, QueuedMessage, SubmitOutcome};
 use crate::components::permissions_picker::PermissionsPickerAction;
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
@@ -81,6 +83,10 @@ const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
 const GOADED_LATE: &str = "a plugin asks for a run, and the tab is behind the turn end it heard";
 const NOT_STARTED: &str = "nothing is at work, and the prompt of a plugin starts no run";
+pub(super) const IDLE_AHEAD_OF_A_WAKE: &str = "the tab read as idle ahead of the run of a result";
+const IDLE_AT_WORK: &str = "a pass reads as idle, and the host has a run or a result that waits";
+pub(super) const WOKEN_UNDER_A_HOLD: &str = "a held wake ran";
+pub(super) const NEVER_WOKEN: &str = "the result starts no run";
 #[cfg(unix)]
 const LINK: &str = "link";
 const NO_FOLDER: &str = "the test makes the folder it moves to";
@@ -440,6 +446,13 @@ pub(super) struct World {
     pub(super) is_ahead: bool,
     /// How much it had said at the last rest, see [`Overheard::moments`].
     pub(super) rested: (usize, usize),
+    /// The tab read as idle since it last knew of a run or a task.
+    pub(super) has_rested: bool,
+    /// The user stopped the run a result was about to start, and no other result waits
+    /// since. The host may have started it by then.
+    pub(super) left_wake: bool,
+    /// Its host heard that the user is at a form.
+    pub(super) is_held: bool,
     /// The work of its calls ignores every stop.
     pub(super) is_deaf: bool,
     /// An agent of a process before had a host that hung, and went on.
@@ -511,6 +524,9 @@ impl World {
             is_touched: false,
             is_ahead: false,
             rested: (1, 1),
+            has_rested: false,
+            left_wake: false,
+            is_held: false,
             is_deaf: false,
             was_hung: false,
         };
@@ -616,6 +632,10 @@ impl World {
 
     pub(super) async fn take(&mut self, step: Step) -> Checked {
         self.is_touched |= step.is_of_a_client();
+        self.is_held &= self.tab.app.awaiting_input();
+        if step.is_typed() {
+            self.tab.app.close_all_overlays();
+        }
         if step.needs_a_host() {
             hosts_go_on();
         }
@@ -646,8 +666,14 @@ impl World {
                 }
             }
             Cancel => {
+                let was_due = self.tab.app.told().wakes;
                 self.press(KeyCode::Esc);
                 self.press(KeyCode::Esc);
+                if was_due && !self.tab.app.told().wakes {
+                    // Nobody can name that run, so all goes that the host has by then.
+                    self.left_wake = true;
+                    self.note_stop(Fate::Dropped);
+                }
                 if self.tab.app.any_overlay_open() {
                     self.press(KeyCode::Esc);
                 }
@@ -679,6 +705,8 @@ impl World {
             BlockDisk => self.disk.block(self.tab.app.state.session.id),
             UnblockDisk => self.disk.unblock(),
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
+            Form if self.tab.app.any_overlay_open() => self.tab.app.close_all_overlays(),
+            Form => open_pack_review(&mut self.tab.app),
             Rename => {
                 let title = format!("{TITLE}{}", next_name());
                 self.wanted.title = Some(title.clone());
@@ -947,7 +975,26 @@ impl World {
                 false => rested + 1,
             };
         }
+        let app = &self.tab.app;
+        self.is_held = app.awaiting_input();
+        // A cut that waits for work which ignores its stop holds the wake too.
+        let is_put_off = self.is_held || self.is_deaf || open_run(app.told()).is_some();
+        let is_due = self.tab.session().mailbox().is_due();
+        ensure(!is_due || is_put_off, || NEVER_WOKEN.into())?;
         self.check_stored()
+    }
+
+    /// Why each run of the session on screen started.
+    pub(super) async fn causes(&self) -> Vec<RunCause> {
+        let runs = self.phone.fold().await.root.runs.into_iter();
+        runs.map(|run| run.cause).collect()
+    }
+
+    /// How many results of background work its transcript has.
+    pub(super) async fn results_told(&self) -> usize {
+        let transcript = self.phone.fold().await.root.transcript;
+        let settles = |told: &&CommittedMessage| told.message.settles().is_some();
+        transcript.iter().filter(settles).count()
     }
 
     /// Lets all behind the tab run for `time`, and the tab hear what comes of it.
@@ -1070,7 +1117,19 @@ impl World {
         match &update {
             HostUpdate::Session(told) if told.event.origin.is_none() => match &told.event.event {
                 SessionEvent::RunEnded { .. } => self.undrained = true,
+                SessionEvent::Background { wakes: true, .. } => self.left_wake = false,
                 SessionEvent::ItemDropped { item, .. } => dropped = Some(item.clone()),
+                SessionEvent::RunStarted {
+                    cause: RunCause::Wake,
+                    ..
+                } => {
+                    if !mem::take(&mut self.left_wake) && self.has_rested {
+                        self.fail(IDLE_AHEAD_OF_A_WAKE.into());
+                    }
+                    if self.is_held {
+                        self.fail(WOKEN_UNDER_A_HOLD.into());
+                    }
+                }
                 _ => {}
             },
             HostUpdate::Resync(resync) if !resync.attached => {
@@ -1097,6 +1156,7 @@ impl World {
         let flashed = self.tab.app.flash_text().map(str::to_owned);
         let actions = self.tab.follow(update);
         self.dispatch(actions);
+        self.note_rest();
 
         let view = self.tab.app.told();
         if drains {
@@ -1152,6 +1212,14 @@ impl World {
         true
     }
 
+    /// At a form it reads as waiting for the user, also with a result due.
+    fn note_rest(&mut self) {
+        let app = &self.tab.app;
+        let is_at_work = open_run(app.told()).is_some() || !app.told().background.is_empty();
+        let is_idle = SessionStatus::of(app) == SessionStatus::Idle;
+        self.has_rested = !is_at_work && (self.has_rested || is_idle);
+    }
+
     /// Whether the user cancelled or removed it, so its end is no news.
     fn is_let_go(&self, item: &QueueItemId) -> bool {
         self.left_items.contains(item) || self.removed.contains(item)
@@ -1165,11 +1233,13 @@ impl World {
     pub(super) fn pass(&mut self) {
         let due = mem::take(&mut self.tab.app.pending_actions);
         self.dispatch(due);
-        if let Some(actions) = self.tab.wake() {
-            self.dispatch(actions);
-        }
         self.goad();
         let status = SessionStatus::of(&self.tab.app);
+        let view = self.tab.app.told();
+        let open = open_run(view).filter(|open| !self.left_runs.contains(&open.run));
+        if status == SessionStatus::Idle && (view.wakes || open.is_some()) {
+            self.fail(IDLE_AT_WORK.into());
+        }
         let _ = self.tab.notifications.reconcile(&status);
         self.tab.app.refresh();
         self.tab.app.sync_host();

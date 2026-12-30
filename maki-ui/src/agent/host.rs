@@ -285,7 +285,7 @@ fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
 }
 
 pub(super) struct TabHost {
-    /// Where the WP2 harness waits for the drain of its own runs.
+    /// Where the WP2 harness waits for the drain of a run.
     #[cfg(test)]
     drains: Option<Speaker>,
     /// The session as its host stores it. Sealed for one on another host.
@@ -554,6 +554,7 @@ impl TabHost {
         self.catch_up = Some(catch_up);
         if !self.own.contains(&id) {
             self.subscribed(id);
+            self.queue.hold_again();
         }
     }
 
@@ -775,18 +776,15 @@ impl TabHost {
     }
 
     fn tell(&self, update: HostUpdate) {
-        // The WP2 harness waits for the drain of its own runs among what the
-        // agent says.
+        // The WP2 harness waits for each drain among what the agent says.
         #[cfg(test)]
-        if let HostUpdate::Drained {
-            run_id: Some(run_id),
-        } = update
+        if let HostUpdate::Drained { run_id } = update
             && let Some(drains) = &self.drains
         {
             drains.say(Envelope {
                 event: AgentEvent::QueueDrained,
                 subagent: None,
-                run_id,
+                run_id: run_id.unwrap_or_default(),
             });
         }
         let _ = self.updates.send(update);
@@ -1198,7 +1196,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::stream;
-    use maki_agent::{AgentInput, AgentMode, InputId, InputSource, SessionDefaults};
+    use maki_agent::InputId;
     use maki_protocol::{
         Command, CommandAck, CommittedMessage, DoneReason, DropReason, EndReason, MessageId,
         ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, SpanStyle,
@@ -2005,29 +2003,6 @@ mod tests {
                 if matches!(told.event.event, SessionEvent::SessionEnded { .. }))
         });
         assert_eq!(ends.count(), 1);
-    }
-
-    /// A run woken by background work was asked nothing, so no redraw shows an
-    /// empty prompt for it.
-    #[test]
-    fn a_woken_run_has_no_bubble() {
-        let mut told = Hosted::new();
-        let input = AgentInput::from_defaults(
-            String::new(),
-            AgentMode::Build,
-            Vec::new(),
-            SessionDefaults::default(),
-            InputSource::Tui,
-        );
-        told.app.queue.send(QueuedInput {
-            text: input.message.clone(),
-            input,
-            run_id: told.app.run_id,
-            displayed: true,
-        });
-
-        told.app.redraw();
-        assert_eq!(told.bubbles(), 1);
     }
 
     /// The link was gone for longer than the host keeps a subscription, so the

@@ -63,6 +63,15 @@ impl Said {
         }
     }
 
+    /// To a host that holds wakes until the tab says that it need not, see
+    /// [`AttachingHost::attach`](maki_server::AttachingHost::attach).
+    pub(super) fn holding_wakes(self) -> Self {
+        Self {
+            holds_wakes: true,
+            ..self
+        }
+    }
+
     /// What changed in the tab since it last said it. A draft waits until the last
     /// one is `draft_gap` old, or longer after a large one. Without a gap it goes at
     /// once.
@@ -104,6 +113,10 @@ impl Said {
     /// Whether that is news to the host.
     pub(super) fn holds_wakes(&mut self, on: bool) -> bool {
         mem::replace(&mut self.holds_wakes, on) != on
+    }
+
+    pub(super) fn is_holding_wakes(&self) -> bool {
+        self.holds_wakes
     }
 
     /// The host said that its plan file is `path`. A change of the mode says one too, which
