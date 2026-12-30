@@ -33,7 +33,7 @@ const _: () = assert!(
     MAX_READ_BYTES == 64 * 1024 * 1024,
     "the Lua API docs and plugin option descs say 64 MiB, change them too"
 );
-const NON_UTF8_CONTENT_ERR: &str = "non-utf8 content; use read_bytes";
+const NON_UTF8_CONTENT_ERR: &str = "not valid UTF-8 text";
 const SCAN_CHUNK: usize = 64 * 1024;
 pub(crate) const LINE_CUT_MARKER: &str = "...";
 
