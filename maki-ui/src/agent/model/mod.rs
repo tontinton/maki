@@ -59,7 +59,8 @@
 //!
 //! At each [`Rest`] and once all is settled, for the document of the session on screen:
 //! - Its messages are those the agent has and the clients were told of. Nothing in there or
-//!   in its queue is there twice, and the queue is the one the clients see.
+//!   in its queue is there twice, and the queue is the one the clients see. Only what a
+//!   plugin dropped is out of the document first, as the clients see it until its run ends.
 //! - A prompt the user sent and nobody took back is in there or queued, unless a summary
 //!   stands for it. So no prompt that ran waits.
 //! - Every receipt is answered or owed.
@@ -668,6 +669,8 @@ fn a_session_left_and_loaded_goes_on(steps: &[Step]) {
 #[test_case(&[Type, Rest, Say, Censors, Type, Finish, New, Load(0)] ; "one_steered_in_as_the_run_ends")]
 #[test_case(&[Type, Rest, Censors, Type, Call(Quick), RunAll, New, Load(0)] ; "one_steered_in_between_two_turns")]
 #[test_case(&[Type, Rest, Censors, Type, Type, Call(Quick), RunAll, Crash(None)] ; "one_of_two_before_a_crash")]
+#[test_case(&[Type, Rest, Censors, Type, Rewind(0), Type, Rest] ; "one_of_two_whose_run_goes_on")]
+#[test_case(&[Type, Rest, Censors, PhoneSteer, Call(MovedTask), Rest] ; "a_steer_of_another_client_whose_run_goes_on")]
 #[test_case(&[Type, Rest, Censors, Type, Finish, Run(6), Reload] ; "one_as_the_process_ends")]
 #[test_case(&[Type, Type, Rest, Finish, Wait, Censors, Call(Quick), Rewind(0)] ; "one_that_goes_out_again_behind_a_rewind")]
 #[test_case(&[Censors, Type, Type, Wait, RunAll, New, Crash(None)] ; "one_of_two_in_a_session_left_before_a_crash")]

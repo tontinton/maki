@@ -2,14 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
-use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
-use maki_agent::agent::{AgentCall, AgentHook, AgentSlot};
 use maki_agent::headless::Connector;
-use maki_agent::tools::BoxFuture as ToolFuture;
-use maki_agent::tools::hook::Verdict;
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -18,96 +13,7 @@ use maki_providers::{
 use maki_server::testing::sessions::{Kind, WORK, bill, call};
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::Value;
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-
-/// The field of a prompt a layer reads.
-const PROMPT_TEXT: &str = "text";
-const CENSORED: &str = "a plugin says no to:";
-
-/// A plugin that drops the next prompt a run takes, or thinks it over, each time a step
-/// tells it to.
-#[derive(Clone, Default)]
-pub(super) struct Censor(Arc<Mutex<Censored>>, Arc<Notify>);
-
-#[derive(Default)]
-struct Censored {
-    is_armed: bool,
-    is_slow: bool,
-    /// It has yet to answer, or its run was cut before it did.
-    is_thinking: bool,
-    dropped: HashSet<String>,
-}
-
-impl Censor {
-    pub(super) fn arm(&self) {
-        lock(&self.0).is_armed = true;
-    }
-
-    pub(super) fn slow_down(&self) {
-        lock(&self.0).is_slow = true;
-    }
-
-    /// It lets pass what it thinks over.
-    pub(super) fn decide(&self) {
-        let mut censored = lock(&self.0);
-        censored.is_slow = false;
-        censored.is_thinking = false;
-        self.1.notify_waiters();
-    }
-
-    /// The agent dropped a prompt for that `reason`. A run that is cut meanwhile heeds
-    /// nobody.
-    pub(super) fn is_heeded(&self, reason: &str) {
-        let dropped = reason.strip_prefix(CENSORED).map(str::to_owned);
-        lock(&self.0).dropped.extend(dropped);
-    }
-
-    /// The tab sent `text` again.
-    pub(super) fn forgets(&self, text: &str) {
-        lock(&self.0).dropped.remove(text);
-    }
-
-    pub(super) fn dropped(&self) -> HashSet<String> {
-        lock(&self.0).dropped.clone()
-    }
-}
-
-impl AgentHook for Censor {
-    fn wraps(&self, slot: AgentSlot) -> bool {
-        let censored = lock(&self.0);
-        let is_asked = censored.is_armed || censored.is_slow || censored.is_thinking;
-        slot == AgentSlot::UserMessage && is_asked
-    }
-
-    fn answer_grace(&self) -> Duration {
-        Duration::ZERO
-    }
-
-    fn run<'a>(
-        &'a self,
-        _slot: AgentSlot,
-        value: Value,
-        call: &'a AgentCall<'a>,
-        _deadline: Instant,
-    ) -> ToolFuture<'a, Verdict> {
-        let mut censored = lock(&self.0);
-        let is_slow = mem::take(&mut censored.is_slow);
-        censored.is_thinking = is_slow && !call.cancel.is_cancelled();
-        if censored.is_thinking {
-            let decided = self.1.notified();
-            return Box::pin(async move {
-                decided.await;
-                Verdict::Unchanged
-            });
-        }
-        if !mem::take(&mut censored.is_armed) {
-            return Box::pin(ready(Verdict::Unchanged));
-        }
-        let text = value[PROMPT_TEXT].as_str().unwrap_or_default();
-        Box::pin(ready(Verdict::Denied(format!("{CENSORED}{text}"))))
-    }
-}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

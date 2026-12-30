@@ -336,18 +336,23 @@ impl World {
         let told: Vec<_> = told.into_iter().map(|id| id.0).collect();
         let ids = ids_of(stored.messages());
         check!(ids == told, "{OTHER_TRANSCRIPT}: {ids:?}, not {told:?}");
+        // One a plugin dropped never runs, so the file lets go of it at once, and the queue
+        // as its run ends.
+        let refused = self.censor.dropped();
+        let running = open_run(app.told()).map_or(&[][..], |open| open.cause.items());
         let queue = app.told().queue.iter().filter_map(|item| match &item.work {
-            QueuedWork::Prompt { input, .. } => Some(&input.text),
+            QueuedWork::Prompt { input, .. } => Some((&item.id, &input.text)),
             _ => None,
         });
-        let queue: Vec<_> = queue.filter(|text| !text.is_empty()).collect();
+        let queue = queue.filter(|(id, text)| !(running.contains(id) && refused.contains(*text)));
+        let queue = queue.map(|(_, text)| text).filter(|text| !text.is_empty());
+        let queue: Vec<_> = queue.collect();
         let meta = &stored.meta;
         let queued: Vec<_> = meta.queued_messages.iter().collect();
         check!(queued == queue, "{OTHER_QUEUE}: {queued:?}, not {queue:?}");
 
         self.overheard.check(&stored)?;
         check_alone(&stored)?;
-        let refused = self.censor.dropped();
         check_kept(&stored, &self.unsaid_so_far(), &refused, &self.said)?;
         self.wanted.check(&stored)?;
         let kept = app.kept();

@@ -1,6 +1,6 @@
 //! What the randomized session tests share, the crash test of the host and the tab
-//! model of the TUI: the calls a scripted model makes, the disk a crash leaves, what
-//! a stored session holds, and the runner that hunts and shrinks.
+//! model of the TUI: the calls a scripted model makes, a plugin that drops prompts, the
+//! disk a crash leaves, what a stored session holds, and the runner that hunts and shrinks.
 //!
 //! A test is one thread, and so is all that is noted here. [`restart`] forgets it.
 
@@ -16,13 +16,15 @@ use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
+use maki_agent::agent::{AgentCall, AgentHook, AgentSlot};
 use maki_agent::session::{StoredSession, tool_use_ids};
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    Tool, ToolContext, ToolExecResult, ToolInvocation,
+    Tool, ToolContext, ToolExecResult, ToolInvocation, Verdict,
 };
 use maki_agent::{
     AgentEvent, BackgroundNotice, CancelToken, Envelope, EventSender, MovedTrigger, RunLedger,
@@ -38,7 +40,7 @@ use proptest::prelude::{Just, Strategy, prop_oneof};
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 const MAX_LINES: usize = 200;
 const MAX_LINE: usize = 400;
@@ -54,6 +56,9 @@ const RECEIPT: &str = "moved to the background";
 const STOPPED: &str = "stopped";
 const HELPER_MODEL: &str = "helper-model";
 const COST: f64 = 0.5;
+/// The field of a prompt a layer reads.
+const PROMPT_TEXT: &str = "text";
+const CENSORED: &str = "a plugin says no to:";
 
 const LEFT_UNSAID: &str = "a prompt left the queue, and nothing said why";
 const RUNS_BEHIND: &str = "a prompt is queued ahead of the one that runs";
@@ -292,6 +297,102 @@ pub fn bill() -> TokenUsage {
         output: 1,
         cost: Some(COST),
         ..TokenUsage::default()
+    }
+}
+
+/// A plugin that drops the next prompt a run takes, or thinks it over, each time a step
+/// tells it to.
+#[derive(Clone, Default)]
+pub struct Censor(Arc<Mutex<Censored>>, Arc<Notify>);
+
+#[derive(Default)]
+struct Censored {
+    is_armed: bool,
+    is_slow: bool,
+    /// It has yet to answer, or its run was cut before it did.
+    is_thinking: bool,
+    /// The prompts it said no to, heeded or not.
+    denied: HashSet<String>,
+    dropped: HashSet<String>,
+}
+
+impl Censor {
+    pub fn arm(&self) {
+        self.state().is_armed = true;
+    }
+
+    pub fn slow_down(&self) {
+        self.state().is_slow = true;
+    }
+
+    /// It lets pass what it thinks over.
+    pub fn decide(&self) {
+        let mut censored = self.state();
+        censored.is_slow = false;
+        censored.is_thinking = false;
+        self.1.notify_waiters();
+    }
+
+    /// The agent dropped a prompt for that `reason`. A run that is cut meanwhile heeds
+    /// nobody.
+    pub fn is_heeded(&self, reason: &str) {
+        let dropped = reason.strip_prefix(CENSORED).map(str::to_owned);
+        self.state().dropped.extend(dropped);
+    }
+
+    /// Whoever sent `text` did so again.
+    pub fn forgets(&self, text: &str) {
+        self.state().dropped.remove(text);
+    }
+
+    pub fn dropped(&self) -> HashSet<String> {
+        self.state().dropped.clone()
+    }
+
+    /// For a test that does not hear all the agent says.
+    pub fn denied(&self) -> HashSet<String> {
+        self.state().denied.clone()
+    }
+
+    fn state(&self) -> MutexGuard<'_, Censored> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl AgentHook for Censor {
+    fn wraps(&self, slot: AgentSlot) -> bool {
+        let censored = self.state();
+        let is_asked = censored.is_armed || censored.is_slow || censored.is_thinking;
+        slot == AgentSlot::UserMessage && is_asked
+    }
+
+    fn answer_grace(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn run<'a>(
+        &'a self,
+        _slot: AgentSlot,
+        value: Value,
+        call: &'a AgentCall<'a>,
+        _deadline: Instant,
+    ) -> BoxFuture<'a, Verdict> {
+        let mut censored = self.state();
+        let is_slow = mem::take(&mut censored.is_slow);
+        censored.is_thinking = is_slow && !call.cancel.is_cancelled();
+        if censored.is_thinking {
+            let decided = self.1.notified();
+            return Box::pin(async move {
+                decided.await;
+                Verdict::Unchanged
+            });
+        }
+        if !mem::take(&mut censored.is_armed) {
+            return Box::pin(ready(Verdict::Unchanged));
+        }
+        let text = value[PROMPT_TEXT].as_str().unwrap_or_default();
+        censored.denied.insert(text.to_owned());
+        Box::pin(ready(Verdict::Denied(format!("{CENSORED}{text}"))))
     }
 }
 

@@ -31,7 +31,8 @@
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
 //!   a rewind cut, and one to nothing cuts them all, also those of a summary.
 //! - A prompt is in the transcript or in the queue, once. What waits as a headless
-//!   session ends is in its draft at the next open, and does not run.
+//!   session ends is in its draft at the next open, and does not run. One that a plugin
+//!   dropped is in neither, also while its run goes on and the clients still see it queued.
 //! - No prompt leaves the queue but by its message, the end of its run or a drop, see
 //!   [`queue_fault`].
 //! - Who opens it is told each call of the transcript with the output the file has,
@@ -70,8 +71,8 @@ use maki_protocol::{
     ApiError, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
     CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters, ExcludedTools,
     Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, RunCause, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subagent, SubscribeRequest,
-    Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
+    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, SteerKind, Subagent,
+    SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
 use maki_providers::{
@@ -96,9 +97,9 @@ use tokio::task::yield_now;
 use tokio::time::{Instant, sleep};
 
 use self::Step::{
-    Answer, AskCompact, BlockDisk, Cancel, Cd, Compact, Crash, Draft, EndWork, Forget, Hold, Look,
-    Plan, PlanFile, Prompt, Reload, Remove, Restart, Rewind, Save, Steer, Stop, Switch, Title,
-    Turns, UnblockDisk, Wait,
+    Answer, AskCompact, BlockDisk, Cancel, Cd, Censors, Compact, Crash, Draft, EndWork, Forget,
+    Hold, Look, Plan, PlanFile, Prompt, Reload, Remove, Restart, Rewind, Save, Steer, Stop, Switch,
+    Title, Turns, UnblockDisk, Wait,
 };
 use super::{
     HostParams, Launch, LocalHost, Request, SessionFactory, SetupRequest, mint, request,
@@ -106,9 +107,9 @@ use super::{
 };
 use crate::persist::{GAP, Keep, Recorder, Taken, hold_queued_prompts};
 use crate::testing::sessions::{
-    self, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call, check_receipts,
-    copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick, queue_fault, settles,
-    state_dir, state_of, stop_work, tear, trace, traced,
+    self, Censor, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call,
+    check_receipts, copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick,
+    queue_fault, settles, state_dir, state_of, stop_work, tear, trace, traced,
 };
 use crate::testing::{ScriptedProvider, ScriptedStack};
 
@@ -181,6 +182,8 @@ enum Step {
     Hold(bool),
     /// A plugin asks for a compaction.
     AskCompact,
+    /// A plugin drops the next prompt a run takes.
+    Censors,
     /// So many tasks get a turn.
     Turns(u8),
     Wait(u16),
@@ -481,6 +484,7 @@ struct World {
     wrong: Option<String>,
     tail: u32,
     script: Script,
+    censor: Censor,
     host: LocalHost,
     state: TempDir,
     session: SessionId,
@@ -647,8 +651,9 @@ fn model(id: String) -> Model {
     }
 }
 
-fn host_on(state: &TempDir, script: &Script, keep: Keep, tail: u32) -> LocalHost {
+fn host_on(state: &TempDir, script: &Script, censor: &Censor, keep: Keep, tail: u32) -> LocalHost {
     let registry = ToolRegistry::new();
+    registry.set_agent_hook(censor.clone());
     let source = ToolSource {
         plugin: Arc::from(WORK),
     };
@@ -690,7 +695,8 @@ impl World {
     async fn new(keep: Keep, wakes: bool, tail: u32) -> Self {
         let state = state_dir();
         let script = Script::default();
-        let host = host_on(&state, &script, keep, tail);
+        let censor = Censor::default();
+        let host = host_on(&state, &script, &censor, keep, tail);
         let open = OpenSession::New {
             id: None,
             cwd: state.path().to_path_buf(),
@@ -708,6 +714,7 @@ impl World {
             wrong: None,
             tail,
             script,
+            censor,
             host,
             state,
             session,
@@ -790,6 +797,11 @@ impl World {
                     self.past.dropped.insert(text);
                 }
             }
+            SessionEvent::Steered {
+                kind: SteerKind::MessageDropped,
+                text,
+                ..
+            } if root => self.censor.is_heeded(text),
             SessionEvent::RunStarted { .. } if root => {
                 let config = self.view.config.as_ref();
                 self.past.starting = config.map(|config| config.model.clone());
@@ -1098,6 +1110,7 @@ impl World {
             AskCompact => {
                 let _ = SessionMailbox::request_compact(self.id(), None);
             }
+            Censors => self.censor.arm(),
             Turns(turns) => {
                 for _ in 0..*turns {
                     yield_now().await;
@@ -1189,7 +1202,19 @@ impl World {
             ..floor
         };
         self.check_own()?;
+        self.check_censored()?;
         self.check_plugins()
+    }
+
+    /// The next process would send it again.
+    fn check_censored(&self) -> Checked {
+        let censored = self.censor.dropped();
+        let stored = self.floor.session.iter();
+        let mut queued = stored.flat_map(|session| &session.meta.queued_messages);
+        let back = queued.find(|text| censored.contains(*text));
+        ensure(back.is_none(), || {
+            format!("{back:?} waits, and a plugin dropped it")
+        })
     }
 
     /// A task names its plugin once it left the turn, whether it still runs or
@@ -1386,11 +1411,13 @@ impl World {
             .flat_map(|told| prompts_in(told))
             .collect();
         let held = prompts_in(loaded.messages());
+        let censored = self.censor.dropped();
         for prompt in &self.prompts {
             let count = |held: &[String]| held.iter().filter(|held| *held == prompt).count();
             let (said, queued) = (count(&held), count(&loaded.meta.queued_messages));
             let gone = landed.contains(prompt)
                 || self.past.dropped.contains(prompt)
+                || censored.contains(prompt)
                 || !self.floor.prompts.contains(prompt);
             let holds = match said + queued {
                 0 => gone,
@@ -1601,7 +1628,8 @@ impl World {
         self.block(false);
         let before = fs::read(self.log()).ok();
 
-        let host = host_on(&self.state, &Script::default(), self.keep, self.tail);
+        let (script, censor) = (Script::default(), Censor::default());
+        let host = host_on(&self.state, &script, &censor, self.keep, self.tail);
         let planned = session.meta.plan_path.clone().map(PathBuf::from);
         let policy = policy(self.wakes);
         let start = host.admit(StartConfig::default(), &[], planned);
@@ -1666,6 +1694,10 @@ impl World {
     /// A new process opens what the last one left. A tab sends what waited again.
     async fn reopen(&mut self) {
         let queued = self.open().await;
+        // A crash can leave one in the file that was dropped just before.
+        for text in &queued {
+            self.censor.forgets(text);
+        }
         if self.keep == Keep::Tab {
             for text in queued {
                 self.prompt(false, text).await;
@@ -1683,7 +1715,13 @@ impl World {
     async fn open(&mut self) -> Vec<String> {
         let loaded = StoredSession::read_only(self.id(), &storage(&self.state)).ok();
         self.script = Script::default();
-        self.host = host_on(&self.state, &self.script, self.keep, self.tail);
+        self.host = host_on(
+            &self.state,
+            &self.script,
+            &self.censor,
+            self.keep,
+            self.tail,
+        );
         let (cwd, policy) = (self.state.path().to_path_buf(), policy(self.wakes));
         let settings = match &loaded {
             Some(loaded) => Settings::of(loaded),
@@ -1967,6 +2005,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => PICKS.prop_map(Stop),
         2 => weighted(0.6).prop_map(Hold),
         1 => Just(AskCompact),
+        2 => Just(Censors),
         12 => TASK_TURNS.prop_map(Turns),
         6 => prop_oneof![SHORT_WAIT_MS, LONG_WAIT_MS].prop_map(Wait),
         4 => Just(Save),
@@ -2035,6 +2074,8 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Keep::Tab, &[Prompt, Remove(0), Answer(Reply::Text)] ; "a_remove_of_a_prompt_the_agent_has")]
 #[test_case(Keep::Tab, &[Prompt, Cancel] ; "a_cancel_of_a_prompt_the_agent_has")]
 #[test_case(Keep::Tab, &[Prompt, Steer, Answer(Reply::Text), Answer(Reply::Text)] ; "a_steer_behind_a_prompt_the_agent_has")]
+#[test_case(Keep::Tab, &[Prompt, Wait(1), Censors, Steer, Answer(Reply::Calls(vec![Kind::Quick])), Wait(1), Save, Crash(None)] ; "a_steer_a_plugin_dropped_whose_run_goes_on")]
+#[test_case(Keep::Headless, &[Prompt, Wait(1), Censors, Prompt, Prompt, Answer(Reply::Text), Wait(1), Save, Crash(None)] ; "one_of_two_prompts_a_plugin_dropped")]
 #[test_case(Keep::Headless, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
 #[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Reload] ; "plan_mode_after_a_restart_and_a_reload")]
 #[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]

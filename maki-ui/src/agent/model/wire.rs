@@ -19,10 +19,10 @@
 //! - The tab is idle and lists nothing. It shows what the transcript has, in its order, but
 //!   for what the user cut.
 //! - Each prompt is in the transcript once at most and in the order typed. It ran, waits
-//!   in the input again or was dropped by who sent it, or the user was told. That is only
-//!   for one another client dropped, as a link that is gone and a host that restarts are
-//!   waited for.
-//! - What the tab sent and nobody stopped is in the transcript, however often the host
+//!   in the input again or was dropped by who sent it or by a plugin, or the user was
+//!   told. That is only for one another client dropped, as a link that is gone and a host
+//!   that restarts are waited for.
+//! - What the tab sent and nobody stopped or dropped is in the transcript, however often the host
 //!   restarted, also before it stored anything.
 //! - No host runs a prompt that a model answered on one before, also if a summary took it.
 //! - A cancel cut only what somebody meant to stop.
@@ -57,8 +57,8 @@ use maki_protocol::{
 use maki_providers::{AgentError, Role, TaskEnd};
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
 use maki_server::testing::sessions::{
-    Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, queue_fault, restart, state_dir,
-    stop_work, trace, traced, work_as_plugins_do, work_ignores_stops,
+    Censor, Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, queue_fault, restart,
+    state_dir, stop_work, trace, traced, work_as_plugins_do, work_ignores_stops,
 };
 use maki_server::testing::{ScriptedStack, Watch};
 use maki_server::{HostParams, LocalHost};
@@ -73,10 +73,10 @@ use tokio::task::yield_now;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use self::Step::{
-    Away, Call, Cancel, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll, Overload, Pass,
-    PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan, PhonePrompt, PhoneRemove, PhoneReopens,
-    PhoneRewind, PhoneSteer, PhoneThinking, PickThinking, PlugIn, Remove, Rest, Restart, Rewind,
-    Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug, Wait,
+    Away, Call, Cancel, Censors, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll, Overload,
+    Pass, PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan, PhonePrompt, PhoneRemove,
+    PhoneReopens, PhoneRewind, PhoneSteer, PhoneThinking, PickThinking, PlugIn, Remove, Rest,
+    Restart, Rewind, Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug, Wait,
 };
 use super::script::Script;
 use super::world::{
@@ -188,6 +188,8 @@ enum Step {
     Fail,
     Overload,
     EndWork(u8),
+    /// A plugin of the host drops the next prompt a run takes.
+    Censors,
     /// The link breaks with all that is on its way, and the next dial gets through.
     Cut,
     /// The same, and no dial does until [`PlugIn`].
@@ -241,6 +243,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => Just(Fail),
         1 => Just(Overload),
         3 => PICKS.prop_map(EndWork),
+        1 => Just(Censors),
         6 => Just(Cut),
         3 => Just(Unplug),
         4 => Just(PlugIn),
@@ -263,6 +266,7 @@ struct Wire {
     host: Arc<LocalHost>,
     session: SessionId,
     script: Script,
+    censor: Censor,
     phone: Phone<LocalHost>,
     app: App,
     tab: RemoteTab,
@@ -317,7 +321,8 @@ impl Wire {
         written.expect(NO_COMMAND);
         let storage = StateDir::from_path(dir.path().to_path_buf());
         let script = Script::default();
-        let host = Arc::new(host_on(feed, &script, storage));
+        let censor = Censor::default();
+        let host = Arc::new(host_on(feed, &script, &censor, storage));
         let open = new_session(None, dir.path());
         let session = host.open(open).await.expect(NOT_OPENED).id;
         let phone = Phone::attach(&host, session.clone()).await;
@@ -334,6 +339,7 @@ impl Wire {
             host,
             session,
             script,
+            censor,
             phone,
             app,
             tab,
@@ -613,6 +619,7 @@ impl Wire {
             EndWork(nth) => {
                 end_work(nth);
             }
+            Censors => self.censor.arm(),
             Cut => self.pipes.cut(),
             Unplug => self.unplug(),
             PlugIn => self.pipes.plug_in(),
@@ -710,10 +717,16 @@ impl Wire {
         Err(HOST_OUTLIVED.into())
     }
 
-    /// A cut takes a prompt whose message then says no more that it ran.
+    /// A cut takes a prompt whose message then says no more that it ran, and one that a plugin
+    /// dropped has none.
     fn check_rerun(&self, runs: &[RunRecord]) -> Checked {
+        let denied = self.censor.denied();
+        let is_denied = |item: &QueueItemId| {
+            let mut prompts = self.prompts.iter();
+            prompts.any(|prompt| prompt.items.contains(item) && denied.contains(&prompt.text))
+        };
         let mut items = runs.iter().flat_map(|record| record.cause.items());
-        let again = items.find(|item| self.answered_before.contains(item));
+        let again = items.find(|item| self.answered_before.contains(item) && !is_denied(item));
         ensure(self.rewound || again.is_none(), || {
             format!("{again:?} ran again, though it was answered")
         })
@@ -965,6 +978,12 @@ impl Wire {
     /// The items the tab sent since the last look, by prompt, and the stops of the phone
     /// that may have landed.
     fn note_sent(&mut self) {
+        let denied = self.censor.denied();
+        for prompt in &mut self.prompts {
+            if prompt.fate.is_none() && denied.contains(&prompt.text) {
+                prompt.fate = Some(Fate::Censored);
+            }
+        }
         for (item, text, is_own) in self.app.queue.in_flight() {
             if !is_own || !self.known.insert(item.clone()) {
                 continue;
@@ -1259,8 +1278,9 @@ fn known_model() -> StartConfig {
     }
 }
 
-fn host_on(feed: Feed, script: &Script, storage: StateDir) -> LocalHost {
+fn host_on(feed: Feed, script: &Script, censor: &Censor, storage: StateDir) -> LocalHost {
     let registry = ToolRegistry::new();
+    registry.set_agent_hook(censor.clone());
     let source = ToolSource {
         plugin: Arc::from(WORK),
     };
@@ -1409,6 +1429,9 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Type, Type, RunAll, PhoneRemove(0), Finish, PhoneReopens] ; "a_restart_behind_a_prompt_the_phone_dropped")]
 #[test_case(Feed::Kept, &[Type, Type, Type, Tick, Tick, Tick, PhoneRemove(0), Finish, PhoneReopens] ; "a_restart_behind_a_dropped_prompt_whose_answer_the_link_took")]
 #[test_case(Feed::Forgets, &[Type, Type, Type, Rest, Unplug, PhoneRemove(0), Finish, RunAll, PlugIn, Rest, Call(Quick), Rest, PhoneReopens] ; "a_restart_long_after_a_prompt_the_phone_dropped")]
+#[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Rewind(0), Type, Rest] ; "a_prompt_a_plugin_dropped_ahead_of_one_that_runs")]
+#[test_case(Feed::Kept, &[Type, Rest, Censors, PhoneSteer, Call(MovedTask), Rest] ; "a_steer_a_plugin_dropped")]
+#[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Call(Quick), Rest, Restart] ; "a_restart_behind_a_prompt_a_plugin_dropped")]
 fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         if let Err(why) = play(feed, latency, steps) {

@@ -27,8 +27,8 @@ use maki_protocol::{
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::persist::rules_to_stored;
 use maki_server::testing::sessions::{
-    Checked, WORK, Work, end_work, hosts_fall_behind, hosts_go_on, next_name, pick, queue_fault,
-    restart, trace, work_as_plugins_do, work_ignores_stops,
+    Censor, Checked, WORK, Work, end_work, hosts_fall_behind, hosts_go_on, next_name, pick,
+    queue_fault, restart, trace, work_as_plugins_do, work_ignores_stops,
 };
 use maki_server::{AttachingHost, LocalHost};
 use maki_storage::id::MakiId;
@@ -48,7 +48,7 @@ use super::Step::{
 use super::disk::Disk;
 use super::overheard::Overheard;
 use super::process::{End, open_tab};
-use super::script::{Censor, Script};
+use super::script::Script;
 use super::stored::Wanted;
 use super::{Feed, Step, TRACE_VAR, outline};
 use crate::OpenSession;
