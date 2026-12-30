@@ -15,7 +15,7 @@ use std::future::ready;
 use std::io;
 use std::mem;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
@@ -225,7 +225,9 @@ struct Inner {
     /// streams at [`Connection::below`].
     out: UnboundedSender<String>,
     backlog: Arc<Backlog>,
-    last_moved: LastMoved,
+    /// All bytes that ever went into `out`.
+    queued: AtomicU64,
+    last_heard: Arc<Mutex<Instant>>,
     next_id: AtomicI64,
     outgoing: Mutex<Outgoing>,
     /// Requests of the peer not answered yet, keyed by their id's JSON.
@@ -248,61 +250,25 @@ struct Backlog {
     written: Notify,
 }
 
-/// When a byte last went either way, inside a line too, so one long line on
-/// a slow link shows as progress.
-#[derive(Clone)]
-struct LastMoved(Arc<Mutex<Instant>>);
-
-impl LastMoved {
-    fn now() -> Self {
-        Self(Arc::new(Mutex::new(Instant::now())))
-    }
-
-    fn note(&self, bytes: usize) {
-        if bytes > 0 {
-            *lock(&self.0) = Instant::now();
-        }
-    }
+/// The peer's output, noting when a byte last came, inside a line too, so one
+/// long line on a slow link shows as progress.
+struct Heard<T> {
+    output: T,
+    last: Arc<Mutex<Instant>>,
 }
 
-/// One half of the peer's stream, noting each byte it moves.
-struct Noted<T> {
-    half: T,
-    last_moved: LastMoved,
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for Noted<T> {
+impl<T: AsyncRead + Unpin> AsyncRead for Heard<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        let polled = Pin::new(&mut self.half).poll_read(cx, buf);
-        self.last_moved.note(buf.filled().len() - before);
-        polled
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for Noted<T> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let polled = Pin::new(&mut self.half).poll_write(cx, buf);
-        if let Poll::Ready(Ok(written)) = polled {
-            self.last_moved.note(written);
+        let polled = Pin::new(&mut self.output).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            *lock(&self.last) = Instant::now();
         }
         polled
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.half).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.half).poll_shutdown(cx)
     }
 }
 
@@ -311,6 +277,7 @@ impl Inner {
         let mut line = message.to_string();
         line.push('\n');
         self.backlog.bytes.fetch_add(line.len(), Ordering::AcqRel);
+        self.queued.fetch_add(line.len() as u64, Ordering::AcqRel);
         let _ = self.out.send(line);
     }
 
@@ -467,21 +434,18 @@ impl Connection {
     ) -> Self {
         let (out, lines) = unbounded_channel();
         let backlog = Arc::new(Backlog::default());
-        let last_moved = LastMoved::now();
-        let reader = Noted {
-            half: reader,
-            last_moved: last_moved.clone(),
-        };
-        let writer = Noted {
-            half: writer,
-            last_moved: last_moved.clone(),
+        let last_heard = Arc::new(Mutex::new(Instant::now()));
+        let reader = Heard {
+            output: reader,
+            last: Arc::clone(&last_heard),
         };
         let conn = Self {
             inner: Arc::new(Inner {
                 name: name.into(),
                 out,
                 backlog: Arc::clone(&backlog),
-                last_moved,
+                queued: AtomicU64::new(0),
+                last_heard,
                 next_id: AtomicI64::new(0),
                 outgoing: Mutex::new(Outgoing::Open(HashMap::new())),
                 inbound: Mutex::default(),
@@ -546,9 +510,14 @@ impl Connection {
         }
     }
 
-    /// When a byte last went to or came from the peer.
-    pub(crate) fn last_moved(&self) -> Instant {
-        *lock(&self.inner.last_moved.0)
+    /// How many bytes were ever sent to the peer, those that still wait included.
+    pub(crate) fn queued(&self) -> u64 {
+        self.inner.queued.load(Ordering::Acquire)
+    }
+
+    /// When a byte last came from the peer.
+    pub(crate) fn last_heard(&self) -> Instant {
+        *lock(&self.inner.last_heard)
     }
 
     /// Sends a request of another connection's peer on to this one, under an

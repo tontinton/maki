@@ -884,7 +884,7 @@ the wire at once. `ListFilter` defaults every field, so `{}` lists all.
 - **Long lines.** Dec 30. A line is as long as its message. Both ends are the user's own, and a
   limit cost him the message. Only a catch-up comes in pieces, so one message or output is the
   longest line there is. Nothing else crosses in its direction meanwhile. The probe of the link
-  counts bytes that move, so it does not take that for a dead link.
+  allows for that both ways (decision 28), so it does not take it for a dead link.
 - **Noise.** A peer may say 1 MiB ahead of its first message, like the greeting of a shell behind
   ssh. If no message is in it, the connection ends and says so. That bounds what another program
   there can fill the memory with. Only the user can get to the socket (decision 27).
@@ -1029,12 +1029,16 @@ redials, so the transport only has to carry bytes.
   enough for that and for a host that installs its plugins. `local` gets 2 minutes. ssh runs with
   `-a -x -o ClearAllForwardings=yes`, so no agent, X11 or port forwarding reaches the
   host, and `-o ConnectTimeout=30`, so an unreachable host
-  fails a redial in seconds. Its keepalives only see the network, so a stalled ssh or a
-  host side that stopped answering leaves the link open and silent. The client sends
-  `maki/info` every 10s over ssh, and gives up a link that leaves one unanswered while no
-  byte moved either way for as long, which the redial then replaces. Bytes count inside
-  a line too: on a slow link the probe waits behind a large upload, or its answer behind
-  the host's output, and a redial would only start that over. ssh's stderr, which
+  fails a redial in seconds. Its keepalives end a dead link after 60s, but they only see
+  the network, and an ssh that goes through a `ControlMaster` of the user sends none. So a
+  stalled ssh or a host side that stopped answering leaves the link open and silent. The client
+  sends `maki/info` every 10s over ssh, and gives up a link that leaves one unanswered while no
+  byte came for as long, which the redial then replaces. Bytes count inside a line too, as the
+  answer may wait behind the host's output. The probe itself waits behind a large upload, and
+  ssh takes 2 MiB of that before the network carried any. So a write proves nothing, and the
+  probe gets 1s more for each 10 kB sent since the last one that was answered. A dead link shows
+  within 20s, and after an upload once ssh notices or that time is over. An upload over a slower
+  link starts over for ever. ssh's stderr, which
   carries the host's, reaches the client terminal without escapes or control characters
   other than newline and tab, so a hostile host cannot drive it.
 - **A redial over ssh** never asks, since a screen may be drawn by then. It runs with

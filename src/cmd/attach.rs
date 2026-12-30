@@ -125,9 +125,10 @@ const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Nobody is asked anything on a redial, so one that hangs is given up soon.
 /// The host of the folder goes on starting, for the next dial.
 const SSH_REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
-/// ssh's keepalives only see the network. A stalled ssh, or a host side
-/// that stopped answering, keeps the link open and silent, so the host is
-/// probed on the wire too.
+/// ssh's keepalives end a dead link after a minute, also during an upload. They only see
+/// the network, and an ssh that goes through a `ControlMaster` of the user sends none. A
+/// stalled ssh, or a host side that stopped answering, keeps the link open and silent too.
+/// So the host is probed on the wire as well.
 const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// Ends the options, so no host name or folder reads as one.
 const END_OF_OPTIONS: &str = "--";

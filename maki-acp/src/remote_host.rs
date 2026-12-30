@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -45,6 +45,10 @@ const RECONNECT_MAX: Duration = Duration::from_secs(5);
 /// For the dial, `initialize` and `maki/info` together, unless the
 /// [`Dialer`] sets its own.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bytes a second that a link has to carry upwards at least. An upload over a
+/// slower one is taken for dead and sent again. A lower floor would let a dead
+/// link look alive for longer after an upload.
+const UPLOAD_FLOOR: u64 = 10_000;
 const UNREADABLE: &str = "unreadable answer";
 pub(crate) const UNREADABLE_LINE: &str = "said something this maki cannot read";
 pub(crate) const HOST_GONE: &str = "the connection to the host is gone";
@@ -72,9 +76,9 @@ pub trait Dialer: Send + Sync + 'static {
     }
 
     /// How often a link that may go quiet without ending, like ssh, is
-    /// probed. A probe unanswered while no byte moved either way for as long
-    /// gives the link up and dials again. `None` trusts the transport to end
-    /// a dead link.
+    /// probed. A probe unanswered while no byte came for as long gives the
+    /// link up and dials again, later if an upload is ahead of the probe.
+    /// `None` trusts the transport to end a dead link.
     fn probe_interval(&self) -> Option<Duration> {
         None
     }
@@ -410,24 +414,31 @@ async fn keep_link(
 }
 
 /// Resolves once `conn` closes. With `probe`, a `maki/info` goes out each
-/// `probe`. `conn` is given up once one is unanswered and no byte moved for
+/// `probe`. `conn` is given up once one is unanswered and no byte came for
 /// as long: a link that went quiet with no end of input, like a stalled ssh,
-/// never closes. On a slow link the probe waits behind a large upload, and
-/// its answer behind the host's output, so a late answer alone proves
-/// nothing.
+/// never closes.
+///
+/// The answer may wait behind the host's output, which shows as bytes that
+/// come. The probe waits behind what was sent before it, which shows nowhere:
+/// ssh takes 2 MiB that the network has yet to carry. So it gets the time that
+/// takes at [`UPLOAD_FLOOR`], and a write is no sign of life.
 async fn watch(conn: &Connection, probe: Option<Duration>) {
     let Some(every) = probe else {
         return conn.closed().await;
     };
+    // What the host read for sure, as it answered a probe behind it.
+    let mut arrived = 0;
     loop {
         tokio::select! {
             () = conn.closed() => return,
             () = sleep(every) => {}
         }
-        let mut answer = pin!(call::<HostInfo>(conn, INFO, Map::new()));
-        let mut deadline = Instant::now() + every;
-        while timeout_at(deadline, answer.as_mut()).await.is_err() {
-            let quiet_until = conn.last_moved() + every;
+        let before = conn.queued();
+        let mut answer = conn.request(INFO, Map::new().into());
+        let upload = Duration::from_secs((conn.queued() - arrived) / UPLOAD_FLOOR);
+        let mut deadline = Instant::now() + every + upload;
+        while timeout_at(deadline, &mut answer).await.is_err() {
+            let quiet_until = conn.last_heard() + every;
             if quiet_until <= deadline {
                 warn!(probe = ?every, "the link went silent, dialing the host again");
                 conn.give_up();
@@ -435,6 +446,7 @@ async fn watch(conn: &Connection, probe: Option<Duration>) {
             }
             deadline = quiet_until;
         }
+        arrived = before;
     }
 }
 
@@ -727,6 +739,8 @@ impl Drop for FeedGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
     use futures::FutureExt;
     use futures::future::join;
     use serde_json::json;
@@ -741,18 +755,23 @@ mod tests {
     const HANDED_OUT: &str = "a call got a connection that closed";
     const NOT_HANDED: &str = "a call never got the new connection";
     const QUIET_KEPT: &str = "a link whose host stopped answering was kept";
-    const SLOW_DROPPED: &str = "a slow link that still moved bytes was given up";
+    const SLOW_DROPPED: &str = "a slow link that still carried bytes was given up";
     const OUTLIVED: &str = "a connection outlived the client it was made for";
     const NOT_SLOW: &str = "the transfer must outlast several probes";
     const UPLOAD: &str = "test/upload";
     const TEXT: &str = "text";
     const PAD: &str = "x";
-    /// What the slow link moves each [`SLOW_TICK`], far less than the test
-    /// sends over it.
-    const SLOW_CHUNK: usize = 1024;
+    /// What the slow link moves each [`SLOW_TICK`], just above
+    /// [`UPLOAD_FLOOR`] and far less than the test sends over it.
+    const SLOW_CHUNK: usize = 12 * 1024;
     const SLOW_TICK: Duration = Duration::from_secs(1);
     const SLOW_PAYLOAD: usize = 64 * SLOW_CHUNK;
+    /// What ssh takes from us before the network carried any of it.
+    const SSH_HOLDS: usize = 2 * 1024 * 1024;
     const PROBE: Duration = Duration::from_secs(10);
+    /// A dead link shows after the wait for the next probe and the one for its
+    /// answer. The second more is no part of the promise.
+    const NOTICED: Duration = Duration::from_secs(21);
 
     fn idle(_: &Connection) -> Demux {
         Demux {
@@ -793,7 +812,8 @@ mod tests {
     }
 
     /// The peer neither answers nor ends its output, as over a stalled ssh,
-    /// which may also freeze halfway through an upload.
+    /// which may also freeze halfway through an upload. That one is waited for as long as
+    /// the slowest link needs for it.
     #[test_case(0 ; "idle")]
     #[test_case(2 * PIPE_CAPACITY ; "mid_upload")]
     #[tokio::test(start_paused = true)]
@@ -801,9 +821,48 @@ mod tests {
         let (conn, _silent) = connect(idle);
         conn.notify(UPLOAD, padded(uploading));
 
-        let watched = timeout(PROBE * 3, watch(&conn, Some(PROBE))).await;
+        let upload = Duration::from_secs(uploading as u64 / UPLOAD_FLOOR);
+        let watched = timeout(NOTICED + upload, watch(&conn, Some(PROBE))).await;
 
         assert!(watched.is_ok() && conn.is_closed(), "{QUIET_KEPT}");
+    }
+
+    /// The draft goes out as the user types, and ssh takes it on a dead link too.
+    #[tokio::test(start_paused = true)]
+    async fn typing_does_not_hide_a_frozen_link() {
+        let (conn, _silent) = connect(idle);
+        tokio::select! {
+            watched = timeout(NOTICED, watch(&conn, Some(PROBE))) => {
+                assert!(watched.is_ok(), "{QUIET_KEPT}");
+            }
+            () = type_on(&conn) => {}
+        }
+    }
+
+    async fn type_on(conn: &Connection) {
+        loop {
+            conn.notify(UPLOAD, padded(1));
+            sleep(SLOW_TICK).await;
+        }
+    }
+
+    /// The host answered a probe behind the upload, so the next probe waits for none of it.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_arrived_delays_nothing() {
+        let (conn, mut peer) = connect(idle);
+        conn.notify(UPLOAD, padded(SLOW_PAYLOAD));
+        let answers_once = async {
+            peer.recv().await;
+            let probe = peer.recv().await;
+            peer.answer(&probe, Value::Null).await;
+            pending::<()>().await;
+        };
+        tokio::select! {
+            watched = timeout(PROBE + NOTICED, watch(&conn, Some(PROBE))) => {
+                assert!(watched.is_ok(), "{QUIET_KEPT}");
+            }
+            () = answers_once => {}
+        }
     }
 
     fn padded(len: usize) -> Value {
@@ -833,12 +892,14 @@ mod tests {
     }
 
     /// One line takes many probe intervals to cross, and the probe or its
-    /// answer waits behind it.
+    /// answer waits behind it. The near end takes as much at once as ssh does,
+    /// so nothing of the upload is seen to move.
     #[test_case(SLOW_PAYLOAD, 0 ; "upload")]
+    #[test_case(SSH_HOLDS + SLOW_PAYLOAD, 0 ; "upload_of_more_than_ssh_holds")]
     #[test_case(0, SLOW_PAYLOAD ; "download")]
     #[tokio::test(start_paused = true)]
     async fn a_slow_link_is_kept(uploaded: usize, answered: usize) {
-        let (ours, near) = duplex(SLOW_CHUNK);
+        let (ours, near) = duplex(SSH_HOLDS);
         let (reader, writer) = split(ours);
         let (near_reader, near_writer) = split(near);
         let (far_reader, far_writer, peer) = pipe();
