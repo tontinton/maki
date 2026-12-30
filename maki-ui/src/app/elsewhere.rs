@@ -203,6 +203,12 @@ pub(super) fn reach(action: BuiltinAction) -> Reach {
     }
 }
 
+pub(crate) fn model_not_taken(asked: &str, runs_on: &str) -> String {
+    format!(
+        "--model {asked} did nothing, the session was already open on {runs_on}. /model switches it"
+    )
+}
+
 /// Whole seconds up to a minute, then minutes, then hours.
 fn for_how_long(time: Duration) -> String {
     match time.as_secs() {
@@ -538,9 +544,24 @@ impl App {
     /// Unsaid, he would believe that nothing asks him.
     pub(crate) fn check_yolo_taken(&mut self) {
         if !self.permissions.is_yolo() {
-            let row = DisplayMessage::new(DisplayRole::Notice, YOLO_NOT_TAKEN_MSG.into());
-            self.main_chat().push(row);
+            self.say_not_taken(YOLO_NOT_TAKEN_MSG.into());
         }
+    }
+
+    /// The same for `--model`. Whoever else is on the session chose the model it runs on, and
+    /// a switch reads the whole transcript again at full price, so it takes a `/model`.
+    pub(crate) fn check_model_taken(&mut self, asked: &str) {
+        if let Some(config) = &self.view.config
+            && config.model != asked
+        {
+            let told = model_not_taken(asked, &config.model);
+            self.say_not_taken(told);
+        }
+    }
+
+    fn say_not_taken(&mut self, told: String) {
+        let row = DisplayMessage::new(DisplayRole::Notice, told);
+        self.main_chat().push(row);
     }
 
     /// Nobody is there to do what the user asked for.

@@ -1398,6 +1398,7 @@ impl<'t> EventLoop<'t> {
             name,
             session,
             asked_yolo,
+            asked_model,
             storage,
             ui_config,
             max_log_bytes: _,
@@ -1437,6 +1438,9 @@ impl<'t> EventLoop<'t> {
         let mut rt = ctx.tab_there(tab, view, &session.cwd)?;
         if asked_yolo {
             rt.app.check_yolo_taken();
+        }
+        if let Some(asked) = asked_model {
+            rt.app.check_model_taken(&asked);
         }
         for warning in warnings {
             rt.app.queue_flash(warning);

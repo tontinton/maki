@@ -7,11 +7,19 @@ local ANSWER_PREFIX: string = "    ✓ "
 local ANSWER_INDENT = string.rep(" ", maki.ui.display_width(ANSWER_PREFIX))
 local DESC_INDENT = "        "
 local NO_ANSWER = "(no answer)"
+local ANSWER_SEP = ", "
+local LABEL_SEP = ": "
 local DISMISSED = "Dismissed by user"
 local EXPAND_HINT = " (+)"
 local COLLAPSE_HINT = " (−)"
 
 local QuestionHelpers = {}
+
+QuestionHelpers.DISMISSED_OUTPUT = "(question dismissed by user)"
+
+local function answer_lead(q, i)
+  return ((q.header and q.header ~= "") and q.header or ("Q" .. i)) .. LABEL_SEP
+end
 
 -- The questions sit in the tool input right above this result, and inputs
 -- outlive outputs through compaction, so only the picked labels are sent.
@@ -19,10 +27,61 @@ function QuestionHelpers.format_answers(questions, answers)
   local lines = {}
   for i, q in ipairs(questions) do
     local ans = answers[i] or {}
-    local label = (q.header and q.header ~= "") and q.header or ("Q" .. i)
-    lines[#lines + 1] = label .. ": " .. (#ans > 0 and table.concat(ans, ", ") or NO_ANSWER)
+    lines[#lines + 1] = answer_lead(q, i) .. (#ans > 0 and table.concat(ans, ANSWER_SEP) or NO_ANSWER)
   end
   return table.concat(lines, "\n")
+end
+
+-- The longest label wins, since one can start with another. What is no label is
+-- the one custom answer, which can hold the separator itself.
+local function split_answers(text, options)
+  local answers, in_custom = {}, false
+  while text ~= "" do
+    local label
+    for _, opt in ipairs(options) do
+      local fits = (text .. ANSWER_SEP):sub(1, #opt.label + #ANSWER_SEP) == opt.label .. ANSWER_SEP
+      if fits and (not label or #opt.label > #label) then
+        label = opt.label
+      end
+    end
+    local at = text:find(ANSWER_SEP, 1, true)
+    local answer = label or (at and text:sub(1, at - 1)) or text
+    if in_custom and not label then
+      answers[#answers] = answers[#answers] .. ANSWER_SEP .. answer
+    else
+      answers[#answers + 1] = answer
+    end
+    in_custom = not label
+    text = text:sub(#answer + #ANSWER_SEP + 1)
+  end
+  return answers
+end
+
+-- What format_answers was given, read back from its {output}. A batch keeps no
+-- more than that of a child. nil if some other text is in there.
+function QuestionHelpers.parse_answers(questions, output)
+  local answers, rest = {}, "\n" .. output
+  for i, q in ipairs(questions) do
+    local lead = "\n" .. answer_lead(q, i)
+    if rest:sub(1, #lead) ~= lead then
+      return nil
+    end
+    rest = rest:sub(#lead + 1)
+    local text, following = rest, questions[i + 1]
+    if following then
+      local at = rest:find("\n" .. answer_lead(following, i + 1), 1, true)
+      if not at then
+        return nil
+      end
+      text, rest = rest:sub(1, at - 1), rest:sub(at)
+    end
+    if text == NO_ANSWER then
+      answers[i] = {}
+    else
+      answers[i] = q.multiple and split_answers(text, q.options) or { text }
+    end
+  end
+  return #questions > 0 and answers or nil
 end
 
 -- The card gets no wider than CARD_WIDTH, since long lines are hard to read. The
@@ -116,6 +175,21 @@ function QuestionHelpers.render_card(questions, answers, opts)
   end)
 
   return buf
+end
+
+-- The card of a call that is over. nil if neither its {state} nor its {output}
+-- has the answers.
+function QuestionHelpers.restore_card(questions, output, state, opts)
+  local answers
+  if state then
+    answers = state.answers
+  elseif output ~= QuestionHelpers.DISMISSED_OUTPUT then
+    answers = QuestionHelpers.parse_answers(questions, output)
+    if not answers then
+      return nil
+    end
+  end
+  return QuestionHelpers.render_card(questions, answers, opts)
 end
 
 return QuestionHelpers

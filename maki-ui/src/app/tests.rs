@@ -5088,6 +5088,33 @@ fn a_task_row_and_its_tab_name_the_model() {
     assert_eq!(app.chats[0].tool_annotation(TASK_ID), Some(model.as_str()));
 }
 
+/// The session file has it beside the call, for a tab that opens the session and for one
+/// that draws its chat anew.
+#[test_case(App::restore_display ; "opened")]
+#[test_case(App::redraw ; "drawn_anew")]
+fn a_stored_task_row_names_the_model(draw: fn(&mut App)) {
+    let mut app = test_app();
+    let messages = vec![tool_use_msg(TASK_ID), tool_result_msg(TASK_ID, "found it")];
+    let told = messages.iter().enumerate();
+    let told = told.map(|(at, message)| CommittedMessage {
+        id: MessageId(at.to_string()),
+        message: message.clone(),
+    });
+    app.view.root.transcript = told.collect();
+    let task = StoredSubagent {
+        model: Some(TEST_MODEL_SPEC.into()),
+        ..stored_task(TASK_ID, None, None)
+    };
+    let session = app.state.session_mut();
+    session.replace_messages(messages);
+    session.set_subagents(vec![task]);
+
+    draw(&mut app);
+
+    let expected = format!("{TEST_MODEL_SPEC} · 1 line");
+    assert_eq!(app.chats[0].tool_annotation(TASK_ID), Some(&*expected));
+}
+
 #[test]
 fn help_toggles_modal() {
     let mut app = test_app();
@@ -13021,6 +13048,45 @@ fn loading_a_session_stamps_its_restores_as_a_load_of_that_session() {
     assert_eq!(item.session_id.map(|s| s.id()), Some(stored.id));
     assert_eq!(item.task_id, None);
     assert_eq!(item.reason, maki_lua::RestoreReason::Load);
+}
+
+/// The plugins still hold the rows of before, unfolded as the user left them. Unless they
+/// restore the new ones, a row shows folded and the next click folds what they hold.
+#[test]
+fn a_subagents_chat_drawn_anew_is_restored_once_it_is_seen() {
+    let mut app = streaming_app();
+    let probe = probe_events(&mut app);
+    app.restore_event_tx = Some(maki_agent::EventSender::new(unbounded_channel().0, 0));
+    start_subagent(&mut app, TASK_ID, RESEARCH_NAME);
+    let mut view = Box::new(app.told().clone());
+    let messages = [
+        tool_use_msg(SUB_TOOL_ID),
+        tool_result_msg(SUB_TOOL_ID, &tool_text(SUB_TOOL_ID)),
+    ];
+    let told = messages.into_iter().enumerate();
+    let told = told.map(|(at, message)| CommittedMessage {
+        id: MessageId(at.to_string()),
+        message,
+    });
+    view.children.values_mut().next().unwrap().transcript = told.collect();
+
+    app.resync(Resync {
+        view,
+        run: Some(1),
+        attached: false,
+        missed_end: false,
+        rewind_taken: None,
+    });
+    assert!(
+        probe.try_recv_restore_item().is_none(),
+        "nobody sees it yet"
+    );
+
+    app.active_chat = app.chat_of_task(TASK_ID).unwrap();
+    rendered(&mut app);
+    let item = probe.try_recv_restore_item().expect("the call is restored");
+    assert_eq!(item.tool_use_id, SUB_TOOL_ID);
+    assert_eq!(item.task_id.as_deref(), Some(TASK_ID));
 }
 
 /// A chat is stamped with its session when built, so the reset has to swap

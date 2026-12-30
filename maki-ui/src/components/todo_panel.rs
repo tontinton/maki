@@ -13,6 +13,7 @@ use maki_lua::{Dimension, FloatConfig, Split, WinCommand};
 use maki_protocol::{DoneReason, RunCause, RunOutcome, SessionEvent, SessionView, ThreadView};
 use maki_providers::{Message, Role};
 use ratatui::text::{Line, Span};
+use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::components::keybindings::key;
@@ -21,6 +22,12 @@ use crate::repaint::Dirty;
 use crate::theme::style_by_name;
 
 const TOOL: &str = "todo_write";
+const BATCH: &str = "batch";
+const BATCHED: &str = "tool_calls";
+const NAME: &str = "tool";
+const PARAMETERS: &str = "parameters";
+/// GPT models put it before the name of a batched tool, and the plugin takes it off.
+const FUNCTIONS_PREFIX: &str = "functions.";
 const TODOS: &str = "todos";
 const CONTENT: &str = "content";
 const STATUS: &str = "status";
@@ -205,9 +212,26 @@ fn is_prompt(message: &Message) -> bool {
     message.role == Role::User && !message.is_from_host() && message.user_text().is_some()
 }
 
+/// The todos a call of a `batch` writes. Its parameters are in a table of their own or
+/// beside the name, as the plugin takes both.
+fn batched(call: &Value) -> Option<&Value> {
+    let name = call[NAME].as_str()?;
+    if name.strip_prefix(FUNCTIONS_PREFIX).unwrap_or(name) != TOOL {
+        return None;
+    }
+    let mut inputs = [&call[PARAMETERS], call].into_iter();
+    inputs.find(|input| input[TODOS].is_array())
+}
+
 fn list_in(message: &Message) -> Option<List> {
-    let calls = message.tool_uses().filter(|(_, name, _)| *name == TOOL);
-    let (_, _, input) = calls.last()?;
+    let inputs = message
+        .tool_uses()
+        .filter_map(|(_, name, input)| match name {
+            TOOL => Some(input),
+            BATCH => input[BATCHED].as_array()?.iter().rev().find_map(batched),
+            _ => None,
+        });
+    let input = inputs.last()?;
     let mut list = List::default();
     for todo in input[TODOS].as_array().into_iter().flatten() {
         let (mark, style) = drawn(todo[STATUS].as_str().unwrap_or_default());

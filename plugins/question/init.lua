@@ -18,7 +18,8 @@ local function normalize(questions)
   for _, q in ipairs(questions) do
     q.options = q.options or {}
     q.header = q.header or ""
-    q.multiple = q.multiSelect or false
+    -- Under a batch the input is as the model wrote it, aliases included.
+    q.multiple = q.multiSelect or q.multiple or false
   end
   return questions
 end
@@ -91,7 +92,7 @@ maki.api.register_tool({
     local opts = QuestionHelpers.view_opts(ctx)
     if result.type == "dismiss" then
       return {
-        llm_output = "(question dismissed by user)",
+        llm_output = QuestionHelpers.DISMISSED_OUTPUT,
         state = { dismissed = true },
         body = QuestionHelpers.render_card(questions, nil, opts),
       }
@@ -103,14 +104,14 @@ maki.api.register_tool({
       body = QuestionHelpers.render_card(questions, answers, opts),
     }
   end,
-  -- No state means a session older than the card: its output is the markdown
-  -- list the tool used to return.
+  -- With no card to draw, the call failed or its session is older than the card:
+  -- the output is then the markdown list the tool used to return.
   restore = function(input, output, is_error, ctx)
     local opts = QuestionHelpers.view_opts(ctx)
-    local state = ctx:state()
-    if not state then
-      return ToolView.restore_markdown(output, is_error, opts)
+    local card
+    if not is_error then
+      card = QuestionHelpers.restore_card(normalize(input.questions), output, ctx:state(), opts)
     end
-    return QuestionHelpers.render_card(normalize(input.questions), state.answers, opts)
+    return card or ToolView.restore_markdown(output, is_error, opts)
   end,
 })

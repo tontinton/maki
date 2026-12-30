@@ -260,6 +260,8 @@ pub struct RemoteParams {
     pub session: SessionInfo,
     /// The user passed `--yolo`, which the host ignores for a session that was open.
     pub asked_yolo: bool,
+    /// What the user passed as `--model`, which such a session ignores too.
+    pub asked_model: Option<String>,
     /// Of this machine, for what is of no session, like the theme.
     pub storage: StateDir,
     pub ui_config: UiConfig,

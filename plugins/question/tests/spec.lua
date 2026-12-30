@@ -259,6 +259,27 @@ case("format_answers_labels_picks_by_header", function()
   end
 end)
 
+case("parse_answers_reads_back_what_format_answers_wrote", function()
+  local toppings = { { label = "Ham" }, { label = "Ham, smoked" }, { label = "Egg" } }
+  for _, answers in ipairs({
+    { { "Ham", "Egg" }, { "Thin" } },
+    { { "Ham, smoked", "Ham" }, { "no, thanks\nnone at all" } },
+    { { "Egg", "figs, fresh", "Ham" }, {} },
+    { {}, { "Thin" } },
+  }) do
+    local questions = {
+      { question = "Which toppings?", header = "Toppings", multiple = true, options = toppings },
+      { question = "Which base?", header = "", multiple = false, options = { { label = "Thin" } } },
+    }
+    local output = QuestionHelpers.format_answers(questions, answers)
+    local parsed = QuestionHelpers.parse_answers(questions, output)
+    assert(parsed, output .. ": must be read back")
+    for i, expected in ipairs(answers) do
+      eq(table.concat(parsed[i], "|"), table.concat(expected, "|"), output)
+    end
+  end
+end)
+
 case("render_reserves_tab_bar_only_when_confirm_present", function()
   eq(QuestionForm._render(selecting_single(), 80).reserved_top, 0)
   eq(QuestionForm._render(QuestionForm._initial_state(multi_questions()), 80).reserved_top, 2)
@@ -888,6 +909,23 @@ case("render_card_shows_only_the_picked_answers", function()
       end
     end)
   end
+end)
+
+-- A batch keeps the output of a child and drops its state.
+case("restore_card_without_state_reads_the_output", function()
+  for _, c in ipairs({
+    { output = "Q1: Yes", shown = "Yes", style = PICKED_STYLE },
+    { output = "(question dismissed by user)", shown = "Dismissed by user", style = "dim" },
+  }) do
+    with_mock_ui(function(buf)
+      assert(QuestionHelpers.restore_card(two_option_question(), c.output, nil, card_opts()), c.output)
+      local span = find_span_containing(buf.get_lines(), c.shown)
+      assert(span, c.output .. ": " .. c.shown .. " must be present")
+      eq(span[2], c.style, c.output)
+    end)
+  end
+  local older = "**Q1.** Pick one\n**A1.**\n- Yes"
+  eq(QuestionHelpers.restore_card(two_option_question(), older, nil, card_opts()), nil, "no card in the old list")
 end)
 
 case("render_card_click_toggles_the_option_description", function()

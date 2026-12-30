@@ -20,6 +20,7 @@ use crate::markdown::{TRUNCATION_PREFIX, truncate_output};
 
 use crate::selection::{DocPos, RowPos, Selection};
 use jiff::Timestamp;
+use maki_agent::diff::{DiffLine, compute_hunks};
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::user_shell::read_told;
@@ -35,7 +36,7 @@ use maki_protocol::{
 };
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::StoredThinking;
+use maki_storage::sessions::{StoredSubagent, StoredThinking};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -998,10 +999,14 @@ pub fn history_to_display(
                             id, name, input, ..
                         } => {
                             let static_name = name.as_str();
-                            let reg = ToolRegistry::global();
-                            let tool_call: Option<Box<dyn ToolInvocation>> =
-                                reg.get(name).and_then(|entry| entry.try_parse(input));
-                            let summary = reg.resolve_header(name, input);
+                            let tool_call: Option<Box<dyn ToolInvocation>> = ToolRegistry::global()
+                                .get(name)
+                                .and_then(|entry| entry.try_parse(input));
+                            let tool_call = tool_call.as_deref();
+                            // A call no tool took never started, so it had none live either.
+                            let summary = tool_call
+                                .map(|call| call.start_header().into_ready().text())
+                                .unwrap_or_default();
                             let (status, result_text) = results
                                 .get(id.as_str())
                                 .map(|(err, text)| {
@@ -1014,18 +1019,16 @@ pub fn history_to_display(
                                 })
                                 .unwrap_or((ToolStatus::Success, None));
                             let stored = tool_outputs.get(id.as_str());
-                            let (text, truncated_lines, tool_output, mut annotation) =
-                                build_loaded_tool(
-                                    static_name,
-                                    &summary,
-                                    stored.cloned(),
-                                    result_text,
-                                    tool_output_lines,
-                                );
-                            if let Some(ta) =
-                                tool_call.as_deref().and_then(|tc| tc.start_annotation())
-                            {
-                                append_annotation(&mut annotation, &ta);
+                            let (text, truncated_lines, tool_output, note) = build_loaded_tool(
+                                static_name,
+                                &summary,
+                                stored.cloned(),
+                                result_text,
+                                tool_output_lines,
+                            );
+                            let mut annotation = tool_call.and_then(|call| call.start_annotation());
+                            if let Some(note) = note {
+                                append_annotation(&mut annotation, &note);
                             }
                             display.push(DisplayMessage {
                                 role: DisplayRole::Tool(Box::new(ToolRole {
@@ -1062,6 +1065,21 @@ pub fn history_to_display(
         }
     }
     display
+}
+
+/// The rows of the calls that opened `subagents` name their models, ahead of any other note.
+pub(crate) fn note_models(rows: &mut [DisplayMessage], subagents: &[StoredSubagent]) {
+    for subagent in subagents {
+        let row = rows.iter_mut().rfind(
+            |row| matches!(&row.role, DisplayRole::Tool(tool) if tool.id == subagent.tool_use_id),
+        );
+        if let (Some(row), Some(model)) = (row, &subagent.model) {
+            let note = row.annotation.replace(model.clone());
+            if let Some(note) = note {
+                append_annotation(&mut row.annotation, &note);
+            }
+        }
+    }
 }
 
 /// The row below the line of a command the user ran, from what the model read of it.
@@ -1148,7 +1166,7 @@ fn build_loaded_tool(
 ) -> (String, usize, Option<Arc<ToolOutput>>, Option<String>) {
     match reconstructed {
         Some(output) => {
-            let annotation = output.annotation();
+            let annotation = output.annotation().or_else(|| diff_stat(&output));
             (summary.to_owned(), 0, Some(output), annotation)
         }
         None => {
@@ -1169,6 +1187,26 @@ fn build_loaded_tool(
             )
         }
     }
+}
+
+/// The lines an edit added and removed. Its plugin says so live, and the session keeps only
+/// the texts.
+fn diff_stat(output: &ToolOutput) -> Option<String> {
+    let ToolOutput::Diff { before, after, .. } = output else {
+        return None;
+    };
+    let (mut added, mut removed) = (0, 0);
+    for line in compute_hunks(before, after)
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+    {
+        match line {
+            DiffLine::Added(_) => added += 1,
+            DiffLine::Removed(_) => removed += 1,
+            DiffLine::Unchanged(_) => {}
+        }
+    }
+    Some(format!("+{added} -{removed}"))
 }
 
 /// Images the user attached. A tool result also rides in a user message, and
@@ -1867,6 +1905,36 @@ mod tests {
             ClockFormat::Hour24,
         );
         assert!(display[0].annotation.is_some());
+    }
+
+    #[test]
+    fn a_restored_edit_counts_its_lines() {
+        let edit = ToolOutput::Diff {
+            path: "a".into(),
+            before: "keep\nold\nkeep too\nlast\n".into(),
+            after: "keep\nnew\nnewer\nkeep too\n".into(),
+            summary: "edited a".into(),
+        };
+        let msgs = tool_use_pair("edit", json!({"path": "a"}), "edited a", false);
+        let display = history_to_display(
+            &msgs,
+            &HashMap::from([("t1".into(), Arc::new(edit))]),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
+        assert_eq!(display[0].annotation.as_deref(), Some("+2 -2"));
+    }
+
+    /// The row says which tool it was already.
+    #[test]
+    fn a_restored_call_no_tool_took_has_no_header() {
+        let display = history_to_display(
+            &tool_use_pair("frobnicate", json!({}), "unknown tool", true),
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            ClockFormat::Hour24,
+        );
+        assert_eq!(display[0].text, "\nunknown tool");
     }
 
     #[test]

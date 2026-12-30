@@ -22,7 +22,9 @@ use super::shell::{show_again, with_shells};
 use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
 use crate::agent::{Resync, Told};
-use crate::chat::{ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display};
+use crate::chat::{
+    ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display, note_models,
+};
 use crate::components::messages::CallFacts;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
@@ -923,6 +925,9 @@ impl App {
                 continue;
             }
             self.draw_thread(idx, Some(&child));
+            // What the plugins hold of the old rows is unfolded as the user left it. Asked
+            // for once the chat is seen, as when a session loads.
+            self.chats[idx].defer_restores();
             self.resync_moved_calls(Some(&child), before);
             let cost = self.view.children.get(&child).and_then(|it| it.totals.cost);
             self.chats[idx].cost = cost;
@@ -1017,6 +1022,9 @@ impl App {
             {
                 tool.status = RowStatus::InProgress;
             }
+        }
+        if child.is_none() {
+            note_models(&mut rows, self.state.session.subagents());
         }
         if let Some(subagent) = child.and_then(|child| self.view.subagents.get(child)) {
             if let (true, Some(prompt)) = (rows.is_empty(), &subagent.prompt) {

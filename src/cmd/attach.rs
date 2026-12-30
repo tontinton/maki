@@ -398,6 +398,7 @@ async fn open_tui(
         name: target.host().to_owned(),
         session: session.info,
         asked_yolo: cli.yolo,
+        asked_model: cli.model.clone(),
         storage: StateDir::resolve().context(NO_STATE_DIR)?,
         ui_config: ui.clone(),
         max_log_bytes: storage.max_log_bytes,

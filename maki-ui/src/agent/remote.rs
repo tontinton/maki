@@ -686,7 +686,9 @@ mod tests {
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
-    use crate::app::elsewhere::{NO_TASK_MSG, PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, policy};
+    use crate::app::elsewhere::{
+        NO_TASK_MSG, PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, model_not_taken, policy,
+    };
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes};
     use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG};
     use crate::components::command::BUILTIN_COMMANDS;
@@ -1130,6 +1132,15 @@ mod tests {
     fn a_yolo_the_host_did_not_take_is_told(yolo: bool, told: &str) {
         let mut there = There::open(view_with(SessionConfig { yolo, ..config() }));
         there.app.check_yolo_taken();
+        assert_eq!(there.app.main_chat().last_message_text(), told);
+        assert_eq!(there.changes(), []);
+    }
+
+    #[test_case(KNOWN_MODEL, &model_not_taken(KNOWN_MODEL, HOSTS_MODEL) ; "another_on_the_host")]
+    #[test_case(HOSTS_MODEL, "" ; "in_use_there")]
+    fn a_model_the_host_did_not_take_is_told(asked: &str, told: &str) {
+        let mut there = There::open(view_with(config()));
+        there.app.check_model_taken(asked);
         assert_eq!(there.app.main_chat().last_message_text(), told);
         assert_eq!(there.changes(), []);
     }

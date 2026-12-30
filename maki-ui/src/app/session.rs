@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::agent::Kept;
 use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
-use crate::chat::{Chat, DONE_TEXT, history_to_display};
+use crate::chat::{Chat, DONE_TEXT, history_to_display, note_models};
 use crate::components::command::PROMPT_NEEDS;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask, drops_receipt};
@@ -284,12 +284,13 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
-        let display_msgs = history_to_display(
+        let mut display_msgs = history_to_display(
             self.state.session.messages(),
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
             self.ui_config.clock_format,
         );
+        note_models(&mut display_msgs, self.state.session.subagents());
         self.main_chat().load_messages(display_msgs);
         let subagents = self.state.session.subagents().iter();
         let cost = own_cost(self.state.cost, subagents.map(|subagent| subagent.cost));

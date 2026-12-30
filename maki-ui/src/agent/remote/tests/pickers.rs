@@ -14,12 +14,12 @@ use maki_protocol::{
     SessionView, StartConfig,
 };
 use maki_providers::{ContentBlock, Message, Role};
-use serde_json::json;
+use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{
-    CWD, DRAFT, HOST, KNOWN_MODEL, LINE, PROMPT, REASON, SESSION, There, ago, config, running_call,
-    said, type_text, view_with,
+    BASH, CALL, CWD, DRAFT, HOST, KNOWN_MODEL, LINE, PROMPT, REASON, SESSION, There, ago, config,
+    running_call, said, type_text, view_with,
 };
 use crate::agent::Told;
 use crate::app::Msg;
@@ -435,6 +435,17 @@ fn written_as(second: &str, status: &str) -> CommittedMessage {
     }
 }
 
+/// `call` is of a batch, around it a call of another tool.
+fn batched(call: Value) -> Message {
+    let read = json!({ "tool": BASH, "parameters": { "command": PROMPT } });
+    let input = json!({ "tool_calls": [read, call, read] });
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_use(CALL, "batch", input)],
+        ..Message::default()
+    }
+}
+
 fn at_work(transcript: Vec<CommittedMessage>) -> SessionView {
     let mut view = running_call();
     view.root.transcript = transcript;
@@ -500,6 +511,24 @@ fn the_todos_show_until_a_turn_finishes_them() {
     let ended = run_ended(DoneReason::EndTurn);
     there.app.follow(ended, |_| {});
     assert!(!shows(&mut there, TODOS_TITLE));
+}
+
+/// The plugin hears of a call in a batch as of any other.
+#[test_case(|todos| json!({ "tool": TODO_WRITE, "parameters": { "todos": todos } }) ; "with_parameters")]
+#[test_case(|todos| json!({ "tool": TODO_WRITE, "todos": todos }) ; "flat")]
+#[test_case(|todos| json!({ "tool": "functions.todo_write", "todos": todos }) ; "as_gpt_names_it")]
+fn the_todos_of_a_batch_show(call: fn(Value) -> Value) {
+    let todos = json!([{ "content": HOST, "status": IN_PROGRESS }]);
+    let committed = CommittedMessage {
+        id: MessageId(TODO_WRITE.into()),
+        message: batched(call(todos)),
+    };
+    let mut there = There::open(at_work(Vec::new()));
+    there
+        .app
+        .follow(told(SessionEvent::MessageCommitted(committed)), |_| {});
+    assert!(shows(&mut there, TODOS_TITLE));
+    assert!(shows(&mut there, &format!("[•] {HOST}")));
 }
 
 /// As `todo_turn_end_retires_only_finished_lists` has it for the plugin.
