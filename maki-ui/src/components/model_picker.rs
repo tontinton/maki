@@ -12,7 +12,7 @@ use maki_providers::ModelTier;
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::provider::ProviderStatus;
-use maki_providers::spec::{Build, ProviderRegistry};
+use maki_providers::spec::ProviderRegistry;
 use maki_storage::model::with_recent;
 
 use crate::components::Overlay;
@@ -305,7 +305,7 @@ impl ModelPicker {
         // A provider with nothing to pick still lists when it needs fixing.
         for (slug, status) in list.iter().flat_map(|l| &l.providers) {
             if *status != ProviderStatus::Live
-                && let Some(display) = provider_display(slug)
+                && let Some(display) = ProviderRegistry::display_name(slug)
             {
                 groups.entry((display, slug.clone())).or_default();
             }
@@ -499,25 +499,6 @@ fn format_pricing(model: &Model) -> Option<String> {
     })
 }
 
-/// A catalog-backed provider like `opencode-go` takes the name models.dev
-/// gives it.
-fn provider_display(slug: &str) -> Option<String> {
-    if let Some(spec) = ProviderRegistry::get(slug).filter(|s| !matches!(s.build, Build::Catalog)) {
-        Some(spec.display_name.to_string())
-    } else if let Some(info) = maki_providers::catalog_provider_if_available(slug) {
-        Some(info.display_name.clone())
-    } else if let Some(builtin) = maki_config::providers::builtin_provider(slug) {
-        Some(builtin.display_name.to_string())
-    } else {
-        let config = maki_config::providers::ProvidersConfig::load();
-        let def = config.get(slug)?;
-        Some(maki_config::providers::resolve_display_name(
-            slug,
-            Some(def),
-        ))
-    }
-}
-
 /// Another host can have a provider this machine never heard of. One that answers has a
 /// row, and its slug for a name.
 fn named_by_slug(spec: &str, providers: &HashMap<String, ProviderStatus>) -> Option<ModelEntry> {
@@ -528,7 +509,7 @@ fn named_by_slug(spec: &str, providers: &HashMap<String, ProviderStatus>) -> Opt
 
 fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
     let (slug, _) = spec.split_once('/')?;
-    model_entry(spec, provider_display(slug)?)
+    model_entry(spec, ProviderRegistry::display_name(slug)?)
 }
 
 fn model_entry(spec: &str, provider_display: String) -> Option<ModelEntry> {
@@ -580,8 +561,10 @@ mod tests {
     use crate::components::keybindings::key as kb;
     use crate::components::{buffer_text, key};
     use crossterm::event::{KeyCode, KeyEvent};
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
     use maki_providers::ModelInfo;
     use maki_providers::ModelPricing;
+    use maki_providers::test_support::isolated_home;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use test_case::test_case;
@@ -899,6 +882,51 @@ mod tests {
         assert_eq!(entry.id, "claude-sonnet-4-20250514");
         assert_eq!(entry.provider_display, "Anthropic");
         assert!(!entry.detail.is_empty());
+    }
+
+    const ENTRY_LABEL: &str = "House Claude";
+
+    /// The entry's own label outranks a compiled spec's name, like everywhere
+    /// else: a builtin renamed in providers.toml is picked under that rename.
+    #[test]
+    fn an_entry_label_rides_ahead_of_the_spec_name() {
+        let _home = isolated_home();
+        let config = ProvidersConfig {
+            providers: HashMap::from([(
+                "anthropic".to_string(),
+                ProviderDef {
+                    display_name: Some(ENTRY_LABEL.to_string()),
+                    ..Default::default()
+                },
+            )]),
+        };
+        config.save().expect("write providers.toml");
+
+        let entry = parse_model_entry("anthropic/claude-sonnet-4-20250514").unwrap();
+        assert_eq!(entry.provider_display, ENTRY_LABEL);
+    }
+
+    const UNNAMED_SLUG: &str = "unit-gateway";
+
+    /// A display_name is optional for a custom entry: an unnamed one still
+    /// lists its models, under the slug itself.
+    #[test]
+    fn an_unnamed_entry_lists_its_models_under_its_slug() {
+        let _home = isolated_home();
+        let config = ProvidersConfig {
+            providers: HashMap::from([(UNNAMED_SLUG.to_string(), ProviderDef::default())]),
+        };
+        config.save().expect("write providers.toml");
+
+        let entry = parse_model_entry("unit-gateway/a-model").unwrap();
+        assert_eq!(entry.provider_display, UNNAMED_SLUG);
+    }
+
+    /// A slug that names nothing anywhere is not a provider row at all.
+    #[test]
+    fn an_unresolvable_slug_lists_no_row() {
+        let _home = isolated_home();
+        assert!(parse_model_entry("dead-end-slug/a-model").is_none());
     }
 
     #[test]

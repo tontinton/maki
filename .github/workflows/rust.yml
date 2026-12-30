@@ -306,11 +306,15 @@ jobs:
       actions: read
     steps:
       # Not `needs.*.result`: when no macOS runner came, `test` passed there even though Linux had failed.
+      # GitHub often has no macOS runner to give. It then cancels the job before its first step, which doesn't count.
       - name: Every job passed or was skipped
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           not_passed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name != "CI" and .conclusion != "success" and .conclusion != "skipped") | "\(.name): \(.conclusion)"')
+            --jq '.jobs[]
+              | select(.name != "CI" and .conclusion != "success" and .conclusion != "skipped")
+              | select((.name == "Test (macOS)" and .conclusion == "cancelled" and (.steps | length) == 0) | not)
+              | "\(.name): \(.conclusion)"')
           echo "$not_passed"
           [ -z "$not_passed" ]
