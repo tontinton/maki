@@ -6729,7 +6729,7 @@ fn rewind_to_middle_truncates_and_populates_input() {
 /// rewind keeps would wait for good for an answer to a prompt that is gone.
 #[test_case(open_pack_review as fn(&mut App) ; "a_package_review")]
 #[test_case(open_permission_prompt ; "a_permission_prompt")]
-#[test_case(open_host_form ; "a_question_of_another_host")]
+#[test_case(open_host_form ; "a_question_of_the_model")]
 #[test_case(open_question_float ; "a_question_of_a_plugin")]
 fn a_rewind_leaves_what_waits_for_an_answer(open: fn(&mut App)) {
     let mut app = build_rewind_app();
@@ -15175,7 +15175,50 @@ fn open_host_form(app: &mut App) {
         questions,
         tool_call: None,
     };
-    app.host_forms.push(AskId(MONITOR_ID.into()), asked);
+    app.host_form(AskId(MONITOR_ID.into()), asked);
+}
+
+const QUESTION_LEFT: &str = "nobody would hear the answer to a session that is gone";
+const NOTICE: &str = "Question waiting";
+
+/// `/new` and a session that loads into the tab.
+#[test]
+fn a_question_goes_with_its_session() {
+    let mut app = test_app();
+    open_host_form(&mut app);
+    assert_eq!(app.attention(), Some(Attention::Question));
+
+    app.reset_session();
+
+    assert!(!app.awaiting_input(), "{QUESTION_LEFT}");
+}
+
+/// The tab of a finished task has no input box to show it above.
+#[test]
+fn a_question_put_aside_says_so_in_every_tab() {
+    let mut app = app_with_subagent();
+    finish_subagent(&mut app, TASK_ID, false);
+    open_host_form(&mut app);
+    app.close_all_overlays();
+    assert!(rendered(&mut app).contains(NOTICE));
+
+    app.focus_task(TASK_ID).unwrap();
+
+    let screen = rendered(&mut app);
+    assert!(screen.contains(NOTICE), "{screen}");
+    assert!(screen.contains(NO_INPUT_TAB_HINT.trim()), "{screen}");
+}
+
+/// The question of a moved call can come once the turn is over.
+#[test]
+fn a_question_takes_the_keys_of_a_plan_form() {
+    let (_dir, mut app) = plan_app();
+    open_host_form(&mut app);
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::HostForm);
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::PlanForm);
 }
 
 /// Exhaustive on purpose: a new owner does not build until it can be opened.
@@ -15256,7 +15299,9 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::Permission ; "focused_float_over_permission")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::PackReview ; "permission_over_pack_review")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::HostForm ; "permission_over_host_form")]
-#[test_case(KeyboardOwner::HostForm, KeyboardOwner::PackReview ; "host_form_over_pack_review")]
+#[test_case(KeyboardOwner::PackReview, KeyboardOwner::HostForm ; "pack_review_over_host_form")]
+#[test_case(KeyboardOwner::Btw, KeyboardOwner::HostForm ; "btw_over_host_form")]
+#[test_case(KeyboardOwner::HostForm, KeyboardOwner::FocusedSplit ; "host_form_over_focused_split")]
 #[test_case(KeyboardOwner::PackReview, KeyboardOwner::PlanForm ; "pack_review_over_plan_form")]
 #[test_case(KeyboardOwner::PlanForm, KeyboardOwner::Help ; "plan_form_over_help")]
 #[test_case(KeyboardOwner::Help, KeyboardOwner::Usage ; "help_over_usage")]

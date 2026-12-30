@@ -249,15 +249,16 @@ enum KeyboardOwner {
     /// review and plan form, so after [`Self::FocusedFloat`] it goes before
     /// both. The pack review waits on nothing.
     Permission,
-    /// A question of another host, in the place of the prompt. It lets go of the keys
-    /// while it is put aside.
-    HostForm,
     PackReview,
     /// Hands `<Tab>` on to the owner under it, see [`PlanFormAction::Passthrough`].
     PlanForm,
     Help,
     Usage,
     Btw,
+    /// A question of the model. It can come while the user reads one of the modals
+    /// above, whose Esc must not dismiss it. It lets go of the keys while it is put
+    /// aside.
+    HostForm,
     /// A focused Lua split. The prompts in the bottom panel answer first: a
     /// side split sits beside the panel, not over it, and a `below` split is
     /// taken out of the layout while the panel is up. An unfocused split
@@ -1039,8 +1040,9 @@ impl App {
         self.plan_toggle_ready() && self.plan_form.is_visible()
     }
 
+    /// A question takes its place until it is answered.
     fn plan_form_active(&self) -> bool {
-        self.is_main_chat() && self.plan_form_open()
+        self.is_main_chat() && self.plan_form_open() && !self.host_forms.is_open()
     }
 
     /// One diff per frame covers every way a model can change (the picker,

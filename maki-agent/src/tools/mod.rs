@@ -14,6 +14,7 @@ pub mod registry;
 pub mod schema;
 
 use crate::Envelope;
+pub(crate) use deadline::DEADLINE_EXCEEDED;
 pub use deadline::Deadline;
 pub use file_access::{FileAccess, FileKey};
 pub use hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
@@ -351,6 +352,11 @@ pub type LocalTools = Arc<HashMap<String, LocalTool>>;
 pub struct LocalTool {
     pub handler: LocalToolFn,
     pub audience: ToolAudience,
+    /// The plugin whose tool of this name it runs in place of, `None` for a tool
+    /// of its own. All but the handler stays the plugin's: the schema its input is
+    /// checked against, the hooks, the header. A user who turned that tool off or
+    /// has one of another plugin under the name keeps it so.
+    pub stands_in_for: Option<&'static str>,
 }
 
 /// A [`LocalTool`] that answers with text alone. The bound gives the boxed
@@ -366,6 +372,7 @@ where
     LocalTool {
         handler: Arc::new(handler),
         audience,
+        stands_in_for: None,
     }
 }
 

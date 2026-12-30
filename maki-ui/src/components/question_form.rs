@@ -1,6 +1,4 @@
-//! The `question` tool's form for a host on another machine. A local maki draws
-//! `plugins/question/question_form.lua` instead. Both have the same keys, rules
-//! and looks, which `draws_and_answers_like_the_lua_form` holds them to.
+//! The form of the `question` tool.
 
 use std::cell::RefCell;
 
@@ -151,7 +149,7 @@ impl QuestionForm {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> QuestionFormAction {
-        // Spelled the way a float hands a key to the Lua form.
+        // Named as plugins read keys, since terminals spell some in several ways.
         let named = Key::from_event(key).map(KeyEvent::from);
         if named.is_some_and(|key| HIDE.matches(key)) {
             self.hidden = !self.hidden;
@@ -673,35 +671,16 @@ fn row_end(text: &str, width: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use maki_agent::tools::ToolRegistry;
-    use maki_lua::test_support::{BundledLoad, load_source_as_bundled, wait_next};
-    use maki_lua::{PluginHost, Split, UiAction, WinCommand};
     use maki_protocol::QuestionOption;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use ratatui::style::{Color, Modifier};
-    use serde_json::json;
     use test_case::test_case;
-    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::*;
-    use crate::components::lua_float::FloatManager;
 
-    const LUA_TIMEOUT: Duration = Duration::from_secs(60);
-    const LUA_STUCK: &str = "the Lua form went quiet";
-    const NOT_THE_SAME: &str = "the two forms draw something else";
     const SCREEN: (u16, u16) = (60, 40);
-    const ANSWER_BREAK: &str = "\u{1f}";
-    const QUESTION_BREAK: &str = "\u{1e}";
-    const DISMISSED: &str = "dismissed";
     const HIDE_KEY: &str = "<M-q>";
-    const ONE_OF_TWO: &str = "either the form or its notice is on screen";
-    const SAME_SIZE: &str = "the form comes back as it was";
     const LONG: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
     /// Writes to the clipboard, moves the cursor, turns the text around, and
     /// has Markdown make one more escape.
@@ -747,28 +726,12 @@ mod tests {
         vec![one().remove(0), picks().remove(0)]
     }
 
-    /// Everything the layout has a case for.
-    fn wordy() -> Vec<Question> {
-        let code =
-            format!("# Pick\n\n{LONG} {LONG}\n\n- one\n- two\n\n```rust\nfn main() {{}}\n```");
-        let options = [("short", LONG), (LONG, LONG), ("漢字", "漢字 漢字")];
-        vec![
-            question(&code, "Code", &options),
-            many(question(LONG, "", &options[..2])),
-            question("| a | b |\n|---|---|\n| 1 | 2 |", "Table", &[]),
-        ]
-    }
-
     /// What the last of {keys} did.
     fn press(form: &mut QuestionForm, keys: &str) -> QuestionFormAction {
         parse(keys)
             .map(|key| form.handle_key(key))
             .last()
             .unwrap_or(QuestionFormAction::Consumed)
-    }
-
-    fn submitted(answers: Vec<Vec<String>>) -> QuestionFormAction {
-        QuestionFormAction::Answer(AskAnswer::Question { answers })
     }
 
     /// Keys in the notation of `maki.keymap`, with a space between them.
@@ -790,343 +753,41 @@ mod tests {
         buffer.content.iter().map(|cell| cell.symbol()).collect()
     }
 
-    /// The Lua form in the window the TUI draws it in.
-    struct LuaForm {
-        host: PluginHost,
-        ui: UnboundedReceiver<UiAction>,
-        commands: UnboundedReceiver<WinCommand>,
-        window: UnboundedSender<WinCommand>,
-        floats: FloatManager,
-        screen: (u16, u16),
-        area: Rect,
-        buffer: Buffer,
-    }
-
-    impl LuaForm {
-        fn open(questions: &[Question], (cols, rows): (u16, u16)) -> Self {
-            let questions: Vec<_> = questions
-                .iter()
-                .map(|question| {
-                    json!({
-                        "question": question.question,
-                        "header": question.header,
-                        "options": question.options,
-                        "multiple": question.multi_select,
-                    })
-                })
-                .collect();
-            let source = format!(
-                r#"
-local QuestionForm = require("question_form")
-maki.ui.terminal_size = function() return {{ rows = {rows}, cols = {cols} }} end
-local questions = maki.json.decode([==[{}]==])
-maki.async.run(function()
-  local result = QuestionForm.open(questions)
-  local answers = {{}}
-  for i = 1, #questions do
-    answers[i] = table.concat((result.answers or {{}})[i] or {{}}, "{ANSWER_BREAK}")
-  end
-  local submitted = result.type == "submit"
-  maki.ui.flash(submitted and table.concat(answers, "{QUESTION_BREAK}") or "{DISMISSED}")
-end)
-"#,
-                json!(questions)
-            );
-            let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-            let mut ui = host.take_ui_action_rx().unwrap();
-            load_source_as_bundled(&host, "question", &source, BundledLoad::default()).unwrap();
-            let (window, window_rx) = unbounded_channel();
-            let mut floats = FloatManager::new();
-            let commands = loop {
-                if let UiAction::OpenWin {
-                    buf,
-                    config,
-                    focus,
-                    event_tx,
-                    cmd_rx,
-                    ..
-                } = wait_next(&mut ui, LUA_TIMEOUT).expect(LUA_STUCK)
-                {
-                    floats.open(buf, config, focus, event_tx, window_rx);
-                    break cmd_rx;
-                }
-            };
-            let mut form = Self {
-                host,
-                ui,
-                commands,
-                window,
-                floats,
-                screen: (cols, rows),
-                area: Rect::default(),
-                buffer: Buffer::default(),
-            };
-            form.settle();
-            form
-        }
-
-        /// Hands on what the form sends until it has drawn itself for the
-        /// size it has on screen. `false` once it closed.
-        fn settle(&mut self) -> bool {
-            loop {
-                match wait_next(&mut self.commands, LUA_TIMEOUT).expect(LUA_STUCK) {
-                    WinCommand::Close => return false,
-                    // The last thing the form does before it waits again.
-                    command @ WinCommand::SetCursor(_) => {
-                        self.window.send(command).unwrap();
-                        while let Ok(action) = self.ui.try_recv() {
-                            self.open_notice(action);
-                        }
-                        let _ = self.floats.drain_commands();
-                        if !self.draw() {
-                            return true;
-                        }
-                    }
-                    command => self.window.send(command).unwrap(),
-                }
-            }
-        }
-
-        fn open_notice(&mut self, action: UiAction) {
-            if let UiAction::OpenWin {
-                buf,
-                config,
-                focus,
-                event_tx,
-                cmd_rx,
-                ..
-            } = action
-            {
-                self.floats.open(buf, config, focus, event_tx, cmd_rx);
-            }
-        }
-
-        /// Whether the form has another size now, which it hears of.
-        fn draw(&mut self) -> bool {
-            let (width, rows) = self.screen;
-            let screen = Rect::new(0, 0, width, rows);
-            let form = self.floats.split_reqs(screen).first().map(|req| req.extent);
-            let notice = self.floats.panel_reqs().first().copied();
-            assert!(form.is_some() != notice.is_some(), "{ONE_OF_TWO}");
-            let height = form.or(notice.map(|(_, rows)| rows)).unwrap_or_default();
-            let area = Rect::new(0, 0, width, height);
-            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal
-                .draw(|frame| {
-                    self.floats.view_split(frame, Split::Below, area);
-                    if let Some((notice, _)) = notice {
-                        self.floats.view_panel(frame, notice, area);
-                    }
-                    self.floats.view(frame, area, None);
-                })
-                .unwrap();
-            self.buffer = terminal.backend().buffer().clone();
-            form.is_some() && mem::replace(&mut self.area, area) != area
-        }
-
-        /// Goes the way of a key in the app: a hidden form gets none, and only
-        /// the binding of its notice is left.
-        fn press(&mut self, key: KeyEvent) -> QuestionFormAction {
-            if !self.floats.focused_on_screen() {
-                return self.press_notice(key);
-            }
-            self.floats.handle_focused_key(key);
-            if self.settle() {
-                return QuestionFormAction::Consumed;
-            }
-            loop {
-                if let UiAction::Flash(answer) =
-                    wait_next(&mut self.ui, LUA_TIMEOUT).expect(LUA_STUCK)
-                {
-                    return QuestionFormAction::Answer(parse_answer(&answer));
-                }
-            }
-        }
-
-        fn press_notice(&mut self, key: KeyEvent) -> QuestionFormAction {
-            let key = Key::from_event(key).unwrap();
-            let keymap = self.host.keymap_reader();
-            let lua = self.host.event_handle();
-            let mode = keymap.sync_mode(true);
-            let bound = self.floats.on_screen_bufs().iter().any(|(_, buf)| {
-                keymap.dispatch(key, mode, Some(buf), |ticket| {
-                    lua.run_keybind_callback(ticket)
-                })
-            });
-            if !bound {
-                return QuestionFormAction::Passthrough;
-            }
-            while !matches!(
-                wait_next(&mut self.ui, LUA_TIMEOUT).expect(LUA_STUCK),
-                UiAction::KeybindDone(_)
-            ) {}
-            while let Ok(command) = self.commands.try_recv() {
-                self.window.send(command).unwrap();
-            }
-            let _ = self.floats.drain_commands();
-            assert!(!self.draw(), "{SAME_SIZE}");
-            QuestionFormAction::Consumed
-        }
-    }
-
-    /// Each cell as the user sees it. The window paints the theme's background
-    /// itself and leaves plain text to the terminal, which is the same to see.
-    fn look(buffer: &Buffer) -> Vec<(&str, Color, Color, Modifier)> {
-        let theme = theme::current();
-        let or = |color, default| match color {
-            Color::Reset => default,
-            color => color,
-        };
-        buffer
-            .content
-            .iter()
-            .map(|cell| {
-                let fg = match cell.symbol() {
-                    " " => Color::Reset,
-                    _ => or(cell.fg, theme.foreground),
-                };
-                let bg = or(cell.bg, theme.background);
-                (cell.symbol(), fg, bg, cell.modifier)
-            })
-            .collect()
-    }
-
-    fn parse_answer(flashed: &str) -> AskAnswer {
-        if flashed == DISMISSED {
-            return AskAnswer::Dismissed;
-        }
-        let answers = |question: &str| {
-            let answers = question.split(ANSWER_BREAK).map(str::to_owned);
-            answers.filter(|answer| !answer.is_empty()).collect()
-        };
+    fn picked(answers: &[&[&str]]) -> AskAnswer {
         AskAnswer::Question {
-            answers: flashed.split(QUESTION_BREAK).map(answers).collect(),
+            answers: answers
+                .iter()
+                .map(|labels| labels.iter().map(|&label| label.to_owned()).collect())
+                .collect(),
         }
     }
 
-    fn assert_same(form: &mut QuestionForm, lua: &LuaForm, after: &str) {
-        let (width, rows) = lua.screen;
-        let size = (width, form.height(width, rows));
-        let (buffer, caret) = draw(form, size);
-        assert!(
-            buffer.area == lua.buffer.area && look(&buffer) == look(&lua.buffer),
-            "{NOT_THE_SAME} after {after}\nlua:\n{:#?}\nrust:\n{:#?}",
-            lua.buffer,
-            buffer,
-        );
-        assert_eq!(caret, lua.floats.focused_caret(), "the caret after {after}");
-        let shown = lua.floats.focused_on_screen();
-        assert_eq!(form.is_hidden(), !shown, "hidden after {after}");
-        let mouse = lua.floats.contains(Position::ORIGIN);
-        assert_eq!(
-            form.contains(Position::ORIGIN),
-            mouse,
-            "mouse after {after}"
-        );
-    }
-
-    const TO_THE_TOP: i32 = i32::MAX;
-
-    /// A remote tab must feel like a local one, so the Lua form is the
-    /// reference: each key has to leave the same picture and the same answer.
-    /// Only an option taller than the rows that scroll differs: the Lua form
-    /// shows its last row, this one its first.
-    #[test_case(one(), SCREEN, "j k <Down> <CR>" ; "pick_one")]
-    #[test_case(one(), SCREEN, "<PageDown> <CR> h i <S-CR> y o \\ <CR> u <Left> <C-w> x <CR>" ; "type_an_answer")]
-    #[test_case(one(), SCREEN, "<PageDown> <CR> a <Esc> <CR> <CR> <Tab> <PageUp> <Esc>" ; "cancel_the_editor_then_dismiss")]
-    #[test_case(one(), SCREEN, "<PageDown> <CR> a <C-c>" ; "ctrl_c_while_typing")]
-    #[test_case(picks(), SCREEN, "<CR> j <CR> <CR> j <CR> j <CR> o w n <CR> <CR> <BS> <CR> <Tab> <CR>" ; "toggle_and_type")]
-    #[test_case(picks(), SCREEN, "<CR> <PageDown> <CR> x <CR> <CR> <BS> <CR> <Right> <S-Tab> <Left> <Tab> <Esc>" ; "take_the_typed_answer_back")]
-    #[test_case(two(), SCREEN, "<Left> <CR> <S-Tab> <Tab> <CR> <Tab> <Left> <Right> <CR>" ; "review")]
-    #[test_case(two(), SCREEN, "<Tab> <Tab> <Tab> j <CR>" ; "skip_all")]
-    #[test_case(wordy(), (50, 60), "j j j <CR> a <CR> <CR> <Tab> <CR> b <CR> <CR>" ; "long_texts")]
-    #[test_case(wordy(), (31, 80), "j <CR> <CR> j <CR> <Esc>" ; "narrow")]
-    #[test_case(picks(), SCREEN, "j <CR> <M-q> k <CR> <Esc> <C-c> <M-q> k <CR> <Tab> <M-q> <M-q> <CR>" ; "hide_and_show")]
-    #[test_case(one(), (28, 12), "<PageDown> <CR> a <M-q> b <Left> <M-q> c <CR>" ; "hide_while_typing")]
-    #[test_case(picks(), (40, 7), "j <CR> k k <CR> j j j <CR> a <M-q> <M-q> <Left> <Esc> <Tab> <CR>" ; "one_row_that_scrolls")]
-    #[test_case(picks(), (40, 12), "j j j k k k <PageDown> <CR> a b <CR> <Tab> <Left> <Tab> <CR>" ; "short")]
-    fn draws_and_answers_like_the_lua_form(
-        questions: Vec<Question>,
-        screen: (u16, u16),
-        keys: &str,
-    ) {
-        let ended = compare(questions, screen, parse(keys));
-        assert!(ended, "the last key has to end the form");
-    }
-
-    const WALKS: u64 = 6;
-    const WALK_KEYS: usize = 160;
-    /// No Esc, which would end most walks early, and no newline, since the Lua
-    /// form draws a typed answer of several lines as if it were one word.
-    const WALK: &str = "j k <Up> <Down> <PageUp> <PageDown> <CR> <CR> <CR> <CR> <Tab> <S-Tab> \
-                        <Left> <Right> a b <Space> <BS> <C-w> <Home> <End> <Del> <M-q>";
-
-    #[test_case(two, SCREEN ; "two_questions")]
-    #[test_case(picks, (40, 12) ; "a_short_screen")]
-    fn a_random_walk_matches_the_lua_form(questions: fn() -> Vec<Question>, screen: (u16, u16)) {
-        let pool: Vec<_> = parse(WALK).collect();
-        for seed in 0..WALKS {
-            let mut rng = fastrand::Rng::with_seed(seed);
-            let keys = (0..WALK_KEYS).map(|_| pool[rng.usize(..pool.len())]);
-            compare(questions(), screen, keys);
-        }
-    }
-
-    /// Whether one of {keys} ended both forms.
-    fn compare(
-        questions: Vec<Question>,
-        screen: (u16, u16),
-        keys: impl Iterator<Item = KeyEvent>,
-    ) -> bool {
-        let (mut form, mut lua) = open_both(questions, screen);
-        for key in keys {
-            let name = Key::from_event(key).unwrap().notation();
-            let action = form.handle_key(key);
-            assert_eq!(action, lua.press(key), "what {name} did");
-            if matches!(action, QuestionFormAction::Answer(_)) {
-                return true;
-            }
-            assert_same(&mut form, &lua, &name);
-        }
-        false
-    }
-
-    /// Both forms, opened and scrolled up. The Lua form scrolls to its first
-    /// option before its window has a size, and then hides more of a question
-    /// than it has to.
-    fn open_both(questions: Vec<Question>, screen: (u16, u16)) -> (QuestionForm, LuaForm) {
-        let mut lua = LuaForm::open(&questions, screen);
+    /// Only the last key ends the form.
+    #[test_case(one(), "j k <Down> <CR>", picked(&[&["actix"]]) ; "pick_one")]
+    #[test_case(one(), "<PageDown> <CR> h i <S-CR> y o \\ <CR> u <Left> x <CR>", picked(&[&["hi\nyo\nxu"]]) ; "type_an_answer")]
+    #[test_case(one(), "<PageDown> <CR> a <Esc> <CR> <CR> <Tab> <PageUp> <Esc>", AskAnswer::Dismissed ; "cancel_the_editor_then_dismiss")]
+    #[test_case(one(), "<PageDown> <CR> a <C-c>", AskAnswer::Dismissed ; "ctrl_c_while_typing")]
+    #[test_case(picks(), "<CR> j <CR> <CR> j <CR> j <CR> o w n <CR> <CR> <BS> <CR> <Tab> <CR>", picked(&[&["auth", "search", "ow"]]) ; "toggle_and_type")]
+    #[test_case(picks(), "<CR> <PageDown> <CR> x <CR> <CR> <BS> <CR> <Right> <S-Tab> <Left> <Tab> <CR>", picked(&[&["auth"]]) ; "take_the_typed_answer_back")]
+    #[test_case(two(), "<Left> <CR> <S-Tab> <Tab> <CR> <Tab> <Left> <Right> <CR>", picked(&[&["axum"], &["auth"]]) ; "review")]
+    #[test_case(two(), "<Tab> <Tab> <Tab> j <CR>", picked(&[&[], &[]]) ; "skip_all")]
+    #[test_case(two(), "<Tab> <Tab> <Esc>", AskAnswer::Dismissed ; "dismiss_the_review")]
+    #[test_case(picks(), "j <CR> <M-q> k <CR> <Esc> <C-c> <M-q> k <CR> <Tab> <M-q> <M-q> <CR>", picked(&[&["uploads", "auth"]]) ; "hide_and_show")]
+    #[test_case(one(), "<PageDown> <CR> a <M-q> b <Left> <M-q> c <CR>", picked(&[&["ac"]]) ; "hide_while_typing")]
+    fn keys_lead_to_an_answer(questions: Vec<Question>, keys: &str, answer: AskAnswer) {
         let mut form = QuestionForm::new(questions);
-        let size = (screen.0, form.height(screen.0, screen.1));
-        draw(&mut form, size);
-        scroll(&mut form, &mut lua, TO_THE_TOP);
-        assert_same(&mut form, &lua, "opening");
-        (form, lua)
-    }
-
-    #[test]
-    fn the_wheel_scrolls_like_in_the_lua_form() {
-        let (mut form, mut lua) = open_both(wordy(), (50, 20));
-        for delta in [-3, -2, 1, i32::MIN + 1, 4, TO_THE_TOP] {
-            scroll(&mut form, &mut lua, delta);
-            assert_same(&mut form, &lua, "the wheel");
-        }
-    }
-
-    fn scroll(form: &mut QuestionForm, lua: &mut LuaForm, delta: i32) {
-        form.scroll(delta);
-        lua.floats.scroll(delta);
-        lua.draw();
+        let mut actions: Vec<_> = parse(keys).map(|key| form.handle_key(key)).collect();
+        assert_eq!(actions.pop(), Some(QuestionFormAction::Answer(answer)));
+        let ended = |action: &QuestionFormAction| matches!(action, QuestionFormAction::Answer(_));
+        assert!(!actions.iter().any(ended), "{actions:?}");
     }
 
     /// Clean text on the screen, the host's own spelling in the answer.
     #[test]
     fn an_answer_names_the_option_as_the_host_did() {
         let mut form = QuestionForm::new(vec![question("?", "", &[(HOSTILE, "")])]);
-        assert_eq!(
-            press(&mut form, "<CR>"),
-            submitted(vec![vec![HOSTILE.into()]])
-        );
+        let answer = picked(&[&[HOSTILE]]);
+        assert_eq!(press(&mut form, "<CR>"), QuestionFormAction::Answer(answer));
     }
 
     /// Every text of the ask is hostile, and typed into the answer as well.
@@ -1193,7 +854,7 @@ end)
         assert_eq!(form.handle_key(unnamed), QuestionFormAction::Passthrough);
     }
 
-    /// The Lua form breaks a row by characters and splits the joined ones.
+    /// A row breaks between characters as a reader sees them.
     #[test_case("漢" ; "wide")]
     #[test_case("e\u{301}" ; "accent")]
     #[test_case("👨\u{200d}👩\u{200d}👧" ; "joined")]
@@ -1221,20 +882,23 @@ end)
             press(&mut form, "<Left> j <Tab>"),
             QuestionFormAction::Consumed
         );
-        assert_eq!(press(&mut form, "<CR>"), submitted(Vec::new()));
+        let answer = QuestionFormAction::Answer(picked(&[]));
+        assert_eq!(press(&mut form, "<CR>"), answer);
     }
 
-    /// The Lua form cuts it at the edge.
-    #[test]
-    fn a_long_label_is_shown_whole() {
-        let mut form = QuestionForm::new(vec![question("?", "", &[(LONG, "")])]);
+    #[test_case("?", LONG, "" ; "label")]
+    #[test_case("?", "short", LONG ; "description")]
+    #[test_case("?", LONG, LONG ; "both")]
+    #[test_case(LONG, "short", "" ; "question")]
+    fn long_text_is_shown_whole(asked: &str, label: &str, description: &str) {
+        let options = [(label, description)];
+        let mut form = QuestionForm::new(vec![question(asked, "", &options)]);
         let drawn = text(&draw(&mut form, (30, 30)).0);
         for word in LONG.split(' ') {
             assert!(drawn.contains(word), "{word} is missing from {drawn}");
         }
     }
 
-    /// The Lua form keeps the bar where it starts, and the tab out of sight.
     #[test]
     fn the_tab_on_screen_stays_in_the_bar() {
         let ask = |n| question("?", &format!("header{n}"), &[]);

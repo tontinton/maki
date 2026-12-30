@@ -287,11 +287,7 @@ impl App {
 
     /// Any other ask of the host, for one of its forms.
     pub(crate) fn host_form(&mut self, ask: AskId, asked: Ask) {
-        // In this process the plugin that asks draws its own.
-        if self.elsewhere.is_none()
-            || self.host_forms.holds(&ask)
-            || self.answered_asks.contains(&ask)
-        {
+        if self.host_forms.holds(&ask) || self.answered_asks.contains(&ask) {
             return;
         }
         self.open_prompt(|app| app.host_forms.push(ask, asked));

@@ -1,5 +1,5 @@
 //! The rows of a form that may be taller than the screen: some stay pinned to
-//! its top and bottom, the rest scrolls. Drawn like the split a Lua form opens.
+//! its top and bottom, the rest scrolls. Drawn like the split a plugin opens.
 
 use std::mem;
 use std::ops::Range;

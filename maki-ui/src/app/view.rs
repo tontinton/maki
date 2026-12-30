@@ -192,7 +192,7 @@ impl App {
             let input_height = self.input_box.height(inner.width).min(max_bottom);
             queue_height + panel_height + notice_height + input_height
         } else {
-            panel_height + 1
+            panel_height + notice_height + 1
         };
 
         // The `below` split lives outside `inner` (drawn by render_splits), so
@@ -281,9 +281,14 @@ impl App {
                     self.float_mgr.view_panel(frame, idx, areas[i]);
                 }
                 sep
+            } else if layout.notice_area.height > 0 {
+                layout.input_area
             } else {
                 layout.bottom_area
             };
+            if layout.notice_area.height > 0 {
+                self.host_forms.view(frame, layout.notice_area);
+            }
             let hint = Line::from(Span::styled(NO_INPUT_TAB_HINT, theme::current().tool_dim));
             let sep = Block::new()
                 .borders(Borders::TOP)

@@ -1365,7 +1365,12 @@ async fn session(
     let fork_callable: Option<Vec<String>> =
         live.map(|_| callable.into_iter().map(str::to_owned).collect());
 
-    let mut local_map: HashMap<String, LocalTool> = HashMap::new();
+    // A question a subagent may ask goes to the user of its chat.
+    let stand_ins = agent_ctx.local_tools.iter();
+    let stand_ins = stand_ins.filter(|(_, tool)| tool.stands_in_for.is_some());
+    let mut local_map: HashMap<String, LocalTool> = stand_ins
+        .map(|(name, tool)| (name.clone(), tool.clone()))
+        .collect();
     if let Some(tbl) = local_tools_tbl {
         for pair in tbl.pairs::<String, Table>() {
             let (name, spec) = pair?;
@@ -4847,6 +4852,33 @@ mod tests {
             .collect();
         assert_eq!(called.len(), 1);
         assert_ne!(called[0], HANG_CALL_ID, "{ONE_CALL_PER_ID}");
+    }
+
+    /// A plugin can offer the `question` tool to a subagent, and the user answers.
+    #[tokio::test]
+    async fn a_subagent_keeps_the_tools_the_host_stands_in_for() {
+        let lua = Lua::new();
+        let tool = |stands_in_for| {
+            let tool = maki_agent::tools::local_tool(ToolAudience::MAIN, |_, _| {
+                Box::pin(async { Ok(TOOL_OUTPUT.into()) })
+            });
+            LocalTool {
+                stands_in_for,
+                ..tool
+            }
+        };
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        ctx.local_tools = Arc::new(HashMap::from([
+            (CALL_TOOL.to_owned(), tool(Some(PLUGIN))),
+            (HANG_TOOL.to_owned(), tool(None)),
+        ]));
+        let sess = native_session(&lua, &ctx).await;
+        let session = sess.borrow::<LuaSession>().unwrap();
+        let kept = Arc::clone(&session.inner.lock().await.run.local_tools);
+        close(lua.clone(), session, None).await.unwrap();
+
+        let kept: Vec<&str> = kept.keys().map(String::as_str).collect();
+        assert_eq!(kept, [CALL_TOOL]);
     }
 
     fn live_chat() -> (MakiId, SessionMailbox, Arc<AgentSeed>) {

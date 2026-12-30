@@ -249,6 +249,11 @@ pub trait ToolInvocation: Send + Sync {
     fn start_annotation(&self) -> Option<String> {
         None
     }
+    /// The parsed input, for a host that runs the call itself. `None` leaves it
+    /// the one the model wrote.
+    fn input(&self) -> Option<&Value> {
+        None
+    }
     fn mutable_path(&self) -> Option<&Path> {
         None
     }

@@ -642,7 +642,7 @@ pub struct SessionSetup {
     pub plugin_rules: Arc<PluginRuleStore>,
     pub project_config: ProjectConfig,
     /// Host-side overrides that shadow a registered tool's execution while
-    /// keeping its advertised schema (e.g. ACP answers `question` via elicitation).
+    /// keeping its advertised schema (e.g. the host asks a `question` itself).
     pub local_tools: LocalTools,
     /// Firing it cancels the run in flight and ends the session without
     /// waiting for background work. Inputs still queued never run.
@@ -1228,6 +1228,8 @@ pub struct AttachedParams {
     pub transcript: SharedMessages,
     pub gauge: ContextGauge,
     pub host_prompt: HostPrompt,
+    /// See [`SessionSetup::local_tools`].
+    pub local_tools: LocalTools,
     pub prompt_slots: PromptSlots,
     /// Ends the session, never a mere cancel. The session never closes the
     /// mailbox: a session attached under the same id shares it.
@@ -1262,6 +1264,7 @@ pub fn spawn_attached(
         transcript,
         gauge,
         host_prompt,
+        local_tools,
         prompt_slots,
         stop,
         usage,
@@ -1381,7 +1384,7 @@ pub fn spawn_attached(
             file_access: Arc::clone(&seed.file_access),
             model_policy,
             registry: Arc::clone(ToolRegistry::global_arc()),
-            local_tools: LocalTools::default(),
+            local_tools,
             seed: Some(seed),
         }
         .run()

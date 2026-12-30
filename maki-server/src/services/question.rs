@@ -5,8 +5,7 @@ use maki_protocol::{AskAnswer, Question, QuestionOption};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Mirrors the Lua question tool's dismiss output so the model sees the same
-/// text regardless of frontend.
+/// The card of the `question` plugin knows a dismissed form by it.
 const DISMISSED: &str = "(question dismissed by user)";
 const NO_ANSWER: &str = "(no answer)";
 const NO_QUESTIONS: &str = "at least one question is required";
@@ -62,8 +61,9 @@ pub fn parse_questions(input: &Value) -> Result<Vec<Question>, String> {
     Ok(questions.into_iter().map(Question::from).collect())
 }
 
-/// The same markdown the Lua tool feeds the model: one `header: labels` line
-/// per question.
+/// One `header: labels` line per question. The questions sit in the tool input right
+/// above, and inputs outlive outputs through compaction, so only the picks are sent.
+/// The plugin reads them back, see `parse_answers` in `question_helpers.lua`.
 pub fn format_answer(questions: &[Question], answer: &AskAnswer) -> String {
     let AskAnswer::Question { answers } = answer else {
         return DISMISSED.to_owned();
@@ -87,7 +87,7 @@ pub fn format_answer(questions: &[Question], answer: &AskAnswer) -> String {
         .join("\n")
 }
 
-/// What the Lua tool stores beside its answer, and draws the row from: the picks of each
+/// What the plugin draws the row from, stored beside the answer: the picks of each
 /// question in order, or none of that for a form that was dismissed.
 pub fn answer_state(questions: &[Question], answer: &AskAnswer) -> Value {
     let AskAnswer::Question { answers } = answer else {
@@ -163,7 +163,7 @@ mod tests {
 
     #[test_case(picked(&[&["axum"], &["auth", "uploads"]]), json!({ "answers": [["axum"], ["auth", "uploads"], []] }) ; "one_entry_for_each_question")]
     #[test_case(AskAnswer::Dismissed, json!({ "dismissed": true }) ; "dismissed")]
-    fn the_answer_is_stored_as_the_lua_tool_does(answer: AskAnswer, expected: Value) {
+    fn the_answer_is_stored_as_the_plugin_reads_it(answer: AskAnswer, expected: Value) {
         let questions = parse_questions(&questions_input()).unwrap();
         assert_eq!(answer_state(&questions, &answer), expected);
     }

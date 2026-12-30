@@ -446,6 +446,10 @@ impl ToolInvocation for LuaToolInvocation {
         }
     }
 
+    fn input(&self) -> Option<&Value> {
+        Some(&self.input)
+    }
+
     fn start_annotation(&self) -> Option<String> {
         match self.start_annotation.as_ref()? {
             StartAnnotation::Timeout(field) => {

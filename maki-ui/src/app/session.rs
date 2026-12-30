@@ -8,6 +8,7 @@ use crate::agent::Kept;
 use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
 use crate::chat::{Chat, DONE_TEXT, history_to_display, note_models};
 use crate::components::command::PROMPT_NEEDS;
+use crate::components::host_forms::HostForms;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask, drops_receipt};
 use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
@@ -249,6 +250,8 @@ impl App {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
         self.close_all_overlays();
+        // Its host is left, and tells no more of what that session asked.
+        self.host_forms = HostForms::default();
         self.queue.clear();
         self.sent_lines.clear();
     }

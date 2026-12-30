@@ -44,7 +44,7 @@ pub(crate) struct RaisedQuestion {
     pub(crate) reply: oneshot::Sender<AskAnswer>,
 }
 
-/// Shadows the Lua `question` tool, with its audience, so a session's
+/// Stands in for the bundled `question` tool, with its audience, so a session's
 /// questions reach the router. That tool still draws the row, through `lua`.
 /// A send fails once the session's driver is gone, which dismisses the call.
 /// A call nobody answers, or one cancelled while it waited, reads as
@@ -90,6 +90,7 @@ pub(crate) fn question_tool(
     LocalTool {
         handler: Arc::new(handler),
         audience: ToolAudience::MAIN,
+        stands_in_for: Some(QUESTION_TOOL_NAME),
     }
 }
 

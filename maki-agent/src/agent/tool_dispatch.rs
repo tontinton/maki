@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use serde_json::{Value, json};
+use tokio::time::timeout_at;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
@@ -27,8 +28,8 @@ use crate::tools::registry::{
     BoxFuture, HeaderResult, InstalledHook, RegisteredTool, Tool, ToolInvocation,
 };
 use crate::tools::{
-    CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, PermissionScopes,
-    ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
+    CallOrigin, DEADLINE_EXCEEDED, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand,
+    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
 };
 use crate::{
     AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
@@ -675,6 +676,20 @@ struct Resolved<'a> {
     route: Route<'a>,
 }
 
+/// The tool the host has under `name` for this context. One that stands in for
+/// a plugin's runs on the route of that tool, see [`stand_in`].
+fn local_tool_of<'a>(ctx: &'a ToolContext, name: &str) -> Option<&'a LocalTool> {
+    let local = ctx.local_tools.get(name)?;
+    (local.stands_in_for.is_none() || !ctx.registry.has(name)).then_some(local)
+}
+
+/// What the host runs in place of `entry`. A tool that some other plugin
+/// registered under the name runs itself.
+fn stand_in<'a>(ctx: &'a ToolContext, entry: &RegisteredTool) -> Option<&'a LocalToolFn> {
+    let local = ctx.local_tools.get(entry.name())?;
+    (local.stands_in_for? == &*entry.source.plugin).then_some(&local.handler)
+}
+
 /// Precedence, highest first: client (ACP) tools, the registry, then MCP.
 /// The context is the only input, because resolving against one session and
 /// executing against another is how a tool escapes its audience.
@@ -686,7 +701,7 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     // Names coming back from model JSON (batch children, `call_tool`, the
     // interpreter bridge) never passed through streaming.rs, so clean up here.
     let name = super::streaming::canonical_tool_name(name);
-    let route = if let Some(local) = ctx.local_tools.get(name) {
+    let route = if let Some(local) = local_tool_of(ctx, name) {
         Route::Local(local)
     } else if let Some(entry) = ctx.registry.get(name) {
         if ctx.tool_filter.matches(name) {
@@ -756,7 +771,7 @@ pub fn callable(ctx: &ToolContext) -> Vec<Callable> {
     let mut local: Vec<(&String, &LocalTool)> = ctx.local_tools.iter().collect();
     local.sort_by(|a, b| a.0.cmp(b.0));
     for (name, tool) in local {
-        if claim(name, tool.audience) {
+        if local_tool_of(ctx, name).is_some() && claim(name, tool.audience) {
             out.push(entry_of(name, SOURCE_LOCAL, tool.audience, None));
         }
     }
@@ -977,7 +992,13 @@ async fn run_native_tool(
     if let Err(e) = refuse_cancelled(ctx) {
         return done_error(e);
     }
-    let result = invocation.execute(ctx).await;
+    let result = match stand_in(ctx, &entry) {
+        Some(host) => {
+            let input = invocation.input().unwrap_or(input).clone();
+            run_stand_in(host, &id, input, ctx).await
+        }
+        None => invocation.execute(ctx).await,
+    };
 
     // Nothing else could have touched the file while the guard was held, so the
     // mtime is refreshed here instead of by each write plugin remembering to.
@@ -1009,6 +1030,27 @@ async fn run_native_tool(
         ),
     }
     ran(id, tool_id, result)
+}
+
+/// Ends at the call's deadline, as the tool it stands in for does.
+async fn run_stand_in(
+    host: &LocalToolFn,
+    id: &str,
+    input: Value,
+    ctx: &ToolContext,
+) -> ToolExecResult {
+    let call = ToolContext {
+        tool_use_id: Some(id.to_owned()),
+        ..ctx.clone()
+    };
+    let answer = host(input, call);
+    let answer = match ctx.deadline.at() {
+        Some(at) => timeout_at(at.into(), answer)
+            .await
+            .unwrap_or_else(|_| Err(DEADLINE_EXCEEDED.to_owned())),
+        None => answer.await,
+    };
+    answer.map(ToolOutput::Plain).into()
 }
 
 /// Header summary and body format of a call the registry cannot describe
@@ -2162,6 +2204,7 @@ mod tests {
     #[test_case(mcp_route_ctx,  TOOL_SEARCH_TOOL_NAME, None,                   Authority::Unbounded                   ; "search_declares_nothing_either")]
     #[test_case(mcp_route_ctx,  PROBE_WIRE,            None,                   Authority::Unbounded                   ; "an_mcp_tool_is_code_maki_does_not_own")]
     #[test_case(host_route_ctx, CLIENT_NAME,           None,                   Authority::Unbounded                   ; "a_host_tool_is_code_maki_does_not_own")]
+    #[test_case(stand_in_ctx,   HOOK_TOOL_NAME,        Some(ToolReach::Inert), Authority::Inert                       ; "a_stand_in_lends_what_its_tool_does")]
     #[tokio::test]
     async fn a_route_lends_the_authority_it_declares(
         build: fn() -> ToolContext,
@@ -3016,6 +3059,70 @@ mod tests {
         let done = dispatch(&ctx, "boom", &serde_json::json!({})).await;
         assert!(done.is_error);
         assert_eq!(done.output.as_text(), "nope");
+    }
+
+    /// The host answers for `name` of `plugin` with the id of the call.
+    fn standing_in(name: &str, plugin: &'static str) -> ToolContext {
+        let mut ctx = build_ctx();
+        let answers = local_tool(ToolAudience::MAIN, |_, ctx| {
+            Box::pin(async move { Ok(ctx.tool_use_id.unwrap_or_default()) })
+        });
+        let stand_in = LocalTool {
+            stands_in_for: Some(plugin),
+            ..answers
+        };
+        ctx.local_tools = Arc::new(HashMap::from([(name.to_owned(), stand_in)]));
+        ctx.registry = registry_with(&[SHADOWED_NAME]);
+        ctx
+    }
+
+    fn stand_in_ctx() -> ToolContext {
+        standing_in(HOOK_TOOL_NAME, TEST_PLUGIN)
+    }
+
+    /// The mock of the registry answers with nothing. Scripts read either as the
+    /// tool of the plugin.
+    #[test_case(TEST_PLUGIN, TEST_ID ; "the_plugins_tool")]
+    #[test_case(CLIENT_NAME, "" ; "a_replacement_of_another_plugin")]
+    #[tokio::test]
+    async fn a_host_stands_in_for_the_tool_of_one_plugin(plugin: &'static str, answer: &str) {
+        let ctx = standing_in(SHADOWED_NAME, plugin);
+        let done = dispatch(&ctx, SHADOWED_NAME, &json!({})).await;
+
+        assert!(!done.is_error);
+        assert_eq!(done.output.as_text(), answer);
+        let listed = callable(&ctx);
+        let sources = listed.iter().map(|tool| (&*tool.name, tool.source));
+        assert_eq!(
+            sources.collect::<Vec<_>>(),
+            [(SHADOWED_NAME, SOURCE_NATIVE)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stand_in_stays_away_with_the_tool_the_user_disabled() {
+        let mut ctx = standing_in(SHADOWED_NAME, TEST_PLUGIN);
+        ctx.tool_filter = Arc::new(ToolFilter::Only(Vec::new()));
+        let done = dispatch(&ctx, SHADOWED_NAME, &json!({})).await;
+
+        assert!(done.is_error);
+        assert!(done.output.as_text().contains(UNKNOWN_TOOL_PREFIX));
+    }
+
+    /// A plugin that calls the tool with a `timeout` gets its error then.
+    #[tokio::test]
+    async fn a_stand_in_ends_at_the_deadline_of_its_call() {
+        let mut ctx = standing_in(SHADOWED_NAME, TEST_PLUGIN);
+        let never = LocalTool {
+            stands_in_for: Some(TEST_PLUGIN),
+            ..local_tool(ToolAudience::MAIN, |_, _| Box::pin(pending()))
+        };
+        ctx.local_tools = Arc::new(HashMap::from([(SHADOWED_NAME.to_owned(), never)]));
+        ctx.deadline = Deadline::after(Duration::ZERO);
+        let done = dispatch(&ctx, SHADOWED_NAME, &json!({})).await;
+
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), DEADLINE_EXCEEDED);
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ use maki_agent::mcp;
 use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::StoredSession;
+use maki_agent::tools::{LocalTools, QUESTION_TOOL_NAME, ToolRegistry};
 use maki_agent::{
     AgentConfig, AgentMode, CallIds, CancelToken, History, HostPrompt, McpCommand, McpHandle,
     McpServerStatus, McpSnapshotReader, SessionDefaults, SessionMailbox, SharedMessages,
@@ -43,9 +44,10 @@ use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, usage_log, with_plan_file,
 };
+use crate::asks::question_tool;
 #[cfg(any(test, feature = "testing"))]
 use crate::lua::Observer;
-use crate::lua::{LuaSession, PluginFeed};
+use crate::lua::{LuaHost, LuaSession, PluginFeed};
 use crate::persist::{Asked, Keep, Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
@@ -215,6 +217,14 @@ impl AttachingHost {
             .with_mirror(Arc::clone(&mirror));
         let prefix = history.as_slice().to_vec();
         let usage = usage_log(&host.params.storage, id, Arc::clone(&usage_cwd));
+        let (raise, raised) = unbounded_channel();
+        // With the plugin off no session has the tool, whoever calls it.
+        let has_question = ToolRegistry::global().has(QUESTION_TOOL_NAME);
+        let question = has_question.then(|| {
+            let tool = question_tool(raise, Some(LuaHost::shared(plugins.clone())));
+            (QUESTION_TOOL_NAME.to_owned(), tool)
+        });
+        let local_tools: LocalTools = Arc::new(question.into_iter().collect());
         let lua = LuaSession::of_a_frontend(plugins, session_ref.clone());
         let prompt_slots = lua.prompt_slots();
         let plugins = PluginFeed::to(Some(lua));
@@ -239,6 +249,7 @@ impl AttachingHost {
             transcript: mirror,
             gauge: ContextGauge::restored(stored.meta.context_size),
             host_prompt: stack.host_prompt.clone(),
+            local_tools,
             prompt_slots,
             stop,
             usage: Some(usage),
@@ -294,8 +305,6 @@ impl AttachingHost {
             recorder: saved.clone(),
             writer: None,
         };
-        // Its frontend answers questions on its own until asks are commands.
-        let (_, raised) = unbounded_channel();
         let (requests, inbox) = unbounded_channel();
         let registration = Registration {
             registry: Arc::downgrade(&host.registry),
@@ -497,6 +506,8 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::permissions::PermissionCheck;
+    use maki_agent::tools::test_support::mock_tool;
+    use maki_agent::tools::{ToolAudience, ToolSource};
     use maki_agent::{
         AgentInput, CancelTrigger, HistorySnapshot, InputId, InputSource, PermissionsConfig,
     };
@@ -504,14 +515,15 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_lua::test_support::{RequestProbe, probed_event_handle};
     use maki_protocol::{
-        ApiError, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange,
-        PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq, SessionApi,
-        SessionEvent, SessionView, SubscribeRequest,
+        ApiError, AskAnswer, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
+        ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
+        SessionApi, SessionEvent, SessionView, SubscribeRequest,
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ThinkingConfig};
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
     use maki_storage::usage::{flush, usage_scan};
+    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Notify;
@@ -548,6 +560,7 @@ mod tests {
     const PICKED: StoredThinking = StoredThinking::Effort {
         level: Effort::High,
     };
+    const CALL: &str = "toolu_question";
     const UNBILLED: &str = "the end must name what the runs spent";
 
     struct Rig {
@@ -897,6 +910,43 @@ mod tests {
         let rows = rows.remove(&id).unwrap();
         let billed: Vec<&str> = rows.iter().map(|row| &*row.cwd).collect();
         assert_eq!(billed, [billed_in], "{ONCE}");
+    }
+
+    /// A tool of his own under the name answers by itself, and raises nothing.
+    #[test_case(QUESTION_TOOL_NAME, 1 ; "bundled")]
+    #[test_case(CLIENT, 0 ; "of_the_user")]
+    #[tokio::test]
+    async fn the_host_asks_the_question_of_a_tab(plugin: &str, asked: usize) {
+        let source = ToolSource {
+            plugin: plugin.into(),
+        };
+        let tool = mock_tool(QUESTION_TOOL_NAME, ToolAudience::MAIN);
+        ToolRegistry::global().register(tool, source).unwrap();
+        let input = json!({ "questions": [{ "question": ELSEWHERE }] });
+        let call = Turn::tool(CALL, QUESTION_TOOL_NAME, input);
+        let mut rig = rig(vec![call, Turn::Text(REPLY)]);
+        let input = PromptInput {
+            text: REPLY.into(),
+            images: Vec::new(),
+        };
+        rig.send(FIRST, Command::Prompt { input }).await.unwrap();
+
+        let mut asks = 0;
+        loop {
+            let told = rig.attached.events.events.next().await.unwrap();
+            match told.event {
+                SessionEvent::Ask { id: ask, .. } => {
+                    asks += 1;
+                    let answer = AskAnswer::Dismissed;
+                    let command = Command::Answer { ask, answer };
+                    rig.send(SECOND, command).await.unwrap();
+                }
+                SessionEvent::RunEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(asks, asked);
+        drop(rig.teardown);
     }
 
     fn prompt(key: &str, run: InputId) -> LocalPost {

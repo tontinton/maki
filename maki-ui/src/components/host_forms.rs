@@ -1,5 +1,4 @@
-//! The questions of the model of a host on another machine. In this process a plugin draws
-//! them. The permission prompt draws the other asks.
+//! The questions of the model. The permission prompt draws the other asks.
 
 use std::collections::VecDeque;
 

@@ -21,17 +21,6 @@ local function answer_lead(q, i)
   return ((q.header and q.header ~= "") and q.header or ("Q" .. i)) .. LABEL_SEP
 end
 
--- The questions sit in the tool input right above this result, and inputs
--- outlive outputs through compaction, so only the picked labels are sent.
-function QuestionHelpers.format_answers(questions, answers)
-  local lines = {}
-  for i, q in ipairs(questions) do
-    local ans = answers[i] or {}
-    lines[#lines + 1] = answer_lead(q, i) .. (#ans > 0 and table.concat(ans, ANSWER_SEP) or NO_ANSWER)
-  end
-  return table.concat(lines, "\n")
-end
-
 -- The longest label wins, since one can start with another. What is no label is
 -- the one custom answer, which can hold the separator itself.
 local function split_answers(text, options)
@@ -57,8 +46,9 @@ local function split_answers(text, options)
   return answers
 end
 
--- What format_answers was given, read back from its {output}. A batch keeps no
--- more than that of a child. nil if some other text is in there.
+-- The answers, read back from the {output} that `format_answer` of maki-server
+-- made of them. A batch keeps no more than that of a child. nil if some other
+-- text is in there.
 function QuestionHelpers.parse_answers(questions, output)
   local answers, rest = {}, "\n" .. output
   for i, q in ipairs(questions) do
