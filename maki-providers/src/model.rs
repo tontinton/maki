@@ -1217,7 +1217,7 @@ impl Model {
     /// the entry, never from the spec a custom entry borrows, which names the
     /// wire protocol.
     pub fn provider_display_name(&self) -> String {
-        ProviderRegistry::display_name(&self.provider)
+        ProviderRegistry::display_name_or_slug(&self.provider)
     }
 
     /// The model for a tier within given provider. This function only picks a

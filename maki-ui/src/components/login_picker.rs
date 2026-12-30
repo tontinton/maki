@@ -7,6 +7,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use maki_config::providers::{self, Protocol, ProviderDef, ProvidersConfig, slugify};
 use maki_providers::catalog_providers_if_available;
+use maki_providers::spec::ProviderRegistry;
 use maki_storage::StateDir;
 use maki_storage::auth::{
     ProviderCredentials, load_provider_credentials, load_tokens, save_provider_credentials,
@@ -323,9 +324,7 @@ impl LoginPicker {
                         StepAction::GoCustomName
                     } else if item.from_config {
                         let slug = item.slug.clone();
-                        let config = providers::ProvidersConfig::load();
-                        let display_name =
-                            providers::resolve_display_name(&item.slug, config.get(&item.slug));
+                        let display_name = ProviderRegistry::display_name_or_slug(&item.slug);
                         return self.transition(StepAction::GoEditEndpoint {
                             slug,
                             name: display_name,
@@ -343,7 +342,7 @@ impl LoginPicker {
                         } else {
                             let display_name =
                                 if providers::builtin_provider(&slug).is_some() || def.is_some() {
-                                    providers::resolve_display_name(&slug, def)
+                                    ProviderRegistry::display_name_or_slug(&slug)
                                 } else {
                                     item.display_name.clone()
                                 };
@@ -371,11 +370,11 @@ impl LoginPicker {
             },
             Step::PickPlan { picker, slug } => match picker.handle_key(key) {
                 PickerAction::Select(item) => {
-                    let config = providers::ProvidersConfig::load();
+                    let display_name = ProviderRegistry::display_name_or_slug(slug);
                     StepAction::GoEnterKey {
                         slug: slug.clone(),
                         plan: Some(item.key.clone()),
-                        display_name: providers::resolve_display_name(slug, config.get(slug)),
+                        display_name,
                         custom: None,
                         builtin_url: None,
                         api_key_optional: false,
@@ -712,7 +711,7 @@ impl LoginPicker {
                         base_url: plan.base_url.to_string(),
                     })
                     .collect();
-                let display = providers::resolve_display_name(&slug, None);
+                let display = ProviderRegistry::display_name_or_slug(&slug);
                 let mut plan_picker = ListPicker::new(ScrollOwner::LoginPicker);
                 plan_picker.open(plan_items, format!(" {display} plan "));
                 self.step = Step::PickPlan {
