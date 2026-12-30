@@ -12,6 +12,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use maki_storage::paths::{self, tilde};
+use maki_storage::{eprint, eprintln, print};
 
 use crate::provider_scripts::{self, MIGRATE_COMMAND, Reference, Script};
 

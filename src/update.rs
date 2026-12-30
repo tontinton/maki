@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use maki_storage::paths::canonicalize_clean;
 use maki_storage::stdin;
 use maki_storage::version::{self, VersionError};
-use maki_storage::{StateDir, StorageError};
+use maki_storage::{StateDir, StorageError, eprint, println};
 
 #[cfg(not(windows))]
 const INSTALLER: Installer = Installer {

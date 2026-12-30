@@ -17,14 +17,14 @@ use maki_providers::provider::{ProviderStatus, fetch_all_models, login_model};
 use maki_providers::spec::{Owner, ProviderRegistry};
 use maki_providers::{ProviderData, catalog_providers};
 use maki_providers::{copilot_auth, openai_auth, plugin, xai_auth};
-use maki_storage::StateDir;
 use maki_storage::auth::ProviderCredentials;
 use maki_storage::auth::{
     delete_plugin_auth, delete_provider_credentials, load_plugin_auth, load_provider_credentials,
     load_tokens, lock_credentials_async, save_provider_credentials,
 };
 use maki_storage::model::persist_model;
-use maki_storage::stdin;
+use maki_storage::{StateDir, eprintln, output, print, println, stdin};
+use tokio::sync::Notify;
 
 use crate::cli::{PromptArgs, PromptVariant};
 use crate::provider_scripts;
@@ -613,15 +613,23 @@ pub async fn models(
         }
     }
 
-    fetch_all_models(&config.provider.model_policy, |batch| {
+    let lost = Notify::new();
+    let listed = fetch_all_models(&config.provider.model_policy, |batch| {
         for model in batch.models {
             println!("{model}");
         }
         if let ProviderStatus::Failed(warning) = batch.status {
             eprintln!("warning: {warning}");
         }
-    })
-    .await;
+        if output::is_lost() {
+            lost.notify_one();
+        }
+    });
+    // `maki models | head -1` does not wait for the slowest provider.
+    tokio::select! {
+        () = listed => {}
+        () = lost.notified() => {}
+    }
 
     if let Some(e) = refresh_failure {
         bail!("catalog refresh failed, keeping existing cache: {e}");
