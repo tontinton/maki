@@ -22,8 +22,8 @@ use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandKey, ConfigChange,
     DropReason, Failure, FailureKind, LogEpoch, MessageId, Mode, Origin, PermissionAsk,
     QueueItemId, RejectCode, ResumePoint, RunEnd, RunOutcome, RunRecord, Seq, Sequenced,
-    SessionConfig, SessionEvent, SessionTotals, SessionView, ShellId, Subscription, SubscriptionId,
-    ToolBodyPatch, splice_lines,
+    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, Subscription,
+    SubscriptionId, ToolBodyPatch, splice_lines,
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
@@ -130,9 +130,13 @@ pub(crate) enum HostUpdate {
     /// The ask is settled, by any client or by the host. `note` says where
     /// when another client answered it.
     AskResolved { id: AskId, note: Option<String> },
-    /// Why the host refused a message typed for a subagent, which then
+    /// Why the host refused `text`, typed for the subagent `child`, which then
     /// never reaches it.
-    SubagentRefused { reason: String },
+    SubagentRefused {
+        child: SessionId,
+        text: String,
+        reason: String,
+    },
     /// The host refused a command line of the user, or nobody can tell whether it got
     /// there. Then what the tab was told since says whether it ran.
     ShellRefused { id: ShellId, note: String },
@@ -977,9 +981,13 @@ impl TabHost {
             Asked::McpToggle | Asked::Rules | Asked::Quota => Some(HostUpdate::Refused { message }),
             Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
             Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
-            Asked::SubagentSend => {
+            Asked::SubagentSend { child, text } => {
                 let reason = refusal(error);
-                Some(HostUpdate::SubagentRefused { reason })
+                Some(HostUpdate::SubagentRefused {
+                    child,
+                    text,
+                    reason,
+                })
             }
             Asked::Shell { id, line } => {
                 let why = if is_lost { message } else { refusal(error) };

@@ -324,7 +324,6 @@ impl<T: PickerItem> ListPicker<T> {
         self.error_text = text;
     }
 
-    #[cfg(test)]
     pub(crate) fn alert_text(&self) -> Option<&str> {
         self.error_text.as_deref()
     }

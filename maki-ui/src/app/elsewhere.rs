@@ -45,8 +45,8 @@ use super::host_lists::{HostLists, provider_names};
 use super::session::FORK_EMPTY_MSG;
 use super::session_events::{counters, subsidised};
 use super::{
-    AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, PlanState, QueuedMessage, Status,
-    THINKING_UNSUPPORTED_MSG, session_has_content,
+    AUTH_EXPIRED_MSG, App, Msg, PlanState, QueuedMessage, Status, THINKING_UNSUPPORTED_MSG,
+    session_has_content,
 };
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
@@ -74,7 +74,6 @@ pub(crate) const YOLO_NOT_TAKEN_MSG: &str =
     "--yolo did nothing, the session was already open. /yolo turns it on";
 const THINKING: &str = "thinking";
 const TASKS: &str = "tasks";
-pub(crate) const NO_TASK_MSG: &str = "no task is running";
 const THINKING_PREFIX: &str = "Thinking: ";
 const SESSIONS: &str = "sessions";
 /// The commands of the bundled plugins, by name and description. A worker tells of none,
@@ -83,7 +82,7 @@ pub(crate) const PLUGIN_COMMANDS: [(&str, &str); 5] = [
     (THINKING, "Extended thinking: set an effort level"),
     (SESSIONS, "Browse and switch sessions"),
     ("rename", "Rename the current session"),
-    (TASKS, "Go to the first running task"),
+    (TASKS, "Browse and search tasks"),
     ("memory", "View, edit, and delete memory files"),
 ];
 /// Their keys, without those for `/thinking`, `/sessions` and `/tasks`.
@@ -716,7 +715,7 @@ impl App {
             return Some(vec![]);
         }
         if key::TASKS.matches(key) {
-            self.go_to_next_task();
+            self.open_tasks();
             return Some(vec![]);
         }
         if PLUGIN_KEYS.iter().any(|bind| bind.matches(key)) {
@@ -730,19 +729,6 @@ impl App {
             _ => return None,
         }
         Some(vec![])
-    }
-
-    /// `/tasks` without the list of its plugin: the tab of the next task that runs, and
-    /// behind the last one the main chat, where every command starts. Esc is no way back,
-    /// as it stops the task.
-    fn go_to_next_task(&mut self) {
-        let mut behind = self.chats.iter().enumerate().skip(self.active_chat + 1);
-        let next = behind.find(|(_, chat)| !chat.is_finished());
-        let next = next.map_or(MAIN_CHAT, |(idx, _)| idx);
-        if next == self.active_chat {
-            self.flash(NO_TASK_MSG.into());
-        }
-        self.set_active_chat(next);
     }
 
     /// `/thinking`, which the `thinking` plugin draws a window for on this machine.
@@ -858,7 +844,7 @@ impl App {
         if self.is_of_a_plugin(name) {
             match name {
                 THINKING => self.pick_level(&cmd.args),
-                TASKS => self.go_to_next_task(),
+                TASKS => self.open_tasks(),
                 SESSIONS => return Some(self.open_sessions()),
                 _ => self.flash(NOT_HERE_MSG.into()),
             }

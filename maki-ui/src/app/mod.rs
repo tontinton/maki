@@ -21,6 +21,7 @@ mod session;
 mod session_events;
 pub(crate) mod session_state;
 pub(crate) mod shell;
+mod task_list;
 pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -50,6 +51,7 @@ use crate::components::help_modal::HelpModal;
 use crate::components::host_forms::HostForms;
 use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
 use crate::components::keybindings::key;
+use crate::components::list_picker::ListPicker;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
@@ -122,6 +124,7 @@ pub(crate) use queue::{MessageQueue, SubmitOutcome};
 pub(crate) use session::session_has_content;
 use session_state::SessionState;
 use shell::{SentLine, ShellPrefix, typed_as};
+use task_list::TaskRow;
 use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -263,6 +266,7 @@ enum KeyboardOwner {
     Search,
     FilePicker,
     SessionPicker,
+    TaskPicker,
     Queue,
     RewindPicker,
     ThemePicker,
@@ -623,6 +627,8 @@ pub struct App {
     pub(super) file_picker: FilePickerModal,
     /// For a session on another host.
     pub(super) session_picker: SessionPicker,
+    /// The same, with its tasks.
+    pub(super) task_picker: ListPicker<TaskRow>,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
     /// The other asks of a session on another host.
@@ -810,6 +816,7 @@ impl App {
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
             session_picker: SessionPicker::new(),
+            task_picker: task_list::picker(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
             host_forms: HostForms::default(),
@@ -1528,6 +1535,7 @@ impl App {
         }
         try_picker!(self.file_picker);
         try_picker!(self.session_picker);
+        try_picker!(self.task_picker);
         try_picker!(self.rewind_picker);
         try_picker!(self.theme_picker);
         try_picker!(self.model_picker);
@@ -1724,6 +1732,7 @@ impl App {
                 let action = self.session_picker.handle_key(key);
                 Some(self.pick_session(action))
             }
+            KeyboardOwner::TaskPicker => Some(self.task_list_key(key)),
             KeyboardOwner::Queue => {
                 match key.code {
                     KeyCode::Up => self.queue.move_focus_up(),
@@ -2830,6 +2839,7 @@ impl App {
             KeyboardOwner::Search => &self.search_modal,
             KeyboardOwner::FilePicker => &self.file_picker,
             KeyboardOwner::SessionPicker => &self.session_picker,
+            KeyboardOwner::TaskPicker => &self.task_picker,
             KeyboardOwner::RewindPicker => &self.rewind_picker,
             KeyboardOwner::ThemePicker => &self.theme_picker,
             KeyboardOwner::ModelPicker => &self.model_picker,
@@ -2856,6 +2866,7 @@ impl App {
             KeyboardOwner::Search => &mut self.search_modal,
             KeyboardOwner::FilePicker => &mut self.file_picker,
             KeyboardOwner::SessionPicker => &mut self.session_picker,
+            KeyboardOwner::TaskPicker => &mut self.task_picker,
             KeyboardOwner::RewindPicker => &mut self.rewind_picker,
             KeyboardOwner::ThemePicker => &mut self.theme_picker,
             KeyboardOwner::ModelPicker => &mut self.model_picker,
@@ -3111,6 +3122,7 @@ impl App {
             }
             KeyboardOwner::FilePicker => self.file_picker.handle_paste(text),
             KeyboardOwner::SessionPicker => self.session_picker.handle_paste(text),
+            KeyboardOwner::TaskPicker => self.task_picker.handle_paste(text),
             KeyboardOwner::RewindPicker => self.rewind_picker.handle_paste(text),
             KeyboardOwner::ThemePicker => self.theme_picker.handle_paste(text),
             KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),

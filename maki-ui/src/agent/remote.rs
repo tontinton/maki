@@ -280,7 +280,7 @@ impl RemoteTab {
                 HostUpdate::Refused { message }
                 | HostUpdate::RewindSkipped { message }
                 | HostUpdate::RewindLost { message, .. } => Some(message),
-                HostUpdate::SubagentRefused { reason } => Some(reason),
+                HostUpdate::SubagentRefused { reason, .. } => Some(reason),
                 HostUpdate::ShellRefused { note, .. } => Some(note),
                 _ => None,
             });
@@ -656,7 +656,7 @@ mod tests {
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use maki_agent::permissions::PermissionAnswer;
-    use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
+    use maki_agent::tools::ToolRegistry;
     use maki_agent::user_shell::told_as;
     use maki_agent::{AgentInput, AgentMode, InputSource};
     use maki_config::{
@@ -666,10 +666,10 @@ mod tests {
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
-        Mode, ModelInfo, OpenSession, Origin, PermissionAsk, PermissionRule, PermissionRules,
-        PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
-        RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate,
-        SpanStyle, StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
+        Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules, PlanFile,
+        ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
+        RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, SpanStyle,
+        StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -686,9 +686,7 @@ mod tests {
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
-    use crate::app::elsewhere::{
-        NO_TASK_MSG, PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, model_not_taken, policy,
-    };
+    use crate::app::elsewhere::{PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, model_not_taken, policy};
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes};
     use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG};
     use crate::components::command::BUILTIN_COMMANDS;
@@ -700,6 +698,7 @@ mod tests {
     use crate::{Claimed, OpenSession as StoredTab};
 
     mod pickers;
+    mod tasks;
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const CWD: &str = "/srv/project";
@@ -717,7 +716,6 @@ mod tests {
     const FIX: &str = "user:fix";
     const BASH: &str = "bash";
     const CALL: &str = "toolu_bash";
-    const CHILD: &str = "child-1";
     const ASK: &str = "ask-1";
     const HOST: &str = "box";
     const REASON: &str = "No route to host";
@@ -1847,48 +1845,6 @@ mod tests {
                 assert_eq!(there.flash(), NOT_HERE_MSG, "{name} {args}");
             }
         }
-    }
-
-    /// The list of `/tasks` is a window of its plugin, and Esc in the tab of a task that
-    /// runs stops it. So the key has to lead in and back, and the command leads in.
-    #[test]
-    fn the_tab_of_a_running_task_has_a_way_in_and_back() {
-        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-        let next = |there: &mut There| there.app.update(Msg::Key(ctrl_x));
-        let mut view = running_call();
-        view.apply(&Sequenced {
-            seq: maki_protocol::Seq(2),
-            origin: None,
-            by: None,
-            event: SessionEvent::Subagent {
-                origin: Origin {
-                    parent_tool_call: ToolCallId(CALL.into()),
-                    child: SessionId(CHILD.into()),
-                    depth: 1,
-                },
-                name: PROMPT.into(),
-                prompt: None,
-                model: None,
-                parent_call: None,
-                options: None,
-                started_at: 0,
-                context_tokens: None,
-                ended: None,
-                plugin: None,
-            },
-        });
-        let mut there = There::open(view);
-        for shown in [CALL, MAIN_TASK_ID] {
-            assert!(next(&mut there).is_empty());
-            assert_eq!(&*there.app.active_task_id(), shown);
-        }
-        assert!(there.run("/tasks", "").is_empty());
-        assert_eq!(&*there.app.active_task_id(), CALL);
-
-        let mut alone = There::open(running_call());
-        assert!(next(&mut alone).is_empty());
-        assert_eq!(&*alone.app.active_task_id(), MAIN_TASK_ID);
-        assert_eq!(alone.flash(), NO_TASK_MSG);
     }
 
     /// The host may run one of the same name itself.

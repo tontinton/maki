@@ -26,7 +26,14 @@ pub fn height(queue_len: usize) -> u16 {
     }
 }
 
-pub fn view(frame: &mut Frame, area: Rect, entries: &[QueueEntry], focus: Option<usize>) {
+/// `pops` says whether the key that takes the first one back works here.
+pub fn view(
+    frame: &mut Frame,
+    area: Rect,
+    entries: &[QueueEntry],
+    focus: Option<usize>,
+    pops: bool,
+) {
     if entries.is_empty() {
         return;
     }
@@ -38,7 +45,7 @@ pub fn view(frame: &mut Frame, area: Rect, entries: &[QueueEntry], focus: Option
             let flat = entry.text.replace('\n', " ");
             let (style, hint_parts) = if focus == Some(i) {
                 (theme::current().queue_delete, ("", FOCUSED_HINT, ""))
-            } else if i == 0 {
+            } else if i == 0 && pops {
                 (
                     Style::new().fg(entry.color),
                     (" - ", key::POP_QUEUE.label, " to delete"),
@@ -122,7 +129,7 @@ mod tests {
             });
         let mut terminal = Terminal::new(TestBackend::new(36, height(entries.len()))).unwrap();
         terminal
-            .draw(|frame| view(frame, frame.area(), &entries, focus))
+            .draw(|frame| view(frame, frame.area(), &entries, focus, true))
             .unwrap();
         insta::assert_snapshot!(snapshot, terminal.backend());
     }

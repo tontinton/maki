@@ -114,6 +114,9 @@ pub struct Chat {
     /// host delivers what is typed for one, see `App::queue_for_subagent`. Taken
     /// when the chat finishes, since nothing would drain it after that.
     pub(crate) control: Option<Arc<SessionControl>>,
+    /// What this tab sent the subagent of another host and that one has yet to read, oldest
+    /// first. On this machine `control` has it.
+    pub(crate) unread: Vec<String>,
     /// Whether a subagent speaks here, so its host delivers what is typed.
     has_inbox: bool,
     /// Parked while another chat is in front, see `App::set_active_chat`.
@@ -156,6 +159,7 @@ impl Chat {
             model_id: None,
             opts: None,
             control: None,
+            unread: Vec::new(),
             has_inbox: false,
             draft: Draft::default(),
             pending_turn_usage: None,
@@ -203,6 +207,13 @@ impl Chat {
     pub(crate) fn show_inbox(&mut self, inbox: Option<Arc<SessionControl>>) {
         if self.control.is_none() && !self.is_finished() {
             self.control = inbox;
+        }
+    }
+
+    /// `text` waits no more, if this tab sent it.
+    pub(crate) fn settle_unread(&mut self, text: &str) {
+        if let Some(at) = self.unread.iter().position(|sent| sent == text) {
+            self.unread.remove(at);
         }
     }
 
@@ -455,7 +466,10 @@ impl Chat {
             SteerKind::Continued => CONTINUED_PREFIX,
             SteerKind::CompactDeferred => COMPACT_DEFERRED_PREFIX,
             SteerKind::CompactContinued => COMPACT_CONTINUED_PREFIX,
-            SteerKind::Interrupted => return self.show_user_message(text, Vec::new()),
+            SteerKind::Interrupted => {
+                self.settle_unread(text);
+                return self.show_user_message(text, Vec::new());
+            }
         };
         self.messages_panel.flush();
         self.messages_panel.push(DisplayMessage::new(
@@ -713,7 +727,8 @@ impl Chat {
             clock.stop();
         }
         let control = self.control.take();
-        let undelivered = control.as_ref().map_or(0, |control| control.len());
+        let undelivered =
+            control.as_ref().map_or(0, |control| control.len()) + self.unread.drain(..).count();
         if undelivered > 0 {
             self.messages_panel.push(DisplayMessage::new(
                 DisplayRole::Error,

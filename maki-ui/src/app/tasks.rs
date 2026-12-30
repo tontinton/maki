@@ -718,7 +718,7 @@ impl App {
     /// is shown through them, since each one reports to the model on its own.
     /// It counts as itself again when it still works but none of them does,
     /// like right before its final reply, so no count misses running work.
-    fn is_wrapper(&self, chat: &Chat) -> bool {
+    pub(super) fn is_wrapper(&self, chat: &Chat) -> bool {
         let Some(id) = chat.task_id() else {
             return false;
         };

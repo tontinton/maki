@@ -17,7 +17,7 @@ use maki_protocol::{
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
 
-use super::{Action, App, Status};
+use super::{Action, App, NOT_HERE_MSG, Status};
 
 use crate::agent::DRAFT_GAP;
 use crate::agent::shared_queue::{Compaction, QueueItem, QueuedInput, TabQueue};
@@ -625,6 +625,9 @@ impl App {
             return vec![];
         }
         if let Some(child) = self.child_of(&call) {
+            if self.elsewhere.is_some() {
+                self.chats[self.active_chat].unread.push(msg.text.clone());
+            }
             let input = PromptInput {
                 images: msg.images.iter().map(Image::from).collect(),
                 text: msg.text,
@@ -634,22 +637,37 @@ impl App {
         vec![]
     }
 
+    /// The host refused `text`, typed for the subagent `child`.
+    pub(crate) fn message_refused(&mut self, child: &SessionId, text: &str, reason: &str) {
+        let subagent = self.view.subagents.get(child);
+        if let Some(idx) = subagent.and_then(|it| self.chat_of_subagent(&it.origin)) {
+            self.chats[idx].settle_unread(text);
+        }
+        self.subagent_refused(reason);
+    }
+
     /// The subagent's session refused a message typed for it, which then
     /// never reaches it.
-    pub(crate) fn subagent_refused(&mut self, reason: &str) {
+    pub(super) fn subagent_refused(&mut self, reason: &str) {
         self.flash(format!("{SUBAGENT_REFUSED_PREFIX}{reason}"));
     }
 
     /// The panel above the input shows the queue of the chat in front: the
-    /// session's for the main chat, the subagent's inbox otherwise.
+    /// session's for the main chat, the subagent's inbox otherwise. Another host
+    /// does not tell of that one, so there it is what this tab sent.
     pub(super) fn active_queue_len(&self) -> usize {
         if self.is_main_chat() {
             return self.queue.panel_len();
         }
-        self.chats[self.active_chat]
-            .control
-            .as_ref()
-            .map_or(0, |control| control.len())
+        let chat = &self.chats[self.active_chat];
+        let inbox = chat.control.as_ref();
+        inbox.map_or(chat.unread.len(), |control| control.len())
+    }
+
+    /// Whether what the panel shows first can be taken back. No command takes a
+    /// message from the inbox of a subagent on another host.
+    pub(super) fn pops_active_queue(&self) -> bool {
+        self.is_main_chat() || self.chats[self.active_chat].control.is_some()
     }
 
     pub(super) fn active_queue_entries(&self) -> Vec<QueueEntry<'static>> {
@@ -657,10 +675,10 @@ impl App {
             return self.queue.panel_entries();
         }
         let color = theme::current().foreground;
-        self.chats[self.active_chat]
-            .control
-            .as_ref()
-            .map_or_else(Vec::new, |control| control.texts())
+        let chat = &self.chats[self.active_chat];
+        let inbox = chat.control.as_ref();
+        inbox
+            .map_or_else(|| chat.unread.clone(), |control| control.texts())
             .into_iter()
             .map(|text| QueueEntry {
                 text: Cow::Owned(text),
@@ -675,6 +693,8 @@ impl App {
         }
         if let Some(ref control) = self.chats[self.active_chat].control {
             control.remove(0);
+        } else if self.active_queue_len() > 0 {
+            self.flash(NOT_HERE_MSG.into());
         }
     }
 

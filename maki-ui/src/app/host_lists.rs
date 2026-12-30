@@ -280,7 +280,7 @@ impl App {
             return Dirty::NO;
         }
         self.tick_quota();
-        self.tick_sessions() | self.tick_hosts_files() | self.tick_todos()
+        self.tick_sessions() | self.tick_hosts_files() | self.tick_todos() | self.tick_task_list()
     }
 
     /// An open `/usage` finds it in the slot on the same tick, and owes the frame.

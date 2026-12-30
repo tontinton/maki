@@ -149,8 +149,8 @@ pub(crate) enum Asked {
     /// A rewind, which the tab applies only once the host cut, by its command's
     /// key.
     Rewind(CommandKey),
-    /// A message typed in a subagent's tab, which then never reaches it.
-    SubagentSend,
+    /// `text`, typed in the tab of the subagent `child`, which then never reaches it.
+    SubagentSend { child: SessionId, text: String },
     /// The command `line` as it was typed, which then never runs, or nobody can tell.
     Shell { id: ShellId, line: String },
     /// The tab's answer to a host ask, which then did not count.
@@ -705,8 +705,11 @@ impl TabQueue {
 
     /// A message typed in a subagent's tab, for its inbox.
     pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) {
-        let command = Command::SubagentSend { child, input };
-        self.ask(mint_key(), command, Asked::SubagentSend);
+        let asked = Asked::SubagentSend {
+            child: child.clone(),
+            text: input.text.clone(),
+        };
+        self.ask(mint_key(), Command::SubagentSend { child, input }, asked);
     }
 
     /// Has the host run what the user typed as `line`, with `!` or `!!`.

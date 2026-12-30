@@ -68,7 +68,7 @@ Quitting leaves the session as it is, and a run goes on. Maki then prints the co
 
 The host saves the draft and the prompts that wait. If it stops or crashes while nobody is attached, those prompts are in the input when you open the session again, below the draft. None of them runs until you press `Enter`. They come back as text, so attach their images again.
 
-When a [background task](/docs/background-tasks/) ends, its result starts a run by itself, as in a local TUI. This also happens after you quit, with no client attached. Each such run costs money, and it can start tasks whose results start more runs. There is no limit on how many. To stop one task, click it and press Esc twice in its tab. `maki serve stop /srv/app` on that machine stops the session and all its tasks.
+When a [background task](/docs/background-tasks/) ends, its result starts a run by itself, as in a local TUI. This also happens after you quit, with no client attached. Each such run costs money, and it can start tasks whose results start more runs. There is no limit on how many. To stop one task, press `Ctrl+S` on it in `/tasks`. `maki serve stop /srv/app` on that machine stops the session and all its tasks.
 
 If a woken run needs a permission while nobody is attached, it waits, and the results of all other tasks wait with it. `deny_after` in [`unattended_asks`](/docs/configuration/#top-level) limits that.
 
@@ -85,6 +85,8 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 `/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it.
 
 `/sessions` (`Ctrl+P`) lists the sessions of the folder on the host. `Enter` opens one in place of the session on screen, or goes to it if it is open already. `Ctrl+N` starts a new one. The draft you leave in the input stays with its session.
+
+`/tasks` (`Ctrl+X`) lists the main chat, the tasks that run and those that ended. `Enter` opens the tab of one, and `Ctrl+S` stops it. A call of a moved `batch` cannot stop alone, so Maki asks before it stops the whole batch.
 
 `@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it.
 
@@ -114,7 +116,8 @@ Maki says so when you try something that does not work on a remote session yet:
 | `/cd`, `/reload` | Quit and open the other folder, or run `maki serve stop` on the host |
 | `/rename`, `/memory` | Run Maki on the host |
 | Rename and delete in `/sessions` | Run Maki on the host |
-| The list of `/tasks` | `Ctrl+X` goes to the tab of the next running task, and after the last one back to the main chat. `/tasks` goes to the first one. A click on the row of a task in the background opens its tab |
+| Delete in `/tasks`, and the jobs, times and costs it lists on this machine | Run Maki on the host |
+| `Ctrl+Q` on a message to a subagent | The message shows above the input until the subagent reads it. Only what you sent from this terminal shows |
 | The plan panel | The file is on the host |
 | A click that unfolds the output of a call | Ask the model for the part you need |
 | Tiers in `/model`, `/context model` | Run Maki on the host |

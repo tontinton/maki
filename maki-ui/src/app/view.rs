@@ -62,6 +62,7 @@ impl App {
             KeyboardOwner::Search
             | KeyboardOwner::FilePicker
             | KeyboardOwner::SessionPicker
+            | KeyboardOwner::TaskPicker
             | KeyboardOwner::RewindPicker
             | KeyboardOwner::ThemePicker
             | KeyboardOwner::ModelPicker
@@ -294,7 +295,8 @@ impl App {
         } else if layout.bottom_area.height > 0 {
             let queue_entries = self.active_queue_entries();
             let focus = self.queue.focus().filter(|_| self.is_main_chat());
-            queue_panel::view(frame, layout.queue_area, &queue_entries, focus);
+            let pops = self.pops_active_queue();
+            queue_panel::view(frame, layout.queue_area, &queue_entries, focus, pops);
             for &(idx, rect) in &layout.panel_windows {
                 self.float_mgr.view_panel(frame, idx, rect);
             }
@@ -365,6 +367,12 @@ impl App {
             record(
                 KeyboardOwner::SessionPicker,
                 self.session_picker.view(frame, full),
+            );
+        }
+        if self.task_picker.is_open() {
+            record(
+                KeyboardOwner::TaskPicker,
+                self.task_picker.view(frame, full),
             );
         }
         if self.rewind_picker.is_open() {

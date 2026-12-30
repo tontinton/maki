@@ -14,7 +14,7 @@ use maki_protocol::{
     QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subagent,
     SubagentEnd, SubagentStatus, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
-use maki_providers::{TokenUsage, add_cost};
+use maki_providers::{IMAGE_PLACEHOLDER, Role, TokenUsage, add_cost};
 
 use super::queue::Bubble;
 use super::session::cut_calls;
@@ -924,6 +924,7 @@ impl App {
             if self.chats[idx].is_finished() {
                 continue;
             }
+            self.settle_missed(idx, &child, before);
             self.draw_thread(idx, Some(&child));
             // What the plugins hold of the old rows is unfolded as the user left it. Asked
             // for once the chat is seen, as when a session loads.
@@ -934,6 +935,36 @@ impl App {
             let ended = self.view.subagents.get(&child);
             let ended = ended.and_then(|subagent| subagent.ended.clone());
             self.end_subagent(idx, ended.as_ref());
+        }
+    }
+
+    /// The subagent `child` read messages of this tab in the gap, and its transcript has
+    /// them. One that was compacted since tells of none, and then all count as read.
+    fn settle_missed(&mut self, idx: usize, child: &SessionId, before: &SessionView) {
+        let Some(thread) = self.view.children.get(child) else {
+            return;
+        };
+        let chat = &mut self.chats[idx];
+        let known = before.children.get(child);
+        let missed = match known.and_then(|known| known.transcript.last()) {
+            None => &thread.transcript[..],
+            Some(last) => {
+                let mut ids = thread.transcript.iter().map(|told| &told.id);
+                let Some(at) = ids.position(|id| *id == last.id) else {
+                    chat.unread.clear();
+                    return;
+                };
+                &thread.transcript[at + 1..]
+            }
+        };
+        let read = missed.iter().map(|told| &told.message);
+        for message in read.filter(|message| message.role == Role::User) {
+            match message.user_text() {
+                // It was sent without a word.
+                Some(IMAGE_PLACEHOLDER) => chat.settle_unread(""),
+                Some(text) => chat.settle_unread(text),
+                None => {}
+            }
         }
     }
 

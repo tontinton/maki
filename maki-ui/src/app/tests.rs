@@ -15240,6 +15240,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::Search => open_search(app),
         KeyboardOwner::FilePicker => open_file_picker(app),
         KeyboardOwner::SessionPicker => app.session_picker.open(),
+        KeyboardOwner::TaskPicker => app.open_tasks(),
         KeyboardOwner::Queue => focus_queue(app),
         KeyboardOwner::RewindPicker => open_rewind(app),
         KeyboardOwner::ThemePicker => open_theme(app),
@@ -15264,6 +15265,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
 #[test_case(KeyboardOwner::SessionPicker ; "session_picker")]
+#[test_case(KeyboardOwner::TaskPicker ; "task_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
 #[test_case(KeyboardOwner::RewindPicker ; "rewind_picker")]
 #[test_case(KeyboardOwner::ThemePicker ; "theme_picker")]
@@ -15309,7 +15311,8 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::FocusedSplit, KeyboardOwner::Search ; "focused_split_over_search")]
 #[test_case(KeyboardOwner::Search, KeyboardOwner::FilePicker ; "search_over_file_picker")]
 #[test_case(KeyboardOwner::FilePicker, KeyboardOwner::SessionPicker ; "file_picker_over_session_picker")]
-#[test_case(KeyboardOwner::SessionPicker, KeyboardOwner::Queue ; "session_picker_over_queue")]
+#[test_case(KeyboardOwner::SessionPicker, KeyboardOwner::TaskPicker ; "session_picker_over_task_picker")]
+#[test_case(KeyboardOwner::TaskPicker, KeyboardOwner::Queue ; "task_picker_over_queue")]
 #[test_case(KeyboardOwner::Queue, KeyboardOwner::RewindPicker ; "queue_over_rewind_picker")]
 #[test_case(KeyboardOwner::RewindPicker, KeyboardOwner::ThemePicker ; "rewind_picker_over_theme_picker")]
 #[test_case(KeyboardOwner::ThemePicker, KeyboardOwner::ModelPicker ; "theme_picker_over_model_picker")]
@@ -15367,6 +15370,7 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
 #[test_case(KeyboardOwner::SessionPicker ; "session_picker")]
+#[test_case(KeyboardOwner::TaskPicker ; "task_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
 #[test_case(KeyboardOwner::RewindPicker ; "rewind_picker")]
 #[test_case(KeyboardOwner::ThemePicker ; "theme_picker")]

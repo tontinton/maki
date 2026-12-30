@@ -126,6 +126,7 @@ impl App {
             ScrollOwner::Float(id) => self.float_mgr.scroll_to(*id, position),
             ScrollOwner::FilePicker => self.file_picker.scroll_to(position),
             ScrollOwner::SessionPicker => self.session_picker.scroll_to(position),
+            ScrollOwner::TaskPicker => self.task_picker.scroll_to(position),
             ScrollOwner::RewindPicker => self.rewind_picker.scroll_to(position),
             ScrollOwner::ThemePicker => self.theme_picker.scroll_to(position),
             ScrollOwner::ModelPicker => self.model_picker.scroll_to(position),
