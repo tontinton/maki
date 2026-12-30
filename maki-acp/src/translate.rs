@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::v1::{
@@ -11,7 +12,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::types::append_instruction_file;
 use maki_agent::{Cutter, DisplayItem, display_order};
 use maki_protocol::{
-    AskKinds, CallState, ClientInfo, ClientKind, DoneReason, FileContext, Image,
+    AskKinds, CallState, ClientInfo, ClientKind, DoneReason, Image,
     ImageMediaType as PromptMediaType, McpServerConfig, NameValue, PermissionAsk, PromptInput,
     SessionSummary, Subscriber, ThreadView, TokenUsage, ToolCall as HostToolCall,
     ToolCallId as HostToolCallId, ToolContent, ToolOutput, ToolStatus,
@@ -19,6 +20,7 @@ use maki_protocol::{
 use maki_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::fs;
 
 use crate::elicitation;
 
@@ -26,6 +28,8 @@ const MIN_FENCE_LEN: usize = 3;
 /// What a client that never said its name is listed as.
 const UNNAMED_CLIENT: &str = "acp";
 const WRITE_TOOL: &str = "write";
+/// Nobody reads the diff of a giant file.
+const MAX_DIFF_OLD_TEXT_BYTES: u64 = 256 * 1024;
 const CONTENT_FIELD: &str = "content";
 const APPEND_FIELD: &str = "append";
 const MCP_SERVERS_FIELD: &str = "mcpServers";
@@ -171,7 +175,7 @@ fn tool_start(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUp
 /// on its own, which is why we repeat the context here. Without a raw input
 /// (the host never saw the call start) the dialog stays what it always was: a
 /// title built from the permission scopes.
-pub fn permission_update(
+pub async fn permission_update(
     ask: &PermissionAsk,
     title: String,
     cwd: &Path,
@@ -190,7 +194,7 @@ pub fn permission_update(
             fields = fields.locations(locations);
         }
 
-        if let Some(diff) = proposed_diff(&ask.tool, raw_input, ask.file_context.as_ref()) {
+        if let Some(diff) = write_diff(&ask.tool, raw_input, cwd, home).await {
             fields = fields.content(vec![ToolCallContent::Diff(diff)]);
         }
     }
@@ -198,24 +202,39 @@ pub fn permission_update(
     ToolCallUpdate::new(ToolCallId::from(ask.tool_call.0.clone()), fields)
 }
 
-/// `write` replaces the whole file, so its input is the new text, and the
-/// host read the old one before the tool took its write lock. With `append`
-/// the input is only the tail, so the new text is old plus tail, or the user
-/// would approve what looks like wiping the file. `edit` gets no diff on
-/// purpose, applying its old_string/new_string here would be a second copy of
-/// the plugin's logic, free to drift.
-fn proposed_diff(tool: &str, raw_input: &Value, file: Option<&FileContext>) -> Option<Diff> {
+/// `write` replaces the whole file, so its input is the new text and the disk
+/// still holds the old one: the write lock is only taken once permission is
+/// granted. With `append` the input is only the tail, so the new text is old
+/// plus tail, or the user would approve what looks like wiping the file. `edit`
+/// gets no diff on purpose, applying its old_string/new_string here would be a
+/// second copy of the plugin's logic, free to drift.
+///
+/// A file that cannot be read whole gives no diff, or it would pass for a new
+/// one.
+async fn write_diff(
+    tool: &str,
+    raw_input: &Value,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<Diff> {
     if tool != WRITE_TOOL {
         return None;
     }
     let content = raw_input.get(CONTENT_FIELD)?.as_str()?;
-    let file = file?;
     let append = raw_input.get(APPEND_FIELD).and_then(Value::as_bool) == Some(true);
-    let new_text = match (&file.old_text, append) {
+    let path = resolve_path(input_path(raw_input)?, cwd, home)?;
+    let old_text = match fs::metadata(&path).await {
+        // A FIFO reports a length of zero and would block the read.
+        Ok(meta) if meta.len() > MAX_DIFF_OLD_TEXT_BYTES || !meta.is_file() => return None,
+        Ok(_) => Some(fs::read_to_string(&path).await.ok()?),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let new_text = match (&old_text, append) {
         (Some(old), true) => format!("{old}{content}"),
         _ => content.to_owned(),
     };
-    Some(Diff::new(file.path.clone(), new_text).old_text(file.old_text.clone()))
+    Some(Diff::new(path, new_text).old_text(old_text))
 }
 
 /// Where in a file a call is at, as its input says.
@@ -856,6 +875,7 @@ fn iso_from_epoch_ms(ms: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs as std_fs;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -866,6 +886,7 @@ mod tests {
     };
     use maki_providers::ImageSource;
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -1466,36 +1487,25 @@ mod tests {
         );
     }
 
-    fn permission(tool: &str, raw_input: Value, file: Option<FileContext>) -> Value {
+    async fn permission(tool: &str, raw_input: Value, cwd: &Path) -> Value {
         let ask = PermissionAsk {
             tool_call: HostToolCallId(PERMISSION_ID.into()),
             tool: tool.into(),
             raw_input,
             scopes: Vec::new(),
             reason: None,
-            file_context: file,
             project_answers: ProjectAnswers::Saved,
         };
-        let update = permission_update(
-            &ask,
-            PERMISSION_TITLE.into(),
-            Path::new(CWD),
-            Some(Path::new(HOME)),
-        );
+        let title = PERMISSION_TITLE.into();
+        let update = permission_update(&ask, title, cwd, Some(Path::new(HOME))).await;
         serde_json::to_value(update).unwrap()
-    }
-
-    fn on_disk(old_text: Option<&str>) -> Option<FileContext> {
-        Some(FileContext {
-            path: PathBuf::from(ABS_PATH),
-            old_text: old_text.map(str::to_owned),
-        })
     }
 
     #[test_case(WRITE_TOOL, json!({"path": REL_PATH, "content": NEW_TEXT}), true ; "write_input_gets_a_diff")]
     #[test_case(EDIT_TOOL, json!({"path": REL_PATH, "old_string": "a", "new_string": "b"}), false ; "edit_input_has_no_diff")]
-    fn permission_update_carries_file_context(tool: &str, raw_input: Value, has_diff: bool) {
-        let json = permission(tool, raw_input.clone(), on_disk(Some(OLD_TEXT)));
+    #[tokio::test]
+    async fn permission_update_carries_the_file(tool: &str, raw_input: Value, has_diff: bool) {
+        let json = permission(tool, raw_input.clone(), Path::new(CWD)).await;
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);
         assert_eq!(json["rawInput"], raw_input);
@@ -1509,37 +1519,51 @@ mod tests {
     /// An append's input is only the tail, so the new text is the old one
     /// plus the tail.
     #[test_case(None, false, NEW_TEXT ; "a_new_file_has_no_old_text")]
-    #[test_case(Some(OLD_TEXT), false, NEW_TEXT ; "a_write_replaces_what_the_host_read")]
+    #[test_case(Some(OLD_TEXT), false, NEW_TEXT ; "a_write_replaces_what_is_on_disk")]
     #[test_case(Some(OLD_TEXT), true, APPENDED_TEXT ; "an_append_adds_the_tail")]
-    fn write_permission_diffs_against_the_file_context(
+    #[tokio::test]
+    async fn write_permission_diffs_against_the_file_on_disk(
         old_text: Option<&str>,
         append: bool,
         new_text: &str,
     ) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(REL_PATH);
+        if let Some(old_text) = old_text {
+            std_fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std_fs::write(&path, old_text).unwrap();
+        }
         let input = json!({"path": REL_PATH, "content": NEW_TEXT, "append": append});
-        let json = permission(WRITE_TOOL, input, on_disk(old_text));
+        let json = permission(WRITE_TOOL, input, dir.path()).await;
         let diff = &json["content"][0];
         assert_eq!(diff["type"], "diff");
-        assert_eq!(diff["path"], ABS_PATH);
+        assert_eq!(diff["path"], json!(path));
         assert_eq!(diff["oldText"], json!(old_text));
         assert_eq!(diff["newText"], new_text);
     }
 
-    /// The host gives no file context for a file it could not read whole,
-    /// like an oversized one or a FIFO, and that is never a new file.
-    #[test]
-    fn write_permission_without_file_context_has_no_diff() {
+    /// That is never a new file. A directory stands in for a FIFO, which no
+    /// test can make on Windows.
+    #[test_case(|path| std_fs::create_dir(path).unwrap() ; "no_regular_file")]
+    #[test_case(|path| std_fs::write(path, "x".repeat(MAX_DIFF_OLD_TEXT_BYTES as usize + 1)).unwrap() ; "an_oversized_file")]
+    #[test_case(|path| std_fs::write(path, [0xff_u8]).unwrap() ; "a_file_that_is_no_text")]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_whole_gets_no_diff(make: fn(&Path)) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(REL_PATH);
+        std_fs::create_dir_all(path.parent().unwrap()).unwrap();
+        make(&path);
         let input = json!({"path": REL_PATH, "content": NEW_TEXT});
-        let json = permission(WRITE_TOOL, input, None);
+        let json = permission(WRITE_TOOL, input, dir.path()).await;
         assert!(json["content"].is_null(), "{json}");
         assert_eq!(json["rawInput"]["content"], NEW_TEXT);
     }
 
     /// A call the host never saw start must not regress the dialog: it keeps
     /// the scope title it has always had.
-    #[test]
-    fn permission_update_without_raw_input_is_title_only() {
-        let json = permission(WRITE_TOOL, Value::Null, None);
+    #[tokio::test]
+    async fn permission_update_without_raw_input_is_title_only() {
+        let json = permission(WRITE_TOOL, Value::Null, Path::new(CWD)).await;
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);
         for field in ["kind", "locations", "rawInput", "content"] {

@@ -17,8 +17,8 @@ mod ui;
 mod view;
 
 pub use ask::{
-    Ask, AskAnswer, AskKinds, AskResolver, FileContext, PermissionAnswer, PermissionAsk,
-    ProjectAnswers, Question, QuestionOption,
+    Ask, AskAnswer, AskKinds, AskResolver, PermissionAnswer, PermissionAsk, ProjectAnswers,
+    Question, QuestionOption,
 };
 pub use command::{
     CancelTarget, Command, ConfigChange, Cursor, CursorSide, DraftWriters, Image, ImageMediaType,
@@ -462,13 +462,6 @@ mod tests {
         }
     }
 
-    fn file_context() -> FileContext {
-        FileContext {
-            path: PATH.into(),
-            old_text: Some(TEXT.into()),
-        }
-    }
-
     fn permission_ask() -> PermissionAsk {
         PermissionAsk {
             tool_call: call(),
@@ -476,7 +469,6 @@ mod tests {
             raw_input: json!({ "command": TEXT }),
             scopes: vec![TEXT.into()],
             reason: Some(TEXT.into()),
-            file_context: Some(file_context()),
             project_answers: ProjectAnswers::SessionUntilTrusted,
         }
     }
@@ -1126,9 +1118,8 @@ mod tests {
         structs {
             PermissionAsk => [
                 permission_ask(),
-                PermissionAsk { reason: None, file_context: None, ..permission_ask() },
+                PermissionAsk { reason: None, ..permission_ask() },
             ],
-            FileContext => [file_context(), FileContext { old_text: None, ..file_context() }],
             Question => [question()],
             QuestionOption => [question_option()],
             AskKinds => [ask_kinds(), AskKinds::default()],

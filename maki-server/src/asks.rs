@@ -4,9 +4,7 @@
 //! whoever waits on it: the main agent, a subagent or a `question` call. A
 //! subagent's ask goes to the root's subscribers, named by its `origin`.
 
-use std::io::ErrorKind;
 use std::mem;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,11 +18,10 @@ use maki_agent::{CallScope, SubagentInfo, TextOutput};
 use maki_config::UnattendedAsks;
 use maki_lua::{RestoreItem, RestoreReason};
 use maki_protocol::{
-    ApiError, AskAnswer, AskId, AskKinds, FileContext, Origin, PermissionAnswer, Question,
-    RejectCode, SessionView, ToolCallId, ToolStatus,
+    ApiError, AskAnswer, AskId, AskKinds, Origin, PermissionAnswer, Question, RejectCode,
+    SessionView, ToolCallId, ToolStatus,
 };
 use serde_json::Value;
-use tokio::fs;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
@@ -33,19 +30,9 @@ use tracing::warn;
 use crate::lua::LuaHost;
 use crate::services::question;
 
-/// The tools whose permission names one file the call would change.
-const FILE_CONTEXT_TOOLS: &[&str] = &["write", "edit"];
-/// The text goes into the log and to every client, so a giant one stays out.
-const MAX_FILE_CONTEXT_BYTES: u64 = 256 * 1024;
 /// How long the disk gets to answer about a path somebody named. A mount that is
 /// gone never does.
 pub(crate) const DISK_LIMIT: Duration = Duration::from_secs(2);
-/// What the user is told instead of the change.
-pub(crate) const UNREAD_FILE: &str =
-    "maki could not read the whole file, so what is in it now is not shown";
-const INPUT_PATH_FIELDS: &[&str] = &["path", "file_path"];
-const HOME: &str = "~";
-const HOME_PREFIX: &str = "~/";
 const ALREADY_RESOLVED: &str = "the ask was resolved before this answer arrived";
 
 /// A `question` call waiting on its answer.
@@ -362,20 +349,6 @@ impl AskRouter {
         });
     }
 
-    /// Whether anybody attends a parked ask now that clients hear of it, which is
-    /// when `deny_after` starts to count. `None` once it was settled, which one that
-    /// [`Self::never_waits`] is here if its clients left before they heard of it.
-    pub(crate) fn raise(&mut self, id: &AskId) -> Option<bool> {
-        let at = self.pending.iter().position(|pending| pending.id == *id)?;
-        let attended = self.pending[at].attended;
-        if !attended && self.never_waits(&self.pending[at].waiter) {
-            self.pending.remove(at).waiter.unanswered();
-            return None;
-        }
-        self.pending[at].deadline = deadline(self.unattended, attended);
-        Some(attended)
-    }
-
     /// Delivers `answer` and returns the origin of the ask it resolved.
     pub(crate) fn answer(
         &mut self,
@@ -521,73 +494,14 @@ fn agent_answer(answer: &AskAnswer) -> Option<AgentAnswer> {
     })
 }
 
-/// The file a `write` or `edit` permission would change, as it is now, so a
-/// frontend never reads the disk. The old text is read at permission time,
-/// before the tool takes its write lock. `None` for a call that names no file.
-///
-/// [`UNREAD_FILE`] when that cannot be said: an oversized file, a disk that does
-/// not answer in time, or anything but a regular file, which a FIFO would block
-/// the read on. A frontend shows no change then, and must not pass that off as a
-/// new file.
-pub(crate) async fn file_context(
-    tool: &str,
-    raw_input: &Value,
-    cwd: &Path,
-    home: Option<&Path>,
-) -> Result<Option<FileContext>, &'static str> {
-    let named = input_path(raw_input).filter(|_| FILE_CONTEXT_TOOLS.contains(&tool));
-    let Some(named) = named else {
-        return Ok(None);
-    };
-    let read = async { read_context(resolve_path(named, cwd, home)?).await };
-    match in_time(read).await.flatten() {
-        Some(context) => Ok(Some(context)),
-        None => Err(UNREAD_FILE),
-    }
-}
-
 /// What a disk answers, unless it takes longer than [`DISK_LIMIT`].
 pub(crate) async fn in_time<T>(answer: impl Future<Output = T>) -> Option<T> {
     timeout(DISK_LIMIT, answer).await.ok()
 }
 
-async fn read_context(path: PathBuf) -> Option<FileContext> {
-    let old_text = match fs::metadata(&path).await {
-        Ok(meta) if meta.len() > MAX_FILE_CONTEXT_BYTES || !meta.is_file() => return None,
-        Ok(_) => Some(fs::read_to_string(&path).await.ok()?),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(_) => return None,
-    };
-    Some(FileContext { path, old_text })
-}
-
-/// `path`, or its schema alias `file_path`.
-fn input_path(raw_input: &Value) -> Option<&str> {
-    INPUT_PATH_FIELDS
-        .iter()
-        .find_map(|field| raw_input.get(field))?
-        .as_str()
-        .filter(|path| !path.is_empty())
-}
-
-/// `~`, `~/x` and relative paths become absolute. Other `~` spellings
-/// (`~user`) have no expansion.
-fn resolve_path(raw: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    if raw == HOME {
-        return home.map(Path::to_path_buf);
-    }
-    if raw.starts_with(HOME) {
-        return home
-            .zip(raw.strip_prefix(HOME_PREFIX))
-            .map(|(home, rest)| home.join(rest));
-    }
-    Some(cwd.join(raw))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashMap;
-    use std::fs as std_fs;
     use std::iter;
     use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
@@ -601,7 +515,6 @@ pub(crate) mod tests {
     use maki_protocol::SessionId;
     use maki_storage::id::MakiId;
     use serde_json::json;
-    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::runtime::Builder;
     use tokio::sync::mpsc::unbounded_channel;
@@ -611,9 +524,6 @@ pub(crate) mod tests {
     use super::*;
 
     const REQUEST: &str = "toolu_01";
-    const FILE: &str = "src/notes.txt";
-    const OLD_TEXT: &str = "old notes\n";
-    const NEW_TEXT: &str = "new notes\n";
     const ASK: &str = "a-1";
     const OTHER_ASK: &str = "a-2";
     const SUBAGENT: &str = "helper";
@@ -827,24 +737,6 @@ pub(crate) mod tests {
         assert!(router.needs_input() && root_rx.try_recv().is_err());
     }
 
-    /// It had its client as it was made, and then waited behind an ask whose file was
-    /// read.
-    #[test_case(true ; "its_client_is_there")]
-    #[test_case(false ; "its_client_left_meanwhile")]
-    fn a_login_is_raised_only_if_somebody_is_left_to_see_it(attends: bool) {
-        let (root, mut root_rx) = unbounded_channel();
-        let mut router = router(root);
-        park_login(&mut router, ASK, None, None);
-        router.reattend(|_| attends);
-
-        let raised = router.raise(&AskId(ASK.into()));
-
-        assert_eq!(raised, attends.then_some(true));
-        let told = (!attends).then(|| LOGIN_GIVE_UP.to_owned());
-        assert_eq!(root_rx.try_recv().ok(), told);
-        assert!(!router.needs_input());
-    }
-
     fn park_login(
         router: &mut AskRouter,
         id: &str,
@@ -966,83 +858,6 @@ pub(crate) mod tests {
         assert!(router.needs_input());
     }
 
-    async fn context_of(
-        tool: &str,
-        raw: &str,
-        cwd: &Path,
-    ) -> Result<Option<FileContext>, &'static str> {
-        file_context(
-            tool,
-            &json!({ "path": raw, "content": NEW_TEXT }),
-            cwd,
-            None,
-        )
-        .await
-    }
-
-    #[test_case(None ; "a_new_file_has_no_old_text")]
-    #[test_case(Some(OLD_TEXT) ; "an_existing_file_has_its_text")]
-    #[tokio::test]
-    async fn a_write_names_the_file_as_it_is_now(on_disk: Option<&str>) {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(FILE);
-        if let Some(text) = on_disk {
-            std_fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std_fs::write(&path, text).unwrap();
-        }
-
-        let context = context_of(FILE_CONTEXT_TOOLS[0], FILE, dir.path()).await;
-
-        assert_eq!(
-            context,
-            Ok(Some(FileContext {
-                path,
-                old_text: on_disk.map(str::to_owned),
-            }))
-        );
-    }
-
-    #[tokio::test]
-    async fn an_oversized_file_gives_no_context() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join(FILE);
-        std_fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std_fs::write(&path, "x".repeat(MAX_FILE_CONTEXT_BYTES as usize + 1)).unwrap();
-
-        assert_eq!(
-            context_of(FILE_CONTEXT_TOOLS[0], FILE, dir.path()).await,
-            Err(UNREAD_FILE)
-        );
-    }
-
-    /// A directory stands in for a FIFO, which no test can make on Windows.
-    #[tokio::test]
-    async fn a_path_that_is_no_regular_file_gives_no_context() {
-        let dir = TempDir::new().unwrap();
-        std_fs::create_dir_all(dir.path().join(FILE)).unwrap();
-
-        assert_eq!(
-            context_of(FILE_CONTEXT_TOOLS[0], FILE, dir.path()).await,
-            Err(UNREAD_FILE)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_tool_that_changes_no_file_gives_no_context() {
-        let dir = TempDir::new().unwrap();
-        assert_eq!(context_of("bash", FILE, dir.path()).await, Ok(None));
-    }
-
-    #[test_case("~", Some("/home/me") ; "home")]
-    #[test_case("~/notes.txt", Some("/home/me/notes.txt") ; "under_home")]
-    #[test_case("~other/notes.txt", None ; "another_users_home")]
-    #[test_case("notes.txt", Some("/work/notes.txt") ; "relative")]
-    #[test_case("/etc/hosts", Some("/etc/hosts") ; "absolute")]
-    fn paths_resolve_against_cwd_and_home(raw: &str, expected: Option<&str>) {
-        let resolved = resolve_path(raw, Path::new("/work"), Some(Path::new("/home/me")));
-        assert_eq!(resolved, expected.map(PathBuf::from));
-    }
-
     /// Runs `test` on a runtime with one thread for the disk, by a paused clock.
     pub(crate) fn with_one_disk_thread(test: impl Future<Output = ()>) {
         let runtime = Builder::new_current_thread()
@@ -1064,17 +879,5 @@ pub(crate) mod tests {
         });
         begun.await.unwrap();
         release
-    }
-
-    /// Its call waits for the ask, and the ask for the file.
-    #[test]
-    fn a_disk_that_never_answers_gives_no_file_context() {
-        with_one_disk_thread(async {
-            let dir = TempDir::new().unwrap();
-            let _hung = hang_the_disk().await;
-            let asked = context_of(FILE_CONTEXT_TOOLS[0], FILE, dir.path());
-            let (context, ()) = join(asked, time::advance(DISK_LIMIT)).await;
-            assert_eq!(context, Err(UNREAD_FILE));
-        });
     }
 }

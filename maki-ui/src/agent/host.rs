@@ -1496,7 +1496,6 @@ mod tests {
             raw_input: Value::Null,
             scopes: Vec::new(),
             reason: None,
-            file_context: None,
             project_answers: ProjectAnswers::Saved,
         })
     }

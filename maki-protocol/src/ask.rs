@@ -1,13 +1,10 @@
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::ToolCallId;
 
-/// A question the session needs a person to answer. The host builds the
-/// whole context, so a frontend never keeps a tool input cache or reads
-/// the disk to render one.
+/// A question the session needs a person to answer. It holds the input of
+/// its call, so a frontend never keeps a cache of those.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Ask {
@@ -36,12 +33,9 @@ pub struct PermissionAsk {
     pub tool: String,
     pub raw_input: Value,
     pub scopes: Vec<String>,
-    /// What the user should know before the answer: why a plugin escalated the
-    /// call, and that the host could not read the file it would change.
+    /// Why a plugin escalated the call, which the user should know before the
+    /// answer.
     pub reason: Option<String>,
-    /// `None` for a call that names no file, and for a file the host could not
-    /// read, which `reason` then says.
-    pub file_context: Option<FileContext>,
     /// Where an always-answer lands, which decides the options offered.
     pub project_answers: ProjectAnswers,
 }
@@ -58,14 +52,6 @@ pub enum ProjectAnswers {
     SessionUntilTrusted,
     /// Kept for the session, and trusting is not offered.
     SessionOnly,
-}
-
-/// The file a permission would change, as it is now. `old_text` is `None`
-/// when the file does not exist yet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FileContext {
-    pub path: PathBuf,
-    pub old_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

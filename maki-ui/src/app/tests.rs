@@ -7053,7 +7053,6 @@ fn permission_ask(call: &str, tool: &str) -> PermissionAsk {
         raw_input: Value::Null,
         scopes: vec!["ls".into()],
         reason: None,
-        file_context: None,
         project_answers: HostProjectAnswers::Saved,
     }
 }

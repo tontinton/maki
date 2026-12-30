@@ -1564,7 +1564,6 @@ mod tests {
             raw_input: Default::default(),
             scopes: vec!["ls".into()],
             reason: None,
-            file_context: None,
             project_answers: told,
         };
         there

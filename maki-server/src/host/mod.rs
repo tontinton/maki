@@ -1673,7 +1673,6 @@ fn unsupported(feature: &str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::env;
     #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
     use std::fs;
@@ -1694,10 +1693,9 @@ mod tests {
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, AskKinds, CancelTarget, ClientInfo, ClientKind, DraftWriters,
-        ExcludedTools, FileContext, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
-        Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
-        ToolStatus,
+        AskAnswer, AskId, AskKinds, CancelTarget, ClientInfo, ClientKind, DraftWriters,
+        ExcludedTools, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput, Sequenced,
+        SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId, ToolStatus,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -1715,8 +1713,8 @@ mod tests {
     use super::acks::ACK_CACHE_CAP;
     use super::paths::{DISK_IS_SILENT, NOT_A_PLAN_FILE};
     use super::*;
+    use crate::asks::DISK_LIMIT;
     use crate::asks::tests::{hang_the_disk, with_one_disk_thread};
-    use crate::asks::{DISK_LIMIT, UNREAD_FILE};
     use crate::testing::{
         Case, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, guarded_call, local_host,
     };
@@ -1818,24 +1816,6 @@ maki.api.register_tool({
 })
 "#;
     const REFUSED_AND_KEPT: &str = "a refused fork must not be on disk";
-    /// Both are in the folder tests run in.
-    const MANIFEST: &str = "Cargo.toml";
-    const NO_FILE: &str = "src";
-    const WRITE_TOOL: &str = "write";
-    const WRITE_SRC: &str = r#"
-maki.api.register_tool({
-  name = "write",
-  description = "writes nothing",
-  schema = { type = "object", properties = { path = { type = "string" } } },
-  permission = "fs_write",
-  permission_scopes = "path",
-  mutable_path = "path",
-  audiences = { "main" },
-  handler = function()
-    return "wrote nothing"
-  end,
-})
-"#;
     const TITLE_TOOL: &str = "title";
     const TITLE_SRC: &str = r#"
 maki.api.register_tool({
@@ -2387,55 +2367,6 @@ maki.api.register_tool({
             _ => None,
         });
         assert_eq!(outputs.next().unwrap().text, format!("{KNOWN}\n{KNOWN}"));
-        host.close(session).await.unwrap();
-    }
-
-    /// The tool goes by the folder of the process, wherever its session opened or
-    /// moved, so the user has to see that file. One nobody could read is no new
-    /// file.
-    #[test_case(Keep::Tab, MANIFEST, true ; "a_file")]
-    #[test_case(Keep::Tab, NO_FILE, false ; "a_folder_it_cannot_read")]
-    #[test_case(Keep::Headless, MANIFEST, true ; "a_file_with_no_frontend")]
-    #[tokio::test]
-    async fn an_ask_shows_the_file_its_tool_would_write(
-        keep: Keep,
-        named: &'static str,
-        is_read: bool,
-    ) {
-        let state = TempDir::new().unwrap();
-        let cwd = TempDir::new().unwrap();
-        let elsewhere = TempDir::new().unwrap();
-        for folder in [&cwd, &elsewhere] {
-            fs::write(folder.path().join(MANIFEST), DRAFT).unwrap();
-        }
-        let write = Turn::tool(GUARDED_CALL, WRITE_TOOL, json!({ "path": named }));
-        let provider = ScriptedProvider::new(vec![write, Turn::Text(REPLY)]);
-        let (_plugins, mut host) = plugin_host(WRITE_SRC, provider, &state);
-        host.params.keep = keep;
-        let host = LocalHost::new(host.params);
-        let (session, mut subscription) = subscribed(&host, &cwd).await;
-        if keep == Keep::Tab {
-            send(&host, &subscription, FIRST, move_to(elsewhere.path())).await;
-        }
-        send(&host, &subscription, SECOND, prompt()).await;
-
-        let is_ask = |told: &Sequenced| matches!(told.event, SessionEvent::Ask { .. });
-        let told = events_until(&mut subscription, is_ask).await;
-        let Some(SessionEvent::Ask {
-            ask: Ask::Permission(asked),
-            ..
-        }) = told.last().map(|told| &told.event)
-        else {
-            panic!("{NOT_ASKED}");
-        };
-        let path = env::current_dir().unwrap().join(named);
-        let shown = is_read.then(|| FileContext {
-            old_text: fs::read_to_string(&path).ok(),
-            path,
-        });
-        assert_eq!(asked.file_context, shown);
-        let why = (!is_read).then_some(UNREAD_FILE);
-        assert_eq!(asked.reason.as_deref(), why);
         host.close(session).await.unwrap();
     }
 

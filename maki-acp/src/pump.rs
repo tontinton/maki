@@ -3,6 +3,7 @@
 //! to its `session/prompt`.
 
 use std::collections::HashMap;
+use std::future::ready;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -12,7 +13,8 @@ use agent_client_protocol_schema::v1::{
     SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason, ToolCallId,
     ToolCallUpdate, ToolCallUpdateFields,
 };
-use futures::{StreamExt, poll};
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, poll};
 use maki_protocol::{
     Ask, AskAnswer, AskId, ChunkKind, Command, CommandKey, DropReason, EventStream, Failure,
     FailureKind, ModelInfo, Origin, PermissionAsk, QueueItemId, RunCause, RunId, RunOutcome,
@@ -21,6 +23,7 @@ use maki_protocol::{
 use maki_storage::id::MakiId;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::unconstrained;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
@@ -90,6 +93,9 @@ struct Pump {
     /// Each ask put to the client, until the host says it is resolved.
     /// Dropping one cancels its request.
     asks: HashMap<AskId, AbortOnDropHandle<()>>,
+    /// Held while an ask is made ready, so they reach the client in the order
+    /// they were made.
+    asking: Arc<AsyncMutex<()>>,
 }
 
 /// How the client's answer to an ask reads.
@@ -111,6 +117,7 @@ pub(crate) fn spawn(params: PumpParams, events: EventStream) -> AbortOnDropHandl
     let pump = Pump {
         params,
         asks: HashMap::new(),
+        asking: Arc::default(),
     };
     AbortOnDropHandle::new(tokio::spawn(pump.run(events)))
 }
@@ -126,7 +133,7 @@ impl Pump {
             self.params.view.commands.clone(),
         ));
         for pending in self.params.view.asks.clone() {
-            self.forward(pending.id, &pending.ask, pending.origin.as_ref());
+            self.forward(pending.id, pending.ask, pending.origin.as_ref());
         }
         while let Some(event) = events.next().await {
             if self.on_event(event).is_break() {
@@ -149,7 +156,7 @@ impl Pump {
         self.params.view.apply(&sequenced);
         let Sequenced { origin, event, .. } = sequenced;
         match event {
-            SessionEvent::Ask { id, ask } => self.forward(id, &ask, origin.as_ref()),
+            SessionEvent::Ask { id, ask } => self.forward(id, ask, origin.as_ref()),
             SessionEvent::AskResolved { id, .. } => {
                 self.asks.remove(&id);
             }
@@ -288,43 +295,47 @@ impl Pump {
     }
 
     /// Only the kinds this client advertised are routed here.
-    fn forward(&mut self, id: AskId, ask: &Ask, origin: Option<&Origin>) {
+    fn forward(&mut self, id: AskId, ask: Ask, origin: Option<&Origin>) {
         let (request, reading) = match ask {
             Ask::Permission(permission) => (
-                AgentRequest::RequestPermissionRequest(self.permission_request(permission, origin)),
+                self.permission_request(permission, origin),
                 Reading::Permission,
             ),
             Ask::Question {
                 questions,
                 tool_call,
-            } => (
-                AgentRequest::CreateElicitationRequest(elicitation::form_request(
+            } => {
+                let form = elicitation::form_request(
                     &self.params.session.0,
-                    tool_call.as_ref().map(|call| call.0.clone()),
-                    questions,
-                )),
-                Reading::Question {
-                    count: questions.len(),
-                },
-            ),
+                    tool_call.map(|call| call.0),
+                    &questions,
+                );
+                let count = questions.len();
+                (
+                    ready(AgentRequest::CreateElicitationRequest(form)).boxed(),
+                    Reading::Question { count },
+                )
+            }
             other => {
                 warn!(ask = %id, ?other, "an ask of a kind this client never advertised");
                 return;
             }
         };
-        let Ok(params) = serde_json::to_value(&request) else {
-            return;
-        };
-        let answering = put_ask(
-            &self.params.conn,
-            request.method(),
-            params,
+        let asking = put_ask(
+            Arc::clone(&self.asking),
+            request,
+            self.params.conn.clone(),
             reading,
             Weak::clone(&self.params.host),
             self.params.subscription.clone(),
             id.clone(),
         );
-        self.asks.insert(id, answering);
+        // Polled here once, so it has its turn before the next ask comes.
+        let mut asking = Box::pin(unconstrained(asking));
+        if asking.as_mut().now_or_never().is_none() {
+            let asking = AbortOnDropHandle::new(tokio::spawn(asking));
+            self.asks.insert(id, asking);
+        }
     }
 
     /// A child's own tool call never reached the client, so its permission
@@ -332,9 +343,9 @@ impl Pump {
     /// subagent's name, and carries nothing of the child's call.
     fn permission_request(
         &self,
-        ask: &PermissionAsk,
+        ask: Box<PermissionAsk>,
         origin: Option<&Origin>,
-    ) -> RequestPermissionRequest {
+    ) -> BoxFuture<'static, AgentRequest> {
         let PumpParams {
             session,
             cwd,
@@ -342,25 +353,27 @@ impl Pump {
             view,
             ..
         } = &self.params;
-        let scope = permissions::scope(ask);
-        let update = match origin {
-            Some(origin) => {
-                let name = view
-                    .subagents
-                    .get(&origin.child)
-                    .map_or("", |subagent| subagent.name.as_str());
-                ToolCallUpdate::new(
-                    ToolCallId::from(origin.parent_tool_call.0.clone()),
-                    ToolCallUpdateFields::new().title(format!("{name}: {scope}")),
-                )
-            }
-            None => translate::permission_update(ask, scope, cwd, home.as_deref()),
-        };
-        RequestPermissionRequest::new(
-            session.clone(),
-            update,
-            permissions::permission_options(&ask.project_answers),
-        )
+        let (session, cwd, home) = (session.clone(), cwd.clone(), home.clone());
+        let scope = permissions::scope(&ask);
+        let of_child = origin.map(|origin| {
+            let name = view
+                .subagents
+                .get(&origin.child)
+                .map_or("", |subagent| subagent.name.as_str());
+            ToolCallUpdate::new(
+                ToolCallId::from(origin.parent_tool_call.0.clone()),
+                ToolCallUpdateFields::new().title(format!("{name}: {scope}")),
+            )
+        });
+        Box::pin(async move {
+            let update = match of_child {
+                Some(update) => update,
+                None => translate::permission_update(&ask, scope, &cwd, home.as_deref()).await,
+            };
+            let options = permissions::permission_options(&ask.project_answers);
+            let request = RequestPermissionRequest::new(session, update, options);
+            AgentRequest::RequestPermissionRequest(request)
+        })
     }
 
     /// Holds the offer until the client is told, so the answer to a switch
@@ -381,38 +394,41 @@ impl Pump {
     }
 }
 
-/// Puts an ask to the client, and its answer, however it reads, to the host
-/// as `subscription`'s. Dropping the handle withdraws the request with
+/// Puts an ask to the client in its `turn`, and its answer, however it reads,
+/// to the host as `subscription`'s. Dropping this withdraws the request with
 /// `$/cancel_request`. A client that went away answered nothing: leaving
 /// only detaches (decision 4), so the ask waits for another client or for
 /// `unattended_asks` (decision 7), never denied for it.
-fn put_ask(
-    conn: &Connection,
-    method: &str,
-    params: Value,
+async fn put_ask(
+    turn: Arc<AsyncMutex<()>>,
+    request: BoxFuture<'static, AgentRequest>,
+    conn: Connection,
     reading: Reading,
     host: Weak<dyn SessionApi>,
     subscription: SubscriptionId,
     ask: AskId,
-) -> AbortOnDropHandle<()> {
-    let response = conn.request(method, params);
-    let conn = conn.clone();
-    AbortOnDropHandle::new(tokio::spawn(async move {
-        let response = response.await;
-        if response.is_err() && conn.is_closed() {
-            return;
-        }
-        let Some(host) = host.upgrade() else {
-            return;
-        };
-        let command = Command::Answer {
-            ask,
-            answer: reading.answer(response),
-        };
-        if let Err(e) = host.send(&subscription, command_key(), command).await {
-            debug!(error = %e, "the host took no answer");
-        }
-    }))
+) {
+    let turn = turn.lock_owned().await;
+    let request = request.await;
+    let Ok(params) = serde_json::to_value(&request) else {
+        return;
+    };
+    let response = conn.request(request.method(), params);
+    drop(turn);
+    let response = response.await;
+    if response.is_err() && conn.is_closed() {
+        return;
+    }
+    let Some(host) = host.upgrade() else {
+        return;
+    };
+    let command = Command::Answer {
+        ask,
+        answer: reading.answer(response),
+    };
+    if let Err(e) = host.send(&subscription, command_key(), command).await {
+        debug!(error = %e, "the host took no answer");
+    }
 }
 
 pub(crate) fn session_update(conn: &Connection, session: &SessionId, update: SessionUpdate) {
@@ -503,15 +519,14 @@ mod tests {
     use std::pin::pin;
 
     use maki_protocol::{
-        CommittedMessage, DoneReason, EndReason, MessageId, Seq, SessionTotals,
-        ToolCallId as HostToolCallId, ToolStatus,
+        AskResolver, CommittedMessage, DoneReason, EndReason, MessageId, ProjectAnswers, Seq,
+        SessionTotals, ToolCallId as HostToolCallId, ToolStatus,
     };
     use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message};
     use maki_server::LocalHost;
     use serde_json::json;
     use test_case::test_case;
     use tokio::io::{duplex, split};
-    use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::task::consume_budget;
 
@@ -542,6 +557,9 @@ mod tests {
     const IMAGE_POINTER: &str = "/update/content/0/content/data";
     const IMAGE_DATA: &str = "aGVsbG8=";
     const RESULT_MESSAGE: &str = "m-result";
+    const WRITE_TOOL: &str = "write";
+    const WRITE_CALL: &str = "toolu_write";
+    const ASKED_POINTER: &str = "/toolCall/toolCallId";
 
     struct Capture(UnboundedSender<Request>);
 
@@ -552,11 +570,19 @@ mod tests {
         }
     }
 
-    struct Hearing(UnboundedSender<Notification>);
+    struct Hearing {
+        heard: UnboundedSender<Notification>,
+        asked: UnboundedSender<Request>,
+    }
 
     impl Handler for Hearing {
+        fn request(&self, request: Request) -> Option<Request> {
+            let _ = self.asked.send(request);
+            None
+        }
+
         fn notification(&self, notification: Notification) {
-            let _ = self.0.send(notification);
+            let _ = self.heard.send(notification);
         }
     }
 
@@ -569,7 +595,11 @@ mod tests {
         let (requests_tx, mut requests) = unbounded_channel();
         let agent = Connection::new(PEER, agent_read, agent_write, |_| Capture(requests_tx));
         let (heard_tx, heard) = unbounded_channel();
-        let client = Connection::new(PEER, client_read, client_write, |_| Hearing(heard_tx));
+        let (asked_tx, asked) = unbounded_channel();
+        let client = Connection::new(PEER, client_read, client_write, |_| Hearing {
+            heard: heard_tx,
+            asked: asked_tx,
+        });
         let answer = client.request(PROMPT_METHOD, Value::Null);
         let request = requests.recv().await.unwrap();
         let host: Weak<dyn SessionApi> = Weak::<LocalHost>::new();
@@ -591,12 +621,14 @@ mod tests {
                 sessions: Sessions::default(),
             },
             asks: HashMap::new(),
+            asking: Arc::default(),
         };
         (
             pump,
             ResponseWait {
                 answer,
                 heard,
+                asked,
                 _client: client,
             },
         )
@@ -606,6 +638,8 @@ mod tests {
         answer: ResponseFuture,
         /// What the client was notified of.
         heard: UnboundedReceiver<Notification>,
+        /// What the client was asked for.
+        asked: UnboundedReceiver<Request>,
         _client: Connection,
     }
 
@@ -748,6 +782,42 @@ mod tests {
             let Notification { params, .. } = wait.heard.recv().await.unwrap();
             assert_eq!(params.pointer(CALL_POINTER), Some(&json!(CALL)));
             assert_eq!(params.pointer(IMAGE_POINTER), image);
+        }
+    }
+
+    fn asks(call: &str, tool: &str) -> SessionEvent {
+        SessionEvent::Ask {
+            id: AskId(call.into()),
+            ask: Ask::Permission(Box::new(PermissionAsk {
+                tool_call: HostToolCallId(call.into()),
+                tool: tool.into(),
+                raw_input: json!({ "path": call, "content": COMPACT_SUMMARY }),
+                scopes: Vec::new(),
+                reason: None,
+                project_answers: ProjectAnswers::Saved,
+            })),
+        }
+    }
+
+    /// The first one is about a file, which is read before the client is asked. The
+    /// second needs none and waits for it, unless the first was settled meanwhile.
+    #[test_case(false, &[WRITE_CALL, CALL] ; "as_they_were_made")]
+    #[test_case(true, &[CALL] ; "without_one_that_was_settled")]
+    #[tokio::test]
+    async fn asks_reach_the_client_in_order(is_settled: bool, expected: &[&str]) {
+        let (mut pump, mut wait) = prompted().await;
+        let settled = SessionEvent::AskResolved {
+            id: AskId(WRITE_CALL.into()),
+            resolver: AskResolver::Withdrawn,
+        };
+        let asked = [asks(WRITE_CALL, WRITE_TOOL), asks(CALL, TOOL)];
+        for event in asked.into_iter().chain(is_settled.then_some(settled)) {
+            assert!(pump.on_event(at(event)).is_continue());
+        }
+
+        for call in expected {
+            let Request { params, .. } = wait.asked.recv().await.unwrap();
+            assert_eq!(params.pointer(ASKED_POINTER), Some(&json!(call)));
         }
     }
 
