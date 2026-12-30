@@ -664,9 +664,7 @@ impl TabQueue {
     /// that ended leaves the live one alone.
     pub(crate) fn cancel_through(&self, run_id: u64) {
         let commands = self.shared.entries().cancel_through(run_id);
-        for command in commands {
-            self.stop(command);
-        }
+        self.stop_together(commands);
     }
 
     /// Stops the subagent the call {tool_use_id} opened, or the call itself
@@ -753,6 +751,25 @@ impl TabQueue {
     /// hear if that never reaches the host.
     pub(super) fn stop(&self, command: Command) {
         self.ask(mint_key(), command, Asked::Stop);
+    }
+
+    /// [`Self::stop`] for several, which the host takes in one step where that is possible.
+    /// One by one, the run that the first cuts can end before the next one comes. The host
+    /// then starts what waited behind it as one run, and a cancel of an old prompt in there
+    /// cuts the newer ones too.
+    fn stop_together(&self, commands: Vec<Command>) {
+        let Some(host) = self.shared.host().filter(|_| !commands.is_empty()) else {
+            return;
+        };
+        let posts = commands.into_iter().map(|command| LocalPost {
+            key: mint_key(),
+            command,
+            local: None,
+        });
+        for ack in host.post_all(posts.collect()) {
+            let asked = Asked::Stop;
+            let _ = self.posted.send(Posted { asked, ack });
+        }
     }
 
     /// For a command the tab shows as done already: its refusal comes back
@@ -1275,6 +1292,7 @@ mod tests {
     const RUN_ID: u64 = 4;
     const SESSION: &str = "session-stopping";
     const LATE_ESC_CUT: &str = "an Esc cut a run newer than its line";
+    const ESC_IN_PARTS: &str = "a run can end between two commands of one Esc";
     const NOT_KEPT_ONCE: &str = "a message that never ran is kept queued exactly once";
 
     fn input(message: &str) -> AgentInput {
@@ -1540,6 +1558,65 @@ mod tests {
         assert_eq!(commands, [Command::QueueRemove { item }], "{LATE_ESC_CUT}");
     }
 
+    /// Takes note of what the host gets in one step.
+    #[derive(Default)]
+    struct Steps(Mutex<Vec<Vec<Command>>>);
+
+    impl SessionPort for Steps {
+        fn post(
+            &self,
+            _: CommandKey,
+            command: Command,
+            _: Option<LocalWork>,
+        ) -> BoxFuture<'static, Acked> {
+            self.0.lock().unwrap().push(vec![command]);
+            Box::pin(pending())
+        }
+
+        fn post_all(&self, posts: Vec<LocalPost>) -> Vec<BoxFuture<'static, Acked>> {
+            let commands: Vec<_> = posts.into_iter().map(|post| post.command).collect();
+            let answer = |_: &Command| -> BoxFuture<'static, Acked> { Box::pin(pending()) };
+            let answers = commands.iter().map(answer).collect();
+            self.0.lock().unwrap().push(commands);
+            answers
+        }
+
+        fn leave(&self) -> Option<InputId> {
+            None
+        }
+
+        fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
+            Box::pin(pending())
+        }
+    }
+
+    /// Between two steps the cut run could end, and the covered prompt would go out in one
+    /// run with the newer one. Its cancel would then cut both.
+    #[test_case(true ; "of_a_run_the_tab_knows")]
+    #[test_case(false ; "of_a_run_the_tab_has_yet_to_hear_of")]
+    fn an_esc_reaches_the_host_in_one_step(is_heard: bool) {
+        let steps = Arc::new(Steps::default());
+        let (tab, feed, _posted) = hosted(Arc::clone(&steps) as _);
+        let running = tab.push(message(FIRST, RUN_ID, true)).unwrap();
+        let covered = tab.push(message(SECOND, RUN_ID, false)).unwrap();
+        tab.push(message(THIRD, RUN_ID + 1, false));
+        let run = run();
+        if is_heard {
+            started(&feed, &run, &running);
+        }
+        steps.0.lock().unwrap().clear();
+
+        tab.cancel_through(RUN_ID);
+
+        let cut = match is_heard {
+            true => CancelTarget::Run { run },
+            false => CancelTarget::Item { item: running },
+        };
+        let targets = [cut, CancelTarget::Item { item: covered }];
+        let esc = targets.map(|target| Command::Cancel { target }).to_vec();
+        assert_eq!(*steps.0.lock().unwrap(), [esc], "{ESC_IN_PARTS}");
+    }
+
     /// What another client queued is that client's to run.
     #[test]
     fn esc_spares_what_another_client_has_queued() {
@@ -1688,20 +1765,15 @@ mod tests {
         }
     }
 
-    /// The task of the tab asks what went out to the last host while the user types.
-    #[test_case(|tab, queued| tab.push(queued) ; "alone")]
-    #[test_case(|tab, queued| tab.push_all(vec![queued]).remove(0) ; "with_others")]
-    fn a_prompt_that_waits_never_passes_for_one_that_went_out(
-        push: fn(&TabQueue, QueueItem) -> Option<QueueItemId>,
-    ) {
-        let away = Arc::new(Away::default());
+    /// A tab whose session `host` runs.
+    fn hosted(host: Arc<dyn SessionPort>) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
         let wished = Wished {
             thinking: StoredThinking::Off,
             thinking_explicit: false,
             fast: false,
         };
-        let (tab, feed, _posted) = queue(Some(Start {
-            host: Arc::clone(&away) as _,
+        queue(Some(Start {
+            host,
             config: SessionConfig {
                 model: SESSION.into(),
                 mode: Mode::Build,
@@ -1712,7 +1784,17 @@ mod tests {
                 context_window: None,
             },
             said: Said::starting(&SessionMeta::default(), wished),
-        }));
+        }))
+    }
+
+    /// The task of the tab asks what went out to the last host while the user types.
+    #[test_case(|tab, queued| tab.push(queued) ; "alone")]
+    #[test_case(|tab, queued| tab.push_all(vec![queued]).remove(0) ; "with_others")]
+    fn a_prompt_that_waits_never_passes_for_one_that_went_out(
+        push: fn(&TabQueue, QueueItem) -> Option<QueueItemId>,
+    ) {
+        let away = Arc::new(Away::default());
+        let (tab, feed, _posted) = hosted(Arc::clone(&away) as _);
         assert!(away.tab.set(Arc::downgrade(&tab.shared)).is_ok());
 
         assert!(push(&tab, message(FIRST, RUN_ID, false)).is_some());

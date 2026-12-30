@@ -528,6 +528,7 @@ impl World {
     /// Every event of the session on screen goes on to the tab, which draws it as its
     /// host would tell it, and looks at what that stored after each one, as it does every
     /// frame.
+    #[track_caller]
     pub(super) fn wait_for(&mut self, is_wanted: impl Fn(&AgentEvent) -> bool) {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -554,17 +555,20 @@ impl World {
     }
 
     /// The loop reports it has no run left once the run's own cleanup is done.
+    #[track_caller]
     pub(super) fn wait_idle(&mut self) {
         self.wait_for(|event| matches!(event, AgentEvent::QueueDrained));
     }
 
     /// The handler of the call {id} runs and the call can move.
+    #[track_caller]
     pub(super) fn wait_movable(&mut self, id: &str) {
         self.wait_for(
             |event| matches!(event, AgentEvent::ToolMovable { id: movable, movable: true } if movable == id),
         );
     }
 
+    #[track_caller]
     pub(super) fn next_request(&self) -> SeenRequest {
         self.requests.recv_timeout(WAIT).expect(NO_REQUEST)
     }
