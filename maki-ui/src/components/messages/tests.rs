@@ -14,13 +14,13 @@ use maki_agent::tools::{
 };
 use maki_agent::{
     AgentEvent, GrepFileEntry, GrepMatchGroup, LineLayout, SnapshotLine, SnapshotSpan, SpanStyle,
-    TextOutput, ToolInput, ToolOutput, reveal_style,
+    TextOutput, ToolDoneEvent, ToolOutput, reveal_style,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
 use maki_protocol::{
-    LineLayout as WireLayout, SessionEvent, SessionTotals, SpanStyle as WireStyle, StyledLine,
-    StyledSpan, ToolCall, ToolCallId, ToolStatus as WireStatus,
+    SessionEvent, SessionTotals, ShellEnd, ShellId, ShellRun, ToolCall, ToolCallId,
+    ToolStatus as WireStatus,
 };
 use maki_providers::ImageMediaType;
 use maki_server::clock::now_ms;
@@ -52,14 +52,11 @@ fn tool_images_survive_snapshot_rebuilds(loaded: bool) {
     // rebuilds, without leaving anything behind in the transcript.
     panel.image_picker = None;
     rebuild(&mut panel);
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        output: Arc::new(ToolOutput::Image {
-            source: source.clone(),
-            text: CAPTION.into(),
-        }),
-        ..done(TOOL_ID)
-    });
+    let output = ToolOutput::Image {
+        source: source.clone(),
+        text: CAPTION.into(),
+    };
+    show(&mut panel, &finished_with(TOOL_ID, BASH_TOOL_NAME, output));
     if loaded {
         panel.load_messages(panel.messages.clone());
         rebuild(&mut panel);
@@ -116,26 +113,7 @@ fn image_fallback(segment: &Segment, terminal: &ratatui::Terminal<TestBackend>) 
 }
 
 fn snap_line(text: &str) -> SnapshotLine {
-    SnapshotLine {
-        spans: vec![SnapshotSpan {
-            text: text.into(),
-            style: SpanStyle::Default,
-        }],
-        layout: None,
-    }
-}
-
-fn start(id: &str, tool: &str) -> ToolStartEvent {
-    ToolStartEvent {
-        id: id.into(),
-        tool: tool.into(),
-        summary: id.into(),
-        compact_header: None,
-        annotation: None,
-        input: None,
-        raw_input: None,
-        render_header: None,
-    }
+    SnapshotLine::plain(text.into())
 }
 
 fn call(id: &str, tool: &str, status: WireStatus) -> ToolCall {
@@ -201,16 +179,7 @@ fn finished_with(id: &str, tool: &str, output: ToolOutput) -> ToolCall {
 
 /// What a call streams reaches its row as patches.
 fn stream_body(panel: &mut MessagesPanel, id: &str, head: u32, lines: &[&str]) {
-    let lines = lines
-        .iter()
-        .map(|text| StyledLine {
-            spans: vec![StyledSpan {
-                text: (*text).into(),
-                style: WireStyle::Default,
-            }],
-            layout: None,
-        })
-        .collect();
+    let lines = lines.iter().map(|text| snap_line(text)).collect();
     panel.tool_body(id, &ToolBodyPatch::Replace { head, lines });
 }
 
@@ -227,19 +196,6 @@ fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
     panel
 }
 
-fn done(id: &str) -> ToolDoneEvent {
-    ToolDoneEvent {
-        call: None,
-        id: id.into(),
-        tool: BASH_TOOL_NAME.into(),
-        output: Arc::new(ToolOutput::Plain("output".into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    }
-}
-
 fn finish_streamed(panel: &mut MessagesPanel, id: &str, text: &str, is_error: bool) {
     show(panel, &running_command(id));
     stream_body(panel, id, 0, &[text]);
@@ -250,21 +206,15 @@ fn finish_streamed(panel: &mut MessagesPanel, id: &str, text: &str, is_error: bo
     show(panel, &result);
 }
 
-#[test_case(false, ToolStatus::Success ; "success_updates_start_to_success")]
-#[test_case(true,  ToolStatus::Error   ; "error_updates_start_to_error")]
-fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_start(start("t1", "bash"));
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: "bash".into(),
-        output: Arc::new(ToolOutput::Plain("output".into())),
-        is_error,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+#[test_case(WireStatus::Done, ToolStatus::Success ; "success_updates_start_to_success")]
+#[test_case(WireStatus::Error, ToolStatus::Error   ; "error_updates_start_to_error")]
+fn a_result_updates_the_status_of_its_row(status: WireStatus, expected: ToolStatus) {
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    let ended = ToolCall {
+        status,
+        ..finished("t1")
+    };
+    show(&mut panel, &ended);
 
     assert_eq!(panel.messages.len(), 1);
     assert!(matches!(&panel.messages[0].role, DisplayRole::Tool(t) if t.status == expected));
@@ -283,39 +233,9 @@ fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
     Some("2 matches in 2 files")
     ; "grep_files"
 )]
-fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: Option<&str>) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_start(start("t1", tool));
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: tool.into(),
-        output: Arc::new(output),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
-    assert_eq!(panel.messages[0].annotation.as_deref(), expected);
-}
-
-#[test_case("line\n".repeat(200).as_str(), Some("2m timeout · 200 lines") ; "merges_start_and_output_annotations")]
-#[test_case("ok",                           Some("2m timeout · 1 line") ; "merges_start_and_short_output")]
-fn tool_done_annotation_merge(output: &str, expected: Option<&str>) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    let mut event = start("t1", BASH_TOOL_NAME);
-    event.annotation = Some("2m timeout".into());
-    panel.tool_start(event);
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: BASH_TOOL_NAME.into(),
-        output: Arc::new(ToolOutput::Plain(output.into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+fn a_result_sets_the_annotation(tool: &'static str, output: ToolOutput, expected: Option<&str>) {
+    let mut panel = panel_with_tools(&[("t1", tool)]);
+    show(&mut panel, &finished_with("t1", tool, output));
     assert_eq!(panel.messages[0].annotation.as_deref(), expected);
 }
 
@@ -331,30 +251,23 @@ fn grep_output(n_files: usize) -> ToolOutput {
 }
 
 #[test]
-fn tool_done_grep_shows_matches() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_start(start("t1", GREP_TOOL_NAME));
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: GREP_TOOL_NAME.into(),
-        output: Arc::new(grep_output(2)),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+fn a_grep_result_shows_matches() {
+    let mut panel = panel_with_tools(&[("t1", GREP_TOOL_NAME)]);
+    show(
+        &mut panel,
+        &finished_with("t1", GREP_TOOL_NAME, grep_output(2)),
+    );
     let text = &panel.messages[0].text;
     assert!(!text.contains('\n'), "grep body should not be in msg.text");
     assert!(panel.messages[0].tool_output.is_some());
 }
 
 #[test]
-fn tool_start_flushes_streaming_text() {
+fn a_new_call_flushes_streaming_text() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.streaming_text.set_buffer("partial response");
 
-    panel.tool_start(start("t1", "read"));
+    show(&mut panel, &running("t1", "read"));
 
     assert!(panel.streaming_text.is_empty());
     assert_eq!(panel.messages[0].role, DisplayRole::Assistant);
@@ -450,19 +363,9 @@ fn ctrl_d_to_bottom_re_enables_auto_scroll() {
 }
 
 #[test]
-fn unknown_tool_id_is_noop() {
+fn a_result_without_a_row_gets_none() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_output("ghost", "data");
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "orphan".into(),
-        tool: "bash".into(),
-        output: Arc::new(ToolOutput::Plain("output".into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+    show(&mut panel, &finished("orphan"));
     assert!(panel.messages.is_empty());
 }
 
@@ -551,61 +454,74 @@ fn has_seg(panel: &MessagesPanel, tool_id: &str) -> bool {
 
 #[test]
 fn events_before_cache_built_render_correctly() {
-    let mut panel = panel_with_tools(&[]);
-    panel.tool_start(start("t1", "bash"));
-    panel.tool_start(start("t2", "bash"));
-    panel.tool_output("t1", "early output");
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t2".into(),
-        tool: "bash".into(),
-        output: Arc::new(ToolOutput::Plain("result".into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+    let mut panel = panel_with_tools(&[("t2", BASH_TOOL_NAME)]);
+    show_command(&mut panel, "true", "early output", None);
+    let result = ToolOutput::Plain("result".into());
+    show(&mut panel, &finished_with("t2", BASH_TOOL_NAME, result));
     rebuild(&mut panel);
     assert!(seg_text(&panel, "t1").contains("early output"));
     assert_eq!(msg_status(&panel, "t2"), ToolStatus::Success);
     assert!(seg_text(&panel, "t2").contains("result"));
 }
 
-fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
-    panel.tool_start(ToolStartEvent {
-        id: id.into(),
-        tool: BASH_TOOL_NAME.into(),
-        summary: code.into(),
-        compact_header: None,
-        annotation: None,
-        input: Some(ToolInput::Code {
-            language: "bash".into(),
-            code: code.into(),
+/// The row `t1` of a `!` that printed `output` so far, and how it ended.
+fn show_command(
+    panel: &mut MessagesPanel,
+    command: &str,
+    output: &str,
+    ended: Option<(WireStatus, Option<&str>)>,
+) {
+    panel.tool_call(CallRow::of_shell(&ShellRun {
+        id: ShellId("t1".into()),
+        command: command.into(),
+        hide_from_model: false,
+        after: None,
+        output: output.into(),
+        ended: ended.map(|(status, message)| ShellEnd {
+            status,
+            message: message.map(str::to_owned),
         }),
-        raw_input: None,
-        render_header: None,
-    });
+    }));
+}
+
+const DONE: Option<(WireStatus, Option<&str>)> = Some((WireStatus::Done, None));
+
+/// A row can be folded, so how the command ended goes beside its header, unless
+/// it printed nothing.
+#[test_case("ok", None, ToolStatus::InProgress, "ok", None ; "it_runs")]
+#[test_case("", None, ToolStatus::InProgress, "", None ; "it_printed_nothing_yet")]
+#[test_case("ok", DONE, ToolStatus::Success, "ok", Some("1 line") ; "it_is_done")]
+#[test_case("ok", Some((WireStatus::Error, Some("exit code 1"))), ToolStatus::Error, "ok", Some("exit code 1") ; "it_failed")]
+#[test_case("", Some((WireStatus::Cancelled, Some("stopped"))), ToolStatus::Error, "stopped", Some("1 line") ; "it_was_stopped_and_printed_nothing")]
+fn a_command_of_the_user_says_how_it_ended(
+    output: &str,
+    ended: Option<(WireStatus, Option<&str>)>,
+    status: ToolStatus,
+    body: &str,
+    annotation: Option<&str>,
+) {
+    let mut panel = panel_with_tools(&[]);
+    show_command(&mut panel, "make", "", None);
+    show_command(&mut panel, "make", output, ended);
+
+    assert_eq!(panel.messages.len(), 1);
+    assert_eq!(msg_status(&panel, "t1"), status);
+    let row = &panel.messages[0];
+    let (header, shown) = row.text.split_once('\n').unwrap_or((row.text.as_str(), ""));
+    assert_eq!((header, shown), ("make", body));
+    assert_eq!(row.annotation.as_deref(), annotation);
 }
 
 #[test]
 fn bash_live_output_with_code_input() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    bash_code_start(&mut panel, "t1", "echo hello");
+    show_command(&mut panel, "echo hello", "", None);
     rebuild(&mut panel);
 
-    panel.tool_output("t1", "streaming");
+    show_command(&mut panel, "echo hello", "streaming", None);
     assert!(seg_text(&panel, "t1").contains("streaming"));
 
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: BASH_TOOL_NAME.into(),
-        output: Arc::new(ToolOutput::Plain("done".into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+    show_command(&mut panel, "echo hello", "done", DONE);
     let text = seg_text(&panel, "t1");
     assert!(text.contains("echo hello") && text.contains("done"));
     assert_eq!(msg_status(&panel, "t1"), ToolStatus::Success);
@@ -734,11 +650,11 @@ fn tick_drains_the_highlight_worker() {
 #[test]
 fn new_tool_after_in_place_update() {
     let mut panel = panel_with_tools(&[]);
-    panel.tool_start(start("t1", "bash"));
+    show_command(&mut panel, "true", "", None);
     rebuild(&mut panel);
-    panel.tool_output("t1", "streaming data");
+    show_command(&mut panel, "true", "streaming data", None);
 
-    panel.tool_start(start("t2", "read"));
+    show(&mut panel, &running("t2", "read"));
     rebuild(&mut panel);
 
     assert!(seg_text(&panel, "t1").contains("streaming data"));
@@ -823,17 +739,8 @@ fn search_text_diff_output_includes_hunks() {
 #[test]
 fn search_text_bash_with_code_input() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    bash_code_start(&mut panel, "t1", "echo hello");
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: BASH_TOOL_NAME.into(),
-        output: Arc::new(ToolOutput::Plain("hello".into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+    show_command(&mut panel, "echo hello", "", None);
+    show_command(&mut panel, "echo hello", "hello", DONE);
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
     assert!(text.contains("echo hello") && text.contains("hello"));
@@ -1455,17 +1362,8 @@ fn search_text_includes_truncated_bash_output() {
         .collect::<Vec<_>>()
         .join("\n");
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    bash_code_start(&mut panel, "t1", "echo lines");
-    panel.tool_done(ToolDoneEvent {
-        call: None,
-        id: "t1".into(),
-        tool: BASH_TOOL_NAME.into(),
-        output: Arc::new(ToolOutput::Plain(full_output.clone().into())),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        backgrounded: false,
-    });
+    show_command(&mut panel, "echo lines", "", None);
+    show_command(&mut panel, "echo lines", &full_output, DONE);
     rebuild(&mut panel);
     assert!(seg_search(&panel, "t1").contains(&full_output));
 }
@@ -1888,14 +1786,8 @@ const PATCHES: usize = 1_000;
 const REBUILT_EARLY: &str = "a patch alone must not rebuild the row";
 const BODY_COPIED: &str = "a patch must extend the row's own lines, not copy them";
 
-fn output_line(n: usize) -> StyledLine {
-    StyledLine {
-        spans: vec![StyledSpan {
-            text: format!("output line {n}"),
-            style: WireStyle::Default,
-        }],
-        layout: None,
-    }
+fn output_line(n: usize) -> SnapshotLine {
+    snap_line(&format!("output line {n}"))
 }
 
 fn drawn_body(panel: &MessagesPanel) -> &Arc<Vec<SnapshotLine>> {
@@ -1933,19 +1825,10 @@ fn a_thousand_patches_extend_one_body_and_rebuild_its_row_once() {
     assert_eq!(panel.rebuilds, rebuilds + 1, "{QUIET}");
 }
 
-fn markdown_body(source: &str) -> Vec<StyledLine> {
-    let mut lines: Vec<_> = source
-        .lines()
-        .map(|text| StyledLine {
-            spans: vec![StyledSpan {
-                text: text.into(),
-                style: WireStyle::Default,
-            }],
-            layout: None,
-        })
-        .collect();
-    lines[0].layout = Some(WireLayout::Markdown {
-        lines: u32::try_from(lines.len()).unwrap(),
+fn markdown_body(source: &str) -> Vec<SnapshotLine> {
+    let mut lines: Vec<_> = source.lines().map(snap_line).collect();
+    lines[0].layout = Some(LineLayout::Markdown {
+        lines: lines.len(),
         max_width: None,
     });
     lines
@@ -1996,7 +1879,7 @@ fn a_splice_lays_out_only_the_document_it_changes() {
         let segment = panel.cache.find_by_tool_id("t1").unwrap();
         panel.cache.segments()[segment].documents.drafted()
     };
-    let splice = |start, line: StyledLine| ToolBodyPatch::Splice {
+    let splice = |start, line: SnapshotLine| ToolBodyPatch::Splice {
         head: 0,
         start,
         end: start + 1,
@@ -2823,7 +2706,7 @@ fn a_row_of_a_body_follows_the_width_of_the_panel() {
         }),
     };
     let mut panel = panel_with_tools(&[(ID, BASH_TOOL_NAME)]);
-    panel.tool_done(done(ID));
+    show(&mut panel, &finished(ID));
     panel.tool_snapshot(ID, BufferSnapshot::from_arc(Arc::new(vec![line])), None);
 
     for width in [WIDE, VIEW_WIDTH, 40, WIDE] {
@@ -3732,6 +3615,6 @@ fn reveal_types_while_running_and_stops_once_done() {
     panel.tool_snapshot(REVEAL_TOOL, snapshot, None);
     assert_eq!(panel.cadence(), Cadence::SMOOTH);
 
-    panel.tool_done(done(REVEAL_TOOL));
+    show(&mut panel, &finished(REVEAL_TOOL));
     assert_eq!(panel.cadence(), Cadence::IDLE);
 }

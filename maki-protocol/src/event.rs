@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
 
-use maki_agent::ToolOutput;
+use maki_agent::{SnapshotLine, ToolOutput};
 use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +15,6 @@ use crate::ids::{
     ToolCallId,
 };
 use crate::session::{SessionTotals, Subscriber};
-use crate::ui::StyledLine;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequenced {
@@ -450,7 +449,7 @@ pub struct ToolCall {
     pub output: Option<Arc<ToolOutput>>,
     /// `summary` as the tool styled it, for a tool that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<StyledLine>,
+    pub header: Option<SnapshotLine>,
     /// How long the call ran until its result, or until it moved to the
     /// background. A moved call's final result leaves it as it was. The wait
     /// for a permission answer counts too.
@@ -488,16 +487,16 @@ pub enum ToolStatus {
 /// A change to a call's rendered body, the ops of the agent's live tool
 /// buffer. Lines name theme styles, never resolved colors, and carry no
 /// width: each client wraps them for its own screen, and lays out what
-/// [`StyledLine::layout`] asks for (decision 34).
+/// [`SnapshotLine::layout`] asks for (decision 34).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolBodyPatch {
     /// Lines after the body's last one.
-    Append { lines: Vec<StyledLine> },
+    Append { lines: Vec<SnapshotLine> },
     /// The whole body. Its first `head` lines say what the call is about,
     /// like the command above a bash output, and are all a call moved to
     /// the background keeps in its row.
-    Replace { head: u32, lines: Vec<StyledLine> },
+    Replace { head: u32, lines: Vec<SnapshotLine> },
     /// Lines `start..end` of the body as it was, 0-based, make way for
     /// `lines`. `head` is the one of the body this leaves, counted as in
     /// `Replace`, so an empty range with no lines changes the head alone.
@@ -506,7 +505,7 @@ pub enum ToolBodyPatch {
         head: u32,
         start: u32,
         end: u32,
-        lines: Vec<StyledLine>,
+        lines: Vec<SnapshotLine>,
     },
 }
 

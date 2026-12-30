@@ -2,9 +2,9 @@
 //! that can cross a wire, so no channel, closure or pointer. Both sides speak
 //! the same schema, so what one of them cannot read is an error (decision 2).
 //! An immutable `Arc` around our own data is allowed: it saves copies in the
-//! process and does not show on the wire (decision 18). `Message` and
-//! `ToolOutput` are the exceptions: they are on disk already and cross as they
-//! are stored. The schema test has a sample of each kind of output, and
+//! process and does not show on the wire (decision 18). Three types of others
+//! cross as they are: `Message` and `ToolOutput`, which are on disk already, and
+//! `SnapshotLine`. The schema test has a sample of each kind of the last two, and
 //! `Message` follows its own `LOG_FORMAT_VERSION` rule.
 
 mod ask;
@@ -14,7 +14,6 @@ mod ids;
 mod session;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-mod ui;
 mod view;
 
 pub use ask::{
@@ -45,7 +44,6 @@ pub use session::{
     SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
     Subscriber, Subscription, TokenUsage, feature,
 };
-pub use ui::{LineLayout, SpanColor, SpanStyle, StyledLine, StyledSpan};
 pub use view::{
     CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, PlanFile, RunEnd, RunRecord,
     SessionView, ShellRun, StreamingMessage, Subagent, ThreadView,
@@ -59,9 +57,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use maki_agent::types::{TodoItem, TodoPriority, TodoStatus};
+    use maki_agent::types::{DefaultColor, InlineStyle, TodoItem, TodoPriority, TodoStatus};
     use maki_agent::{
-        GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, TextOutput, ToolOutput,
+        GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, LineLayout, SnapshotLine,
+        SnapshotSpan, SpanColor, SpanStyle, TextOutput, ToolOutput,
     };
     use maki_providers::{ContentBlock, Message};
     use serde::Serialize;
@@ -407,15 +406,12 @@ mod tests {
         }
     }
 
-    fn styled_line() -> StyledLine {
-        StyledLine {
-            spans: vec![styled_span()],
-            layout: None,
-        }
+    fn styled_line() -> SnapshotLine {
+        vec![styled_span()].into()
     }
 
-    fn markdown_line() -> StyledLine {
-        StyledLine {
+    fn markdown_line() -> SnapshotLine {
+        SnapshotLine {
             layout: Some(LineLayout::Markdown {
                 lines: 1,
                 max_width: Some(80),
@@ -715,10 +711,23 @@ mod tests {
         }
     }
 
-    fn styled_span() -> StyledSpan {
-        StyledSpan {
+    fn styled_span() -> SnapshotSpan {
+        SnapshotSpan {
             text: TEXT.into(),
-            style: SpanStyle::Named { name: STYLE.into() },
+            style: SpanStyle::Named(STYLE.into()),
+        }
+    }
+
+    fn inline_style() -> InlineStyle {
+        InlineStyle {
+            fg: Some(SpanColor::Rgb((255, 0, 0))),
+            bg: Some(SpanColor::Ansi(4)),
+            bold: true,
+            italic: false,
+            underline: false,
+            dim: false,
+            strikethrough: false,
+            reversed: false,
         }
     }
 
@@ -832,22 +841,8 @@ mod tests {
             ],
             SpanStyle as "span_style" => [
                 SpanStyle::Default,
-                SpanStyle::Named { name: STYLE.into() },
-                SpanStyle::Inline {
-                    fg: Some(SpanColor::Rgb { r: 255, g: 0, b: 0 }),
-                    bg: None,
-                    bold: true,
-                    italic: false,
-                    underline: false,
-                    dim: false,
-                    strikethrough: false,
-                    reversed: false,
-                },
-            ],
-            SpanColor as "span_color" => [
-                SpanColor::Rgb { r: 255, g: 0, b: 0 },
-                SpanColor::Ansi { index: 4 },
-                SpanColor::Terminal,
+                SpanStyle::Named(STYLE.into()),
+                SpanStyle::Inline(inline_style()),
             ],
             Command as "command" => [
                 Command::Prompt { input: input() },
@@ -1211,8 +1206,14 @@ mod tests {
             ClientInfo => [subscriber().client],
             Policy => [policy()],
             ExcludedTools => [policy().tools],
-            StyledLine => [styled_line(), markdown_line()],
-            StyledSpan => [styled_span()],
+            SnapshotLine => [styled_line(), markdown_line()],
+            SnapshotSpan => [styled_span()],
+            InlineStyle => [inline_style(), InlineStyle::default()],
+            SpanColor => [
+                SpanColor::Rgb((255, 0, 0)),
+                SpanColor::Ansi(4),
+                SpanColor::Default(DefaultColor::Default),
+            ],
             SessionId => [session()],
             MessageId => [message()],
             RunId => [run()],

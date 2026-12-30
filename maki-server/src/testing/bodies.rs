@@ -7,7 +7,6 @@ use maki_agent::{
     AgentEvent, BufferSnapshot, LineLayout, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle,
     ToolStartEvent,
 };
-use maki_lua::styled_line;
 use maki_protocol::{CallBody, SessionEvent, SessionTotals};
 use proptest::collection::vec;
 use proptest::option;
@@ -236,7 +235,7 @@ impl LiveBody {
 fn body_of(snapshot: &BufferSnapshot) -> CallBody {
     CallBody {
         head: u32::try_from(snapshot.head).unwrap_or(u32::MAX),
-        lines: snapshot.lines.iter().map(styled_line).collect(),
+        lines: snapshot.lines.to_vec(),
     }
 }
 

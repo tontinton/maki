@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_agent::types::{ALLOWED_BY, ANNOTATION_SEP, append_annotation};
-use maki_agent::{BufferSnapshot, ToolOutput};
-use maki_lua::snapshot_line;
-use maki_protocol::{Subagent, ToolCall, ToolStatus as WireStatus};
+use maki_agent::{BufferSnapshot, ToolInput, ToolOutput};
+use maki_protocol::{ShellRun, Subagent, ToolCall, ToolStatus as WireStatus};
 use maki_server::clock::now_ms;
 use serde_json::Value;
 
+use crate::app::shell::{SHELL_TOOL, shell_code};
 use crate::components::{BackgroundBadge, BackgroundOutcome, ToolStatus};
 
 /// What a call's row shows that the call itself does not say.
@@ -33,6 +33,8 @@ pub struct CallRow {
     pub(super) summary: String,
     pub(super) header: Option<BufferSnapshot>,
     pub(super) annotation: Option<String>,
+    /// What the row shows as code.
+    pub(super) input: Option<Arc<ToolInput>>,
     pub(super) raw_input: Option<Arc<Value>>,
     pub(super) output: Option<Arc<ToolOutput>>,
     pub(super) badge: Option<BackgroundBadge>,
@@ -51,14 +53,41 @@ impl CallRow {
             header: call
                 .header
                 .clone()
-                .map(|line| BufferSnapshot::from_arc(Arc::new(vec![snapshot_line(line)]))),
+                .map(|line| BufferSnapshot::from_arc(Arc::new(vec![line]))),
             annotation: notes(call, model),
+            input: None,
             raw_input: call.raw_input.clone().map(Arc::new),
             output: call
                 .output
                 .as_ref()
                 .map(|output| row_output(call, output, facts.stored)),
             badge: badge(call),
+        }
+    }
+
+    /// The row of a command line of the user, a running one with what it printed so far.
+    pub fn of_shell(shell: &ShellRun) -> Self {
+        let end = shell.ended.as_ref();
+        let message = end.and_then(|end| end.message.as_deref());
+        // The body of a row can be folded, so the end goes there only if nothing else does.
+        let (text, note) = match shell.output.as_str() {
+            "" => (message.unwrap_or_default(), None),
+            printed => (printed, message),
+        };
+        let output = ToolOutput::Plain(text.into());
+        let count = end.and_then(|_| output.annotation());
+        Self {
+            id: shell.id.0.clone(),
+            tool: Arc::from(SHELL_TOOL),
+            pending: false,
+            status: end.map_or(ToolStatus::InProgress, |end| row_status(&end.status)),
+            summary: shell.command.clone(),
+            header: None,
+            annotation: note.map(str::to_owned).or(count),
+            input: Some(Arc::new(shell_code(shell.command.clone()))),
+            raw_input: None,
+            output: Some(Arc::new(output)),
+            badge: None,
         }
     }
 

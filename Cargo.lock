@@ -4058,7 +4058,6 @@ dependencies = [
  "maki-lua-macro",
  "maki-markdown",
  "maki-pack",
- "maki-protocol",
  "maki-providers",
  "maki-storage",
  "mlua",

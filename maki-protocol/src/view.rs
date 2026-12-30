@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
+use maki_agent::SnapshotLine;
 use maki_providers::ContentBlock;
 
 use crate::ask::Ask;
@@ -16,7 +17,6 @@ use crate::event::{
 };
 use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
-use crate::ui::StyledLine;
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -138,7 +138,7 @@ fn lists(call: &ToolCall, part: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CallBody {
     pub head: u32,
-    pub lines: Vec<StyledLine>,
+    pub lines: Vec<SnapshotLine>,
 }
 
 impl CallBody {
@@ -747,8 +747,8 @@ mod tests {
     use crate::{
         AskKinds, ClientInfo, ClientKind, DoneReason, DropReason, EndReason, EventStream, HostInfo,
         PermissionRule, QueueItemId, QueuedWork, QuotaState, ResumePoint, RuleEffect, RuleLayer,
-        Seq, SessionApi, SessionInfo, SpanStyle, SteerKind, StyledSpan, SubagentStatus,
-        SubscribeRequest, Subscriber, Subscription, TokenUsage, ToolPart,
+        Seq, SessionApi, SessionInfo, SteerKind, SubagentStatus, SubscribeRequest, Subscriber,
+        Subscription, TokenUsage, ToolPart,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -928,17 +928,11 @@ mod tests {
         assert_eq!(status(&view, Some(&child)), ToolStatus::Pending);
     }
 
-    fn line(text: &str) -> StyledLine {
-        StyledLine {
-            spans: vec![StyledSpan {
-                text: text.into(),
-                style: SpanStyle::Default,
-            }],
-            layout: None,
-        }
+    fn line(text: &str) -> SnapshotLine {
+        SnapshotLine::plain(text.into())
     }
 
-    fn lines_of(texts: &[&str]) -> Vec<StyledLine> {
+    fn lines_of(texts: &[&str]) -> Vec<SnapshotLine> {
         texts.iter().map(|text| line(text)).collect()
     }
 

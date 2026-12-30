@@ -49,11 +49,10 @@ use maki_agent::tools::ToolRegistry;
 use maki_agent::types::append_annotation;
 use maki_agent::{
     AgentEvent, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
-    ToolDoneEvent, ToolOutput, ToolStartEvent,
+    ToolOutput,
 };
 use maki_lua::{
     ChatItem, ChatItemStatus, Documents, EventHandle, LuaCommandInfo, RestoreItem, WinView,
-    snapshot_line,
 };
 use maki_protocol::{ToolBodyPatch, splice_lines};
 use maki_storage::id::{MakiId, SessionRef};
@@ -381,16 +380,6 @@ impl MessagesPanel {
         self.push(msg)
     }
 
-    pub fn tool_start(&mut self, event: ToolStartEvent) {
-        let index = self.open_row(event.id, event.tool);
-        let msg = &mut self.messages[index];
-        msg.text = event.summary;
-        msg.tool_input = event.input.map(Arc::new);
-        msg.tool_raw_input = event.raw_input.map(Arc::new);
-        msg.annotation = event.annotation;
-        msg.render_header = event.render_header;
-    }
-
     /// The call's whole state, replacing what its row showed of the last one.
     /// A retry can name its calls by the ids of the attempt it replaces, whose
     /// rows failed, so a pending call opens a row of its own below what the
@@ -405,6 +394,7 @@ impl MessagesPanel {
             summary,
             header,
             annotation,
+            input,
             raw_input,
             output,
             badge,
@@ -442,6 +432,9 @@ impl MessagesPanel {
             msg.render_header = header;
             msg.snapshot_theme_gen = theme_generation;
         }
+        if input.is_some() {
+            msg.tool_input = input;
+        }
         if raw_input.is_some() {
             msg.tool_raw_input = raw_input;
         }
@@ -470,11 +463,11 @@ impl MessagesPanel {
         match patch {
             ToolBodyPatch::Append { lines } => {
                 let body = msg.render_snapshot.get_or_insert_default();
-                Arc::make_mut(&mut body.lines).extend(lines.iter().cloned().map(snapshot_line));
+                Arc::make_mut(&mut body.lines).extend_from_slice(lines);
             }
             ToolBodyPatch::Replace { head, lines } => {
                 msg.render_snapshot = Some(BufferSnapshot {
-                    lines: Arc::new(lines.iter().cloned().map(snapshot_line).collect()),
+                    lines: Arc::new(lines.clone()),
                     head: *head as usize,
                 });
             }
@@ -486,7 +479,7 @@ impl MessagesPanel {
             } => {
                 let body = msg.render_snapshot.get_or_insert_default();
                 body.head = *head as usize;
-                let lines = lines.iter().cloned().map(snapshot_line);
+                let lines = lines.iter().cloned();
                 splice_lines(Arc::make_mut(&mut body.lines), *start, *end, lines);
             }
         }
@@ -525,52 +518,6 @@ impl MessagesPanel {
                 add_images(output, images);
             }
         });
-    }
-
-    pub fn tool_output(&mut self, tool_id: &str, content: &str) {
-        let Some(msg) = self
-            .messages
-            .iter_mut()
-            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
-        else {
-            return;
-        };
-        let tool_name = msg.role.tool_name().unwrap_or("");
-        truncate_to_header(&mut msg.text);
-        let truncated = truncate_output(content, self.tool_output_lines.get(tool_name));
-        msg.truncated_lines = truncated.skipped;
-        msg.text.push('\n');
-        msg.text.push_str(&truncated.kept);
-        msg.live_output = Some(content.to_owned());
-        self.rebuild_tool_segment(tool_id);
-    }
-
-    pub fn tool_done(&mut self, event: ToolDoneEvent) {
-        if let Some(msg) = self.find_tool_msg_mut(&event.id) {
-            if let DisplayRole::Tool(t) = &mut msg.role {
-                t.status = if event.is_error {
-                    ToolStatus::Error
-                } else {
-                    ToolStatus::Success
-                };
-            }
-            msg.movable = false;
-        }
-        let max_output_lines = self.tool_output_lines.get(&event.tool);
-        let Some(msg) = self.find_tool_msg_mut(&event.id) else {
-            return;
-        };
-        let done_annotation = event
-            .annotation
-            .as_deref()
-            .map(str::to_owned)
-            .or_else(|| event.output.annotation());
-        if let Some(suffix) = &done_annotation {
-            append_annotation(&mut msg.annotation, suffix);
-        }
-
-        show_output(msg, event.output, max_output_lines);
-        self.rebuild_tool_segment(&event.id);
     }
 
     /// Ends a row no result will reach.
@@ -749,31 +696,27 @@ impl MessagesPanel {
     }
 
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
-        let ids: Vec<(String, Arc<str>)> = self
-            .messages
-            .iter()
-            .filter_map(|m| {
-                if let DisplayRole::Tool(t) = &m.role
-                    && t.status == ToolStatus::InProgress
-                    && !excluded.contains(&t.id)
-                {
-                    Some((t.id.clone(), Arc::clone(&t.name)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for (id, tool) in ids {
-            self.tool_done(ToolDoneEvent {
-                call: None,
-                id,
-                tool,
-                output: Arc::new(ToolOutput::Plain(message.clone().into())),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                backgrounded: false,
-            });
+        let output = Arc::new(ToolOutput::Plain(message.into()));
+        let note = output.annotation();
+        let mut failed = Vec::new();
+        for msg in &mut self.messages {
+            let DisplayRole::Tool(tool) = &mut msg.role else {
+                continue;
+            };
+            if tool.status != ToolStatus::InProgress || excluded.contains(&tool.id) {
+                continue;
+            }
+            tool.status = ToolStatus::Error;
+            failed.push(tool.id.clone());
+            let max_output_lines = self.tool_output_lines.get(&tool.name);
+            msg.movable = false;
+            if let Some(note) = &note {
+                append_annotation(&mut msg.annotation, note);
+            }
+            show_output(msg, Arc::clone(&output), max_output_lines);
+        }
+        for id in &failed {
+            self.rebuild_tool_segment(id);
         }
     }
 
@@ -1961,7 +1904,6 @@ fn show_output(msg: &mut DisplayMessage, output: Arc<ToolOutput>, max_lines: usi
         _ => {}
     }
     msg.tool_output = Some(output);
-    msg.live_output = None;
 }
 
 /// The images a call returned beside its text. An output that has its own

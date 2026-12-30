@@ -20,11 +20,11 @@ use maki_agent::{
     SteerKind as AgentSteerKind, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput,
     ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId,
 };
-use maki_lua::{changed_lines, styled_line};
+use maki_lua::changed_lines;
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
     MessageId, Origin, QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId,
-    SessionTotals, SteerKind, StyledLine, Subagent, SubagentEnd, SubagentOptions, SubagentStatus,
+    SessionTotals, SteerKind, Subagent, SubagentEnd, SubagentOptions, SubagentStatus,
     ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus,
 };
 use maki_providers::{Message, RequestOptions, Role};
@@ -505,7 +505,7 @@ impl Body {
         sent.head = head;
         sent.write = write;
         sent.lines.splice(gone.clone(), added.iter().cloned());
-        let lines = added.iter().map(styled_line).collect();
+        let lines = added.to_vec();
         Some(if appends {
             ToolBodyPatch::Append { lines }
         } else {
@@ -531,7 +531,7 @@ impl Body {
         });
         ToolBodyPatch::Replace {
             head: saturate(head),
-            lines: lines.iter().map(styled_line).collect(),
+            lines: lines.to_vec(),
         }
     }
 }
@@ -1435,8 +1435,8 @@ fn tool_body(id: &str, body: ToolBodyPatch) -> SessionEvent {
 }
 
 /// A row shows only the first line of a header.
-pub(crate) fn header_line(header: &BufferSnapshot) -> Option<StyledLine> {
-    header.lines.first().map(styled_line)
+pub(crate) fn header_line(header: &BufferSnapshot) -> Option<SnapshotLine> {
+    header.lines.first().cloned()
 }
 
 pub(crate) fn is_open(call: &ToolCall) -> bool {
@@ -1577,7 +1577,7 @@ mod tests {
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
-    use maki_protocol::{Seq, Sequenced, SessionView, SpanStyle, StopReason, StyledSpan};
+    use maki_protocol::{Seq, Sequenced, SessionView, StopReason};
     use maki_providers::{ContentBlock, StopReason as ProviderStopReason, TokenUsage};
     use serde_json::json;
     use test_case::test_case;
@@ -2214,17 +2214,9 @@ mod tests {
             .collect()
     }
 
-    fn plain_lines(lines: &[&str]) -> Vec<StyledLine> {
-        lines
-            .iter()
-            .map(|text| StyledLine {
-                spans: vec![StyledSpan {
-                    text: (*text).into(),
-                    style: SpanStyle::Default,
-                }],
-                layout: None,
-            })
-            .collect()
+    fn plain_lines(lines: &[&str]) -> Vec<SnapshotLine> {
+        let line = |line: &&str| SnapshotLine::plain((*line).into());
+        lines.iter().map(line).collect()
     }
 
     fn replaced(lines: &[&str]) -> ToolBodyPatch {
@@ -2265,13 +2257,9 @@ mod tests {
         lines: &[&str],
         expected: Option<ToolBodyPatch>,
     ) {
-        let snapshot = |lines: &[&str]| -> Vec<SnapshotLine> {
-            let line = |line: &&str| SnapshotLine::plain((*line).into());
-            lines.iter().map(line).collect()
-        };
         let mut body = Body::default();
-        body.update(0, &snapshot(sent), None);
-        assert_eq!(body.update(head, &snapshot(lines), None), expected);
+        body.update(0, &plain_lines(sent), None);
+        assert_eq!(body.update(head, &plain_lines(lines), None), expected);
     }
 
     /// The document changed in one line, so its marker stays as it was.
@@ -2302,10 +2290,7 @@ mod tests {
     }
 
     fn markdown(texts: &[&str]) -> Vec<SnapshotLine> {
-        let mut lines: Vec<_> = texts
-            .iter()
-            .map(|text| SnapshotLine::plain((*text).into()))
-            .collect();
+        let mut lines = plain_lines(texts);
         lines[0].layout = Some(LineLayout::Markdown {
             lines: lines.len(),
             max_width: None,

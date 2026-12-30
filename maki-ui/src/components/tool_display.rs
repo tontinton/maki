@@ -414,66 +414,30 @@ impl Indicator {
     }
 }
 
-struct ResolvedOutput<'a> {
-    text: Option<Cow<'a, str>>,
-    skipped: usize,
-}
-
-fn resolve_output<'a>(
-    output: Option<&'a ToolOutput>,
-    body: Option<&'a str>,
-    live_output: Option<&'a str>,
+/// The text a row shows below its code, and how many lines that leaves out. `body` is
+/// what the row keeps of it, `pre_truncated` lines short.
+fn resolve_output(
+    output: Option<&ToolOutput>,
+    body: Option<&str>,
     pre_truncated: usize,
     limits: RenderLimits,
-) -> ResolvedOutput<'a> {
-    let full_text: Option<Cow<'a, str>> = output.and_then(plain_output_text).map(Cow::Borrowed);
-
-    let expanded = limits.is_output_expanded();
-    let (raw_text, already_truncated): (Option<Cow<'a, str>>, usize) = if expanded {
-        match &full_text {
-            Some(t) => (Some(t.clone()), 0),
-            None if output.is_some() => {
-                return ResolvedOutput {
-                    text: None,
-                    skipped: 0,
-                };
-            }
-            None => match live_output {
-                Some(live) => (Some(Cow::Borrowed(live)), 0),
-                None => match body {
-                    Some(b) => (Some(Cow::Borrowed(b)), pre_truncated),
-                    None => (None, 0),
-                },
-            },
-        }
+) -> Option<(String, usize)> {
+    let whole = output.and_then(plain_output_text).map(|text| (text, 0));
+    let kept = body.map(|body| (body, pre_truncated));
+    let (text, left_out) = if output.is_some() && limits.is_output_expanded() {
+        whole?
     } else {
-        match (body, &full_text) {
-            (Some(b), _) => (Some(Cow::Borrowed(b)), pre_truncated),
-            (None, Some(t)) => (Some(t.clone()), 0),
-            (None, None) if output.is_some() => {
-                return ResolvedOutput {
-                    text: None,
-                    skipped: 0,
-                };
-            }
-            (None, None) => (None, 0),
-        }
+        kept.or(whole)?
     };
-
-    let (text, skipped) = match raw_text {
-        Some(t) if !t.is_empty() => {
-            let tr = truncate_output(&t, limits.output);
-            let s = if tr.skipped > 0 {
-                tr.skipped
-            } else {
-                already_truncated
-            };
-            (Some(Cow::Owned(tr.kept.into_owned())), s)
-        }
-        _ => (None, already_truncated),
+    if text.is_empty() {
+        return None;
+    }
+    let shown = truncate_output(text, limits.output);
+    let skipped = match shown.skipped {
+        0 => left_out,
+        skipped => skipped,
     };
-
-    ResolvedOutput { text, skipped }
+    Some((shown.kept.into_owned(), skipped))
 }
 
 struct ToolLineBuilder {
@@ -569,11 +533,7 @@ impl ToolLineBuilder {
         self.content_range = (start, self.lines.len());
     }
 
-    fn push_resolved_output(&mut self, resolved: &ResolvedOutput<'_>, markdown: bool) {
-        let Some(text) = &resolved.text else {
-            return;
-        };
-
+    fn push_resolved_output(&mut self, text: &str, skipped: usize, markdown: bool) {
         if self.content_range.1 > self.content_range.0 {
             self.lines.push(Line::from(Span::styled(
                 CODE_OUTPUT_DIVIDER,
@@ -586,7 +546,7 @@ impl ToolLineBuilder {
         } else {
             push_text_lines(&mut self.lines, text);
         }
-        self.push_truncation_count(resolved.skipped);
+        self.push_truncation_count(skipped);
     }
 
     fn push_markdown_body(&mut self, text: &str) {
@@ -857,19 +817,12 @@ pub fn build_tool_lines(
     } else {
         true
     };
-    if show_output {
-        let resolved = resolve_output(
-            msg.tool_output.as_deref(),
-            body,
-            msg.live_output.as_deref(),
-            msg.truncated_lines,
-            b.limits,
-        );
-        let markdown = msg
-            .tool_output
-            .as_deref()
-            .is_some_and(ToolOutput::is_markdown);
-        b.push_resolved_output(&resolved, markdown);
+    let output = msg.tool_output.as_deref();
+    if show_output
+        && let Some((text, skipped)) = resolve_output(output, body, msg.truncated_lines, b.limits)
+    {
+        let markdown = output.is_some_and(ToolOutput::is_markdown);
+        b.push_resolved_output(&text, skipped, markdown);
     }
     b.finish(
         rctx.started_at,
@@ -881,8 +834,7 @@ pub fn build_tool_lines(
 /// What `/` searches for one tool message, built on demand instead of kept
 /// beside every rendered segment. It follows the same order
 /// [`build_tool_lines`] draws in, except the output is never truncated: a
-/// collapsed tool would otherwise hide its own body from search, and a tool
-/// still running is searched through its live buffer.
+/// collapsed tool would otherwise hide its own body from search.
 pub fn search_text_for(msg: &DisplayMessage) -> String {
     let (header, body) = match msg.text.split_once('\n') {
         Some((h, b)) => (h, Some(b)),
@@ -914,11 +866,7 @@ pub fn search_text_for(msg: &DisplayMessage) -> String {
     if let Some(snapshot) = &msg.render_snapshot {
         push_section(&mut out, &search_text(&snapshot.lines));
     }
-    if let Some(text) = output
-        .and_then(plain_output_text)
-        .or(body)
-        .or(msg.live_output.as_deref())
-    {
+    if let Some(text) = output.and_then(plain_output_text).or(body) {
         push_section(&mut out, text);
     }
     out
@@ -1103,7 +1051,6 @@ mod tests {
             tool_input: input.map(Arc::new),
             tool_raw_input: None,
             tool_output: output.map(Arc::new),
-            live_output: None,
             annotation: None,
             plan_path: None,
             truncated_lines: 0,
@@ -1318,7 +1265,6 @@ mod tests {
             tool_input: None,
             tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Markdown(output.into()))),
-            live_output: None,
             annotation: None,
             plan_path: None,
             timestamp: None,
@@ -1419,7 +1365,6 @@ mod tests {
             tool_input: None,
             tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Plain(body.to_owned().into()))),
-            live_output: None,
             annotation: None,
             plan_path: None,
             timestamp: None,
@@ -1465,7 +1410,6 @@ mod tests {
             tool_input: None,
             tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Plain("plain fallback".into()))),
-            live_output: None,
             annotation: None,
             plan_path: None,
             timestamp: None,
@@ -1742,26 +1686,26 @@ mod tests {
         expect_text: bool,
     ) {
         let limits = RenderLimits::new(SectionFlags::default(), TOL.get(tool));
-        let resolved = resolve_output(output.as_ref(), body, None, 0, limits);
-        assert_eq!(resolved.text.is_some(), expect_text);
+        let resolved = resolve_output(output.as_ref(), body, 0, limits);
+        assert_eq!(resolved.is_some(), expect_text);
     }
 
     #[test]
     fn resolve_output_pre_truncated_forwarded() {
         let limits = RenderLimits::new(SectionFlags::default(), TOL.get("bash"));
-        let resolved = resolve_output(None, Some("short"), None, 42, limits);
-        assert_eq!(resolved.skipped, 42);
+        let (_, skipped) = resolve_output(None, Some("short"), 42, limits).unwrap();
+        assert_eq!(skipped, 42);
     }
 
     #[test]
     fn resolve_output_truncation_overrides_pre_truncated() {
         let long = n_lines(200);
         let limits = RenderLimits::new(SectionFlags::default(), TOL.get("bash"));
-        let resolved = resolve_output(None, Some(&long), None, 5, limits);
-        assert!(resolved.skipped > 5);
+        let (_, skipped) = resolve_output(None, Some(&long), 5, limits).unwrap();
+        assert!(skipped > 5);
     }
 
-    fn bash_output_msg(line_count: usize, live: bool) -> DisplayMessage {
+    fn bash_output_msg(line_count: usize, status: ToolStatus) -> DisplayMessage {
         let full_body = n_lines(line_count);
         let tr = truncate_output(&full_body, TOL.get("bash"));
         let text = if tr.kept.is_empty() {
@@ -1770,15 +1714,6 @@ mod tests {
             format!("header\n{}", tr.kept)
         };
         let truncated_lines = tr.skipped;
-        let (status, tool_output, live_output) = if live {
-            (ToolStatus::InProgress, None, Some(full_body))
-        } else {
-            (
-                ToolStatus::Success,
-                Some(Arc::new(ToolOutput::Plain(full_body.into()))),
-                None,
-            )
-        };
         DisplayMessage {
             role: DisplayRole::Tool(Box::new(ToolRole {
                 id: "t1".into(),
@@ -1788,8 +1723,7 @@ mod tests {
             text,
             tool_input: None,
             tool_raw_input: None,
-            tool_output,
-            live_output,
+            tool_output: Some(Arc::new(ToolOutput::Plain(full_body.into()))),
             annotation: None,
             plan_path: None,
             truncated_lines,
@@ -1810,7 +1744,7 @@ mod tests {
 
     #[test]
     fn bash_expanded_live_output() {
-        let msg = bash_output_msg(200, true);
+        let msg = bash_output_msg(200, ToolStatus::InProgress);
         let collapsed = build_tool_lines(&msg, ToolStatus::InProgress, &test_rctx(80), exp(false));
         let expanded = build_tool_lines(&msg, ToolStatus::InProgress, &test_rctx(80), exp(true));
         let collapsed_text = lines_text(&collapsed);
@@ -1832,7 +1766,7 @@ mod tests {
         expect_truncation: bool,
         expect_expand_notice: bool,
     ) {
-        let msg = bash_output_msg(line_count, false);
+        let msg = bash_output_msg(line_count, ToolStatus::Success);
         let tl = build_tool_lines(&msg, ToolStatus::Success, &test_rctx(80), exp(expanded));
         let text = lines_text(&tl);
         assert_eq!(tl.truncation.any(), expect_truncation);
@@ -1896,7 +1830,6 @@ mod tests {
                 total_lines: line_count,
                 instructions,
             })),
-            live_output: None,
             annotation: None,
             plan_path: None,
             truncated_lines: 0,
@@ -2012,7 +1945,6 @@ mod tests {
             tool_input: None,
             tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Plain("llm_output_here".into()))),
-            live_output: None,
             annotation: None,
             plan_path: None,
             timestamp: None,
@@ -2051,7 +1983,6 @@ mod tests {
             tool_input: None,
             tool_raw_input: None,
             tool_output: None,
-            live_output: None,
             annotation: None,
             plan_path: None,
             timestamp: None,
@@ -2075,7 +2006,7 @@ mod tests {
     }
 
     #[test]
-    fn search_text_reaches_the_live_buffer_of_a_running_tool() {
+    fn search_text_reaches_the_output_of_a_running_tool() {
         const LIVE_TEXT: &str = "streaming_line";
         let msg = DisplayMessage {
             role: DisplayRole::Tool(Box::new(ToolRole {
@@ -2086,8 +2017,7 @@ mod tests {
             text: "cargo build".into(),
             tool_input: None,
             tool_raw_input: None,
-            tool_output: None,
-            live_output: Some(LIVE_TEXT.into()),
+            tool_output: Some(Arc::new(ToolOutput::Plain(LIVE_TEXT.into()))),
             annotation: None,
             plan_path: None,
             timestamp: None,
@@ -2106,7 +2036,7 @@ mod tests {
         };
         assert!(
             search_text_for(&msg).contains(LIVE_TEXT),
-            "a tool still running is only searchable through its live buffer"
+            "a tool still running is searched by what it printed so far"
         );
     }
 

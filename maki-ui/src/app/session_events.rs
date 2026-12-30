@@ -1181,7 +1181,6 @@ mod tests {
         AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, SharedBuf, SnapshotLine,
         SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, ToolPart, TurnCompleteEvent,
     };
-    use maki_lua::snapshot_line;
     use maki_protocol::{AskId, CommittedMessage, MessageId, Seq};
     use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
@@ -2223,7 +2222,7 @@ mod tests {
                 if is_hosts {
                     let row = app.chats[MAIN_CHAT].tool_message(CALL).unwrap();
                     let told = live.told().map(|body| BufferSnapshot {
-                        lines: Arc::new(body.lines.iter().cloned().map(snapshot_line).collect()),
+                        lines: Arc::new(body.lines.clone()),
                         head: body.head as usize,
                     });
                     prop_assert_eq!(row.render_snapshot, told);

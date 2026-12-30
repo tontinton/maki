@@ -25,14 +25,13 @@ use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::user_shell::read_told;
 use maki_agent::{
-    BufferSnapshot, DisplayItem, SessionControl, ToolDoneEvent, ToolOutput, ToolStartEvent,
-    display_order, observation_detail,
+    BufferSnapshot, DisplayItem, SessionControl, ToolOutput, display_order, observation_detail,
 };
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, LuaCommandInfo, WinView};
 use maki_protocol::{
-    ChunkKind, CompactionStage, RunOutcome, SessionEvent, SessionId, SteerKind, Subagent, TaskEnd,
-    ToolBodyPatch, ToolCall,
+    ChunkKind, CompactionStage, RunOutcome, SessionEvent, SessionId, ShellRun, SteerKind, Subagent,
+    TaskEnd, ToolBodyPatch, ToolCall,
 };
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
@@ -872,16 +871,9 @@ impl Chat {
         self.messages_panel.remove_bubble(text);
     }
 
-    pub fn shell_tool_start(&mut self, event: ToolStartEvent) {
-        self.messages_panel.tool_start(event);
-    }
-
-    pub fn shell_tool_output(&mut self, id: &str, content: &str) {
-        self.messages_panel.tool_output(id, content);
-    }
-
-    pub fn shell_tool_done(&mut self, event: ToolDoneEvent) {
-        self.messages_panel.tool_done(event);
+    /// The row of a command line of the user, as it is now.
+    pub fn shell(&mut self, shell: &ShellRun) {
+        self.messages_panel.tool_call(CallRow::of_shell(shell));
     }
 
     #[cfg(test)]
@@ -1056,7 +1048,6 @@ pub fn history_to_display(
                                 tool_input: None,
                                 tool_raw_input: Some(Arc::new(input.clone())),
                                 tool_output,
-                                live_output: None,
                                 annotation,
                                 plan_path: None,
                                 timestamp: tool_clock(msg, clock_format),
@@ -1279,9 +1270,9 @@ mod tests {
     use maki_agent::types::{ALLOWED_BY, TodoItem, TodoPriority, TodoStatus, tool_results};
     use maki_agent::user_shell::told_as;
     use maki_agent::{
-        AgentEvent, DoneReason, GrepFileEntry, GrepMatchGroup, InstructionBlock, RunTotals,
-        SharedBuf, SnapshotLine, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolOutput,
-        ToolStartEvent, TurnCompleteEvent,
+        AgentEvent, DoneReason, GrepFileEntry, GrepMatchGroup, InstructionBlock, NO_FILES_FOUND,
+        RunTotals, SharedBuf, SnapshotLine, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent,
+        ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use maki_config::UiConfig;
     use maki_lua::ChatItemStatus;
@@ -2657,33 +2648,48 @@ mod tests {
         }])
     }
 
-    /// Nothing the row shows gets lost on the way to a `ToolCall` and back. The
-    /// row of a shell command is built from the agent's own types.
-    #[test_case(text_output ; "text")]
-    #[test_case(markdown_output ; "markdown_with_instructions")]
-    #[test_case(screenshot_output ; "image_beside_text")]
-    #[test_case(picture_output ; "image")]
-    #[test_case(diff_output ; "diff")]
-    #[test_case(read_output ; "read")]
-    #[test_case(write_output ; "write")]
-    #[test_case(grep_output ; "grep")]
-    #[test_case(empty_grep_output ; "empty_grep")]
-    #[test_case(todo_output ; "todo")]
-    fn a_calls_row_shows_what_the_agents_output_holds(output: fn() -> ToolOutput) {
-        let AgentEvent::ToolStart(start) = started() else {
-            unreachable!("`started` starts a call");
+    /// Nothing the row shows gets lost on the way over a `ToolCall`.
+    #[test_case(text_output, Some(OUTPUT) ; "text")]
+    #[test_case(markdown_output, Some(OUTPUT) ; "markdown_with_instructions")]
+    #[test_case(screenshot_output, Some(OUTPUT) ; "image_beside_text")]
+    #[test_case(picture_output, None ; "image")]
+    #[test_case(diff_output, None ; "diff")]
+    #[test_case(read_output, None ; "read")]
+    #[test_case(write_output, None ; "write")]
+    #[test_case(grep_output, None ; "grep")]
+    #[test_case(empty_grep_output, Some(NO_FILES_FOUND) ; "empty_grep")]
+    #[test_case(todo_output, None ; "todo")]
+    fn a_calls_row_shows_what_the_agents_output_holds(
+        output: fn() -> ToolOutput,
+        text: Option<&str>,
+    ) {
+        let annotation = match output().annotation() {
+            Some(count) => format!("{DEADLINE} · {count}"),
+            None => DEADLINE.into(),
         };
-        let mut expected = chat();
-        expected.shell_tool_start(*start);
-        expected.shell_tool_done(finished(CALL, output()));
-        expected.set_tool_turn_usage(CALL, TURN_USAGE.into());
+        let expected = Drawn {
+            role: DisplayRole::Tool(Box::new(ToolRole {
+                id: CALL.into(),
+                status: ToolStatus::Success,
+                name: TOOL.into(),
+            })),
+            text: text.map_or(COMMAND.into(), |text| format!("{COMMAND}\n{text}")),
+            annotation: Some(annotation),
+            header: Some(BufferSnapshot::plain_text(COMMAND.into())),
+            body: None,
+            output: Some(serde_json::to_value(output()).unwrap()),
+            images: 0,
+            usage: Some(TURN_USAGE.into()),
+            truncated_lines: 0,
+            moved: false,
+        };
 
         let rows = drawn_from(call_round(None, output()));
 
         let row = rows
             .into_iter()
             .find(|row| matches!(row.role, DisplayRole::Tool(_)));
-        assert_eq!(row, drawn(&mut expected).pop(), "{ROW_DIFFERS}");
+        assert_eq!(row, Some(expected), "{ROW_DIFFERS}");
     }
 
     #[test]

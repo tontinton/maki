@@ -1276,7 +1276,7 @@ impl BufferSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotLine {
     pub spans: Vec<SnapshotSpan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1301,23 +1301,38 @@ impl From<Vec<SnapshotSpan>> for SnapshotLine {
     }
 }
 
-/// What whoever draws the lines lays out for its own width, as
-/// `maki_protocol::LineLayout` says it to a client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The part of a body that needs a width, which only the client that draws it
+/// has. It counts lines, so it holds wherever a plugin moves them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LineLayout {
+    /// This line and those below it, `lines` in all, are the source of one
+    /// markdown document. The last span of each is source. What stands before
+    /// it on the first line goes ahead of the first row drawn, and every other
+    /// row is indented as far.
     Markdown {
         lines: usize,
+        /// Columns the document takes at most.
         max_width: Option<u16>,
     },
+    /// Of what the `lines` above this one draw, at most `max_lines` show. This
+    /// line stands for the rest: its spans go ahead of a note that counts it.
     Fold {
         lines: usize,
         max_lines: usize,
+        /// What `max_lines` becomes once somebody opens the fold, which then
+        /// shows the first lines. `None` for one that opens no further, so its
+        /// note offers no click.
         open_lines: Option<usize>,
+        /// The last lines show, below the note, instead of the first ones.
         tail: bool,
+        /// Lines the plugin had no room to keep. The note counts them too.
         dropped: usize,
     },
+    /// One row of the screen. The last `tail` spans always show, and what
+    /// stands before them is cut with an ellipsis if it does not fit.
     Row {
         tail: usize,
+        /// The tail sits at the right edge, or else right behind the rest.
         flush: bool,
     },
 }

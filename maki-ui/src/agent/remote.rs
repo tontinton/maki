@@ -656,7 +656,7 @@ mod tests {
     use maki_agent::permissions::PermissionAnswer;
     use maki_agent::tools::ToolRegistry;
     use maki_agent::user_shell::told_as;
-    use maki_agent::{AgentInput, AgentMode, InputSource};
+    use maki_agent::{AgentInput, AgentMode, InputSource, SnapshotLine};
     use maki_config::{
         ModelDefaults, PluginsConfig, SessionDefaults, UiConfig, install_model_settings,
     };
@@ -666,8 +666,8 @@ mod tests {
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
         Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules, PlanFile,
         ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
-        RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, SpanStyle,
-        StartConfig, StyledLine, StyledSpan, ToolCall, ToolCallId, ToolStatus,
+        RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig,
+        ToolCall, ToolCallId, ToolStatus,
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -2185,13 +2185,7 @@ mod tests {
         let call = view.root.calls.get_mut(&id).unwrap();
         call.body = Some(CallBody {
             head: 0,
-            lines: vec![StyledLine {
-                spans: vec![StyledSpan {
-                    text: LINE.into(),
-                    style: SpanStyle::Default,
-                }],
-                layout: None,
-            }],
+            lines: vec![SnapshotLine::plain(LINE.into())],
         });
         let mut there = There::open(view);
         let screen = there.screen();

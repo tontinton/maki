@@ -1206,11 +1206,10 @@ mod tests {
     use std::time::Duration;
 
     use futures::stream;
-    use maki_agent::InputId;
+    use maki_agent::{InputId, SnapshotLine};
     use maki_protocol::{
         Command, CommandAck, CommittedMessage, DoneReason, DropReason, EndReason, MessageId,
-        ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, SpanStyle,
-        StyledLine, StyledSpan, ToolCallId,
+        ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, ToolCallId,
     };
     use maki_providers::Message;
     use maki_server::LocalWork;
@@ -1261,14 +1260,8 @@ mod tests {
     /// How often a frame is over behind an edit.
     const FRAMES: f64 = 0.15;
 
-    fn line(text: &str) -> StyledLine {
-        StyledLine {
-            spans: vec![StyledSpan {
-                text: text.into(),
-                style: SpanStyle::Default,
-            }],
-            layout: None,
-        }
+    fn line(text: &str) -> SnapshotLine {
+        SnapshotLine::plain(text.into())
     }
 
     fn append(text: &str) -> ToolBodyPatch {

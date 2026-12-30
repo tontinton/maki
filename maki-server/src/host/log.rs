@@ -791,13 +791,12 @@ mod tests {
     use std::pin::pin;
 
     use futures::StreamExt;
-    use maki_agent::ToolOutput;
+    use maki_agent::{SnapshotLine, ToolOutput};
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer, McpStatus,
         MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause, RunId,
-        SessionId, ShellEnd, ShellId, SpanStyle, SteerKind, StyledLine, StyledSpan, ToolCall,
-        ToolCallId, ToolPart, ToolStatus,
+        SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1127,14 +1126,8 @@ mod tests {
         outcome.unwrap();
     }
 
-    fn plain(text: &str) -> StyledLine {
-        StyledLine {
-            spans: vec![StyledSpan {
-                text: text.into(),
-                style: SpanStyle::Default,
-            }],
-            layout: None,
-        }
+    fn plain(text: &str) -> SnapshotLine {
+        SnapshotLine::plain(text.into())
     }
 
     fn at(origin: Option<&Origin>, event: SessionEvent) -> Sequenced {

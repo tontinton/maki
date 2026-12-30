@@ -613,17 +613,18 @@ immutable `Arc`, as in `ToolCall::output`. It saves copies in the process and do
 the wire. `TaskEnd`, `ImageMediaType` and `TokenUsage` have protocol copies with `From` the
 `maki-providers` types. Prompt and queue images are plain `Image { media_type, data }`.
 
-Two foreign types cross as they are: `Message` (its own `LOG_FORMAT_VERSION` rule) and, since
-Dec 30, `ToolOutput` of `maki-agent`, with all it holds.
+Three foreign types cross as they are: `Message` (its own `LOG_FORMAT_VERSION` rule) and, since
+Dec 30, `ToolOutput` and `SnapshotLine` of `maki-agent`, with all they hold.
 
 **Why.** A foreign enum is no part of our schema, so a new variant upstream would change the
-wire and not its hash (decision 2). For `ToolOutput` the schema test closes that hole: it lists
-the types of the agent beside our own, and fails on a kind of output without an example.
+wire and not its hash (decision 2). For the types of the agent the schema test closes that hole:
+it lists them beside our own, and fails on a kind of output, layout or style without an example.
+`SpanColor` alone is untagged, so a new kind of color needs somebody to think of its example.
 
 The copy of `ToolOutput` cost a conversion in the host and one back in the TUI, whose rows draw
 the agent's type, and each output twice in memory. The other direction, rows that draw a type of
 the protocol, would have kept two types: session files have the agent's, and their bytes do not
-change.
+change. Lines were turned the same way twice, for no reason but the names.
 
 **Consequences.**
 - What is written of `ToolOutput` is a session file first. So it changes by the rules of those,
@@ -1095,7 +1096,7 @@ redials, so the transport only has to carry bytes.
 
 **Decision.** What the TUI drew from agent events and no `SessionEvent` said is on the wire,
 so a client can draw a call's row, its task tabs and its subagents from the fold alone:
-- `ToolCall::header: Option<StyledLine>` is `summary` as the tool styled it.
+- `ToolCall::header: Option<SnapshotLine>` is `summary` as the tool styled it.
 - `ToolCall::duration_ms: Option<u64>` is how long the call ran until its result, or until
   it moved to the background.
 - `ToolCall::moved_at: Option<u64>` and `ToolCall::ended_at: Option<u64>` are when the call
@@ -1352,7 +1353,7 @@ under the stamp of the subagent above it, so its prompts would read as the user'
 
 ## 34. The client lays out what needs a width
 
-**Decision.** `StyledLine::layout: Option<LineLayout>` marks the part of a tool body that
+**Decision.** `SnapshotLine::layout: Option<LineLayout>` marks the part of a tool body that
 cannot be drawn without a width. The client lays it out for its own screen, again after each
 resize:
 - `Markdown { lines, max_width }`: this line and the ones below it, `lines` in all, are the

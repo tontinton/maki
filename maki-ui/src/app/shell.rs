@@ -2,11 +2,10 @@
 //! tells every client what they print.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
+use maki_agent::ToolInput;
 use maki_agent::user_shell::told_as;
-use maki_agent::{ToolDoneEvent, ToolInput, ToolOutput, ToolStartEvent};
-use maki_protocol::{CommittedMessage, MessageId, ShellId, ShellRun, ShellUpdate, ToolStatus};
+use maki_protocol::{CommittedMessage, MessageId, ShellId, ShellRun, ShellUpdate};
 use maki_providers::Message;
 
 use super::{App, MAIN_CHAT};
@@ -96,7 +95,7 @@ pub(super) fn with_shells(transcript: Vec<CommittedMessage>, shells: &[ShellRun]
     messages
 }
 
-/// What opens the rows of `shell`. [`show`] puts in how it went.
+/// What opens the rows of `shell`. [`show_again`] puts in how it went.
 fn row_of(shell: &ShellRun) -> Message {
     let told = told_as(&shell.command, "", false);
     let line = typed_as(&shell.command, !shell.hide_from_model);
@@ -106,39 +105,12 @@ fn row_of(shell: &ShellRun) -> Message {
     }
 }
 
-/// Puts what `shell` printed, and how it ended, on its row.
-fn show(chat: &mut Chat, shell: &ShellRun) {
-    let id = shell.id.0.as_str();
-    let Some(end) = &shell.ended else {
-        if !shell.output.is_empty() {
-            chat.shell_tool_output(id, &shell.output);
-        }
-        return;
-    };
-    let message = end.message.as_deref();
-    // The body of a row can be folded, so the end goes there only if nothing else does.
-    let (output, annotation) = match shell.output.as_str() {
-        "" => (message.unwrap_or_default(), None),
-        output => (output, message),
-    };
-    chat.shell_tool_done(ToolDoneEvent {
-        call: None,
-        id: id.to_owned(),
-        tool: SHELL_TOOL.into(),
-        output: Arc::new(ToolOutput::Plain(output.into())),
-        is_error: end.status != ToolStatus::Done,
-        annotation: annotation.map(str::to_owned),
-        written_path: None,
-        backgrounded: false,
-    });
-}
-
-/// [`show`] for a row that was drawn anew.
+/// The row of `shell` as it is now, where that was drawn anew from what the model read.
 pub(super) fn show_again(chat: &mut Chat, shell: &ShellRun) {
     if shell.ended.is_none() {
         chat.settle_tool(&shell.id.0, RowStatus::InProgress);
     }
-    show(chat, shell);
+    chat.shell(shell);
 }
 
 impl App {
@@ -156,32 +128,20 @@ impl App {
 
     /// An update the fold has by now. Another client may have sent the line.
     pub(super) fn follow_shell(&mut self, id: &ShellId, update: &ShellUpdate) {
-        let ShellUpdate::Started {
+        if let ShellUpdate::Started {
             command,
             hide_from_model,
             ..
         } = update
-        else {
-            let mut newest_first = self.view.shells.iter().rev();
-            if let Some(shell) = newest_first.find(|shell| shell.id == *id) {
-                show(&mut self.chats[MAIN_CHAT], shell);
-            }
-            return;
-        };
-        if !self.take_sent_line(id) {
+            && !self.take_sent_line(id)
+        {
             let line = typed_as(command, !hide_from_model);
             self.main_chat().show_user_message(line, Vec::new());
         }
-        self.main_chat().shell_tool_start(ToolStartEvent {
-            id: id.0.clone(),
-            tool: SHELL_TOOL.into(),
-            summary: command.clone(),
-            compact_header: None,
-            annotation: None,
-            input: Some(shell_code(command.clone())),
-            raw_input: None,
-            render_header: None,
-        });
+        let mut newest_first = self.view.shells.iter().rev();
+        if let Some(shell) = newest_first.find(|shell| shell.id == *id) {
+            self.chats[MAIN_CHAT].shell(shell);
+        }
     }
 
     /// The lines the fold does not have yet, at the end of a chat drawn from it.
