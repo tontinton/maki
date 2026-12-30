@@ -1811,8 +1811,8 @@ and none has asked for it.
   there only if that is not the slug, and a client shows the slug without it.
 - `Command::ReadPermissionRules` and `Command::RemovePermissionRule { rule }`, told as
   `SessionEvent::PermissionRules { rules, project_read_only, error }`.
-- `content` on `SessionEvent::PlanFile`, `error` on `SessionEvent::Mcp`, `transport` on
-  `McpServer`, `prompts` on `McpStatus::Connected`, and `McpStatus::NeedsAuth`.
+- `error` on `SessionEvent::Mcp`, `transport` on `McpServer`, `prompts` on
+  `McpStatus::Connected`, and `McpStatus::NeedsAuth`.
 
 This extends decisions 11, 16, 22, 25 and 35. All of it is additive (decision 2).
 
@@ -1822,9 +1822,9 @@ session is the wrong machine.
 **Consequences.**
 - **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
   cancel and `ReadQuota`, that of a TUI too. The `/usage` of a remote tab uses it, that of a local
-  tab does not yet. The `!` of every tab goes this way. Every host but that of a TUI sends the
-  text of a plan. The keys are the wire `type`s and `cancel_shell`. `shell` was never served
-  before its field came, so `hide_from_model` needs no key of its own.
+  tab does not yet. The `!` of every tab goes this way. The keys are the wire `type`s and
+  `cancel_shell`. `shell` was never served before its field came, so `hide_from_model` needs no key
+  of its own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
   session that reads maki's events, also one that attaches later. Both say more than the session
   does: what the account spent everywhere, and which commands and paths the user allowed. But
@@ -1924,23 +1924,12 @@ session is the wrong machine.
 - **What a session keeps when its host ends:** its history and title, its mode with the plan file, and
   its model once it answered or a client picked it. The next host reads the config anew, and if that
   has the model no more, the session goes on with the model of the config, and `Config` says so. Its
-  runs, the output of its `!` and the text of its plan are gone (decision 35), and its draft and
-  what waited are there (decision 36). A TUI that
-  stayed says `yolo`, `fast` and the thinking level again as it opens the session. A host that
+  runs and the output of its `!` are gone (decision 35), and its draft and what waited are there
+  (decision 36). A TUI that stayed says `yolo`, `fast` and the thinking level again as it opens the session. A host that
   crashed told nobody the path of a plan file it made itself, so the session plans in a new one.
-- **Plan text** belongs to the path beside it. A `PlanFile` says all three fields each time, and
-  another path in `Config` drops the text. Without `content` a client says where the file is.
-- **When the host reads the plan.** As a root run ends and the session is in plan mode, unless the
-  next run starts right behind it. Then the end of that one reads it, as a text read meanwhile may be
-  half written. The read has two seconds and holds nothing up. One session never has two reads at a
-  disk at once, so a disk that hangs costs it one thread. The host says the text only if it
-  changed, and `shown` is `false` then, as nobody saw the new one. A file that is gone, that is no
-  UTF-8 or no plain file, or that the disk does not give in time has no text any more. `SetPlanFile`
-  of the same path keeps it, and a rewind changes nothing, as the file stays as it is. So a client
-  offers the plan at a `PlanFile` with `content` that is not `shown`, up to two seconds after the end
-  of the run. No event says that the text is as it was.
-- **The host of a TUI reads no plan.** Its tab reads the file itself and says when the plan was shown.
-  A host that took that back at each new text would have the next start offer the plan again.
+- **Nobody tells the text of a plan.** A client says where the file is, on the host. A host that read
+  it after each run and sent it had no client that showed it. It comes back with the first client that
+  offers the plan of a remote session.
 - **MCP counts** are in `Connected`, as no other state has any. `NeedsAuth` carries no URL, since
   the login runs on the host. A config file that cannot be read has no server to show the error at,
   and a `Notice` at open would reach nobody, as no client is attached yet. So `Mcp` has `error`,

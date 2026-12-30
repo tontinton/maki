@@ -650,18 +650,12 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
     if let Some(cwd) = &view.cwd {
         prefix.push(None, SessionEvent::Cwd { cwd: cwd.clone() });
     }
-    if let Some(PlanFile {
-        path,
-        shown,
-        content,
-    }) = &view.plan_file
-    {
+    if let Some(PlanFile { path, shown }) = &view.plan_file {
         prefix.push(
             None,
             SessionEvent::PlanFile {
                 path: Some(path.clone()),
                 shown: *shown,
-                content: content.clone(),
             },
         );
     }
@@ -1409,7 +1403,7 @@ mod tests {
     /// No recorded trajectory has any of these.
     #[test_case(SessionEvent::Cwd { cwd: TITLE.into() } ; "folder")]
     #[test_case(SessionEvent::Draft { text: TITLE.into(), writers: Some(DraftWriters::Agent) } ; "draft")]
-    #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true, content: Some(TITLE.into()) } ; "plan_file")]
+    #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true } ; "plan_file")]
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
     #[test_case(SessionEvent::Mcp { servers: Vec::new(), error: Some(TITLE.into()) } ; "mcp_error_alone")]
     #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), provider_name: None, state: QuotaState::Loading }] } ; "quota")]

@@ -1379,7 +1379,6 @@ mod tests {
         let shown = PlanFile {
             path: path.clone(),
             shown: true,
-            content: None,
         };
         let input = PromptInput {
             text: REPLY.into(),

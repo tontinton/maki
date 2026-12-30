@@ -54,7 +54,6 @@ impl Said {
             plan: meta.plan_path.as_ref().map(|path| PlanFile {
                 path: path.into(),
                 shown: meta.plan_written,
-                content: None,
             }),
             asked,
             drafted_at: None,
@@ -134,12 +133,7 @@ impl Said {
     }
 
     /// The tab took `plan` over from the host's plan mode, so it need not go back.
-    /// The text comes from the host alone, and must not make it look like news.
     pub(super) fn adopted_plan(&mut self, plan: Option<PlanFile>) {
-        let plan = plan.map(|plan| PlanFile {
-            content: None,
-            ..plan
-        });
         self.is_plan_unheard &= self.plan == plan;
         self.plan = plan;
     }
@@ -426,17 +420,13 @@ mod tests {
             Some(PlanFile {
                 path: PLAN.into(),
                 shown,
-                content: None,
             })
         };
         let planned = |shown| Kept {
             plan: plan(shown),
             ..kept("")
         };
-        said.adopted_plan(plan(false).map(|plan| PlanFile {
-            content: Some(PLAN.into()),
-            ..plan
-        }));
+        said.adopted_plan(plan(false));
         let asked = Asked {
             fast: true,
             ..ASKED
@@ -484,7 +474,6 @@ mod tests {
         let plan = || PlanFile {
             path: PLAN.into(),
             shown: true,
-            content: None,
         };
         let kept = Kept {
             plan: Some(plan()),

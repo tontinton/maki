@@ -45,7 +45,6 @@ use tokio::task::{self, AbortHandle};
 use tokio::time;
 use unicode_segmentation::UnicodeSegmentation;
 
-use self::plan::PlanText;
 use self::wake::due;
 use super::acks::{Acks, digest};
 use super::inboxes::Inboxes;
@@ -73,7 +72,6 @@ use crate::services::quota::{Asked, Quotas};
 use crate::testing::sessions::Gate;
 
 mod live;
-mod plan;
 #[cfg(test)]
 mod reads;
 mod wake;
@@ -296,7 +294,6 @@ pub(super) struct Driver {
     rules: Rules,
     shells: Shells,
     quotas: Quotas,
-    plan: PlanText,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
     storage: StateDir,
@@ -520,7 +517,6 @@ impl Driver {
             settled,
             pricing,
             defaults,
-            plan: PlanText::new(configured.is_some()),
             configured,
             notices,
             is_thinking_picked,
@@ -624,7 +620,6 @@ impl Driver {
                 (providers, by) = self.quotas.heard() => {
                     self.log.publish(None, by, SessionEvent::Quota { providers });
                 }
-                (path, text) = self.plan.read() => self.on_plan_text(path, text),
                 () = self.moves.answered() => {}
                 Ok(()) = self.kept_model.changed() => self.on_model_kept(),
                 Some(gone) = self.gone.recv() => self.log.gone(&gone),
@@ -1036,7 +1031,6 @@ impl Driver {
                         self.settle_unlanded();
                         self.dispatch();
                         self.offer_steering();
-                        self.read_plan();
                         self.end_if_drained();
                     }
                 }
@@ -2109,13 +2103,7 @@ impl Driver {
         self.takes_changes()?;
         self.recorder.plan_set();
         let shown = shown && path.is_some();
-        let content = path.as_deref().and_then(|path| self.told_plan(path));
-        let told = SessionEvent::PlanFile {
-            path,
-            shown,
-            content,
-        };
-        self.set(told, by)
+        self.set(SessionEvent::PlanFile { path, shown }, by)
     }
 
     /// A task of an earlier process is only in the recorder. One nobody knows, or

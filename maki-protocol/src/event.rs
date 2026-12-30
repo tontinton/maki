@@ -210,11 +210,6 @@ pub enum SessionEvent {
         /// The user was shown the finished plan. Means nothing without `path`.
         #[serde(default, skip_serializing_if = "Not::not")]
         shown: bool,
-        /// The text of the file as the last run in plan mode left it, since no
-        /// client reads the host's disk. `None` when the host has none to show:
-        /// it did not read the file, could not, or finds it too large.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        content: Option<String>,
     },
     Config {
         config: SessionConfig,

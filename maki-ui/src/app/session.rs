@@ -211,7 +211,6 @@ impl App {
             plan: state.plan.path().map(|path| PlanFile {
                 path: path.to_path_buf(),
                 shown: state.plan.is_ready(),
-                content: None,
             }),
             asked: Asked {
                 thinking: state.thinking_intent().into(),

@@ -188,12 +188,6 @@ pub(super) async fn on_disk<T: Send + 'static>(
     answer.ok_or_else(|| rejected(RejectCode::InvalidValue, DISK_IS_SILENT))
 }
 
-/// How many threads are asking a disk, those that hang too.
-#[cfg(test)]
-pub(super) fn lookups_under_way() -> usize {
-    MAX_LOOKUPS - LOOKUPS.available_permits()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;

@@ -378,7 +378,7 @@ impl App {
     /// come first, so the tab has nothing to say about them. The draft is the user's own
     /// from before.
     pub(crate) fn show_told(&mut self, view: SessionView) {
-        if let Some(PlanFile { path, shown, .. }) = view.plan_file.clone() {
+        if let Some(PlanFile { path, shown }) = view.plan_file.clone() {
             self.state.plan = match shown {
                 true => PlanState::Ready {
                     path,

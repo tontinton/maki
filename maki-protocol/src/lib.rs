@@ -245,7 +245,6 @@ mod tests {
         SessionEvent::PlanFile {
             path: Some(PATH.into()),
             shown: true,
-            content: Some(TEXT.into()),
         }
     }
 
@@ -954,7 +953,7 @@ mod tests {
                 },
                 SessionEvent::Notice { text: TEXT.into() },
                 plan_file(),
-                SessionEvent::PlanFile { path: None, shown: false, content: None },
+                SessionEvent::PlanFile { path: None, shown: false },
                 SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
                     commands: vec![command_info(), CommandInfo { hint: None, ..command_info() }],
@@ -1260,7 +1259,7 @@ mod tests {
     #[test_case(|| reads_without(&draft(Some(DraftWriters::Agent)), &["writers"]) ; "draft")]
     #[test_case(|| reads_without(&set_draft(Some(DraftWriters::Agent)), &["writers"]) ; "set_draft")]
     #[test_case(|| reads_without(&set_plan_file(), &["path", "shown"]) ; "set_plan_file")]
-    #[test_case(|| reads_without(&plan_file(), &["content"]) ; "plan_file")]
+    #[test_case(|| reads_without(&plan_file(), &["path", "shown"]) ; "plan_file")]
     #[test_case(|| reads_without(&background(), &["wakes"]) ; "background")]
     #[test_case(|| reads_without(&mcp_server(), &["transport"]) ; "mcp_server")]
     #[test_case(|| reads_without(&mcp_servers(), &["error"]) ; "mcp")]

@@ -197,7 +197,6 @@ pub struct PlanFile {
     pub path: PathBuf,
     /// The user was shown the finished plan.
     pub shown: bool,
-    pub content: Option<String>,
 }
 
 /// A `SessionEvent::Shell` folded.
@@ -432,15 +431,10 @@ impl SessionView {
                 self.background.clone_from(tasks);
                 self.wakes = *wakes;
             }
-            SessionEvent::PlanFile {
-                path,
-                shown,
-                content,
-            } => {
+            SessionEvent::PlanFile { path, shown } => {
                 self.plan_file = path.clone().map(|path| PlanFile {
                     path,
                     shown: *shown,
-                    content: content.clone(),
                 });
                 self.follow_plan_mode();
             }
@@ -485,7 +479,6 @@ impl SessionView {
             self.plan_file = Some(PlanFile {
                 path: path.clone(),
                 shown: false,
-                content: None,
             });
         }
     }
@@ -1241,7 +1234,6 @@ mod tests {
         SessionEvent::PlanFile {
             path: path.map(PathBuf::from),
             shown,
-            content: path.map(str::to_owned),
         }
     }
 
@@ -1341,7 +1333,7 @@ mod tests {
         view.is_forgotten(&ToolCallId(CALL.into()), asked)
     }
 
-    /// `true` for a file that was shown, whose text was told with it.
+    /// `true` for a file that was shown.
     #[test_case(vec![planning(PLAN)], Some((PLAN, false)) ; "named_by_the_mode")]
     #[test_case(vec![planning(PLAN), configured(Mode::Build)], Some((PLAN, false)) ; "outlives_plan_mode")]
     #[test_case(vec![plan_file(Some(PLAN), true), planning(PLAN)], Some((PLAN, true)) ; "planning_on_in_the_same_file")]
@@ -1357,7 +1349,6 @@ mod tests {
         let expected = expected.map(|(path, shown)| PlanFile {
             path: path.into(),
             shown,
-            content: shown.then(|| path.to_owned()),
         });
         assert_eq!(fold(&events).plan_file, expected);
     }

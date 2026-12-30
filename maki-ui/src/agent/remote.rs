@@ -1235,7 +1235,6 @@ mod tests {
             plan_file: Some(PlanFile {
                 path: path.clone(),
                 shown: true,
-                content: None,
             }),
             ..view_with(SessionConfig {
                 mode: Mode::Plan { path: Some(path) },

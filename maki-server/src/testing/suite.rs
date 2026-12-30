@@ -1523,11 +1523,7 @@ async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
         told_as(
             &mut other,
             &sender.id,
-            SessionEvent::PlanFile {
-                path,
-                shown,
-                content: None,
-            },
+            SessionEvent::PlanFile { path, shown },
         )
         .await;
     };

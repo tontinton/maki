@@ -868,7 +868,7 @@ impl TabHost {
                 self.config = Some(config.clone());
                 Some(HostUpdate::Config { note })
             }
-            SessionEvent::PlanFile { path, shown, .. } => {
+            SessionEvent::PlanFile { path, shown } => {
                 self.queue.heard_plan(path.as_deref(), *shown);
                 None
             }

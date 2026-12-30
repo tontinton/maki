@@ -1673,7 +1673,6 @@ fn plan_of(meta: &SessionMeta) -> Option<SessionEvent> {
     Some(SessionEvent::PlanFile {
         path: Some(meta.plan_path.clone()?.into()),
         shown: meta.plan_written,
-        content: None,
     })
 }
 
@@ -3561,7 +3560,6 @@ mod tests {
         rig.publish(SessionEvent::PlanFile {
             path: Some(PLAN.into()),
             shown: true,
-            content: None,
         });
         rig.prompt(PROMPT);
 
@@ -3577,7 +3575,6 @@ mod tests {
         rig.publish(SessionEvent::PlanFile {
             path: None,
             shown: false,
-            content: None,
         });
         rig.recorder.checkpoint(&rig.view, false);
         let meta = rig.stored().await.meta;
@@ -3595,7 +3592,6 @@ mod tests {
         rig.publish(SessionEvent::PlanFile {
             path: None,
             shown: false,
-            content: None,
         });
         rig.recorder.checkpoint(&rig.view, false);
         let meta = rig.stored().await.meta;
@@ -3612,7 +3608,6 @@ mod tests {
         rig.publish(SessionEvent::PlanFile {
             path: set.map(Into::into),
             shown: false,
-            content: None,
         });
         rig.recorder.plan_set();
         rig.recorder.checkpoint(&rig.view, false);
@@ -4397,7 +4392,6 @@ mod tests {
         PlanFile {
             path: PLAN.into(),
             shown: true,
-            content: None,
         }
     }
 
