@@ -780,17 +780,6 @@ pub fn resolve_protocol(slug: &str, def: Option<&ProviderDef>) -> Option<Protoco
     builtin_provider(slug).map(|b| b.protocol)
 }
 
-pub fn resolve_display_name(slug: &str, def: Option<&ProviderDef>) -> String {
-    if let Some(d) = def
-        && let Some(name) = &d.display_name
-    {
-        return name.clone();
-    }
-    builtin_provider(slug)
-        .map(|b| b.display_name.to_string())
-        .unwrap_or_else(|| slug.to_string())
-}
-
 pub fn resolve_default_model(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
     def.and_then(|d| d.default_model.clone()).or_else(|| {
         def.and_then(|d| builtin_plan(slug, d.plan.as_deref()?)?.default_model)

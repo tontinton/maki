@@ -406,12 +406,12 @@ fn header_row(model_w: usize, theme: &crate::theme::Theme) -> Vec<Span<'static>>
 }
 
 /// The section header names the provider the way the rest of the UI does: the
-/// entry's `display_name`, then the compiled or plugin spec's, then the slug.
-/// The base spec a custom entry borrows names its wire protocol, not its
-/// endpoint, so routing the name through it would show every
-/// OpenAI-compatible gateway as "OpenAI".
+/// entry's `display_name`, the compiled or plugin spec's, models.dev's for a
+/// catalog-backed row, the slug. The base spec a custom entry borrows names
+/// its wire protocol, not its endpoint, so routing the name through it would
+/// show every OpenAI-compatible gateway as "OpenAI".
 fn provider_display(slug: &str) -> String {
-    maki_providers::spec::ProviderRegistry::display_name(slug)
+    maki_providers::spec::ProviderRegistry::display_name_or_slug(slug)
 }
 
 /// A row key is a `provider/id` spec; the section heading already names the

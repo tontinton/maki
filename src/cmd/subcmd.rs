@@ -10,10 +10,10 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
 use maki_config::providers::{
     ProviderDef, ProvidersConfig, all_builtins, builtin_provider, resolve_api_key_env,
-    resolve_base_url, resolve_default_model, resolve_display_name, resolve_login_url, slugify,
+    resolve_base_url, resolve_default_model, resolve_login_url, slugify,
 };
 use maki_providers::provider::{ProviderStatus, fetch_all_models};
-use maki_providers::spec::Owner;
+use maki_providers::spec::{Owner, ProviderRegistry};
 use maki_providers::{ProviderData, catalog_providers};
 use maki_providers::{copilot_auth, openai_auth, plugin, xai_auth};
 use maki_storage::StateDir;
@@ -94,7 +94,7 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
 
     let plan = select_plan(slug, builtin, def.as_ref()).await?;
 
-    let display_name = resolve_display_name(slug, def.as_ref());
+    let display_name = ProviderRegistry::display_name_or_slug(slug);
     let needs_url = builtin.is_some_and(|b| b.needs_url);
     let host_url = if needs_url {
         Some(prompt_host_url(slug, &display_name, def.as_ref()).await?)
@@ -137,7 +137,7 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
     }
 
     println!();
-    let display = resolve_display_name(slug, config.get(slug));
+    let display = ProviderRegistry::display_name_or_slug(slug);
     println!("  \x1b[32m✓\x1b[0m Configured: {}", display);
     if let Some(url) = resolve_base_url(slug, config.get(slug)) {
         println!("  Endpoint: {}", url);
@@ -399,7 +399,7 @@ async fn select_plan(
     };
 
     println!();
-    println!("  {} plan:", resolve_display_name(slug, def));
+    println!("  {} plan:", ProviderRegistry::display_name_or_slug(slug));
     for (i, (_key, plan)) in plans.iter().enumerate() {
         println!("    {}. {} ({})", i + 1, plan.display_name, plan.base_url);
     }
@@ -487,7 +487,7 @@ pub async fn auth_status(storage: &StateDir) -> Result<()> {
     println!();
     for b in &builtins {
         let def = config.get(b.slug);
-        let display = resolve_display_name(b.slug, def);
+        let display = ProviderRegistry::display_name_or_slug(b.slug);
 
         if load_tokens(storage, b.slug).is_some() {
             println!("  \x1b[32m✓\x1b[0m {:<14} {} (oauth)", b.slug, display);
