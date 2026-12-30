@@ -14,7 +14,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::{StorageConfig, TelemetryConfig, TrustConfig, UiConfig};
 use maki_lua::{InitFiles, Interaction, PluginHost};
 use maki_storage::id::MakiId;
-use maki_storage::{StateDir, paths};
+use maki_storage::{StateDir, eprintln, paths, println};
 
 use super::session::{Live, LiveSessions};
 use crate::bootstrap::report_warnings;

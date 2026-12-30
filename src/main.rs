@@ -1,4 +1,6 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
+// They panic once nobody reads. Use those of `maki_storage`.
+#![warn(clippy::print_stdout, clippy::print_stderr)]
 
 mod bootstrap;
 mod claude_stream;
@@ -20,6 +22,8 @@ use std::io::{self, Write as _};
 use std::time::Duration;
 
 use clap::Parser;
+use color_eyre::eyre::Context;
+use maki_storage::output::{self, UNWRITTEN};
 use maki_storage::usage;
 use tokio::time::timeout;
 use tracing::warn;
@@ -70,7 +74,9 @@ fn main() {
 async fn run() {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
-    let result = cmd::dispatch(Cli::parse()).await;
+    let result = cmd::dispatch(Cli::parse())
+        .await
+        .and_then(|()| output::written().context(UNWRITTEN));
     let code = match result {
         Ok(()) => 0,
         Err(e) => {

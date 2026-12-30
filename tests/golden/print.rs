@@ -1,13 +1,11 @@
 //! `maki -p`: one prompt, one answer, in every output format.
 
 use std::fs;
-use std::io;
-use std::process::Stdio;
 
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas, UNWRITTEN, WRITE_TOOL};
+use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas, UNWRITTEN, WRITE_TOOL, unread};
 use crate::scripted_provider::{INPUT_TOKENS, ScriptedProvider, Turn, gate};
 
 const PROMPT: &str = "Create hello.txt, then run echo hi";
@@ -115,15 +113,9 @@ fn an_answer_nobody_reads_fails_the_run_and_is_saved(format: &str, with_stderr: 
     let mut command = sandbox.command(&provider);
     command
         .args([PRINT_FLAG, MODEL_FLAG, MODEL, PROMPT])
-        .args([FORMAT_FLAG, format])
-        .stdin(Stdio::null());
-    let (reader, writer) = io::pipe().unwrap();
-    drop(reader);
-    if with_stderr {
-        command.stderr(writer.try_clone().unwrap());
-    }
+        .args([FORMAT_FLAG, format]);
 
-    let run = command.stdout(writer).output().unwrap();
+    let run = unread(command, with_stderr);
 
     assert_eq!(run.status.code(), Some(FAILED_RUN), "{run:?}");
     sandbox.assert_saved(&[PROMPT, ANSWER]);

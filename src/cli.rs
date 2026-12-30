@@ -10,6 +10,7 @@ use thiserror::Error;
 use maki_agent::HostPrompt;
 use maki_agent::tools::{all_builtin_tool_names, is_builtin_tool};
 use maki_config::AgentConfig;
+use maki_storage::eprintln;
 
 use crate::print::OutputFormat;
 use crate::remote::Target;

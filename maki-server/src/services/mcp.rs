@@ -7,6 +7,7 @@ use maki_agent::mcp::{self, McpHandle, McpSnapshot};
 use maki_agent::{McpServerInfo, McpServerStatus};
 use maki_config::{MAX_SERVER_NAME_LEN, ProjectConfig};
 use maki_protocol::{ApiError, McpServer, McpServerConfig, McpStatus, NameValue, RejectCode};
+use maki_storage::eprintln;
 use tracing::warn;
 
 const MCP_CONFIG_ERROR: &str = "MCP config error";

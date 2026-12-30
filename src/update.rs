@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use maki_storage::paths::canonicalize_clean;
 use maki_storage::stdin;
 use maki_storage::version::{self, VersionError};
-use maki_storage::{StateDir, StorageError};
+use maki_storage::{StateDir, StorageError, println};
 
 #[cfg(not(windows))]
 const INSTALLER: Installer = Installer {
@@ -214,11 +214,15 @@ fn restore_backup(backup_path: &Path, exe_path: &Path) -> Result<(), UpdateError
 }
 
 async fn prompt_yes(install_dir: &Path) -> bool {
-    eprint!(
+    let asked = write!(
+        std::io::stderr(),
         "Install to {} and run this script? [y/N] ",
         install_dir.display()
     );
-    let _ = std::io::stderr().flush();
+    // An answer to a question that nobody saw is none.
+    if asked.is_err() {
+        return false;
+    }
     matches!(stdin::read_line().await, Ok(Some(answer)) if answer.trim().eq_ignore_ascii_case("y"))
 }
 

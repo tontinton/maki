@@ -10,8 +10,8 @@ use maki_config::TrustConfig;
 use maki_config::project::{self, TrustMode, TrustQuestion, confirm_trust};
 #[cfg(unix)]
 use maki_config::project::{TrustAnswer, policy_grant};
-use maki_storage::StateDir;
 use maki_storage::trusted_folders::{CanonicalFolder, Change, TrustStatus, TrustedFolders};
+use maki_storage::{StateDir, println};
 #[cfg(unix)]
 use rustix::termios::{QueueSelector, tcflush};
 

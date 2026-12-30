@@ -102,6 +102,10 @@ Maki accepts these flags so existing scripts keep running, but they do nothing: 
 
 ## Subcommands
 
+A command whose reader goes away, as in `maki session list | head -1`, still does its work
+and exits with 0. If its output is lost for another reason, like a full disk, it exits
+with 1. `maki -p` [stops its run](/docs/headless/#exit-codes) instead.
+
 ### `maki auth`
 
 ```bash

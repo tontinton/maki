@@ -18,7 +18,7 @@ use maki_protocol::LiveState;
 use maki_storage::id::MakiId;
 use maki_storage::paths;
 use maki_storage::sessions::{SessionClaim, SessionSummary};
-use maki_storage::{StateDir, now_epoch};
+use maki_storage::{StateDir, eprintln, now_epoch, print, println};
 use maki_ui::AppSession;
 
 use crate::resume::parse_id;
@@ -160,7 +160,8 @@ pub fn export(session_id: &str, storage: &StateDir) -> Result<()> {
     if live {
         eprintln!("{LIVE_SESSION_NOTICE}");
     }
-    writeln!(io::stdout().lock(), "{json}").context("write transcript")
+    println!("{json}");
+    Ok(())
 }
 
 pub fn import(file: Option<&Path>, storage: &StateDir) -> Result<()> {

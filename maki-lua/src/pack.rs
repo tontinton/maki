@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use maki_pack::approvals::Entry;
-use maki_storage::blocking;
+use maki_storage::{blocking, eprint};
 
 use crate::error::PluginError;
 use crate::loader::is_bundled;

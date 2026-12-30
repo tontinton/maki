@@ -11,6 +11,7 @@ pub mod intern;
 pub mod lock;
 pub mod log;
 pub mod model;
+pub mod output;
 pub mod paths;
 pub mod plans;
 pub mod sessions;

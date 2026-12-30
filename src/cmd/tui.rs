@@ -14,6 +14,7 @@ use maki_agent::mcp;
 use maki_agent::permissions::PermissionManager;
 use maki_server::persist::Pen;
 use maki_server::{AttachedStack, AttachingHost, HostParams};
+use maki_storage::eprintln;
 use maki_ui::{OpenSession, RunOutcome};
 
 use crate::FAILURE_EXIT_CODE;

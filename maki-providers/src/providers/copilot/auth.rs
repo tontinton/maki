@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use base64::Engine;
 use indexmap::{IndexMap, IndexSet};
 use keyring::Entry;
-use maki_storage::StateDir;
 use maki_storage::auth::{
     ProviderCredentials, delete_provider_credentials, load_provider_credentials,
     save_provider_credentials,
 };
+use maki_storage::{StateDir, eprintln, println};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use tracing::{debug, warn};

@@ -1,4 +1,6 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
+// They panic once nobody reads. Use those of `maki_storage`.
+#![warn(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod browser;
 mod child_env;

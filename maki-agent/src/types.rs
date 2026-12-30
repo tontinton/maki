@@ -12,6 +12,7 @@ use maki_providers::{
     AgentError, ContentBlock, ImageSource, Message, RequestOptions, Role, StopReason, TaskEnd,
     TokenUsage, add_cost,
 };
+use maki_storage::eprintln;
 use maki_storage::usage::UsageLog;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};

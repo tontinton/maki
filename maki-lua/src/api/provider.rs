@@ -13,11 +13,11 @@ use maki_providers::AgentError;
 use maki_providers::http::{HTTP_SCHEME, HTTPS_SCHEME};
 use maki_providers::plugin::{self, Hook, ProviderDecl, ProviderHooks, Registration};
 use maki_providers::provider::{BoxFuture, Provider};
-use maki_storage::StateDir;
 use maki_storage::auth::{
     delete_plugin_auth, load_plugin_auth_async, lock_credentials_async, save_plugin_auth,
 };
 use maki_storage::stdin;
+use maki_storage::{StateDir, print, println};
 use mlua::{
     Function, Lua, LuaSerdeExt, LuaString, MetaMethod, MultiValue, RegistryKey,
     Result as LuaResult, Table, UserData, UserDataMethods, Value as LuaValue,

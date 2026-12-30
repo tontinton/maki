@@ -18,6 +18,7 @@ use maki_providers::Role;
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
 use maki_storage::id::MakiId;
+use maki_storage::output::UNWRITTEN;
 
 use super::{add, since};
 use crate::bootstrap::{Bootstrap, Stack, report_warnings};
@@ -28,7 +29,6 @@ use crate::setup;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const OPEN_FAILED: &str = "open the session";
 const STREAM_ENDED: &str = "the stream ended before the session did";
-const UNWRITTEN: &str = "cannot write to stdout";
 const NOT_CAUGHT_UP: &str = "the stream ended before the session caught up";
 
 /// Who drives a headless session, and what it starts with.

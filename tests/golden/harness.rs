@@ -5,10 +5,10 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::{self, JoinHandle};
@@ -347,6 +347,20 @@ impl Sandbox {
         let log = fs::read_to_string(&path).expect(SESSION_UNREADABLE);
         Some((id, session_records(&log)))
     }
+}
+
+/// Runs with a stdout that nobody reads, and with `2>&1` no stderr either.
+pub fn unread(mut command: Command, with_stderr: bool) -> Output {
+    let (reader, writer) = io::pipe().expect(SPAWN_FAILED);
+    drop(reader);
+    if with_stderr {
+        command.stderr(writer.try_clone().expect(SPAWN_FAILED));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .output()
+        .expect(SPAWN_FAILED)
 }
 
 /// Points every provider the binary could reach at the script.

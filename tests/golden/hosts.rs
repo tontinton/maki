@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use crate::acp::{answers, prompt, request};
-use crate::harness::{HANG_GUARD, Peer, Sandbox};
+use crate::harness::{HANG_GUARD, Peer, Sandbox, unread};
 use crate::remote::{Remote, poll};
 use crate::scripted_provider::{ScriptedProvider, Turn, gate};
 
@@ -227,4 +227,26 @@ fn only_a_trust_that_is_taken_back_ends_a_run() {
     assert!(!left.contains(&hosts[0]), "{OUTLIVED_TRUST}");
     let answer = editor.expect("the answer", answers(OTHER_ID));
     assert!(answer["error"].is_object(), "{answer}");
+}
+
+/// `trust remove` says that it took the trust back before it ends the hosts.
+#[test_case(false ; "stdout")]
+#[test_case(true ; "stdout_and_stderr")]
+fn a_trust_is_taken_back_with_nobody_to_tell(with_stderr: bool) {
+    let machine = Machine::new(Vec::new());
+    machine.ships("");
+    machine.says(&TRUST_ARGS, None);
+    let mut editor = machine.editor();
+    editor.send(new_session(NEW_ID, machine.sandbox.cwd()));
+    opened(&mut editor, NEW_ID);
+    let hosts = machine.remote.hosts();
+    assert_eq!(hosts.len(), 1, "{NOT_ONE_HOST}");
+
+    let mut distrust = machine.remote.command(&machine.sandbox, &machine.provider);
+    distrust.args(DISTRUST_ARGS);
+    let run = unread(distrust, with_stderr);
+
+    assert!(run.status.success(), "{COMMAND_FAILED}: {run:?}");
+    let left = machine.remote.hosts();
+    assert!(!left.contains(&hosts[0]), "{OUTLIVED_TRUST}");
 }

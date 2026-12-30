@@ -1,6 +1,8 @@
 //! Async agent loop with tools.
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
+// They panic once nobody reads. Use those of `maki_storage`.
+#![warn(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod agent;
 pub mod call_scope;

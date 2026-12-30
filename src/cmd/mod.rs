@@ -22,7 +22,9 @@ use color_eyre::eyre::Context;
 #[cfg(not(unix))]
 use color_eyre::eyre::bail;
 
-use maki_storage::StateDir;
+#[cfg(unix)]
+use maki_storage::eprintln;
+use maki_storage::{StateDir, println};
 
 use self::session::LiveSessions;
 use crate::bootstrap::{self, report_warnings, subcommand_stack};

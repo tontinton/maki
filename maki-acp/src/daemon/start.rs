@@ -11,6 +11,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use maki_agent::child_guard::sigkill_process_group;
+use maki_storage::eprintln;
 use rustix::io::write;
 use rustix::process::setsid;
 use rustix::stdio::{dup2_stdout, stdout};

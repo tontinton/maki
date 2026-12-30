@@ -20,7 +20,7 @@ use maki_protocol::{
     TokenUsage,
 };
 use maki_providers::{ImageSource, plugin};
-use maki_storage::stdin;
+use maki_storage::{eprintln, stdin};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, stdout};
