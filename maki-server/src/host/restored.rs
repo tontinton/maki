@@ -1,9 +1,15 @@
 //! What waited as a host went, on the next one.
 
-use std::time::Duration;
+use std::future::pending;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use maki_agent::agent::{AgentCall, AgentHook, AgentSlot};
 use maki_agent::session::{StoredSession, store_new};
+use maki_agent::tools::ToolRegistry;
+use maki_agent::tools::hook::Verdict;
+use maki_agent::tools::registry::BoxFuture;
 use maki_protocol::{
     ApiError, AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
     ExcludedTools, LogEpoch, OpenSession, Policy, PromptInput, QuestionMode, ResumePoint, Seq,
@@ -12,12 +18,13 @@ use maki_protocol::{
 };
 use maki_providers::Message;
 use maki_storage::StateDir;
+use serde_json::Value;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::time::timeout;
 
-use super::{HostSettings, LocalHost};
-use crate::testing::{ScriptedProvider, Turn, local_host};
+use super::{HostParams, HostSettings, LocalHost};
+use crate::testing::{ScriptedProvider, ScriptedStack, Turn, local_host};
 
 const MODEL: &str = "scripted/model";
 const CLIENT: &str = "restored-tests";
@@ -54,12 +61,38 @@ fn storage(state: &TempDir) -> StateDir {
     StateDir::from_path(state.path().to_path_buf())
 }
 
-fn host_of(folder: &TempDir, state: &TempDir, provider: &ScriptedProvider) -> LocalHost {
-    let settings = HostSettings {
+fn settings_of(folder: &TempDir) -> HostSettings {
+    HostSettings {
         folder: Some(folder.path().canonicalize().unwrap()),
         ..HostSettings::default()
-    };
-    local_host(provider.clone(), storage(state), settings)
+    }
+}
+
+fn host_of(folder: &TempDir, state: &TempDir, provider: &ScriptedProvider) -> LocalHost {
+    local_host(provider.clone(), storage(state), settings_of(folder))
+}
+
+/// A plugin that looks at each prompt for good.
+struct Undecided;
+
+impl AgentHook for Undecided {
+    fn wraps(&self, slot: AgentSlot) -> bool {
+        slot == AgentSlot::UserMessage
+    }
+
+    fn answer_grace(&self) -> Duration {
+        HANG_GUARD
+    }
+
+    fn run<'a>(
+        &'a self,
+        _slot: AgentSlot,
+        _value: Value,
+        _call: &'a AgentCall<'a>,
+        _deadline: Instant,
+    ) -> BoxFuture<'a, Verdict> {
+        Box::pin(pending())
+    }
 }
 
 impl Rig {
@@ -220,6 +253,31 @@ async fn a_prompt_that_waits_survives_a_stopped_host() {
     assert_eq!(rig.provider.requests(), asked);
     let queued = rig.stored(&session).meta.queued_messages;
     assert_eq!(queued, [FIRST], "{UNTOUCHED}");
+}
+
+/// Its run has the prompt and no client was told of a message yet. The tab that sent it is
+/// still there, so only the host knows that it never ran.
+#[tokio::test]
+async fn a_prompt_whose_run_another_client_cuts_with_the_session_stays_queued() {
+    let mut rig = Rig::new(Vec::new());
+    let registry = Arc::new(ToolRegistry::new());
+    registry.set_agent_hook(Undecided);
+    let stack = ScriptedStack::with_registry(rig.provider.clone(), registry);
+    rig.host = LocalHost::new(HostParams {
+        settings: settings_of(&rig.folder),
+        ..HostParams::new(Arc::new(stack), storage(&rig.state))
+    });
+    let session = rig.left(None, &[]);
+    rig.resume(&session).await;
+    let mut tab = rig.attach(&session, false).await;
+    rig.prompts(&mut tab, FIRST).await;
+    tab.hear(|event| matches!(event, SessionEvent::RunStarted { .. }))
+        .await;
+
+    rig.host.close(session.clone()).await.unwrap();
+
+    let queued = rig.stored(&session).meta.queued_messages;
+    assert_eq!(queued, [FIRST], "{LOST}");
 }
 
 /// Two tabs had one waiting each, and only one of them comes back. Its box takes the

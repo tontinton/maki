@@ -23,16 +23,19 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     DRAFT, FEED_CAPACITY, FIRST, KEPT_STREAM, OPEN_FAILED, REPLY, SECOND, SESSION,
-    SUBSCRIBE_FAILED, guarded, key, native_client, new_session, prompt, remote_host,
-    subscribe_params, subscribe_request, subscriber, to_value,
+    SUBSCRIBE_FAILED, guarded, key, native_client, native_client_beside, new_session, prompt,
+    remote_host, subscribe_request, subscriber, to_value,
 };
 use crate::connection::{ERROR, ID, RESULT, RpcError};
-use crate::native::{API_ERROR, SEND, SUBSCRIBE, SendParams, Subscribed, api_error};
+use crate::native::{
+    API_ERROR, SEND, SUBSCRIBE, Seats, SendParams, Subscribe, Subscribed, api_error,
+};
 use crate::outbox::{Outbox, UNANSWERED};
 use crate::remote_host::{RemoteHost, transport};
 use crate::testing::{NO_LATENCY, Pipes, RawPeer, request};
 
 const THIRD: &str = "k-3";
+const LATE: &str = "k-4";
 const TITLE: &str = "slow";
 const NEWER_DRAFT: &str = "a whole thought";
 /// Long enough for all that was sent to get there and act, on the paused clock.
@@ -242,6 +245,60 @@ async fn answer_to(client: &mut RawPeer, call: u64) -> Value {
     }
 }
 
+/// Takes the subscription `rebind` over if there is one.
+async fn subscribed_as(client: &mut RawPeer, rebind: Option<&SubscriptionId>) -> SubscriptionId {
+    let subscribe = Subscribe {
+        stream: KEPT_STREAM,
+        request: SubscribeRequest {
+            rebind: rebind.cloned(),
+            ..subscribe_request(&SessionId(SESSION.into()))
+        },
+    };
+    let subscribe = request(json!(1), SUBSCRIBE, to_value(subscribe));
+    client.send(&subscribe).await;
+    let mut answer = answer_to(client, 1).await;
+    let subscribed: Subscribed = serde_json::from_value(answer[RESULT].take()).unwrap();
+    subscribed.id
+}
+
+fn sending(call: u64, id: &SubscriptionId, name: &str, command: Command) -> Value {
+    let params = SendParams {
+        subscription: id.clone(),
+        key: key(name),
+        command,
+    };
+    request(json!(call), SEND, to_value(params))
+}
+
+/// The client gave its link up, and the host still reads it. What waits there and what only
+/// arrives now is older than all that the client says on its next one.
+#[test_case(hold(true), hold(false) ; "a_hold")]
+#[test_case(draft(DRAFT), draft(NEWER_DRAFT) ; "a_draft")]
+#[test_case(prompt(), take_back(SECOND) ; "a_prompt")]
+#[tokio::test(start_paused = true)]
+async fn a_link_that_died_unnoticed_acts_no_more(older: Command, newer: Command) {
+    let fake = fake();
+    let (host, opened) = gated(fake.clone());
+    let seats = Seats::default();
+    let mut old = native_client_beside(host.clone(), seats.clone()).await;
+    let id = subscribed_as(&mut old, None).await;
+    old.send(&sending(2, &id, FIRST, title())).await;
+    old.send(&sending(3, &id, SECOND, older.clone())).await;
+    sleep(SETTLE).await;
+
+    let mut next = native_client_beside(host, seats).await;
+    let back = subscribed_as(&mut next, Some(&id)).await;
+    assert_eq!(back, id, "{NOT_REBOUND}");
+    next.send(&sending(2, &id, THIRD, newer.clone())).await;
+    let answer = answer_to(&mut next, 2).await;
+    assert_eq!(answer[RESULT], to_value(CommandAck::Accepted));
+    old.send(&sending(4, &id, LATE, older)).await;
+    opened.cancel();
+    sleep(SETTLE).await;
+
+    assert_eq!(acted(&fake), [newer, title()], "{OUT_OF_TURN}");
+}
+
 /// Only its input ended, so it can still read. It gets the answer to what was being carried
 /// out, and hears of the rest that it did not run, in a way that has an [`Outbox`] keep it.
 #[tokio::test(start_paused = true)]
@@ -249,19 +306,9 @@ async fn a_client_that_hung_up_hears_what_did_not_run() {
     let fake = fake();
     let (host, opened) = gated(fake.clone());
     let mut client = native_client(host).await;
-    let subscribe = subscribe_params(KEPT_STREAM, &SessionId(SESSION.into()));
-    client.send(&request(json!(1), SUBSCRIBE, subscribe)).await;
-    let mut answer = answer_to(&mut client, 1).await;
-    let subscribed: Subscribed = serde_json::from_value(answer[RESULT].take()).unwrap();
-    for (call, name, command) in [(2, FIRST, title()), (3, SECOND, draft(DRAFT))] {
-        let params = SendParams {
-            subscription: subscribed.id.clone(),
-            key: key(name),
-            command,
-        };
-        let sent = request(json!(call), SEND, to_value(params));
-        client.send(&sent).await;
-    }
+    let id = subscribed_as(&mut client, None).await;
+    client.send(&sending(2, &id, FIRST, title())).await;
+    client.send(&sending(3, &id, SECOND, draft(DRAFT))).await;
     client.close_output().await;
 
     let mut answer = answer_to(&mut client, 3).await;

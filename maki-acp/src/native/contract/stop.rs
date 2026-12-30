@@ -24,7 +24,9 @@ use super::{
 };
 use crate::connection::{ID, METHOD, PARAMS, RESULT};
 use crate::front::{self, INITIALIZE};
-use crate::native::{EVENT, Event, OPEN, SEND, SUBSCRIBE, SendParams, Subscribed, initialize};
+use crate::native::{
+    EVENT, Event, OPEN, SEND, SUBSCRIBE, Seats, SendParams, Subscribed, initialize,
+};
 use crate::testing::{RawPeer, StuckMoves, pipe, request, serve};
 
 const PARTIAL: &str = "half a reply";
@@ -54,7 +56,7 @@ impl Client {
         let mut client = Self {
             peer,
             stopped: tokio::spawn(async move {
-                serve(host.clone(), reader, writer).await;
+                serve(host.clone(), Seats::default(), reader, writer).await;
                 host.shutdown().await
             }),
             calls: 0,
@@ -246,7 +248,7 @@ async fn a_call_that_is_never_answered_keeps_no_connection() {
     };
     let stuck = Arc::new(StuckMoves(Arc::new(FakeHost::new(info, Vec::new()))));
     let (reader, writer, mut peer) = pipe();
-    let served = tokio::spawn(serve(stuck, reader, writer));
+    let served = tokio::spawn(serve(stuck, Seats::default(), reader, writer));
     peer.send(&request(json!(0), INITIALIZE, initialize()))
         .await;
     peer.recv().await;

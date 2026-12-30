@@ -43,7 +43,7 @@ use tokio::time::timeout;
 use super::frontend::OUTPUT_BUDGET;
 use super::{
     ANOTHER_WIRE, DETACH, DROP, Detach, END, EVENT, Event, INFO, LIST, OPEN, PROTOCOL_VERSION,
-    SEND, SUBSCRIBE, SendParams, StreamTag, Subscribe, Subscribed, Tagged, WIRE, api_error,
+    SEND, SUBSCRIBE, Seats, SendParams, StreamTag, Subscribe, Subscribed, Tagged, WIRE, api_error,
     initialize, initialize_at, rpc_error, wire,
 };
 use crate::connection::{
@@ -210,8 +210,13 @@ fn to_value(value: impl Serialize) -> Value {
 
 /// The near end of a connection to `host`, where the test is the client.
 async fn native_client(host: Arc<dyn SessionApi>) -> RawPeer {
+    native_client_beside(host, Seats::default()).await
+}
+
+/// One of many clients of `host`, which share its `seats`.
+async fn native_client_beside(host: Arc<dyn SessionApi>, seats: Seats) -> RawPeer {
     let (reader, writer, mut client) = pipe();
-    tokio::spawn(serve(host, reader, writer));
+    tokio::spawn(serve(host, seats, reader, writer));
     client
         .send(&request(json!(0), INITIALIZE, initialize()))
         .await;
@@ -545,7 +550,7 @@ async fn a_host_that_refuses_the_handshake_is_not_dialed_again() {
 async fn a_host_names_its_own_wire(asked: u64) {
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let (reader, writer, mut client) = pipe();
-    tokio::spawn(serve(host, reader, writer));
+    tokio::spawn(serve(host, Seats::default(), reader, writer));
     client
         .send(&request(json!(0), INITIALIZE, initialize_at(asked)))
         .await;

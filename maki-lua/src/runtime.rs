@@ -216,6 +216,10 @@ pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
 /// How long a Ctrl+B or a background deadline waits for a call's
 /// `ctx:on_background` hook to answer before the call stays put.
 const BACKGROUND_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wall clock each callback of `register_prompt_hint` gets. The run of the user waits for
+/// it, and Esc does not end that wait. Generous, since the model goes without the words of
+/// one that is only slow.
+const PROMPT_HINT_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 const ALREADY_MOVED_MSG: &str = "already moved";
 const NO_LIVE_CHAT_MSG: &str = "no live chat";
 const BACKGROUND_OFF_MSG: &str = "background tasks are turned off here (--background-timeout 0)";
@@ -4275,21 +4279,24 @@ impl LuaRuntime {
     /// `maki.session.current()` names the focused tab, and background
     /// sessions build prompts too.
     async fn run_hint_callback(
-        &self,
+        lua: &Lua,
         plugin: &str,
         func: Function,
         session: Option<&str>,
     ) -> Option<String> {
         let ctx = match session {
             Some(id) => {
-                let table = self.lua.create_table().ok()?;
+                let table = lua.create_table().ok()?;
                 table.set("session_id", id).ok()?;
                 LuaValue::Table(table)
             }
             None => LuaValue::Nil,
         };
-        let result: mlua::Result<LuaValue> =
-            run_detached(&self.lua, func.call_async::<LuaValue>(ctx)).await;
+        let deadline = Some(Instant::now() + PROMPT_HINT_LIMIT);
+        let call = func.call_async::<LuaValue>(ctx);
+        let result = run_abandonable(lua, CancelToken::none(), deadline, call)
+            .await
+            .unwrap_or_else(|msg| Err(mlua::Error::runtime(msg)));
         match result {
             Ok(LuaValue::String(s)) => Some(s.to_string_lossy()),
             Ok(LuaValue::Nil) => None,
@@ -4304,7 +4311,7 @@ impl LuaRuntime {
         }
     }
 
-    async fn collect_prompt_slots(&self, session: Option<&str>) -> ResolvedPrompts {
+    async fn collect_prompt_slots(lua: &Lua, session: Option<&str>) -> ResolvedPrompts {
         struct Pending {
             plugin: Arc<str>,
             prompts: Vec<PromptId>,
@@ -4318,7 +4325,7 @@ impl LuaRuntime {
         }
 
         let pending: Vec<Pending> = {
-            let Some(map) = self.lua.app_data_ref::<PromptHintCallbacks>() else {
+            let Some(map) = lua.app_data_ref::<PromptHintCallbacks>() else {
                 return ResolvedPrompts::default();
             };
             map.iter()
@@ -4326,7 +4333,7 @@ impl LuaRuntime {
                     regs.iter().filter_map(move |r| {
                         let content = match &r.content {
                             HintContent::Static(s) => PendingContent::Static(s.clone()),
-                            HintContent::Callback(key) => match self.lua.registry_value(key) {
+                            HintContent::Callback(key) => match lua.registry_value(key) {
                                 Ok(func) => PendingContent::Callback(func),
                                 Err(e) => {
                                     tracing::warn!(plugin = %plugin, error = %e, "failed to read prompt hint callback");
@@ -4364,7 +4371,7 @@ impl LuaRuntime {
             let content = match item.content {
                 PendingContent::Static(s) => Some(s),
                 PendingContent::Callback(func) => {
-                    self.run_hint_callback(&item.plugin, func, session).await
+                    Self::run_hint_callback(lua, &item.plugin, func, session).await
                 }
             };
             let Some(content) = content else { continue };
@@ -6563,8 +6570,17 @@ pub fn spawn(
                             let _ = reply.send(res);
                         }
                         Request::CollectPromptSlots { session, reply } => {
-                            let slots = rt.collect_prompt_slots(session.as_deref()).await;
-                            let _ = reply.send(slots);
+                            // Spawned rather than awaited: a callback may park, or
+                            // wait for a task or a timer that only this loop starts.
+                            // A reload still waits for it.
+                            let hold = GateGuard::hold_only(&gate);
+                            let lua = rt.lua.clone();
+                            spawn_local(async move {
+                                let _hold = hold;
+                                let session = session.as_deref();
+                                let slots = LuaRuntime::collect_prompt_slots(&lua, session).await;
+                                let _ = reply.send(slots);
+                            });
                         }
                         Request::CollectPluginOptions { reply } => {
                             let _ = reply.send(collect_plugin_options(&rt.lua));

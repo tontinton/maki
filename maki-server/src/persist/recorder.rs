@@ -394,8 +394,14 @@ impl State {
 #[derive(Default)]
 struct Ahead {
     title: Option<String>,
-    cwd: Option<String>,
+    cwd: Option<Moved>,
     draft: Option<Draft>,
+}
+
+struct Moved {
+    to: String,
+    /// The folder the host has meanwhile, and stays in if it refuses.
+    from: String,
 }
 
 impl Ahead {
@@ -405,7 +411,10 @@ impl Ahead {
     }
 
     fn takes_cwd(&mut self, cwd: &str) -> bool {
-        self.cwd.take_if(|ahead| ahead == cwd);
+        self.cwd.take_if(|ahead| ahead.to == cwd);
+        if let Some(ahead) = &mut self.cwd {
+            cwd.clone_into(&mut ahead.from);
+        }
         self.cwd.is_none()
     }
 }
@@ -732,13 +741,26 @@ impl Recorder {
 
     /// The same for the folder.
     pub fn move_to(&self, cwd: String) {
-        self.with(|record| record.ahead.cwd = Some(cwd.clone()));
+        self.with(|record| {
+            let last = record.ahead.cwd.take();
+            let from = last.map_or_else(|| record.session.cwd.clone(), |last| last.from);
+            let to = cwd.clone();
+            record.ahead.cwd = Some(Moved { to, from });
+        });
         self.amend(|session| session.set_cwd(cwd));
     }
 
-    /// The host took none of it, so what it says of the folder counts again.
+    /// The host took none of it, so the session is where the host has it, and what that
+    /// says of the folder counts again. A session on its way out refuses good folders too,
+    /// and its user is in the one he set.
     pub fn folder_refused(&self) {
-        self.with(|record| record.ahead.cwd = None);
+        self.with(|record| {
+            if let Some(refused) = record.ahead.cwd.take()
+                && !record.is_ending
+            {
+                record.edit().set_cwd(refused.from);
+            }
+        });
     }
 
     /// What a user sets, who may outlive the agent.
@@ -4647,6 +4669,35 @@ mod tests {
         rig.recorder.folder_refused();
         rig.recorder.set_cwd(PLAN.into());
         assert_eq!(rig.recorder.session().unwrap().cwd, PLAN);
+    }
+
+    /// Else the session is filed under a folder that may not exist, and nobody finds it in
+    /// its own. `taken` is what the host still got to of what was set before.
+    #[test_case(&[OTHER_CWD], None, false, CWD ; "at_once")]
+    #[test_case(&[OTHER_CWD, PLAN], None, false, CWD ; "with_one_set_before")]
+    #[test_case(&[OTHER_CWD, PLAN], Some(OTHER_CWD), false, OTHER_CWD ; "after_one_it_took")]
+    #[test_case(&[OTHER_CWD], None, true, OTHER_CWD ; "as_the_session_ends")]
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_folder_leaves_the_file(
+        set: &[&str],
+        taken: Option<&str>,
+        ends: bool,
+        expected: &str,
+    ) {
+        let mut rig = rig(Keep::Tab);
+        rig.prompt(PROMPT);
+        for &cwd in set {
+            rig.recorder.move_to(cwd.into());
+        }
+        if let Some(cwd) = taken {
+            rig.recorder.set_cwd(cwd.into());
+        }
+        if ends {
+            rig.recorder.ending();
+        }
+        rig.recorder.folder_refused();
+        rig.recorder.checkpoint(&rig.view, false);
+        assert_eq!(rig.stored().await.cwd, expected);
     }
 
     /// The driver says nothing of it, and may be idle for hours.

@@ -1471,6 +1471,11 @@ impl<'h> Agent<'h> {
     }
 
     async fn handle_queued_command(&mut self) -> Result<bool, AgentError> {
+        // What waits once a cancel fired is for the next run. This one would take it and
+        // answer nothing.
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
         let Some(ref source) = self.interrupt_source else {
             return Ok(false);
         };
@@ -6128,6 +6133,7 @@ mod tests {
     const DROP_REASON: &str = "that prompt is on the blocklist";
     const KEEP_GOING: &str = "The todo list still has open items.";
     const BLOCKED: &str = "blocked";
+    const LEFT_TO_THE_NEXT: &str = "what waits after a cancel is for the next run";
     const SHELL_RESULT: &str = "shell result";
 
     fn drop_blocked(slot: AgentSlot, value: &Value) -> Verdict {
@@ -6406,6 +6412,27 @@ mod tests {
         drop(agent);
 
         assert_eq!(reason, DoneReason::Cancelled);
+        assert!(history.is_empty());
+    }
+
+    /// As the calls of a turn wind down after an Esc, and the user sends the next prompt.
+    #[test_case(queued_interrupt(vec![default_input()]) ; "a_prompt")]
+    #[test_case(ExtractedCommand::Compact(CompactTrigger::Manual(None)) ; "a_compaction")]
+    #[tokio::test]
+    async fn a_cut_run_takes_nothing_off_the_queue(queued: ExtractedCommand) {
+        let (trigger, cancel) = CancelToken::new();
+        trigger.cancel();
+        let source = MockInterruptSource::new(vec![queued]);
+        let mut history = History::new(Vec::new());
+        let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let mut agent = agent
+            .with_cancel(cancel)
+            .with_interrupt_source(source.clone());
+
+        assert!(!agent.handle_queued_command().await.unwrap());
+        drop(agent);
+
+        assert!(source.poll().is_some(), "{LEFT_TO_THE_NEXT}");
         assert!(history.is_empty());
     }
 

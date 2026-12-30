@@ -22,7 +22,7 @@ use super::socket::{Bound, Place, SocketError, Taken, check_peer, connect, liste
 use super::{STATUS, Status, VERSION, Wants};
 use crate::connection::Request;
 use crate::front::parse;
-use crate::native;
+use crate::native::{self, Seats};
 use crate::pump::encode;
 
 /// The host ends this long after the last moment with a client or work.
@@ -83,6 +83,7 @@ impl Listening {
         } = self;
         let serving = Arc::new(Serving {
             host,
+            seats: Seats::default(),
             folder,
             stopping: CancellationToken::new(),
         });
@@ -107,6 +108,7 @@ impl Listening {
 
 struct Serving {
     host: Arc<LocalHost>,
+    seats: Seats,
     folder: PathBuf,
     stopping: CancellationToken,
 }
@@ -168,7 +170,8 @@ impl Serving {
             tokio::spawn(Arc::clone(&serving).answer(request));
             None
         };
-        native::serve(self.host.clone(), reader, writer, own, &self.stopping).await;
+        let (host, seats) = (self.host.clone(), self.seats.clone());
+        native::serve(host, seats, reader, writer, own, &self.stopping).await;
     }
 
     /// A session that does not say in time whether it works counts as busy too.

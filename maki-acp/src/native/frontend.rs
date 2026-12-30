@@ -40,7 +40,11 @@ const HUNG_UP: &str = "the connection closed before the turn of this command, so
 /// The handler of a connection whose `initialize` picked the native wire,
 /// and the writer that serves it. The writer runs until the client's input
 /// ended and every call it started was answered.
-pub(crate) fn frontend(host: Arc<dyn SessionApi>, conn: Connection) -> (Native, Writer) {
+pub(crate) fn frontend(
+    host: Arc<dyn SessionApi>,
+    seats: Seats,
+    conn: Connection,
+) -> (Native, Writer) {
     let (writes, queued) = unbounded_channel();
     let writer = Writer {
         conn,
@@ -50,7 +54,10 @@ pub(crate) fn frontend(host: Arc<dyn SessionApi>, conn: Connection) -> (Native, 
     let native = Native {
         host,
         writes,
-        lanes: Arc::default(),
+        link: Link {
+            lanes: Arc::default(),
+            seats,
+        },
         subscribing: Arc::default(),
     };
     (native, writer)
@@ -61,7 +68,7 @@ pub(crate) fn frontend(host: Arc<dyn SessionApi>, conn: Connection) -> (Native, 
 pub(crate) struct Native {
     host: Arc<dyn SessionApi>,
     writes: UnboundedSender<Write>,
-    lanes: Lanes,
+    link: Link,
     /// The streams whose subscribe the host has not answered yet. Giving
     /// one up takes it out, so it never attaches.
     subscribing: Arc<Mutex<HashSet<StreamTag>>>,
@@ -78,6 +85,47 @@ type Lanes = Arc<Mutex<HashMap<SubscriptionId, VecDeque<Queued>>>>;
 /// is acked. One whose ack waits for a plugin or for the permissions files holds
 /// up none, see [`send_apart`].
 type Queued = (SendParams, Responder);
+
+/// The lanes of the connection that has each subscription, for all the connections of one
+/// host. A link that died unnoticed stays open here, and its client may be back on another.
+pub(crate) type Seats = Arc<Mutex<HashMap<SubscriptionId, Lanes>>>;
+
+/// What one connection has of the [`Seats`]. No lane is locked under those.
+#[derive(Clone)]
+struct Link {
+    lanes: Lanes,
+    seats: Seats,
+}
+
+impl Link {
+    /// The client has `subscription` here from now on. What still waits where it had it
+    /// before is refused, as if that connection had closed.
+    fn take_over(&self, subscription: &SubscriptionId) {
+        let last = lock(&self.seats).insert(subscription.clone(), Arc::clone(&self.lanes));
+        let Some(last) = last.filter(|last| !Arc::ptr_eq(last, &self.lanes)) else {
+            return;
+        };
+        let waiting = lock(&last).get_mut(subscription).map(mem::take);
+        waiting.into_iter().flatten().for_each(refuse);
+    }
+
+    /// Whether the client is on another connection with `subscription`. What still comes
+    /// in here is older than what it says there.
+    fn is_left(&self, subscription: &SubscriptionId) -> bool {
+        let seats = lock(&self.seats);
+        let seat = seats.get(subscription);
+        seat.is_some_and(|lanes| !Arc::ptr_eq(lanes, &self.lanes))
+    }
+
+    fn leave(&self) {
+        lock(&self.seats).retain(|_, lanes| !Arc::ptr_eq(lanes, &self.lanes));
+    }
+}
+
+/// In a way that has the client send it again if it still wants it.
+fn refuse((_, responder): Queued) {
+    responder.respond(Err(rpc_error(&transport(HUNG_UP))));
+}
 
 enum Write {
     /// Goes out after the events already on the streams `drain` names.
@@ -154,12 +202,11 @@ impl Handler for Native {
     /// sends again. Every subscribe still waiting is given up. The lock keeps a stream
     /// from attaching after the hangup cleared them all.
     fn output_ended(&self) {
-        let waiting = mem::take(&mut *lock(&self.lanes));
-        for (_, responder) in waiting.into_values().flatten() {
-            responder.respond(Err(rpc_error(&transport(HUNG_UP))));
-        }
+        let waiting = mem::take(&mut *lock(&self.link.lanes));
+        waiting.into_values().flatten().for_each(refuse);
         let mut subscribing = lock(&self.subscribing);
         subscribing.clear();
+        self.link.leave();
         let _ = self.writes.send(Write::Hangup);
     }
 }
@@ -174,7 +221,12 @@ impl Native {
             Err(e) => return responder.respond(Err(e)),
         };
         let lane = sent.subscription.clone();
-        let mut lanes = lock(&self.lanes);
+        let mut lanes = lock(&self.link.lanes);
+        // Under the lock, so whoever takes over finds all that came in before.
+        if self.link.is_left(&lane) {
+            drop(lanes);
+            return refuse((sent, responder));
+        }
         match lanes.entry(lane) {
             Entry::Occupied(mut waiting) => waiting.get_mut().push_back((sent, responder)),
             Entry::Vacant(idle) => {
@@ -183,7 +235,7 @@ impl Native {
                 tokio::spawn(run_lane(
                     Arc::clone(&self.host),
                     self.writes.clone(),
-                    Arc::clone(&self.lanes),
+                    Arc::clone(&self.link.lanes),
                     lane,
                     (sent, responder),
                 ));
@@ -207,6 +259,7 @@ impl Native {
         tokio::spawn(attach(
             Arc::clone(&self.host),
             self.writes.clone(),
+            self.link.clone(),
             Arc::clone(&self.subscribing),
             stream,
             request,
@@ -307,6 +360,7 @@ async fn apply(
 async fn attach(
     host: Arc<dyn SessionApi>,
     writes: UnboundedSender<Write>,
+    link: Link,
     subscribing: Arc<Mutex<HashSet<StreamTag>>>,
     stream: StreamTag,
     request: SubscribeRequest,
@@ -339,6 +393,7 @@ async fn attach(
     {
         let mut waiting = lock(&subscribing);
         if waiting.remove(&stream) {
+            link.take_over(&id);
             let open = Open {
                 tag: stream,
                 subscription: id,
@@ -600,7 +655,7 @@ mod tests {
     use test_case::test_case;
     use tokio::time::{sleep, timeout};
 
-    use super::{DETACH, Detach, EVENT, OUTPUT_BUDGET, Open, encode, frontend};
+    use super::{DETACH, Detach, EVENT, OUTPUT_BUDGET, Open, Seats, encode, frontend};
     use crate::connection::{ID, METHOD};
     use crate::testing::{connect, request};
 
@@ -649,7 +704,7 @@ mod tests {
         let subscription = fake.subscribe(subscribe).await.unwrap().id;
         let mut writer = None;
         let (conn, mut peer) = connect(|conn| {
-            let (native, built) = frontend(fake, conn.clone());
+            let (native, built) = frontend(fake, Seats::default(), conn.clone());
             writer = Some(built);
             native
         });

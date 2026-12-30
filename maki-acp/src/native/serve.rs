@@ -10,7 +10,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::frontend::{Native, frontend};
+use super::frontend::{Native, Seats, frontend};
 use super::{offered, rpc_error};
 use crate::connection::{Connection, Handler, Notification, Request, RpcError};
 use crate::front::INITIALIZE;
@@ -24,9 +24,11 @@ const LAST_CALLS: Duration = Duration::from_secs(2);
 
 /// Until the client's input ended and it got the answers it is owed, or until `stopping`.
 /// Its streams are only dropped then, never detached (decision 4). `own` sees each request
-/// first, and hands back what is for the session api.
+/// first, and hands back what is for the session api. `seats` is one for all the clients of
+/// `host`.
 pub(crate) async fn serve(
     host: Arc<dyn SessionApi>,
+    seats: Seats,
     reader: impl AsyncRead + Send + Unpin + 'static,
     writer: impl AsyncWrite + Send + Unpin + 'static,
     own: impl Fn(Request) -> Option<Request> + Send + 'static,
@@ -34,7 +36,7 @@ pub(crate) async fn serve(
 ) {
     let mut native_writer = None;
     let conn = Connection::new(CLIENT_PEER, reader, writer, |conn| {
-        let (native, writer) = frontend(host, conn.clone());
+        let (native, writer) = frontend(host, seats, conn.clone());
         native_writer = Some(writer);
         Front { native, own }
     });

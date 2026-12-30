@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::connection::lock;
-use crate::native;
+use crate::native::{self, Seats};
 use crate::remote_host::{DialedReader, DialedWriter, Dialer};
 
 #[cfg(test)]
@@ -46,6 +46,7 @@ const IN_FLIGHT_READS: usize = 64;
 /// [`Pipes::cut`] breaks as a lost network does.
 pub struct Pipes {
     host: Arc<dyn SessionApi>,
+    seats: Seats,
     latency: Duration,
     links: Mutex<Vec<AbortOnDropHandle<()>>>,
     /// What every dial fails with, while set.
@@ -57,6 +58,7 @@ impl Pipes {
     pub fn new(host: Arc<dyn SessionApi>, latency: Duration) -> Arc<Self> {
         Arc::new(Self {
             host,
+            seats: Seats::default(),
             latency,
             links: Mutex::default(),
             unplugged: Mutex::default(),
@@ -97,7 +99,8 @@ impl Dialer for Pipes {
         let (client, near) = duplex(PIPE_CAPACITY);
         let (far, served) = duplex(PIPE_CAPACITY);
         let (reader, writer) = split(served);
-        tokio::spawn(serve(Arc::clone(&self.host), reader, writer));
+        let (host, seats) = (Arc::clone(&self.host), Arc::clone(&self.seats));
+        tokio::spawn(serve(host, seats, reader, writer));
         let link = tokio::spawn(wire(near, far, self.latency));
         lock(&self.links).push(AbortOnDropHandle::new(link));
         let (reader, writer) = split(client);
@@ -108,10 +111,12 @@ impl Dialer for Pipes {
 /// As the socket of a host serves one client, for as long as that stays.
 pub(crate) async fn serve(
     host: Arc<dyn SessionApi>,
+    seats: Seats,
     reader: impl AsyncRead + Send + Unpin + 'static,
     writer: impl AsyncWrite + Send + Unpin + 'static,
 ) {
-    native::serve(host, reader, writer, Some, &CancellationToken::new()).await;
+    let stopping = CancellationToken::new();
+    native::serve(host, seats, reader, writer, Some, &stopping).await;
 }
 
 /// With no latency, a plain pipe, so the timing of a test that ran on one
