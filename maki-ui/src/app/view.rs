@@ -299,7 +299,8 @@ impl App {
             self.plan_form.view(frame, layout.bottom_area);
         } else if layout.bottom_area.height > 0 {
             let queue_entries = self.active_queue_entries();
-            let focus = self.queue.focus().filter(|_| self.is_main_chat());
+            let focus = self.queue.focus(&self.view);
+            let focus = focus.filter(|_| self.is_main_chat());
             let pops = self.pops_active_queue();
             queue_panel::view(frame, layout.queue_area, &queue_entries, focus, pops);
             for &(idx, rect) in &layout.panel_windows {

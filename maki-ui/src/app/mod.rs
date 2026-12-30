@@ -954,7 +954,7 @@ impl App {
     /// The panel in a subagent chat shows that subagent's inbox, which
     /// the session queue's focus does not reach.
     fn queue_focused(&self) -> bool {
-        self.is_main_chat() && self.queue.focus().is_some()
+        self.is_main_chat() && self.queue.focus(&self.view).is_some()
     }
 
     fn keyboard_focus(&self) -> KeyboardFocus {
@@ -1736,15 +1736,15 @@ impl App {
             KeyboardOwner::TaskPicker => Some(self.task_list_key(key)),
             KeyboardOwner::Queue => {
                 match key.code {
-                    KeyCode::Up => self.queue.move_focus_up(),
-                    KeyCode::Down => self.queue.move_focus_down(),
+                    KeyCode::Up => self.queue.move_focus_up(&self.view),
+                    KeyCode::Down => self.queue.move_focus_down(&self.view),
                     KeyCode::Enter => {
-                        self.queue.remove_focused();
+                        self.queue.remove_focused(&self.view);
                     }
                     KeyCode::Esc => self.queue.unfocus(),
                     _ if key::QUIT.matches(key) => self.queue.unfocus(),
                     _ if key::POP_QUEUE.matches(key) => {
-                        self.queue.remove(0);
+                        self.queue.remove_at(0, &self.view);
                     }
                     _ => {}
                 }

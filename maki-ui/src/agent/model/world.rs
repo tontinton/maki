@@ -654,16 +654,15 @@ impl World {
             }
             TypeCompact => self.type_command(COMPACT_COMMAND),
             Remove(nth) => {
-                let Some(at) = pick(nth, self.tab.app.queue.panel_len()) else {
+                let own = self.tab.session().queue.own_panel();
+                let Some(at) = pick(nth, own.len()) else {
                     return Ok(());
                 };
-                let removed = self.tab.session().queue.panel_item(at);
-                self.tab.app.queue.remove(at);
-                if let Some(item) = removed {
-                    self.waiting.remove(&item);
-                    self.doom(&item, Fate::Removed);
-                    self.removed.insert(item);
-                }
+                let item = &own[at];
+                self.tab.app.queue.remove(item);
+                self.waiting.remove(item);
+                self.doom(item, Fate::Removed);
+                self.removed.insert(item.clone());
             }
             Cancel => {
                 let was_due = self.tab.app.told().wakes;

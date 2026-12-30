@@ -78,6 +78,8 @@ A session runs in one place at a time. If the host of another folder has the one
 
 A second terminal can open the same session. A permission prompt or a question shows in both until one of them answers. With no client attached that can answer, it waits as the host's [`unattended_asks`](/docs/configuration/#top-level) says.
 
+Prompts that wait behind a run show in both too, in the order they run. The queue panel marks what another client sent, for example with `sent on Zed`. `Ctrl+Q` and `/queue` remove those like your own, and the terminal that sent one says that it was dropped.
+
 If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) on the host, Maki asks about that before the session starts, on the plain terminal. It opens a second ssh connection for the question and a third for the session. So with a password login you type the password up to three times, once per folder. A key in your ssh agent or a `ControlMaster` connection avoids that. After "Not now" or "Never" the session starts without the project config. Without a terminal to ask on, like behind a pipe, it does the same.
 
 A session never asks about trust once it runs, and neither does a reconnect. When the host leaves project files out because nobody decided yet, the chat names the files. Run `maki trust add` in the folder on the host to load them.

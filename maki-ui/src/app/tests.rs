@@ -1223,7 +1223,7 @@ fn reset_session_clears_plan() {
     app.state.mode = Mode::Build;
     app.state.plan = restored_plan("plan.md");
     app.queue_and_notify(queued_msg("q"));
-    app.queue.set_focus_at(0);
+    app.queue.set_focus_at(0, &app.view);
     app.help_modal.toggle();
     let (_tx, rx) = unbounded_channel::<BtwEvent>();
     app.btw_modal.open("q", rx);
@@ -1241,7 +1241,7 @@ fn reset_session_clears_plan() {
     assert_eq!(app.chats[0].name, "Main");
     assert_eq!(app.active_chat, 0);
     assert!(app.chat_index.is_empty());
-    assert!(app.queue.focus().is_none());
+    assert!(app.queue.focus(&app.view).is_none());
     assert!(!app.help_modal.is_open());
     assert!(!app.btw_modal.is_open());
 }
@@ -3128,7 +3128,7 @@ fn focus_queue(app: &mut App) {
     app.status = Status::Streaming;
     app.run_id = 1;
     app.queue_and_notify(queued_msg("q"));
-    app.queue.set_focus_at(0);
+    app.queue.set_focus_at(0, &app.view);
 }
 
 #[test_case(open_help as fn(&mut App) ; "help_modal")]
@@ -3215,7 +3215,7 @@ fn compact_during_streaming_queues_item(cmdline: &str) {
     let actions = app.execute_command(cmd(cmdline), 0);
     assert!(actions.is_empty());
     assert_eq!(app.queue.len(), 1);
-    assert_eq!(app.queue.panel_entries()[0].text, cmdline);
+    assert_eq!(app.queue.panel_entries(&app.view)[0].text, cmdline);
 }
 
 #[test]
@@ -4894,50 +4894,50 @@ fn queue_command_sets_focus(has_queue: bool) {
         test_app()
     };
     app.execute_command(cmd("/queue"), 0);
-    assert_eq!(app.queue.focus().is_some(), has_queue);
+    assert_eq!(app.queue.focus(&app.view).is_some(), has_queue);
 }
 
 #[test]
 fn queue_boundary_clamps() {
     let mut app = app_with_queued_message();
     app.queue_and_notify(queued_msg("second"));
-    app.queue.set_focus_at(0);
+    app.queue.set_focus_at(0, &app.view);
     app.update(Msg::Key(key(KeyCode::Up)));
-    assert_eq!(app.queue.focus(), Some(0), "up at top clamps");
-    app.queue.set_focus_at(1);
+    assert_eq!(app.queue.focus(&app.view), Some(0), "up at top clamps");
+    app.queue.set_focus_at(1, &app.view);
     app.update(Msg::Key(key(KeyCode::Down)));
-    assert_eq!(app.queue.focus(), Some(1), "down at bottom clamps");
+    assert_eq!(app.queue.focus(&app.view), Some(1), "down at bottom clamps");
 }
 
 #[test]
 fn queue_enter_removes_selected() {
     let mut app = app_with_queued_message();
     app.queue_and_notify(queued_msg("second"));
-    app.queue.set_focus_at(0);
+    app.queue.set_focus_at(0, &app.view);
 
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(app.queue.len(), 1);
-    assert_eq!(app.queue.panel_entries()[0].text, "second");
-    assert_eq!(app.queue.focus(), Some(0));
+    assert_eq!(app.queue.panel_entries(&app.view)[0].text, "second");
+    assert_eq!(app.queue.focus(&app.view), Some(0));
 }
 
 #[test]
 fn queue_enter_deletes_last_unfocuses() {
     let mut app = app_with_queued_message();
-    app.queue.set_focus_at(0);
+    app.queue.set_focus_at(0, &app.view);
 
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(app.queue.is_empty());
-    assert!(app.queue.focus().is_none());
+    assert!(app.queue.focus(&app.view).is_none());
 }
 
 #[test]
 fn queue_esc_unfocuses_without_removing() {
     let mut app = app_with_queued_message();
-    app.queue.set_focus_at(0);
+    app.queue.set_focus_at(0, &app.view);
 
     app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(app.queue.focus().is_none());
+    assert!(app.queue.focus(&app.view).is_none());
     assert_eq!(app.queue.len(), 1);
 }
 
@@ -4947,14 +4947,17 @@ fn ctrl_q_pops_front() {
     app.queue_and_notify(queued_msg("second"));
     app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
     assert_eq!(app.queue.len(), 1);
-    assert_eq!(app.queue.panel_entries()[0].text, "second");
-    assert!(app.queue.focus().is_none(), "unfocused stays unfocused");
+    assert_eq!(app.queue.panel_entries(&app.view)[0].text, "second");
+    assert!(
+        app.queue.focus(&app.view).is_none(),
+        "unfocused stays unfocused"
+    );
 
     app.queue_and_notify(queued_msg("third"));
-    app.queue.set_focus_at(1);
+    app.queue.set_focus_at(1, &app.view);
     app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
     assert_eq!(
-        app.queue.focus(),
+        app.queue.focus(&app.view),
         Some(0),
         "focus adjusted when item removed"
     );
@@ -4964,9 +4967,9 @@ fn ctrl_q_pops_front() {
 #[test_case(error_app as fn(&mut App)  ; "error")]
 fn clears_queue_focus_on_terminate(terminate: fn(&mut App)) {
     let mut app = app_with_queued_message();
-    app.queue.set_focus_at(0);
+    app.queue.set_focus_at(0, &app.view);
     terminate(&mut app);
-    assert!(app.queue.focus().is_none());
+    assert!(app.queue.focus(&app.view).is_none());
 }
 
 #[test]
@@ -9731,7 +9734,7 @@ fn current_submit(app: &App, caller: PluginReach) -> InputSubmit {
 /// to the one already there. A user-only command is left to the user.
 #[test_case(|_| {}, "/yolo", &format!("/yolo{USER_ONLY_SUFFIX}") ; "a_user_only_command")]
 #[test_case(|app| app.help_modal.toggle(), "hello", SUBMIT_NOT_LIVE_ERR ; "a_modal_is_open")]
-#[test_case(|app| app.queue.set_focus_at(0), "hello", SUBMIT_NOT_LIVE_ERR ; "the_queue_has_the_keyboard")]
+#[test_case(|app| app.queue.set_focus_at(0, &app.view), "hello", SUBMIT_NOT_LIVE_ERR ; "the_queue_has_the_keyboard")]
 #[test_case(|_| {}, "  ", NOTHING_TO_SEND_ERR ; "blank")]
 #[test_case(|app| app.command_palette.unselect(&app.input_box.buffer), "/help", NO_COMMAND_MATCHED_ERR ; "the_palette_swallows_enter")]
 fn a_submit_is_refused_where_enter_would_not_send(setup: fn(&mut App), text: &str, err: &str) {

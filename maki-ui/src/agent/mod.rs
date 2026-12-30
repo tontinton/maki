@@ -1843,6 +1843,37 @@ maki.api.register_tool({
         assert!(!app.is_working());
     }
 
+    /// A local tab shows it as one on another host does.
+    #[test]
+    fn a_prompt_of_another_client_waits_in_the_panel_until_its_run() {
+        let (release, hold) = unbounded_channel();
+        let steps = [
+            Step::new(answer(FIRST_ANSWER)).held(hold),
+            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
+        ];
+        let mut world = world(steps);
+        let mut app = tab_of(&world);
+        submit(&mut app, FIRST_PROMPT, Vec::new());
+        let _ = world.next_request();
+        Phone::attach(&world.handles).prompt();
+        let is_phones = |work: &QueuedWork| matches!(work, QueuedWork::Prompt { input, .. } if input.text == SECOND_PROMPT);
+        let said = told_until(&mut world.handles, |update| {
+            is_told(
+                update,
+                |event| matches!(event, SessionEvent::Queue { items } if items.iter().any(|queued| is_phones(&queued.work))),
+            )
+        });
+        let _ = take(&mut app, &world.handles, said);
+        let rows = app.queue.panel_entries(app.told());
+        let rows = rows.iter().map(|row| (&*row.text, row.client.is_some()));
+        assert_eq!(rows.collect::<Vec<_>>(), [(SECOND_PROMPT, true)]);
+
+        release.send(()).expect(GATE_CLOSED);
+        let said = told_until(&mut world.handles, is_nth_end(2));
+        let _ = take(&mut app, &world.handles, said);
+        assert_eq!(app.queue.panel_len(app.told()), 0);
+    }
+
     /// Hears the host up to the update `is_last` picks. The tab has to read as
     /// busy all along, and as in a turn for as long as the host has a run open.
     fn stay_busy_until(

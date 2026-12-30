@@ -46,13 +46,14 @@ use super::Step::{
 use super::wire::{KNOWN_MODEL, Laptop, open_tab};
 use super::world::{A_WHILE, CWD, World};
 use super::{CASES_VAR, MAX_SHRINKS, MAX_STEPS, SEED_VAR, play_until, quiet_step};
+use crate::agent::host::DROPPED_ON;
 use crate::agent::remote::{DELETED, NOT_REOPENED, RemoteTab};
 use crate::agent::shared_queue::QueuedInput;
-use crate::agent::tui_subscriber;
+use crate::agent::{CLIENT_NAME, tui_subscriber};
 use crate::app::elsewhere::policy;
 use crate::app::tests::{drawn_chats, reopen};
 use crate::app::{App, Msg};
-use crate::components::keybindings::key::FORK;
+use crate::components::keybindings::key::{FORK, POP_QUEUE};
 use crate::components::{Action, Status, key};
 use crate::event_loop::{RunNotificationState, follow_host};
 
@@ -73,7 +74,7 @@ const SCROLL: (u16, u16, i32) = (1, 1, 3);
 const SCROLLED: &str = "auto-scroll paused";
 const SPINS: &str = "*";
 /// What starts the line over the input box, or in place of it, and the panel of the
-/// prompts this very tab has queued.
+/// prompts that wait.
 const BELOW: [&str; 2] = ["\u{2500}\u{2500}", "\u{256d} Queue"];
 const HALVES: [&str; 2] = ["AM", "PM"];
 const IS_BILL: [char; 3] = ['\u{2191}', '\u{2193}', '$'];
@@ -282,6 +283,13 @@ impl Seat {
         }
         self.press(KeyCode::Enter);
         self.catch_up().await;
+    }
+
+    /// What the panel says waits, and whether another client sent it.
+    fn waiting(&self) -> Vec<(String, bool)> {
+        let rows = self.app.queue.panel_entries(self.app.told()).into_iter();
+        rows.map(|row| (row.text.into_owned(), row.client.is_some()))
+            .collect()
     }
 
     /// The rows of the main chat, as one text.
@@ -734,6 +742,37 @@ async fn a_question_is_answered_in_one_of_two_terminals(dismisses: bool) {
     }
 }
 
+/// What one of them typed behind a run waits in both, until either of them takes it back.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_that_waits_shows_in_both_terminals() {
+    let script = vec![Turn::tool(CALL, HOLD_TOOL, json!({}))];
+    let (_host, pipes, mut there, state) = seated(script, None).await;
+    let session = SessionId(there.app.state.session.id.to_string());
+    let mut other = Seat::at(pipes, &session, state.path()).await;
+    there.type_line(FIRST).await;
+    there.type_line(SECOND).await;
+    other.catch_up().await;
+    other.type_line(TYPED).await;
+    there.catch_up().await;
+    let rows = |of_other: [bool; 2]| {
+        let texts = [SECOND, TYPED].map(str::to_owned);
+        texts.into_iter().zip(of_other).collect::<Vec<_>>()
+    };
+    assert_eq!(there.waiting(), rows([false, true]));
+    assert_eq!(other.waiting(), rows([true, false]));
+
+    let _ = other.app.update(Msg::Key(POP_QUEUE.to_key_event()));
+    other.catch_up().await;
+    there.catch_up().await;
+
+    assert_eq!(there.waiting(), rows([false, true])[1..]);
+    assert_eq!(other.waiting(), rows([true, false])[1..]);
+    let flash = there.app.flash_text().unwrap_or_default();
+    let dropped = format!("{DROPPED_ON} {CLIENT_NAME}");
+    assert!(flash.contains(&dropped), "{flash}");
+    assert!(flash.contains(SECOND), "{flash}");
+}
+
 /// What he typed, the form he fills in and what he scrolled to stay as they are, from the
 /// break of the link until the tab is back. Only the status bar speaks of it.
 #[test_case(vec![questions()] ; "over_an_open_form")]
@@ -782,7 +821,7 @@ async fn nothing_the_user_does_waits_for_the_host() {
     }
     assert_eq!(there.app.input_box.buffer.value(), SECOND);
     there.press(KeyCode::Enter);
-    assert_eq!(there.app.queue.panel_len(), 1);
+    assert_eq!(there.app.queue.panel_len(there.app.told()), 1);
     there.press(KeyCode::Esc);
     there.press(KeyCode::Esc);
     assert_eq!(there.app.status, Status::Idle);

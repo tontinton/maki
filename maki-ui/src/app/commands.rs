@@ -83,7 +83,7 @@ impl App {
             "/new" => self.start_new_session(cmd.bang),
             "/fork" => self.fork_session(),
             "/queue" => {
-                self.queue.set_focus();
+                self.queue.set_focus_at(0, &self.view);
                 vec![]
             }
             "/model" => self.run_builtin(BuiltinAction::ModelPicker),

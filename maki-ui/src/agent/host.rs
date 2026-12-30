@@ -48,7 +48,7 @@ const ANSWER: &str = "The answer";
 const MAY_BE_LOST: &str = "may not have reached the host";
 const CHANGED_ON: &str = "changed on";
 const ANSWERED_ON: &str = "answered on";
-const ANOTHER_CLIENT: &str = "another client";
+pub(super) const ANOTHER_CLIENT: &str = "another client";
 const ON: &str = "on";
 const OFF: &str = "off";
 const DEFAULT: &str = "default";
@@ -1798,7 +1798,7 @@ mod tests {
         let [first, _] = <[_; 2]>::try_from(told.sent.clone()).unwrap();
         told.hear(RESUMED_AT, queue_of(&told.sent.clone()));
         told.hear(RESUMED_AT, started(RUN, &first));
-        assert_eq!(told.app.queue.panel_len(), 1);
+        assert_eq!(told.app.queue.panel_len(told.app.told()), 1);
 
         let again = streamed(NEW_EPOCH, false, Vec::new());
         let catch_up = CatchUp::after(&LogEpoch(EPOCH.into()), &again);
@@ -1812,7 +1812,7 @@ mod tests {
             told.hear(HEAD, event);
         }
 
-        assert_eq!(told.app.queue.panel_len(), 2);
+        assert_eq!(told.app.queue.panel_len(told.app.told()), 2);
         assert_eq!(told.bubbles(), 1, "{DRAWN_ONCE}");
         told.hear(HEAD, ended(NEXT_RUN));
         told.hear(HEAD, queue_of(slice::from_ref(&first)));
@@ -1874,7 +1874,7 @@ mod tests {
         let [first, second] = <[_; 2]>::try_from(told.sent.clone()).unwrap();
         told.hear(RESUMED_AT, started(RUN, &first));
         told.hear(RESUMED_AT, ended(RUN));
-        told.app.queue.remove(0);
+        told.app.queue.remove(&second);
         assert!(!told.app.is_working());
 
         told.hear(RESUMED_AT, started(NEXT_RUN, &second));

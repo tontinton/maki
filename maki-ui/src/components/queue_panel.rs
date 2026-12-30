@@ -11,11 +11,16 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 
 const ELLIPSIS: &str = "...";
 const QUEUE_LABEL: &str = " Queue ";
-const FOCUSED_HINT: &str = " - Enter to delete";
+const SENT_ON: &str = "sent on";
+const FOCUSED_HINT: &[&str] = &[" - Enter to delete"];
+const POP_HINT: &[&str] = &[" - ", key::POP_QUEUE.label, " to delete"];
+const NO_HINT: &[&str] = &[];
 
 pub struct QueueEntry<'a> {
     pub text: Cow<'a, str>,
     pub color: ratatui::style::Color,
+    /// Who sent it, if another client did.
+    pub client: Option<String>,
 }
 
 pub fn height(queue_len: usize) -> u16 {
@@ -43,17 +48,17 @@ pub fn view(
         .enumerate()
         .map(|(i, entry)| {
             let flat = entry.text.replace('\n', " ");
-            let (style, hint_parts) = if focus == Some(i) {
-                (theme::current().queue_delete, ("", FOCUSED_HINT, ""))
+            let (style, hint) = if focus == Some(i) {
+                (theme::current().queue_delete, FOCUSED_HINT)
             } else if i == 0 && pops {
-                (
-                    Style::new().fg(entry.color),
-                    (" - ", key::POP_QUEUE.label, " to delete"),
-                )
+                (Style::new().fg(entry.color), POP_HINT)
             } else {
-                (Style::new().fg(entry.color), ("", "", ""))
+                (Style::new().fg(entry.color), NO_HINT)
             };
-            truncate_line(&flat, content_width, style, hint_parts)
+            let sender = entry.client.as_ref();
+            let sender = sender.map(|client| format!(" - {SENT_ON} {client}"));
+            let notes = sender.as_deref().into_iter().chain(hint.iter().copied());
+            truncate_line(&flat, content_width, style, &notes.collect::<Vec<_>>())
         })
         .collect();
 
@@ -74,15 +79,11 @@ pub fn view(
     frame.render_widget(paragraph, area);
 }
 
-fn truncate_line(
-    text: &str,
-    max_width: usize,
-    style: Style,
-    hint: (&'static str, &'static str, &'static str),
-) -> Line<'static> {
-    let hint_style = theme::current().tool_dim;
-    let hint_len = hint.0.len() + hint.1.len() + hint.2.len();
-    let available = max_width.saturating_sub(hint_len);
+/// `notes` stand behind the text, which gives way to them.
+fn truncate_line(text: &str, max_width: usize, style: Style, notes: &[&str]) -> Line<'static> {
+    let note_style = theme::current().tool_dim;
+    let notes_len: usize = notes.iter().map(|note| note.len()).sum();
+    let available = max_width.saturating_sub(notes_len);
 
     let (text_span, ellipsis) = if text.len() <= available {
         (Span::styled(text.to_string(), style), None)
@@ -90,17 +91,14 @@ fn truncate_line(
         let truncated_len = text.floor_char_boundary(available.saturating_sub(ELLIPSIS.len()));
         (
             Span::styled(text[..truncated_len].to_string(), style),
-            Some(Span::styled(ELLIPSIS, hint_style)),
+            Some(Span::styled(ELLIPSIS, note_style)),
         )
     };
 
     let mut spans = vec![text_span];
     spans.extend(ellipsis);
-    if hint_len > 0 {
-        spans.push(Span::styled(hint.0, hint_style));
-        spans.push(Span::styled(hint.1, hint_style));
-        spans.push(Span::styled(hint.2, hint_style));
-    }
+    let notes = notes.iter().map(|note| note.to_string());
+    spans.extend(notes.map(|note| Span::styled(note, note_style)));
     Line::from(spans)
 }
 
@@ -126,6 +124,7 @@ mod tests {
             ["first prompt", "a second prompt that runs past the panel"].map(|text| QueueEntry {
                 text: Cow::Borrowed(text),
                 color: ratatui::style::Color::Blue,
+                client: None,
             });
         let mut terminal = Terminal::new(TestBackend::new(36, height(entries.len()))).unwrap();
         terminal
@@ -134,8 +133,7 @@ mod tests {
         insta::assert_snapshot!(snapshot, terminal.backend());
     }
 
-    const HINT: (&str, &str, &str) = (" - hint", "", "");
-    const NO_HINT: (&str, &str, &str) = ("", "", "");
+    const HINT: &[&str] = &[HINT_STR];
     fn style() -> Style {
         Style::new().fg(theme::current().foreground)
     }
@@ -157,12 +155,7 @@ mod tests {
     #[test_case("hello", 20, HINT, &["hello", HINT_STR]                                   ; "hint_short")]
     #[test_case("abcdefghijklmnopqrstuvwxyz", 18, HINT, &["abcdefgh", ELLIPSIS, HINT_STR]  ; "hint_truncated")]
     #[test_case("ab", 9, HINT, &["ab", HINT_STR]                                          ; "hint_exact_fit")]
-    fn truncate_line_cases(
-        input: &str,
-        width: usize,
-        hint: (&'static str, &'static str, &'static str),
-        expected: &[&str],
-    ) {
+    fn truncate_line_cases(input: &str, width: usize, hint: &[&str], expected: &[&str]) {
         assert_eq!(
             span_texts(&truncate_line(input, width, style(), hint)),
             expected

@@ -11,8 +11,8 @@ use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ConfigChange, Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem,
-    QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, ShellId,
-    ToolCallId,
+    QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView,
+    ShellId, ToolCallId,
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
@@ -99,7 +99,8 @@ impl InFlight {
 #[derive(Default)]
 pub(crate) struct MessageQueue {
     shared: Option<TabQueue>,
-    focus: Option<usize>,
+    /// The item the keyboard is on, since the rows above it move without the user.
+    focus: Option<QueueItemId>,
     in_flight: Vec<InFlight>,
 }
 
@@ -373,13 +374,25 @@ impl MessageQueue {
         self.shared.as_ref().map_or(0, |s| s.len())
     }
 
-    pub(crate) fn remove(&mut self, index: usize) {
-        if let Some(ref shared) = self.shared
-            && let Some(item) = shared.remove(index)
-        {
-            self.give_up(|sent| *sent == item);
-            self.clamp_focus();
+    /// The user takes `item` back, his own or that of another client.
+    pub(crate) fn remove(&mut self, item: &QueueItemId) {
+        if let Some(shared) = &self.shared {
+            shared.remove(item);
+            self.give_up(|sent| sent == item);
         }
+    }
+
+    /// By its place in the panel. The focus goes on to the row that takes the place.
+    pub(crate) fn remove_at(&mut self, index: usize, told: &SessionView) {
+        let mut rows = self.panel_items(told);
+        if index >= rows.len() {
+            return;
+        }
+        let removed = rows.remove(index);
+        if self.focus.as_ref() == Some(&removed) {
+            self.focus = rows.get(index).or(rows.last()).cloned();
+        }
+        self.remove(&removed);
     }
 
     /// See [`TabQueue::recover`].
@@ -430,47 +443,48 @@ impl MessageQueue {
         shared.map(TabQueue::take_resend).unwrap_or_default()
     }
 
-    pub(crate) fn focus(&self) -> Option<usize> {
-        self.focus
-    }
-
-    pub(crate) fn set_focus(&mut self) {
-        self.set_focus_at(0);
+    /// The row the keyboard is on. `None` too once a run or another client took it.
+    pub(crate) fn focus(&self, told: &SessionView) -> Option<usize> {
+        let focus = self.focus.as_ref()?;
+        self.panel_items(told).iter().position(|item| item == focus)
     }
 
     pub(crate) fn unfocus(&mut self) {
         self.focus = None;
     }
 
-    pub(crate) fn move_focus_up(&mut self) {
-        if let Some(sel) = self.focus
-            && sel > 0
-        {
-            self.focus = Some(sel - 1);
+    pub(crate) fn move_focus_up(&mut self, told: &SessionView) {
+        if let Some(sel) = self.focus(told) {
+            self.set_focus_at(sel.saturating_sub(1), told);
         }
     }
 
-    pub(crate) fn move_focus_down(&mut self) {
-        if let Some(sel) = self.focus {
-            let len = self.panel_len();
-            if sel + 1 < len {
-                self.focus = Some(sel + 1);
-            }
+    pub(crate) fn move_focus_down(&mut self, told: &SessionView) {
+        if let Some(sel) = self.focus(told) {
+            self.set_focus_at(sel + 1, told);
         }
     }
 
-    pub(crate) fn remove_focused(&mut self) {
-        if let Some(sel) = self.focus {
-            self.remove(sel);
+    pub(crate) fn remove_focused(&mut self, told: &SessionView) {
+        if let Some(sel) = self.focus(told) {
+            self.remove_at(sel, told);
         }
     }
 
-    pub(crate) fn panel_len(&self) -> usize {
-        self.shared.as_ref().map_or(0, |s| s.panel_len())
+    /// The panel has what waits of every client, in the order it runs. `told` is the fold,
+    /// which knows what the others sent.
+    pub(crate) fn panel_len(&self, told: &SessionView) -> usize {
+        self.shared.as_ref().map_or(0, |s| s.panel_len(told))
     }
 
-    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
-        self.shared.as_ref().map_or(vec![], |s| s.panel_entries())
+    fn panel_items(&self, told: &SessionView) -> Vec<QueueItemId> {
+        let shared = self.shared.as_ref();
+        shared.map_or(vec![], |s| s.panel_items(told))
+    }
+
+    pub(crate) fn panel_entries(&self, told: &SessionView) -> Vec<QueueEntry<'static>> {
+        let shared = self.shared.as_ref();
+        shared.map_or(vec![], |s| s.panel_entries(told))
     }
 
     pub(crate) fn text_messages(&self) -> Vec<String> {
@@ -552,18 +566,10 @@ impl MessageQueue {
         )
     }
 
-    fn clamp_focus(&mut self) {
-        let len = self.panel_len();
-        self.focus = match self.focus {
-            Some(_) if len == 0 => None,
-            Some(sel) if sel >= len => Some(len - 1),
-            other => other,
-        };
-    }
-
-    pub(crate) fn set_focus_at(&mut self, index: usize) {
-        if index < self.panel_len() {
-            self.focus = Some(index);
+    /// Leaves the focus where it is if there is no such row.
+    pub(crate) fn set_focus_at(&mut self, index: usize, told: &SessionView) {
+        if let Some(item) = self.panel_items(told).get(index) {
+            self.focus = Some(item.clone());
         }
     }
 }
@@ -657,7 +663,7 @@ impl App {
     /// does not tell of that one, so there it is what this tab sent.
     pub(super) fn active_queue_len(&self) -> usize {
         if self.is_main_chat() {
-            return self.queue.panel_len();
+            return self.queue.panel_len(&self.view);
         }
         let chat = &self.chats[self.active_chat];
         let inbox = chat.control.as_ref();
@@ -672,7 +678,7 @@ impl App {
 
     pub(super) fn active_queue_entries(&self) -> Vec<QueueEntry<'static>> {
         if self.is_main_chat() {
-            return self.queue.panel_entries();
+            return self.queue.panel_entries(&self.view);
         }
         let color = theme::current().foreground;
         let chat = &self.chats[self.active_chat];
@@ -683,13 +689,14 @@ impl App {
             .map(|text| QueueEntry {
                 text: Cow::Owned(text),
                 color,
+                client: None,
             })
             .collect()
     }
 
     pub(super) fn pop_active_queue(&mut self) {
         if self.is_main_chat() {
-            return self.queue.remove(0);
+            return self.queue.remove_at(0, &self.view);
         }
         if let Some(ref control) = self.chats[self.active_chat].control {
             control.remove(0);

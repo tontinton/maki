@@ -250,7 +250,7 @@ impl World {
             app.status
         );
         check!(!app.is_working(), "{NEVER_IDLE}");
-        check!(app.queue.panel_len() == 0, "{PANEL_NOT_EMPTY}");
+        check!(app.queue.panel_len(app.told()) == 0, "{PANEL_NOT_EMPTY}");
         let kept = app.kept();
         check!(
             self.is_tabs_draft(&view.draft, &kept.draft.text),

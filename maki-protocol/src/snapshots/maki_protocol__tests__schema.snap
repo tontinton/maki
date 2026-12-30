@@ -2458,6 +2458,7 @@ expression: catalog()
     "running",
     "done",
     "error",
-    "cancelled"
+    "cancelled",
+    "lost"
   ]
 }

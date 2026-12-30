@@ -488,13 +488,12 @@ impl Wire {
             TypeCompact if self.app.any_overlay_open() => {}
             TypeCompact => self.type_command(COMPACT_COMMAND),
             Remove(nth) => {
-                if let Some(at) = pick(nth, self.app.queue.panel_len()) {
-                    let removed = self.tab.queue.panel_item(at);
-                    self.app.queue.remove(at);
-                    if let Some(item) = removed {
-                        self.waiting.remove(&item);
-                        self.doom(&item, Fate::Removed);
-                    }
+                let own = self.tab.queue.own_panel();
+                if let Some(at) = pick(nth, own.len()) {
+                    let item = &own[at];
+                    self.app.queue.remove(item);
+                    self.waiting.remove(item);
+                    self.doom(item, Fate::Removed);
                 }
             }
             Cancel => {
@@ -1099,7 +1098,9 @@ impl Wire {
         ensure(is_idle && !app.is_working(), || {
             format!("{NEVER_IDLE} as {:?}", app.status)
         })?;
-        ensure(app.queue.panel_len() == 0, || PANEL_NOT_EMPTY.into())?;
+        ensure(app.queue.panel_len(app.told()) == 0, || {
+            PANEL_NOT_EMPTY.into()
+        })?;
         ensure(!self.notifications.waiting_for_drain(), || {
             NEVER_NOTIFIED.into()
         })?;
@@ -1871,7 +1872,8 @@ fn a_prompt_of_a_session_that_is_closed_is_told() {
         ensure(!ran.told && queued.told, || {
             format!("the user is told {:?}", wire.flash())
         })?;
-        ensure(wire.app.queue.panel_len() == 0, || PANEL_NOT_EMPTY.into())
+        let left = wire.app.queue.panel_len(wire.app.told());
+        ensure(left == 0, || PANEL_NOT_EMPTY.into())
     });
 }
 

@@ -697,6 +697,7 @@ mod tests {
 
     mod pickers;
     mod tasks;
+    mod waiting;
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const CWD: &str = "/srv/project";

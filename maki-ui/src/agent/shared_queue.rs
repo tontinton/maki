@@ -1,7 +1,8 @@
 //! The tab's queue as the tab shows it. The queue itself is the host's: the
 //! tab posts each change to the host as it is made, so the host applies
 //! them in the order made. The tab keeps one list of what it sent, from the moment
-//! it is typed until its run ends or it drops. The panel shows what of it waits.
+//! it is typed until its run ends or it drops. The panel shows what of it waits, among what the
+//! host lists for other clients.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -16,8 +17,9 @@ use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
-    DropReason, Image, PermissionAnswer, PermissionRule, PlanFile, PromptInput, QueueItemId,
-    RunCause, RunId, RunRecord, SessionConfig, SessionId, ShellId, SubscriptionId, ToolCallId,
+    DropReason, Image, PermissionAnswer, PermissionRule, PlanFile, PromptInput,
+    QueueItem as HostItem, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionConfig,
+    SessionId, SessionView, ShellId, SubscriptionId, ToolCallId,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::{Leaving, Waiting};
@@ -26,9 +28,11 @@ use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
+use super::host::ANOTHER_CLIENT;
 use super::port::{Acked, SessionPort};
 use super::settings::{Kept, Said, Settings};
 use crate::components::input::Submission;
+use crate::components::question_form::one_line;
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
 
@@ -74,13 +78,6 @@ impl Compaction {
         match &self.trigger {
             CompactTrigger::Manual(extra) => extra.as_deref(),
             CompactTrigger::Requested(_) | CompactTrigger::Auto | CompactTrigger::Overflow => None,
-        }
-    }
-
-    fn label(&self) -> Cow<'static, str> {
-        match self.instructions() {
-            Some(extra) => Cow::Owned(format!("{COMPACT_LABEL} {extra}")),
-            None => Cow::Borrowed(COMPACT_LABEL),
         }
     }
 }
@@ -208,17 +205,63 @@ impl Entry {
 
     fn as_queue_entry(&self) -> QueueEntry<'static> {
         match &self.queued {
-            QueueItem::Message(message) => QueueEntry {
-                text: Cow::Owned(message.text.clone()),
-                color: theme::current().foreground,
-            },
-            QueueItem::Compact(compaction) => QueueEntry {
-                text: compaction.label(),
-                color: theme::current()
-                    .queue
-                    .fg
-                    .unwrap_or(theme::current().foreground),
-            },
+            QueueItem::Message(message) => prompt_entry(message.text.clone()),
+            QueueItem::Compact(compaction) => compact_entry(compaction.instructions()),
+        }
+    }
+}
+
+fn prompt_entry(text: String) -> QueueEntry<'static> {
+    QueueEntry {
+        text: Cow::Owned(text),
+        color: theme::current().foreground,
+        client: None,
+    }
+}
+
+fn compact_entry(instructions: Option<&str>) -> QueueEntry<'static> {
+    let theme = theme::current();
+    QueueEntry {
+        text: match instructions {
+            Some(extra) => Cow::Owned(format!("{COMPACT_LABEL} {extra}")),
+            None => Cow::Borrowed(COMPACT_LABEL),
+        },
+        color: theme.queue.fg.unwrap_or(theme.foreground),
+        client: None,
+    }
+}
+
+/// A row of the panel.
+enum Row<'a> {
+    Own(&'a Entry),
+    /// What another client queued.
+    Other(&'a HostItem),
+}
+
+impl Row<'_> {
+    fn item(&self) -> &QueueItemId {
+        match self {
+            Self::Own(entry) => &entry.item,
+            Self::Other(queued) => &queued.id,
+        }
+    }
+
+    fn as_queue_entry(&self, told: &SessionView) -> QueueEntry<'static> {
+        let queued = match self {
+            Self::Own(entry) => return entry.as_queue_entry(),
+            Self::Other(queued) => queued,
+        };
+        let entry = match &queued.work {
+            QueuedWork::Prompt { input, .. } => prompt_entry(input.text.clone()),
+            QueuedWork::Compact { instructions } => compact_entry(instructions.as_deref()),
+        };
+        let mut clients = told.clients.iter();
+        let client = clients.find(|it| Some(&it.subscription) == queued.by.as_ref());
+        let client = client.map_or(ANOTHER_CLIENT, |it| it.subscriber.client.name.as_str());
+        QueueEntry {
+            text: Cow::Owned(one_line(&entry.text)),
+            client: Some(one_line(client)),
+            ..entry
         }
     }
 }
@@ -307,9 +350,34 @@ impl Entries {
         free.filter(move |entry| !self.taken_back.contains(&entry.item))
     }
 
-    /// The rows of the panel.
+    /// What the panel shows of the tab's own.
     fn panel(&self) -> impl Iterator<Item = &Entry> {
         self.waiting().filter(|entry| entry.visible_in_panel())
+    }
+
+    /// The rows of the panel, in the order they run. That is the host's, and what it does not
+    /// list yet comes last. The queue of the fold also has what the open run took, until its
+    /// message is told.
+    fn rows<'a>(&'a self, told: &'a SessionView) -> Vec<Row<'a>> {
+        let mut own: Vec<&Entry> = self.panel().collect();
+        let open = told.root.runs.last();
+        let open = open.filter(|record| record.ended.is_none());
+        let running = open.map_or(&[][..], |record| record.cause.items());
+        let is_own = |queued: &HostItem| {
+            queued.by.as_ref().is_some_and(|by| self.own.contains(by))
+                || self.sent.iter().any(|entry| entry.item == queued.id)
+        };
+        let mut rows = Vec::new();
+        for queued in &told.queue {
+            let is_gone = running.contains(&queued.id) || self.taken_back.contains(&queued.id);
+            if let Some(at) = own.iter().position(|entry| entry.item == queued.id) {
+                rows.push(Row::Own(own.remove(at)));
+            } else if !is_gone && !is_own(queued) {
+                rows.push(Row::Other(queued));
+            }
+        }
+        rows.extend(own.into_iter().map(Row::Own));
+        rows
     }
 
     /// The part of [`Leaving`] that is about prompts.
@@ -546,17 +614,14 @@ impl TabQueue {
         items
     }
 
-    /// By its place in the panel.
-    pub(crate) fn remove(&self, index: usize) -> Option<QueueItemId> {
-        let item = {
+    /// The user takes `item` back, his own or that of another client.
+    pub(crate) fn remove(&self, item: &QueueItemId) {
+        {
             let mut entries = self.shared.entries();
-            let item = entries.panel().nth(index)?.item.clone();
-            entries.forget_resend(&item);
+            entries.forget_resend(item);
             entries.taken_back.insert(item.clone());
-            item
-        };
+        }
         self.withdraw(item.clone());
-        Some(item)
     }
 
     /// Drops `item` unless it runs already.
@@ -967,11 +1032,11 @@ impl TabQueue {
         .collect()
     }
 
-    /// The item of row `index` of the panel.
+    /// The rows of the panel the tab sent itself.
     #[cfg(test)]
-    pub(super) fn panel_item(&self, index: usize) -> Option<QueueItemId> {
+    pub(super) fn own_panel(&self) -> Vec<QueueItemId> {
         let entries = self.shared.entries();
-        entries.panel().nth(index).map(|entry| entry.item.clone())
+        entries.panel().map(|entry| entry.item.clone()).collect()
     }
 
     /// What the tab posted and no run has yet, by item.
@@ -982,7 +1047,7 @@ impl TabQueue {
         items.map(|entry| entry.item.clone()).collect()
     }
 
-    /// The prompts the panel shows.
+    /// The prompts of the tab that the panel shows.
     pub(crate) fn prompts(&self) -> Vec<Waiting> {
         let entries = self.shared.entries();
         entries.panel().filter_map(Entry::as_waiting).collect()
@@ -993,13 +1058,20 @@ impl TabQueue {
         prompts.map(|(_, text)| text).collect()
     }
 
-    pub(crate) fn panel_len(&self) -> usize {
-        self.shared.entries().panel().count()
+    pub(crate) fn panel_len(&self, told: &SessionView) -> usize {
+        self.shared.entries().rows(told).len()
     }
 
-    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
+    pub(crate) fn panel_items(&self, told: &SessionView) -> Vec<QueueItemId> {
         let entries = self.shared.entries();
-        entries.panel().map(Entry::as_queue_entry).collect()
+        let rows = entries.rows(told);
+        rows.iter().map(|row| row.item().clone()).collect()
+    }
+
+    pub(crate) fn panel_entries(&self, told: &SessionView) -> Vec<QueueEntry<'static>> {
+        let entries = self.shared.entries();
+        let rows = entries.rows(told);
+        rows.iter().map(|row| row.as_queue_entry(told)).collect()
     }
 }
 
@@ -1369,8 +1441,9 @@ mod tests {
         let (tx, _feed) = detached();
         tx.push(item);
         let expected = usize::from(visible);
-        assert_eq!(tx.panel_len(), expected);
-        assert_eq!(tx.panel_entries().len(), expected);
+        let told = SessionView::default();
+        assert_eq!(tx.panel_len(&told), expected);
+        assert_eq!(tx.panel_entries(&told).len(), expected);
     }
 
     #[test]
@@ -1401,7 +1474,7 @@ mod tests {
         let (tab, feed) = detached();
         let item = tab.push(message(FIRST, RUN_ID, false)).unwrap();
         feed.queued(slice::from_ref(&item));
-        tab.remove(0);
+        tab.remove(&item);
         hears(&feed, &item);
 
         let elsewhere = QueueItemId(SECOND.into());
@@ -1416,8 +1489,8 @@ mod tests {
 
     fn untouched(_tab: &TabQueue, _feed: &QueueFeed, _item: &QueueItemId) {}
 
-    fn removed_by_the_user(tab: &TabQueue, _feed: &QueueFeed, _item: &QueueItemId) {
-        tab.remove(0);
+    fn removed_by_the_user(tab: &TabQueue, _feed: &QueueFeed, item: &QueueItemId) {
+        tab.remove(item);
     }
 
     fn cut_by_esc(tab: &TabQueue, _feed: &QueueFeed, _item: &QueueItemId) {
@@ -1466,7 +1539,7 @@ mod tests {
             workflow: false,
         }));
         assert_eq!(
-            tx.panel_entries()[0].text,
+            tx.panel_entries(&SessionView::default())[0].text,
             format!("{COMPACT_LABEL} {GUIDANCE}")
         );
     }
@@ -1525,7 +1598,7 @@ mod tests {
         let (tab, feed) = detached();
         let item = tab.push(message(FIRST, RUN_ID, false)).unwrap();
         feed.dropped(&item, &DropReason::SessionEnded);
-        tab.remove(0);
+        tab.remove(&item);
         assert_eq!(tab.left().taken_back, HashSet::from([item]));
     }
 
