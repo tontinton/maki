@@ -88,7 +88,7 @@ use maki_lua::{
     PluginReach, WinView, is_reserved,
 };
 use maki_protocol::{
-    AskAnswer, AskId, BtwId, CommandKey, Cursor, SessionView, ShellId, ToolCallId,
+    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, SessionView, ShellId, ToolCallId,
 };
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
@@ -1084,6 +1084,9 @@ impl App {
                 .storage_writer
                 .persist(move |dir| persist_thinking(dir, stored)),
         }
+        self.tell_pick(ConfigChange::Thinking {
+            thinking: Some(stored.to_string()),
+        });
         Ok(self.state.thinking)
     }
 
@@ -1093,7 +1096,17 @@ impl App {
             return Err(FAST_UNSUPPORTED_MSG.into());
         }
         self.state.set_fast(fast);
+        // One that waits for the model list goes out once the model is known to have it.
+        if self.state.fast == fast {
+            self.tell_pick(ConfigChange::Fast { on: fast });
+        }
         Ok(())
+    }
+
+    /// See [`SessionState::set_context_window`].
+    pub(crate) fn set_context_window(&mut self, tokens: Option<u32>) {
+        self.state.set_context_window(tokens);
+        self.tell_pick(ConfigChange::ContextWindow { tokens });
     }
 
     /// What `maki.model.get` hands to Lua.

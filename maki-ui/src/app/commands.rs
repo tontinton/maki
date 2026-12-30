@@ -317,7 +317,7 @@ impl App {
             return vec![];
         };
         let catalog = self.state.catalog_context_window();
-        self.state.set_context_window(cap);
+        self.set_context_window(cap);
         self.flash(match cap {
             Some(n) if n < catalog => format!("context window: {n} tokens for this session"),
             Some(n) => format!(

@@ -688,7 +688,7 @@ mod tests {
     use super::*;
     use crate::app::elsewhere::{NO_TASK_MSG, PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, policy};
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes};
-    use crate::app::{Msg, NOT_HERE_MSG};
+    use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{
@@ -896,6 +896,14 @@ mod tests {
             self.app.update(Msg::Key(key(KeyCode::Enter)))
         }
 
+        fn pick_the_hosts_model(&mut self) {
+            self.run("/model", "");
+            for typed in "secret".chars() {
+                self.app.update(Msg::Key(key(KeyCode::Char(typed))));
+            }
+            self.app.update(Msg::Key(key(KeyCode::Enter)));
+        }
+
         /// Enter on `line`, and what the event loop does about it.
         fn run_line(&mut self, line: &str) -> ShellId {
             self.app.input_box.set_input(line);
@@ -1089,6 +1097,23 @@ mod tests {
     fn what_the_user_sets_goes_to_the_host(name: &str, args: &str, change: ConfigChange) {
         let mut there = There::open(view_with(config()));
         assert!(!there.run(name, args).iter().any(acts_here));
+        assert_eq!(there.changes(), [change]);
+        assert_eq!(there.changes(), []);
+    }
+
+    /// The tab shows it already, but another client can have changed it a moment ago.
+    #[test_case(|it| drop(it.run("/thinking", HIGH)), ConfigChange::Thinking { thinking: Some(HIGH.into()) } ; "thinking")]
+    #[test_case(There::pick_the_hosts_model, ConfigChange::Model { model: HOSTS_MODEL.into() } ; "model")]
+    #[test_case(|it| drop(it.run("/context", "default")), ConfigChange::ContextWindow { tokens: None } ; "context")]
+    #[test_case(|it| it.app.set_fast(false).unwrap(), ConfigChange::Fast { on: false } ; "fast")]
+    #[test_case(|it| it.app.set_mode(AppMode::Build), ConfigChange::Mode { mode: Mode::Build } ; "mode")]
+    fn what_the_user_sets_again_goes_to_the_host_too(set: fn(&mut There), change: ConfigChange) {
+        let spec = HOSTS_MODEL.into();
+        let mut there = There::open(SessionView {
+            models: vec![ModelInfo { spec }],
+            ..view_with(config())
+        });
+        set(&mut there);
         assert_eq!(there.changes(), [change]);
         assert_eq!(there.changes(), []);
     }

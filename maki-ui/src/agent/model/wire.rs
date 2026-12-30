@@ -525,14 +525,8 @@ impl Wire {
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
             PickThinking(nth) => {
                 let level = LEVELS[usize::from(nth) % LEVELS.len()];
-                let sent = self.tab.queue.shown_config().and_then(|it| it.thinking);
-                // Ahead of that by what the user picked since the last pass.
-                let shown = self.app.session_config().thinking;
                 self.app.set_thinking(level)?;
-                // One it has already is no change, whatever the phone set meanwhile.
-                if [sent, shown].iter().any(|it| it.as_deref() != Some(level)) {
-                    self.picked = Some(level);
-                }
+                self.picked = Some(level);
             }
             TogglePlan => self.press(KeyCode::Tab),
             Form if self.app.any_overlay_open() => self.app.close_all_overlays(),
@@ -1443,6 +1437,8 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Rest, Say, TypeCompact, Rest, Finish, Rest, Finish, Rest, Restart] ; "a_restart_behind_a_summary")]
 #[test_case(Feed::Forgets, &[Type, Tick, TypeCompact, Finish, Type, Tick, Finish, Restart] ; "a_summary_that_lands_as_the_host_goes")]
 #[test_case(Feed::Kept, &[PickThinking(1), HearAll, PickThinking(2), PickThinking(1)] ; "a_level_picked_back_at_once")]
+#[test_case(Feed::Kept, &[PickThinking(2), Rest, PhoneThinking(1), Tick, PickThinking(2)] ; "a_level_picked_again_as_the_phone_takes_it_back")]
+#[test_case(Feed::Kept, &[PickThinking(1), Rest, PhoneThinking(2), Tick, PickThinking(1)] ; "a_level_picked_again_as_the_phone_picks_another")]
 #[test_case(Feed::Kept, &[Type, Type, Type, RunAll, PhoneRemove(0), Finish, PhoneReopens] ; "a_restart_behind_a_prompt_the_phone_dropped")]
 #[test_case(Feed::Kept, &[Type, Type, Type, Tick, Tick, Tick, PhoneRemove(0), Finish, PhoneReopens] ; "a_restart_behind_a_dropped_prompt_whose_answer_the_link_took")]
 #[test_case(Feed::Forgets, &[Type, Type, Type, Rest, Unplug, PhoneRemove(0), Finish, RunAll, PlugIn, Rest, Call(Quick), Rest, PhoneReopens] ; "a_restart_long_after_a_prompt_the_phone_dropped")]

@@ -186,16 +186,31 @@ impl Settings {
             .into_iter()
             .map(|change| {
                 let key = mint();
-                self.pending
-                    .retain(|pending| !same_setting(&pending.change, &change));
-                self.pending.push(Pending {
-                    change: change.clone(),
-                    key: key.clone(),
-                    is_shown: false,
-                });
+                self.sent(&change, &key);
                 (key, change)
             })
             .collect()
+    }
+
+    /// Whether the user set again what the tab said last, which [`Self::edits`] does not
+    /// find. It goes out under `key` all the same: another client can have changed it
+    /// since, and the tab has yet to hear of that.
+    pub(super) fn repeats(&mut self, change: &ConfigChange, key: &CommandKey) -> bool {
+        let is_told = shows(&self.told, change);
+        if is_told {
+            self.sent(change, key);
+        }
+        is_told
+    }
+
+    fn sent(&mut self, change: &ConfigChange, key: &CommandKey) {
+        self.pending
+            .retain(|pending| !same_setting(&pending.change, change));
+        self.pending.push(Pending {
+            change: change.clone(),
+            key: key.clone(),
+            is_shown: false,
+        });
     }
 
     /// The host's settings, whoever changed them.
@@ -534,6 +549,30 @@ mod tests {
                 ..start()
             }
         );
+    }
+
+    /// The user picks what the tab shows, while the change of another client is on its way.
+    /// His pick goes out behind that one, so it stays.
+    #[test]
+    fn a_setting_picked_again_is_the_last_word() {
+        let mut settings = Settings::new(start());
+        let slow = ConfigChange::Fast { on: false };
+        assert!(settings.repeats(&slow, &key(FIRST)));
+        settings.announced(SessionConfig {
+            fast: true,
+            ..start()
+        });
+        assert_eq!(settings.shown(), start());
+        assert_eq!(settings.unheard(), [slow]);
+        assert!(settings.edits(start(), keys()).is_empty());
+    }
+
+    /// Or it would go out twice.
+    #[test]
+    fn a_new_pick_is_left_to_the_edits() {
+        let mut settings = Settings::new(start());
+        assert!(!settings.repeats(&ConfigChange::Fast { on: true }, &key(FIRST)));
+        assert_eq!(settings.unheard(), []);
     }
 
     /// A refusal takes back only what it refused, to what the host has now,

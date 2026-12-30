@@ -45,8 +45,8 @@ use maki_lua::{
     SessionRequest, TaskRequest, UiAction, UiReply, WinEvent, fetch_provider_usage,
 };
 use maki_protocol::{
-    ApiError, CompactionStage, ListFilter, OpenSession as HostedSession, RunCause, RunOutcome,
-    SessionApi, SessionEvent, SessionInfo, SessionView,
+    ApiError, CompactionStage, ConfigChange, ListFilter, OpenSession as HostedSession, RunCause,
+    RunOutcome, SessionApi, SessionEvent, SessionInfo, SessionView,
 };
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
@@ -2787,7 +2787,7 @@ impl<'t> EventLoop<'t> {
             app.set_fast(fast)?;
         }
         if let Some(window) = context_window {
-            app.state.set_context_window(window);
+            app.set_context_window(window);
             let model = app.state.catalog_model().clone();
             self.apply_model(idx, &model);
         }
@@ -3000,6 +3000,9 @@ impl<'t> EventLoop<'t> {
     fn apply_pick(&mut self, idx: usize, spec: String, model: &Model, origin: PickOrigin) {
         let picked = model.spec();
         self.apply_model(idx, model);
+        self.sessions[idx].app.tell_pick(ConfigChange::Model {
+            model: picked.clone(),
+        });
         self.ctx
             .picker_memory
             .record_recent(&spec, &self.ctx.model_policy);

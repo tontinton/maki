@@ -810,6 +810,16 @@ impl TabQueue {
         }
     }
 
+    /// The user set what `change` says. If that is what the tab said last it goes out now,
+    /// and else with the next [`Self::sync_config`].
+    pub(crate) fn pick(&self, change: ConfigChange) {
+        let key = mint_key();
+        let settings = self.shared.settings();
+        if settings.is_some_and(|mut settings| settings.repeats(&change, &key)) {
+            self.ask_change(key, change);
+        }
+    }
+
     /// Tells the host what else the session keeps and it does not know yet, see
     /// [`Said::news`]. Called after [`Self::sync_config`], since in plan mode the
     /// host takes no plan file but the one its mode names.

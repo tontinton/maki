@@ -24,7 +24,7 @@ use maki_lua::{
     BuiltinAction, EventHandle, HintReader, InputRulesReader, KeymapReader, LuaCommandReader,
 };
 use maki_protocol::{
-    BackgroundMode, CommandInfo, CommittedMessage, DraftWriters, ExcludedTools,
+    BackgroundMode, CommandInfo, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools,
     Mode as SessionMode, OpenSession, PlanFile, Policy, ProjectAnswers as ToldAnswers,
     QuestionMode, Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
     StartConfig,
@@ -804,13 +804,14 @@ impl App {
     /// The user picks a model of the host, which says itself what level goes with it.
     fn pick_told_model(&mut self, spec: String) {
         let told = SessionConfig {
-            model: spec,
+            model: spec.clone(),
             ..self.session_config()
         };
         let known = Model::from_spec(&told.model);
         let model = known.unwrap_or_else(|_| unknown_model(&told.model));
         self.state.update_model(&model);
         self.takes_as_told(told);
+        self.tell_pick(ConfigChange::Model { model: spec });
     }
 
     /// Tiers and logins are the host's own. Which providers are folded stays with the

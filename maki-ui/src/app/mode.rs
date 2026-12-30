@@ -9,7 +9,7 @@ use crate::components::DisplayMessage;
 use crate::theme;
 use maki_agent::{AgentInput, AgentMode, InputSource};
 use maki_lua::agent_autocmd::HostEvent;
-use maki_protocol::{Mode as SessionMode, SessionConfig};
+use maki_protocol::{ConfigChange, Mode as SessionMode, SessionConfig};
 use maki_providers::{Model, RequestOptions, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::plans;
@@ -183,6 +183,8 @@ impl App {
             Mode::Plan => self.enter_plan(),
             Mode::Build => self.state.mode = Mode::Build,
         }
+        let mode = self.session_config().mode;
+        self.tell_pick(ConfigChange::Mode { mode });
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {

@@ -10,8 +10,9 @@ use std::time::Duration;
 use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem, QueueItemId,
-    QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, ShellId, ToolCallId,
+    ConfigChange, Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem,
+    QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, ShellId,
+    ToolCallId,
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
@@ -719,6 +720,15 @@ impl App {
         if let Some(shared) = self.attached_queue() {
             shared.sync_config(self.session_config());
             shared.sync_kept(self.kept(), draft_gap);
+        }
+    }
+
+    /// For a setting the user names. The host hears of it also if the tab shows it already,
+    /// or a change of another client that is on its way here would undo it. A toggle needs
+    /// none of this, as it always changes what the tab shows.
+    pub(crate) fn tell_pick(&self, change: ConfigChange) {
+        if let Some(shared) = self.attached_queue() {
+            shared.pick(change);
         }
     }
 
