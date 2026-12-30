@@ -20,6 +20,7 @@ const PRE_TAG: &str = "pre";
 const IMG_TAG: &str = "img";
 const ANCHOR_TAG: &str = "a";
 const DATA_URI_SCHEME: &str = "data:";
+const PARAGRAPH_BREAK: &str = "\n\n";
 /// Elements that sit inside a line of text. Every other element starts and
 /// ends a line.
 const INLINE_TAGS: [&str; 32] = [
@@ -50,6 +51,17 @@ fn content_root<'a>(tree: &'a Tree, root_tags: &[String]) -> Node<'a> {
                 .is_some_and(|tag| root_tags.iter().any(|root| root == tag))
         })
         .unwrap_or(document)
+}
+
+/// A `pre` with nothing to read in it would leave an empty code block behind.
+fn pre_to_markdown(handlers: &dyn Handlers, pre: &Element) -> Option<HandlerResult> {
+    let block = handlers.fallback(pre)?;
+    let is_blank = block.content.chars().all(|c| c == '`' || c.is_whitespace());
+    Some(if is_blank {
+        PARAGRAPH_BREAK.into()
+    } else {
+        block
+    })
 }
 
 /// The data of an embedded image is kilobytes nobody can read as text, so only
@@ -87,6 +99,7 @@ fn anchor_to_markdown(handlers: &dyn Handlers, anchor: &Element) -> Option<Handl
 
 /// Convert an HTML string to Markdown.
 /// Useful for cleaning up web content fetched with `maki.webfetch`.
+/// A `pre` becomes a fenced code block, with or without a `code` element in it.
 /// An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
 /// Line numbers in a `pre` that link to themselves, as on docs.rs source pages, are dropped.
 /// Invalid UTF-8 becomes U+FFFD.
@@ -116,6 +129,7 @@ async fn html_to_markdown(
         spawn_blocking(move || {
             let mut builder = HtmlToMarkdown::builder()
                 .options(Options {
+                    bare_pre_as_code_block: true,
                     bullet_list_marker: BulletListMarker::Dash,
                     ul_bullet_spacing: LIST_MARKER_SPACING,
                     ol_number_spacing: LIST_MARKER_SPACING,
@@ -123,6 +137,7 @@ async fn html_to_markdown(
                     nesting_depth_limit: NestingDepthLimit::Omit(MAX_NESTING),
                     ..Options::default()
                 })
+                .add_handler(vec![PRE_TAG], pre_to_markdown)
                 .add_handler(vec![IMG_TAG], image_to_markdown)
                 .add_handler(vec![ANCHOR_TAG], anchor_to_markdown);
             // htmd asserts on an empty tag list.
@@ -446,6 +461,7 @@ mod tests {
     use mlua::Function;
     use test_case::test_case;
 
+    const SPHINX_CODE: &[u8] = b"<div class=\"highlight\"><pre><span></span><span class=\"c1\"># Expected output:</span>\n<span class=\"nb\">print</span><span class=\"p\">()</span>\n</pre></div>";
     const PATHS: [&str; 3] = ["maki-ui/src/main.rs", "README.md", "docs/index.html"];
     const LATIN1_HTML: &[u8] = b"<h1>caf\xe9</h1>";
     const LOSSY_MARKDOWN: &str = "# caf\u{fffd}";
@@ -464,7 +480,7 @@ mod tests {
     const CODE_IN_LAYOUT_TABLE: &[u8] = b"<table><tr><td>1</td><td><pre><code>| id  | name |\n| --- | ---- |\n| 1   | a    |</code></pre></td></tr></table>";
     const ALIGNED_CODE: &str = "1\n\n```\n| id  | name |\n| --- | ---- |\n| 1   | a    |\n```";
     const LISTS: &[u8] = b"<ul><li>one<ul><li>nested</li></ul></li></ul><ol><li>first</li></ol><pre>| kept    |</pre>";
-    const COMPACT_LISTS: &str = "- one\n  - nested\n\n1. first\n\n| kept    |";
+    const COMPACT_LISTS: &str = "- one\n  - nested\n\n1. first\n\n```\n| kept    |\n```";
     const RUSTDOC_LISTING: &str = "<pre><code><a href=#1 id=1 data-nosnippet>1</a>fn main() {\n<a href=#2 id=2 data-nosnippet>2</a>}</code></pre>";
     const RFC_HEADING: &str =
         r##"<pre><a class="selflink" id="section-1" href="#section-1">1</a>.  Intro</pre>"##;
@@ -604,7 +620,7 @@ mod tests {
     }
 
     #[test_case(RUSTDOC_LISTING, "```\nfn main() {\n}\n```" ; "rustdoc_listing")]
-    #[test_case(RFC_HEADING, "[1](#section-1).  Intro" ; "section_number_is_kept")]
+    #[test_case(RFC_HEADING, "```\n[1](#section-1).  Intro\n```" ; "section_number_is_kept")]
     #[test_case(NUMBERED_PARAGRAPH, "[1](#1) body" ; "number_outside_pre_is_kept")]
     #[tokio::test]
     async fn markdown_drops_line_numbers(html: &str, expected: &str) {
@@ -626,6 +642,14 @@ mod tests {
     fn root_tags_narrow_text_to_one_element(html: &str, expected: &str) {
         let root_tags = ROOT_TAGS.map(str::to_owned);
         assert_eq!(visible_text(html, &[], &root_tags).unwrap(), expected);
+    }
+
+    #[test_case(SPHINX_CODE, "```\n# Expected output:\nprint()\n```" ; "comment_is_no_heading")]
+    #[test_case(b"a<pre>\n \n</pre>b", "a\n\nb" ; "blank_leaves_nothing")]
+    #[test_case(b"<ul><li>run<pre>ls</pre></li></ul>", "- run\n\n  ```\n  ls\n  ```" ; "in_a_list")]
+    #[tokio::test]
+    async fn pre_without_code_is_a_code_block(input: &[u8], expected: &str) {
+        assert_eq!(to_markdown(input, None).await, expected);
     }
 
     fn to_text(html: &str) -> String {
