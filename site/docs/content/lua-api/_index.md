@@ -6557,6 +6557,7 @@ Convert an HTML string to Markdown.
 Useful for cleaning up web content fetched with `maki.webfetch`.
 An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
 Invalid UTF-8 becomes U+FFFD.
+Elements nested more than 256 levels deep are dropped.
 
 **Parameters:**
 
