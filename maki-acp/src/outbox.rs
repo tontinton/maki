@@ -33,7 +33,7 @@ pub(crate) const TAKEN_BACK: &str = "taken back before it went out";
 pub(crate) const CLOSED: &str = "the session was left before the host answered";
 
 /// Whether `error` is about a prompt that was taken back or a command line, with its answer
-/// lost, and what the host tells next says whether it ran.
+/// lost. What the host tells says whether it ran, for a prompt what it told by then.
 pub fn is_unanswered(error: &ApiError) -> bool {
     matches!(error, ApiError::Transport { message } if message == UNANSWERED)
 }
@@ -73,6 +73,8 @@ struct Entry {
     /// live one the answer is lost, and the host may have acted on it.
     sent: Option<StreamTag>,
     reply: oneshot::Sender<Acked>,
+    /// Those of the prompt this one takes back, see [`Queue::leave_to_removals`].
+    taken_back: Vec<oneshot::Sender<Acked>>,
 }
 
 /// Whether `command` is refused out of reach of the host, as the session may have moved on
@@ -129,21 +131,48 @@ impl Queue {
             params,
             sent: None,
             reply,
+            taken_back: Vec::new(),
         };
         let ack = async move { answer.await.unwrap_or_else(|_| Err(transport(CLOSED))) };
         (entry, ack.boxed())
     }
 
     /// Answers every command `which` picks out, and says whether there was one. A caller
-    /// that let go of the ack needs no answer. Each change of the list ends here, so this
-    /// also tells how many are left.
+    /// that let go of the ack needs no answer. Each change of the list ends here or in
+    /// [`Self::leave_to_removals`], so both also tell how many are left.
     fn settle(&mut self, acked: &Acked, which: impl Fn(&Entry) -> bool) -> bool {
         let before = self.entries.len();
         for entry in self.entries.extract_if(.., |entry| which(entry)) {
             let _ = entry.reply.send(acked.clone());
+            for prompt in entry.taken_back {
+                let _ = prompt.send(Err(transport(UNANSWERED)));
+            }
         }
         self.waiting.send_replace(self.entries.len());
         self.entries.len() < before
+    }
+
+    /// The user took a prompt back whose answer `is_lost`. Sent again it would run before the
+    /// host reads that, so only the removal goes. If just the stream dropped, the prompt still
+    /// waits its turn on the host, ahead of its removal. So nobody knows what became of it
+    /// before that one is answered, and both are answered then.
+    fn leave_to_removals(&mut self, is_lost: impl Fn(&Entry) -> bool) {
+        let commands = self.entries.iter().map(|entry| &entry.params.command);
+        let items = commands.filter_map(taken_back_by);
+        let items: HashSet<String> = items.map(|item| item.0.clone()).collect();
+        let is_left = |entry: &mut Entry| is_lost(entry) && items.contains(&entry.params.key.0);
+        let prompts: Vec<Entry> = self.entries.extract_if(.., is_left).collect();
+        for prompt in prompts {
+            let mut entries = self.entries.iter_mut();
+            let removal = entries.find(|entry| {
+                let item = taken_back_by(&entry.params.command);
+                item.is_some_and(|item| item.0 == prompt.params.key.0)
+            });
+            if let Some(removal) = removal {
+                removal.taken_back.push(prompt.reply);
+            }
+        }
+        self.waiting.send_replace(self.entries.len());
     }
 }
 
@@ -290,14 +319,7 @@ impl Inner {
     fn flush(&self, queue: &mut Queue, live: Option<Live>) {
         let stream = live.as_ref().map(|(_, stream)| *stream);
         let is_on_its_way = |entry: &Entry| stream.is_some() && entry.sent == stream;
-        // The user took a prompt back whose answer the link took. Sent again it would run
-        // before the host reads that, so only the removal goes.
-        let commands = queue.entries.iter().map(|entry| &entry.params.command);
-        let items = commands.filter_map(taken_back_by);
-        let taken_back: HashSet<String> = items.map(|item| item.0.clone()).collect();
-        queue.settle(&Err(transport(UNANSWERED)), |entry| {
-            !is_on_its_way(entry) && taken_back.contains(&entry.params.key.0)
-        });
+        queue.leave_to_removals(|entry| !is_on_its_way(entry));
         let Some(live) = live else {
             return;
         };

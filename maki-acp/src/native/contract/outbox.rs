@@ -81,6 +81,7 @@ const NOT_RESENT: &str = "the client did not send the command again under its ke
 const NOT_TAKEN_BACK: &str = "a prompt taken back was not dropped at once";
 const STALE: &str = "an answer of the host before was taken for the next one's";
 const EARLY: &str = "a kept command was settled while the host was away";
+const OVER_TOO_EARLY: &str = "a prompt passed for over while it may wait on the host";
 const FOLLOWED: &str = "the client follows the session until the test ends";
 
 type Acked = Result<CommandAck, ApiError>;
@@ -987,11 +988,41 @@ async fn a_prompt_taken_back_after_a_lost_ack_is_not_sent_again() {
     sleep(TICK).await;
     let removal = remove(QueueItemId(FIRST.into()));
     let _removed = outbox.post(key(SECOND), removal.clone());
-    assert_eq!(prompted.now_or_never(), Some(Err(transport(UNANSWERED))));
 
     let _next = come_back(&remote, &mut second, &outbox).await;
-    let (_, sent) = guarded(take_send(&mut second)).await;
+    let (asked, sent) = guarded(take_send(&mut second)).await;
     assert_eq!((sent.key, sent.command), (key(SECOND), removal));
+    accept(&mut second, &asked).await;
+    assert_eq!(guarded(prompted).await, Err(transport(UNANSWERED)));
+}
+
+/// Only the stream dropped, so the host still has both, and other commands may be ahead of
+/// them. The prompt can run until the host answers what takes it back.
+#[test_case(remove ; "removed")]
+#[test_case(|item| cancel(CancelTarget::Item { item }) ; "cancelled")]
+#[tokio::test(start_paused = true)]
+async fn a_prompt_taken_back_is_not_over_ahead_of_its_removal(
+    take_back: fn(QueueItemId) -> Command,
+) {
+    let (dialer, [mut host]) = scripted::<1>();
+    let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
+    let outbox = Outbox::new(&remote, &subscription);
+    let mut prompted = outbox.post(key(FIRST), prompt());
+    let _removed = outbox.post(key(SECOND), take_back(QueueItemId(FIRST.into())));
+    for _ in 0..2 {
+        take_send(&mut host).await;
+    }
+    end_first_stream(&mut host, subscription).await;
+
+    let next = subscribe_as(&remote, &mut host, SUBSCRIPTION).await;
+    outbox.subscribed(&next);
+    let (asked, sent) = guarded(take_send(&mut host)).await;
+    assert_eq!(sent.key, key(SECOND));
+    sleep(SETTLE).await;
+    assert_eq!((&mut prompted).now_or_never(), None, "{OVER_TOO_EARLY}");
+
+    accept(&mut host, &asked).await;
+    assert_eq!(guarded(prompted).await, Err(transport(UNANSWERED)));
 }
 
 /// Both were on their way as the link broke, so the host may have neither. It would run
@@ -1009,13 +1040,13 @@ async fn a_prompt_taken_back_on_its_way_is_not_sent_again(take_back: fn(QueueIte
     let removed = outbox.post(key(SECOND), removal.clone());
     take_send(&mut first).await;
     drop(first);
-    assert_eq!(guarded(prompted).await, Err(transport(UNANSWERED)));
 
     let _next = come_back(&remote, &mut second, &outbox).await;
     let (asked, sent) = guarded(take_send(&mut second)).await;
     assert_eq!((sent.key, sent.command), (key(SECOND), removal));
     accept(&mut second, &asked).await;
     assert_eq!(guarded(removed).await, Ok(CommandAck::Accepted));
+    assert_eq!(guarded(prompted).await, Err(transport(UNANSWERED)));
 }
 
 /// The host may have run it. The user hears so once there is a stream that can tell, and what

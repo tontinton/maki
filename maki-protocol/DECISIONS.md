@@ -438,8 +438,9 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   missing one. If the catch-up does not tell of it, the user hears that it may have run.
   Nothing else sends a command again: a host that refuses one with `Ended` or `NotSubscribed`
   ends the stream too, and that leads to the next subscription. A prompt that was taken back
-  meanwhile stays away, and only its removal goes. Out of reach of the host a command waits, but
-  for a few that must not act late, like a rewind, which are refused at once.
+  meanwhile stays away, and only its removal goes. It may still wait on the host ahead of that, so
+  the client counts it as over only once the removal is answered. Out of reach of the host a
+  command waits, but for a few that must not act late, like a rewind, which are refused at once.
   Once the client read all the host tells, a prompt the host took is over if neither the queue nor
   the open run has it.
 - A resend is known only while its prompt is in the transcript. Once a compaction or a rewind
