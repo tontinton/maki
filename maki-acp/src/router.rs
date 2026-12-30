@@ -70,8 +70,8 @@ const ESC: char = '\x1b';
 const CSI_START: char = '[';
 const KEPT_CONTROLS: [char; 2] = ['\n', '\t'];
 /// A child closes its sessions on end of input, `SessionEnd` hooks included, and
-/// then waits for their last writes.
-pub(crate) const SHUTDOWN_GRACE: Duration = WRITER_DRAIN.saturating_add(Duration::from_secs(10));
+/// then waits for their last writes, of usage and telemetry too.
+pub(crate) const SHUTDOWN_GRACE: Duration = WRITER_DRAIN.saturating_add(Duration::from_secs(15));
 /// How long `session/list` waits for each worker's pages. A worker scans the
 /// store, which reads every session file with a cold cache.
 const LIST_WAIT: Duration = Duration::from_secs(10);

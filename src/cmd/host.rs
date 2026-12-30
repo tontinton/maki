@@ -40,6 +40,6 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     let host = Arc::new(LocalHost::new(params));
     listening.serve(host, IDLE_LIMIT, interrupt.stop()).await;
     teardown.finish(stack.plugin_host);
-    interrupt.exit_if_caught();
+    interrupt.exit_if_caught().await;
     Ok(())
 }

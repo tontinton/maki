@@ -319,7 +319,7 @@ async fn ask_there(host: &str, folder: &Path) -> Result<()> {
     SSH_PID.store(0, Ordering::Release);
     match status.code() {
         Some(0) => Ok(()),
-        Some(INTERRUPTED_EXIT_CODE) => crate::exit(INTERRUPTED_EXIT_CODE),
+        Some(INTERRUPTED_EXIT_CODE) => crate::exit(INTERRUPTED_EXIT_CODE).await,
         _ => bail!("{NOT_ASKED} {host}: {status}"),
     }
 }
@@ -335,7 +335,7 @@ pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Re
     if asks {
         let policy = serve::client_settings(no_jit).await?.trust;
         if project_trust::has_open_question(&storage, &folder, &policy) {
-            crate::exit(OPEN_QUESTION_EXIT_CODE);
+            crate::exit(OPEN_QUESTION_EXIT_CODE).await;
         }
     }
     let place = Place::of(&storage, &folder)?;
@@ -360,7 +360,7 @@ pub async fn tui(mut cli: Cli, target: Target) -> Result<()> {
         Err(_) => {
             hang_up();
             modes.restore();
-            interrupt.exit_if_caught();
+            interrupt.exit_if_caught().await;
             return Ok(());
         }
     };
@@ -369,7 +369,7 @@ pub async fn tui(mut cli: Cli, target: Target) -> Result<()> {
         say(&farewell(&target, &left));
         left.result
     });
-    interrupt.exit_if_caught();
+    interrupt.exit_if_caught().await;
     result
 }
 
@@ -448,7 +448,7 @@ pub async fn acp(cli: Cli) -> Result<()> {
         stop: interrupt.stop(),
     })
     .await?;
-    interrupt.exit_if_caught();
+    interrupt.exit_if_caught().await;
     Ok(())
 }
 

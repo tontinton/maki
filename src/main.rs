@@ -20,6 +20,9 @@ use std::io::{self, Write as _};
 use std::time::Duration;
 
 use clap::Parser;
+use maki_storage::usage;
+use tokio::time::timeout;
+use tracing::warn;
 
 use cli::Cli;
 use maki_acp::router::plain_text;
@@ -27,6 +30,9 @@ use maki_acp::router::plain_text;
 /// Every tool maki starts would inherit this secret, and could use it to leave
 /// the terminal a command to run after a restart (OSC 7577).
 const RESUME_TOKEN_VAR: &str = "OSC7577_TOKEN";
+/// How long the last usage rounds may take to reach disk before maki stops
+/// waiting.
+const USAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a final telemetry export may take before maki stops waiting.
 const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// A command that returned an error, or a `--print` run that ended in one.
@@ -72,12 +78,15 @@ async fn run() {
             FAILURE_EXIT_CODE
         }
     };
-    exit(code)
+    exit(code).await
 }
 
-/// Detached export tasks die with the process, and exiting skips every
-/// destructor, so they are drained first.
-fn exit(code: i32) -> ! {
+/// Pending usage rounds and detached export tasks die with the process, and
+/// exiting skips every destructor, so they are drained first.
+async fn exit(code: i32) -> ! {
+    if timeout(USAGE_FLUSH_TIMEOUT, usage::flush()).await.is_err() {
+        warn!("usage rounds did not reach disk within {USAGE_FLUSH_TIMEOUT:?}");
+    }
     maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
     exit_at_once(code)
 }

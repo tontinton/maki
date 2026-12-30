@@ -1782,7 +1782,7 @@ mod tests {
     };
     use maki_storage::plans::plans_dir;
     use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent};
-    use maki_storage::usage::usage_scan;
+    use maki_storage::usage::{flush, usage_scan};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -3360,7 +3360,8 @@ maki.api.register_tool({
         script.extend((0..DELEGATE_ROUNDS + 3).map(|_| Turn::Text(REPLY)));
         let provider = ScriptedProvider::new(script);
         let (_plugins, host) = plugin_host(DELEGATE_SRC, provider.clone(), &state);
-        let ledger = |id: &SessionId| {
+        let ledger = async |id: &SessionId| {
+            flush().await;
             let id = session_ref(id).unwrap().id();
             let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
             rows.remove(&id).unwrap_or_default()
@@ -3369,7 +3370,7 @@ maki.api.register_tool({
 
         send(&host, &subscription, FIRST, prompt()).await;
         let ran = events_until(&mut subscription, root_run_ended).await;
-        let rows = ledger(&session);
+        let rows = ledger(&session).await;
         assert_eq!(rows.len(), DELEGATE_ROUNDS, "{NOT_ONCE}");
         let input = rows.iter().map(|row| row.usage.input).sum::<u64>();
         assert_eq!(input, last_usage(&ran).1.input);
@@ -3381,11 +3382,19 @@ maki.api.register_tool({
         let compact = Command::Compact { instructions: None };
         send(&host, &subscription, SECOND, compact).await;
         events_until(&mut subscription, root_run_ended).await;
-        assert_eq!(ledger(&session).len(), DELEGATE_ROUNDS + 1, "{NOT_ONCE}");
+        assert_eq!(
+            ledger(&session).await.len(),
+            DELEGATE_ROUNDS + 1,
+            "{NOT_ONCE}"
+        );
 
         host.close(session.clone()).await.unwrap();
         let resumed = resume_id(&host, session.clone()).await;
-        assert_eq!(ledger(&session).len(), DELEGATE_ROUNDS + 1, "{NOT_ONCE}");
+        assert_eq!(
+            ledger(&session).await.len(),
+            DELEGATE_ROUNDS + 1,
+            "{NOT_ONCE}"
+        );
         let mut subscription = attach(&host, &resumed, interactive()).await;
         send(&host, &subscription, THIRD, prompt()).await;
         events_until(&mut subscription, root_run_ended).await;
@@ -3403,12 +3412,16 @@ maki.api.register_tool({
             mcp_servers: Vec::new(),
         };
         let fork = host.open(fork).await.unwrap().id;
-        assert!(ledger(&fork).is_empty(), "{NOT_ONCE}");
+        assert!(ledger(&fork).await.is_empty(), "{NOT_ONCE}");
         let mut subscription = attach(&host, &fork, interactive()).await;
         send(&host, &subscription, FIRST, prompt()).await;
         events_until(&mut subscription, root_run_ended).await;
-        assert_eq!(ledger(&fork).len(), 1, "{NOT_ONCE}");
-        assert_eq!(ledger(&session).len(), DELEGATE_ROUNDS + 2, "{NOT_ONCE}");
+        assert_eq!(ledger(&fork).await.len(), 1, "{NOT_ONCE}");
+        assert_eq!(
+            ledger(&session).await.len(),
+            DELEGATE_ROUNDS + 2,
+            "{NOT_ONCE}"
+        );
         assert_eq!(provider.requests(), DELEGATE_ROUNDS + 3);
         host.close(fork).await.unwrap();
         host.close(session).await.unwrap();

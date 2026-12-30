@@ -469,7 +469,7 @@ mod tests {
     use maki_server::{AttachedStack, HostParams, LocalHost};
     use maki_storage::id::SessionRef;
     use maki_storage::sessions::{SESSIONS_DIR, StoredEffect, StoredThinking};
-    use maki_storage::usage::usage_scan;
+    use maki_storage::usage::{flush, usage_scan};
     use maki_storage::{StateDir, paths};
     use serde_json::json;
     use tempfile::TempDir;
@@ -2764,6 +2764,7 @@ maki.api.register_tool({
         let mut app = tab_of(&world);
         let id = load_blank(&mut app, &mut world.handles);
         let ledger = || {
+            runtime().block_on(flush());
             let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
             rows.remove(&id).unwrap_or_default()
         };

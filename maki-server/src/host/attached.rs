@@ -517,7 +517,7 @@ mod tests {
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ThinkingConfig};
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
-    use maki_storage::usage::usage_scan;
+    use maki_storage::usage::{flush, usage_scan};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Notify;
@@ -838,6 +838,7 @@ mod tests {
         }
         assert_eq!(view.cwd.as_deref(), Some(&*elsewhere));
         assert_eq!(Some(view.root.totals.usage), spent, "{UNBILLED}");
+        flush().await;
         let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
         let rows = rows.remove(&id).unwrap();
         let billed: Vec<&str> = rows.iter().map(|row| &*row.cwd).collect();

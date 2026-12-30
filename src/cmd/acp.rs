@@ -39,7 +39,7 @@ pub async fn run(cli: Cli, attach: bool) -> Result<()> {
     })
     .await?;
     teardown.finish(stack.plugin_host);
-    interrupt.exit_if_caught();
+    interrupt.exit_if_caught().await;
     Ok(())
 }
 

@@ -737,6 +737,131 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
     );
 }
 
+/// A turn ending does not retire the list by itself. The list is cleared only
+/// when the turn ended normally and nothing is left to do on it. Anything else
+/// keeps the panel up.
+#[test_case("finished", json!([{ "content": TODO_ITEM, "status": "completed" }]), true ; "finished_all_done")]
+#[test_case("finished", json!([
+    { "content": TODO_ITEM, "status": "completed" },
+    { "content": "second", "status": "cancelled" },
+]), true ; "finished_no_open_items")]
+#[test_case("finished", json!([{ "content": TODO_ITEM, "status": "in_progress" }]), false ; "finished_in_progress")]
+#[test_case("cancelled", json!([{ "content": TODO_ITEM, "status": "completed" }]), false ; "cancelled")]
+#[test_case("max_tokens", json!([{ "content": TODO_ITEM, "status": "completed" }]), false ; "max_tokens")]
+fn todo_turn_end_retires_only_finished_lists(reason: &str, todos: Value, expected_cleared: bool) {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
+    let input = json!({ "todos": todos });
+    let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.session_id = Some(session_ref());
+    let tool = &reg.get(TODO_TOOL).unwrap().tool;
+    runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
+
+    let sid = session_ref().id().to_string();
+    let focus = json!({ "session_id": sid, "id": maki_agent::tools::MAIN_TASK_ID });
+    fire_autocmd(&host.event_handle(), "TaskFocusChanged", focus.clone());
+    host.load_source("barrier", "").unwrap();
+
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let mut cmd_rx = loop {
+        match ui.try_recv() {
+            Ok(UiAction::OpenWin { config, cmd_rx, .. }) if config.split == Split::Panel => {
+                break cmd_rx;
+            }
+            Ok(_) => {}
+            Err(_) => panic!("no todo panel was opened"),
+        }
+    };
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TurnEnd",
+        json!({ "session_id": sid, "reason": reason }),
+    );
+    host.load_source("barrier", "").unwrap();
+    fire_autocmd(&host.event_handle(), "TaskFocusChanged", focus);
+    host.load_source("barrier", "").unwrap();
+
+    let last_visible = iter::from_fn(|| cmd_rx.try_recv().ok())
+        .filter(|cmd| matches!(cmd, WinCommand::SetVisible(_)))
+        .last();
+    if expected_cleared {
+        assert!(
+            matches!(last_visible, Some(WinCommand::SetVisible(false))),
+            "the finished list was not retired, the panel was left shown",
+        );
+    } else {
+        assert!(
+            matches!(last_visible, Some(WinCommand::SetVisible(true))),
+            "the list did not survive the turn end, the panel was left hidden",
+        );
+    }
+}
+
+/// A finished list must be retired even when another chat is on screen, or it
+/// pops back up on the next tab switch. Ending the turn on a subagent's chat
+/// still sweeps the main list.
+#[test]
+fn todo_turn_end_sweeps_lists_of_other_chats() {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
+    let tool = &reg.get(TODO_TOOL).unwrap().tool;
+    let sid = session_ref().id().to_string();
+
+    let mut main_ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    main_ctx.session_id = Some(session_ref());
+    let main_input = json!({ "todos": [{ "content": TODO_ITEM, "status": "completed" }] });
+    runtime().block_on(tool.parse(&main_input).unwrap().execute(&main_ctx));
+
+    let mut sub_ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    sub_ctx.session_id = Some(session_ref());
+    sub_ctx.task_id = Some(Arc::from("sub-1"));
+    let sub_input = json!({ "todos": [{ "content": "sub", "status": "in_progress" }] });
+    runtime().block_on(tool.parse(&sub_input).unwrap().execute(&sub_ctx));
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TaskFocusChanged",
+        json!({ "session_id": sid, "id": "sub-1" }),
+    );
+    host.load_source("barrier", "").unwrap();
+
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let mut cmd_rx = loop {
+        match ui.try_recv() {
+            Ok(UiAction::OpenWin { config, cmd_rx, .. }) if config.split == Split::Panel => {
+                break cmd_rx;
+            }
+            Ok(_) => {}
+            Err(_) => panic!("no todo panel was opened"),
+        }
+    };
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TurnEnd",
+        json!({ "session_id": sid, "reason": "finished" }),
+    );
+    host.load_source("barrier", "").unwrap();
+
+    fire_autocmd(
+        &host.event_handle(),
+        "TaskFocusChanged",
+        json!({ "session_id": sid, "id": maki_agent::tools::MAIN_TASK_ID }),
+    );
+    host.load_source("barrier", "").unwrap();
+
+    let last_visible = iter::from_fn(|| cmd_rx.try_recv().ok())
+        .filter(|cmd| matches!(cmd, WinCommand::SetVisible(_)))
+        .last();
+    assert!(
+        matches!(last_visible, Some(WinCommand::SetVisible(false))),
+        "a finished list in another chat was not swept, it popped back up",
+    );
+}
+
 /// A session load replays a transcript, so its restores run with the panel
 /// closed. Refilling per-session state here would pop the panel open on the
 /// next focus change, resurrecting a list the turn already finished.

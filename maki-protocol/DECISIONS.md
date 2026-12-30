@@ -2054,7 +2054,7 @@ windows, and the TUI can draw those itself from events it already has.
   plugin that opens one goes on. A question to the UI fails with "no interactive UI attached".
 - **Bundled windows** come to a remote session one by one, built into the TUI, as the form of
   `question` did. The session picker reads `maki/list`, and the todo panel the `todo_write` calls
-  of the turn that runs.
+  of the transcript.
 - **Files** needed a request, `maki/files`. The host ranks its folder for what the user typed and
   sends the 100 best paths, and the client asks again with each key. The whole list would be
   megabytes for a large repository, in front of every event on a slow link, and a list cut short

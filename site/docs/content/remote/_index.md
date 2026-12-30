@@ -86,7 +86,7 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `/sessions` (`Ctrl+P`) lists the sessions of the folder on the host. `Enter` opens one in place of the session on screen, or goes to it if it is open already. `Ctrl+N` starts a new one. The draft you leave in the input stays with its session.
 
-`@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input while it works, and `Ctrl+T` hides it.
+`@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it.
 
 A `!` or `!!` command runs on the host, as the user of the host, in the folder of the session. It gets the env of the host and not that of your terminal here, without the API keys of the providers. Maki asks for no permission, since you typed the command. Every terminal on the session shows it with its output. `Esc Esc` during a run stops it too. If you quit, it goes on, and it ends by itself after 5 minutes. When the session ends, as with `maki serve stop`, the command ends with it.
 

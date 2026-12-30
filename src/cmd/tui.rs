@@ -81,12 +81,12 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
     // the session, under the id it runs as.
     if boot.launch.cli.is_sdk_mode() {
         let answered = sdk_mode::run(&boot).await.context("run sdk mode");
-        finish_headless(boot);
-        exit_unless_answered(answered?);
+        finish_headless(boot).await;
+        exit_unless_answered(answered?).await;
     } else if boot.launch.cli.print {
         let answered = print::run(&boot).await.context("run print mode");
-        finish_headless(boot);
-        exit_unless_answered(answered?);
+        finish_headless(boot).await;
+        exit_unless_answered(answered?).await;
     } else {
         let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
         let resolved =
@@ -99,9 +99,9 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
 
 /// `-p` exits with an error result as Claude Code does, and so does the SDK
 /// on a stream cut off before its session ended.
-fn exit_unless_answered(answered: bool) {
+async fn exit_unless_answered(answered: bool) {
     if !answered {
-        crate::exit(FAILURE_EXIT_CODE);
+        crate::exit(FAILURE_EXIT_CODE).await;
     }
 }
 
@@ -119,7 +119,7 @@ async fn remote_ui(_cli: Cli, _target: Target, _legacy_notice: Option<String>) -
 
 /// The plugin host goes once the session has ended, and a caught signal
 /// then exits as the signal would have.
-fn finish_headless(boot: Bootstrap) {
+async fn finish_headless(boot: Bootstrap) {
     let Bootstrap {
         stack,
         teardown,
@@ -128,7 +128,7 @@ fn finish_headless(boot: Bootstrap) {
     } = boot;
     teardown.finish(stack.plugin_host);
     if let Some(interrupt) = interrupt {
-        interrupt.exit_if_caught();
+        interrupt.exit_if_caught().await;
     }
 }
 
@@ -260,7 +260,7 @@ async fn run_ui(
                 }
                 teardown.finish(stack.plugin_host);
                 if code != 0 {
-                    crate::exit(code);
+                    crate::exit(code).await;
                 }
                 return Ok(());
             }

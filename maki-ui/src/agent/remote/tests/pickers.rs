@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_protocol::{
-    CommittedMessage, DoneReason, FoundFiles, LiveState, MessageId, OpenSession, RunId, RunOutcome,
-    Seq, Sequenced, SessionEvent, SessionId, SessionSummary, SessionTotals, SessionView,
-    StartConfig,
+    CommittedMessage, DoneReason, FoundFiles, LiveState, MessageId, OpenSession, QueueItemId,
+    RunCause, RunEnd, RunId, RunOutcome, RunRecord, Seq, Sequenced, SessionEvent, SessionId,
+    SessionSummary, SessionTotals, SessionView, StartConfig,
 };
 use maki_providers::{ContentBlock, Message, Role};
 use serde_json::json;
@@ -26,7 +26,12 @@ const OTHER: &str = "4n1JkqdKt4wRBXkNUyC5Ev";
 const OLDER: &str = "5n1JkqdKt4wRBXkNUyC5Ev";
 const ESCAPE: char = '\u{1b}';
 const TODO_WRITE: &str = "todo_write";
+const TODOS_TITLE: &str = " Todos ";
 const HIDDEN_COUNT: &str = " 1/2 ";
+const COMPLETED: &str = "completed";
+const CANCELLED: &str = "cancelled";
+const IN_PROGRESS: &str = "in_progress";
+const PENDING: &str = "pending";
 const MAIN: &str = "src/main.rs";
 const NOTES: &str = "docs/notes.md";
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -295,9 +300,14 @@ fn no_escape_of_the_host_reaches_the_terminal() {
 
 /// A call that writes one todo that is done and `open`, which is not.
 fn written(open: &str) -> CommittedMessage {
+    written_as(open, IN_PROGRESS)
+}
+
+/// A call that writes one todo that is done and `second`, which is `status`.
+fn written_as(second: &str, status: &str) -> CommittedMessage {
     let input = json!({ "todos": [
-        { "content": PROMPT, "status": "completed" },
-        { "content": open, "status": "in_progress" },
+        { "content": PROMPT, "status": COMPLETED },
+        { "content": second, "status": status },
     ] });
     CommittedMessage {
         id: MessageId(TODO_WRITE.into()),
@@ -331,52 +341,124 @@ fn told(event: SessionEvent) -> Told {
     Told { event, run: None }
 }
 
-#[test]
-fn the_todos_of_a_turn_show_until_it_ends() {
-    let mut there = There::open(at_work(Vec::new()));
-    let shown = |there: &mut There, text: &str| {
-        let _ = there.app.tick();
-        there.screen().contains(text)
-    };
-    assert!(!shown(&mut there, " Todos "));
-
-    let call = SessionEvent::MessageCommitted(written(HOST));
-    there.app.follow(told(call), |_| {});
-    assert!(shown(&mut there, " Todos "));
-    assert!(shown(&mut there, &format!("[✓] {PROMPT}")));
-    assert!(shown(&mut there, &format!("[•] {HOST}")));
-
-    there.press(ctrl('t'));
-    assert!(!shown(&mut there, " Todos "));
-    assert!(shown(&mut there, HIDDEN_COUNT));
-    there.press(ctrl('t'));
-    assert!(shown(&mut there, " Todos "));
-
-    let ended = SessionEvent::RunEnded {
-        run: RunId("r-1".into()),
+fn end(reason: DoneReason) -> RunEnd {
+    RunEnd {
         outcome: RunOutcome::Done {
-            reason: DoneReason::EndTurn,
+            reason,
             num_turns: 1,
         },
         spent: SessionTotals::default(),
-    };
-    there.app.follow(told(ended), |_| {});
-    assert!(!shown(&mut there, " Todos "));
+    }
 }
 
-#[test_case(true, false => true ; "of_the_turn_that_runs")]
-#[test_case(true, true => false ; "of_the_turn_before")]
-#[test_case(false, false => false ; "of_a_turn_that_ended")]
-fn a_session_opens_with_its_todos(runs: bool, prompts_again: bool) -> bool {
-    let mut transcript = vec![written(HOST)];
+fn run_ended(reason: DoneReason) -> Told {
+    let RunEnd { outcome, spent } = end(reason);
+    told(SessionEvent::RunEnded {
+        run: RunId("r-1".into()),
+        outcome,
+        spent,
+    })
+}
+
+fn todos_told(status: &str) -> Told {
+    told(SessionEvent::MessageCommitted(written_as(HOST, status)))
+}
+
+fn shows(there: &mut There, text: &str) -> bool {
+    let _ = there.app.tick();
+    there.screen().contains(text)
+}
+
+#[test]
+fn the_todos_show_until_a_turn_finishes_them() {
+    let mut there = There::open(at_work(Vec::new()));
+    assert!(!shows(&mut there, TODOS_TITLE));
+
+    there.app.follow(todos_told(IN_PROGRESS), |_| {});
+    assert!(shows(&mut there, TODOS_TITLE));
+    assert!(shows(&mut there, &format!("[✓] {PROMPT}")));
+    assert!(shows(&mut there, &format!("[•] {HOST}")));
+
+    there.press(ctrl('t'));
+    assert!(!shows(&mut there, TODOS_TITLE));
+    assert!(shows(&mut there, HIDDEN_COUNT));
+    there.press(ctrl('t'));
+    assert!(shows(&mut there, TODOS_TITLE));
+
+    there.app.follow(todos_told(COMPLETED), |_| {});
+    assert!(shows(&mut there, TODOS_TITLE));
+    let ended = run_ended(DoneReason::EndTurn);
+    there.app.follow(ended, |_| {});
+    assert!(!shows(&mut there, TODOS_TITLE));
+}
+
+/// As `todo_turn_end_retires_only_finished_lists` has it for the plugin.
+#[test_case(DoneReason::EndTurn, COMPLETED => false ; "finished_all_done")]
+#[test_case(DoneReason::EndTurn, CANCELLED => false ; "finished_no_open_items")]
+#[test_case(DoneReason::EndTurn, IN_PROGRESS => true ; "finished_in_progress")]
+#[test_case(DoneReason::EndTurn, PENDING => true ; "finished_pending")]
+#[test_case(DoneReason::Cancelled, COMPLETED => true ; "cancelled")]
+#[test_case(DoneReason::MaxTokens, COMPLETED => true ; "max_tokens")]
+fn a_turn_that_ends_leaves_its_todos(reason: DoneReason, status: &str) -> bool {
+    let mut there = There::open(at_work(Vec::new()));
+    there.app.follow(todos_told(status), |_| {});
+    there.app.follow(run_ended(reason), |_| {});
+    shows(&mut there, TODOS_TITLE)
+}
+
+/// `Ctrl+T` holds until it is pressed again, whatever turn ends meanwhile.
+#[test]
+fn hidden_todos_stay_hidden_past_the_turn() {
+    let mut there = There::open(at_work(Vec::new()));
+    there.app.follow(todos_told(IN_PROGRESS), |_| {});
+    assert!(shows(&mut there, TODOS_TITLE));
+    there.press(ctrl('t'));
+    let ended = run_ended(DoneReason::EndTurn);
+    there.app.follow(ended, |_| {});
+    assert!(!shows(&mut there, TODOS_TITLE));
+    assert!(shows(&mut there, HIDDEN_COUNT));
+}
+
+#[test_case(IN_PROGRESS, None, false => true ; "open_of_the_turn_that_runs")]
+#[test_case(IN_PROGRESS, None, true => true ; "open_of_the_turn_before")]
+#[test_case(IN_PROGRESS, Some(DoneReason::EndTurn), false => true ; "open_of_a_finished_turn")]
+#[test_case(COMPLETED, None, false => true ; "done_in_the_turn_that_runs")]
+#[test_case(COMPLETED, None, true => false ; "done_in_the_turn_before")]
+#[test_case(COMPLETED, Some(DoneReason::EndTurn), false => false ; "done_in_a_finished_turn")]
+#[test_case(COMPLETED, Some(DoneReason::Cancelled), false => true ; "done_in_a_turn_cut_short")]
+fn a_session_opens_with_its_todos(
+    status: &str,
+    ended: Option<DoneReason>,
+    prompts_again: bool,
+) -> bool {
+    let mut transcript = vec![written_as(HOST, status)];
     if prompts_again {
         transcript.extend(said(&[PROMPT]));
     }
     let mut view = at_work(transcript);
-    if !runs {
-        view.root.runs.clear();
-    }
-    let mut there = There::open(view);
-    let _ = there.app.tick();
-    there.screen().contains(" Todos ")
+    view.root.runs[0].ended = ended.map(end);
+    shows(&mut There::open(view), TODOS_TITLE)
+}
+
+/// The host loaded it from its file and ran nothing since.
+#[test]
+fn a_session_without_a_run_opens_without_its_todos() {
+    let mut view = at_work(vec![written(HOST)]);
+    view.root.runs.clear();
+    assert!(!shows(&mut There::open(view), TODOS_TITLE));
+}
+
+/// The turn before the compaction has finished, so its list is gone.
+#[test]
+fn a_compaction_brings_no_finished_todos_back() {
+    let mut view = at_work(vec![written_as(HOST, COMPLETED)]);
+    view.root.runs[0].ended = Some(end(DoneReason::EndTurn));
+    let item = QueueItemId(DRAFT.into());
+    view.root.runs.push(RunRecord {
+        run: RunId("r-2".into()),
+        cause: RunCause::Compact { item },
+        by: None,
+        ended: Some(end(DoneReason::Compact)),
+    });
+    assert!(!shows(&mut There::open(view), TODOS_TITLE));
 }

@@ -1,14 +1,16 @@
 //! The todo list of a session on another host, in the window and with the lifetime the
-//! `todo_write` plugin gives it on this machine: up while the turn runs that wrote it.
+//! `todo_write` plugin gives it on this machine: up until a turn finishes with nothing left
+//! to do on it.
 
 use std::collections::HashMap;
+use std::iter::once;
 use std::mem;
 use std::sync::Arc;
 
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use maki_lua::{Dimension, FloatConfig, Split, WinCommand};
-use maki_protocol::{SessionEvent, SessionView, ThreadView};
+use maki_protocol::{DoneReason, RunCause, RunOutcome, SessionEvent, SessionView, ThreadView};
 use maki_providers::{Message, Role};
 use ratatui::text::{Line, Span};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -29,19 +31,29 @@ const ORDER: u16 = 10;
 const BORDER_ROWS: usize = 2;
 /// The mark and the style of what is done.
 const DONE: (&str, &str) = ("[✓]", "todo_completed");
+const CANCELLED: (&str, &str) = ("[x]", "todo_cancelled");
 
 #[derive(Default)]
 struct List {
     lines: Vec<SnapshotLine>,
     done: usize,
+    cancelled: usize,
+}
+
+impl List {
+    /// Nothing is pending or in progress. An empty list is not finished.
+    fn is_finished(&self) -> bool {
+        !self.lines.is_empty() && self.done + self.cancelled == self.lines.len()
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct TodoPanel {
-    /// The last list of each task of the turn.
+    /// The last list of each task.
     lists: HashMap<String, List>,
     /// The task on screen.
     task: String,
+    /// Until toggled again.
     is_hidden: bool,
     is_stale: bool,
     /// Its window closes as this goes.
@@ -57,25 +69,39 @@ impl TodoPanel {
                     self.put(task, list);
                 }
             }
-            SessionEvent::RunEnded { .. } if task == MAIN_TASK_ID => self.clear(),
+            SessionEvent::RunEnded { outcome, .. }
+                if task == MAIN_TASK_ID && is_normal_end(outcome) =>
+            {
+                self.lists.retain(|_, list| !list.is_finished());
+                self.is_stale = true;
+            }
             _ => {}
         }
     }
 
-    /// The lists of the turn that runs in `view`, which came anew.
+    /// The lists `view` leaves, which came anew. One with work left stays from turn to turn.
+    /// A host that restarted tells no runs, and then nothing shows, as when the plugin
+    /// starts anew.
     pub(crate) fn resync(&mut self, view: &SessionView) {
-        self.clear();
-        let last_run = view.root.runs.last();
-        if last_run.is_none_or(|run| run.ended.is_some()) {
+        self.lists.clear();
+        self.is_stale = true;
+        let mut newest_first = view.root.runs.iter().rev();
+        let last_turn = newest_first.find(|run| !matches!(run.cause, RunCause::Compact { .. }));
+        let Some(last_turn) = last_turn else {
             return;
-        }
-        let running = view.subagents.values().filter(|it| it.ended.is_none());
-        let children = running.filter_map(|it| {
+        };
+        let last_end = last_turn.ended.as_ref();
+        let is_swept = last_end.is_some_and(|end| is_normal_end(&end.outcome));
+        let mut subagents: Vec<_> = view.subagents.values().collect();
+        // Two can share a task, and the one that still runs has the last word.
+        subagents.sort_unstable_by_key(|it| (it.ended.is_none(), it.started_at));
+        let children = subagents.into_iter().filter_map(|it| {
             let thread = view.children.get(&it.origin.child)?;
-            Some((it.origin.parent_tool_call.0.as_str(), thread))
+            let task = it.origin.parent_tool_call.0.as_str();
+            Some((task, thread, it.ended.is_none()))
         });
-        for (task, thread) in [(MAIN_TASK_ID, &view.root)].into_iter().chain(children) {
-            if let Some(list) = list_of_the_turn(thread) {
+        for (task, thread, runs) in once((MAIN_TASK_ID, &view.root, true)).chain(children) {
+            if let Some(list) = list_left_in(thread, runs && !is_swept) {
                 self.put(task, list);
             }
         }
@@ -83,12 +109,6 @@ impl TodoPanel {
 
     fn put(&mut self, task: &str, list: List) {
         self.lists.insert(task.to_owned(), list);
-        self.is_stale = true;
-    }
-
-    fn clear(&mut self) {
-        self.lists.clear();
-        self.is_hidden = false;
         self.is_stale = true;
     }
 
@@ -111,7 +131,7 @@ impl TodoPanel {
 
     /// What the input box says of a list that is hidden.
     pub(crate) fn hint(&self) -> Option<Line<'static>> {
-        let List { lines, done } = self.list().filter(|_| self.is_hidden)?;
+        let List { lines, done, .. } = self.list().filter(|_| self.is_hidden)?;
         Some(Line::from(vec![
             Span::styled(
                 format!(" {done}/{} ", lines.len()),
@@ -156,11 +176,29 @@ impl TodoPanel {
     }
 }
 
-/// The one written last since the prompt.
-fn list_of_the_turn(thread: &ThreadView) -> Option<List> {
-    let newest_first = thread.transcript.iter().rev().map(|told| &told.message);
-    let mut turn = newest_first.take_while(|message| !is_prompt(message));
-    turn.find_map(list_in)
+/// What the plugin hears as `finished`, and a compaction never ends with.
+fn is_normal_end(outcome: &RunOutcome) -> bool {
+    matches!(
+        outcome,
+        RunOutcome::Done {
+            reason: DoneReason::EndTurn,
+            ..
+        }
+    )
+}
+
+/// The one written last. A finished one counts only if this turn wrote it and
+/// `keeps_finished`.
+fn list_left_in(thread: &ThreadView, keeps_finished: bool) -> Option<List> {
+    let mut is_of_the_turn = true;
+    for told in thread.transcript.iter().rev() {
+        if let Some(list) = list_in(&told.message) {
+            let stays = !list.is_finished() || (is_of_the_turn && keeps_finished);
+            return stays.then_some(list);
+        }
+        is_of_the_turn &= !is_prompt(&told.message);
+    }
+    None
 }
 
 fn is_prompt(message: &Message) -> bool {
@@ -175,6 +213,7 @@ fn list_in(message: &Message) -> Option<List> {
         let (mark, style) = drawn(todo[STATUS].as_str().unwrap_or_default());
         let content = todo[CONTENT].as_str().unwrap_or_default();
         list.done += usize::from((mark, style) == DONE);
+        list.cancelled += usize::from((mark, style) == CANCELLED);
         list.lines.push(SnapshotLine::from(vec![SnapshotSpan {
             text: format!("{mark} {content}"),
             style: SpanStyle::Named(style.into()),
@@ -188,7 +227,7 @@ fn drawn(status: &str) -> (&'static str, &'static str) {
     match status {
         "completed" | "done" => DONE,
         "in_progress" => ("[•]", "todo_in_progress"),
-        "cancelled" => ("[x]", "todo_cancelled"),
+        "cancelled" => CANCELLED,
         _ => ("[ ]", "todo_pending"),
     }
 }
