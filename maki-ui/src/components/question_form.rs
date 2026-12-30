@@ -553,7 +553,7 @@ impl QuestionForm {
 
 /// Labels, headers and answers take one row until they are wrapped, and
 /// another machine sent them, so nothing in them may move the cursor.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     sanitize(text).replace('\n', " ")
 }
 

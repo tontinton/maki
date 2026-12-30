@@ -1412,7 +1412,7 @@ mod tests {
     #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true, content: Some(TITLE.into()) } ; "plan_file")]
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
     #[test_case(SessionEvent::Mcp { servers: Vec::new(), error: Some(TITLE.into()) } ; "mcp_error_alone")]
-    #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), state: QuotaState::Loading }] } ; "quota")]
+    #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), provider_name: None, state: QuotaState::Loading }] } ; "quota")]
     #[test_case(SessionEvent::PermissionRules(PermissionRules { rules: Vec::new(), project_read_only: false, error: None }) ; "no_permission_rules")]
     #[test_case(task_forgotten(None) ; "forgotten_task")]
     #[test_case(task_forgotten(Some(PART)) ; "forgotten_part")]

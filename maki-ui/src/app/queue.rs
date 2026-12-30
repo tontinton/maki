@@ -506,6 +506,13 @@ impl MessageQueue {
         }
     }
 
+    /// See [`TabQueue::read_quota`].
+    pub(super) fn read_quota(&self) {
+        if let Some(shared) = &self.shared {
+            shared.read_quota();
+        }
+    }
+
     /// See [`TabQueue::remove_permission_rule`].
     pub(super) fn remove_permission_rule(&self, rule: PermissionRule) {
         if let Some(shared) = &self.shared {

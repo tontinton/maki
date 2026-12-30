@@ -744,6 +744,10 @@ expression: catalog()
   ],
   "ModelInfo": [
     {
+      "provider_name": "hello",
+      "spec": "anthropic/claude-sonnet-4-5"
+    },
+    {
       "spec": "anthropic/claude-sonnet-4-5"
     }
   ],
@@ -1007,6 +1011,31 @@ expression: catalog()
     }
   ],
   "ProviderQuota": [
+    {
+      "provider": "openai",
+      "provider_name": "hello",
+      "state": {
+        "limits": [
+          {
+            "detail": "hello",
+            "label": "hello",
+            "percentage": 42,
+            "reset_at": 1700000000000
+          }
+        ],
+        "models_today": [
+          {
+            "input_tokens": 100,
+            "model": "anthropic/claude-sonnet-4-5",
+            "output_tokens": 20,
+            "spend_microdollars": 2330000,
+            "total_tokens": 170
+          }
+        ],
+        "plan": "hello",
+        "type": "ready"
+      }
+    },
     {
       "provider": "openai",
       "state": {
@@ -1668,6 +1697,7 @@ expression: catalog()
       "providers": [
         {
           "provider": "openai",
+          "provider_name": "hello",
           "state": {
             "limits": [
               {
@@ -1729,6 +1759,7 @@ expression: catalog()
     {
       "models": [
         {
+          "provider_name": "hello",
           "spec": "anthropic/claude-sonnet-4-5"
         }
       ],

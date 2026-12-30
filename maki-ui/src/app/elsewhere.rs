@@ -41,7 +41,7 @@ use maki_storage::input_history::{InputHistory, MAX_ENTRIES};
 use maki_storage::sessions::StoredWriters;
 use tokio::sync::watch;
 
-use super::host_lists::HostLists;
+use super::host_lists::{HostLists, provider_names};
 use super::session::FORK_EMPTY_MSG;
 use super::session_events::{counters, subsidised};
 use super::{
@@ -456,6 +456,8 @@ impl App {
         };
         elsewhere.is_stale = false;
         let view = &self.view;
+        let names = provider_names(&view.models);
+        self.model_picker.name_providers(names);
         if elsewhere
             .models
             .load()

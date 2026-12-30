@@ -67,7 +67,7 @@ impl App {
             "/usage" => {
                 self.toggle_prompt(self.usage_modal.is_open(), |app| app.usage_modal.toggle());
                 if self.usage_modal.is_open() {
-                    self.fetches(Action::RefreshUsage)
+                    self.refresh_usage()
                 } else {
                     vec![]
                 }

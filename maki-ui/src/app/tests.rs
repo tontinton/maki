@@ -3514,6 +3514,7 @@ fn usage_quota_arriving_in_the_background_owes_a_frame() {
     assert_owes_one_frame(&mut app, || {
         slot.store(Some(Arc::new(vec![ProviderQuota {
             slug: "test".into(),
+            name: None,
             state: UsageFetchState::Loading,
         }])));
     });

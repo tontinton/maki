@@ -1412,7 +1412,10 @@ mod tests {
             .call(CONFIG_ID, SESSION_SET_CONFIG_OPTION, params)
             .await;
 
-        let models = [OFFERED, SWITCHED_TO].map(|spec| ModelInfo { spec: spec.into() });
+        let models = [OFFERED, SWITCHED_TO].map(|spec| ModelInfo {
+            spec: spec.into(),
+            provider_name: None,
+        });
         let models = models.into();
         host.push(told(2, SessionEvent::Models { models }));
 

@@ -144,6 +144,8 @@ pub(crate) enum Asked {
     McpToggle,
     /// The permission rules, or one of them to go. The tab only reads them back too.
     Rules,
+    /// What is left of the quota, which the tab only shows.
+    Quota,
     /// A rewind, which the tab applies only once the host cut, by its command's
     /// key.
     Rewind(CommandKey),
@@ -906,6 +908,12 @@ impl TabQueue {
     /// change.
     pub(crate) fn read_permission_rules(&self) {
         self.ask(mint_key(), Command::ReadPermissionRules, Asked::Rules);
+    }
+
+    /// Has the host ask its providers what is left of the quota. It takes the command ahead
+    /// of their answers.
+    pub(crate) fn read_quota(&self) {
+        self.ask(mint_key(), Command::ReadQuota, Asked::Quota);
     }
 
     /// Has the host remove `rule`, which it told in every field like this.

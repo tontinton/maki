@@ -1,9 +1,17 @@
 //! What the plugins of this machine show in windows of their own, for a tab on another
-//! host: the sessions of its folder, its files behind an `@`, and the todo list.
+//! host: the sessions of its folder, its files behind an `@`, and the todo list. And what
+//! only that host knows of its providers: their names, and what is left of the quota.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::FileIndex;
-use maki_protocol::{FileSearch, FoundFiles, OpenSession, SessionId, SessionSummary, StartConfig};
+use maki_protocol::{
+    FileSearch, FoundFiles, ModelInfo, OpenSession, ProviderQuota as ToldQuota, QuotaState,
+    SessionId, SessionSummary, StartConfig,
+};
+use maki_providers::{ModelUsageRow, ProviderUsage, UsageLimit};
 use ratatui::text::Line;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
@@ -11,8 +19,10 @@ use tokio::sync::oneshot::error::TryRecvError;
 use super::elsewhere::policy;
 use super::{App, InputWriter, MAIN_CHAT};
 use crate::components::input::InputAction;
+use crate::components::question_form::one_line;
 use crate::components::session_picker::SessionPickerAction;
 use crate::components::todo_panel::TodoPanel;
+use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{Action, Reply};
 use crate::repaint::Dirty;
 
@@ -61,6 +71,8 @@ pub(super) struct HostLists {
     /// An `@` opened the file picker, and is still in the box.
     is_mention: bool,
     pub(super) todos: TodoPanel,
+    /// What `/usage` has of the fold.
+    quota: Vec<ToldQuota>,
 }
 
 impl Default for HostLists {
@@ -72,7 +84,57 @@ impl Default for HostLists {
             searched: None,
             is_mention: false,
             todos: TodoPanel::default(),
+            quota: Vec::new(),
         }
+    }
+}
+
+/// What the host calls its providers, by slug, without those it has no name for.
+pub(super) fn provider_names(models: &[ModelInfo]) -> HashMap<String, String> {
+    let named = models.iter().filter_map(|model| {
+        let (slug, _) = model.spec.split_once('/')?;
+        let name = model.provider_name.as_deref()?;
+        Some((slug.to_owned(), one_line(name)))
+    });
+    named.collect()
+}
+
+/// As `/usage` has it of a provider of this machine.
+fn quota_of(told: &ToldQuota) -> ProviderQuota {
+    let state = match &told.state {
+        QuotaState::Loading => UsageFetchState::Loading,
+        QuotaState::Unsupported => UsageFetchState::Unsupported,
+        QuotaState::Failed { message } => UsageFetchState::Error(one_line(message)),
+        QuotaState::Ready {
+            plan,
+            limits,
+            models_today,
+        } => {
+            let limits = limits.iter().map(|limit| UsageLimit {
+                label: one_line(&limit.label),
+                percentage: limit.percentage,
+                reset_at: limit.reset_at,
+                detail: limit.detail.as_deref().map(one_line),
+            });
+            let by_model_today = models_today.iter().map(|spend| ModelUsageRow {
+                model: one_line(&spend.model),
+                input_tokens: spend.input_tokens,
+                output_tokens: spend.output_tokens,
+                total_tokens: spend.total_tokens,
+                spend_microdollars: spend.spend_microdollars,
+            });
+            UsageFetchState::Ready(ProviderUsage {
+                plan: plan.as_deref().map(one_line),
+                limits: limits.collect(),
+                by_model_today: by_model_today.collect(),
+            })
+        }
+    };
+    let name = told.provider_name.as_ref().unwrap_or(&told.provider);
+    ProviderQuota {
+        slug: told.provider.as_str().into(),
+        name: Some(one_line(name)),
+        state,
     }
 }
 
@@ -197,13 +259,41 @@ impl App {
         format!("{path}{MENTION_END}")
     }
 
+    /// Another host asks its providers itself, since the plan is on its login. The tab shows
+    /// each answer as it comes and waits for none.
+    pub(super) fn refresh_usage(&mut self) -> Vec<Action> {
+        if self.elsewhere.is_none() {
+            return vec![Action::RefreshUsage];
+        }
+        let over = self.is_over().then(|| self.why_over());
+        match over.or_else(|| self.out_of_reach()) {
+            Some(why) => self.flash(why.into()),
+            None => self.queue.read_quota(),
+        }
+        vec![]
+    }
+
     /// Takes in what the host answered and asks what the pickers need next. Ahead of the
     /// ticks of the file picker and the windows, which draw it.
     pub(super) fn tick_host_lists(&mut self) -> Dirty {
         if self.elsewhere.is_none() {
             return Dirty::NO;
         }
+        self.tick_quota();
         self.tick_sessions() | self.tick_hosts_files() | self.tick_todos()
+    }
+
+    /// An open `/usage` finds it in the slot on the same tick, and owes the frame.
+    fn tick_quota(&mut self) {
+        let Some(elsewhere) = &mut self.elsewhere else {
+            return;
+        };
+        let known = &mut elsewhere.lists.quota;
+        if *known != self.view.quota {
+            known.clone_from(&self.view.quota);
+            let quotas = known.iter().map(quota_of).collect();
+            self.usage_slot.store(Some(Arc::new(quotas)));
+        }
     }
 
     /// `false` without a list to show or hide.

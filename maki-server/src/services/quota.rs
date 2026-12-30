@@ -15,6 +15,8 @@ use maki_storage::id::MakiId;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use super::models::provider_name;
+
 /// Every read joins the one that runs, so none may run for good.
 const READ_LIMIT: Duration = Duration::from_secs(30);
 const NO_ANSWER: &str = "the provider did not answer in time";
@@ -136,6 +138,7 @@ impl Quotas {
         self.providers.clear();
         for (provider, read) in reads {
             self.providers.push(ProviderQuota {
+                provider_name: provider_name(&provider),
                 provider: provider.clone(),
                 state: QuotaState::Loading,
             });
@@ -198,6 +201,7 @@ fn state(usage: Usage) -> QuotaState {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::future::ready;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -205,11 +209,13 @@ mod tests {
     use futures::future::BoxFuture;
     use maki_agent::headless::Connector;
     use maki_agent::tools::ToolRegistry;
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
     use maki_protocol::{
         AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
         ExcludedTools, OpenSession, Policy, QuestionMode, SessionApi, SessionEvent, SessionId,
         StartConfig, Subscriber,
     };
+    use maki_providers::test_support::isolated_home;
     use maki_providers::{
         AgentError, Message, Model, ModelInfo, ProviderEvent, RequestOptions, StreamResponse,
         UsageLimit,
@@ -446,10 +452,34 @@ mod tests {
         ];
         let expected = expected.map(|(provider, state)| ProviderQuota {
             provider: provider.into(),
+            provider_name: None,
             state,
         });
         assert_eq!(last, expected);
         assert!(quotas.heard().now_or_never().is_none());
+    }
+
+    /// Told ahead of the answer, so the name does not change as that comes in.
+    #[tokio::test]
+    async fn a_provider_is_told_with_its_name() {
+        let _home = isolated_home();
+        let def = ProviderDef {
+            display_name: Some(LABEL.into()),
+            ..ProviderDef::default()
+        };
+        let config = ProvidersConfig {
+            providers: HashMap::from([(READY.to_owned(), def)]),
+        };
+        config.save().unwrap();
+
+        let mut quotas = Quotas::new(Timeouts::default());
+        let read = (READY.to_owned(), ready(Ok(Some(left()))));
+        let told = quotas.start([read].into_iter(), &SubscriptionId(CLIENT.into()));
+        assert_eq!(told[0].provider_name.as_deref(), Some(LABEL));
+        assert_eq!(
+            quotas.heard().await.0[0].provider_name,
+            told[0].provider_name
+        );
     }
 
     #[test]

@@ -1806,6 +1806,8 @@ and none has asked for it.
   hide_from_model, after }`, `Output { delta }` and `Ended { status, message }`.
   `CancelTarget::Shell { id }` stops it.
 - `Command::ReadQuota`, told as `SessionEvent::Quota { providers }`.
+- `provider_name` on `ProviderQuota` and `ModelInfo`, what the host calls the provider. It is
+  there only if that is not the slug, and a client shows the slug without it.
 - `Command::ReadPermissionRules` and `Command::RemovePermissionRule { rule }`, told as
   `SessionEvent::PermissionRules { rules, project_read_only, error }`.
 - `content` on `SessionEvent::PlanFile`, `error` on `SessionEvent::Mcp`, `transport` on
@@ -1818,10 +1820,10 @@ session is the wrong machine.
 
 **Consequences.**
 - **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
-  cancel and `ReadQuota`, that of a TUI too. The `/usage` of a local tab does not use it yet. The
-  `!` of every tab goes this way. Every host but that of a TUI sends the text of a plan. The keys are the wire
-  `type`s and `cancel_shell`. `shell` was never served before its field came, so `hide_from_model`
-  needs no key of its own.
+  cancel and `ReadQuota`, that of a TUI too. The `/usage` of a remote tab uses it, that of a local
+  tab does not yet. The `!` of every tab goes this way. Every host but that of a TUI sends the
+  text of a plan. The keys are the wire `type`s and `cancel_shell`. `shell` was never served
+  before its field came, so `hide_from_model` needs no key of its own.
 - **Who gets the quota and the rules.** Nobody until a client asks. Then every client of the
   session that reads maki's events, also one that attaches later. Both say more than the session
   does: what the account spent everywhere, and which commands and paths the user allowed. But

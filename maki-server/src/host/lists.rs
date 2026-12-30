@@ -4,7 +4,7 @@
 use std::future::pending;
 
 use maki_agent::mcp::McpHandle;
-use maki_protocol::{ModelInfo, SessionEvent};
+use maki_protocol::SessionEvent;
 use tokio::sync::watch;
 
 use super::log::EventLog;
@@ -58,13 +58,7 @@ impl Lists {
     /// Each list replaces the last one, so one that is as it was told says
     /// nothing.
     pub(super) fn tell(&mut self, log: &mut EventLog) {
-        let models: Vec<ModelInfo> = self
-            .models
-            .borrow_and_update()
-            .specs()
-            .iter()
-            .map(|spec| ModelInfo { spec: spec.clone() })
-            .collect();
+        let models = self.models.borrow_and_update().models().to_vec();
         if models != log.view.models {
             log.publish(None, None, SessionEvent::Models { models });
         }

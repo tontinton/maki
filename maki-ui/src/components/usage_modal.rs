@@ -62,6 +62,9 @@ pub enum UsageFetchState {
 #[derive(Clone)]
 pub struct ProviderQuota {
     pub slug: Arc<str>,
+    /// What another host calls its provider. `None` for one of this machine, which
+    /// [`provider_display`] names.
+    pub name: Option<String>,
     pub state: UsageFetchState,
 }
 
@@ -225,7 +228,8 @@ fn build_lines(
         for q in quotas {
             let slug: &str = &q.slug;
             if !order.iter().any(|(known, _)| *known == slug) {
-                order.push((slug, provider_display(slug)));
+                let name = q.name.clone();
+                order.push((slug, name.unwrap_or_else(|| provider_display(slug))));
             }
         }
     }
@@ -1206,6 +1210,7 @@ mod tests {
     fn slot(state: UsageFetchState) -> ArcSwapOption<Vec<ProviderQuota>> {
         ArcSwapOption::from_pointee(vec![ProviderQuota {
             slug: Arc::from("test"),
+            name: None,
             state,
         }])
     }
@@ -1272,6 +1277,7 @@ mod tests {
 
         slot.store(Some(Arc::new(vec![ProviderQuota {
             slug: Arc::from("test"),
+            name: None,
             state: UsageFetchState::Unsupported,
         }])));
         assert_eq!(

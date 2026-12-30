@@ -741,6 +741,9 @@ pub struct AttachedClient {
 pub struct ModelInfo {
     /// `provider/model`.
     pub spec: String,
+    /// What the host calls the provider, if not by the name in `spec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -824,6 +827,9 @@ pub struct ShellEnd {
 pub struct ProviderQuota {
     /// As in `provider/model`.
     pub provider: String,
+    /// What the host calls it, if not `provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
     pub state: QuotaState,
 }
 

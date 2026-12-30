@@ -972,7 +972,9 @@ impl TabHost {
                 let note = Some(message);
                 Some(HostUpdate::Config { note })
             }
-            Asked::McpToggle | Asked::Rules => Some(HostUpdate::Refused { message }),
+            // The status bar says that the link is lost, and the user can ask again.
+            Asked::Quota if is_lost => None,
+            Asked::McpToggle | Asked::Rules | Asked::Quota => Some(HostUpdate::Refused { message }),
             Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
             Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
             Asked::SubagentSend => {
@@ -1760,6 +1762,17 @@ mod tests {
         assert!(!told.app.is_working());
         assert_eq!(told.app.status, Status::Idle);
         assert_eq!(told.bubbles(), 1);
+    }
+
+    /// The user who quits or whose link is gone has no use for the news that a quota is
+    /// missing.
+    #[test_case(ApiError::Transport { message: PROMPT.into() }, false ; "the_link_is_lost")]
+    #[test_case(ApiError::Unsupported { feature: PROMPT.into() }, true ; "the_host_refuses")]
+    fn only_a_refused_quota_is_told(error: ApiError, is_told: bool) {
+        let mut told = Hosted::new();
+        told.host.answered(Asked::Quota, Err(error));
+        told.take();
+        assert_eq!(told.app.flash_text().is_some(), is_told);
     }
 
     /// The host neither queues nor runs what it had, so nothing is left to wait for, also

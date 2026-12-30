@@ -12,6 +12,7 @@ mod frontend;
 mod serve;
 mod too_long;
 
+pub(crate) use frontend::Seats;
 pub(crate) use serve::serve;
 
 use maki_protocol::{
@@ -30,7 +31,7 @@ const CAPABILITY: &str = "sh.maki/session_api";
 /// What this build speaks: the hash of all that crosses between two makis, so
 /// nobody can forget to raise it. Two builds of one wire understand each other,
 /// and no others try. `the_wire_is_the_hash_of_its_schema` says what to set.
-pub(crate) const WIRE: u64 = 0xfb14_8def_a872_748e;
+pub(crate) const WIRE: u64 = 0xa4ae_79f5_7698_9673;
 /// The ACP version a maki peer's `initialize` names, so a host that only
 /// speaks ACP still answers it, and says which version it picked.
 const ACP_VERSION: u64 = 2;

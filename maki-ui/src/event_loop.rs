@@ -3094,6 +3094,7 @@ impl<'t> EventLoop<'t> {
                 .iter()
                 .map(|slug| ProviderQuota {
                     slug: Arc::clone(slug),
+                    name: None,
                     state: UsageFetchState::Loading,
                 })
                 .collect::<Vec<_>>(),

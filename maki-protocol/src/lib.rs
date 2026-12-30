@@ -301,7 +301,15 @@ mod tests {
     fn provider_quota() -> ProviderQuota {
         ProviderQuota {
             provider: LOGIN_PROVIDER.into(),
+            provider_name: Some(TEXT.into()),
             state: quota_ready(),
+        }
+    }
+
+    fn model_info() -> ModelInfo {
+        ModelInfo {
+            spec: MODEL.into(),
+            provider_name: Some(TEXT.into()),
         }
     }
 
@@ -962,7 +970,7 @@ mod tests {
                 SessionEvent::Quota { providers: vec![provider_quota()] },
                 SessionEvent::PermissionRules(permission_rules()),
                 SessionEvent::Clients { clients: vec![attached_client()] },
-                SessionEvent::Models { models: vec![ModelInfo { spec: MODEL.into() }] },
+                SessionEvent::Models { models: vec![model_info()] },
                 SessionEvent::Tools { tools: vec![ToolInfo { name: TOOL.into() }] },
                 subagent(),
                 SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
@@ -1163,7 +1171,7 @@ mod tests {
                 SessionConfig { thinking: None, context_window: None, ..session_config() },
             ],
             AttachedClient => [attached_client()],
-            ModelInfo => [ModelInfo { spec: MODEL.into() }],
+            ModelInfo => [model_info(), ModelInfo { provider_name: None, ..model_info() }],
             ToolInfo => [ToolInfo { name: TOOL.into() }],
             CommandInfo => [
                 command_info(),
@@ -1171,7 +1179,7 @@ mod tests {
             ],
             McpServer => [mcp_server(), McpServer { transport: None, ..mcp_server() }],
             ShellEnd => [shell_end(), ShellEnd { message: None, ..shell_end() }],
-            ProviderQuota => [provider_quota()],
+            ProviderQuota => [provider_quota(), ProviderQuota { provider_name: None, ..provider_quota() }],
             QuotaLimit => [
                 quota_limit(),
                 QuotaLimit { percentage: None, reset_at: None, detail: None, ..quota_limit() },

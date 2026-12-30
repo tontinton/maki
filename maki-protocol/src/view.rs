@@ -1288,6 +1288,7 @@ mod tests {
         SessionEvent::Quota {
             providers: vec![ProviderQuota {
                 provider: PLUGIN.into(),
+                provider_name: None,
                 state: QuotaState::Loading,
             }],
         }

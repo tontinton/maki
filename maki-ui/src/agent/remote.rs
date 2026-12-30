@@ -1072,7 +1072,10 @@ mod tests {
         settings_of_this_machine();
         let view = SessionView {
             models: [HOSTS_MODEL, KNOWN_MODEL]
-                .map(|spec| ModelInfo { spec: spec.into() })
+                .map(|spec| ModelInfo {
+                    spec: spec.into(),
+                    provider_name: None,
+                })
                 .into(),
             ..view_with(config())
         };
@@ -1110,7 +1113,10 @@ mod tests {
     fn what_the_user_sets_again_goes_to_the_host_too(set: fn(&mut There), change: ConfigChange) {
         let spec = HOSTS_MODEL.into();
         let mut there = There::open(SessionView {
-            models: vec![ModelInfo { spec }],
+            models: vec![ModelInfo {
+                spec,
+                provider_name: None,
+            }],
             ..view_with(config())
         });
         set(&mut there);
@@ -1295,6 +1301,7 @@ mod tests {
             let mut there = There::open(SessionView {
                 models: vec![ModelInfo {
                     spec: KNOWN_MODEL.into(),
+                    provider_name: None,
                 }],
                 ..view_with(config())
             });

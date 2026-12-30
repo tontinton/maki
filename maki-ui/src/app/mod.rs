@@ -1660,7 +1660,7 @@ impl App {
             }
             KeyboardOwner::Usage => {
                 if key::REFRESH.matches(key) {
-                    return Some(self.fetches(Action::RefreshUsage));
+                    return Some(self.refresh_usage());
                 }
                 self.usage_modal.handle_key(key);
                 Some(vec![])
@@ -2010,7 +2010,10 @@ impl App {
             }
             BuiltinAction::ModelPicker => {
                 self.model_picker.open(&self.state.model.spec());
-                return (true, self.fetches(Action::RefreshModels));
+                // Another host tells its models by itself.
+                let is_here = self.elsewhere.is_none();
+                let refresh = is_here.then_some(Action::RefreshModels);
+                return (true, refresh.into_iter().collect());
             }
             BuiltinAction::InputRaw => {
                 self.input_box.buffer.toggle_raw();
@@ -2027,15 +2030,6 @@ impl App {
             BuiltinAction::Background => self.move_to_background(None),
         };
         (handled, vec![])
-    }
-
-    /// What an action like `fetch` asks the providers of this machine for says nothing of
-    /// another host's.
-    pub(super) fn fetches(&self, fetch: Action) -> Vec<Action> {
-        match self.elsewhere {
-            Some(_) => vec![],
-            None => vec![fetch],
-        }
     }
 
     /// The input actions skip the mode check the keys make. The mode decides

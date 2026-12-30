@@ -1,22 +1,25 @@
-//! The session picker, the files behind an `@` and the todo panel of a tab on another host.
+//! The session picker, the files behind an `@`, the todo panel, the quota and the names of
+//! providers in a tab on another host.
 
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use maki_acp::LinkState;
 use maki_protocol::{
-    CommittedMessage, DoneReason, FoundFiles, LiveState, MessageId, OpenSession, QueueItemId,
-    RunCause, RunEnd, RunId, RunOutcome, RunRecord, Seq, Sequenced, SessionEvent, SessionId,
-    SessionSummary, SessionTotals, SessionView, StartConfig,
+    Command, CommittedMessage, DoneReason, FoundFiles, LiveState, MessageId, ModelInfo,
+    OpenSession, ProviderQuota, QueueItemId, QuotaLimit, QuotaState, RunCause, RunEnd, RunId,
+    RunOutcome, RunRecord, Seq, Sequenced, SessionEvent, SessionId, SessionSummary, SessionTotals,
+    SessionView, StartConfig,
 };
 use maki_providers::{ContentBlock, Message, Role};
 use serde_json::json;
 use test_case::test_case;
 
 use super::{
-    CWD, DRAFT, HOST, LINE, PROMPT, REASON, SESSION, There, config, running_call, said, type_text,
-    view_with,
+    CWD, DRAFT, HOST, KNOWN_MODEL, LINE, PROMPT, REASON, SESSION, There, ago, config, running_call,
+    said, type_text, view_with,
 };
 use crate::agent::Told;
 use crate::app::Msg;
@@ -35,6 +38,11 @@ const PENDING: &str = "pending";
 const MAIN: &str = "src/main.rs";
 const NOTES: &str = "docs/notes.md";
 const PATIENCE: Duration = Duration::from_secs(5);
+/// The provider of the session's model.
+const GATEWAY: &str = "hosts-plugin";
+const GATEWAY_NAME: &str = "Work Gateway";
+const SLOW: &str = "slow-gateway";
+const HERE: &str = "Anthropic";
 const NOT_ASKED: &str = "the tab asks its host";
 const NEVER_SHOWN: &str = "the picker never got there";
 
@@ -296,6 +304,108 @@ fn no_escape_of_the_host_reaches_the_terminal() {
     let screen = there.screen();
     assert!(screen.contains("owned"), "{screen}");
     assert!(!screen.contains(ESCAPE));
+}
+
+fn quota_of(provider: &str, name: Option<&str>, state: QuotaState) -> ProviderQuota {
+    ProviderQuota {
+        provider: provider.into(),
+        provider_name: name.map(str::to_owned),
+        state,
+    }
+}
+
+/// The plan is on the login of the host, and a provider that does not answer hides no other.
+#[test]
+fn the_host_is_asked_for_its_quota() {
+    let mut there = There::open(view_with(config()));
+    assert!(there.run("/usage", "").is_empty());
+    assert_eq!(there.posts(), [Command::ReadQuota]);
+
+    let limit = QuotaLimit {
+        label: PROMPT.into(),
+        percentage: Some(40),
+        reset_at: None,
+        detail: None,
+    };
+    let state = QuotaState::Ready {
+        plan: None,
+        limits: vec![limit],
+        models_today: Vec::new(),
+    };
+    there.tell(SessionEvent::Quota {
+        providers: vec![
+            quota_of(GATEWAY, Some(GATEWAY_NAME), state),
+            quota_of(SLOW, None, QuotaState::Loading),
+        ],
+    });
+    assert_eq!(there.posts(), []);
+    let screen = there.screen();
+    let heading = format!("{GATEWAY_NAME} (active)");
+    for shown in [heading.as_str(), PROMPT, "40% used", SLOW, "loading"] {
+        assert!(screen.contains(shown), "{shown}: {screen}");
+    }
+
+    assert!(there.press(ctrl('r')).is_empty());
+    assert_eq!(there.posts(), [Command::ReadQuota]);
+}
+
+/// Or it would keep a user who quits waiting for the link.
+#[test]
+fn a_host_out_of_reach_is_not_asked_for_its_quota() {
+    let mut there = There::open(view_with(config()));
+    there.link.send_replace(LinkState::Down {
+        since: ago(Duration::ZERO),
+        why: None,
+    });
+    assert!(there.run("/usage", "").is_empty());
+    assert_eq!(there.posts(), []);
+    assert!(there.flash().contains("offline"), "{}", there.flash());
+    let screen = there.screen();
+    assert!(screen.contains("Session total"), "{screen}");
+}
+
+/// The line break shows as a space, so it is not only ratatui that cleans it.
+#[test]
+fn what_the_host_says_of_a_quota_is_one_clean_line() {
+    let evil = |text: &str| format!("{text}{ESCAPE}\nwords");
+    let mut there = There::open(view_with(config()));
+    there.run("/usage", "");
+    let message = evil("failed");
+    let failed = QuotaState::Failed { message };
+    there.tell(SessionEvent::Quota {
+        providers: vec![quota_of(GATEWAY, Some(&evil("named")), failed)],
+    });
+    let _ = there.app.tick();
+    let screen = there.screen();
+    for shown in ["named words", "failed words"] {
+        assert!(screen.contains(shown), "{shown}: {screen}");
+    }
+}
+
+/// Whatever this machine calls it. The name may also change while the picker is open.
+#[test]
+fn a_provider_goes_by_the_name_its_host_has() {
+    let models = |name: Option<&str>| {
+        vec![ModelInfo {
+            spec: KNOWN_MODEL.into(),
+            provider_name: name.map(str::to_owned),
+        }]
+    };
+    let mut there = There::open(SessionView {
+        models: models(None),
+        ..view_with(config())
+    });
+    there.run("/model", "");
+    let screen = there.screen();
+    assert!(screen.contains("anthropic"), "{screen}");
+    assert!(!screen.contains(HERE), "{screen}");
+
+    there.tell(SessionEvent::Models {
+        models: models(Some(GATEWAY_NAME)),
+    });
+    assert_eq!(there.posts(), []);
+    let screen = there.screen();
+    assert!(screen.contains(GATEWAY_NAME), "{screen}");
 }
 
 /// A call that writes one todo that is done and `open`, which is not.

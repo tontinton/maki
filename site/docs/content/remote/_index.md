@@ -88,6 +88,8 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it.
 
+`/usage` shows the tokens and the cost of the session, and what is left of your plans. The host asks the providers for that with its own login. Providers go by the names that the `providers.toml` of the host [gives them](/docs/providers/).
+
 A `!` or `!!` command runs on the host, as the user of the host, in the folder of the session. It gets the env of the host and not that of your terminal here, without the API keys of the providers. Maki asks for no permission, since you typed the command. Every terminal on the session shows it with its output. `Esc Esc` during a run stops it too. If you quit, it goes on, and it ends by itself after 5 minutes. When the session ends, as with `maki serve stop`, the command ends with it.
 
 When the host was stopped or crashed, the TUI starts it again and opens the session by itself. A run that was going is cut off. Prompts that waited are sent again and run once, but a queued `/compact` is not. A prompt that waited for another client which does not come back stays in the saved draft.
@@ -115,7 +117,8 @@ Maki says so when you try something that does not work on a remote session yet:
 | The list of `/tasks` | `Ctrl+X` goes to the tab of the next running task, and after the last one back to the main chat. `/tasks` goes to the first one. A click on the row of a task in the background opens its tab |
 | The plan panel | The file is on the host |
 | A click that unfolds the output of a call | Ask the model for the part you need |
-| Quotas in `/usage`, tiers in `/model`, `/context model` | `/usage` still has the tokens and the cost of the session |
+| Tiers in `/model`, `/context model` | Run Maki on the host |
+| The spend by model in `/usage` | `/usage` has the tokens and the cost of the whole session |
 
 The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines, commands and `@` sources never show in a remote TUI.
 

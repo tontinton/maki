@@ -188,6 +188,9 @@ pub struct ModelPicker {
     models: Arc<ArcSwapOption<ModelList>>,
     available: Watch<ModelList>,
     memory: Arc<PickerMemory>,
+    /// What another host calls its providers, by slug. `None` if they are those of this
+    /// machine.
+    told_names: Option<HashMap<String, String>>,
     current_spec: String,
     needs_rebuild: bool,
     /// Entry to restore on refresh: `(was_recent, spec)`. Seeded from the
@@ -203,6 +206,7 @@ impl ModelPicker {
             models,
             available: Watch::default(),
             memory: Arc::default(),
+            told_names: None,
             current_spec: String::new(),
             needs_rebuild: false,
             anchor: None,
@@ -212,6 +216,24 @@ impl ModelPicker {
     pub fn sharing(mut self, memory: Arc<PickerMemory>) -> Self {
         self.memory = memory;
         self
+    }
+
+    /// The models are those of another host, which calls its providers as `told`.
+    pub fn name_providers(&mut self, told: HashMap<String, String>) {
+        let told = Some(told);
+        self.needs_rebuild |= self.told_names != told;
+        self.told_names = told;
+    }
+
+    /// A provider that another host has no name for goes by its slug, also if this machine
+    /// calls it something else.
+    fn entry(&self, spec: &str) -> Option<ModelEntry> {
+        let Some(told) = &self.told_names else {
+            return parse_model_entry(spec);
+        };
+        let (slug, _) = spec.split_once('/')?;
+        let name = told.get(slug).map_or(slug, String::as_str);
+        model_entry(spec, name.to_owned())
     }
 
     pub fn expanded_providers(&self) -> Arc<BTreeSet<String>> {
@@ -296,9 +318,11 @@ impl ModelPicker {
         }
         // Keyed by display name, then slug: the order the providers list in.
         let mut groups: BTreeMap<(String, String), Vec<ModelEntry>> = BTreeMap::new();
-        for entry in list.iter().flat_map(|l| &l.specs).filter_map(|spec| {
-            parse_model_entry(spec).or_else(|| named_by_slug(spec, &list?.providers))
-        }) {
+        for entry in list
+            .iter()
+            .flat_map(|l| &l.specs)
+            .filter_map(|spec| self.entry(spec))
+        {
             let key = (entry.provider_display.clone(), entry.provider.clone());
             groups.entry(key).or_default().push(entry);
         }
@@ -497,14 +521,6 @@ fn format_pricing(model: &Model) -> Option<String> {
             format!("${:.2}", pricing.output),
         )
     })
-}
-
-/// Another host can have a provider this machine never heard of. One that answers has a
-/// row, and its slug for a name.
-fn named_by_slug(spec: &str, providers: &HashMap<String, ProviderStatus>) -> Option<ModelEntry> {
-    let (slug, _) = spec.split_once('/')?;
-    let is_live = providers.get(slug) == Some(&ProviderStatus::Live);
-    is_live.then(|| model_entry(spec, slug.to_owned()))?
 }
 
 fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
