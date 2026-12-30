@@ -6558,6 +6558,7 @@ Useful for cleaning up web content fetched with `maki.webfetch`.
 An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
 Line numbers in a `pre` that link to themselves, as on docs.rs source pages, are dropped.
 Invalid UTF-8 becomes U+FFFD.
+Elements nested more than 256 levels deep are dropped.
 
 **Parameters:**
 

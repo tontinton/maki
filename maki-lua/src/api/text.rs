@@ -6,7 +6,7 @@ use std::iter::successors;
 use htmd::HtmlToMarkdown;
 use htmd::element_handler::{Element, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType, Tree};
-use htmd::options::{BulletListMarker, Options};
+use htmd::options::{BulletListMarker, NestingDepthLimit, Options};
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, LuaString, Result as LuaResult, Table};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -28,6 +28,9 @@ const INLINE_TAGS: [&str; 32] = [
     "sup", "time", "tt", "u", "var", "wbr",
 ];
 const LIST_MARKER_SPACING: u8 = 1;
+/// `htmd` recurses into nested elements, and a page that overflows the stack
+/// aborts the process. In a debug build that already happens at 512.
+const MAX_NESTING: usize = 256;
 
 thread_local! {
     /// `Matcher::new` allocates a score matrix of about 135KB, so building one
@@ -87,6 +90,7 @@ fn anchor_to_markdown(handlers: &dyn Handlers, anchor: &Element) -> Option<Handl
 /// An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
 /// Line numbers in a `pre` that link to themselves, as on docs.rs source pages, are dropped.
 /// Invalid UTF-8 becomes U+FFFD.
+/// Elements nested more than 256 levels deep are dropped.
 ///
 /// @param html string HTML source text.
 /// @param opts table? Options:
@@ -116,6 +120,7 @@ async fn html_to_markdown(
                     ul_bullet_spacing: LIST_MARKER_SPACING,
                     ol_number_spacing: LIST_MARKER_SPACING,
                     pad_table_cells: false,
+                    nesting_depth_limit: NestingDepthLimit::Omit(MAX_NESTING),
                     ..Options::default()
                 })
                 .add_handler(vec![IMG_TAG], image_to_markdown)
@@ -447,6 +452,7 @@ mod tests {
     const LATIN1_TEXT: &[u8] = b"caf\xe9 cr\xe8me";
     const LOSSY_TEXT: &str = "caf\u{fffd} cr\u{fffd}me";
     const PAGE_BODY: &str = "body";
+    const NESTED_TAGS: usize = 3_000;
     const TEXT_SKIP_TAGS: [&str; 3] = ["script", "style", "noscript"];
     const SKIP_TAGS_OPTION: &str = "skip_tags";
     const ROOT_TAGS_OPTION: &str = "root_tags";
@@ -546,6 +552,24 @@ mod tests {
     #[tokio::test]
     async fn html_bytes_are_decoded_at_the_text_boundary(input: &[u8], expected: &str) {
         assert_eq!(to_markdown(input, None).await, expected);
+    }
+
+    #[test_case("<div>", "</div>" ; "blocks")]
+    #[test_case("<b>", "</b>" ; "inline")]
+    #[test_case("<pre><code>", "</code></pre>" ; "code")]
+    #[test_case("<table><tr><td>", "</td></tr></table>" ; "tables")]
+    #[tokio::test]
+    async fn deeply_nested_html_does_not_overflow_the_stack(open: &str, close: &str) {
+        let page = format!(
+            "<p>{PAGE_BODY}</p>{}{}",
+            open.repeat(NESTED_TAGS),
+            close.repeat(NESTED_TAGS)
+        );
+        assert!(
+            to_markdown(page.as_bytes(), None)
+                .await
+                .starts_with(PAGE_BODY)
+        );
     }
 
     #[test_case(PADDED_TABLE, UNPADDED_TABLE ; "tables_are_not_padded")]
