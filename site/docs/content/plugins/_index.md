@@ -111,6 +111,7 @@ so it opens with `register_options`, which your own plugin skips:
 local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local shorten_path = require("maki.shorten_path")
+local model_path = require("maki.model_path")
 local output_limits = require("maki.output_limits")
 
 local NO_FILES_FOUND = "No files found"
@@ -133,7 +134,7 @@ maki.api.register_tool({
   description = [[Find files by glob pattern.
 
 - Respects .gitignore. Matches dotfiles.
-- Returns absolute paths sorted by modification time (newest first).
+- Returns paths sorted by modification time (newest first), relative to the cwd, or absolute outside it.
 - Prefer speculative parallel searches over sequential rounds of glob+grep.]],
 
   schema = {
@@ -184,7 +185,7 @@ maki.api.register_tool({
 
     local lines = {}
     for i, f in ipairs(files) do
-      lines[i] = shorten_path(f)
+      lines[i] = model_path(f)
     end
     local text = table.concat(lines, "\n")
     local llm_output = truncate(text, max_lines, max_bytes)

@@ -1,6 +1,7 @@
 local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local shorten_path = require("maki.shorten_path")
+local model_path = require("maki.model_path")
 local color = require("maki.color")
 local output_limits = require("maki.output_limits")
 
@@ -78,7 +79,7 @@ local function format_counts(counts, limit)
   for i, file in ipairs(counts) do
     total = total + file.matches
     if i <= limit then
-      parts[#parts + 1] = COUNT_LINE:format(shorten_path(file.path), file.matches)
+      parts[#parts + 1] = COUNT_LINE:format(model_path(file.path), file.matches)
     end
   end
   parts[1] = COUNT_TOTAL:format(total, plural(total, "matching line"), #counts, plural(#counts, "file"))
