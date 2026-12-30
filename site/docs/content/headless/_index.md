@@ -22,6 +22,9 @@ echo "list all TODO comments" | maki -p
 If you pass a prompt as an argument, Maki does not read stdin. To send both, pipe
 both, as in the [examples](#examples).
 
+The model does not get [`todo_write`](/docs/tools/#todo_write) in a `--print` run,
+because only the TUI shows the list.
+
 ## Permissions
 
 Nobody can answer a permission prompt in a `--print` run, so a call that would

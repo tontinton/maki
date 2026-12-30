@@ -19,7 +19,7 @@ use color_eyre::eyre::{Context, eyre};
 use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
 use maki_agent::permissions::PluginRuleStore;
 use maki_agent::session::Resumed;
-use maki_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
+use maki_agent::tools::{QUESTION_TOOL_NAME, TODO_WRITE_TOOL_NAME, ToolRegistry};
 use maki_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, HostPrompt, ImageSource,
     InputSource, PermissionsConfig, RunOrigin, RunTracker, SteerKind,
@@ -413,7 +413,7 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
         image_paths,
         format,
         verbose,
-        config,
+        mut config,
         permissions_config,
         timeouts,
         state_dir,
@@ -427,6 +427,10 @@ pub async fn run(params: PrintParams) -> Result<Finished> {
         claim,
         background_wait,
     } = params;
+
+    // Only the TUI shows the list. Disabled rather than excluded, so subagents
+    // lose the tool too.
+    config.disabled_tools.push(TODO_WRITE_TOOL_NAME.to_owned());
 
     let prompt = match prompt {
         Some(p) => p,
