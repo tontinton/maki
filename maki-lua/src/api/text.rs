@@ -18,6 +18,7 @@ use super::util::pair::{Pair, pair};
 
 const PRE_TAG: &str = "pre";
 const IMG_TAG: &str = "img";
+const ANCHOR_TAG: &str = "a";
 const DATA_URI_SCHEME: &str = "data:";
 /// Elements that sit inside a line of text. Every other element starts and
 /// ends a line.
@@ -61,9 +62,30 @@ fn image_to_markdown(handlers: &dyn Handlers, image: &Element) -> Option<Handler
     Some(format!("![{alt}]({media_type})").into())
 }
 
+/// rustdoc starts every line of a source listing with its number, as a link to
+/// itself. RFCs link section numbers inside `pre` too, but under another id.
+fn is_line_number(anchor: &Node) -> bool {
+    let (Some(id), Some(href)) = (anchor.attr("id"), anchor.attr("href")) else {
+        return false;
+    };
+    id.bytes().all(|b| b.is_ascii_digit())
+        && href.strip_prefix('#') == Some(&*id)
+        && anchor
+            .first_child()
+            .is_some_and(|label| label.text().as_deref() == Some(&*id))
+}
+
+fn anchor_to_markdown(handlers: &dyn Handlers, anchor: &Element) -> Option<HandlerResult> {
+    if anchor.context.literal && is_line_number(anchor.node) {
+        return Some(String::new().into());
+    }
+    handlers.fallback(anchor)
+}
+
 /// Convert an HTML string to Markdown.
 /// Useful for cleaning up web content fetched with `maki.webfetch`.
 /// An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
+/// Line numbers in a `pre` that link to themselves, as on docs.rs source pages, are dropped.
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
@@ -96,7 +118,8 @@ async fn html_to_markdown(
                     pad_table_cells: false,
                     ..Options::default()
                 })
-                .add_handler(vec![IMG_TAG], image_to_markdown);
+                .add_handler(vec![IMG_TAG], image_to_markdown)
+                .add_handler(vec![ANCHOR_TAG], anchor_to_markdown);
             // htmd asserts on an empty tag list.
             if !skip_tags.is_empty() {
                 builder = builder.skip_tags(skip_tags.iter().map(String::as_str).collect());
@@ -114,6 +137,7 @@ async fn html_to_markdown(
 /// Convert an HTML string to plain text.
 /// Entities are decoded and whitespace is collapsed outside `pre`. Inline elements such as
 /// `b` or `a` leave no trace, and every other element starts a new line.
+/// Line numbers in a `pre` that link to themselves, as on docs.rs source pages, are dropped.
 /// Invalid UTF-8 becomes U+FFFD.
 ///
 /// @param html string HTML source text.
@@ -190,6 +214,7 @@ fn visible_text(html: &str, skip_tags: &[String], root_tags: &[String]) -> io::R
         }
         match node.tag_name() {
             Some(tag) if skip_tags.iter().any(|skipped| skipped == tag) => continue,
+            Some(ANCHOR_TAG) if pre_depth > 0 && is_line_number(&node) => continue,
             Some(tag) => {
                 if !INLINE_TAGS.contains(&tag) {
                     gap = Gap::Line;
@@ -434,6 +459,10 @@ mod tests {
     const ALIGNED_CODE: &str = "1\n\n```\n| id  | name |\n| --- | ---- |\n| 1   | a    |\n```";
     const LISTS: &[u8] = b"<ul><li>one<ul><li>nested</li></ul></li></ul><ol><li>first</li></ol><pre>| kept    |</pre>";
     const COMPACT_LISTS: &str = "- one\n  - nested\n\n1. first\n\n| kept    |";
+    const RUSTDOC_LISTING: &str = "<pre><code><a href=#1 id=1 data-nosnippet>1</a>fn main() {\n<a href=#2 id=2 data-nosnippet>2</a>}</code></pre>";
+    const RFC_HEADING: &str =
+        r##"<pre><a class="selflink" id="section-1" href="#section-1">1</a>.  Intro</pre>"##;
+    const NUMBERED_PARAGRAPH: &str = r##"<p><a href="#1" id="1">1</a> body</p>"##;
     const CHROME_PAGE: &[u8] = br#"<nav><a href="/">Home</a></nav><script type="application/json">{"menu":1}</script><p>body</p>"#;
 
     fn best(needle: &str) -> Option<&'static str> {
@@ -550,6 +579,14 @@ mod tests {
         assert_eq!(to_markdown(input, None).await, expected);
     }
 
+    #[test_case(RUSTDOC_LISTING, "```\nfn main() {\n}\n```" ; "rustdoc_listing")]
+    #[test_case(RFC_HEADING, "[1](#section-1).  Intro" ; "section_number_is_kept")]
+    #[test_case(NUMBERED_PARAGRAPH, "[1](#1) body" ; "number_outside_pre_is_kept")]
+    #[tokio::test]
+    async fn markdown_drops_line_numbers(html: &str, expected: &str) {
+        assert_eq!(to_markdown(html.as_bytes(), None).await, expected);
+    }
+
     #[test_case(LANDMARK_PAGE.as_bytes(), PAGE_BODY ; "first_match")]
     #[test_case(PAGE_BODY.as_bytes(), PAGE_BODY ; "whole_page_without_a_match")]
     #[tokio::test]
@@ -580,6 +617,9 @@ mod tests {
     #[test_case(r#"<p title="a > b">x<!-- c > d -->y</p>"#, "xy" ; "gt_in_attributes_and_comments")]
     #[test_case("a<SCRIPT>var x = '<div>no</div>';</SCRIPT>b<style>p{}</style><noscript>js</noscript>", "ab" ; "skipped_tags_drop_their_content")]
     #[test_case("<p>run:</p><pre><code>fn main() {\n    body();\n}\n</code></pre><p>done</p>", "run:\nfn main() {\n    body();\n}\ndone" ; "pre_keeps_its_whitespace")]
+    #[test_case(RUSTDOC_LISTING, "fn main() {\n}" ; "line_numbers_are_dropped")]
+    #[test_case(RFC_HEADING, "1.  Intro" ; "section_number_in_pre_is_kept")]
+    #[test_case(NUMBERED_PARAGRAPH, "1 body" ; "number_outside_pre_is_kept")]
     #[test_case("hello<div", "hello" ; "unclosed_tag")]
     #[test_case("<div><span></span></div>", "" ; "no_text")]
     fn html_to_text_keeps_what_a_reader_sees(html: &str, expected: &str) {
