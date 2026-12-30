@@ -6770,6 +6770,42 @@ fn rewind_to_middle_truncates_and_populates_input() {
     assert_eq!(app.chats[0].context_size, SMALL_HISTORY);
 }
 
+/// The host can take a while to cut, and the keys go to what opens meanwhile. A task the
+/// rewind keeps would wait for good for an answer to a prompt that is gone.
+#[test_case(open_pack_review as fn(&mut App) ; "a_package_review")]
+#[test_case(open_permission_prompt ; "a_permission_prompt")]
+#[test_case(open_host_form ; "a_question_of_another_host")]
+#[test_case(open_question_float ; "a_question_of_a_plugin")]
+fn a_rewind_leaves_what_waits_for_an_answer(open: fn(&mut App)) {
+    let mut app = build_rewind_app();
+    app.rewind_to(rewind_to_second_turn());
+    open(&mut app);
+    let owner = app.keyboard_owner();
+    let attention = app.attention();
+    assert!(attention.is_some());
+
+    app.host_cuts(SMALL_HISTORY);
+    app.rewound(SMALL_HISTORY);
+
+    assert_eq!(app.attention(), attention);
+    assert_eq!(app.keyboard_owner(), owner);
+    assert_eq!(app.input_box.buffer.value(), "second prompt");
+}
+
+/// It lists turns that are gone.
+#[test]
+fn a_rewind_closes_a_picker_opened_since() {
+    let mut app = build_rewind_app();
+    app.rewind_to(rewind_to_second_turn());
+    app.open_rewind_picker();
+    assert!(app.rewind_picker.is_open());
+
+    app.host_cuts(SMALL_HISTORY);
+    app.rewound(SMALL_HISTORY);
+
+    assert!(!app.any_overlay_open());
+}
+
 /// A tab without the session's file hears only from its host what a rewind left, once it
 /// has cut the run of before.
 #[test]

@@ -249,12 +249,13 @@ impl App {
     pub(super) fn reset_ui_chrome(&mut self) {
         let session = self.state.session.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
+        self.close_all_overlays();
         self.queue.clear();
         self.sent_lines.clear();
     }
 
-    /// [`Self::reset_ui_chrome`] that keeps the queue and every task tab
-    /// {keep} accepts, as it is. The main chat always goes.
+    /// [`Self::reset_ui_chrome`] that keeps the queue, the overlays and every task
+    /// tab {keep} accepts, as it is. The main chat always goes.
     fn reset_ui_chrome_keeping(&mut self, keep: impl Fn(&Chat) -> bool) {
         // Brings the main draft back to the box before the chats holding it go.
         self.set_active_chat(MAIN_CHAT);
@@ -269,7 +270,6 @@ impl App {
         self.retry_info = None;
         self.clear_exit_request();
         self.recoverable_queue.clear();
-        self.close_all_overlays();
         self.status_bar.clear_flash();
         self.last_esc = None;
         self.last_quit = None;
@@ -818,6 +818,9 @@ impl App {
 
         let cost = self.main_chat().cost;
         self.reset_ui_chrome_keeping(stays);
+        // The cut can come long after the user asked for it. What opened meanwhile and
+        // waits for an answer is not about it, and nobody would ask again.
+        self.close_overlays(|overlay| !overlay.is_prompting());
         self.deleted_tasks = deleted;
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));

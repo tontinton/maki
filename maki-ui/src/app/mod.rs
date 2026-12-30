@@ -2923,8 +2923,14 @@ impl App {
     }
 
     pub fn close_all_overlays(&mut self) {
+        self.close_overlays(|_| true);
+    }
+
+    pub(super) fn close_overlays(&mut self, closes: impl Fn(&dyn Overlay) -> bool) {
         for owner in KeyboardOwner::iter() {
-            if let Some(overlay) = self.overlay_mut(owner) {
+            if let Some(overlay) = self.overlay_mut(owner)
+                && closes(overlay)
+            {
                 overlay.close();
             }
         }

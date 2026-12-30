@@ -555,6 +555,7 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Forgets, &[PhoneCancelAll, Type, TypeInPlanMode, HearAll, Run(3), TypeInPlanMode, HearAll, PhonePrompt, Run(5), Remove(1)] ; "a_prompt_dropped_unheard_and_removed_is_let_go")]
 #[test_case(Feed::Forgets, &[PhonePrompt, TypeCompact, Run(9), TypeInPlanMode, Type, Run(7), PhoneCancelRun, HearAll, Type, Wait, Cancel] ; "esc_spares_a_prompt_given_up_for_lost")]
 #[test_case(Feed::Forgets, &[Type, Wait, RunAll, PhonePrompt, PhoneRemove(0), Cancel, HearAll, Say, Run(8), PhoneRewind(0), Run(7), Rewind(0)] ; "a_cut_behind_a_settled_rewind_shows")]
+#[test_case(Feed::Kept, &[Type, Form, Type, Rest, Call(MovedTask), Rest, Rewind(0), EndWork(0), Rest] ; "a_form_outlives_a_rewind_and_holds_the_wake")]
 #[test_case(Feed::Kept, &[PhonePrompt, Reload, Behind, Type, Run(3), RunAll, Finish, Run(7)] ; "a_prompt_a_run_took_before_the_host_heard_of_the_run")]
 #[test_case(Feed::Kept, &[PhonePrompt, Run(7), Run(8), Finish, PhonePrompt, HearAll, Ponders, Run(4), Cancel, Run(10)] ; "esc_as_a_plugin_thinks_over_another_clients_prompt")]
 #[test_case(Feed::Kept, &[Type, PhoneRemove(0), HearAll, Wait] ; "a_prompt_the_agent_has_is_not_removed")]

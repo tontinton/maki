@@ -1482,6 +1482,11 @@ impl Wire {
     async fn runs(&self) -> usize {
         self.phone.fold().await.root.runs.len()
     }
+
+    async fn is_woken(&self) -> bool {
+        let root = self.phone.fold().await.root;
+        root.runs.iter().any(|run| run.cause == RunCause::Wake)
+    }
 }
 
 /// The user hears of it at once, and not once the host is back.
@@ -1639,9 +1644,8 @@ fn a_result_is_lost_with_its_host(goes: Step) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         wired(latency, &steps, async |mut wire| {
             wire.settle().await?;
+            ensure(!wire.is_woken().await, || WOKEN_BY_A_LOST_RESULT.into())?;
             let root = wire.phone.fold().await.root;
-            let is_woken = root.runs.iter().any(|run| run.cause == RunCause::Wake);
-            ensure(!is_woken, || WOKEN_BY_A_LOST_RESULT.into())?;
             let told = root.transcript.iter();
             let ends = told.filter_map(|told| Some(told.message.settles()?.end));
             let ends: Vec<_> = ends.collect();
@@ -1664,6 +1668,22 @@ fn a_form_holds_the_wake() {
         wire.take(Pass).await?;
         wire.take(Rest).await?;
         ensure(wire.runs().await == 2, || NEVER_WOKEN.into())?;
+        wire.settle().await
+    });
+}
+
+/// The rewind keeps the call whose result comes, so only the form is in its way.
+#[test]
+fn a_form_holds_the_wake_over_a_rewind() {
+    let ran = [Type, Rest, Type, Rest, Call(MovedTask), Rest];
+    let cut = [Form, Pass, Rest, Rewind(0), EndWork(0), Rest];
+    let steps = [&ran[..], &cut].concat();
+    wired(REMOTE_LATENCY, &steps, async |mut wire| {
+        ensure(!wire.is_woken().await, || WOKEN_UNDER_A_HOLD.into())?;
+        for step in [Form, Pass, Rest] {
+            wire.take(step).await?;
+        }
+        ensure(wire.is_woken().await, || NEVER_WOKEN.into())?;
         wire.settle().await
     });
 }
