@@ -21,7 +21,7 @@ use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
 use maki_providers::{Message, Model, RequestOptions};
 use maki_server::persist::{Asked, Draft, Recorder, hold_queued_prompts, unnamed_tasks};
-use maki_server::stored_message_id;
+use maki_server::{last_cut, stored_message_id};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, SessionMeta, StoredWriters};
 
@@ -35,7 +35,6 @@ use super::session_events::own_cost;
 use super::session_state::{SessionState, stored_to_rules};
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
 
-pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
 const REWIND_PENDING_MSG: &str = "A rewind is still on its way";
@@ -75,12 +74,27 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
     PluginReach::new(permissions)
 }
 
-/// Cuts the transcript of a fork right before `turn_index`, with the state only
-/// the cut turns held. Nothing runs in a fork.
-fn truncate_to_turn(session: &mut AppSession, turn_index: usize) {
-    let unnamed = unnamed_tasks(session, &HashSet::new());
-    session.truncate_messages(turn_index);
-    session.prune_orphans(unnamed, tool_use_ids);
+/// Cuts a copy back to its first `keep` messages, with the state only the cut ones
+/// held. Nothing runs in a fork.
+fn cut_copy(copy: &mut AppSession, keep: usize) {
+    let messages = Arc::clone(copy.shared_messages());
+    if keep >= messages.len() {
+        return;
+    }
+    let (kept, cut) = messages.split_at(keep);
+    let meta = &mut copy.meta;
+    // A receipt the copy drops was never made there, so its id must not come back
+    // as a lost notice.
+    meta.pending_background
+        .retain(|id| !drops_receipt(&messages, keep, id));
+    // A receipt it keeps loses the answer that came after the cut.
+    owe_cut_answers(meta, kept, cut);
+    // The agent restores its gauge from this, and the full size on a short copy would
+    // auto compact it on its first prompt.
+    meta.context_size = cut_size(&messages, keep, meta.context_size);
+    let unnamed = unnamed_tasks(copy, &HashSet::new());
+    copy.truncate_messages(keep);
+    copy.prune_orphans(unnamed, tool_use_ids);
 }
 
 /// The calls that go when only the first `keep` of `messages` stay. With none of
@@ -616,9 +630,12 @@ impl App {
 
     /// `/fork` copies the session under a fresh id. The event loop opens the
     /// copy as a session of its own and focuses it, so this one keeps running
-    /// in the background, untouched.
+    /// in the background, untouched. A call that still runs stays here, or the
+    /// copy's model would read that its result is lost.
     pub(super) fn fork_session(&mut self) -> Vec<Action> {
-        self.fork_session_with(|_| {})
+        let copy = self.copy_of_session();
+        let keep = last_cut(copy.messages(), |message| message);
+        self.fork_at(copy, keep, None)
     }
 
     /// The rewind picker's fork. The copy stops right before the chosen prompt
@@ -628,33 +645,12 @@ impl App {
         if self.elsewhere.is_some() {
             return self.fork_elsewhere(Some(entry));
         }
-        self.fork_session_with(|forked| {
-            // A receipt the copy drops was never made there, so its id must
-            // not come back as a lost notice.
-            let mut pending = mem::take(&mut forked.meta.pending_background);
-            pending.retain(|id| !drops_receipt(forked.messages(), entry.turn_index, id));
-            forked.meta.pending_background = pending;
-            // A receipt it keeps loses the answer that came after the cut.
-            let messages = Arc::clone(forked.shared_messages());
-            let (kept, cut) = messages.split_at(entry.turn_index.min(messages.len()));
-            owe_cut_answers(&mut forked.meta, kept, cut);
-            // The agent restores its gauge from this, and the full size on a
-            // short copy would auto compact it on its first prompt.
-            let context_size = cut_size(
-                forked.messages(),
-                entry.turn_index,
-                forked.meta.context_size,
-            );
-            truncate_to_turn(forked, entry.turn_index);
-            forked.meta.context_size = context_size;
-            forked.meta.input_draft_writers = turn_writers(&entry.prompt_text);
-            forked.meta.input_draft = Some(entry.prompt_text);
-        })
+        let copy = self.copy_of_session();
+        self.fork_at(copy, entry.turn_index, Some(entry.prompt_text))
     }
 
-    fn fork_session_with(&mut self, adjust: impl FnOnce(&mut AppSession)) -> Vec<Action> {
-        let mut copy = self.copy_of_session();
-        adjust(&mut copy);
+    fn fork_at(&mut self, mut copy: AppSession, keep: usize, draft: Option<String>) -> Vec<Action> {
+        cut_copy(&mut copy, keep);
         if !session_has_content(&copy) {
             self.status_bar.flash(FORK_EMPTY_MSG.into());
             return vec![];
@@ -667,9 +663,8 @@ impl App {
                 return vec![];
             }
         };
-        // Without this a young session forks into "fork of New session".
-        session.update_title_if_default(None);
-        session.set_title(format!("{FORK_TITLE_PREFIX}{}", session.title));
+        session.meta.input_draft_writers = draft.as_deref().and_then(turn_writers);
+        session.meta.input_draft = draft;
         vec![Action::OpenFork(Box::new(OpenSession {
             session,
             claim,
@@ -678,15 +673,15 @@ impl App {
     }
 
     /// The session as it is right now, for a fork. The host may have yet to hear what
-    /// the tab shows, and still has the draft `/fork`.
+    /// the tab shows.
     fn copy_of_session(&mut self) -> AppSession {
         self.refresh();
         self.saved.save_now();
         self.refresh();
         let mut copy = AppSession::clone(&self.state.session);
         let state = &self.state;
-        let Kept { draft, plan, asked } = self.kept();
-        let mut meta = SessionMeta {
+        let Kept { plan, asked, .. } = self.kept();
+        let meta = SessionMeta {
             mode: Some(state.mode.into()),
             plan_written: plan.as_ref().is_some_and(|plan| plan.shown),
             plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
@@ -697,7 +692,6 @@ impl App {
             workflow: state.workflow,
             ..copy.meta.clone()
         };
-        draft.store(&mut meta);
         copy.set_meta(meta);
         copy.set_model(state.model.spec());
         copy

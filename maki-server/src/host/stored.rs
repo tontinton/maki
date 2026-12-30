@@ -49,6 +49,7 @@ pub(super) fn mode(meta: &SessionMeta) -> Mode {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -59,7 +60,7 @@ mod tests {
     };
     use maki_providers::Message;
     use maki_storage::StateDir;
-    use maki_storage::sessions::{Effort, SessionClaim, StoredThinking};
+    use maki_storage::sessions::{Effort, FORK_TITLE_PREFIX, SessionClaim, StoredThinking};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -75,6 +76,8 @@ mod tests {
         level: Effort::High,
     };
     const PLAN: &str = "/state/plans/calm-red-fox.md";
+    const PLAN_NAME: &str = "plan.md";
+    const PLANNED: &str = "1. split the parser";
     const CLIENT: &str = "stored-tests";
     const REPLY: &str = "done";
     const TOLD_TWICE: &str = "each client hears of it";
@@ -98,10 +101,14 @@ mod tests {
 
         /// A session that ran on `model` in plan mode, with a level and `yolo` of the user's.
         fn planned(&self, model: &str) -> SessionId {
+            self.planned_in(PLAN.as_ref(), model)
+        }
+
+        fn planned_in(&self, plan: &Path, model: &str) -> SessionId {
             let mut stored = StoredSession::new(model, &self.cwd.path().to_string_lossy());
             stored.push_message(Message::user(REPLY.into()));
             stored.meta.mode = Some(StoredMode::Plan);
-            stored.meta.plan_path = Some(PLAN.into());
+            stored.meta.plan_path = Some(plan.to_string_lossy().into_owned());
             stored.meta.plan_written = true;
             stored.meta.thinking = Some(HIGH);
             stored.meta.thinking_explicit = true;
@@ -139,6 +146,21 @@ mod tests {
             let mut watch = Watch::attach(&*self.host, session, subscriber).await;
             watch.ready();
             watch
+        }
+    }
+
+    fn fork(source: SessionId, mode: Option<Mode>) -> OpenSession {
+        OpenSession::Fork {
+            source,
+            id: None,
+            cwd: None,
+            at: None,
+            policy: policy(),
+            config: StartConfig {
+                mode,
+                ..StartConfig::default()
+            },
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -213,18 +235,30 @@ mod tests {
     #[tokio::test]
     async fn a_fork_goes_on_on_the_model_of_its_source() {
         let rig = Rig::new();
-        let fork = OpenSession::Fork {
-            source: rig.planned(RAN_ON),
-            id: None,
-            cwd: None,
-            at: None,
-            policy: policy(),
-            config: StartConfig::default(),
-            mcp_servers: Vec::new(),
-        };
-        let fork = rig.open(fork).await;
-        let config = rig.watch(&fork, a_user()).await.view.config.unwrap();
+        let fork = rig.open(fork(rig.planned(RAN_ON), None)).await;
+        let view = rig.watch(&fork, a_user()).await.view;
+        let config = view.config.unwrap();
         assert_eq!((&*config.model, config.fast), (RAN_ON, true));
+        assert_eq!(view.title, Some(format!("{FORK_TITLE_PREFIX}{REPLY}")));
+    }
+
+    /// The copy is a file of its own, which no client can know. So one that asks for
+    /// plan mode names no file, and means that copy.
+    #[test_case(None ; "left_out")]
+    #[test_case(Some(Mode::Plan { path: None }) ; "asked_for")]
+    #[tokio::test]
+    async fn a_fork_in_plan_mode_goes_on_with_a_copy_of_the_plan(mode: Option<Mode>) {
+        let rig = Rig::new();
+        let plan = rig.cwd.path().join(PLAN_NAME);
+        fs::write(&plan, PLANNED).unwrap();
+        let fork = rig.open(fork(rig.planned_in(&plan, RAN_ON), mode)).await;
+        let config = rig.watch(&fork, a_user()).await.view.config.unwrap();
+        let copy = match config.mode {
+            Mode::Plan { path: Some(copy) } => copy,
+            other => panic!("{other:?}"),
+        };
+        assert_ne!(copy, plan);
+        assert_eq!(fs::read_to_string(copy).unwrap(), PLANNED);
     }
 
     /// The daemon looks at a session first, which must not swallow it.

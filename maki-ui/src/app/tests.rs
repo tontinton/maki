@@ -1,6 +1,6 @@
 use super::agent_events::ANSWER_LOST;
 use super::mouse::FLASH_COPIED;
-use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX, turn_writers};
+use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
@@ -82,8 +82,8 @@ use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
-    SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking, StoredTokenUsage,
-    StoredWriters, THINKING_ADAPTIVE, ThinkingParseError,
+    FORK_TITLE_PREFIX, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
+    StoredTokenUsage, StoredWriters, THINKING_ADAPTIVE, ThinkingParseError,
 };
 use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use ratatui::Terminal;
@@ -13253,6 +13253,33 @@ fn fork_opens_a_copy_and_leaves_the_original_alone() {
         1,
         "the original keeps its transcript",
     );
+}
+
+/// The call goes on in the original, and nothing would answer it in the copy.
+#[test]
+fn fork_during_a_run_stops_ahead_of_the_open_call() {
+    let mut app = test_app();
+    let said = Message::user(LIVE_AGENT_TEXT.into());
+    let _live = attach_live_history(&mut app, vec![said, tool_use_msg(SUB_TOOL_ID)]);
+
+    let fork = opened_fork(type_and_submit(&mut app, "/fork"));
+    let [kept] = fork.messages() else {
+        panic!("{:?}", fork.messages());
+    };
+    assert_eq!(kept.user_text(), Some(LIVE_AGENT_TEXT));
+    assert_eq!(app.state.session.messages().len(), 2);
+}
+
+/// A plugin or a key can run `/fork` while he types. In both he could send it twice.
+#[test]
+fn fork_leaves_the_draft_to_the_original() {
+    let mut app = test_app();
+    let _live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
+    app.input_box.set_input(UNSENT_DRAFT);
+
+    let fork = opened_fork(app.fork_session());
+    assert_eq!(fork.meta.input_draft, None);
+    assert_eq!(app.main_draft().0, UNSENT_DRAFT);
 }
 
 fn fork_to_first_prompt(app: &mut App) -> Vec<Action> {

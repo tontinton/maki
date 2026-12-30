@@ -42,7 +42,7 @@ use maki_storage::sessions::StoredWriters;
 use tokio::sync::watch;
 
 use super::host_lists::{HostLists, provider_names};
-use super::session::FORK_EMPTY_MSG;
+use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::session_events::{counters, subsidised};
 use super::{
     AUTH_EXPIRED_MSG, App, Msg, PlanState, QueuedMessage, Status, THINKING_UNSUPPORTED_MSG,
@@ -673,7 +673,7 @@ impl App {
         } = typed;
         let submits = submits && (draft.is_some() || self.input_box.is_empty());
         if let Some(draft) = draft {
-            self.input_box.set_input(&draft);
+            self.restore_input(&draft, turn_writers(&draft));
         }
         if self.input_box.is_empty() {
             drop(self.input_box.swap_draft(typed));

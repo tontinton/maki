@@ -57,6 +57,7 @@ const SCAN_CACHE_FILE: &str = "scan_cache.json";
 /// next `-c` would quietly continue a session missing a turn.
 pub const SAVE_FAILED: &str = "maki: failed to save session ";
 const DEFAULT_TITLE: &str = "New session";
+pub const FORK_TITLE_PREFIX: &str = "fork of ";
 const MAX_TITLE_LEN: usize = 60;
 const EPOCH_CHANGED: &str = "messages were rewritten";
 const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
@@ -2700,11 +2701,14 @@ where
     /// this was read from says anything about the new one.
     ///
     /// The fork runs beside the original, so nothing the original still owns
-    /// can be shared. Queued prompts stay behind, or both would run them. The
-    /// plan is copied into a file of its own, or planning in one would write
-    /// over the other's.
+    /// can be shared. Queued prompts and the draft stay behind, or they could
+    /// be sent in both. The plan is copied into a file of its own, or planning
+    /// in one would write over the other's. The title says it is a fork, or a
+    /// list would show two of the same name.
     pub fn fork(mut self, id: MakiId, cwd: &str, storage: &StateDir) -> Result<Self, StorageError> {
         self.meta.queued_messages.clear();
+        self.meta.input_draft = None;
+        self.meta.input_draft_writers = None;
         if let Some(plan_path) = &mut self.meta.plan_path {
             let own_path = plans::new_plan_path(storage)?;
             // A plan mode session that has not written its plan yet has no file.
@@ -2714,6 +2718,11 @@ where
                 return Err(e.into());
             }
             *plan_path = own_path.to_string_lossy().into_owned();
+        }
+        self.update_title_if_default(None);
+        // An empty one still takes its name from its first prompt.
+        if !self.is_untitled() {
+            self.title.insert_str(0, FORK_TITLE_PREFIX);
         }
         self.id = id;
         self.cwd = cwd.into();
@@ -3300,9 +3309,9 @@ mod tests {
     use super::canonical_key;
     use super::read_owner;
     use super::{
-        ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
-        MAX_TITLE_LEN, MS_PER_SECOND, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy,
-        StoredSubagent, TAIL_BUF, file_signature, generate_title, is_jsonl, jsonl_path,
+        ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, FORK_TITLE_PREFIX, LOG_BLOATED,
+        MAX_APPENDS, MAX_TITLE_LEN, MS_PER_SECOND, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR,
+        SealedBy, StoredSubagent, TAIL_BUF, file_signature, generate_title, is_jsonl, jsonl_path,
         load_cwd_index, lock_path, locks_dir, next_epoch, normalize_title, temp_path,
         update_cwd_index, write_full_session,
     };
@@ -4092,12 +4101,31 @@ mod tests {
         assert!(forked.usage_by_spec().is_empty());
     }
 
-    /// A fork runs beside the original, so it leaves the queue to the original
-    /// and plans in a file of its own, starting from the plan so far if there
-    /// is one.
+    /// A list of sessions tells the two apart. One without a name yet goes by its
+    /// first prompt, and one without a prompt stays unnamed.
+    #[test_case(Some("parser"), &["first"], &format!("{FORK_TITLE_PREFIX}parser") ; "named")]
+    #[test_case(None, &["first"], &format!("{FORK_TITLE_PREFIX}first") ; "named_by_its_prompt")]
+    #[test_case(None, &[], DEFAULT_TITLE ; "empty")]
+    fn a_fork_says_so_in_its_title(title: Option<&str>, prompts: &[&str], expected: &str) {
+        let tmp = TempDir::new().unwrap();
+        let mut session: TestSession = Session::new("m", "/project");
+        for prompt in prompts {
+            session.push_message(user_message(prompt));
+        }
+        if let Some(title) = title {
+            session.set_title(title.into());
+        }
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let forked = session.fork(MakiId::generate(), "/project", &storage);
+        assert_eq!(forked.unwrap().title, expected);
+    }
+
+    /// A fork runs beside the original, so it leaves the queue and the draft to
+    /// the original and plans in a file of its own, starting from the plan so far
+    /// if there is one.
     #[test_case(Some(FORK_PLAN) ; "written_plan_is_copied")]
     #[test_case(None ; "unwritten_plan_gets_a_fresh_path")]
-    fn fork_shares_neither_the_queue_nor_the_plan_file(plan: Option<&str>) {
+    fn fork_shares_neither_what_waits_nor_the_plan_file(plan: Option<&str>) {
         let tmp = TempDir::new().unwrap();
         let original_plan = tmp.path().join("original.md");
         if let Some(plan) = plan {
@@ -4105,6 +4133,8 @@ mod tests {
         }
         let mut session: TestSession = Session::new("m", "/project");
         session.meta.queued_messages = vec![QUEUED_PROMPT.into()];
+        session.meta.input_draft = Some(PENDING_DRAFT.into());
+        session.meta.input_draft_writers = Some(StoredWriters::Agent);
         session.meta.plan_path = Some(original_plan.to_string_lossy().into_owned());
 
         let forked = session
@@ -4116,6 +4146,8 @@ mod tests {
             .unwrap();
 
         assert!(forked.meta.queued_messages.is_empty());
+        assert_eq!(forked.meta.input_draft, None);
+        assert_eq!(forked.meta.input_draft_writers, None);
         let fork_plan = PathBuf::from(forked.meta.plan_path.unwrap());
         assert_ne!(fork_plan, original_plan);
         assert_eq!(fs::read_to_string(&fork_plan).ok().as_deref(), plan);

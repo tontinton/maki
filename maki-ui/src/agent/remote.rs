@@ -2037,6 +2037,18 @@ mod tests {
         assert_eq!(there.app.input_box.buffer.value(), "");
     }
 
+    /// A plugin may have sent the prompt, so a line that Enter runs asks for its rights.
+    #[test_case(SHOWN_LINE, true ; "a_shell_line")]
+    #[test_case(PROMPT, false ; "a_message")]
+    fn a_prompt_a_fork_puts_back_says_who_may_have_written_it(prompt: &str, is_marked: bool) {
+        let typed = There::open(view_with(config())).app.take_typed();
+        let mut fork = There::open(view_with(config()));
+        assert!(fork.app.go_on_with(Some(prompt.into()), typed).is_empty());
+        let buffer = &fork.app.input_box.buffer;
+        assert_eq!(buffer.value(), prompt);
+        assert_eq!(!buffer.writers().is_empty(), is_marked);
+    }
+
     #[test_case(KeyCode::Char('x') ; "typing_on")]
     #[test_case(KeyCode::Backspace ; "taking_it_back")]
     fn an_enter_the_user_typed_on_behind_sends_nothing(behind: KeyCode) {

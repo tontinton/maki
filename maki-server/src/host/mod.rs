@@ -61,7 +61,7 @@ use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
 use maki_storage::sessions::{
-    SESSIONS_DIR, SessionClaim, SessionError, StoredThinking, StoredTokenUsage,
+    SESSIONS_DIR, SessionClaim, SessionError, StoredMode, StoredThinking, StoredTokenUsage,
 };
 use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
@@ -78,7 +78,7 @@ use self::shell::Shells;
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
-    Asked, Draft, Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
+    Asked, Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
 };
 use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
@@ -1112,8 +1112,15 @@ impl SessionApi for LocalHost {
                 };
                 // The plan it copies from its source goes where plans are kept, so
                 // it knows none elsewhere.
-                let start = self.admit(config, &mcp_servers, None).await?;
+                let mut start = self.admit(config, &mcp_servers, None).await?;
                 let (cwd, resumed, claim) = self.fork(&source, id, cwd, at).await?;
+                // No client knows that copy, so one that asks for plan mode without a
+                // file goes on with it.
+                let copy = resumed.session.as_ref();
+                let is_planning = copy.is_some_and(|copy| copy.meta.mode == Some(StoredMode::Plan));
+                if is_planning && start.mode == Some(Mode::Plan { path: None }) {
+                    start.mode = None;
+                }
                 Launch {
                     cwd,
                     resumed,
@@ -1409,6 +1416,8 @@ fn fork_stored(
     let told_or_not = Arc::clone(base.shared_messages());
     owe_cut_answers(&mut base.meta, kept, cut.iter().chain(&*told_or_not));
     messages.truncate(keep);
+    // Ahead of the fork, which can take its title from the first prompt.
+    base.replace_messages(messages);
     let cwd = cwd.unwrap_or(ran_in);
     let mut fork = base
         .fork(claim.id(), &cwd.to_string_lossy(), storage)
@@ -1416,9 +1425,6 @@ fn fork_stored(
     // The copy seeds its gauge from this, and the source's full size on a
     // shorter copy would compact it on its first prompt.
     fork.meta.context_size = context_size;
-    // It stays with the source, or what waited there could be sent in both.
-    Draft::default().store(&mut fork.meta);
-    fork.replace_messages(messages);
     if !gone.is_empty() {
         remove_calls(&mut fork, &gone, roots);
     }
@@ -1426,20 +1432,24 @@ fn fork_stored(
     Ok((fork, claim, cwd))
 }
 
+/// How many of `messages` a fork that names no cursor keeps, each read as
+/// `message` reads it: all of them, or those ahead of a call that still waits
+/// for its result.
+pub fn last_cut<T>(messages: &[T], message: impl Fn(&T) -> &Message) -> usize {
+    let is_whole = |held: &T| !message(held).has_tool_calls();
+    messages.iter().rposition(is_whole).map_or(0, |at| at + 1)
+}
+
 /// How many of `messages` a cut at `at` keeps, each read as `message`
 /// reads it. A cut never splits a tool call from its result, and `None`
-/// cuts at the latest point that holds.
+/// cuts at the [`last_cut`].
 fn cut_at<T>(
     messages: &[T],
     at: Option<&Cursor>,
     message: impl Fn(&T) -> &Message,
 ) -> Result<usize, ApiError> {
-    let cuttable = |keep: usize| keep == 0 || !message(&messages[keep - 1]).has_tool_calls();
     let Some(at) = at else {
-        return Ok((0..=messages.len())
-            .rev()
-            .find(|&keep| cuttable(keep))
-            .unwrap_or_default());
+        return Ok(last_cut(messages, message));
     };
     let index = messages
         .iter()
@@ -1449,7 +1459,7 @@ fn cut_at<T>(
         CursorSide::Before => index,
         CursorSide::After => index + 1,
     };
-    if !cuttable(keep) {
+    if keep > 0 && message(&messages[keep - 1]).has_tool_calls() {
         return Err(rejected(RejectCode::CursorNotCuttable, CUT_AT_A_CALL));
     }
     Ok(keep)

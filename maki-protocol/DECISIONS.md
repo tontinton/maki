@@ -585,6 +585,9 @@ cursors and a client can never hold one nobody told it about.
   live source forks from its own copy, with the history its clients were told, which
   may be ahead of storage. Any other source forks from storage. `cwd` defaults to where
   the source runs or ran.
+- A fork is titled "fork of" and the title of its source. The draft and the queued prompts
+  stay with the source, or they could be sent in both. A TUI forks its own tabs by the
+  same rules (`Session::fork`, `last_cut`).
 - `OpenSession::Fork` may propose the fork's `id`. An older host ignores it, so a
   client that proposes one checks the id it gets back, and deletes the fork the host
   made under its own.
@@ -743,8 +746,9 @@ starts before its config lands runs with the wrong one.
   answers asks, since no catch-up tells of one. A model the `StartConfig` names is
   refused all the same. `-p` and the SDK on a host of their own process name the model and
   fast of their startup, as they always resumed on those. `-p` names build mode too.
-- `Mode::Plan { path: None }` asks the host for a fresh plan file. A client never names a
-  host path it cannot know. What the host reports always names the file.
+- `Mode::Plan { path: None }` asks the host for a fresh plan file, or in a `Fork` of a
+  session in plan mode for the copy of its plan. A client never names a host path it
+  cannot know. What the host reports always names the file.
 - **The thinking level follows the host's config** until somebody names one: the level
   `provider.models` states for the model, then the one for its provider, then
   `always_thinking`, then the last `/thinking` on that machine. So the `Config` that
