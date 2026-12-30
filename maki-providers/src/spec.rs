@@ -149,7 +149,9 @@ pub struct ApertureRoute {
 pub struct LoginConfig {
     pub protocol: Protocol,
     pub default_base_url: &'static str,
-    pub default_model: &'static str,
+    /// `None` lands a login on the medium tier default, see
+    /// [`crate::provider::login_model`].
+    pub default_model: Option<&'static str>,
     pub plans: Option<&'static [(&'static str, ProviderPlan)]>,
     pub login_url: Option<&'static str>,
     /// Prompt for a base url during login, as local inference servers need.
@@ -212,7 +214,7 @@ impl ProviderSpec {
                 default_api_key_env: self.api_key_env,
                 protocol: login.protocol,
                 default_base_url: login.default_base_url,
-                default_model: Some(login.default_model),
+                default_model: login.default_model,
                 plans: login.plans,
                 login_url: login.login_url,
                 needs_url: login.needs_url,
