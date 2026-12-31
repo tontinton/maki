@@ -2,28 +2,24 @@ use std::collections::HashMap;
 use std::convert::identity;
 use std::sync::Arc;
 
+use maki_highlight::predicates::predicates_hold;
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Lua, LuaString, MultiValue, Value as LuaValue, ffi};
-use regex::{Error as RegexError, Regex};
-use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
+use regex::Regex;
+use tree_sitter::{Query, QueryCursor, StreamingIterator};
 
 use crate::api::util::convert::TableExt;
+use crate::api::util::pair::{Pair, try_pair};
 use crate::docs::{FnDoc, ParamDoc};
 use crate::grammar::{WORKER_LOST_ERR, spawn_grammar_thread};
 use crate::language::Language;
 
 use super::node::LuaNode;
 
+const HIGHLIGHTS_QUERY: &str = "highlights";
+const UNKNOWN_LANGUAGE_ERR: &str = "unknown language";
+const QUERY_PARSE_ERR: &str = "query parse error";
 const OPT_MAX_START_DEPTH: &str = "max_start_depth";
-
-const KNOWN_PREDICATES: &[&str] = &[
-    "eq?",
-    "match?",
-    "lua-match?",
-    "contains?",
-    "has-ancestor?",
-    "has-parent?",
-];
 
 const ITER_ARGS: &str = "{node}, {source}, {start_row?}, {stop_row?}, {opts?}";
 const ITER_PARAMS: &[ParamDoc] = &[
@@ -77,6 +73,17 @@ const iter_matches__doc: FnDoc = FnDoc {
     value: false,
     example: "local q = maki.treesitter.query.parse(\"lua\", \"(function_declaration name: (identifier) @name)\"\n)\nfor pat, captures, meta in q:iter_matches(root, source) do\n  for cap_idx, nodes in pairs(captures) do\n    print(nodes[1]:type())\n  end\nend",
 };
+
+/// The queries `set` stored in this Lua state, by language and query name.
+/// Every plugin sees them, like in Neovim, and each leaves with the plugin
+/// that set it.
+#[derive(Default)]
+struct SetQueries(HashMap<(String, String), SetQuery>);
+
+struct SetQuery {
+    owner: Arc<str>,
+    query: Arc<Query>,
+}
 
 pub(crate) struct LuaQuery {
     pub(crate) inner: Arc<Query>,
@@ -136,14 +143,21 @@ lua_class! {
 /// local q = maki.treesitter.query.parse("lua", "(identifier) @id")
 #[lua_fn]
 async fn parse(lua: Lua, lang: String, query: String) -> mlua::Result<LuaQuery> {
-    let registered = Language::get(&lua, &lang)
-        .ok_or_else(|| mlua::Error::runtime(format!("unknown language: {lang}")))?;
-    let compile =
-        move || Query::new(registered.ts(), &query).map_err(|e| format!("query parse error: {e}"));
-    let q = off_lua_thread(&lua, compile)
+    let (_, inner) = compile(&lua, &lang, query)
         .await
         .map_err(mlua::Error::runtime)?;
-    Ok(LuaQuery { inner: Arc::new(q) })
+    Ok(LuaQuery { inner })
+}
+
+async fn compile(lua: &Lua, lang: &str, query: String) -> Result<(Language, Arc<Query>), String> {
+    let language =
+        Language::get(lua, lang).ok_or_else(|| format!("{UNKNOWN_LANGUAGE_ERR}: {lang}"))?;
+    let registered = language.clone();
+    let compiled = off_lua_thread(lua, move || {
+        Query::new(registered.ts(), &query).map_err(|e| format!("{QUERY_PARSE_ERR}: {e}"))
+    })
+    .await?;
+    Ok((language, Arc::new(compiled)))
 }
 
 /// Runs {work} on its own thread while the calling Lua code yields, or in
@@ -164,15 +178,65 @@ async fn off_lua_thread<T: Send + 'static>(
         .and_then(identity)
 }
 
-/// Looks up a named built-in query for {lang} (not yet implemented, always returns nil).
+/// Looks up the query {name} that `set()` stored for {lang}. Maki ships no
+/// queries of its own, so anything else returns nil.
 ///
 /// @param lang string Language name.
 /// @param name string Query name, e.g. `"highlights"`.
 /// @return (Query|nil) Query object, or nil if not found.
 #[lua_fn]
-fn get(_lua: &Lua, lang: String, name: String) -> mlua::Result<Option<LuaQuery>> {
-    let _ = (lang, name);
-    Ok(None)
+fn get(lua: &Lua, lang: String, name: String) -> mlua::Result<Option<LuaQuery>> {
+    let queries = lua.app_data_ref::<SetQueries>();
+    Ok(queries
+        .and_then(|queries| Some(Arc::clone(&queries.0.get(&(lang, name))?.query)))
+        .map(|inner| LuaQuery { inner }))
+}
+
+/// Sets the query {name} for {lang} to {text}, like `vim.treesitter.query.set`.
+/// Add a Wasm language with `language.add` first.
+///
+/// A `highlights` query makes `maki.ui.highlight` color {lang} with tree-sitter
+/// instead of the built-in syntaxes. Code blocks in chat follow it only for
+/// compiled-in languages, not for Wasm ones.
+///
+/// It yields while the query compiles, like `parse()`. The query is removed
+/// when the plugin that set it unloads.
+///
+/// @param lang string Language name.
+/// @param name string Query name, e.g. `"highlights"`.
+/// @param text string Tree-sitter S-expression query.
+/// @return (boolean?, string?) `true`, or nil and an error if {lang} is unknown or the query has a syntax error.
+/// @example
+/// assert(maki.treesitter.language.add("nu", { path = "/opt/grammars/nu.wasm" }))
+/// local text = assert(maki.fs.read("/opt/grammars/nu/highlights.scm"))
+/// assert(maki.treesitter.query.set("nu", "highlights", text))
+#[lua_fn]
+async fn set(
+    lua: Lua,
+    #[ctx] plugin: Arc<str>,
+    lang: String,
+    name: String,
+    text: String,
+) -> mlua::Result<Pair<bool>> {
+    let (language, query) = try_pair!(compile(&lua, &lang, text).await);
+    if name == HIGHLIGHTS_QUERY {
+        let ts = language.ts().clone();
+        maki_highlight::treesitter::register(&plugin, &lang, ts, Arc::clone(&query));
+    }
+    let mut queries = lua.remove_app_data::<SetQueries>().unwrap_or_default();
+    let set = SetQuery {
+        owner: plugin,
+        query,
+    };
+    queries.0.insert((lang, name), set);
+    lua.set_app_data(queries);
+    Ok((Some(true), None))
+}
+
+pub(crate) fn forget_plugin_queries(lua: &Lua, plugin: &str) {
+    if let Some(mut queries) = lua.app_data_mut::<SetQueries>() {
+        queries.0.retain(|_, set| *set.owner != *plugin);
+    }
 }
 
 lua_table! {
@@ -184,8 +248,8 @@ lua_table! {
     /// ```lua
     /// local q = maki.treesitter.query.parse("lua", "(string) @str")
     /// ```
-    "maki.treesitter.query" => pub(crate) fn create_query_module(), DOCS [
-        parse, get,
+    "maki.treesitter.query" => pub(crate) fn create_query_module(plugin: Arc<str>), DOCS [
+        parse, get, set(plugin),
     ]
 }
 
@@ -374,24 +438,6 @@ fn collect_matches(query: &Query, args: &IterArgs) -> mlua::Result<Vec<MatchEntr
     Ok(results)
 }
 
-#[derive(Clone, Copy)]
-struct PredicateModifiers {
-    negated: bool,
-    any: bool,
-}
-
-fn parse_predicate_op(op: &str) -> (PredicateModifiers, &str) {
-    let (negated, rest) = op
-        .strip_prefix("not-")
-        .map(|r| (true, r))
-        .unwrap_or((false, op));
-    let (any, base) = rest
-        .strip_prefix("any-")
-        .map(|r| (true, r))
-        .unwrap_or((false, rest));
-    (PredicateModifiers { negated, any }, base)
-}
-
 fn evaluate_predicates(
     query: &Query,
     pattern_index: usize,
@@ -406,214 +452,6 @@ fn evaluate_predicates(
         }
     }
     predicates_hold(query, pattern_index, captures, source, regex_cache)
-}
-
-/// Whether {op}, with its `not-` and `any-` prefixes, is one
-/// [`predicates_hold`] knows. Tree-sitter itself only checks `eq?`,
-/// `match?` and `any-of?`, and hands the rest over untouched.
-pub(crate) fn is_known_predicate(op: &str) -> bool {
-    KNOWN_PREDICATES.contains(&parse_predicate_op(op).1)
-}
-
-/// The first regex of a `match?` or `lua-match?` in {pattern}, `not-` and
-/// `any-` forms included, that [`predicates_hold`] could not compile, since
-/// there it only makes the predicate fail.
-pub(crate) fn broken_regex(query: &Query, pattern: usize) -> Option<(&str, RegexError)> {
-    query
-        .general_predicates(pattern)
-        .iter()
-        .find_map(|predicate| {
-            let (_, base_op) = parse_predicate_op(&predicate.operator);
-            let ("match?" | "lua-match?", Some(QueryPredicateArg::String(regex))) =
-                (base_op, predicate.args.get(1))
-            else {
-                return None;
-            };
-            Regex::new(regex).err().map(|e| (regex.as_ref(), e))
-        })
-}
-
-/// The predicates tree-sitter leaves to its caller. `#set!` never gets
-/// here: tree-sitter files it under the pattern's property settings.
-pub(crate) fn predicates_hold(
-    query: &Query,
-    pattern_index: usize,
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &[u8],
-    regex_cache: &mut HashMap<String, Option<Regex>>,
-) -> bool {
-    for predicate in query.general_predicates(pattern_index) {
-        let (mods, base_op) = parse_predicate_op(predicate.operator.as_ref());
-        let args = &predicate.args;
-
-        match base_op {
-            "eq?" if eval_eq(captures, source, args, mods.any) == mods.negated => {
-                return false;
-            }
-            "match?" | "lua-match?"
-                if eval_match(captures, source, args, mods.any, regex_cache) == mods.negated =>
-            {
-                return false;
-            }
-            "contains?" if eval_contains(captures, source, args, mods.any) == mods.negated => {
-                return false;
-            }
-            "any-of?" if eval_any_of(captures, source, args) == mods.negated => {
-                return false;
-            }
-            "has-ancestor?" if eval_has_ancestor(captures, args) == mods.negated => {
-                return false;
-            }
-            "has-parent?" if eval_has_parent(captures, args) == mods.negated => {
-                return false;
-            }
-            _ => {}
-        }
-    }
-    true
-}
-
-fn capture_text<'a>(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &'a [u8],
-    idx: u32,
-) -> Option<&'a str> {
-    captures
-        .iter()
-        .find(|c| c.index == idx)
-        .and_then(|c| std::str::from_utf8(&source[c.node.start_byte()..c.node.end_byte()]).ok())
-}
-
-fn resolve_arg<'a>(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &'a [u8],
-    arg: &'a QueryPredicateArg,
-) -> Option<&'a str> {
-    match arg {
-        QueryPredicateArg::Capture(idx) => capture_text(captures, source, *idx),
-        QueryPredicateArg::String(s) => Some(s.as_ref()),
-    }
-}
-
-fn eval_eq(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &[u8],
-    args: &[QueryPredicateArg],
-    any: bool,
-) -> bool {
-    let (Some(lhs), Some(rhs)) = (
-        args.first().and_then(|a| resolve_arg(captures, source, a)),
-        args.get(1).and_then(|a| resolve_arg(captures, source, a)),
-    ) else {
-        return false;
-    };
-    if any {
-        lhs.lines().any(|line| line == rhs)
-    } else {
-        lhs == rhs
-    }
-}
-
-fn eval_match(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &[u8],
-    args: &[QueryPredicateArg],
-    any: bool,
-    regex_cache: &mut HashMap<String, Option<Regex>>,
-) -> bool {
-    let Some(text) = args.first().and_then(|a| resolve_arg(captures, source, a)) else {
-        return false;
-    };
-    let Some(QueryPredicateArg::String(pattern)) = args.get(1) else {
-        return false;
-    };
-    let re = regex_cache.entry(pattern.to_string()).or_insert_with(|| {
-        Regex::new(pattern.as_ref())
-            .inspect_err(|_| tracing::debug!(pattern = pattern.as_ref(), "invalid regex predicate"))
-            .ok()
-    });
-    let Some(re) = re else { return false };
-    if any {
-        text.lines().any(|line| re.is_match(line))
-    } else {
-        re.is_match(text)
-    }
-}
-
-fn eval_contains(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &[u8],
-    args: &[QueryPredicateArg],
-    any: bool,
-) -> bool {
-    let Some(text) = args.first().and_then(|a| resolve_arg(captures, source, a)) else {
-        return false;
-    };
-    let Some(needle) = args.get(1).and_then(|a| resolve_arg(captures, source, a)) else {
-        return false;
-    };
-    if any {
-        text.lines().any(|line| line.contains(needle))
-    } else {
-        text.contains(needle)
-    }
-}
-
-fn eval_any_of(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    source: &[u8],
-    args: &[QueryPredicateArg],
-) -> bool {
-    let Some(QueryPredicateArg::Capture(idx)) = args.first() else {
-        return false;
-    };
-    let Some(text) = capture_text(captures, source, *idx) else {
-        return false;
-    };
-    args[1..].iter().any(|arg| match arg {
-        QueryPredicateArg::String(s) => text == s.as_ref(),
-        QueryPredicateArg::Capture(idx) => {
-            capture_text(captures, source, *idx).is_some_and(|t| t == text)
-        }
-    })
-}
-
-fn eval_has_ancestor(
-    captures: &[tree_sitter::QueryCapture<'_>],
-    args: &[QueryPredicateArg],
-) -> bool {
-    let Some(QueryPredicateArg::Capture(idx)) = args.first() else {
-        return false;
-    };
-    let Some(QueryPredicateArg::String(type_name)) = args.get(1) else {
-        return false;
-    };
-    let Some(cap) = captures.iter().find(|c| c.index == *idx) else {
-        return false;
-    };
-    let mut current = cap.node.parent();
-    while let Some(parent) = current {
-        if parent.kind() == type_name.as_ref() {
-            return true;
-        }
-        current = parent.parent();
-    }
-    false
-}
-
-fn eval_has_parent(captures: &[tree_sitter::QueryCapture<'_>], args: &[QueryPredicateArg]) -> bool {
-    let Some(QueryPredicateArg::Capture(idx)) = args.first() else {
-        return false;
-    };
-    let Some(QueryPredicateArg::String(type_name)) = args.get(1) else {
-        return false;
-    };
-    let Some(cap) = captures.iter().find(|c| c.index == *idx) else {
-        return false;
-    };
-    cap.node
-        .parent()
-        .is_some_and(|p| p.kind() == type_name.as_ref())
 }
 
 fn lua_to_usize(v: LuaValue) -> Option<usize> {

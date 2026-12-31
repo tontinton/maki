@@ -22,6 +22,7 @@ maki-acp = { workspace = true }
 maki-config = { workspace = true }
 maki-providers = { workspace = true }
 maki-storage = { workspace = true }
+maki-highlight = { workspace = true }
 maki-lua = { workspace = true }
 maki-otel = { workspace = true }
 clap = { workspace = true }
