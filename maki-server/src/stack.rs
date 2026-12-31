@@ -16,13 +16,14 @@ use maki_providers::model::Model;
 use maki_storage::StateDir;
 
 use crate::host::{SessionFactory, SetupRequest};
-use crate::services::mcp::{self, McpStartup};
+use crate::services::mcp::SharedMcp;
 use crate::services::trust;
 
 /// The process's plugins, `init.lua` and model, under each session folder's
-/// own trust, permissions and MCP servers. A `-p` session's folder is the
-/// launch folder, so the rule is ACP's for every frontend. Plugins answer
-/// for their prompt slots before each run, through the runtime.
+/// own trust and permissions, on MCP servers the sessions share. A `-p`
+/// session's folder is the launch folder, so the rule is ACP's for every
+/// frontend. Plugins answer for their prompt slots before each run, through
+/// the runtime.
 pub struct StackFactory {
     pub model: Model,
     pub config: AgentConfig,
@@ -41,7 +42,7 @@ pub struct StackFactory {
     /// Folders the global `init.lua` answered for in advance. Nothing asks
     /// here, so this is the only yes a folder with no stored decision gets.
     pub trust_policy: Arc<TrustConfig>,
-    pub mcp: McpStartup,
+    pub mcp: SharedMcp,
     /// Stops every session, beside each one's own close.
     pub stop: CancelToken,
 }
@@ -56,8 +57,8 @@ impl SessionFactory for StackFactory {
         } = request;
         let project_config =
             trust::session_project_config(&cwd, &self.storage, self.trust_mode, &self.trust_policy);
-        let (mcp_handle, mcp_error) =
-            mcp::start(&cwd, &mcp_servers, project_config.clone(), self.mcp).await;
+        let servers = self.mcp.join(&cwd, &mcp_servers, project_config.clone());
+        let (mcp_handle, mcp_error) = servers.await;
         Ok(SessionSetup {
             model: self.model.clone(),
             registry: Arc::clone(ToolRegistry::global_arc()),
@@ -81,5 +82,65 @@ impl SessionFactory for StackFactory {
 
     fn model_policy(&self) -> Arc<ModelPolicy> {
         Arc::clone(&self.model_policy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use maki_agent::session::Resumed;
+    use maki_storage::id::{MakiId, SessionRef};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::services::mcp::McpStartup;
+
+    const MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const CONFIG_DIR: &str = ".maki";
+    const CONFIG_FILE: &str = "mcp.toml";
+    const SERVERS: &str = r#"
+[mcp.off]
+command = ["/nonexistent/mcp-server"]
+enabled = false
+"#;
+
+    fn factory(state: &TempDir) -> StackFactory {
+        StackFactory {
+            model: Model::from_spec(MODEL).unwrap(),
+            config: AgentConfig::default(),
+            timeouts: Timeouts::default(),
+            defaults: SessionDefaults::default(),
+            model_policy: Arc::default(),
+            plugin_rules: Arc::default(),
+            host_prompt: HostPrompt::default(),
+            yolo: false,
+            storage: StateDir::from_path(state.path().to_path_buf()),
+            trust_mode: TrustMode::Session,
+            trust_policy: Arc::default(),
+            mcp: SharedMcp::new(McpStartup::Background),
+            stop: CancelToken::none(),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_sessions_of_a_host_share_their_mcp_servers() {
+        let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let dir = cwd.path().join(CONFIG_DIR);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), SERVERS).unwrap();
+        let factory = factory(&state);
+        let open = || {
+            factory.setup(SetupRequest {
+                cwd: cwd.path().to_path_buf(),
+                resumed: Resumed::empty(SessionRef::from(MakiId::generate())),
+                mcp_servers: Vec::new(),
+            })
+        };
+
+        let (first, second) = (open().await.unwrap(), open().await.unwrap());
+
+        let [first, second] = [first, second].map(|setup| setup.mcp_handle.unwrap());
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

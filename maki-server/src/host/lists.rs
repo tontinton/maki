@@ -95,7 +95,7 @@ mod tests {
 
     use super::*;
     use crate::host::{HostParams, LocalHost, SessionFactory, SetupRequest, mint};
-    use crate::services::mcp::McpStartup;
+    use crate::services::mcp::{McpStartup, SharedMcp};
     use crate::testing::{ScriptedProvider, ScriptedStack, Watch};
 
     const CONFIG_DIR: &str = ".maki";
@@ -120,7 +120,7 @@ command = ["/nonexistent/mcp-server"]
     /// The scripted stack, on MCP servers started from a real config file.
     struct Served {
         stack: ScriptedStack,
-        mcp: Option<McpHandle>,
+        mcp: Option<Arc<McpHandle>>,
         mcp_error: Option<String>,
     }
 
@@ -147,7 +147,7 @@ command = ["/nonexistent/mcp-server"]
         host: LocalHost,
         session: SessionId,
         models: watch::Sender<ModelCatalog>,
-        mcp: Option<McpHandle>,
+        mcp: Option<Arc<McpHandle>>,
         _cwd: TempDir,
         _state: TempDir,
     }
@@ -159,8 +159,8 @@ command = ["/nonexistent/mcp-server"]
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join(CONFIG_FILE), config).unwrap();
             let project = resolve_noninteractive(cwd.path(), TrustMode::Session).project_config;
-            let (mcp, mcp_error) =
-                mcp::start(cwd.path(), &[], project, McpStartup::Background).await;
+            let shared = SharedMcp::new(McpStartup::Background);
+            let (mcp, mcp_error) = shared.join(cwd.path(), &[], project).await;
             let factory = Served {
                 stack: ScriptedStack::new(ScriptedProvider::new(Vec::new())),
                 mcp: mcp.clone(),

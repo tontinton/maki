@@ -22,7 +22,6 @@ pub mod transport;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -154,6 +153,15 @@ struct ServerEntry {
 }
 
 impl ServerEntry {
+    /// Nobody turned it off, and still it serves nothing.
+    fn is_down(&self) -> bool {
+        match self.status {
+            McpServerStatus::Failed(_) | McpServerStatus::NeedsAuth { .. } => true,
+            McpServerStatus::Running => self.transport.as_ref().is_none_or(|it| it.is_closed()),
+            McpServerStatus::Connecting | McpServerStatus::Disabled => false,
+        }
+    }
+
     async fn clear_connection(&mut self) {
         if let Some(old) = self.transport.take() {
             // A live tool call can still be holding an `Arc` to this transport via the
@@ -366,6 +374,9 @@ pub enum McpCommand {
     Reconnect {
         server: String,
     },
+    /// Start every server that is down again, for a session that joins those on this handle.
+    /// It gets what it would on servers of its own, and the ones that run are left alone.
+    Revive,
     /// Drain every running transport and stop the loop. The loop sends `()` on `ack` once
     /// every shutdown has finished, so callers can wait with a timeout.
     Shutdown {
@@ -857,14 +868,14 @@ pub async fn start(
     (start_with_config(config), config_errors)
 }
 
-/// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
-/// runtime server can never swap out the credentials the user configured or
-/// revive one they disabled.
-pub async fn start_with_extra(
+/// The config [`start`] reads, plus servers declared at runtime. `mcp.toml` wins on name,
+/// so a runtime server can never swap out the credentials the user configured or revive
+/// one they disabled.
+pub async fn config_with_extra(
     cwd: &Path,
     project_config: ProjectConfig,
     extra: Vec<(String, RawTransport)>,
-) -> (Option<McpHandle>, McpConfigErrors) {
+) -> (McpConfig, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) =
         blocking(move || load_config(&owned_cwd, project_config)).await;
@@ -878,7 +889,7 @@ pub async fn start_with_extra(
             }
         }
     }
-    (start_with_config(config), config_errors)
+    (config, config_errors)
 }
 
 pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
@@ -930,9 +941,16 @@ async fn run(
     changes_tx: watch::Sender<()>,
 ) {
     let (connected_tx, mut connected_rx) = unbounded_channel();
-    // Held: dropping the set aborts a pending connect, which drops the
-    // transport it owns and kills the child process group it just spawned.
-    let connects = spawn_connects(&inner, connected_tx);
+    // Held: dropping it aborts a pending connect, which drops the transport
+    // it owns and kills the child process group it just spawned.
+    let mut connects = Connects::new(connected_tx);
+    for (at, entry) in inner.entries.iter().enumerate() {
+        if entry.status == McpServerStatus::Connecting
+            && let Some(config) = &entry.config
+        {
+            connects.spawn(at, config.clone());
+        }
+    }
     let mut ready = Some(ready_tx);
 
     let mut ack: Option<oneshot::Sender<()>> = None;
@@ -942,13 +960,7 @@ async fn run(
         // still be recorded, so the transport it carries is not dropped.
         let step = tokio::select! {
             biased;
-            connected = async {
-                match connected_rx.recv().await {
-                    Some((i, result)) => Step::Connected(i, result),
-                    // Every connect landed, so only commands wake us now.
-                    None => pending().await,
-                }
-            } => connected,
+            Some((i, result)) = connected_rx.recv() => Step::Connected(i, result),
             cmd = cmd_rx.recv() => cmd.map_or(Step::Closed, Step::Command),
         };
 
@@ -967,6 +979,7 @@ async fn run(
             Step::Command(McpCommand::Reconnect { server }) => {
                 handle_reconnect(&mut inner, &server).await;
             }
+            Step::Command(McpCommand::Revive) => revive(&mut inner, &mut connects).await,
             Step::Command(McpCommand::Shutdown { ack: tx }) => {
                 ack = Some(tx);
                 break;
@@ -1056,6 +1069,20 @@ async fn handle_reconnect(inner: &mut McpManagerInner, server_name: &str) {
         warn!(server = %server_name, error = %e, "reconnect failed");
     }
     info!(server = server_name, "MCP reconnect complete");
+}
+
+/// Connects beside the command loop, since a server that is down for good would hold up
+/// everybody else's commands each time a session joins.
+async fn revive(inner: &mut McpManagerInner, connects: &mut Connects) {
+    for (at, entry) in inner.entries.iter_mut().enumerate() {
+        if entry.is_down()
+            && let Some(config) = entry.config.clone()
+        {
+            entry.clear_connection().await;
+            entry.status = McpServerStatus::Connecting;
+            connects.spawn(at, config);
+        }
+    }
 }
 
 async fn shutdown_all(inner: &mut McpManagerInner) {
@@ -1189,25 +1216,29 @@ fn parse_entries(config: McpConfig) -> McpManagerInner {
     }
 }
 
-/// One task per enabled server, each reporting back as it lands, so `run`
-/// publishes a fast server's tools without waiting for the slowest.
-fn spawn_connects(
-    inner: &McpManagerInner,
-    tx: UnboundedSender<(usize, Result<StartResult, McpError>)>,
-) -> JoinSet<()> {
-    inner
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.status == McpServerStatus::Connecting)
-        .filter_map(|(i, e)| e.config.clone().map(|c| (i, c)))
-        .map(|(i, config)| {
-            let tx = tx.clone();
-            async move {
-                let _ = tx.send((i, start_server(&config).await));
-            }
-        })
-        .collect()
+/// One task per server, each reporting back as it lands, so `run` publishes a
+/// fast server's tools without waiting for the slowest.
+struct Connects {
+    tasks: JoinSet<()>,
+    landed: UnboundedSender<(usize, Result<StartResult, McpError>)>,
+}
+
+impl Connects {
+    fn new(landed: UnboundedSender<(usize, Result<StartResult, McpError>)>) -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            landed,
+        }
+    }
+
+    fn spawn(&mut self, at: usize, config: ServerConfig) {
+        // The set keeps every task until somebody asks for it.
+        while self.tasks.try_join_next().is_some() {}
+        let landed = self.landed.clone();
+        self.tasks.spawn(async move {
+            let _ = landed.send((at, start_server(&config).await));
+        });
+    }
 }
 
 fn apply_start_result(
@@ -1523,7 +1554,7 @@ mod tests {
     };
     use maki_providers::Role;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     #[cfg(unix)]
     use std::time::Instant;
     use test_case::test_case;
@@ -1573,6 +1604,7 @@ mod tests {
     /// RPC at a known point without polling.
     struct FakeTransport {
         shutdowns: AtomicUsize,
+        is_closed: AtomicBool,
         call_entered: Notify,
         call_gate: AsyncMutex<()>,
     }
@@ -1581,6 +1613,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 shutdowns: AtomicUsize::new(0),
+                is_closed: AtomicBool::new(false),
                 call_entered: Notify::new(),
                 call_gate: AsyncMutex::new(()),
             })
@@ -1613,6 +1646,9 @@ mod tests {
         fn shutdown<'a>(&'a self) -> transport::BoxFuture<'a, ()> {
             self.shutdowns.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {})
+        }
+        fn is_closed(&self) -> bool {
+            self.is_closed.load(Ordering::SeqCst)
         }
     }
 
@@ -2332,6 +2368,39 @@ mod tests {
         let started = Instant::now();
         handle.shutdown().await;
         assert!(started.elapsed() < MCP_SHUTDOWN_TIMEOUT, "{BLOCKED}");
+    }
+
+    /// Sessions of a host share its servers, so one that joins must neither find a server
+    /// dead for good nor restart one the others are working with.
+    #[test_case(McpServerStatus::Failed(String::new()), false, true ; "failed")]
+    #[test_case(McpServerStatus::NeedsAuth { url: None }, false, true ; "waits_for_a_login")]
+    #[test_case(McpServerStatus::Running, true, true ; "crashed")]
+    #[test_case(McpServerStatus::Running, false, false ; "running")]
+    #[test_case(McpServerStatus::Disabled, false, false ; "turned_off")]
+    #[tokio::test]
+    async fn a_revival_starts_only_what_is_down(
+        status: McpServerStatus,
+        is_closed: bool,
+        starts: bool,
+    ) {
+        let transport = FakeTransport::new();
+        transport.is_closed.store(is_closed, Ordering::SeqCst);
+        let (mut inner, _) = setup(vec![fake_entry(SERVER, Arc::clone(&transport) as _)]);
+        inner.entries[0].config = Some(bad_stdio_config(SERVER));
+        inner.entries[0].status = status.clone();
+        let (landed, _landing) = unbounded_channel();
+        let mut connects = Connects::new(landed);
+
+        revive(&mut inner, &mut connects).await;
+
+        let expected = if starts {
+            McpServerStatus::Connecting
+        } else {
+            status
+        };
+        assert_eq!(inner.entries[0].status, expected);
+        assert_eq!(connects.tasks.len(), usize::from(starts));
+        assert_eq!(transport.shutdowns(), usize::from(starts));
     }
 
     /// If a refresh fails, the entry must end up empty. A zombie tool left behind would be

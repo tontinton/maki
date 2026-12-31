@@ -148,7 +148,7 @@ pub struct SetupRequest {
     pub cwd: PathBuf,
     pub resumed: Resumed,
     /// The client's own servers for this session, to start beside the
-    /// project's, see [`crate::services::mcp::start`].
+    /// project's, see [`crate::services::mcp::SharedMcp`].
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
@@ -931,11 +931,11 @@ impl LocalHost {
         let commands = SessionCommands::discover(
             self.params.settings.custom_commands,
             cwd.clone(),
-            setup.mcp_handle.as_ref(),
+            setup.mcp_handle.as_deref(),
         )
         .await;
         let model = setup.model.clone();
-        let (defaults, mcp) = (setup.defaults, setup.mcp_handle.clone());
+        let (defaults, mcp) = (setup.defaults, setup.mcp_handle.as_deref().cloned());
         let models = self.params.models.clone();
         let lists = Lists::new(models, mcp.clone(), setup.mcp_error.take());
         let settings = self.params.settings.clone();

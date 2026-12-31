@@ -71,6 +71,10 @@ pub trait McpTransport: Send + Sync {
     fn child_pids(&self) -> Vec<u32> {
         Vec::new()
     }
+    /// The server is gone, like one whose process died, so every call fails.
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -297,6 +301,10 @@ impl McpTransport for Connection {
 
     fn child_pids(&self) -> Vec<u32> {
         self.process.iter().map(|p| p.child.id()).collect()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.peer.is_transport_closed()
     }
 }
 

@@ -23,7 +23,7 @@ use maki_lua::{
 use maki_providers::Timeouts;
 use maki_providers::model::Model;
 use maki_server::StackFactory;
-use maki_server::services::mcp::McpStartup;
+use maki_server::services::mcp::{McpStartup, SharedMcp};
 use maki_storage::StateDir;
 
 use crate::cli::Cli;
@@ -138,7 +138,7 @@ impl Stack {
             storage: launch.storage.clone(),
             trust_mode: launch.trust_mode,
             trust_policy: Arc::new(self.config.trust.clone()),
-            mcp,
+            mcp: SharedMcp::new(mcp),
             stop,
         }
     }

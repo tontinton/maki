@@ -541,7 +541,7 @@ pub struct SessionEnd {
     /// `None` when no provider connected. Drop it once the plugins heard the
     /// session end, since they read the session through it until then.
     pub track: Option<SessionTrack>,
-    mcp: Option<McpHandle>,
+    mcp: Option<Arc<McpHandle>>,
 }
 
 pub type SessionTask = AbortOnDropHandle<SessionEnd>;
@@ -628,7 +628,9 @@ pub struct SessionSetup {
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
-    pub mcp_handle: Option<McpHandle>,
+    /// Sessions on the same servers share this, and the last one to end shuts them down.
+    /// So whoever only talks to the servers clones the handle and not the `Arc`.
+    pub mcp_handle: Option<Arc<McpHandle>>,
     /// Which MCP config files could not be read, for people.
     pub mcp_error: Option<String>,
     pub initial_wd: PathBuf,
@@ -1029,7 +1031,7 @@ async fn spawn_with_vars(
         ..ContextSpec::new(
             params.config.clone(),
             Arc::clone(&params.registry),
-            params.mcp_handle.as_ref(),
+            params.mcp_handle.as_deref(),
         )
     };
     let context = LiveContext::open(spec, read_vars, prompt_slots).await;
@@ -1039,8 +1041,8 @@ async fn spawn_with_vars(
 
     let mcp = params
         .mcp_handle
-        .clone()
-        .map(|h| McpSession::new(h, &params.resumed.history));
+        .as_deref()
+        .map(|h| McpSession::new(h.clone(), &params.resumed.history));
     let tool_names = advertised_tool_names(initial.tools.definitions(), mcp.as_ref());
 
     let (guard, events) = event_stream();
@@ -1088,7 +1090,7 @@ async fn spawn_with_vars(
     let apart = Arc::clone(&spend.apart);
     let track = SessionTrack::open(params.resumed, spend.clone(), base_tx.clone(), &working_dir);
     let transcript = Arc::clone(track.transcript());
-    let task = tokio::spawn(run_session(guard, params.mcp_handle.clone(), async move {
+    let task = tokio::spawn(run_session(guard, params.mcp_handle, async move {
         let mut model = params.model;
         let provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
             Ok(provider) => provider,
@@ -2088,7 +2090,7 @@ pub async fn torn_down(ended: Result<SessionEnd, JoinError>) -> Option<SessionTr
 impl SessionEnd {
     /// Gives up on a teardown that wedges. The track comes back either way.
     async fn shut_down(self) -> Option<SessionTrack> {
-        if let Some(mcp) = self.mcp {
+        if let Some(mcp) = self.mcp.and_then(Arc::into_inner) {
             let _ = timeout(SESSION_SHUTDOWN_TIMEOUT, mcp.shutdown()).await;
         }
         self.track
@@ -2100,7 +2102,7 @@ impl SessionEnd {
 /// waiting for events that can no longer come nor hold on to the track.
 async fn run_session(
     guard: EventStreamGuard,
-    mcp: Option<McpHandle>,
+    mcp: Option<Arc<McpHandle>>,
     body: impl Future<Output = Option<SessionTrack>>,
 ) -> SessionEnd {
     let track = body.await;
@@ -2169,6 +2171,7 @@ mod tests {
     const SHUTDOWN_WEDGED: &str = "shutting down must send the MCP shutdown and wait for its ack";
     const TEARDOWN_AFTER_TRACK: &str =
         "MCP teardown must not start before the task hands back its track";
+    const SERVERS_IN_USE: &str = "a session must not stop servers another one still runs on";
     const TRACK_RETURNED: &str = "shutting down must hand back the track";
     const PROVIDER_ERROR: &str = "provider error";
     const BODY_EVENT: &str = "the body's event must be delivered before the close";
@@ -3573,7 +3576,9 @@ mod tests {
         let event_tx = retained.clone();
         let (cmd_tx, mut cmd_rx) = unbounded_channel();
 
-        let ended = run_session(guard, Some(McpHandle::for_test(cmd_tx)), async move {
+        let mcp = Some(Arc::new(McpHandle::for_test(cmd_tx)));
+
+        let ended = run_session(guard, mcp, async move {
             let _ = event_tx.send(AgentEvent::Error {
                 message: PROVIDER_ERROR.into(),
                 auth: false,
@@ -3605,6 +3610,25 @@ mod tests {
         ack.send(()).unwrap();
         assert!(shutdown.await.is_some(), "{TRACK_RETURNED}");
         assert!(retained.send(AgentEvent::Nudge).is_ok());
+    }
+
+    #[tokio::test]
+    async fn shared_servers_go_with_the_last_session_on_them() {
+        let (cmd_tx, mut cmd_rx) = unbounded_channel();
+        let servers = Arc::new(McpHandle::for_test(cmd_tx));
+        let on_them = |mcp| SessionEnd {
+            track: None,
+            mcp: Some(mcp),
+        };
+        let (first, last) = (on_them(Arc::clone(&servers)), on_them(servers));
+
+        first.shut_down().await;
+        assert!(cmd_rx.is_empty(), "{SERVERS_IN_USE}");
+
+        let mut shutdown = pin!(last.shut_down());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        let asked = cmd_rx.try_recv();
+        assert!(matches!(asked, Ok(McpCommand::Shutdown { .. })));
     }
 
     /// A run that answers no input must not take a cancel made before it

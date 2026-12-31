@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
-use maki_agent::mcp::{self, McpHandle, McpSnapshot};
+use maki_agent::mcp::config::{McpConfig, RawHttpFields, RawStdioFields, RawTransport};
+use maki_agent::mcp::{self, McpCommand, McpHandle, McpSnapshot, McpSnapshotReader};
 use maki_agent::{McpServerInfo, McpServerStatus};
 use maki_config::{MAX_SERVER_NAME_LEN, ProjectConfig};
 use maki_protocol::{ApiError, McpServer, McpServerConfig, McpStatus, NameValue, RejectCode};
@@ -17,7 +18,7 @@ const UNSPOKEN_TRANSPORT: &str = "maki speaks only stdio and http to MCP server"
 const MAX_ERROR_BYTES: usize = 1024;
 const NAME_TAKEN: &str = "another MCP server of the session is named";
 
-/// When [`start`] returns, and who hears of a broken config.
+/// When [`SharedMcp::join`] returns, and who hears of a broken config.
 #[derive(Debug, Clone, Copy)]
 pub enum McpStartup {
     /// As soon as the config is read: the first prompt waits for the tools.
@@ -28,27 +29,96 @@ pub enum McpStartup {
     Ready,
 }
 
-/// MCP is per session: the frontend picks the cwd and may bring its own
-/// servers, named as its client likes. The error names the config files that
-/// could not be read.
-pub async fn start(
-    cwd: &Path,
-    servers: &[McpServerConfig],
-    project_config: ProjectConfig,
+/// The MCP servers of a host. Its sessions share them like the tabs of a TUI, so a toggle
+/// counts for all of them. A session whose config says anything else gets a set of its own:
+/// one of a project with its own file, one opened after an edit, or one whose client brings
+/// other servers. The first session of a set starts it, and the last one to end stops it.
+pub struct SharedMcp {
     startup: McpStartup,
-) -> (Option<McpHandle>, Option<String>) {
-    let (handle, errors) = mcp::start_with_extra(cwd, project_config, injected(servers)).await;
-    let error = (!errors.is_empty()).then(|| errors.to_string());
-    if let Some(error) = &error {
-        warn!(errors = %error, "MCP config errors");
-        if matches!(startup, McpStartup::Ready) {
-            eprintln!("{MCP_CONFIG_ERROR}: {error}");
+    running: Mutex<Vec<Running>>,
+}
+
+struct Running {
+    started_from: McpConfig,
+    snapshot: McpSnapshotReader,
+    /// The sessions hold it, see [`SessionSetup::mcp_handle`].
+    ///
+    /// [`SessionSetup::mcp_handle`]: maki_agent::headless::SessionSetup::mcp_handle
+    handle: Weak<McpHandle>,
+}
+
+impl Running {
+    /// Whether a start from `config` would give these servers as they are now. A toggle is
+    /// written to the config file, so what counts is not what they started with. One that
+    /// failed does not say whether it is on, so there the file is right.
+    fn is_from(&self, config: &McpConfig) -> bool {
+        let mut now = self.started_from.clone();
+        for info in &self.snapshot.load().infos {
+            let Some(server) = now.mcp.get_mut(&info.name) else {
+                continue;
+            };
+            match info.status {
+                McpServerStatus::Disabled => server.enabled = false,
+                McpServerStatus::Connecting | McpServerStatus::Running => server.enabled = true,
+                McpServerStatus::Failed(_) | McpServerStatus::NeedsAuth { .. } => {
+                    let wanted = config.mcp.get(&info.name);
+                    server.enabled |= wanted.is_some_and(|wanted| wanted.enabled);
+                }
+            }
+        }
+        now == *config
+    }
+}
+
+impl SharedMcp {
+    pub fn new(startup: McpStartup) -> Self {
+        Self {
+            startup,
+            running: Mutex::default(),
         }
     }
-    if let (McpStartup::Ready, Some(handle)) = (startup, &handle) {
-        handle.ready().await;
+
+    /// The servers for a session in `cwd`, whose client may bring some of its own, named as
+    /// it likes. The error names the config files that could not be read.
+    pub async fn join(
+        &self,
+        cwd: &Path,
+        servers: &[McpServerConfig],
+        project_config: ProjectConfig,
+    ) -> (Option<Arc<McpHandle>>, Option<String>) {
+        let (config, errors) = mcp::config_with_extra(cwd, project_config, injected(servers)).await;
+        let error = (!errors.is_empty()).then(|| errors.to_string());
+        if let Some(error) = &error {
+            warn!(errors = %error, "MCP config errors");
+            if matches!(self.startup, McpStartup::Ready) {
+                eprintln!("{MCP_CONFIG_ERROR}: {error}");
+            }
+        }
+        let handle = self.running_from(config);
+        if let (McpStartup::Ready, Some(handle)) = (self.startup, &handle) {
+            handle.ready().await;
+        }
+        (handle, error)
     }
-    (handle, error)
+
+    /// Starts them if no session runs on them. Two sessions that open at once find each
+    /// other, since nothing here waits.
+    fn running_from(&self, config: McpConfig) -> Option<Arc<McpHandle>> {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        running.retain(|it| it.handle.strong_count() > 0);
+        let same = running.iter().find(|it| it.is_from(&config));
+        if let Some(handle) = same.and_then(|same| same.handle.upgrade()) {
+            handle.send(McpCommand::Revive);
+            return Some(handle);
+        }
+        let handle = Arc::new(mcp::start_with_config(config.clone())?);
+        running.push(Running {
+            started_from: config,
+            snapshot: handle.reader(),
+            handle: Arc::downgrade(&handle),
+        });
+        Some(handle)
+    }
 }
 
 /// The servers as clients are told of them.
@@ -169,9 +239,31 @@ fn server_name(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use maki_config::project::{TrustMode, resolve_noninteractive};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+
+    const CONFIG_DIR: &str = ".maki";
+    const CONFIG_FILE: &str = "mcp.toml";
+    const OFF: &str = "off";
+    const SERVERS: &str = r#"
+[mcp.off]
+command = ["/nonexistent/mcp-server"]
+enabled = false
+"#;
+    const EDITED: &str = r#"
+[mcp.off]
+command = ["/nonexistent/mcp-server", "--edited"]
+enabled = false
+"#;
+    const TURNED_ON: &str = r#"
+[mcp.off]
+command = ["/nonexistent/mcp-server"]
+"#;
 
     const NAME: &str = "local";
     const COMMAND: &str = "/usr/bin/server";
@@ -209,6 +301,89 @@ mod tests {
             transport: Some(COMMAND.into()),
         };
         assert_eq!(listed(&snapshot), [expected]);
+    }
+
+    fn project(config: &str) -> TempDir {
+        let cwd = TempDir::new().unwrap();
+        fs::create_dir(cwd.path().join(CONFIG_DIR)).unwrap();
+        edit(&cwd, config);
+        cwd
+    }
+
+    fn edit(cwd: &TempDir, config: &str) {
+        fs::write(cwd.path().join(CONFIG_DIR).join(CONFIG_FILE), config).unwrap();
+    }
+
+    async fn join(
+        shared: &SharedMcp,
+        cwd: &TempDir,
+        servers: &[McpServerConfig],
+    ) -> Arc<McpHandle> {
+        let project = resolve_noninteractive(cwd.path(), TrustMode::Session).project_config;
+        shared.join(cwd.path(), servers, project).await.0.unwrap()
+    }
+
+    /// An editor has no `/reload`, so a session it opens gets what the files say by then.
+    #[test_case(SERVERS, &[], true ; "as_it_was")]
+    #[test_case(EDITED, &[], false ; "edited")]
+    #[test_case(TURNED_ON, &[], false ; "turned_on_by_hand")]
+    #[test_case(SERVERS, &[stdio(NAME)], false ; "with_servers_of_the_client")]
+    #[tokio::test]
+    async fn sessions_share_the_servers_their_configs_agree_on(
+        config: &str,
+        brought: &[McpServerConfig],
+        shares: bool,
+    ) {
+        let shared = SharedMcp::new(McpStartup::Background);
+        let cwd = project(SERVERS);
+        let first = join(&shared, &cwd, &[]).await;
+
+        edit(&cwd, config);
+        let next = join(&shared, &cwd, brought).await;
+
+        assert_eq!(Arc::ptr_eq(&first, &next), shares);
+        let last = join(&shared, &cwd, brought).await;
+        assert!(Arc::ptr_eq(&next, &last));
+    }
+
+    #[tokio::test]
+    async fn another_project_has_servers_of_its_own() {
+        let shared = SharedMcp::new(McpStartup::Background);
+        let (here, there) = (project(SERVERS), project(SERVERS));
+        let first = join(&shared, &here, &[]).await;
+        let other = join(&shared, &there, &[]).await;
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    /// The toggle is in the file too, and must not pass for an edit.
+    #[tokio::test]
+    async fn a_session_joins_the_servers_as_they_were_toggled() {
+        let shared = SharedMcp::new(McpStartup::Background);
+        let cwd = project(SERVERS);
+        let first = join(&shared, &cwd, &[]).await;
+        let is_off = || first.reader().load().infos[0].status == McpServerStatus::Disabled;
+        for enabled in [true, false] {
+            first.send(McpCommand::Toggle {
+                server: OFF.into(),
+                enabled,
+            });
+            let mut changes = first.changes();
+            while is_off() == enabled {
+                changes.changed().await.unwrap();
+            }
+            let next = join(&shared, &cwd, &[]).await;
+            assert!(Arc::ptr_eq(&first, &next));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_servers_start_anew_once_no_session_is_left() {
+        let shared = SharedMcp::new(McpStartup::Background);
+        let cwd = project(SERVERS);
+        let left = Arc::downgrade(&join(&shared, &cwd, &[]).await);
+        assert!(left.upgrade().is_none());
+        let next = join(&shared, &cwd, &[]).await;
+        assert!(!left.ptr_eq(&Arc::downgrade(&next)));
     }
 
     #[test_case("kan.dev/mcp", "kan-dev-mcp" ; "punctuation_becomes_dashes")]

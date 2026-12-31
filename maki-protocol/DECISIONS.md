@@ -1971,6 +1971,9 @@ session is the wrong machine.
   offered what the session's host told. The ack of `McpToggle` does not wait for the server, and
   the `Mcp` that follows names no sender. A session on its way out says nothing of the servers it
   shuts down.
+- **Sessions share MCP servers** when their configs name the same ones, so a toggle counts for all
+  of them, as for the tabs of a TUI. The last session to end shuts them down. One that joins has the
+  servers that are down started again.
 
 ## 39. A stored session tells what its earlier turns did
 

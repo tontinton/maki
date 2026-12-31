@@ -144,7 +144,7 @@ pub struct McpServerInfo {
     pub ca_file: Option<PathBuf>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone, PartialEq)]
 pub struct McpConfig {
     /// Defer tools behind `tool_search` only when more than this many
     /// non-`always_load` tools exist. `None` means the built-in default;
@@ -157,7 +157,7 @@ pub struct McpConfig {
     pub origins: HashMap<String, PathBuf>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, PartialEq)]
 pub struct RawServerConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -185,21 +185,21 @@ impl RawServerConfig {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum RawTransport {
     Stdio(RawStdioFields),
     Http(RawHttpFields),
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, PartialEq)]
 pub struct RawStdioFields {
     pub command: Vec<String>,
     #[serde(default)]
     pub environment: HashMap<String, String>,
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, PartialEq)]
 pub struct RawHttpFields {
     pub url: String,
     #[serde(default)]
@@ -226,7 +226,7 @@ pub struct ServerConfig {
 
 /// Without `client_id` the client is registered dynamically, so the
 /// `callback_*` fields still shape the redirect URI.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct OauthClientConfig {
     #[serde(default)]
     pub client_id: Option<String>,

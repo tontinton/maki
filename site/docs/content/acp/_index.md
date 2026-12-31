@@ -87,7 +87,7 @@ Children get the same flags and log to the same stderr. They start without the v
 - End of input closes every session. SIGINT and SIGTERM do the same, then exit with 130 or 143.
 - A compaction a plugin asks for with [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) sends the editor no text. Its cost counts toward the session, and a failure shows as a notice. `session/cancel` ends it, and a prompt sent meanwhile waits for it.
 
-Each session starts its own [MCP](/docs/mcp/) servers: the ones configured for its cwd, plus any the editor sends. Two threads in the same project run two copies of each server.
+A session runs on the [MCP](/docs/mcp/) servers configured for its cwd, plus any the editor sends. Threads with the same servers share one copy of each. It starts with the first of them and stops with the last. After an edit of `mcp.toml`, a new thread gets servers of its own, and open threads keep theirs.
 
 ### Sessions that outlive the editor
 
