@@ -204,6 +204,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/lib"),
     },
     BundledPlugin {
+        name: "reverse_search",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/reverse_search"),
+    },
+    BundledPlugin {
         name: "list",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/list"),
     },

@@ -1052,6 +1052,14 @@ impl App {
         serde_json::json!(self.snapshot_input())
     }
 
+    /// The input history, oldest first, for `maki.ui.input_history`.
+    pub(crate) fn input_history_snapshot(&self) -> serde_json::Value {
+        let history = self.input_box.history();
+        serde_json::json!((0..history.len())
+            .filter_map(|index| history.get(index))
+            .collect::<Vec<_>>())
+    }
+
     fn snapshot_input(&self) -> InputSnapshot {
         let buffer = &self.input_box.buffer;
         InputSnapshot {

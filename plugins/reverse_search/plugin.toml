@@ -1,0 +1,5 @@
+[permissions]
+session_read = true
+input = true
+agent = true
+session_write = true

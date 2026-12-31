@@ -2009,6 +2009,7 @@ impl<'t> EventLoop<'t> {
     fn handle_input_request(&mut self, req: InputRequest) -> (UiReply, Vec<Action>) {
         let reply = match req {
             InputRequest::Read => Ok(self.focused_app().input_snapshot()),
+            InputRequest::History => Ok(self.focused_app().input_history_snapshot()),
             InputRequest::Edit(edit) => {
                 let area = self.terminal_area();
                 self.focused_app().apply_input_edit(edit, area)

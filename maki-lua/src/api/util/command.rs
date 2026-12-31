@@ -699,6 +699,7 @@ pub enum InputRequest {
     Edit(InputEdit),
     Decorate(InputDecorate),
     Submit(InputSubmit),
+    History,
 }
 
 pub type UiReply = Result<serde_json::Value, String>;
