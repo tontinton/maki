@@ -38,6 +38,15 @@ pub fn is_unanswered(error: &ApiError) -> bool {
     matches!(error, ApiError::Transport { message } if message == UNANSWERED)
 }
 
+/// Whether a plugin of the host answers `command`, once its handler is done. That can take
+/// as long as it wants, so nobody who leaves waits for it.
+pub fn is_for_a_plugin(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
+    )
+}
+
 type Acked = Result<CommandAck, ApiError>;
 /// The live end of a subscription: its connection and its stream there.
 type Live = (Connection, StreamTag);
@@ -60,7 +69,7 @@ struct Queue {
     /// In the order they go out. Not bounded: a person makes each of them, and a tab holds
     /// his prompts for as long all the same.
     entries: Vec<Entry>,
-    /// How many there are.
+    /// How many [`Outbox::drained`] waits for.
     waiting: watch::Sender<usize>,
     /// Set once the host is out of reach for good, or the caller closed it.
     gone: Option<ApiError>,
@@ -81,17 +90,17 @@ struct Entry {
 /// by the time it got there. All else names what it acts on, or is what the user wants
 /// whenever it arrives.
 fn must_not_wait(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Rewind { .. }
-            | Command::Shell { .. }
-            | Command::RemovePermissionRule { .. }
-            | Command::EndInput
-            | Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
-            | Command::Cancel {
-                target: CancelTarget::All,
-            }
-    )
+    is_for_a_plugin(command)
+        || matches!(
+            command,
+            Command::Rewind { .. }
+                | Command::Shell { .. }
+                | Command::RemovePermissionRule { .. }
+                | Command::EndInput
+                | Command::Cancel {
+                    target: CancelTarget::All,
+                }
+        )
 }
 
 /// Whether `command` could act twice if it went out again to a host that restarted, which
@@ -150,8 +159,14 @@ impl Queue {
                 let _ = prompt.send(Err(transport(UNANSWERED)));
             }
         }
-        self.waiting.send_replace(self.entries.len());
+        self.tell_waiting();
         self.entries.len() < before
+    }
+
+    fn tell_waiting(&self) {
+        let commands = self.entries.iter().map(|entry| &entry.params.command);
+        let waiting = commands.filter(|command| !is_for_a_plugin(command));
+        self.waiting.send_replace(waiting.count());
     }
 
     /// The user took a prompt back whose answer `is_lost`. Sent again it would run before the
@@ -174,7 +189,7 @@ impl Queue {
                 removal.taken_back.push(prompt.reply);
             }
         }
-        self.waiting.send_replace(self.entries.len());
+        self.tell_waiting();
     }
 }
 
@@ -280,7 +295,7 @@ impl Outbox {
         ack
     }
 
-    /// Resolves once nothing waits for an answer.
+    /// Resolves once nothing waits for an answer but what [`is_for_a_plugin`].
     pub async fn drained(&self) {
         let mut waiting = lock(&self.inner.queue).waiting.subscribe();
         let _ = waiting.wait_for(|waiting| *waiting == 0).await;

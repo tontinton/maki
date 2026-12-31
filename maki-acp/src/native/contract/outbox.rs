@@ -15,7 +15,8 @@ use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
     LogEpoch, MessageId, OpenSession, PromptInput, QueueItemId, RunId, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionView, StartConfig, Subscription, SubscriptionId,
+    SessionEvent, SessionId, SessionView, StartConfig, Subscription, SubscriptionId, UiInput,
+    UiKey, WinId,
 };
 use maki_providers::Role;
 use maki_server::testing::{Turn, Watch, body_runner, scripted_host};
@@ -1092,6 +1093,25 @@ async fn a_closed_outbox_refuses_what_is_left() {
     for late in [waits, rig.outbox.post(key(THIRD), prompt())] {
         assert_eq!(late.now_or_never(), Some(Err(transport(CLOSED))));
     }
+}
+
+/// The host has it, and whether its plugin is done with it is no reason to wait.
+#[test_case(UiInput::Run { line: PROMPT.into() } ; "a_command")]
+#[test_case(UiInput::Keys { win: WinId(OPENING.into()), keys: vec![UiKey::Paste(PROMPT.into())] } ; "keys")]
+#[tokio::test(start_paused = true)]
+async fn nobody_who_leaves_waits_for_a_plugin(input: UiInput) {
+    let (dialer, [mut host]) = scripted::<1>();
+    let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
+    let outbox = Outbox::new(&remote, &subscription);
+    let mut ran = outbox.post(key(FIRST), Command::Ui(input));
+    let _prompted = outbox.post(key(SECOND), prompt());
+    take_send(&mut host).await;
+    let (asked, _) = take_send(&mut host).await;
+    assert!(outbox.drained().now_or_never().is_none(), "{EARLY}");
+
+    accept(&mut host, &asked).await;
+    guarded(outbox.drained()).await;
+    assert_eq!((&mut ran).now_or_never(), None);
 }
 
 /// The host may still have the older draft of the lost link waiting behind a

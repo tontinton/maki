@@ -21,7 +21,7 @@ pub mod server;
 pub mod testing;
 pub mod translate;
 
-pub use outbox::{Outbox, is_unanswered};
+pub use outbox::{Outbox, is_for_a_plugin, is_unanswered};
 pub use remote_host::{Dialer, LinkState, RemoteHost};
 pub use router::RELAYED_ENV;
 

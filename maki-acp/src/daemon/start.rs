@@ -14,7 +14,7 @@ use std::time::Duration;
 use maki_agent::child_guard::sigkill_process_group;
 use maki_storage::eprintln;
 use rustix::io::write;
-use rustix::process::{Pid, getpgid, getsid, setsid};
+use rustix::process::setsid;
 use rustix::stdio::{dup2_stdout, stdout};
 use shell_words::quote;
 use thiserror::Error;
@@ -26,8 +26,8 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use super::agent::{self, AGENT_VAR};
+use super::renew;
 use super::socket::{self, Place, SocketError};
-use super::{as_pid, renew};
 
 /// The hidden command a host runs as.
 pub const HOST_COMMAND: &str = "host";
@@ -79,6 +79,7 @@ pub(super) const HOST_BEGINS: &str = "maki: the host starts";
 const NUL: u8 = b'\0';
 const DEV_NULL: &str = "/dev/null";
 const PROC: &str = "/proc";
+const STAT: &str = "stat";
 /// For all shells together. A profile that hangs, like on a network mount, must not hold the
 /// start. A heavy one on a loaded machine still gets through, since without it the host
 /// misses the user's keys.
@@ -382,17 +383,25 @@ async fn as_host(mut shell: Child, deadline: Instant) -> Option<Child> {
 /// leads a group of its own. A system without `/proc` only finds the leader's group.
 fn end_session(leader: u32) {
     sigkill_process_group(leader);
-    let Some(session) = as_pid(leader) else {
-        return;
-    };
     let processes = fs::read_dir(PROC).into_iter().flatten().flatten();
-    let groups = processes
-        .filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?))
-        .filter(|pid| getsid(Some(*pid)) == Ok(session))
-        .filter_map(|pid| getpgid(Some(pid)).ok());
+    let groups = processes.filter_map(|process| {
+        let (group, session) = group_and_session(&process.path())?;
+        (session == leader).then_some(group)
+    });
     for group in groups {
-        sigkill_process_group(group.as_raw_nonzero().get().cast_unsigned());
+        sigkill_process_group(group);
     }
+}
+
+/// Of the process whose directory in `/proc` this is. Those of the kernel have 0 for both.
+fn group_and_session(process: &Path) -> Option<(u32, u32)> {
+    let stat = fs::read_to_string(process.join(STAT)).ok()?;
+    // The name of the program may have any character, and is the last thing in parentheses.
+    let (_, fields) = stat.rsplit_once(')')?;
+    // Its state and its parent come first.
+    let mut fields = fields.split_whitespace().skip(2);
+    let mut next = || fields.next()?.parse().ok();
+    Some((next()?, next()?))
 }
 
 /// `false` once the shell ended without the word, or closed its output.

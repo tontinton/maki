@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::iter;
-use maki_acp::{LinkState, Outbox, RemoteHost};
+use maki_acp::{LinkState, Outbox, RemoteHost, is_for_a_plugin};
 use maki_agent::channel::try_recv;
 use maki_agent::{CancelToken, CancelTrigger, InputId};
 use maki_protocol::{
@@ -567,7 +567,13 @@ impl SessionPort for RemotePort {
             Command::Ui(UiInput::Screen { .. }) => said.screen = Some(command.clone()),
             _ => {}
         }
-        self.awaited(self.outbox.post(key, command))
+        // A plugin may take its time, which is no trouble of the link.
+        let is_for_a_plugin = is_for_a_plugin(&command);
+        let ack = self.outbox.post(key, command);
+        match is_for_a_plugin {
+            true => ack,
+            false => self.awaited(ack),
+        }
     }
 
     fn unsent(&self) -> HashSet<CommandKey> {
@@ -1623,7 +1629,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::tool_use(CALL, BASH, Value::Null)],
                 ..Message::default()
-            },
+            }
+            .into(),
         }];
         view
     }

@@ -1435,7 +1435,7 @@ impl App {
                     if self.input_focused() && self.paste_rx.is_empty() {
                         self.start_clipboard_paste();
                     }
-                } else {
+                } else if !self.keeps_from_prompt(self.keyboard_owner(), sight) {
                     self.route_text_paste(&text, turn);
                 }
                 vec![]
@@ -1603,6 +1603,23 @@ impl App {
         })
     }
 
+    /// Whether {owner} asks the user something, which nothing he typed for something else
+    /// may answer. He hears of what that drops.
+    fn keeps_from_prompt(&mut self, owner: KeyboardOwner, sight: Sight) -> bool {
+        let is_kept = sight.blind
+            && matches!(
+                owner,
+                KeyboardOwner::Permission
+                    | KeyboardOwner::PackReview
+                    | KeyboardOwner::PlanForm
+                    | KeyboardOwner::HostForm
+            );
+        if is_kept {
+            self.flash(HELD_KEYS_DROPPED.to_owned());
+        }
+        is_kept
+    }
+
     fn dispatch_to_owner(
         &mut self,
         owner: KeyboardOwner,
@@ -1610,6 +1627,9 @@ impl App {
         sight: Sight,
         turn: &Turn,
     ) -> Option<Vec<Action>> {
+        if self.keeps_from_prompt(owner, sight) {
+            return Some(vec![]);
+        }
         match owner {
             KeyboardOwner::Alert => {
                 self.alert_modal.handle_key(key);
@@ -1788,6 +1808,11 @@ impl App {
             KeyboardOwner::Permissions => {
                 let action = self.permissions_picker.handle_key(key);
                 Some(self.handle_permissions_action(action))
+            }
+            KeyboardOwner::Chat
+                if sight.for_window && (key.code == KeyCode::Esc || key::QUIT.matches(key)) =>
+            {
+                Some(vec![])
             }
             KeyboardOwner::Chat => {
                 if self.host_forms.comes_back(key) || self.holds_for_next(key) {
@@ -2192,9 +2217,11 @@ impl App {
     }
 
     /// Step 3. Only keys reach a window's `keys` claims: a paste goes to a
-    /// window's `recv` only while it is focused.
+    /// window's `recv` only while it is focused. A window of another host cannot
+    /// keep the user from stopping a run.
     fn dispatch_on_screen_windows(&mut self, pressed: &Pressed, turn: &Turn) -> bool {
         let claim = match pressed {
+            Pressed::Key(key, _) if self.elsewhere.is_some() && self.reserved_by_host(*key) => None,
             Pressed::Key(key, _) => Key::from_event(*key),
             Pressed::Paste(_) => None,
         };
@@ -2389,8 +2416,13 @@ impl App {
         if !self.typeahead.stale(|| self.keyboard_focus()) {
             return Dirty::NO;
         }
+        let is_lost = self.typeahead.holds_for_window();
         let actions = self.release_typeahead();
         self.pending_actions.extend(actions);
+        // The window may have taken those on their way, so they cannot be typed again.
+        if is_lost {
+            self.flash(HELD_KEYS_ABANDONED.to_owned());
+        }
         Dirty::YES
     }
 

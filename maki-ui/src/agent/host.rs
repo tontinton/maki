@@ -84,6 +84,15 @@ pub(crate) struct Resync {
     pub(crate) rewind_taken: Option<CommandKey>,
 }
 
+/// Why no plugin got what the user typed for one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NotTaken {
+    pub(crate) why: String,
+    /// The way to the host lost it, so it may go out again. The host itself would only
+    /// refuse it once more.
+    pub(crate) is_link_lost: bool,
+}
+
 /// What the host says, in the order it says it.
 pub(crate) enum HostUpdate {
     /// One event of the session.
@@ -156,7 +165,7 @@ pub(crate) enum HostUpdate {
     /// it. `took` is how many keys the window took, or why it got none.
     UiAnswered {
         command: CommandKey,
-        took: Result<u32, String>,
+        took: Result<u32, NotTaken>,
     },
 }
 
@@ -1013,7 +1022,10 @@ impl TabHost {
             }
             Asked::Ui(command) => {
                 let why = if is_lost { message } else { refusal(error) };
-                let took = Err(why);
+                let took = Err(NotTaken {
+                    why,
+                    is_link_lost: is_lost,
+                });
                 Some(HostUpdate::UiAnswered { command, took })
             }
             Asked::Answer(id) => match error {

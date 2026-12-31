@@ -2665,7 +2665,11 @@ fn theme_switch_repaints_the_code_of_a_host() {
         text: THEME_CODE_KEYWORDS[0].into(),
         style: SpanStyle::Named(syntax_style_name("keyword.control.rust", None)),
     }]);
-    panel.tool_snapshot("t1", BufferSnapshot::from_arc(Arc::new(vec![line])), None);
+    let body = ToolBodyPatch::Replace {
+        head: 0,
+        lines: vec![line],
+    };
+    panel.tool_body("t1", &body);
     render(&mut panel, 80, 20);
     let dracula = code_span_styles(&panel, "t1");
     assert!(!dracula.is_empty(), "no code to compare");

@@ -760,7 +760,7 @@ impl FloatManager {
         let layout = win.layout();
         let reserved_top_h = layout.reserved_top as u16;
         let reserved_bot_h = layout.reserved_bot as u16;
-        let chrome_h = reserved_top_h + reserved_bot_h;
+        let chrome_h = reserved_top_h.saturating_add(reserved_bot_h);
 
         let (pinned_top_area, scroll_area, pinned_bot_area) =
             if chrome_h > 0 && content_area.height > chrome_h {

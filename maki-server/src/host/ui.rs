@@ -39,9 +39,9 @@ use crate::projection::saturate;
 use crate::services::commands::split;
 
 /// How long the windows of a session stay as they were told. Whatever changes meanwhile is
-/// told once after that, as it is by then.
+/// told once after that, as it is by then. Flashes keep the same pace.
 const PACE: Duration = Duration::from_millis(50);
-/// How many changes wait for nothing once the plugin read a key or opened a window. It sets
+/// How many changes wait for nothing once the plugin read a batch or opened a window. It sets
 /// the config, the lines and the cursor one after the other, and each may be told alone.
 const AT_ONCE: u8 = 3;
 const MAX_WINDOWS: usize = 32;
@@ -135,6 +135,8 @@ pub(super) struct Windows {
     /// Who told the size of its terminal.
     screens: HashSet<SubscriptionId>,
     open: Vec<Window>,
+    /// The newest for each receiver that is not told yet.
+    flashes: Vec<(Option<SubscriptionId>, String)>,
     runs: Vec<Run>,
     /// Apart from the session's own, or keys would push out the ack of a prompt.
     acks: Acks,
@@ -153,6 +155,7 @@ impl Windows {
             chat,
             screens: HashSet::new(),
             open: Vec::new(),
+            flashes: Vec::new(),
             runs: Vec::new(),
             acks: Acks::default(),
             waker: UiWaker::default(),
@@ -338,7 +341,8 @@ impl Windows {
             }
             UiAction::FlashFor { client, text, .. } => {
                 let to = client.map(subscription);
-                tell(log, UiEvent::Flash { to, text });
+                self.flashes.retain(|(other, _)| *other != to);
+                self.flashes.push((to, text));
             }
             UiAction::CommandDone { run: done, .. } => {
                 self.end_runs(|run| run.late.key.0 == *done);
@@ -375,11 +379,15 @@ impl Windows {
     pub(super) async fn heard(&mut self) {
         let Self {
             open,
+            flashes,
             waker,
             quiet_until,
             ..
         } = self;
         let is_quiet = Instant::now() < *quiet_until;
+        if !is_quiet && !flashes.is_empty() {
+            return;
+        }
         let news = poll_fn(|cx| {
             let has_news = open.iter_mut().any(|window| window.poll(cx, is_quiet));
             if has_news {
@@ -401,7 +409,10 @@ impl Windows {
             self.hurry();
         }
         if Instant::now() >= self.quiet_until {
-            let mut has_news = false;
+            let mut has_news = !self.flashes.is_empty();
+            for (to, text) in self.flashes.drain(..) {
+                tell(log, UiEvent::Flash { to, text });
+            }
             for window in &mut self.open {
                 has_news |= window.look(log);
             }
@@ -459,7 +470,7 @@ struct Window {
     cursor: Option<u32>,
     buf: BufWatch,
     commands: UnboundedReceiver<WinCommand>,
-    /// The plugin read a key since the last look.
+    /// The plugin read the last key of a batch since the last look.
     has_read: bool,
     has_news: bool,
     is_over: bool,
@@ -476,7 +487,9 @@ impl Window {
         {
             self.receipt = None;
             self.count(read.is_ok());
-            self.has_read = true;
+            // Each key of a long paste told on its own would be more than a client can follow.
+            let batch = self.typed.front();
+            self.has_read |= batch.is_none_or(|batch| batch.unread.is_empty());
             return true;
         }
         if is_quiet {
@@ -639,12 +652,14 @@ fn splice(old: &[SnapshotLine], new: &[SnapshotLine]) -> Option<ToolBodyPatch> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::iter;
 
+    use futures::StreamExt;
     use futures::future::join;
     use maki_agent::SharedBuf;
     use maki_agent::tools::ToolRegistry;
     use maki_config::PluginsConfig;
-    use maki_lua::{EventHandle, Interaction, NO_UI_ERR};
+    use maki_lua::{EventHandle, Interaction, NO_EDITOR_MSG, NO_UI_ERR};
     use maki_protocol::{
         AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ExcludedTools,
         OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionId, StartConfig,
@@ -656,6 +671,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::task::yield_now;
     use tokio::time;
 
     use super::*;
@@ -674,11 +690,14 @@ mod tests {
     const PARKS: &str = "/parks";
     const HANGS: &str = "/hangs";
     const LISTS: &str = "/lists";
+    const EDITS: &str = "/edits";
     const PARKED: &str = "parked";
     const ENTERED_AB: &str = "entered ab";
     const CLOSED_UNREAD: &str = "closed after ";
     const ON_SCREEN: &str = "on 100x30";
     const SCREEN: (u16, u16) = (100, 30);
+    /// More than the few that go out at once.
+    const MANY: usize = 10;
     const REPLY: &str = "done";
     const CLIENT: &str = "ui-tests";
     const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -734,6 +753,7 @@ maki.api.register_command({
     maki.ui.flash(err)
   end,
 })
+maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_editor("a") end })
 "#;
 
     struct Rig {
@@ -793,15 +813,7 @@ maki.api.register_command({
         }
 
         async fn watch(&self) -> Watch {
-            let subscriber = Subscriber {
-                asks: AskKinds::default(),
-                client: ClientInfo {
-                    name: CLIENT.into(),
-                    version: CLIENT.into(),
-                    kind: ClientKind::Tui,
-                },
-            };
-            Watch::attach(&self.host, &self.session, subscriber).await
+            Watch::attach(&self.host, &self.session, subscriber()).await
         }
 
         async fn drawing(&self) -> Watch {
@@ -832,6 +844,17 @@ maki.api.register_command({
             assert_eq!(acked, Ok(CommandAck::Accepted));
             watch.ready();
             focused(watch).expect(NO_WINDOW).win.clone()
+        }
+    }
+
+    fn subscriber() -> Subscriber {
+        Subscriber {
+            asks: AskKinds::default(),
+            client: ClientInfo {
+                name: CLIENT.into(),
+                version: CLIENT.into(),
+                kind: ClientKind::Tui,
+            },
         }
     }
 
@@ -972,14 +995,14 @@ maki.api.register_command({
     enum Over {
         ClosedByClient,
         Detached,
-        GraceOver,
+        GraceEnded,
         Unloaded,
         SessionClosed,
     }
 
     #[test_case(Over::ClosedByClient ; "as_the_client_closes_it")]
     #[test_case(Over::Detached ; "as_its_client_detaches")]
-    #[test_case(Over::GraceOver ; "as_the_grace_of_its_client_ends")]
+    #[test_case(Over::GraceEnded ; "as_the_grace_of_its_client_ends")]
     #[test_case(Over::Unloaded ; "as_the_plugin_unloads")]
     #[test_case(Over::SessionClosed ; "with_its_session")]
     #[tokio::test]
@@ -1001,7 +1024,7 @@ maki.api.register_command({
                 assert_eq!(closed, Ok(CommandAck::Accepted));
             }
             Over::Detached => rig.host.detach(&me).await.unwrap(),
-            Over::GraceOver => drop(watch),
+            Over::GraceEnded => drop(watch),
             Over::Unloaded => rig.plugins.unload(PLUGIN).unwrap(),
             Over::SessionClosed => {
                 let closed = rig.host.close(rig.session.clone());
@@ -1107,15 +1130,18 @@ maki.api.register_command({
         );
     }
 
-    /// Nobody answers for the sessions yet, so the plugin must not wait.
+    /// Nobody answers for the sessions or has an editor yet, so the plugin must not wait, and
+    /// who asked hears why nothing happens.
+    #[test_case(LISTS, NO_UI_ERR ; "sessions")]
+    #[test_case(EDITS, NO_EDITOR_MSG ; "an_editor")]
     #[tokio::test]
-    async fn what_no_client_answers_fails_as_without_a_ui() {
+    async fn what_no_client_answers_fails_with_a_word(line: &str, told: &str) {
         let rig = Rig::new(Vec::new(), true).await;
         let mut watch = rig.drawing().await;
         let me = watch.id.clone();
-        let ran = rig.ui(&me, run(LISTS)).await;
+        let ran = rig.ui(&me, run(line)).await;
         assert_eq!(ran, Ok(CommandAck::Accepted));
-        until(&mut watch, |watch| flashed(watch, &me, NO_UI_ERR)).await;
+        until(&mut watch, |watch| flashed(watch, &me, told)).await;
     }
 
     #[tokio::test]
@@ -1154,9 +1180,23 @@ maki.api.register_command({
 
         fn write(&mut self, text: String) {
             self.buf.set_lines(vec![SnapshotLine::plain(text)]);
+            self.hear();
+        }
+
+        fn hear(&mut self) {
             while self.windows.heard().now_or_never().is_some() {
                 self.windows.hear(&mut self.log);
             }
+        }
+
+        fn flash(&mut self, text: String) {
+            let flash = UiAction::FlashFor {
+                session: None,
+                client: None,
+                text,
+            };
+            self.windows.show(flash, &mut self.log);
+            self.hear();
         }
 
         fn shown(&self) -> String {
@@ -1173,6 +1213,10 @@ maki.api.register_command({
         fn typed(&mut self) -> oneshot::Sender<()> {
             let win = self.log.view.ui[0].win.clone();
             assert_eq!(self.input(keys(&win, &["a"])), None);
+            self.handed()
+        }
+
+        fn handed(&mut self) -> oneshot::Sender<()> {
             match self.events.try_recv() {
                 Ok(WinEvent::Typed { taken, .. }) => taken,
                 _ => panic!("{HUNG}"),
@@ -1225,6 +1269,47 @@ maki.api.register_command({
         time::advance(PACE).await;
         bare.write(REPLY.into());
         assert_eq!(bare.shown(), REPLY);
+    }
+
+    /// One change for each would drop every client that is not as fast.
+    #[tokio::test(start_paused = true)]
+    async fn the_keys_of_a_long_batch_are_not_told_one_by_one() {
+        let mut bare = Bare::new();
+        let win = bare.log.view.ui[0].win.clone();
+        assert_eq!(bare.input(keys(&win, &["a"; MANY])), None);
+        let mut shown = Vec::new();
+        for nth in 1..=MANY {
+            bare.handed().send(()).unwrap();
+            bare.write(nth.to_string());
+            shown.push(bare.shown());
+            yield_now().await;
+        }
+        shown.dedup();
+        assert_eq!(shown.len(), usize::from(AT_ONCE) + 1, "{shown:?}");
+        assert_eq!(shown.last(), Some(&MANY.to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flashes_keep_the_pace_and_the_newest_is_told() {
+        let mut bare = Bare::new();
+        let mut client = bare.log.attach(subscriber(), None, None);
+        for nth in 1..=MANY {
+            bare.flash(nth.to_string());
+            yield_now().await;
+        }
+        time::advance(PACE).await;
+        bare.hear();
+
+        let told = iter::from_fn(|| client.events.next().now_or_never().flatten());
+        let flashes: Vec<String> = told
+            .filter_map(|told| match told.event {
+                SessionEvent::Ui(UiEvent::Flash { text, .. }) => Some(text),
+                _ => None,
+            })
+            .collect();
+        let first = (1..=usize::from(AT_ONCE)).map(|nth| nth.to_string());
+        let expected: Vec<String> = first.chain([MANY.to_string()]).collect();
+        assert_eq!(flashes, expected);
     }
 
     /// The client gives the key to somebody else, so no plugin may get it as well.

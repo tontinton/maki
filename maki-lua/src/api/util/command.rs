@@ -24,6 +24,7 @@ use crate::key::Key;
 use crate::plugin_permissions::{Permission, PluginReach};
 
 pub const NO_UI_ERR: &str = "no interactive UI attached";
+pub const NO_EDITOR_MSG: &str = "The editor does not work on a remote session yet";
 pub(crate) const UI_DROPPED_ERR: &str = "ui event loop dropped the request";
 pub(crate) const PLUGIN_LOADING_ERR: &str =
     "not available while a plugin loads: call it from a callback";

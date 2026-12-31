@@ -129,7 +129,11 @@ impl Key {
 
     /// Reads vim notation: `<C-n>`, `<S-Tab>`, `<Space>`, `<F13>`, `a`.
     pub fn parse(lhs: &str) -> Result<Self, String> {
-        let s = lhs.trim();
+        // A lone character is the key that types it, also when it is one of the spaces.
+        let s = match lhs.chars().nth(1) {
+            Some(_) => lhs.trim(),
+            None => lhs,
+        };
         if s.is_empty() {
             return Err("empty key notation".into());
         }
@@ -379,7 +383,47 @@ mod tests {
         }
     }
 
-    const CHAR_SAMPLE: &[char] = &['a', 'z', 'A', 'Z', '1', '!', 'ä', 'Ä', 'ß'];
+    /// Behind the plain ones: what notation is made of, every kind of space an input method
+    /// or a modifier types, letters whose case is odd, and what shows nothing.
+    const CHAR_SAMPLE: &[char] = &[
+        'a',
+        'z',
+        'A',
+        'Z',
+        '1',
+        '!',
+        'ä',
+        'Ä',
+        'ß',
+        '<',
+        '>',
+        '-',
+        '"',
+        '\\',
+        ' ',
+        '\u{a0}',
+        '\u{2003}',
+        '\u{2028}',
+        '\u{202f}',
+        '\u{3000}',
+        '\u{85}',
+        '\t',
+        '\n',
+        'İ',
+        'ı',
+        'ŉ',
+        'ǅ',
+        'ª',
+        'ſ',
+        '\u{212a}',
+        'ẞ',
+        'ა',
+        '\u{301}',
+        '\u{200b}',
+        '\u{feff}',
+        '\0',
+        char::MAX,
+    ];
     const MODIFIER_COMBOS: [KeyModifiers; 8] = [
         NONE,
         CONTROL,
@@ -408,6 +452,8 @@ mod tests {
                 let spelled = Key::parse(&format!("<{}{c}>", prefix_of(mods))).unwrap();
                 let pressed = Key::from_event(event(KeyCode::Char(c), mods)).unwrap();
                 assert_eq!(spelled, pressed, "{c:?} with {mods:?}");
+                let notation = pressed.notation();
+                assert_eq!(Key::parse(&notation), Ok(pressed), "{notation:?}");
             }
         }
     }

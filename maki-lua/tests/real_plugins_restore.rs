@@ -79,14 +79,17 @@ const REWOUND: &str = "SessionRewound";
 const NEXT_PROMPT: &str = "go on";
 const SUMMARY: &str = "what happened so far";
 const KEY_TIMEOUT: Duration = Duration::from_secs(10);
+const LEFT_SHOWN: &str = "panel was left shown";
 const KEY_NEVER_DONE: &str = "the handler of the key never returned";
 /// What a user's `init.lua` does with the action while a panel is shown: call
 /// it by name, and expect the `true` that says the key was consumed, with no
 /// error and no permission prompt.
 const TODO_TOGGLE_CALLER_SHOWN: &str = r#"
-local ok, err = maki.ui.action('todo_write.toggle')
-assert(err == nil, err)
-assert(ok == true, tostring(ok))
+maki.async.run(function()
+  local ok, err = maki.ui.action('todo_write.toggle')
+  assert(err == nil, err)
+  assert(ok == true, tostring(ok))
+end)
 "#;
 const SUBAGENT_TASK_ID: &str = "toolu_sub";
 const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
@@ -767,11 +770,10 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
     host.load_source("global/init.lua", TODO_TOGGLE_CALLER_SHOWN)
         .unwrap();
 
-    assert_eq!(
-        last_visible(&mut cmd_rx),
-        Some(false),
-        "panel was left shown"
-    );
+    while !matches!(
+        wait_next(&mut cmd_rx, KEY_TIMEOUT).expect(LEFT_SHOWN),
+        WinCommand::SetVisible(false)
+    ) {}
 }
 
 fn last_visible(commands: &mut UnboundedReceiver<WinCommand>) -> Option<bool> {

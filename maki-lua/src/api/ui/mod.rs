@@ -20,8 +20,8 @@ use crate::api::keymap::{
 };
 use crate::api::util::command::{
     BuiltinAction, ChatItem, ChatItemStatus, HintEntries, HintEntry, HintWriter, InputDecorate,
-    InputEdit, InputMarks, InputRequest, InputSubmit, SegmentEntry, TextEdit, UiAction, WinCommand,
-    WinEvent, ui_json_roundtrip, ui_roundtrip, ui_send,
+    InputEdit, InputMarks, InputRequest, InputSubmit, NO_EDITOR_MSG, SegmentEntry, TextEdit,
+    UiAction, WinCommand, WinEvent, ui_json_roundtrip, ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -1360,10 +1360,14 @@ fn text_edit(edit: &Table) -> LuaResult<TextEdit> {
 /// end
 #[lua_fn]
 async fn open_editor(
-    _lua: Lua,
+    lua: Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     path: String,
 ) -> LuaResult<i32> {
+    // Only a session host has somebody to hear it then.
+    if tx.is_none() {
+        let _ = send_flash(&lua, None, NO_EDITOR_MSG.to_owned());
+    }
     let path = PathBuf::from(path);
     Ok(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::OpenEditor {
         path,

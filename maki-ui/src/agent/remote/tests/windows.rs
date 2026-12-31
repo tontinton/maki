@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::SnapshotLine;
-use maki_agent::float::{Border, Dimension, FloatConfig};
+use maki_agent::float::{Border, Dimension, FloatConfig, Split};
 use maki_protocol::{
     AskId, Command, CommandInfo, ConfigChange, OpenWindow, PermissionAsk, ProjectAnswers,
     SessionEvent, SessionView, SubscriptionId, ToolBodyPatch, ToolCallId, UiEvent, UiInput, UiKey,
@@ -15,19 +15,20 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::Instant;
 
 use super::{
-    ASK, BASH, CALL, HOST, LINE, LinkState, NEXT_PROMPT, PROMPT, REASON, There, config,
-    running_call, type_text, view_with,
+    ASK, BASH, CALL, HOST, LINE, LinkState, NEXT_PROMPT, PROMPT, REASON, Status, There, ask,
+    config, question, running_call, type_text, view_with,
 };
-use crate::agent::Resync;
 use crate::agent::host::{HostUpdate, TabHost};
 use crate::agent::shared_queue::Asked;
-use crate::app::{HELD_KEYS_DROPPED, Msg};
+use crate::agent::{NotTaken, Resync};
+use crate::app::{App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, Msg};
 use crate::components::key;
 
 const MEMORY: &str = "memory";
 const RUN: &str = "/memory";
 const TITLE: &str = "Memory files";
 const WIN: &str = "w-1";
+const NEXT_WIN: &str = "w-2";
 const OWN: &str = "sub-own";
 const OTHER: &str = "sub-other";
 const ENTER: &str = "<CR>";
@@ -139,19 +140,32 @@ impl There {
             .collect()
     }
 
-    /// The host answers the oldest of what was typed.
+    /// The host answers the oldest of what was typed. An error is one of the link.
     fn answer(&mut self, took: Result<u32, &str>) {
+        self.answer_as(took.map_err(|why| NotTaken {
+            why: why.into(),
+            is_link_lost: true,
+        }));
+    }
+
+    fn refuse(&mut self) {
+        self.answer_as(Err(NotTaken {
+            why: REASON.into(),
+            is_link_lost: false,
+        }));
+    }
+
+    fn answer_as(&mut self, took: Result<u32, NotTaken>) {
         let command = loop {
             let posted = self.posted.try_recv().expect(NOTHING_TYPED);
             if let Asked::Ui(command) = posted.asked {
                 break command;
             }
         };
-        self.app
-            .host_answered(&command, took.map_err(str::to_owned));
+        self.app.host_answered(&command, took);
     }
 
-    fn press(&mut self, code: KeyCode) {
+    fn type_key(&mut self, code: KeyCode) {
         assert!(self.app.update(Msg::Key(key(code))).is_empty());
     }
 
@@ -314,9 +328,9 @@ fn what_a_closed_window_did_not_take_goes_ahead_of_the_rest(took: u32, left: &st
 #[test]
 fn no_enter_behind_the_one_that_closed_a_window_sends_a_prompt() {
     let mut there = There::in_a_window();
-    there.press(KeyCode::Enter);
+    there.type_key(KeyCode::Enter);
     type_text(&mut there.app, "hi");
-    there.press(KeyCode::Enter);
+    there.type_key(KeyCode::Enter);
     let mut keys = vec![UiKey::Key(ENTER.into())];
     keys.extend(letters("hi"));
     keys.push(UiKey::Key(ENTER.into()));
@@ -332,12 +346,88 @@ fn no_enter_behind_the_one_that_closed_a_window_sends_a_prompt() {
     assert_eq!(actions.len(), 1);
 }
 
-/// A `y` for the window must not allow a call.
-#[test]
-fn keys_that_come_back_answer_no_prompt() {
-    let mut there = There::in_a_window();
-    type_text(&mut there.app, "y");
+/// The user presses it again, as nothing happens for a round trip.
+#[test_case(KeyEvent::from(KeyCode::Esc) ; "esc")]
+#[test_case(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL) ; "ctrl_c")]
+fn what_leaves_a_window_does_nothing_in_the_chat(leaves: KeyEvent) {
+    let mut there = There::on_plugins(running_call());
+    there.show(opened(window(Some(OWN), LINE)));
+    let press = |there: &mut There| assert!(there.app.update(Msg::Key(leaves)).is_empty());
+    press(&mut there);
     there.sent();
+    press(&mut there);
+    there.show(closed());
+    press(&mut there);
+    press(&mut there);
+    there.answer(Ok(1));
+    there.posts();
+    assert_eq!(there.app.status, Status::Streaming);
+    assert_eq!(there.flash(), "");
+
+    // It only arms, as none before it counted.
+    there.type_key(KeyCode::Esc);
+    assert_ne!(there.flash(), "");
+}
+
+/// `a` was on its way as the first window closed, `b` waited behind it, and `c` came once the
+/// next one was open.
+#[test]
+fn what_was_typed_ahead_lands_in_the_window_that_opens_next() {
+    let mut there = There::in_a_window();
+    there.type_key(KeyCode::Enter);
+    type_text(&mut there.app, "a");
+    there.sent();
+    type_text(&mut there.app, "b");
+    there.show(closed());
+    let next = WinId(NEXT_WIN.into());
+    there.show(opened(OpenWindow {
+        win: next.clone(),
+        ..window(Some(OWN), PROMPT)
+    }));
+    type_text(&mut there.app, "c");
+    assert_eq!(there.sent(), []);
+
+    there.answer(Ok(1));
+    let keys = letters("abc");
+    assert_eq!(there.sent(), [UiInput::Keys { win: next, keys }]);
+}
+
+/// Nobody knows any more whether the window took `a`.
+#[test]
+fn keys_without_an_answer_are_not_lost_without_a_word() {
+    let mut there = There::in_a_window();
+    type_text(&mut there.app, "a");
+    there.sent();
+    there.show(closed());
+    type_text(&mut there.app, "b");
+    there.app.host_is_silent_for(SILENT);
+    there.posts();
+    assert_eq!(there.boxed(), "b");
+    assert_eq!(there.flash(), HELD_KEYS_ABANDONED);
+}
+
+/// It would refuse them for good, and all that is typed later with them.
+#[test_case(false, "" ; "of_an_open_window")]
+#[test_case(true, "b" ; "of_one_that_closed")]
+fn keys_the_host_refuses_are_not_sent_again(is_closed: bool, boxed: &str) {
+    let mut there = There::in_a_window();
+    type_text(&mut there.app, "a");
+    there.sent();
+    if is_closed {
+        there.show(closed());
+    }
+    there.refuse();
+    assert!(there.flash().contains(REASON), "{}", there.flash());
+    type_text(&mut there.app, "b");
+    let sent = there.sent();
+    match is_closed {
+        true => assert_eq!(sent, []),
+        false => assert_eq!(sent, [batch(letters("b"))]),
+    }
+    assert_eq!(there.boxed(), boxed);
+}
+
+fn asks_permission(app: &mut App) {
     let permission = PermissionAsk {
         tool_call: ToolCallId(CALL.into()),
         tool: BASH.into(),
@@ -346,8 +436,31 @@ fn keys_that_come_back_answer_no_prompt() {
         reason: None,
         project_answers: ProjectAnswers::Saved,
     };
-    let ask = AskId(ASK.into());
-    there.app.host_permission(ask, None, permission);
+    app.host_permission(AskId(ASK.into()), None, permission);
+}
+
+/// It was open under the window as he typed, and the window closed with `a` on its way.
+#[test_case(asks_permission, KeyCode::Char('y') ; "a_permission")]
+#[test_case(|app| app.host_form(ask(), question()), KeyCode::Enter ; "a_question")]
+fn keys_for_a_closed_window_answer_no_prompt_under_it(asks: fn(&mut App), answers: KeyCode) {
+    let mut there = There::in_a_window();
+    asks(&mut there.app);
+    type_text(&mut there.app, "a");
+    there.sent();
+    there.show(closed());
+    there.type_key(answers);
+    there.answer(Ok(1));
+    assert!(there.app.awaiting_input());
+    assert_eq!(there.flash(), HELD_KEYS_DROPPED);
+}
+
+/// A `y` for the window must not allow a call.
+#[test]
+fn keys_that_come_back_answer_no_prompt() {
+    let mut there = There::in_a_window();
+    type_text(&mut there.app, "y");
+    there.sent();
+    asks_permission(&mut there.app);
     there.show(closed());
     there.answer(Ok(0));
     assert!(there.app.awaiting_input());
@@ -371,14 +484,15 @@ fn what_is_typed_behind_a_command_waits_for_its_window() {
 }
 
 #[test_case(|it| it.answer(Ok(0)) ; "that_opened_none")]
-#[test_case(|it| it.answer(Err(REASON)) ; "that_was_refused")]
+#[test_case(|it| it.refuse() ; "that_was_refused")]
+#[test_case(|it| it.answer(Err(REASON)) ; "that_got_lost")]
 #[test_case(|it| it.app.host_is_silent_for(SILENT) ; "that_hangs")]
 fn what_is_typed_behind_a_command_without_a_window_goes_to_the_box(ends: fn(&mut There)) {
     let mut there = There::on_plugins(told(Vec::new()));
     there.run(RUN, "");
     there.sent();
     type_text(&mut there.app, "ab");
-    there.press(KeyCode::Enter);
+    there.type_key(KeyCode::Enter);
     ends(&mut there);
     there.posts();
     assert_eq!(there.boxed(), "ab");
@@ -390,7 +504,7 @@ fn the_user_hears_why_a_command_was_refused() {
     let mut there = There::on_plugins(told(Vec::new()));
     there.run(RUN, "");
     there.sent();
-    there.answer(Err(REASON));
+    there.refuse();
     assert_eq!(there.flash(), REASON);
 }
 
@@ -437,9 +551,50 @@ fn a_window_that_does_not_answer_says_so_and_can_be_closed() {
     there.posts();
     let screen = there.screen();
     assert!(screen.contains(SAYS_SILENT), "{screen}");
-    there.press(KeyCode::Esc);
+    // The plugin works, and the link is as good as ever.
+    assert!(!screen.contains(&waits), "{screen}");
+    there.type_key(KeyCode::Esc);
     assert_eq!(there.sent(), [close()]);
     assert!(!there.screen().contains(LINE));
+}
+
+/// The tab draws the todos of the session itself, so he would see them twice.
+#[test_case(false ; "that_opens")]
+#[test_case(true ; "that_was_there_before")]
+fn a_panel_of_a_plugin_is_left_out(was_there: bool) {
+    let mut panel = window(None, LINE);
+    panel.focus = false;
+    panel.config.split = Split::Panel;
+    let before = was_there.then(|| panel.clone());
+    let mut there = There::on_plugins(told(before.into_iter().collect()));
+    if !was_there {
+        there.show(opened(panel));
+    }
+    let screen = there.screen();
+    assert!(!screen.contains(LINE), "{screen}");
+}
+
+#[test]
+fn a_window_told_twice_closes_at_once() {
+    let mut there = There::in_a_window();
+    there.show(opened(window(Some(OWN), LINE)));
+    there.show(closed());
+    assert!(!there.screen().contains(LINE));
+}
+
+/// The user looks at the chat, so it gets what he types and can stop its run.
+#[test]
+fn a_window_without_focus_takes_neither_letters_nor_the_esc_of_a_run() {
+    let mut there = There::on_plugins(running_call());
+    let mut popup = window(None, LINE);
+    popup.focus = false;
+    popup.keys = vec!["a".into(), "<Esc>".into()];
+    there.show(opened(popup));
+    assert!(there.screen().contains(LINE));
+    type_text(&mut there.app, "a");
+    assert_eq!(there.boxed(), "a");
+    there.type_key(KeyCode::Esc);
+    assert_ne!(there.flash(), "");
 }
 
 /// The tab missed events, and the fold it gets instead has the window or not.

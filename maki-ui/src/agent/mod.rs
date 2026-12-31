@@ -38,7 +38,7 @@ use crate::app::App;
 use crate::{AppSession, Claimed};
 
 use self::host::TabHost;
-pub(crate) use self::host::{HostUpdate, Resync, Told};
+pub(crate) use self::host::{HostUpdate, NotTaken, Resync, Told};
 pub(crate) use self::remote::{Left, RemoteTab, Unanswered};
 use self::settings::Said;
 pub(crate) use self::settings::{DRAFT_GAP, Kept, apply_change};
@@ -1998,6 +1998,8 @@ maki.api.register_tool({
         let mut world = world(steps);
         let mut app = tab_of(&world);
         let _dir = draft_plan(&mut app, PROBE_TEXT);
+        let mode = app.session_config().mode;
+        app.change(ConfigChange::Mode { mode });
         for (prompt, reply) in [(FIRST_PROMPT, FIRST_ANSWER), (SECOND_PROMPT, LAST_ANSWER)] {
             submit(&mut app, prompt, Vec::new());
             let said = told_until(&mut world.handles, is_drained(app.run_id));

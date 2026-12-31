@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_acp::router::plain_text;
 use maki_agent::SnapshotLine;
-use maki_lua::{Border, Dimension, FloatConfig, Key, TitlePos, WinEvent};
+use maki_lua::{Border, Dimension, FloatConfig, Key, Split, TitlePos, WinEvent};
 use maki_protocol::{CommandKey, OpenWindow, SessionView, UiEvent, UiInput, UiKey, WinId};
 
 use super::float_feed::FloatFeed;
 use super::queue::MessageQueue;
 use super::typeahead::Hold;
-use super::{Action, App, HELD_KEYS_DROPPED};
+use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
+use crate::agent::NotTaken;
 use crate::components::keybindings::key;
 use crate::components::lua_float::FloatManager;
 use crate::components::question_form::one_line;
@@ -35,6 +36,7 @@ pub(super) const SILENT_AFTER: Duration = Duration::from_secs(3);
 const FLASH_GAP: Duration = Duration::from_secs(1);
 const OFFLINE_NOTE: &str = "offline, Esc closes";
 const SILENT_NOTE: &str = "no answer, Esc closes";
+const KEYS_REFUSED: &str = "The host refused what you typed";
 const SEPARATOR: &str = " · ";
 /// What a border takes from a height or a width.
 const BORDER_CELLS: u16 = 2;
@@ -124,6 +126,8 @@ impl HostWindow {
                 WinEvent::Key { key } if is_stuck && closes(key) => return Heard::Closed,
                 WinEvent::Key { key } => UiKey::Key(key.notation()),
                 WinEvent::Paste { text } => UiKey::Paste(text),
+                // Only a host makes one.
+                WinEvent::Typed { .. } => continue,
             };
             match is_reachable {
                 true => self.typing.waiting.push(typed),
@@ -219,9 +223,19 @@ impl HostWindows {
     }
 
     fn open(&mut self, told: &OpenWindow, typing: Typing, floats: &mut FloatManager) {
+        // The tab still draws the todo list itself, and a panel here would be a second one.
+        // This goes with that native panel, once local tabs are clients of a host too.
+        if told.config.split == Split::Panel {
+            return;
+        }
+        // Two under one id, and closing it would leave one behind.
+        drop(self.take(&told.win));
         let config = dressed(told, self.host.as_deref(), None);
         let keys = told.keys.iter().filter_map(|key| Key::parse(key).ok());
-        let keys = keys.filter(|key| !key.is_reserved()).collect();
+        // What types stays with the input box.
+        let keys = keys
+            .filter(|key| !key.is_reserved() && !key.types_text())
+            .collect();
         let float = FloatFeed::open(floats, config, clean_lines(&told.lines), keys, told.focus);
         if let Some(line) = told.cursor {
             float.put_cursor(line);
@@ -352,7 +366,7 @@ impl App {
             self.host_windows.open(told, typing, &mut self.float_mgr);
         }
         for (_, typing) in before {
-            self.give_back(typing);
+            self.return_typing(typing);
         }
     }
 
@@ -363,11 +377,11 @@ impl App {
         drop(window);
         // Or it would go on taking keys until the next tick.
         let _ = self.float_mgr.drain_commands();
-        self.give_back(typing);
+        self.return_typing(typing);
     }
 
     /// What is typed from now on waits until the host said what the window took.
-    fn give_back(&mut self, typing: Typing) {
+    fn return_typing(&mut self, typing: Typing) {
         if let Some(Batch { command, keys, .. }) = typing.on_its_way {
             self.hold_for_host(command, keys);
         }
@@ -387,13 +401,21 @@ impl App {
         if !self.typeahead.holding() {
             let hold = Hold::for_host(command, keys, self.keyboard_focus(), self.input_at());
             self.typeahead.hold(hold);
+        } else if !keys.is_empty() {
+            self.flash(HELD_KEYS_ABANDONED.to_owned());
         }
     }
 
     /// The host answered `command`, after all it told that came of it. `took` is how many
-    /// keys the window took, or why the command never got there.
-    pub(crate) fn host_answered(&mut self, command: &CommandKey, took: Result<u32, String>) {
-        let count = took.as_ref().map_or(0, |count| *count as usize);
+    /// keys the window took, or why it got none.
+    pub(crate) fn host_answered(&mut self, command: &CommandKey, took: Result<u32, NotTaken>) {
+        let is_link_lost = took.as_ref().is_err_and(|error| error.is_link_lost);
+        let count = match &took {
+            Ok(count) => *count as usize,
+            Err(_) if is_link_lost => 0,
+            // It would refuse them again, so none is left to send.
+            Err(_) => usize::MAX,
+        };
         let mut windows = self.host_windows.windows.iter_mut();
         let window = windows.find(|window| {
             let batch = window.typing.on_its_way.as_ref();
@@ -401,7 +423,7 @@ impl App {
         });
         if let Some(window) = window {
             let has_left = window.typing.answered(count);
-            window.typing.refused_at = took.is_err().then(Instant::now);
+            window.typing.refused_at = is_link_lost.then(Instant::now);
             // Only a window that is gone leaves some.
             if has_left && took.is_ok() {
                 let win = window.win.clone();
@@ -409,17 +431,19 @@ impl App {
                     self.let_go(window);
                 }
             }
-            return;
-        }
-        if let Some(mut keys) = self.typeahead.answered(command) {
+        } else if let Some(mut keys) = self.typeahead.answered(command) {
             keys.drain(..count.min(keys.len()));
             self.put_back(keys);
             let actions = self.release_typeahead();
             self.pending_actions.extend(actions);
         }
         let run = self.host_windows.run.take_if(|run| run == command);
-        if let (Some(_), Err(why)) = (run, took) {
-            self.flash(clean(&why));
+        match took {
+            Err(error) if run.is_some() => self.flash(clean(&error.why)),
+            Err(error) if !is_link_lost => {
+                self.flash(format!("{KEYS_REFUSED}: {}", clean(&error.why)));
+            }
+            _ => {}
         }
     }
 
@@ -437,13 +461,16 @@ impl App {
         Dirty::from(is_told || self.waits_for_host().is_some()) | self.float_mgr.drain_commands()
     }
 
-    /// For how long the host owes an answer to what the user typed, once he notices.
+    /// For how long the host owes an answer to what the user typed, once he notices. After
+    /// [`SILENT_AFTER`] it is the plugin that takes long, which its window says.
     pub(super) fn waits_for_host(&self) -> Option<Duration> {
         let windows = self.host_windows.windows.iter();
         let batches = windows.filter_map(|window| window.typing.on_its_way.as_ref());
         let waits = batches.map(|batch| batch.since.elapsed());
-        let longest = waits.chain(self.typeahead.waits_for_host()).max()?;
-        (longest >= WAITS_AFTER).then_some(longest)
+        let waits = waits.chain(self.typeahead.waits_for_host());
+        waits
+            .filter(|wait| (WAITS_AFTER..SILENT_AFTER).contains(wait))
+            .max()
     }
 
     /// The terminal has this many cells. The host opens no window before it knows.

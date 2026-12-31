@@ -8,7 +8,6 @@
 //! so does a window there that closed with keys on their way to it.
 
 use std::collections::VecDeque;
-use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,8 +45,11 @@ pub(super) struct Prompts {
 pub(super) struct Sight {
     /// The input changed or the keyboard moved while the key waited behind a
     /// handler, so the user never saw what it would send. Such a send is
-    /// dropped.
+    /// dropped, and so is such a key where a prompt would take it.
     pub blind: bool,
+    /// The user typed it at a window of the host that closed. An `Esc` or a
+    /// `Ctrl+C` was to leave that window, so the chat ignores both.
+    pub for_window: bool,
 }
 
 /// A key or a paste on its way through the bindings, kept in the hold so
@@ -161,6 +163,11 @@ impl Hold {
         matches!(self.by, HeldBy::Host { .. })
     }
 
+    /// Whether a window closed with keys on their way to it.
+    fn is_for_window(&self) -> bool {
+        matches!(&self.by, HeldBy::Host { keys, .. } if !keys.is_empty())
+    }
+
     fn is_of(&self, ticket: u64) -> bool {
         matches!(&self.by, HeldBy::Handler { ticket: held, .. } if *held == ticket)
     }
@@ -185,6 +192,11 @@ impl Typeahead {
         self.hold.is_some()
     }
 
+    /// Whether the host has yet to say which keys a closed window took.
+    pub fn holds_for_window(&self) -> bool {
+        self.hold.as_ref().is_some_and(Hold::is_for_window)
+    }
+
     /// Keys only start a handler once the keys before them have gone, and the
     /// keys that skip the wait can never be bound, so only a free
     /// [`Typeahead`] takes a hold.
@@ -196,7 +208,12 @@ impl Typeahead {
     /// Keeps {msg} while a handler runs or keys before it still wait.
     pub fn defer(&mut self, msg: Msg) -> Option<(Msg, Sight, Turn)> {
         if (self.hold.is_none() && self.queue.is_empty()) || !waits(&msg) {
-            return Some((msg, Sight::default(), Turn(())));
+            let for_window = self.holds_for_window();
+            let sight = Sight {
+                blind: for_window,
+                for_window,
+            };
+            return Some((msg, sight, Turn(())));
         }
         self.queue.push_back((msg, Sight::default()));
         None
@@ -228,7 +245,8 @@ impl Typeahead {
 
     /// Whether to stop waiting without the handler: it ran past the slow
     /// handler warning, so a hung plugin cannot freeze typing, or the
-    /// keyboard moved. A host has the way there and back on top.
+    /// keyboard moved. A host has the way there and back on top. Keys on their
+    /// way to a closed window come back wherever the keyboard is by then.
     pub fn stale(&self, focus: impl FnOnce() -> KeyboardFocus) -> bool {
         self.stale_at(Instant::now(), focus)
     }
@@ -250,7 +268,7 @@ impl Typeahead {
                 "still no word of what holds them, letting the held keys through"
             );
         }
-        slow || focus() != hold.focus
+        slow || (!hold.is_for_window() && focus() != hold.focus)
     }
 
     /// The press behind {ticket}, while it still holds the keys after it,
@@ -323,38 +341,43 @@ impl Typeahead {
         if hold.is_for_host() || hold.input != *input || hold.focus != focus {
             for (_, sight) in &mut self.queue {
                 sight.blind = true;
+                sight.for_window |= hold.is_for_window();
             }
         }
         false
     }
 
     /// Puts {keys} ahead of all that waits, typed at a window that did not take
-    /// them. They were not meant for what gets them now at {focus}, so no
-    /// prompt does, and this says whether that dropped any. Those that cannot
-    /// wait were pressed to leave that window.
+    /// them. They follow the keyboard to the window at {focus}. Without one they
+    /// were not meant for a prompt that is up, and this says whether that dropped
+    /// any. Those that cannot wait were pressed to leave that window.
     pub fn put_back(&mut self, keys: Vec<UiKey>, focus: &KeyboardFocus) -> bool {
         let pressed = keys.into_iter().filter_map(|key| match key {
             UiKey::Key(key) => Some(Msg::Key(Key::parse(&key).ok()?.into())),
             UiKey::Paste(text) => Some(Msg::Paste(text)),
         });
         let pressed: Vec<Msg> = pressed.filter(waits).collect();
-        if focus.prompts.is_some() {
+        if focus.prompts.is_some() && focus.window.is_none() {
             return !pressed.is_empty();
         }
         for msg in pressed.into_iter().rev() {
-            self.queue.push_front((msg, Sight { blind: true }));
+            let sight = Sight {
+                blind: true,
+                for_window: true,
+            };
+            self.queue.push_front((msg, sight));
         }
         false
     }
 
     /// The host answered {command}. Returns the keys it brought to a window, if
     /// the wait is for that answer.
-    pub fn answered(&mut self, command: &CommandKey) -> Option<Vec<UiKey>> {
-        match &mut self.hold.as_mut()?.by {
+    pub fn answered(&self, command: &CommandKey) -> Option<Vec<UiKey>> {
+        match &self.hold.as_ref()?.by {
             HeldBy::Host {
                 command: held,
                 keys,
-            } if held == command => Some(mem::take(keys)),
+            } if held == command => Some(keys.clone()),
             _ => None,
         }
     }
@@ -383,9 +406,11 @@ impl Typeahead {
             "only the focused tab waits for a handler"
         );
         let blind = from.hold.is_some();
+        let for_window = from.holds_for_window();
         self.queue
             .extend(from.queue.into_iter().map(|(msg, mut sight)| {
                 sight.blind |= blind;
+                sight.for_window |= for_window;
                 (msg, sight)
             }));
         if let Some(hold) = from.hold.filter(|hold| !hold.is_for_host()) {
