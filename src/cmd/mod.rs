@@ -3,6 +3,10 @@ mod acp;
 mod attach;
 #[cfg(unix)]
 mod host;
+#[cfg(unix)]
+mod knock;
+#[cfg(unix)]
+mod listen;
 mod migrate;
 #[cfg(unix)]
 mod serve;

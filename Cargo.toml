@@ -44,8 +44,12 @@ unicode-width = { workspace = true }
 jiff = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+base64 = { workspace = true }
+getrandom = { workspace = true }
 libc = { workspace = true }
+rcgen = { workspace = true }
 rustix = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

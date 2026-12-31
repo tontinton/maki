@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{BufReader, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +21,11 @@ const AUTH_DIR: &str = "auth";
 /// name could be `mcp-<server>` or a catalog provider's slug, the file maki
 /// keeps somebody else's secret in.
 const PLUGIN_AUTH_DIR: &str = "plugins";
+/// What `maki serve --listen` keeps its key and token under.
+const LISTEN_AUTH: &str = "maki-listen";
+/// The mode bits of everybody but the owner.
+#[cfg(unix)]
+const OTHERS: u32 = 0o077;
 const REFRESH_BUFFER_SECS: u64 = 60;
 const LOCK_SUFFIX: &str = ".lock";
 /// Refresh tokens rotate and a rotated one is single use, so two processes
@@ -94,6 +102,17 @@ impl ProviderCredentials {
             "****".to_string()
         }
     }
+}
+
+/// What `maki serve --listen` proves itself with, and what a client has to show it. All of it
+/// in base64url. No `Debug`, so it ends up in no log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenAuth {
+    /// PKCS #8.
+    pub key: String,
+    /// DER.
+    pub certificate: String,
+    pub token: String,
 }
 
 /// Every write replaces the token file, so the lock sits beside it under a name
@@ -297,6 +316,25 @@ pub fn delete_provider_credentials(dir: &StateDir, slug: &str) -> Result<bool, S
     delete_auth(&auth_path(dir, slug))
 }
 
+/// `None` before the first one was saved. A file that others can read is an error, since one of
+/// them may have what it holds, and so is a broken one.
+pub fn load_listen_auth(dir: &StateDir) -> Result<Option<ListenAuth>, StorageError> {
+    let path = auth_path(dir, LISTEN_AUTH);
+    let file = match File::open(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        opened => opened?,
+    };
+    #[cfg(unix)]
+    if file.metadata()?.permissions().mode() & OTHERS != 0 {
+        return Err(StorageError::OpenToOthers(path));
+    }
+    Ok(Some(serde_json::from_reader(BufReader::new(file))?))
+}
+
+pub fn save_listen_auth(dir: &StateDir, auth: &ListenAuth) -> Result<(), StorageError> {
+    save_auth(&auth_path(dir, LISTEN_AUTH), auth)
+}
+
 /// Whatever a plugin provider decided its credentials are.
 ///
 /// No schema, so a plugin gets the object back exactly as it wrote it. An
@@ -339,8 +377,6 @@ pub fn delete_plugin_auth(dir: &StateDir, slug: &str) -> Result<bool, StorageErr
 mod tests {
     use super::*;
     use futures::poll;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -351,6 +387,59 @@ mod tests {
     const PLUGIN_TOKEN_KEY: &str = "access_token";
     const PLUGIN_TOKEN: &str = "tok-1";
     const MCP_SERVER: &str = "github";
+    const NOT_REFUSED: &str = "a file that is no good was taken";
+
+    fn listen_auth() -> ListenAuth {
+        ListenAuth {
+            key: "key".into(),
+            certificate: "certificate".into(),
+            token: "token".into(),
+        }
+    }
+
+    #[test]
+    fn listen_auth_is_kept_for_its_owner_alone() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        assert!(load_listen_auth(&dir).unwrap().is_none());
+
+        save_listen_auth(&dir, &listen_auth()).unwrap();
+
+        assert!(load_listen_auth(&dir).unwrap() == Some(listen_auth()));
+        #[cfg(unix)]
+        {
+            let metadata = fs::metadata(auth_path(&dir, LISTEN_AUTH)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, PRIVATE_FILE_MODE);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test_case(0o640 ; "by_the_group")]
+    #[test_case(0o604 ; "by_all")]
+    #[test_case(0o620 ; "written_by_the_group")]
+    fn listen_auth_that_others_can_reach_is_refused(mode: u32) {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        save_listen_auth(&dir, &listen_auth()).unwrap();
+        let path = auth_path(&dir, LISTEN_AUTH);
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+
+        let refused = load_listen_auth(&dir).err().expect(NOT_REFUSED);
+
+        assert!(matches!(refused, StorageError::OpenToOthers(named) if named == path));
+    }
+
+    /// Else a start would put a new secret in its place, and nobody knew why he is locked out.
+    #[test]
+    fn broken_listen_auth_is_not_taken_for_none() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        save_auth(&auth_path(&dir, LISTEN_AUTH), &PLUGIN_TOKEN).unwrap();
+
+        let refused = load_listen_auth(&dir).err().expect(NOT_REFUSED);
+
+        assert!(matches!(refused, StorageError::Json(_)));
+    }
 
     fn test_mcp_data() -> McpAuthData {
         McpAuthData {

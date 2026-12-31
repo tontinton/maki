@@ -621,6 +621,12 @@ pub enum ServeAction {
         #[arg(value_name = "DIR")]
         folder: Option<PathBuf>,
     },
+    /// Show the secret that lets other machines in. Whoever has it can run commands as you
+    Secret {
+        /// Make a new one. The old one lets nobody in any more, and who came in with it is out
+        #[arg(long)]
+        new: bool,
+    },
 }
 
 #[derive(Subcommand)]

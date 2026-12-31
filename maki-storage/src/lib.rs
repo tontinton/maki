@@ -79,6 +79,8 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("others can reach {0}, so one of them may have the secret in it")]
+    OpenToOthers(PathBuf),
     #[error("slug collision after max attempts")]
     SlugCollision,
 }

@@ -16,6 +16,7 @@ use maki_lua::{InitFiles, Interaction, PluginHost};
 use maki_storage::id::MakiId;
 use maki_storage::{StateDir, eprintln, paths, println};
 
+use super::listen;
 use super::session::{Live, LiveSessions};
 use crate::bootstrap::report_warnings;
 use crate::cli::ServeAction;
@@ -75,6 +76,7 @@ pub async fn run(action: ServeAction) -> Result<()> {
     match action {
         ServeAction::Status => status(&state).await,
         ServeAction::Stop { folder } => stop(&state, folder.as_deref()).await,
+        ServeAction::Secret { new } => listen::secret(&state, new),
     }
 }
 
