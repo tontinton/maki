@@ -1837,6 +1837,7 @@ impl<'t> EventLoop<'t> {
                 session,
                 buf,
                 config,
+                keys,
                 focus,
                 event_tx,
                 cmd_rx,
@@ -1849,7 +1850,7 @@ impl<'t> EventLoop<'t> {
                 self.sessions[idx]
                     .app
                     .float_mgr
-                    .open(buf, config, focus, event_tx, cmd_rx);
+                    .open_claiming(buf, config, keys, focus, event_tx, cmd_rx);
             }
             UiAction::Session { req, reply_tx } => {
                 self.handle_session_request(req, reply_tx);

@@ -11086,12 +11086,10 @@ fn open_claiming_popup_keys(
 ) -> (UnboundedReceiver<WinEvent>, UnboundedSender<WinCommand>) {
     let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
     let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    let config = FloatConfig {
-        keys: keys.iter().map(|(c, m)| plugin_key(*c, *m)).collect(),
-        ..FloatConfig::default()
-    };
+    let keys = keys.iter().map(|(c, m)| plugin_key(*c, *m)).collect();
+    let (buf, config) = (Arc::new(SharedBuf::new()), FloatConfig::default());
     app.float_mgr
-        .open(Arc::new(SharedBuf::new()), config, false, event_tx, cmd_rx);
+        .open_claiming(buf, config, keys, false, event_tx, cmd_rx);
     let _ = draw_to_buffer(app);
     (event_rx, cmd_tx)
 }

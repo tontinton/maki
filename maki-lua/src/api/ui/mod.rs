@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crossterm::terminal;
 use maki_agent::UiWaker;
+use maki_agent::float::{Border, Dimension, FloatConfig};
 use maki_agent::tools::compact_duration;
 use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -18,10 +19,9 @@ use crate::api::keymap::{
     CursorShape, CursorStyle, InputMode, accept_key, switch_cursor, switch_mode,
 };
 use crate::api::util::command::{
-    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntries,
-    HintEntry, HintWriter, InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit,
-    SegmentEntry, TextEdit, UiAction, WinCommand, WinEvent, ui_json_roundtrip, ui_roundtrip,
-    ui_send,
+    BuiltinAction, ChatItem, ChatItemStatus, HintEntries, HintEntry, HintWriter, InputDecorate,
+    InputEdit, InputMarks, InputRequest, InputSubmit, SegmentEntry, TextEdit, UiAction, WinCommand,
+    WinEvent, ui_json_roundtrip, ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -1396,9 +1396,9 @@ fn open_win(
         reserved_bottom: opts.get("reserved_bottom").unwrap_or(0),
         visible,
         stack: opts.opt_bool("stack").unwrap_or(false),
-        keys: parse_claimed_keys(&opts, focus)?,
         ..FloatConfig::default()
     };
+    let keys = parse_claimed_keys(&opts, focus)?;
     config.apply_patch(parse_config_patch(&opts));
 
     let (term_cols, term_rows) = terminal_cells();
@@ -1433,6 +1433,7 @@ fn open_win(
             session,
             buf: buf_handle.buf.clone(),
             config,
+            keys,
             focus,
             event_tx,
             cmd_rx,
@@ -1812,10 +1813,11 @@ fn markdown_lines_to_lua(lua: &Lua, lines: Vec<MarkdownLine>) -> LuaResult<Table
 mod tests {
     use super::*;
     use crate::api::ui::marks::CONTROL_CHAR_ERR;
-    use crate::api::util::command::{Anchor, HintSnapshot, NO_UI_ERR, Split, TitlePos, UiReply};
+    use crate::api::util::command::{HintSnapshot, NO_UI_ERR, UiReply};
     use crate::api::util::convert::{REQUIRED_ERR, UNKNOWN_FIELD_ERR, lua_to_json};
     use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
     use crate::runtime::mark_loaded;
+    use maki_agent::float::{Anchor, Split, TitlePos};
     use maki_highlight::StyledSegment;
     use mlua::Lua;
     use test_case::test_case;
@@ -2021,7 +2023,6 @@ mod tests {
             visible: false,
             needs_input: true,
             stack: true,
-            keys: vec![Key::parse("<Tab>").unwrap()],
         }
     }
 
@@ -2045,14 +2046,13 @@ mod tests {
             visible: true,
             needs_input: false,
             stack: false,
-            keys: Vec::new(),
         }
     }
 
-    #[test_case("{}", default_win_config() ; "bare_opts_take_the_defaults")]
-    #[test_case(r#"{ row = "x", col = "y" }"#, FloatConfig::default() ; "mistyped_offsets_are_ignored")]
-    #[test_case(EVERY_WIN_OPTION, every_win_option() ; "every_option_is_read")]
-    fn open_win_reads_its_config(opts: &str, expected: FloatConfig) {
+    #[test_case("{}", default_win_config(), &[] ; "bare_opts_take_the_defaults")]
+    #[test_case(r#"{ row = "x", col = "y" }"#, FloatConfig::default(), &[] ; "mistyped_offsets_are_ignored")]
+    #[test_case(EVERY_WIN_OPTION, every_win_option(), &["<Tab>"] ; "every_option_is_read")]
+    fn open_win_reads_its_config(opts: &str, expected: FloatConfig, claims: &[&str]) {
         let (tx, mut rx) = unbounded_channel::<UiAction>();
         let lua = lua_with_ui(Some(tx));
         let buf = lua.create_userdata(buf::BufHandle::scratch()).unwrap();
@@ -2062,10 +2062,12 @@ mod tests {
             .exec()
             .unwrap();
 
-        let Ok(UiAction::OpenWin { config, .. }) = rx.try_recv() else {
+        let Ok(UiAction::OpenWin { config, keys, .. }) = rx.try_recv() else {
             panic!("expected OpenWin action");
         };
         assert_eq!(config, expected);
+        let claims: Vec<Key> = claims.iter().map(|lhs| Key::parse(lhs).unwrap()).collect();
+        assert_eq!(keys, claims);
     }
 
     /// On a session host nobody draws windows, so a plugin that opens one must

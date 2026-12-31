@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use maki_agent::UiWaker;
+use maki_agent::float::{Anchor, Border, FloatConfigPatch, Split, TitlePos};
 use maki_lua_macro::{lua_class, lua_fn};
 use mlua::{AnyUserData, Lua, Result as LuaResult, Table};
 use tokio::sync::Mutex as AsyncMutex;
@@ -11,9 +12,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 
 use super::{parse_footer, try_parse_dimension};
-use crate::api::util::command::{
-    Anchor, Border, FloatConfigPatch, Split, TitlePos, WinCommand, WinEvent,
-};
+use crate::api::util::command::{WinCommand, WinEvent};
 use crate::api::util::convert::TableExt;
 use crate::docs::{FnDoc, ParamDoc};
 
@@ -378,13 +377,13 @@ lua_class! {
 
 #[cfg(test)]
 mod tests {
+    use maki_agent::float::FloatConfig;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::task::{LocalSet, spawn_local, yield_now};
 
     use super::*;
-    use crate::api::util::command::FloatConfig;
     use crate::key::Key;
 
     const NOT_WOKEN: &str = "a command the UI only reads on a tick has to wake it";

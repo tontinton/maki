@@ -109,6 +109,8 @@ struct FloatWindow {
     id: u32,
     buf: BufWatch,
     config: FloatConfig,
+    /// What it takes without focus, see [`FloatManager::take_claimed`].
+    keys: Vec<Key>,
     scroll_offset: usize,
     /// The rows it shows, which are the lines of the buffer without a `row_map`.
     cached_lines: Arc<Vec<SnapshotLine>>,
@@ -344,6 +346,19 @@ impl FloatManager {
         event_tx: UnboundedSender<WinEvent>,
         cmd_rx: UnboundedReceiver<WinCommand>,
     ) {
+        self.open_claiming(buf, config, Vec::new(), focus, event_tx, cmd_rx);
+    }
+
+    /// [`Self::open`] for a window that takes {keys} without focus.
+    pub fn open_claiming(
+        &mut self,
+        buf: Arc<SharedBuf>,
+        config: FloatConfig,
+        keys: Vec<Key>,
+        focus: bool,
+        event_tx: UnboundedSender<WinEvent>,
+        cmd_rx: UnboundedReceiver<WinCommand>,
+    ) {
         let mut buf = BufWatch::new(buf);
         let cached_lines = buf
             .changed()
@@ -364,6 +379,7 @@ impl FloatManager {
             id,
             buf,
             config,
+            keys,
             scroll_offset: 0,
             cached_lines,
             row_map: None,
@@ -560,7 +576,7 @@ impl FloatManager {
     fn claimant(&self, id: u32, key: Key) -> Option<&FloatWindow> {
         self.windows
             .iter()
-            .find(|w| w.id == id && w.config.keys.contains(&key))
+            .find(|w| w.id == id && w.keys.contains(&key))
     }
 
     pub fn handle_paste(&self, text: &str) -> bool {
@@ -1826,10 +1842,10 @@ mod tests {
         let (event_tx, cmd_rx, event_rx, cmd_tx) = make_channels();
         let config = FloatConfig {
             zindex,
-            keys: claims.iter().copied().map(key).collect(),
             ..FloatConfig::default()
         };
-        mgr.open(make_buf(&["x"]), config, false, event_tx, cmd_rx);
+        let keys = claims.iter().copied().map(key).collect();
+        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
         paint(mgr);
         (event_rx, cmd_tx)
     }
@@ -2038,10 +2054,10 @@ mod tests {
         let (event_tx, cmd_rx, mut event_rx, _cmd_tx) = make_channels();
         let config = FloatConfig {
             visible: false,
-            keys: vec![key("<Tab>")],
             ..FloatConfig::default()
         };
-        mgr.open(make_buf(&["x"]), config, false, event_tx, cmd_rx);
+        let keys = vec![key("<Tab>")];
+        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
         paint(&mut mgr);
 
         assert!(!claimed(&mut mgr, press("<Tab>")));
@@ -2089,10 +2105,10 @@ mod tests {
         let config = FloatConfig {
             width: Dimension::Abs(0),
             height: Dimension::Abs(0),
-            keys: vec![key("<CR>")],
             ..FloatConfig::default()
         };
-        mgr.open(make_buf(&["x"]), config, false, event_tx, cmd_rx);
+        let keys = vec![key("<CR>")];
+        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
         paint(&mut mgr);
 
         assert!(!claimed(&mut mgr, press("<CR>")));
@@ -2106,11 +2122,9 @@ mod tests {
     fn a_window_that_has_not_painted_yet_claims_nothing() {
         let mut mgr = FloatManager::new();
         let (event_tx, cmd_rx, mut event_rx, _cmd_tx) = make_channels();
-        let config = FloatConfig {
-            keys: vec![key("<Tab>")],
-            ..FloatConfig::default()
-        };
-        mgr.open(make_buf(&["x"]), config, false, event_tx, cmd_rx);
+        let config = FloatConfig::default();
+        let keys = vec![key("<Tab>")];
+        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
 
         assert!(!claimed(&mut mgr, press("<Tab>")));
         assert!(!took_a_key(&mut event_rx), "{CLAIM_LEAKED}");
@@ -2564,6 +2578,7 @@ mod tests {
             id: 0,
             buf,
             config: make_config(),
+            keys: Vec::new(),
             scroll_offset: 0,
             cached_lines,
             row_map: None,
@@ -3215,10 +3230,10 @@ mod tests {
             border: Border::None,
             split,
             visible: false,
-            keys: vec![key("<Tab>")],
             ..FloatConfig::default()
         };
-        mgr.open(make_buf(&["x"]), config, false, event_tx, cmd_rx);
+        let keys = vec![key("<Tab>")];
+        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
 
         assert_eq!(draw_one_frame(&mut mgr, area), 0, "{EXPECT_NO_ROOM}");
         assert_eq!(mgr.windows[0].on_screen, Some(false), "{EXPECT_NO_PAINT}");

@@ -16,6 +16,7 @@ pub use file_index::{
     byte_highlights, cancel_walks, file_haystack, file_haystack_owned, file_index, file_pattern,
     invalidate_for, on_walk_end, resolved_index,
 };
+pub mod float;
 pub mod headless;
 pub mod live_session;
 pub mod mcp;

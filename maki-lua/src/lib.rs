@@ -40,12 +40,11 @@ pub use api::ui::marks::{
 pub use api::ui::syntax::{SyntaxDoc, SyntaxEdit, SyntaxIndex, SyntaxInput, SyntaxRule};
 pub use api::ui::wire::changed_lines;
 pub use api::util::command::{
-    Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
-    FloatConfigPatch, HintEntry, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
-    InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader, LuaCommandSnapshot, ModelRequest,
-    NO_UI_ERR, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRequest, PlanRowAction, SegmentEntry,
-    SessionRequest, Split, TaskRequest, TextEdit, TitlePos, UiAction, UiReply, WinCommand,
-    WinEvent, WinView,
+    BuiltinAction, ChatItem, ChatItemStatus, HintEntry, HintReader, HintSnapshot, InputDecorate,
+    InputEdit, InputMarks, InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader,
+    LuaCommandSnapshot, ModelRequest, NO_UI_ERR, PlanActionOutcome, PlanFormRow, PlanMenu,
+    PlanRequest, PlanRowAction, SegmentEntry, SessionRequest, TaskRequest, TextEdit, UiAction,
+    UiReply, WinCommand, WinEvent, WinView,
 };
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::PluginError;
@@ -57,6 +56,9 @@ pub use loader::{
     EventHandle, InitFiles, PERMISSION_NAME_WARNING, PluginHost, SKIPPED_PLUGIN_WARNING,
 };
 pub use maki_agent::SessionEndReason;
+pub use maki_agent::float::{
+    Anchor, Axis, Border, Dimension, Edge, FloatConfig, FloatConfigPatch, Split, TitlePos,
+};
 pub use pack::{
     DeleteTarget, DiscoveredPackage, Discovery, InstallReport, Interaction, MANAGED_GROUP, Origin,
     PackCommand, PackContext, PackPlan, PackPreparation, PackReport, PlannedOp, UpdateOptions,
