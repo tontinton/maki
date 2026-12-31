@@ -29,11 +29,11 @@ use crate::resume::{self, Resolved};
 use crate::sdk_mode;
 use crate::setup;
 
-fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
+fn discover_commands(disable: bool, cwd: &Path) -> Arc<[CustomCommand]> {
     if disable {
-        return Vec::new();
+        return Arc::default();
     }
-    command::discover_commands(cwd)
+    command::discover_commands(cwd).into()
 }
 
 /// The tab a run opens on. Which session that is lives in [`crate::resume`],
@@ -197,6 +197,7 @@ async fn run_ui(
                 model_policy: Arc::new(stack.config.provider.model_policy.clone()),
                 defaults: stack.config.session_defaults,
                 host_prompt: launch.cli.host_prompt(),
+                commands: discover_commands(launch.cli.no_commands, &launch.cwd),
             },
         ));
 
@@ -207,7 +208,6 @@ async fn run_ui(
                 // Otherwise each tab runs on its own recorded spec.
                 model: stack.model.clone(),
                 needs_login: stack.model_error.is_some(),
-                commands: discover_commands(launch.cli.no_commands, &launch.cwd),
                 sessions: std::mem::take(&mut tabs),
                 focused,
                 startup_warnings: std::mem::take(&mut warnings),

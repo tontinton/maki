@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
-use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
+use maki_agent::{ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
@@ -23,7 +23,6 @@ use maki_protocol::{
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::{Leaving, Waiting};
-use maki_server::{LocalInput, LocalPost, LocalWork};
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -38,6 +37,9 @@ use crate::theme;
 
 const COMPACT_LABEL: &str = "/compact";
 
+/// A prompt as the user typed it. Its clones share the pictures, where each [`PromptInput`]
+/// has its own.
+#[derive(Clone)]
 pub(crate) struct QueuedMessage {
     pub(crate) text: String,
     pub(crate) images: Vec<ImageSource>,
@@ -52,73 +54,60 @@ impl From<Submission> for QueuedMessage {
     }
 }
 
+impl From<&QueuedMessage> for PromptInput {
+    fn from(message: &QueuedMessage) -> Self {
+        Self {
+            text: message.text.clone(),
+            images: message.images.iter().map(Image::from).collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Work {
+    Prompt(QueuedMessage),
+    /// A `/compact` with its guidance. The host starts what a plugin asks for by itself.
+    Compact(Option<String>),
+}
+
+/// What the tab sends for a run.
 #[derive(Clone)]
 pub(crate) struct QueuedInput {
-    pub(crate) text: String,
-    pub(crate) input: AgentInput,
+    pub(crate) work: Work,
+    /// The tab's own number of the run it is for, which no host knows. It says what the fold
+    /// cannot: which of the prompts that went out an Esc or a rewind was meant for, as the
+    /// host may hear of that before or after it starts their run.
     pub(crate) run_id: u64,
     /// `true` when the UI already drew the bubble (immediate dispatch).
     /// `false` when the user typed while the agent was busy: the UI draws it
-    /// once a run takes it.
+    /// once a run takes it. A compaction has none.
     pub(crate) displayed: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct Compaction {
-    pub(crate) run_id: u64,
-    /// A `/compact`. The host starts what a plugin asks for by itself.
-    pub(crate) trigger: CompactTrigger,
-    /// The session's workflow mode when it was asked for: the frame left
-    /// behind must carry the tools the next run sends.
-    pub(crate) workflow: bool,
-}
-
-impl Compaction {
-    pub(crate) fn instructions(&self) -> Option<&str> {
-        match &self.trigger {
-            CompactTrigger::Manual(extra) => extra.as_deref(),
-            CompactTrigger::Requested(_) | CompactTrigger::Auto | CompactTrigger::Overflow => None,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) enum QueueItem {
-    Message(QueuedInput),
-    Compact(Compaction),
-}
-
-impl QueueItem {
-    /// The run the tab sent it under, which Esc cancels by.
-    pub(crate) fn run_id(&self) -> u64 {
-        match self {
-            Self::Message(queued) => queued.run_id,
-            Self::Compact(compaction) => compaction.run_id,
-        }
-    }
-
-    /// It as it goes out again to wait in the panel.
-    pub(crate) fn waiting(&self) -> Self {
-        let mut waiting = self.clone();
-        if let Self::Message(queued) = &mut waiting {
-            queued.displayed = false;
-        }
-        waiting
-    }
-
-    pub(crate) fn set_run_id(&mut self, run_id: u64) {
-        match self {
-            Self::Message(queued) => queued.run_id = run_id,
-            Self::Compact(compaction) => compaction.run_id = run_id,
+impl QueuedInput {
+    pub(crate) fn message(&self) -> Option<&QueuedMessage> {
+        match &self.work {
+            Work::Prompt(message) => Some(message),
+            Work::Compact(_) => None,
         }
     }
 
     /// What the session file keeps of it. `None` for a compaction, and for images alone,
     /// which the file has no place for.
     fn prompt(&self) -> Option<String> {
-        match self {
-            Self::Message(message) => Some(message.text.clone()).filter(|text| !text.is_empty()),
-            Self::Compact(_) => None,
+        let text = &self.message()?.text;
+        Some(text.clone()).filter(|text| !text.is_empty())
+    }
+
+    /// The host expands a command in it.
+    fn command(&self) -> Command {
+        match &self.work {
+            Work::Prompt(message) => Command::Prompt {
+                input: message.into(),
+            },
+            Work::Compact(instructions) => Command::Compact {
+                instructions: instructions.clone(),
+            },
         }
     }
 }
@@ -184,7 +173,7 @@ struct Entry {
     /// As the tab sent it. `displayed` ones already sit in the chat, so hiding
     /// them here stops the panel from reserving a row the run is about to free,
     /// which used to make the bubble hop up by one frame.
-    queued: QueueItem,
+    queued: QueuedInput,
     stage: Stage,
     /// The answers to come, one for each time it went out. After a restart one of the host
     /// before can still come, and only the last counts.
@@ -192,24 +181,18 @@ struct Entry {
 }
 
 impl Entry {
-    fn set_displayed(&mut self, on: bool) {
-        if let QueueItem::Message(message) = &mut self.queued {
-            message.displayed = on;
-        }
-    }
-
     fn as_waiting(&self) -> Option<Waiting> {
         Some((self.item.clone(), self.queued.prompt()?))
     }
 
     fn visible_in_panel(&self) -> bool {
-        !matches!(&self.queued, QueueItem::Message(message) if message.displayed)
+        !self.queued.displayed || self.queued.message().is_none()
     }
 
     fn as_queue_entry(&self) -> QueueEntry<'static> {
-        match &self.queued {
-            QueueItem::Message(message) => prompt_entry(message.text.clone()),
-            QueueItem::Compact(compaction) => compact_entry(compaction.instructions()),
+        match &self.queued.work {
+            Work::Prompt(message) => prompt_entry(message.text.clone()),
+            Work::Compact(instructions) => compact_entry(instructions.as_deref()),
         }
     }
 }
@@ -300,7 +283,7 @@ struct Entries {
     /// What waited as the tab asked for a rewind. A run may take it before the
     /// cut and lose it to that. Its end takes the entry, and the screen hears of the cut
     /// later, which sends this again. A session that ends first keeps it queued.
-    resend: Vec<(QueueItemId, QueueItem)>,
+    resend: Vec<(QueueItemId, QueuedInput)>,
     /// All the user took back, noted as he does it. None ever leaves, whatever the tab
     /// hears of it: a run may have it by then, and the host may hang before it gets to
     /// what became of it there.
@@ -323,14 +306,14 @@ impl Entries {
     ///
     /// The caller posts it before it lets go of the lock, or [`QueueFeed::unlisted`] could
     /// take one that has yet to be posted for one that went out.
-    fn list(&mut self, key: &CommandKey, queued: &QueueItem) -> Option<QueueItemId> {
+    fn list(&mut self, key: &CommandKey, queued: QueuedInput) -> Option<QueueItemId> {
         let item = QueueItemId(key.0.clone());
-        if self.withdrawn || queued.run_id() < self.first_live {
+        if self.withdrawn || queued.run_id < self.first_live {
             return None;
         }
         self.sent.push(Entry {
             item: item.clone(),
-            queued: queued.clone(),
+            queued,
             stage: Stage::Sent,
             unanswered: 1,
         });
@@ -413,7 +396,7 @@ impl Entries {
         self.listed.retain(|item| !items.contains(item));
         let joined = self.sent.iter_mut();
         for entry in joined.filter(|entry| items.contains(&entry.item)) {
-            entry.set_displayed(true);
+            entry.queued.displayed = true;
         }
     }
 
@@ -437,7 +420,7 @@ impl Entries {
     fn run_of(&self, items: &[QueueItemId]) -> Option<u64> {
         let own = self.sent.iter();
         let own = own.filter(|entry| items.contains(&entry.item));
-        own.map(|entry| entry.queued.run_id()).max()
+        own.map(|entry| entry.queued.run_id).max()
     }
 
     /// With no run left, the tab hears the queue drained, once per run that
@@ -462,7 +445,7 @@ impl Entries {
         let shown = self.shown.take();
         self.first_live = self.first_live.max(run_id.saturating_add(1));
         let first_live = self.first_live;
-        let is_covered = |queued: &QueueItem| queued.run_id() < first_live;
+        let is_covered = |queued: &QueuedInput| queued.run_id < first_live;
         let sent = self.sent.iter().filter(|entry| is_covered(&entry.queued));
         let sent: Vec<QueueItemId> = sent.map(|entry| entry.item.clone()).collect();
         let resend = self.resend.extract_if(.., |(_, waited)| is_covered(waited));
@@ -573,15 +556,15 @@ impl TabQueue {
     /// Shows at once and reaches the host before this returns, under the item
     /// returned. `None` when Esc already covers its run or the session is
     /// stopping, and then it goes nowhere.
-    pub(crate) fn push(&self, queued: QueueItem) -> Option<QueueItemId> {
+    pub(crate) fn push(&self, queued: QueuedInput) -> Option<QueueItemId> {
         let key = mint_key();
+        let command = queued.command();
         let mut entries = self.shared.entries();
-        let item = entries.list(&key, &queued)?;
+        let item = entries.list(&key, queued)?;
         if let Some(host) = self.shared.host() {
-            let (command, local) = command_of(queued);
             let _ = self.posted.send(Posted {
                 asked: Asked::Item(item.clone()),
-                ack: host.post(key, command, Some(local)),
+                ack: host.post(key, command),
             });
         }
         Some(item)
@@ -589,19 +572,14 @@ impl TabQueue {
 
     /// [`Self::push`] for several at once. The host queues all of them in one
     /// step, so no save of its has only some.
-    pub(crate) fn push_all(&self, queued: Vec<QueueItem>) -> Vec<Option<QueueItemId>> {
+    pub(crate) fn push_all(&self, queued: Vec<QueuedInput>) -> Vec<Option<QueueItemId>> {
         let mut posts = Vec::with_capacity(queued.len());
         let mut entries = self.shared.entries();
-        let list = |queued: QueueItem| {
+        let list = |queued: QueuedInput| {
             let key = mint_key();
-            let item = entries.list(&key, &queued)?;
-            let (command, local) = command_of(queued);
-            let local = Some(local);
-            posts.push(LocalPost {
-                key,
-                command,
-                local,
-            });
+            let command = queued.command();
+            let item = entries.list(&key, queued)?;
+            posts.push((key, command));
             Some(item)
         };
         let items: Vec<_> = queued.into_iter().map(list).collect();
@@ -636,7 +614,7 @@ impl TabQueue {
     pub(crate) fn renumber(&self, item: &QueueItemId, run: u64) {
         let mut entries = self.shared.entries();
         if let Some(entry) = entries.entry(item) {
-            entry.queued.set_run_id(run);
+            entry.queued.run_id = run;
         }
     }
 
@@ -644,18 +622,17 @@ impl TabQueue {
     pub(crate) fn show(&self, item: &QueueItemId) {
         let mut entries = self.shared.entries();
         if let Some(entry) = entries.entry(item) {
-            entry.set_displayed(false);
+            entry.queued.displayed = false;
         }
     }
 
     /// The tab leaves the session: it sends nothing more, and the host hands nothing
-    /// more to a run. So all that is queued stays queued, for the session file. Returns
-    /// the newest run the host has, one of another client the tab never heard of
-    /// included.
-    pub(crate) fn close(&self) -> u64 {
+    /// more to a run. So all that is queued stays queued, for the session file.
+    pub(crate) fn close(&self) {
         self.shared.entries().withdrawn = true;
-        let newest = self.shared.host().and_then(SessionPort::leave);
-        newest.unwrap_or_default()
+        if let Some(host) = self.shared.host() {
+            host.leave();
+        }
     }
 
     /// What the tab knows better than the host of what it sent, once it
@@ -706,7 +683,7 @@ impl TabQueue {
             // What is queued as the session stops is the session file's to keep.
             let is_live = !entries.withdrawn;
             let out = entries.waiting();
-            let out = out.filter(|entry| is_live && entry.queued.run_id() <= through);
+            let out = out.filter(|entry| is_live && entry.queued.run_id <= through);
             let out: Vec<_> = out.map(|entry| entry.item.clone()).collect();
             entries.taken_back.extend(out.iter().cloned());
             out
@@ -832,7 +809,7 @@ impl TabQueue {
     /// names what already left, or a session that ended.
     fn post(&self, command: Command) {
         if let Some(host) = self.shared.host() {
-            drop(host.post(mint_key(), command, None));
+            drop(host.post(mint_key(), command));
         }
     }
 
@@ -850,11 +827,7 @@ impl TabQueue {
         let Some(host) = self.shared.host().filter(|_| !commands.is_empty()) else {
             return;
         };
-        let posts = commands.into_iter().map(|command| LocalPost {
-            key: mint_key(),
-            command,
-            local: None,
-        });
+        let posts = commands.into_iter().map(|command| (mint_key(), command));
         for ack in host.post_all(posts.collect()) {
             let asked = Asked::Stop;
             let _ = self.posted.send(Posted { asked, ack });
@@ -865,7 +838,7 @@ impl TabQueue {
     /// as what it undoes, see [`super::HostUpdate`].
     fn ask(&self, key: CommandKey, command: Command, asked: Asked) {
         if let Some(host) = self.shared.host() {
-            let ack = host.post(key, command, None);
+            let ack = host.post(key, command);
             let _ = self.posted.send(Posted { asked, ack });
         }
     }
@@ -995,7 +968,11 @@ impl TabQueue {
     /// Cuts the session back to `to` on the host. It answers with
     /// [`super::HostUpdate::Rewound`] or [`super::HostUpdate::RewindSkipped`],
     /// and `waiting` is kept until then, see [`Self::take_resend`].
-    pub(crate) fn rewind(&self, to: Cursor, waiting: Vec<(QueueItemId, QueueItem)>) -> CommandKey {
+    pub(crate) fn rewind(
+        &self,
+        to: Cursor,
+        waiting: Vec<(QueueItemId, QueuedInput)>,
+    ) -> CommandKey {
         let key = mint_key();
         {
             let mut entries = self.shared.entries();
@@ -1013,7 +990,7 @@ impl TabQueue {
 
     /// What waited as the tab asked for the rewind that is settled now, and
     /// neither the user nor another client took out since.
-    pub(crate) fn take_resend(&self) -> Vec<(QueueItemId, QueueItem)> {
+    pub(crate) fn take_resend(&self) -> Vec<(QueueItemId, QueuedInput)> {
         mem::take(&mut self.shared.entries().resend)
     }
 
@@ -1088,7 +1065,7 @@ impl QueueFeed {
         if let (Some(said), Some(host)) = (self.shared.said(), self.shared.host())
             && said.is_holding_wakes()
         {
-            drop(host.post(mint_key(), Command::HoldWakes { on: true }, None));
+            drop(host.post(mint_key(), Command::HoldWakes { on: true }));
         }
     }
 
@@ -1178,7 +1155,7 @@ impl QueueFeed {
         unlisted
             .map(|entry| (CommandKey(entry.item.0.clone()), &entry.queued))
             .filter(|(key, _)| !unsent.contains(key))
-            .map(|(key, queued)| (key, command_of(queued.clone()).0))
+            .map(|(key, queued)| (key, queued.command()))
             .collect()
     }
 
@@ -1338,51 +1315,13 @@ fn permission(answer: AgentAnswer) -> PermissionAnswer {
     }
 }
 
-/// The queue shows what the user typed. The agent runs what the tab built.
-fn command_of(queued: QueueItem) -> (Command, LocalWork) {
-    match queued {
-        QueueItem::Message(QueuedInput {
-            text,
-            input,
-            run_id,
-            displayed,
-        }) => (
-            Command::Prompt {
-                input: PromptInput {
-                    text,
-                    images: input.images.iter().map(Image::from).collect(),
-                },
-            },
-            LocalWork {
-                run: run_id,
-                input: LocalInput::Prompt {
-                    input,
-                    shown: displayed,
-                },
-            },
-        ),
-        QueueItem::Compact(compaction) => (
-            Command::Compact {
-                instructions: compaction.instructions().map(str::to_owned),
-            },
-            LocalWork {
-                run: compaction.run_id,
-                input: LocalInput::Compaction {
-                    trigger: compaction.trigger,
-                    workflow: compaction.workflow,
-                },
-            },
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::future::pending;
     use std::sync::{OnceLock, Weak};
 
-    use maki_agent::{InputId, InputSource};
     use maki_protocol::{CursorSide, MessageId, Mode, ResumePoint, Subscription};
+    use maki_providers::ImageMediaType;
     use maki_storage::sessions::SessionMeta;
     use test_case::test_case;
 
@@ -1395,34 +1334,30 @@ mod tests {
     const HALF_SENT: &str = "the queue shows a prompt before it is posted";
     const NOT_SENT: &str = "a prompt that never went out passes for one that did";
     const GUIDANCE: &str = "keep the failing test names";
+    const COMMAND_LINE: &str = "/project:review src";
     const RUN_ID: u64 = 4;
     const SESSION: &str = "session-stopping";
     const LATE_ESC_CUT: &str = "an Esc cut a run newer than its line";
     const ESC_IN_PARTS: &str = "a run can end between two commands of one Esc";
     const NOT_KEPT_ONCE: &str = "a message that never ran is kept queued exactly once";
 
-    fn input(message: &str) -> AgentInput {
-        AgentInput {
-            message: message.into(),
-            mode: Default::default(),
-            images: Vec::new(),
-            preamble: Vec::new(),
-            earlier: Vec::new(),
-            thinking: Default::default(),
-            fast: false,
-            workflow: false,
-            prompt: None,
-            source: InputSource::Tui,
+    fn message(text: &str, run_id: u64, displayed: bool) -> QueuedInput {
+        QueuedInput {
+            work: Work::Prompt(QueuedMessage {
+                text: text.into(),
+                images: Vec::new(),
+            }),
+            run_id,
+            displayed,
         }
     }
 
-    fn message(text: &str, run_id: u64, displayed: bool) -> QueueItem {
-        QueueItem::Message(QueuedInput {
-            text: text.into(),
-            input: input(text),
-            run_id,
-            displayed,
-        })
+    fn compaction(instructions: Option<&str>) -> QueuedInput {
+        QueuedInput {
+            work: Work::Compact(instructions.map(str::to_owned)),
+            run_id: 0,
+            displayed: false,
+        }
     }
 
     fn detached() -> (TabQueue, QueueFeed) {
@@ -1436,8 +1371,8 @@ mod tests {
 
     #[test_case(message(FIRST, 0, false), true ; "deferred_message_visible")]
     #[test_case(message(FIRST, 0, true), false ; "displayed_message_hidden")]
-    #[test_case(QueueItem::Compact(Compaction { run_id: 0, trigger: CompactTrigger::Manual(None), workflow: false }), true ; "compact_visible")]
-    fn panel_visibility(item: QueueItem, visible: bool) {
+    #[test_case(compaction(None), true ; "compact_visible")]
+    fn panel_visibility(item: QueuedInput, visible: bool) {
         let (tx, _feed) = detached();
         tx.push(item);
         let expected = usize::from(visible);
@@ -1533,11 +1468,7 @@ mod tests {
     #[test]
     fn a_compaction_shows_its_guidance() {
         let (tx, _feed) = detached();
-        tx.push(QueueItem::Compact(Compaction {
-            run_id: 0,
-            trigger: CompactTrigger::Manual(Some(GUIDANCE.into())),
-            workflow: false,
-        }));
+        tx.push(compaction(Some(GUIDANCE)));
         assert_eq!(
             tx.panel_entries(&SessionView::default())[0].text,
             format!("{COMPACT_LABEL} {GUIDANCE}")
@@ -1625,6 +1556,21 @@ mod tests {
         assert_eq!(feed.run_ended(&run), drained);
     }
 
+    /// However often the first one comes, it says nothing of a prompt typed behind it.
+    #[test]
+    fn a_second_esc_stops_what_was_typed_since_the_first() {
+        let (tab, _feed) = detached();
+        tab.push(message(FIRST, RUN_ID, true));
+        tab.cancel_through(RUN_ID);
+        let item = tab.push(message(SECOND, RUN_ID + 1, true)).unwrap();
+        let stop = Command::Cancel {
+            target: CancelTarget::Item { item },
+        };
+        let esc = |run_id| tab.shared.entries().cancel_through(run_id);
+        assert!(!esc(RUN_ID).contains(&stop), "{LATE_ESC_CUT}");
+        assert!(esc(RUN_ID + 1).contains(&stop));
+    }
+
     /// The run each item went to stops only when Esc's line covers its
     /// newest item: a late Esc on an older run leaves the newer one alone,
     /// even with an older item of it in it.
@@ -1670,27 +1616,20 @@ mod tests {
     struct Steps(Mutex<Vec<Vec<Command>>>);
 
     impl SessionPort for Steps {
-        fn post(
-            &self,
-            _: CommandKey,
-            command: Command,
-            _: Option<LocalWork>,
-        ) -> BoxFuture<'static, Acked> {
+        fn post(&self, _: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
             self.0.lock().unwrap().push(vec![command]);
             Box::pin(pending())
         }
 
-        fn post_all(&self, posts: Vec<LocalPost>) -> Vec<BoxFuture<'static, Acked>> {
-            let commands: Vec<_> = posts.into_iter().map(|post| post.command).collect();
+        fn post_all(&self, posts: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
+            let commands: Vec<_> = posts.into_iter().map(|(_, command)| command).collect();
             let answer = |_: &Command| -> BoxFuture<'static, Acked> { Box::pin(pending()) };
             let answers = commands.iter().map(answer).collect();
             self.0.lock().unwrap().push(commands);
             answers
         }
 
-        fn leave(&self) -> Option<InputId> {
-            None
-        }
+        fn leave(&self) {}
 
         fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
             Box::pin(pending())
@@ -1722,6 +1661,32 @@ mod tests {
         let targets = [cut, CancelTarget::Item { item: covered }];
         let esc = targets.map(|target| Command::Cancel { target }).to_vec();
         assert_eq!(*steps.0.lock().unwrap(), [esc], "{ESC_IN_PARTS}");
+    }
+
+    /// Also as it goes out again to a host that restarted.
+    #[test]
+    fn a_prompt_goes_out_as_typed_with_its_pictures() {
+        let steps = Arc::new(Steps::default());
+        let (tab, feed, _posted) = hosted(Arc::clone(&steps) as _);
+        let picture = ImageSource::new(ImageMediaType::Png, Arc::from(SECOND));
+        let input = PromptInput {
+            text: COMMAND_LINE.into(),
+            images: vec![Image::from(&picture)],
+        };
+        let typed = QueuedMessage {
+            text: COMMAND_LINE.into(),
+            images: vec![picture],
+        };
+        tab.push(QueuedInput {
+            work: Work::Prompt(typed),
+            run_id: RUN_ID,
+            displayed: true,
+        });
+
+        let sent = vec![Command::Prompt { input }];
+        assert_eq!(steps.0.lock().unwrap().concat(), sent);
+        let again = feed.unlisted().into_iter().map(|(_, command)| command);
+        assert_eq!(again.collect::<Vec<_>>(), sent);
     }
 
     /// What another client queued is that client's to run.
@@ -1847,12 +1812,7 @@ mod tests {
     }
 
     impl SessionPort for Away {
-        fn post(
-            &self,
-            key: CommandKey,
-            _: Command,
-            _: Option<LocalWork>,
-        ) -> BoxFuture<'static, Acked> {
+        fn post(&self, key: CommandKey, _: Command) -> BoxFuture<'static, Acked> {
             let tab = self.tab.get().and_then(Weak::upgrade).unwrap();
             assert!(tab.entries.try_lock().is_err(), "{HALF_SENT}");
             self.posted.lock().unwrap().insert(key);
@@ -1863,9 +1823,7 @@ mod tests {
             self.posted.lock().unwrap().clone()
         }
 
-        fn leave(&self) -> Option<InputId> {
-            None
-        }
+        fn leave(&self) {}
 
         fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
             Box::pin(pending())
@@ -1893,7 +1851,7 @@ mod tests {
     #[test_case(|tab, queued| tab.push(queued) ; "alone")]
     #[test_case(|tab, queued| tab.push_all(vec![queued]).remove(0) ; "with_others")]
     fn a_prompt_that_waits_never_passes_for_one_that_went_out(
-        push: fn(&TabQueue, QueueItem) -> Option<QueueItemId>,
+        push: fn(&TabQueue, QueuedInput) -> Option<QueueItemId>,
     ) {
         let away = Arc::new(Away::default());
         let (tab, feed, _posted) = hosted(Arc::clone(&away) as _);

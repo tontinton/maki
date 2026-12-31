@@ -74,8 +74,6 @@ pub(crate) struct SessionRuntime {
     reader: JoinHandle<()>,
     lua: Option<LuaSession>,
     steering: Arc<Steering>,
-    /// The newest run id the frontend named, 0 for a session no frontend attached.
-    named: InputId,
 }
 
 /// What prompts must agree on to share a run: the sender, whose name the run
@@ -99,8 +97,6 @@ struct Offer {
     taken: VecDeque<Taken>,
     /// The host takes nothing more off its queue.
     closed: bool,
-    /// The newest run the host handed over.
-    last_run: InputId,
 }
 
 struct Taken {
@@ -149,8 +145,7 @@ impl Steering {
             return None;
         }
         let sent = send();
-        if let Ok(run) = sent {
-            offer.last_run = run;
+        if sent.is_ok() {
             offer.replace(items);
         }
         Some(sent)
@@ -171,13 +166,11 @@ impl Steering {
     }
 
     /// The frontend is stopping the session: the run takes nothing more and
-    /// the host hands nothing over, so what is queued stays queued. Returns the
-    /// newest run it ever handed over.
-    pub(crate) fn close(&self) -> InputId {
+    /// the host hands nothing over, so what is queued stays queued.
+    pub(crate) fn close(&self) {
         let mut offer = self.offer_guard();
         offer.closed = true;
         offer.offered.clear();
-        offer.last_run
     }
 
     pub(crate) fn closed(&self) -> bool {
@@ -286,7 +279,6 @@ impl SessionRuntime {
                 reader,
                 lua,
                 steering,
-                named: 0,
             },
             events,
         )
@@ -314,7 +306,6 @@ impl SessionRuntime {
                 reader,
                 lua: None,
                 steering,
-                named: 0,
             },
             events,
         )
@@ -357,31 +348,9 @@ impl SessionRuntime {
         &self.handle.answer_tx
     }
 
-    /// The id the run that answers the input names in its `RunOrigin`. It
-    /// goes on from the frontend's own, or the frontend would take the run for
-    /// one it left, or of a session before.
+    /// The id the run that answers the input names in its `RunOrigin`.
     pub(crate) fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
-        let last = self.handle.input_tx.last_sent().max(self.named);
-        self.send_as(last + 1, input)
-    }
-
-    /// The frontend named a run `id`, whether or not it ever starts.
-    pub(crate) fn number_past(&mut self, id: InputId) {
-        self.named = self.named.max(id);
-    }
-
-    pub(crate) fn newest_named(&self) -> InputId {
-        self.named
-    }
-
-    /// [`Self::send`] under the frontend's own run {id}, see
-    /// [`headless::InputSender::send_as`].
-    pub(crate) fn send_as(
-        &self,
-        id: InputId,
-        input: impl Into<SessionInput>,
-    ) -> Result<InputId, SessionClosed> {
-        self.handle.input_tx.send_as(id, input)
+        self.handle.input_tx.send(input)
     }
 
     /// See [`headless::Canceller::cancel`]. Outlives the runtime, so a host

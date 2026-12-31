@@ -3,10 +3,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use maki_agent::{InputId, SessionControl};
+use maki_agent::SessionControl;
 use maki_protocol::{ApiError, Command, CommandAck, CommandKey, ResumePoint, Subscription};
 use maki_providers::provider::BoxFuture;
-use maki_server::{LocalPost, LocalSession, LocalWork};
+use maki_server::LocalSession;
 
 pub(crate) type Acked = Result<CommandAck, ApiError>;
 
@@ -17,22 +17,15 @@ pub(crate) trait SessionPort: Send + Sync {
     /// posted. In this process the run in flight has it by then too. The future is only
     /// the answer, and dropping it takes nothing back.
     ///
-    /// `local` is what the tab built itself. Any other process has only the command.
-    ///
     /// [`ApiError::Transport`] says that the command got lost on the way, or with a host
     /// that restarted. Then it comes behind all the next one told.
-    fn post(
-        &self,
-        key: CommandKey,
-        command: Command,
-        local: Option<LocalWork>,
-    ) -> BoxFuture<'static, Acked>;
+    fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked>;
 
     /// [`Self::post`] for several at once, in one step where that is possible.
-    fn post_all(&self, posts: Vec<LocalPost>) -> Vec<BoxFuture<'static, Acked>> {
+    fn post_all(&self, posts: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
         let posts = posts.into_iter();
         posts
-            .map(|post| self.post(post.key, post.command, post.local))
+            .map(|(key, command)| self.post(key, command))
             .collect()
     }
 
@@ -41,9 +34,8 @@ pub(crate) trait SessionPort: Send + Sync {
         None
     }
 
-    /// The tab goes and posts no prompt any more. Returns the newest run of the session,
-    /// if the tab and its host number them alike.
-    fn leave(&self) -> Option<InputId>;
+    /// The tab goes and posts no prompt any more.
+    fn leave(&self);
 
     /// The tab's stream ended without an end of the session, and goes on from
     /// `resume`. This takes for as long as the host is out of reach, and fails only
@@ -70,16 +62,11 @@ pub(crate) trait SessionPort: Send + Sync {
 }
 
 impl SessionPort for LocalSession {
-    fn post(
-        &self,
-        key: CommandKey,
-        command: Command,
-        local: Option<LocalWork>,
-    ) -> BoxFuture<'static, Acked> {
-        Box::pin(self.post(key, command, local))
+    fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
+        Box::pin(self.post(key, command))
     }
 
-    fn post_all(&self, posts: Vec<LocalPost>) -> Vec<BoxFuture<'static, Acked>> {
+    fn post_all(&self, posts: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
         let acks = self.post_all(posts).into_iter();
         acks.map(|ack| Box::pin(ack) as _).collect()
     }
@@ -88,8 +75,8 @@ impl SessionPort for LocalSession {
         self.inbox(call)
     }
 
-    fn leave(&self) -> Option<InputId> {
-        Some(self.withdraw())
+    fn leave(&self) {
+        self.withdraw();
     }
 
     fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {

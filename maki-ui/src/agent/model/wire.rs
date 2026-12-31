@@ -45,9 +45,9 @@ use std::time::Duration;
 use crossterm::event::KeyCode;
 use maki_acp::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY};
 use maki_acp::{Dialer, RemoteHost};
+use maki_agent::SessionMailbox;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
-use maki_agent::{CompactTrigger, SessionMailbox};
 use maki_config::UiConfig;
 use maki_protocol::{
     CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason, ListFilter, Mode,
@@ -90,7 +90,7 @@ use super::{
 use crate::AppSession;
 use crate::agent::host::{DROPPED, DROPPED_ON};
 use crate::agent::remote::{Left, REOPEN_PAUSE, REOPENS_MAX, RemoteTab};
-use crate::agent::shared_queue::{QueueItem, QueuedInput};
+use crate::agent::shared_queue::{QueuedInput, Work};
 use crate::agent::{HostUpdate, tui_subscriber};
 use crate::app::tests::{enter_runtime, open_pack_review};
 use crate::app::{App, Client, Msg, QueuedMessage, SubmitOutcome, elsewhere};
@@ -408,14 +408,9 @@ impl Wire {
     fn dispatch(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
-                Action::SendMessage(input) => {
+                Action::SendMessage(message) => {
                     self.notifications = RunNotificationState::default();
-                    self.app.send_prompt(QueuedInput {
-                        text: input.message.clone(),
-                        input: *input,
-                        run_id: self.app.run_id,
-                        displayed: true,
-                    });
+                    self.app.send_started(message);
                 }
                 Action::CancelAgent { run_id } => {
                     self.note_cancel();
@@ -435,7 +430,7 @@ impl Wire {
                 Action::Rewind(cursor) => self.app.send_rewind(cursor),
                 Action::Compact(extra) => {
                     self.notifications = RunNotificationState::default();
-                    self.app.queue_compact(CompactTrigger::Manual(extra));
+                    self.app.queue_compact(extra);
                 }
                 _ => {}
             }
@@ -1685,22 +1680,19 @@ fn a_form_holds_the_wake_over_a_rewind() {
     });
 }
 
-/// The app builds an input for the agent of its own process. Another host gets what was
-/// typed, and knows its commands itself.
+/// The host gets what was typed, and knows its commands itself.
 #[test]
 fn a_command_goes_out_as_it_was_typed() {
     wired(NO_LATENCY, &[], async |mut wire| {
         let typed = format!("{GREET_COMMAND} {GREETED}");
-        let input = wire.app.build_agent_input(&QueuedMessage {
-            text: PHONE_DRAFT.into(),
-            images: Vec::new(),
-        });
-        wire.tab.queue.push(QueueItem::Message(QueuedInput {
-            text: typed,
-            input,
+        wire.tab.queue.push(QueuedInput {
+            work: Work::Prompt(QueuedMessage {
+                text: typed,
+                images: Vec::new(),
+            }),
             run_id: 1,
             displayed: false,
-        }));
+        });
         wire.take(Rest).await?;
         let said = wire.said().await;
         ensure(said == [format!("{GREETING} {GREETED}")], || {

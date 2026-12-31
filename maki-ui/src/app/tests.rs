@@ -36,16 +36,16 @@ use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
+use maki_agent::mcp::USAGE_PREFIX;
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
 use maki_agent::session::{NOTHING_TO_STORE, tool_use_ids};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    AgentMode, BackgroundNotice, CallRecord, CompactTrigger, Cutter, DoneReason, EndReason,
-    HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
-    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
-    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
-    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
-    result_notice,
+    BackgroundNotice, CallRecord, Cutter, DoneReason, EndReason, HistorySnapshot, ImageMediaType,
+    ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo, McpServerInfo, McpServerStatus,
+    McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals, SessionControl, SharedBuf, SnapshotLine,
+    SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent,
+    ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -65,10 +65,10 @@ use maki_lua::{
 };
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandKey, CommittedMessage, Cursor,
-    CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId, PermissionAsk,
-    ProjectAnswers as HostProjectAnswers, Question, QueueItemId, RunCause, RunId, RunOutcome, Seq,
-    Sequenced, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate, SubagentEnd,
-    SubagentStatus, ToolCallId, ToolStatus as WireToolStatus,
+    CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId, Mode as SessionMode,
+    PermissionAsk, ProjectAnswers as HostProjectAnswers, Question, QueueItemId, RunCause, RunId,
+    RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate,
+    SubagentEnd, SubagentStatus, ToolCallId, ToolStatus as WireToolStatus,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -209,6 +209,7 @@ const CD_TARGET_DIR: &str = "other";
 const CD_TARGET_PROMPT: &str = "typed in the other project";
 const CUSTOM_COMMAND_NAME: &str = "fix";
 const CUSTOM_COMMAND_CONTENT: &str = "Fix $ARGUMENTS";
+const CUSTOM_COMMAND_TURN: &str = "/user:fix the tests";
 const RUNNING_PLUGIN: &str = "runner";
 const RUNNING_PLUGIN_COMMAND: &str = "/runit";
 
@@ -520,7 +521,7 @@ fn typing_and_submit() {
     app.update(Msg::Key(key(KeyCode::Char('i'))));
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[0], Action::SendMessage(s) if s.message == "hi"));
+    assert!(matches!(&actions[0], Action::SendMessage(s) if s.text == "hi"));
     assert_eq!(app.status, Status::Streaming);
     // Regression check: the bubble has to be on screen the same frame we
     // submit, otherwise it briefly sits one row too high before snapping down.
@@ -2026,10 +2027,9 @@ fn prompt_after_a_plan_runs_in_the_mode_that_was_set(set: Option<Mode>, plans: b
         text: "Implement the plan".to_owned(),
         images: vec![],
     });
-    let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
-        panic!("submitting must start a turn");
-    };
-    assert_eq!(matches!(input.mode, AgentMode::Plan(_)), plans);
+    assert!(matches!(actions.first(), Some(Action::SendMessage(_))));
+    let mode = app.session_config().mode;
+    assert_eq!(matches!(mode, SessionMode::Plan { .. }), plans);
 }
 
 #[test]
@@ -4861,7 +4861,7 @@ fn stale_events_ignored_after_run_id_increment() {
     cancel_app(&mut app);
     let current_run = app.run_id;
     let actions = type_and_submit(&mut app, "new prompt");
-    assert!(matches!(&actions[0], Action::SendMessage(i) if i.message == "new prompt"));
+    assert!(matches!(&actions[0], Action::SendMessage(i) if i.text == "new prompt"));
     let active_run = app.run_id;
 
     app.update(agent_msg_with_run_id(
@@ -5189,7 +5189,7 @@ fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], ex
     let [Action::SendMessage(input)] = actions.as_slice() else {
         panic!("Enter sends the held prompts");
     };
-    assert_eq!(input.message, expected);
+    assert_eq!(input.text, expected);
 }
 
 /// A plugin may have queued the prompt, so Enter must not run it as the user's
@@ -5846,7 +5846,7 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
 /// holds the wake back leaves Maki waiting on the user. The host lets what is queued
 /// go first by itself.
 #[test_case(|_| {}, false ; "wake_starts_a_run")]
-#[test_case(|app| app.queue_compact(CompactTrigger::Manual(None)), false ; "queued_input_runs_first")]
+#[test_case(|app| app.queue_compact(None), false ; "queued_input_runs_first")]
 #[test_case(|app| app.recoverable_queue = vec![recovered_prompt()], true ; "recovery_text_holds_the_wake")]
 #[test_case(|app| app.exit_request = ExitRequest::Error, true ; "failed_exit_holds_the_wake")]
 #[test_case(exit_once_done, false ; "exit_on_done_lets_the_wake_go_first")]
@@ -6379,6 +6379,25 @@ fn only_these(permissions: &[Permission]) -> PluginReach {
     ))
 }
 
+fn custom_command() -> CustomCommand {
+    CustomCommand {
+        name: CUSTOM_COMMAND_NAME.into(),
+        description: String::new(),
+        content: CUSTOM_COMMAND_CONTENT.into(),
+        scope: CommandScope::User,
+        accepts_args: true,
+        argument_hint: None,
+    }
+}
+
+fn with_custom_command(app: &mut App) {
+    app.command_palette = CommandPalette::new(
+        Arc::from([custom_command()]),
+        McpSnapshotReader::empty(),
+        LuaCommandReader::empty(),
+    );
+}
+
 /// A model turn needs `agent`, a prompt also `session_write`, and another
 /// plugin's command needs whatever its handler runs with. Holding exactly
 /// those is enough, and lacking any one of them is not.
@@ -6389,14 +6408,7 @@ fn only_these(permissions: &[Permission]) -> PluginReach {
 fn run_cmdline_needs_what_the_command_reaches(cmdline: &str, needed: &[Permission]) {
     let mut app = test_app();
     app.command_palette = CommandPalette::new(
-        Arc::from([CustomCommand {
-            name: CUSTOM_COMMAND_NAME.into(),
-            description: String::new(),
-            content: CUSTOM_COMMAND_CONTENT.into(),
-            scope: CommandScope::User,
-            accepts_args: true,
-            argument_hint: None,
-        }]),
+        Arc::from([custom_command()]),
         McpSnapshotReader::empty(),
         LuaCommandReader::from_commands(vec![LuaCommandInfo {
             name: RUNNING_PLUGIN_COMMAND.into(),
@@ -7711,7 +7723,7 @@ fn plan_form_menu_options(
     assert_eq!(
         actions
             .iter()
-            .any(|a| matches!(a, Action::SendMessage(i) if i.message == expected_msg)),
+            .any(|a| matches!(a, Action::SendMessage(i) if i.text == expected_msg)),
         has_send_message
     );
 }
@@ -7727,7 +7739,7 @@ fn plan_form_implement_toggled_parallel() {
     assert!(
         actions
             .iter()
-            .any(|a| matches!(a, Action::SendMessage(i) if i.message == expected_msg))
+            .any(|a| matches!(a, Action::SendMessage(i) if i.text == expected_msg))
     );
 }
 
@@ -8356,7 +8368,7 @@ fn an_enter_held_while_another_plugin_edited_sends_nothing() {
 
     assert_unsent(&app, &actions, "hi!");
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == "hi!"));
+    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == "hi!"));
 }
 
 /// Leaving cannot wait on a plugin, but the input it would clear is not yet
@@ -8525,7 +8537,7 @@ fn keys_held_behind_a_fork_land_in_the_fork() {
     let mut fork = test_app();
     app.hand_typeahead_to(&mut fork);
     let actions = fork.replay_typeahead();
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == TYPED));
+    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == TYPED));
 }
 
 const FRONT_PLUGIN: &str = "front";
@@ -9337,7 +9349,7 @@ fn backslash_enter_works_as_a_plugin_built_on_fallback() {
     app.update(Msg::Key(key(KeyCode::Enter)));
     let (asked, actions) = serve_handler(&mut app, &mut ui);
     assert_eq!(asked, [ASKED_FALLBACK]);
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == "a\nb"));
+    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == "a\nb"));
 }
 
 const GRANTED_PLUGIN: &str = "granted";
@@ -9389,7 +9401,7 @@ fn a_fallback_enter_sends(source: &str, grants: &[&str], text: &str, sends: bool
     app.update(Msg::Key(key(KeyCode::Enter)));
     let (_, actions) = serve_handler(&mut app, &mut ui);
     if sends {
-        assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == text));
+        assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == text));
     } else {
         assert_unsent(&app, &actions, text);
     }
@@ -9463,7 +9475,7 @@ fn a_handler_edits_then_submits_like_a_typed_enter() {
     };
     assert_eq!(edit, ASKED_EDIT);
     assert!(refusal.starts_with(STALE_VERSION_ERR), "{refusal}");
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == "hi!"));
+    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == "hi!"));
     assert_eq!(app.input_box.buffer.value(), "");
 
     type_keys(&mut app, "more");
@@ -10057,6 +10069,47 @@ const MCP_PROMPT: &str = "srv:review";
 const MCP_PROMPT_TURN: &str = "/srv:review x";
 
 fn with_mcp_prompt(app: &mut App) {
+    offer_mcp_prompt(app, false);
+}
+
+/// The host expands it, for a tab of this machine too. The bubble is there at once, or it
+/// waits like any prompt.
+#[test_case(with_custom_command, CUSTOM_COMMAND_TURN ; "a_custom_command")]
+#[test_case(with_mcp_prompt, MCP_PROMPT_TURN ; "an_mcp_prompt")]
+fn a_command_goes_to_the_host_as_it_was_typed(offer: fn(&mut App), line: &str) {
+    let mut app = test_app();
+    offer(&mut app);
+    let actions = app.execute_command(cmd(line), 0);
+    assert!(matches!(&actions[..], [Action::SendMessage(sent)] if sent.text == line));
+    assert_eq!(app.main_chat().last_message_text(), line);
+
+    assert!(app.execute_command(cmd(line), 0).is_empty());
+    assert_eq!(app.queue.text_messages(), [line]);
+}
+
+/// The host would refuse it, and its bubble would have to go again.
+#[test]
+fn an_mcp_prompt_that_lacks_an_argument_is_not_sent() {
+    let mut app = test_app();
+    offer_mcp_prompt(&mut app, true);
+    let actions = app.execute_command(cmd(&format!("/{MCP_PROMPT}")), 0);
+    assert!(actions.is_empty());
+    assert_eq!(app.status, Status::Idle);
+    let told = app.flash_text().unwrap_or_default();
+    assert!(told.starts_with(USAGE_PREFIX), "{told}");
+}
+
+/// The bare line would go to the model otherwise.
+#[test_case(with_custom_command, true ; "its_file_is_there")]
+#[test_case(|_| (), false ; "its_file_is_gone")]
+fn a_restored_custom_command_goes_out_again_or_is_given_back(offer: fn(&mut App), is_there: bool) {
+    let mut app = test_app();
+    offer(&mut app);
+    let restored = app.restored_prompt(CUSTOM_COMMAND_TURN);
+    assert_eq!(restored.is_some(), is_there);
+}
+
+fn offer_mcp_prompt(app: &mut App, required: bool) {
     app.command_palette = CommandPalette::new(
         Arc::from([]),
         McpSnapshotReader::from_snapshot(McpSnapshot {
@@ -10068,7 +10121,7 @@ fn with_mcp_prompt(app: &mut App) {
                 arguments: vec![McpPromptArg {
                     name: "target".into(),
                     description: String::new(),
-                    required: false,
+                    required,
                 }],
             }],
             pids: vec![],
@@ -10348,7 +10401,7 @@ fn a_handler_edits_and_falls_back_before_the_keys_behind_it(
     let sends: Vec<_> = actions
         .iter()
         .filter_map(|a| match a {
-            Action::SendMessage(s) => Some(s.message.as_str()),
+            Action::SendMessage(s) => Some(s.text.as_str()),
             _ => None,
         })
         .collect();
@@ -11221,20 +11274,16 @@ fn fast_toggle_on_off_on_opus() {
 }
 
 #[test]
-fn workflow_toggle_flows_into_agent_input() {
+fn workflow_toggle_flows_into_the_settings_of_the_session() {
     let mut app = test_app();
-    let msg = QueuedMessage {
-        text: "hi".into(),
-        images: Vec::new(),
-    };
-    assert!(!app.build_agent_input(&msg).workflow);
+    assert!(!app.session_config().workflow);
 
     app.execute_command(cmd("/workflow"), 0);
-    assert!(app.build_agent_input(&msg).workflow);
+    assert!(app.session_config().workflow);
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_ON_MSG));
 
     app.execute_command(cmd("/workflow"), 0);
-    assert!(!app.build_agent_input(&msg).workflow);
+    assert!(!app.session_config().workflow);
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
 }
 
@@ -12847,7 +12896,7 @@ fn with_a_stored_queue(app: &mut App, queue: &[&str], draft: Option<&str>) {
 #[test_case(false, &[MCP_PROMPT_TURN], None, &[], MCP_PROMPT_TURN ; "its_server_is_not_up")]
 #[test_case(false, &[PLAIN_LINE, MCP_PROMPT_TURN], Some(UNSENT_DRAFT), &[PLAIN_LINE], "half typed thought\n/srv:review x" ; "behind_a_draft")]
 #[test_case(false, &["/tmp/a:3 fails"], None, &["/tmp/a:3 fails"], "" ; "a_path")]
-fn a_restored_mcp_prompt_is_resolved_again_or_given_back(
+fn a_restored_mcp_prompt_goes_to_the_host_again_or_is_given_back(
     is_up: bool,
     stored: &[&str],
     draft: Option<&str>,
@@ -12861,9 +12910,7 @@ fn a_restored_mcp_prompt_is_resolved_again_or_given_back(
     let id = app.state.session.id;
     let (shared, _feed, _posted) = shared_queue::queue(None);
     app.queue.set_shared(shared);
-    let restored = app.restored_prompt(MCP_PROMPT_TURN);
-    let resolved = restored.and_then(|prompt| prompt.input.prompt);
-    assert_eq!(resolved.is_some(), is_up);
+    assert_eq!(app.restored_prompt(MCP_PROMPT_TURN).is_some(), is_up);
 
     with_a_stored_queue(&mut app, stored, draft);
 
@@ -14825,7 +14872,7 @@ fn a_task_awaiting_auth_lets_the_main_chat_go_on() {
     let actions = type_and_submit(&mut app, QUEUED_PROMPT);
 
     assert_retries(&actions, &[ask]);
-    assert!(matches!(&actions[..], [_, Action::SendMessage(s)] if s.message == QUEUED_PROMPT));
+    assert!(matches!(&actions[..], [_, Action::SendMessage(s)] if s.text == QUEUED_PROMPT));
 }
 
 /// A task that ended while parked, or whose login another client renewed, has no
@@ -14841,7 +14888,7 @@ fn a_task_auth_park_never_goes_stale(lift: fn(&mut App)) {
     lift(&mut app);
     let actions = type_and_submit(&mut app, QUEUED_PROMPT);
 
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.message == QUEUED_PROMPT));
+    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == QUEUED_PROMPT));
 }
 
 /// An auth ask still in flight when its subagent ended has no run to retry.

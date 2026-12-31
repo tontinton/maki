@@ -4,10 +4,9 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use crate::agent::{QueuedMessage, apply_change};
+use crate::agent::apply_change;
 use crate::components::DisplayMessage;
 use crate::theme;
-use maki_agent::{AgentInput, AgentMode, InputSource, SessionDefaults};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_protocol::{ConfigChange, Mode as SessionMode, SessionConfig};
 use maki_providers::{Model, ThinkingOption};
@@ -200,22 +199,6 @@ impl App {
         vec![]
     }
 
-    pub(crate) fn agent_mode(&self) -> AgentMode {
-        match self.state.mode {
-            Mode::Plan => match self.state.plan.path() {
-                Some(p) => AgentMode::Plan(p.to_path_buf()),
-                None => {
-                    debug_assert!(
-                        self.elsewhere.is_some(),
-                        "Plan mode without path - invariant violated"
-                    );
-                    AgentMode::Build
-                }
-            },
-            Mode::Build => AgentMode::Build,
-        }
-    }
-
     /// The settings the host runs the tab's session with, as the tab shows them.
     pub(crate) fn session_config(&self) -> SessionConfig {
         let Asked {
@@ -306,21 +289,6 @@ impl App {
             options.retain(|option| levels.iter().any(|level| level == option.name));
         }
         options
-    }
-
-    /// The host fills in the level and fast mode, which are its own to settle.
-    pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {
-        let defaults = SessionDefaults {
-            workflow: self.state.workflow,
-            ..SessionDefaults::default()
-        };
-        AgentInput::from_defaults(
-            msg.text.clone(),
-            self.agent_mode(),
-            msg.images.clone(),
-            defaults,
-            InputSource::Tui,
-        )
     }
 
     pub(super) fn mode_label(&self) -> (Cow<'static, str>, Style) {

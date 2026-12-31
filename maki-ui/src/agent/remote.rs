@@ -15,7 +15,7 @@ use futures::StreamExt;
 use futures::stream::iter;
 use maki_acp::{LinkState, Outbox, RemoteHost, is_for_a_plugin};
 use maki_agent::channel::try_recv;
-use maki_agent::{CancelToken, CancelTrigger, InputId};
+use maki_agent::{CancelToken, CancelTrigger};
 use maki_protocol::{
     ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, OpenSession, ResumePoint,
     Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId, SessionView, StartConfig,
@@ -23,7 +23,6 @@ use maki_protocol::{
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
-use maki_server::LocalWork;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionMeta, StoredWriters};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -554,12 +553,7 @@ impl RemotePort {
 }
 
 impl SessionPort for RemotePort {
-    fn post(
-        &self,
-        key: CommandKey,
-        command: Command,
-        _local: Option<LocalWork>,
-    ) -> BoxFuture<'static, Acked> {
+    fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
         let mut said = lock(&self.said_last);
         match &command {
             Command::HoldWakes { on } => said.holds_wakes = *on,
@@ -590,9 +584,8 @@ impl SessionPort for RemotePort {
         acks
     }
 
-    fn leave(&self) -> Option<InputId> {
+    fn leave(&self) {
         self.leaving.handle().fire();
-        None
     }
 
     fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
@@ -662,10 +655,8 @@ mod tests {
     use maki_agent::permissions::PermissionAnswer;
     use maki_agent::tools::ToolRegistry;
     use maki_agent::user_shell::told_as;
-    use maki_agent::{AgentInput, AgentMode, InputSource, SnapshotLine, ToolOutput};
-    use maki_config::{
-        ModelDefaults, PluginsConfig, SessionDefaults, UiConfig, install_model_settings,
-    };
+    use maki_agent::{SnapshotLine, ToolOutput};
+    use maki_config::{ModelDefaults, PluginsConfig, UiConfig, install_model_settings};
     use maki_lua::{PackCommand, PluginHost};
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
@@ -693,7 +684,7 @@ mod tests {
     use super::*;
     use crate::app::elsewhere::{PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, model_not_taken, policy};
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes};
-    use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG};
+    use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{
@@ -755,12 +746,7 @@ mod tests {
     }
 
     impl SessionPort for Phony {
-        fn post(
-            &self,
-            _: CommandKey,
-            command: Command,
-            _: Option<LocalWork>,
-        ) -> BoxFuture<'static, Acked> {
+        fn post(&self, _: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
             self.posted.lock().unwrap().push(command);
             let acked = match &self.refuses {
                 Some(error) => Err(error.clone()),
@@ -769,9 +755,7 @@ mod tests {
             Box::pin(ready(acked))
         }
 
-        fn leave(&self) -> Option<InputId> {
-            None
-        }
+        fn leave(&self) {}
 
         fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
             Box::pin(std::future::pending())
@@ -1500,10 +1484,10 @@ mod tests {
 
         let line = format!("/{name} {args}");
         let actions = there.run(&format!("/{name}"), args);
-        let [Action::SendMessage(input)] = &actions[..] else {
+        let [Action::SendMessage(message)] = &actions[..] else {
             panic!("{line} starts a run");
         };
-        assert_eq!(input.message, line.trim_end());
+        assert_eq!(message.text, line.trim_end());
         assert!(matches!(
             &there.run("/compact", "")[..],
             [] | [Action::Compact(None)]
@@ -1790,13 +1774,10 @@ mod tests {
             side: CursorSide::Before,
         };
         vec![
-            Action::SendMessage(Box::new(AgentInput::from_defaults(
-                name(),
-                AgentMode::Build,
-                Vec::new(),
-                SessionDefaults::default(),
-                InputSource::Tui,
-            ))),
+            Action::SendMessage(QueuedMessage {
+                text: name(),
+                images: Vec::new(),
+            }),
             Action::ManualExit,
             Action::ShellCommand {
                 id: ShellId(name()),
@@ -2081,7 +2062,7 @@ mod tests {
         let messages: Vec<_> = actions
             .iter()
             .map(|action| match action {
-                Action::SendMessage(input) => input.message.as_str(),
+                Action::SendMessage(message) => message.text.as_str(),
                 _ => panic!("{SAYS_NOTHING}"),
             })
             .collect();

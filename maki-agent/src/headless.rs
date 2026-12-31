@@ -41,9 +41,9 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
-    AgentSeed, CompactRequest, DoneReason, EarlierInput, EventStreamGuard, History, ImageSource,
-    InputId, InputSource, InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig,
-    RunLedger, RunOrigin, RunTotals, SessionEvents, SessionMailbox, SessionSpend, SharedMessages,
+    AgentSeed, CompactRequest, DoneReason, EarlierInput, EventStreamGuard, History, InputId,
+    InputSource, InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunLedger,
+    RunOrigin, RunTotals, SessionEvents, SessionMailbox, SessionSpend, SharedMessages,
     ToolDeferral, ToolOutputLines, event_stream,
 };
 
@@ -300,16 +300,6 @@ impl Next {
                 }
             }
             Self::Compact(input, ..) => RunOrigin::Compact { input: *input },
-        }
-    }
-
-    /// Draws the prompts of a batch its host has not shown yet, as the run
-    /// that takes them opens.
-    fn announce(&mut self, event_tx: &EventSender) {
-        if let Self::Batch(_, batch) = self {
-            for (text, images) in batch.unshown.drain(..) {
-                let _ = event_tx.send(AgentEvent::QueueItemConsumed { text, images });
-            }
         }
     }
 
@@ -750,8 +740,8 @@ pub enum SessionInput {
     /// A run nobody prompted, for the results of background work in the mailbox.
     Woken(AgentInput),
     /// A compaction a host queued, a plugin's request included, with the
-    /// workflow the session was in when it was asked for: the frame it
-    /// leaves behind carries the tools the next run sends.
+    /// workflow the session is in: the frame it leaves behind carries the
+    /// tools the next run sends.
     Compaction {
         trigger: CompactTrigger,
         workflow: bool,
@@ -775,9 +765,6 @@ pub struct Queued {
     /// What the user typed, which the transcript shows.
     pub text: String,
     pub input: AgentInput,
-    /// Whether the host drew it already. The run draws the rest as it takes
-    /// them, with `QueueItemConsumed`.
-    pub shown: bool,
     /// The id its message joins the history under, the key a host queued it
     /// under, so a client finds its prompt by the key it sent, after a
     /// reopen too.
@@ -793,7 +780,6 @@ pub struct Batch {
     input: AgentInput,
     /// The last prompt's text, which names the run.
     text: String,
-    unshown: Vec<(String, Vec<ImageSource>)>,
     /// The last prompt's. The earlier ones carry theirs in `input.earlier`.
     key: Option<String>,
 }
@@ -802,22 +788,9 @@ impl Batch {
     /// `None` when there is nothing to run.
     pub fn of(queued: Vec<Queued>) -> Option<Self> {
         let text = queued.last()?.text.clone();
-        let mut unshown = Vec::new();
         let mut inputs: Vec<_> = queued
             .into_iter()
-            .map(
-                |Queued {
-                     text,
-                     input,
-                     shown,
-                     key,
-                 }| {
-                    if !shown {
-                        unshown.push((text, input.images.clone()));
-                    }
-                    (input, key)
-                },
-            )
+            .map(|Queued { input, key, .. }| (input, key))
             .collect();
         let (mut input, key) = inputs.pop()?;
         input.earlier = inputs
@@ -827,12 +800,7 @@ impl Batch {
                 ..EarlierInput::from(input)
             })
             .collect();
-        Some(Self {
-            input,
-            text,
-            unshown,
-            key,
-        })
+        Some(Self { input, text, key })
     }
 }
 
@@ -871,8 +839,6 @@ pub struct InputSender {
     /// `None` once [`Self::end`] ended the input.
     tx: Option<UnboundedSender<(InputId, SessionInput)>>,
     issued: Arc<AtomicU64>,
-    /// The [`Canceller`]'s line.
-    cancel: Arc<watch::Sender<InputId>>,
 }
 
 impl InputSender {
@@ -881,24 +847,6 @@ impl InputSender {
     pub fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
         let tx = self.tx.as_ref().ok_or(SessionClosed)?;
         let id = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
-        tx.send((id, input.into()))
-            .map(|()| id)
-            .map_err(|_| SessionClosed)
-    }
-
-    /// [`Self::send`] under an id the host picked, for a host whose ids name
-    /// its own runs. Several inputs may share one, but they never go down, so an
-    /// older id gives way to the last one sent. A cancel covers only what was
-    /// sent before it, so one it covered gives way to the first live one. Returns
-    /// the id the input went out under.
-    pub fn send_as(
-        &self,
-        id: InputId,
-        input: impl Into<SessionInput>,
-    ) -> Result<InputId, SessionClosed> {
-        let tx = self.tx.as_ref().ok_or(SessionClosed)?;
-        let id = id.max(self.last_sent()).max(*self.cancel.borrow());
-        self.issued.fetch_max(id, Ordering::SeqCst);
         tx.send((id, input.into()))
             .map(|()| id)
             .map_err(|_| SessionClosed)
@@ -934,21 +882,11 @@ pub struct Canceller {
 
 impl Canceller {
     /// Cancels every input sent so far, queued or running, and the run in
-    /// flight that answers no input. An input sent after it runs.
+    /// flight that answers no input. An input sent after it runs. Notifies even
+    /// when the line stays put, so such a run still hears a cancel made while it
+    /// runs.
     pub fn cancel(&self) {
-        self.raise(self.issued.load(Ordering::SeqCst).saturating_add(1));
-    }
-
-    /// Cancels {id} and every input named before it, queued or running, for
-    /// a host that names its inputs. The session lives on and takes the
-    /// next input.
-    pub fn cancel_through(&self, id: InputId) {
-        self.raise(id.saturating_add(1));
-    }
-
-    /// Notifies even when the line stays put, so a run that answers no input
-    /// still hears a cancel made while it runs.
-    fn raise(&self, first_live: InputId) {
+        let first_live = self.issued.load(Ordering::SeqCst).saturating_add(1);
         self.cancel
             .send_modify(|current| *current = (*current).max(first_live));
     }
@@ -957,8 +895,7 @@ impl Canceller {
 /// The session's ends of an [`InputSender`] and its [`Canceller`].
 pub struct InputReceiver {
     pub inputs: UnboundedReceiver<(InputId, SessionInput)>,
-    /// The oldest input no cancel covers. It starts at 0, so a host that
-    /// names its inputs from 0 has none covered before its first cancel.
+    /// The oldest input no cancel covers, 0 before the first cancel.
     pub cancels: watch::Receiver<InputId>,
 }
 
@@ -971,7 +908,6 @@ pub fn input_channel() -> (InputSender, Canceller, InputReceiver) {
         InputSender {
             tx: Some(tx),
             issued: Arc::clone(&issued),
-            cancel: Arc::clone(&cancel),
         },
         Canceller { issued, cancel },
         InputReceiver { inputs, cancels },
@@ -1431,8 +1367,7 @@ pub fn spawn_attached(
 enum RunIds {
     /// In the order they start, from 0.
     Sequence(u64),
-    /// By the input each answers, as the host named it after the frontend's
-    /// own runs, so the frontend tells a run it follows from one it left.
+    /// By the input each answers, as [`InputSender::send`] numbers them.
     Inputs,
 }
 
@@ -1831,7 +1766,7 @@ struct Driver {
 impl Driver {
     async fn run(mut self) -> Option<SessionTrack> {
         while let Some(step) = self.inputs.next().await {
-            let mut next = match step {
+            let next = match step {
                 Step::Run(next) => *next,
                 Step::Rewind(through) => {
                     if !self.keeper.rewind(through.as_deref(), &self.mailbox) {
@@ -1844,7 +1779,6 @@ impl Driver {
             let event_tx = self.base_tx.with_run_id(run_id);
             self.keeper.report_under(run_id);
             let run = RunScope::open(event_tx.clone(), next.origin());
-            next.announce(&event_tx);
             let (trigger, cancel) = self.inputs.stop.child();
             let cancel_task = relay_cancel(&self.cancels, trigger, next.input());
             let ended = self.serve(next, event_tx, &cancel).await;
@@ -2165,7 +2099,9 @@ mod tests {
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
     use crate::tools::test_support::stub_seed;
-    use crate::{BackgroundNotice, Envelope, ImageMediaType, InputSource, RunTracker, TaskEnd};
+    use crate::{
+        BackgroundNotice, Envelope, ImageMediaType, ImageSource, InputSource, RunTracker, TaskEnd,
+    };
 
     const RUN_ID: u64 = 7;
     const TASK_ID: &str = "toolu_bg";
@@ -3748,33 +3684,7 @@ mod tests {
         assert!(cancel.is_cancelled(), "{LIVE_CANCEL_ENDS_TURN}");
     }
 
-    /// A host naming its inputs starts from 0, which no cancel covers yet,
-    /// and a late cancel for an older input lets nothing back in.
-    #[test_case(&[], 0, false ; "nothing_cancelled_yet")]
-    #[test_case(&[1], 1, true ; "cancel_on_its_input")]
-    #[test_case(&[2, 1], 2, true ; "a_late_cancel_moves_nothing_back")]
-    #[test_case(&[1], 2, false ; "a_newer_input_runs")]
-    #[tokio::test]
-    async fn a_named_cancel_covers_its_input_and_everything_before_it(
-        cancels: &[InputId],
-        input: InputId,
-        cancelled: bool,
-    ) {
-        let (_sender, canceller, receiver) = input_channel();
-        for &id in cancels {
-            canceller.cancel_through(id);
-        }
-        let (trigger, cancel) = CancelToken::none().child();
-        let _relay = relay_cancel(&receiver.cancels, trigger, Some(input));
-        let message = if cancelled {
-            SENT_INPUT_CANCELLED
-        } else {
-            STALE_CANCEL_IGNORED
-        };
-        assert_eq!(cancel.is_cancelled(), cancelled, "{message}");
-    }
-
-    fn queued(text: &str, shown: bool) -> Queued {
+    fn queued(text: &str) -> Queued {
         Queued {
             text: text.into(),
             input: AgentInput {
@@ -3782,26 +3692,17 @@ mod tests {
                 images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(text))],
                 ..prompt_in(AgentMode::Build)
             },
-            shown,
             key: Some(text.into()),
         }
     }
 
-    #[test_case(&[(BATCH_FIRST, true)], 0 ; "a_shown_prompt_is_not_drawn_again")]
-    #[test_case(&[(BATCH_FIRST, false), (BATCH_SECOND, true), (BATCH_THIRD, false)], 2 ; "only_unshown_prompts_are_drawn")]
-    fn a_batch_runs_on_its_last_prompt_and_keeps_each_earlier_one_whole(
-        prompts: &[(&str, bool)],
-        drawn: usize,
-    ) {
-        let batch = Batch::of(
-            prompts
-                .iter()
-                .map(|&(text, shown)| queued(text, shown))
-                .collect(),
-        )
-        .expect(BATCH_NOT_EMPTY);
+    #[test_case(&[BATCH_FIRST] ; "one_prompt")]
+    #[test_case(&[BATCH_FIRST, BATCH_SECOND, BATCH_THIRD] ; "several")]
+    fn a_batch_runs_on_its_last_prompt_and_keeps_each_earlier_one_whole(prompts: &[&str]) {
+        let batch =
+            Batch::of(prompts.iter().copied().map(queued).collect()).expect(BATCH_NOT_EMPTY);
 
-        let ((last, _), earlier) = prompts.split_last().expect(BATCH_NOT_EMPTY);
+        let (last, earlier) = prompts.split_last().expect(BATCH_NOT_EMPTY);
         assert_eq!(batch.text, *last);
         assert_eq!(batch.key.as_deref(), Some(*last));
         assert_eq!(batch.input.message, *last);
@@ -3815,12 +3716,8 @@ mod tests {
                 (earlier.message.as_str(), earlier.images.len(), key)
             })
             .collect();
-        let expected: Vec<_> = earlier
-            .iter()
-            .map(|&(text, _)| (text, 1, Some(text)))
-            .collect();
+        let expected: Vec<_> = earlier.iter().map(|&text| (text, 1, Some(text))).collect();
         assert_eq!(kept, expected);
-        assert_eq!(batch.unshown.len(), drawn);
     }
 
     #[test]

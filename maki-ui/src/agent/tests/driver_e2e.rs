@@ -181,7 +181,6 @@ fn esc_drops_work_queued_under_its_run_and_batches_newer_work() {
         batch.prompts(),
         [FIRST_PROMPT, BURST[0], BURST[1], BURST[2]]
     );
-    assert_eq!(world.consumed(), BURST);
     assert_eq!(
         world.origins(),
         [

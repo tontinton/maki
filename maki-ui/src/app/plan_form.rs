@@ -315,7 +315,7 @@ impl App {
             text,
             images: vec![],
         };
-        actions.extend(self.start_from_queue(&msg));
+        actions.extend(self.start_run(msg));
         actions
     }
 }

@@ -18,12 +18,11 @@ use maki_protocol::{
 };
 use maki_providers::{ContentBlock, IMAGE_PLACEHOLDER, Role, TokenUsage, add_cost};
 
-use super::queue::Bubble;
 use super::session::cut_calls;
 use super::shell::{show_again, with_shells};
 use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
-use crate::agent::{Resync, Told};
+use crate::agent::{QueuedMessage, Resync, Told};
 use crate::chat::{
     Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display,
 };
@@ -402,7 +401,8 @@ impl App {
                 if let SessionEvent::MessageCommitted(committed) = &event
                     && let Some(text) = committed.message.user_text()
                     && let item = QueueItemId(committed.id.0.clone())
-                    && let Some(Bubble { text, images }) = self.queue.draw_committed(&item, text)
+                    && let Some(QueuedMessage { text, images }) =
+                        self.queue.draw_committed(&item, text)
                 {
                     self.main_chat().show_user_message(text, images);
                 }
@@ -937,7 +937,7 @@ impl App {
         let running = self
             .open_run()
             .map_or(&[][..], |record| record.cause.items());
-        let mut untold: Vec<(&QueueItemId, Bubble)> = self
+        let mut untold: Vec<(&QueueItemId, QueuedMessage)> = self
             .queue
             .drawn()
             .filter(|(item, _)| !is_told(item))
@@ -948,8 +948,8 @@ impl App {
             let at = running.iter().position(|running| running == *item);
             at.unwrap_or(running.len())
         });
-        let untold: Vec<Bubble> = untold.into_iter().map(|(_, bubble)| bubble).collect();
-        for Bubble { text, images } in untold {
+        let untold: Vec<QueuedMessage> = untold.into_iter().map(|(_, bubble)| bubble).collect();
+        for QueuedMessage { text, images } in untold {
             self.main_chat().show_user_message(text, images);
         }
     }

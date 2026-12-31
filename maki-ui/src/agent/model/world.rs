@@ -14,7 +14,7 @@ use crossterm::event::KeyCode;
 use futures::{FutureExt, StreamExt};
 use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
-use maki_agent::{AgentEvent, CompactTrigger, Envelope, RunTracker, SharedMessages, SteerKind};
+use maki_agent::{AgentEvent, Envelope, RunTracker, SharedMessages, SteerKind};
 use maki_config::{Effect, PermissionRule, ToolKey};
 use maki_lua::agent_autocmd::host_event_for;
 use maki_lua::test_support::RequestProbe;
@@ -573,13 +573,13 @@ impl World {
     fn dispatch(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
-                Action::SendMessage(input) => self.tab.send(*input),
+                Action::SendMessage(message) => self.tab.send(message),
                 Action::CancelAgent { run_id } => {
                     self.note_cancel();
                     self.tab.cancel(run_id);
                 }
                 Action::Rewind(cursor) => self.tab.app.send_rewind(cursor),
-                Action::Compact(extra) => self.tab.queue_compact(CompactTrigger::Manual(extra)),
+                Action::Compact(extra) => self.tab.queue_compact(extra),
                 Action::NewSession(claimed) => self.tab.attach(claimed),
                 // The plugin host stops the work of a moved call.
                 Action::CancelPluginTask { id, .. } => {

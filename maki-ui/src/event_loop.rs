@@ -27,9 +27,7 @@ use futures::future::{LocalBoxFuture, join_all, select_all};
 use maki_acp::{LinkState, RemoteHost};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
-use maki_agent::{
-    AgentInput, CancelToken, CompactTrigger, McpConfigErrors, SessionMailbox, Transcript, UiWaker,
-};
+use maki_agent::{CancelToken, McpConfigErrors, SessionMailbox, Transcript, UiWaker};
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
@@ -65,10 +63,7 @@ use tokio::time::timeout;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tracing::{debug, info, warn};
 
-use crate::agent::{
-    AgentDeps, HostUpdate, Left, RemoteTab, TabQueue, TabSession, TabStart,
-    shared_queue::QueuedInput,
-};
+use crate::agent::{AgentDeps, HostUpdate, Left, RemoteTab, TabQueue, TabSession, TabStart};
 use crate::app::elsewhere::unknown_model;
 use crate::app::mode::Mode;
 use crate::app::tasks::TaskWatch;
@@ -150,7 +145,6 @@ pub(crate) struct ShutdownReport {
 pub struct EventLoopParams {
     pub model: Model,
     pub needs_login: bool,
-    pub commands: Vec<CustomCommand>,
     pub sessions: Vec<OpenSession>,
     pub focused: usize,
     pub startup_warnings: Vec<String>,
@@ -678,14 +672,9 @@ impl SessionTab {
     }
 
     /// Sends the run the app just started.
-    pub(crate) fn send(&mut self, input: AgentInput) {
+    pub(crate) fn send(&mut self, message: QueuedMessage) {
         self.reset_run_notifications();
-        self.app.send_prompt(QueuedInput {
-            text: input.message.clone(),
-            input,
-            run_id: self.app.run_id,
-            displayed: true,
-        });
+        self.app.send_started(message);
     }
 
     /// Esc: stops {run_id} and everything queued under it or before it. The
@@ -697,9 +686,9 @@ impl SessionTab {
 
     /// Pushes a compaction to the queue, so a mid-run request lands at the
     /// run's next boundary instead of racing its history.
-    pub(crate) fn queue_compact(&mut self, trigger: CompactTrigger) {
+    pub(crate) fn queue_compact(&mut self, instructions: Option<String>) {
         self.reset_run_notifications();
-        self.app.queue_compact(trigger);
+        self.app.queue_compact(instructions);
     }
 
     /// The tab swapped another session in, which the host runs from here.
@@ -1292,7 +1281,6 @@ impl<'t> EventLoop<'t> {
         let EventLoopParams {
             model,
             needs_login,
-            commands,
             sessions,
             focused,
             mut startup_warnings,
@@ -1338,7 +1326,7 @@ impl<'t> EventLoop<'t> {
             storage,
             ui_config,
             input_history_size,
-            custom_commands: Arc::from(commands),
+            custom_commands: Arc::clone(host.commands()),
             lua_command_reader,
             keymap_reader,
             hint_reader,
@@ -2891,7 +2879,7 @@ impl<'t> EventLoop<'t> {
             return;
         }
         match action {
-            Action::SendMessage(input) => self.sessions[idx].send(*input),
+            Action::SendMessage(message) => self.sessions[idx].send(message),
             Action::CancelAgent { run_id } => self.sessions[idx].cancel(run_id),
             Action::CancelSubagent { tool_use_id } => {
                 let queue = self.sessions[idx].end.queue();
@@ -2934,7 +2922,7 @@ impl<'t> EventLoop<'t> {
                 self.persist_tiers(model_registry::unset(&spec, tier));
             }
             Action::Compact(instructions) => {
-                self.sessions[idx].queue_compact(CompactTrigger::Manual(instructions));
+                self.sessions[idx].queue_compact(instructions);
             }
             Action::ToggleMcp(server, enabled) => {
                 self.sessions[idx].end.queue().toggle_mcp(server, enabled);

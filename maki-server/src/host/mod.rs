@@ -45,8 +45,8 @@ use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{
-    AgentInput, AgentMode, CompactTrigger, History, InputId, SessionControl, SessionDefaults,
-    SessionEndReason, cut_size, owe_cut_answers,
+    AgentMode, History, SessionControl, SessionDefaults, SessionEndReason, cut_size,
+    owe_cut_answers,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_lua::{LuaCommandReader, UiAction, sanitize_message};
@@ -211,8 +211,7 @@ impl SessionFactory for AttachOnly {
     }
 }
 
-/// Commands from the in-process frontend, which may carry the input it
-/// built itself beside what a [`Command`] says.
+/// A session as the in-process frontend that attached it reaches it.
 pub struct LocalSession {
     pub info: SessionInfo,
     subscriber: Subscriber,
@@ -226,33 +225,6 @@ pub struct LocalSession {
     model_policy: Arc<ModelPolicy>,
     plans: Arc<Plans>,
     inboxes: Inboxes,
-}
-
-/// The input an in-process frontend built for an item it queues, as the
-/// agent runs it, under the frontend's own run id. The item's [`Command`]
-/// still says what the queue shows.
-#[derive(Clone)]
-pub struct LocalWork {
-    pub run: InputId,
-    pub input: LocalInput,
-}
-
-#[derive(Clone)]
-pub enum LocalInput {
-    /// `shown` when the frontend drew the prompt already, so its run does
-    /// not announce it.
-    Prompt { input: AgentInput, shown: bool },
-    Compaction {
-        trigger: CompactTrigger,
-        workflow: bool,
-    },
-}
-
-/// A command as [`LocalSession::post`] takes it.
-pub struct LocalPost {
-    pub key: CommandKey,
-    pub command: Command,
-    pub local: Option<LocalWork>,
 }
 
 impl LocalSession {
@@ -269,24 +241,16 @@ impl LocalSession {
         &self,
         key: CommandKey,
         command: Command,
-        local: Option<LocalWork>,
     ) -> impl Future<Output = Result<CommandAck, ApiError>> + Send + 'static {
         let send = &mut |request| self.requests.send(request).is_ok();
-        self.post_with(
-            LocalPost {
-                key,
-                command,
-                local,
-            },
-            send,
-        )
+        self.post_with((key, command), send)
     }
 
     /// [`Self::post`] for several at once. The session takes them in one step, so
     /// no save has some of them queued and the rest nowhere.
     pub fn post_all(
         &self,
-        posts: Vec<LocalPost>,
+        posts: Vec<(CommandKey, Command)>,
     ) -> Vec<impl Future<Output = Result<CommandAck, ApiError>> + Send + use<>> {
         let mut requests = Vec::with_capacity(posts.len());
         let acks = posts.into_iter().map(|post| {
@@ -303,11 +267,7 @@ impl LocalSession {
 
     fn post_with(
         &self,
-        LocalPost {
-            key,
-            command,
-            local,
-        }: LocalPost,
+        (key, command): (CommandKey, Command),
         send: &mut dyn FnMut(Request) -> bool,
     ) -> impl Future<Output = Result<CommandAck, ApiError>> + Send + use<> {
         let (reply, answer) = oneshot::channel();
@@ -329,7 +289,7 @@ impl LocalSession {
                 command,
                 model: model.map(Box::new),
                 path,
-                local: local.map(Box::new),
+                is_frontends: true,
                 reply,
             });
         let session = self.info.id.clone();
@@ -353,10 +313,9 @@ impl LocalSession {
 
     /// The frontend is stopping the session: the host takes nothing more
     /// off the queue, so what is queued stays queued for the frontend to
-    /// keep, and what a post adds from here on too. Returns the newest run of
-    /// the session, which the runs of the next one are numbered on from.
-    pub fn withdraw(&self) -> InputId {
-        self.steering.close()
+    /// keep, and what a post adds from here on too.
+    pub fn withdraw(&self) {
+        self.steering.close();
     }
 
     /// Takes over the subscription again once its stream was dropped, from
@@ -586,8 +545,9 @@ enum Request {
         /// The path `command` names, looked up by the host. The driver goes by
         /// this one and never by the client's spelling.
         path: Option<Found>,
-        /// What an in-process frontend built for the item it queues.
-        local: Option<Box<LocalWork>>,
+        /// Sent by the frontend of this process, whose file keeps a prompt that comes too
+        /// late.
+        is_frontends: bool,
         reply: oneshot::Sender<Result<CommandAck, ApiError>>,
     },
     /// Commands the session takes in one step, see [`LocalSession::post_all`].
@@ -1271,7 +1231,7 @@ impl SessionApi for LocalHost {
             command: cmd,
             model: model.map(Box::new),
             path,
-            local: None,
+            is_frontends: false,
             reply,
         })?;
         // An ack can wait for a plugin or a disk, and a cancel sent after it must not.
@@ -2271,7 +2231,7 @@ maki.api.register_tool({
                     command,
                     model: None,
                     path,
-                    local: None,
+                    is_frontends: false,
                     reply,
                 })
             };

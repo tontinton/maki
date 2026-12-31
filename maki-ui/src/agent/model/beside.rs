@@ -13,7 +13,6 @@ use async_trait::async_trait;
 use crossterm::event::KeyCode;
 use maki_acp::testing::{Pipes, REMOTE_LATENCY};
 use maki_acp::{LinkState, RemoteHost};
-use maki_agent::CompactTrigger;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
@@ -48,7 +47,6 @@ use super::world::{A_WHILE, CWD, World};
 use super::{CASES_VAR, MAX_SHRINKS, MAX_STEPS, SEED_VAR, play_until, quiet_step};
 use crate::agent::host::DROPPED_ON;
 use crate::agent::remote::{DELETED, NOT_REOPENED, RemoteTab};
-use crate::agent::shared_queue::QueuedInput;
 use crate::agent::{CLIENT_NAME, tui_subscriber};
 use crate::app::elsewhere::policy;
 use crate::app::tests::drawn_chats;
@@ -228,14 +226,7 @@ impl Seat {
     fn dispatch(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
-                Action::SendMessage(input) => {
-                    self.app.send_prompt(QueuedInput {
-                        text: input.message.clone(),
-                        input: *input,
-                        run_id: self.app.run_id,
-                        displayed: true,
-                    });
-                }
+                Action::SendMessage(message) => self.app.send_started(message),
                 Action::CancelAgent { run_id } => self.tab.queue.cancel_through(run_id),
                 Action::CancelSubagent { tool_use_id } => {
                     self.tab.queue.cancel_subagent(tool_use_id);
@@ -243,7 +234,7 @@ impl Seat {
                 Action::AnswerAsk { ask, answer } => self.tab.queue.answer(ask, answer),
                 Action::AnswerForm { ask, answer } => self.tab.queue.answer_form(ask, answer),
                 Action::Rewind(cursor) => self.app.send_rewind(cursor),
-                Action::Compact(extra) => self.app.queue_compact(CompactTrigger::Manual(extra)),
+                Action::Compact(extra) => self.app.queue_compact(extra),
                 Action::Btw(question) => {
                     let id = self.tab.queue.btw(question.clone());
                     self.app.open_btw(id, &question);

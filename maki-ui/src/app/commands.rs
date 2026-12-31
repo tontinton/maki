@@ -2,7 +2,6 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use maki_agent::CompactTrigger;
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
 use maki_protocol::ConfigChange;
@@ -10,9 +9,9 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
 
 use super::{
-    AGENT_BUSY_MSG, App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
-    FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, UNKNOWN_COMMAND_PREFIX, WORKFLOW_OFF_MSG,
-    WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
+    App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
+    FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG,
+    YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::components::command::ParsedCommand;
 use crate::components::permissions_picker::PermissionsPickerAction;
@@ -58,7 +57,7 @@ impl App {
             "/compact" => {
                 let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());
                 if self.status == Status::Streaming {
-                    self.queue_compact(CompactTrigger::Manual(instructions));
+                    self.queue_compact(instructions);
                     return vec![];
                 }
                 self.mark_compacting();
@@ -153,12 +152,7 @@ impl App {
                     }
                 }
             }
-            name if name.starts_with("/project:") || name.starts_with("/user:") => {
-                self.execute_custom_command(name, &cmd.args)
-            }
-            name if self.command_palette.find_mcp_prompt(name).is_some() => {
-                self.execute_mcp_prompt(name, &cmd.args)
-            }
+            name if self.command_palette.is_expanded(name) => self.submit_command(&cmd),
             name if self.command_palette.find_lua_command(name).is_some() => {
                 self.run_lua_command(name, cmd.args, depth);
                 vec![]
@@ -193,45 +187,16 @@ impl App {
         }
     }
 
-    fn execute_mcp_prompt(&mut self, name: &str, args: &str) -> Vec<Action> {
-        let resolved = self
-            .command_palette
-            .find_mcp_prompt(name)
-            .unwrap()
-            .resolve(args);
-        let prompt_ref = match resolved {
-            Ok(prompt_ref) => prompt_ref,
-            Err(usage) => {
-                self.flash(usage);
-                return vec![];
-            }
-        };
-        let display_text = if args.trim().is_empty() {
-            name.to_string()
-        } else {
-            format!("{name} {args}")
-        };
-        let mut input = self.build_agent_input(&QueuedMessage {
-            text: display_text.clone(),
-            images: Vec::new(),
-        });
-        input.prompt = Some(Box::new(prompt_ref));
-
-        if self.in_turn() {
-            self.flash(AGENT_BUSY_MSG.into());
-            vec![]
-        } else {
-            self.start_run(input, display_text)
-        }
-    }
-
-    fn execute_custom_command(&mut self, name: &str, args: &str) -> Vec<Action> {
-        let Some(cmd) = self.command_palette.find_custom_command(name) else {
-            self.flash(format!("{UNKNOWN_COMMAND_PREFIX} {name}"));
+    /// The host expands it, as it does what any other client typed. It would refuse one that
+    /// cannot run as typed, so where the tab knows that already nothing is sent.
+    fn submit_command(&mut self, cmd: &ParsedCommand) -> Vec<Action> {
+        let prompt = self.command_palette.find_mcp_prompt(&cmd.name);
+        if let Some(Err(usage)) = prompt.map(|prompt| prompt.resolve(&cmd.args)) {
+            self.flash(usage);
             return vec![];
-        };
+        }
         self.submit_or_queue(QueuedMessage {
-            text: cmd.render(args),
+            text: cmd.line(),
             images: Vec::new(),
         })
     }

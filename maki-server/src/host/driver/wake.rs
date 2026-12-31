@@ -150,7 +150,6 @@ impl Driver {
             input,
             cause,
             by: None,
-            unshown: 0,
         });
     }
 }

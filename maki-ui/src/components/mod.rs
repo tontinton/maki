@@ -40,7 +40,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_agent::AgentInput;
 use maki_agent::permissions::PermissionAnswer;
 use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
@@ -60,6 +59,7 @@ use strum::{EnumDiscriminants, EnumIter};
 use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::agent::QueuedMessage;
 use crate::{Claimed, OpenSession};
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
@@ -313,7 +313,7 @@ pub type Reply<T> = oneshot::Sender<Result<T, String>>;
 #[cfg_attr(test, derive(EnumDiscriminants))]
 #[cfg_attr(test, strum_discriminants(derive(EnumIter, Hash)))]
 pub enum Action {
-    SendMessage(Box<AgentInput>),
+    SendMessage(QueuedMessage),
     ManualExit,
     /// The user typed `line`.
     ShellCommand {

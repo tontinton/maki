@@ -70,6 +70,7 @@ impl Disk {
             model_policy: Arc::default(),
             defaults: SessionDefaults::default(),
             host_prompt: HostPrompt::default(),
+            commands: Arc::default(),
         };
         let host = AttachingHost::new(feed.params(self.storage.clone()), stack);
         host.save_through(&self.writer);

@@ -989,7 +989,7 @@ impl World {
             command,
             model: model.map(Box::new),
             path,
-            local: None,
+            is_frontends: false,
             reply,
         });
         let ack = sent.await.ok()?.ok();

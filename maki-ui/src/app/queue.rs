@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
+use maki_agent::{ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    CommandKey, Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem,
+    CommandKey, Cursor, DoneReason, PermissionRule, PromptInput, QueueItem as HostItem,
     QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView,
     ShellId, SubscriptionId, ToolCallId, UiInput,
 };
@@ -20,7 +20,7 @@ use tokio::sync::oneshot::{Receiver, channel};
 use super::{Action, App, NOT_HERE_MSG, Status};
 
 use crate::agent::DRAFT_GAP;
-use crate::agent::shared_queue::{Compaction, QueueItem, QueuedInput, TabQueue};
+use crate::agent::shared_queue::{QueuedInput, TabQueue, Work};
 use crate::components::ExitRequest;
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
@@ -29,29 +29,13 @@ pub(crate) use crate::agent::shared_queue::QueuedMessage;
 
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 pub(crate) const NO_QUEUE_ERR: &str = "session cannot queue messages";
-const MCP_PROMPT_KEPT_MSG: &str = "MCP prompt not sent, no server has it now";
+const COMMAND_KEPT_MSG: &str = "command not sent, no server or file has it now";
 pub(crate) const SUBAGENT_REFUSED_PREFIX: &str = "Message not delivered, subagent ";
 
 pub(crate) enum SubmitOutcome {
     Started(Vec<Action>),
     Queued,
     Rejected(&'static str),
-}
-
-/// The user's side of a prompt in the main chat.
-#[derive(Clone)]
-pub(super) struct Bubble {
-    pub(super) text: String,
-    pub(super) images: Vec<ImageSource>,
-}
-
-impl Bubble {
-    fn of(prompt: &QueuedInput) -> Self {
-        Self {
-            text: prompt.text.clone(),
-            images: prompt.input.images.clone(),
-        }
-    }
 }
 
 /// A prompt or compaction from the moment it is sent, or another client's
@@ -62,30 +46,29 @@ struct InFlight {
     /// The run the tab sent it under, `None` for another client's.
     sent_under: Option<u64>,
     /// `None` for a compaction, which has none.
-    bubble: Option<Bubble>,
+    bubble: Option<QueuedMessage>,
     /// Drawn as it was typed, or since a run took it.
     drawn: bool,
     /// What the tab sent, to send it again behind a rewind if it still waits in
     /// the panel by then. The tab's host may know of its run already, and has it no more.
     /// `None` once the user took it back.
-    resend: Option<QueueItem>,
+    resend: Option<QueuedInput>,
     /// Its run has yet to start, and the tab waits for that. The user can take it back while
     /// it is on its way to one, and then it is here and waits no more.
     awaited: bool,
 }
 
 impl InFlight {
-    fn of(item: QueueItemId, queued: &QueueItem) -> Self {
-        let (bubble, drawn) = match queued {
-            QueueItem::Message(prompt) => (Some(Bubble::of(prompt)), prompt.displayed),
-            QueueItem::Compact(_) => (None, false),
-        };
+    fn of(item: QueueItemId, queued: QueuedInput) -> Self {
         Self {
             item,
-            sent_under: Some(queued.run_id()),
-            bubble,
-            drawn,
-            resend: Some(queued.waiting()),
+            sent_under: Some(queued.run_id),
+            bubble: queued.message().cloned(),
+            drawn: queued.displayed,
+            resend: Some(QueuedInput {
+                displayed: false,
+                ..queued
+            }),
             awaited: true,
         }
     }
@@ -111,28 +94,23 @@ impl MessageQueue {
     }
 
     /// `false` when there is no shared queue, so the prompt went nowhere.
-    pub(crate) fn send(&mut self, prompt: QueuedInput) -> bool {
-        self.post(QueueItem::Message(prompt))
-    }
-
-    fn post(&mut self, queued: QueueItem) -> bool {
+    pub(crate) fn send(&mut self, queued: QueuedInput) -> bool {
         let Some(shared) = &self.shared else {
             return false;
         };
-        let sent = queued.clone();
-        if let Some(item) = shared.push(queued) {
-            self.in_flight.push(InFlight::of(item, &sent));
+        if let Some(item) = shared.push(queued.clone()) {
+            self.in_flight.push(InFlight::of(item, queued));
         }
         true
     }
 
     /// See [`TabQueue::push_all`].
-    fn post_all(&mut self, queued: Vec<QueueItem>) {
+    fn send_all(&mut self, queued: Vec<QueuedInput>) {
         let Some(shared) = &self.shared else {
             return;
         };
         let items = shared.push_all(queued.clone());
-        let sent = items.into_iter().zip(&queued);
+        let sent = items.into_iter().zip(queued);
         let sent = sent.filter_map(|(item, queued)| Some(InFlight::of(item?, queued)));
         self.in_flight.extend(sent);
     }
@@ -160,7 +138,7 @@ impl MessageQueue {
         if self.in_flight.iter().any(|known| known.item == *item) {
             return;
         }
-        let bubble = input.map(|input| Bubble {
+        let bubble = input.map(|input| QueuedMessage {
             text: input.text.clone(),
             images: input
                 .images
@@ -180,7 +158,7 @@ impl MessageQueue {
     }
 
     /// The bubble a run brings with `item`, unless it is on screen already.
-    pub(super) fn draw(&mut self, item: &QueueItemId) -> Option<Bubble> {
+    pub(super) fn draw(&mut self, item: &QueueItemId) -> Option<QueuedMessage> {
         let taken = self
             .in_flight
             .iter_mut()
@@ -192,7 +170,7 @@ impl MessageQueue {
     /// A run started without the prompts the tab drew as it sent them, or with
     /// others ahead of them. They wait in the panel until their turn, or their
     /// bubbles would sit above what comes first. Returns those bubbles.
-    pub(super) fn hold_back(&mut self, running: &[QueueItemId]) -> Vec<Bubble> {
+    pub(super) fn hold_back(&mut self, running: &[QueueItemId]) -> Vec<QueuedMessage> {
         let Some(shared) = &self.shared else {
             return Vec::new();
         };
@@ -217,7 +195,7 @@ impl MessageQueue {
     }
 
     /// The prompts on screen that may have no message in the transcript yet.
-    pub(super) fn drawn(&self) -> impl Iterator<Item = (&QueueItemId, &Bubble)> {
+    pub(super) fn drawn(&self) -> impl Iterator<Item = (&QueueItemId, &QueuedMessage)> {
         self.in_flight
             .iter()
             .filter(|sent| sent.drawn)
@@ -286,10 +264,14 @@ impl MessageQueue {
 
     /// The bubble of `item` that its commit finds not drawn yet. `text` is what
     /// the message says.
-    pub(super) fn draw_committed(&mut self, item: &QueueItemId, text: &str) -> Option<Bubble> {
+    pub(super) fn draw_committed(
+        &mut self,
+        item: &QueueItemId,
+        text: &str,
+    ) -> Option<QueuedMessage> {
         if self.is_unheard(item) {
             let mut in_flight = self.in_flight.iter_mut();
-            in_flight.find(|sent| sent.item == *item)?.bubble = Some(Bubble {
+            in_flight.find(|sent| sent.item == *item)?.bubble = Some(QueuedMessage {
                 text: text.to_owned(),
                 // They come with the commit.
                 images: Vec::new(),
@@ -419,7 +401,7 @@ impl MessageQueue {
 
     /// All that waits undrawn runs as `run` from here on, so no cut of an older
     /// run covers it. Returns it as it would go out again.
-    fn renumber_waiting(&mut self, run: u64) -> Vec<(QueueItemId, QueueItem)> {
+    fn renumber_waiting(&mut self, run: u64) -> Vec<(QueueItemId, QueuedInput)> {
         let Some(shared) = &self.shared else {
             return Vec::new();
         };
@@ -429,7 +411,7 @@ impl MessageQueue {
             .filter(waits)
             .filter_map(|sent| {
                 let mut queued = sent.resend.clone()?;
-                queued.set_run_id(run);
+                queued.run_id = run;
                 sent.sent_under = Some(run);
                 shared.renumber(&sent.item, run);
                 Some((sent.item.clone(), queued))
@@ -438,7 +420,7 @@ impl MessageQueue {
     }
 
     /// See [`TabQueue::take_resend`].
-    pub(super) fn take_resend(&self) -> Vec<(QueueItemId, QueueItem)> {
+    pub(super) fn take_resend(&self) -> Vec<(QueueItemId, QueuedInput)> {
         let shared = self.shared.as_ref();
         shared.map(TabQueue::take_resend).unwrap_or_default()
     }
@@ -591,11 +573,12 @@ impl MessageQueue {
     }
 }
 
-/// Whether `name` is one an MCP server gives a prompt, `/server:prompt`. A path is none.
-fn is_mcp_prompt(name: &str) -> bool {
+/// Whether `name` reads like a command the host expands: a prompt of an MCP server,
+/// `/server:prompt`, or one from a file, `/project:name`. A path is none.
+fn is_command(name: &str) -> bool {
     let named = name.strip_prefix('/').and_then(|name| name.split_once(':'));
-    named.is_some_and(|(server, prompt)| {
-        !server.is_empty() && !server.contains('/') && !prompt.is_empty()
+    named.is_some_and(|(scope, command)| {
+        !scope.is_empty() && !scope.contains('/') && !command.is_empty()
     })
 }
 
@@ -614,7 +597,7 @@ impl App {
                 SubmitOutcome::Rejected(NO_QUEUE_ERR)
             }
         } else {
-            SubmitOutcome::Started(self.start_from_queue(&msg))
+            SubmitOutcome::Started(self.start_run(msg))
         }
     }
 
@@ -651,11 +634,7 @@ impl App {
             if self.elsewhere.is_some() {
                 self.chats[self.active_chat].unread.push(msg.text.clone());
             }
-            let input = PromptInput {
-                images: msg.images.iter().map(Image::from).collect(),
-                text: msg.text,
-            };
-            self.queue.send_to_subagent(child, input);
+            self.queue.send_to_subagent(child, (&msg).into());
         }
         vec![]
     }
@@ -738,10 +717,18 @@ impl App {
         is_sent
     }
 
-    fn waiting_prompt(&self, msg: QueuedMessage) -> QueuedInput {
+    /// Sends the run [`Self::start_run`] just drew.
+    pub(crate) fn send_started(&mut self, message: QueuedMessage) {
+        self.send_prompt(QueuedInput {
+            work: Work::Prompt(message),
+            run_id: self.run_id,
+            displayed: true,
+        });
+    }
+
+    fn waiting_prompt(&self, message: QueuedMessage) -> QueuedInput {
         QueuedInput {
-            input: self.build_agent_input(&msg),
-            text: msg.text,
+            work: Work::Prompt(message),
             run_id: self.queue_run(),
             displayed: false,
         }
@@ -789,7 +776,7 @@ impl App {
         let mut waiting = Vec::new();
         for text in &stored {
             match self.restored_prompt(text) {
-                Some(prompt) => waiting.push(QueueItem::Message(prompt)),
+                Some(prompt) => waiting.push(prompt),
                 None => self.give_back(text),
             }
         }
@@ -798,25 +785,25 @@ impl App {
         }
         // The host holds wakes until the next pass, so all of it runs ahead of a result.
         self.sync_host_within(DRAFT_GAP);
-        self.queue.post_all(waiting);
+        self.queue.send_all(waiting);
     }
 
-    /// A stored prompt goes the way a typed one goes, so one of an MCP server is resolved
-    /// again. `None` when its server or the prompt is not there. The file has only the text,
-    /// so what rode along, like the output of a `!cmd`, is gone.
+    /// A stored prompt goes the way a typed one goes, so the host expands a command in it
+    /// again. `None` for a command nobody has any more, or whose server is not up yet: the
+    /// host would send the bare line to the model. The file has only the text, so what rode
+    /// along, like the output of a `!cmd`, is gone.
     pub(super) fn restored_prompt(&self, text: &str) -> Option<QueuedInput> {
         let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        let prompt = match self.command_palette.find_mcp_prompt(name) {
-            Some(prompt) => Some(Box::new(prompt.resolve(args).ok()?)),
-            None if is_mcp_prompt(name) => return None,
-            None => None,
+        let is_there = match self.command_palette.find_mcp_prompt(name) {
+            Some(prompt) => prompt.resolve(args).is_ok(),
+            None => !is_command(name) || self.command_palette.is_expanded(name),
         };
-        let mut queued = self.waiting_prompt(QueuedMessage {
-            text: text.to_owned(),
-            images: Vec::new(),
-        });
-        queued.input.prompt = prompt;
-        Some(queued)
+        is_there.then(|| {
+            self.waiting_prompt(QueuedMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+            })
+        })
     }
 
     /// A restored prompt nobody can run goes to the end of the input, for the user to send.
@@ -827,7 +814,7 @@ impl App {
             buffer.insert_text("\n");
         }
         buffer.insert_text(text);
-        self.flash(MCP_PROMPT_KEPT_MSG.into());
+        self.flash(COMMAND_KEPT_MSG.into());
     }
 
     /// A queued compaction looks like running work to Esc and the status bar.
@@ -835,14 +822,14 @@ impl App {
         self.status = Status::Streaming;
     }
 
-    pub(crate) fn queue_compact(&mut self, trigger: CompactTrigger) {
+    pub(crate) fn queue_compact(&mut self, instructions: Option<String>) {
         self.sync_host();
-        let compaction = Compaction {
-            run_id: self.queue_run(),
-            trigger,
-            workflow: self.state.workflow,
-        };
-        self.queue.post(QueueItem::Compact(compaction));
+        let run_id = self.queue_run();
+        self.queue.send(QueuedInput {
+            work: Work::Compact(instructions),
+            run_id,
+            displayed: false,
+        });
     }
 
     /// The run id of what is queued now.
@@ -872,8 +859,8 @@ impl App {
     pub(super) fn resend_cut(&mut self) {
         for (item, mut queued) in self.queue.take_resend() {
             if self.was_cut(&item) {
-                queued.set_run_id(self.queue_run());
-                self.queue.post(queued);
+                queued.run_id = self.queue_run();
+                self.queue.send(queued);
             }
         }
     }
@@ -902,7 +889,7 @@ impl App {
 
     /// A run of `items` started, so what the tab drew before it runs later.
     pub(super) fn hold_back_prompts(&mut self, items: &[QueueItemId]) {
-        for Bubble { text, .. } in self.queue.hold_back(items) {
+        for QueuedMessage { text, .. } in self.queue.hold_back(items) {
             self.main_chat().take_bubble_back(&text);
         }
     }
@@ -914,7 +901,7 @@ impl App {
                 // Drawn as it commits, and those behind it too.
                 return;
             }
-            if let Some(Bubble { text, images }) = self.queue.draw(item) {
+            if let Some(QueuedMessage { text, images }) = self.queue.draw(item) {
                 self.plan_answers.yield_to_run();
                 self.run_began();
                 self.main_chat().show_user_message(text, images);
@@ -972,15 +959,11 @@ impl App {
 
     /// Immediate path: kick off the agent and draw the bubble in the same
     /// frame, so the user sees their message land where it will stay.
-    pub(super) fn start_from_queue(&mut self, msg: &QueuedMessage) -> Vec<Action> {
-        let input = self.build_agent_input(msg);
-        self.start_run(input, msg.text.clone())
-    }
-
+    ///
     /// The one place a fresh run starts: every path that emits
     /// `Action::SendMessage` must go through here so `run_id` bumps exactly
     /// once per run.
-    pub(super) fn start_run(&mut self, input: AgentInput, display: String) -> Vec<Action> {
+    pub(super) fn start_run(&mut self, message: QueuedMessage) -> Vec<Action> {
         self.plan_answers.yield_to_run();
         self.run_id = self.queue_run() + 1;
         self.clear_exit_request();
@@ -988,10 +971,8 @@ impl App {
         let superseded = mem::take(&mut self.recoverable_queue);
         self.queue.take_back(superseded);
         self.status = Status::Streaming;
-        if !display.is_empty() || !input.images.is_empty() {
-            self.main_chat()
-                .show_user_message(display, input.images.clone());
-        }
-        vec![Action::SendMessage(Box::new(input))]
+        let QueuedMessage { text, images } = message.clone();
+        self.main_chat().show_user_message(text, images);
+        vec![Action::SendMessage(message)]
     }
 }

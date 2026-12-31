@@ -541,6 +541,10 @@ later run, which the agent's input-id watermark does today.
   command it was read as (`QueuedWork::Prompt::command`). If that command stopped being
   offered before its turn, the item drops as failed. Text that was no command when queued
   reaches the model as typed.
+- A frontend in the host's own process has no other way in. It sends the same `PromptInput`, and
+  the host expands it, gives it the mode and workflow of the session, and names its run. A tab
+  still counts what it sent, for itself alone: an Esc or a rewind is meant for the prompts the
+  user saw go out by then, and the host may start their run before or after it hears of that.
 - Plugins read where a prompt came from (`InputSource`) by its sender's
   `ClientInfo::kind`, not the client's own name: an ACP client names itself, not maki's
   frontend. An item whose sender left reads as headless.
@@ -1704,8 +1708,9 @@ a tab.
   not stored. The agent names that one (`AgentEvent::Steered::item`). The host then stores what the
   session still says until it ended, also after `/new`. A quit and a `/reload` wait 3 s for that.
   Then they take each session as it is, and whatever its agent says later goes nowhere.
-- **A restored prompt of an MCP server** is resolved again, since the file has only its text. If the
-  server is not up yet, the text goes into the input box and nothing is sent.
+- **A restored command** is expanded again, since the file has only what was typed. If the server
+  of an MCP prompt is not up yet, or the file of a custom command is gone, the text goes into the
+  input box of the tab and nothing is sent.
 - **A session somebody only looks at** keeps its file byte by byte. What the open changed, like
   a repaired message, a price, or in a tab a model that is gone, stays in memory and goes out
   with the first real change. `maki -c` still goes on with it, since a TUI that opens it moves the

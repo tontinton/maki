@@ -1236,13 +1236,12 @@ mod tests {
     use std::time::Duration;
 
     use futures::stream;
-    use maki_agent::{InputId, SnapshotLine};
+    use maki_agent::SnapshotLine;
     use maki_protocol::{
         Command, CommandAck, CommittedMessage, DoneReason, DropReason, EndReason, MessageId,
         ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId, SessionId, ToolCallId,
     };
     use maki_providers::Message;
-    use maki_server::LocalWork;
     use maki_server::testing::{LiveBody, body_edit, body_runner};
     use proptest::bool::weighted;
     use proptest::collection::vec;
@@ -1253,7 +1252,7 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::agent::shared_queue::{self, QueuedInput, TabQueue};
+    use crate::agent::shared_queue::{self, TabQueue};
     use crate::app::tests::{cancel_app, test_app};
     use crate::app::{App, QueuedMessage, SubmitOutcome};
     use crate::components::{Action, Status};
@@ -1629,13 +1628,8 @@ mod tests {
                     continue;
                 };
                 for action in actions {
-                    if let Action::SendMessage(input) = action {
-                        app.queue.send(QueuedInput {
-                            text: PROMPT.into(),
-                            input: *input,
-                            run_id: app.run_id,
-                            displayed: true,
-                        });
+                    if let Action::SendMessage(message) = action {
+                        app.send_started(message);
                     }
                 }
             }
@@ -1919,18 +1913,11 @@ mod tests {
     }
 
     impl SessionPort for Scripted {
-        fn post(
-            &self,
-            _key: CommandKey,
-            _command: Command,
-            _local: Option<LocalWork>,
-        ) -> BoxFuture<'static, Acked> {
+        fn post(&self, _key: CommandKey, _command: Command) -> BoxFuture<'static, Acked> {
             pending().boxed()
         }
 
-        fn leave(&self) -> Option<InputId> {
-            None
-        }
+        fn leave(&self) {}
 
         fn resubscribe(
             &self,

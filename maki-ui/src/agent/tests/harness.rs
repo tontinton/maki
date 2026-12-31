@@ -14,8 +14,7 @@ use crossterm::event::KeyCode;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, InputSource, ModelSlot, RunOrigin,
-    ToolOutputLines,
+    AgentConfig, AgentEvent, DoneReason, Envelope, ModelSlot, RunOrigin, ToolOutputLines,
 };
 use maki_config::project::{self, TrustMode};
 use maki_config::{PermissionsConfig, PluginsConfig, UiConfig};
@@ -26,7 +25,7 @@ use maki_lua::{
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
-    StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    StopReason, StreamResponse, TokenUsage,
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
@@ -36,8 +35,8 @@ use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 
-use crate::agent::shared_queue::{QueueItem, QueuedInput};
-use crate::agent::{AgentHandles, Respawn};
+use crate::agent::shared_queue::{QueuedInput, Work};
+use crate::agent::{AgentHandles, QueuedMessage, Respawn};
 use crate::app::tests::enter_runtime;
 use crate::app::{App, Msg};
 use crate::components::{key, test_model};
@@ -210,22 +209,6 @@ pub(super) fn call(id: &str, tool: &str, input: Value) -> StreamResponse {
     )
 }
 
-/// What the TUI sends for {text}, typed into the main chat.
-fn tui_input(text: &str) -> AgentInput {
-    AgentInput {
-        message: text.into(),
-        mode: AgentMode::default(),
-        images: Vec::new(),
-        preamble: Vec::new(),
-        earlier: Vec::new(),
-        thinking: ThinkingConfig::default(),
-        fast: false,
-        workflow: false,
-        prompt: None,
-        source: InputSource::Tui,
-    }
-}
-
 struct ScriptedProvider {
     steps: Mutex<VecDeque<Step>>,
     requests: Sender<SeenRequest>,
@@ -355,6 +338,10 @@ pub(super) struct World {
     storage: StateDir,
     requests: Receiver<SeenRequest>,
     heard: Vec<Heard>,
+    /// The tab's number of the run each prompt was for, by its text.
+    typed: HashMap<String, u64>,
+    /// The tab's number of each run that started, by its session and the number it has there.
+    runs: HashMap<(usize, u64), u64>,
     /// Where in `heard` the tab stopped following a run: an Esc on it, or a
     /// fresh loop under the tab.
     handovers: Vec<usize>,
@@ -438,6 +425,8 @@ impl World {
             storage,
             requests,
             heard: Vec::new(),
+            typed: HashMap::new(),
+            runs: HashMap::new(),
             handovers: Vec::new(),
             _state_dir: state_dir,
             _serial: serial,
@@ -449,26 +438,58 @@ impl World {
         self.tab.state.session.id
     }
 
-    fn push(&self, run_id: u64, input: AgentInput, displayed: bool) {
-        self.handles.queue.push(QueueItem::Message(QueuedInput {
-            text: input.message.clone(),
-            input,
+    fn push(&mut self, run_id: u64, text: &str, displayed: bool) {
+        self.typed.insert(text.to_owned(), run_id);
+        self.handles.queue.push(QueuedInput {
+            work: Work::Prompt(QueuedMessage {
+                text: text.to_owned(),
+                images: Vec::new(),
+            }),
             run_id,
             displayed,
-        }));
+        });
+    }
+
+    /// An agent numbers its runs as its host does, and the scenarios go by the tab's own
+    /// numbers. A run of no prompt comes behind all the tab knows.
+    fn renumber(&mut self, session: usize, envelope: &mut Envelope) {
+        // The tab's own host says this one, under the tab's number.
+        if matches!(envelope.event, AgentEvent::QueueDrained) {
+            return;
+        }
+        let said = (session, envelope.run_id);
+        if envelope.subagent.is_none()
+            && let AgentEvent::RunStarted { origin } = &mut envelope.event
+        {
+            let here = self.runs.iter().filter(|((of, _), _)| *of == session);
+            let last = here.map(|(_, run)| *run).max().unwrap_or_default();
+            let next = self.typed.values().fold(last, |last, run| last.max(*run)) + 1;
+            let run = match origin {
+                RunOrigin::Prompt { input, text } => {
+                    let typed = self.typed.get(text.as_str()).map(|run| last.max(*run));
+                    *input = typed.unwrap_or(next);
+                    *input
+                }
+                _ => next,
+            };
+            self.runs.insert(said, run);
+        }
+        if let Some(run) = self.runs.get(&said) {
+            envelope.run_id = *run;
+        }
     }
 
     /// A prompt the tab sent as run {run_id} and drew right away. Like
     /// `App::start_run`, it moves the tab on to that run, never back.
     pub(super) fn prompt(&mut self, run_id: u64, text: &str) {
         self.tab.run_id = self.tab.run_id.max(run_id);
-        self.push(run_id, tui_input(text), true);
+        self.push(run_id, text, true);
     }
 
     /// A message typed while the agent was busy, which the host has by the
     /// time this returns. The tab draws it only once the agent takes it.
-    pub(super) fn queue_typed(&self, run_id: u64, text: &str) {
-        self.push(run_id, tui_input(text), false);
+    pub(super) fn queue_typed(&mut self, run_id: u64, text: &str) {
+        self.push(run_id, text, false);
         until_host_read(&self.handles);
     }
 
@@ -523,12 +544,13 @@ impl World {
         let deadline = Instant::now() + WAIT;
         loop {
             let spoken = &mut self.handles.spoken;
-            let (session, envelope) = wait_next(
+            let (session, mut envelope) = wait_next(
                 &mut spoken.rx,
                 deadline.saturating_duration_since(Instant::now()),
             )
             .expect(NO_EVENT);
             let is_here = session == spoken.session;
+            self.renumber(session, &mut envelope);
             let wanted = is_wanted(&envelope.event);
             self.heard.push(Heard {
                 shown: is_here && envelope.subagent.is_none() && envelope.run_id == self.tab.run_id,

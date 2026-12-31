@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use arc_swap::ArcSwap;
 #[cfg(any(test, feature = "testing"))]
 use maki_agent::Envelope;
+use maki_agent::command::CustomCommand;
 use maki_agent::headless::{AttachedParams, Connector};
 use maki_agent::mcp;
 use maki_agent::mcp::oauth::{self, Interaction};
@@ -73,6 +74,8 @@ pub struct AttachedStack {
     pub defaults: SessionDefaults,
     /// Main agent only, so it stays off the seed, which subagents see.
     pub host_prompt: HostPrompt,
+    /// The custom commands of the folder the process runs in, which each session expands.
+    pub commands: Arc<[CustomCommand]>,
 }
 
 /// The frontend's ends of a session it attaches, and the session.
@@ -294,7 +297,7 @@ impl AttachingHost {
             configured: stack.defaults,
             notices: Vec::new(),
             is_thinking_picked,
-            commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
+            commands: SessionCommands::new(Arc::clone(&stack.commands), self.mcp_reader()),
             mcp: stack.mcp.clone(),
             // The frontend read the config files, and shows what is wrong there.
             lists: Lists::new(host.params.models.clone(), stack.mcp.clone(), None),
@@ -425,6 +428,11 @@ impl AttachingHost {
         fetch_all_models_cached(&self.stack.model_policy, on_update).await;
     }
 
+    /// See [`AttachedStack::commands`].
+    pub fn commands(&self) -> &Arc<[CustomCommand]> {
+        &self.stack.commands
+    }
+
     pub fn mcp_reader(&self) -> McpSnapshotReader {
         self.stack
             .mcp
@@ -516,24 +524,22 @@ mod tests {
     use std::{fs, iter, mem, slice};
 
     use futures::{FutureExt, StreamExt};
+    use maki_agent::command::CommandScope;
     use maki_agent::permissions::PermissionCheck;
     use maki_agent::tools::test_support::mock_tool;
     use maki_agent::tools::{ToolAudience, ToolSource};
-    use maki_agent::{
-        AgentInput, AgentSeed, CancelTrigger, HistorySnapshot, InputId, InputSource,
-        PermissionsConfig,
-    };
+    use maki_agent::{AgentSeed, CancelTrigger, HistorySnapshot, PermissionsConfig};
     use maki_config::project::{self, TrustMode};
     use maki_config::{ModelDefaults, ToolKey, install_model_settings};
     use maki_lua::test_support::{RequestProbe, probed_event_handle};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         ApiError, AskAnswer, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, RunCause, SessionApi,
-        SessionEvent, SessionView, SubscribeRequest, ToolCallId,
+        ConfigChange, PlanFile, PromptInput, QueueItemId, QueuedWork, RejectCode, RunCause,
+        SessionApi, SessionEvent, SessionView, SubscribeRequest,
     };
     use maki_providers::provider::BoxFuture;
-    use maki_providers::{AgentError, ContentBlock, Message, Role, ThinkingConfig};
+    use maki_providers::{AgentError, ContentBlock, Message, Role};
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
     use maki_storage::usage::{flush, usage_scan};
     use serde_json::json;
@@ -542,14 +548,16 @@ mod tests {
     use tokio::sync::Notify;
     use tokio::time::sleep;
 
-    use super::super::{LocalInput, LocalPost, LocalWork};
     use super::*;
     use crate::persist::{Draft, Leaving, Taken};
     use crate::testing::{ScriptedProvider, Turn};
 
     const FIRST: &str = "k-1";
     const SECOND: &str = "k-2";
+    const THIRD: &str = "k-3";
     const REPLY: &str = "done";
+    const GREET: &str = "greet";
+    const GREETING: &str = "Greet $ARGUMENTS";
     const CLIENT: &str = "attached-tests";
     const PLAN: &str = "plan.md";
     const WRITE: &str = "write";
@@ -681,6 +689,7 @@ maki.api.register_tool({
             model_policy: Arc::default(),
             defaults: SessionDefaults::default(),
             host_prompt: HostPrompt::default(),
+            commands: Arc::from([greet()]),
         };
         let storage = StateDir::from_path(cwd.clone());
         let host = AttachingHost::new(HostParams::attached(storage.clone()), stack);
@@ -724,7 +733,7 @@ maki.api.register_tool({
     /// What a tab says once its restored queue is in.
     async fn let_wake(session: &LocalSession) {
         let command = Command::HoldWakes { on: false };
-        let sent = session.post(CommandKey(SECOND.into()), command, None);
+        let sent = session.post(CommandKey(SECOND.into()), command);
         sent.await.unwrap();
     }
 
@@ -748,7 +757,7 @@ maki.api.register_tool({
             images: Vec::new(),
         };
         let command = Command::Prompt { input };
-        let sent = session.post(CommandKey(FIRST.into()), command, None);
+        let sent = session.post(CommandKey(FIRST.into()), command);
         sent.await.unwrap();
         run_ended(&mut events, &mut view).await;
 
@@ -867,7 +876,7 @@ maki.api.register_tool({
         let rig = rig(vec![Turn::Text(REPLY)]);
         notify(rig.id);
         sleep(A_WHILE).await;
-        drop(rig.attached.session.post_all(vec![prompt(FIRST, 1)]));
+        drop(rig.attached.session.post_all(vec![prompt(FIRST)]));
         let_wake(&rig.attached.session).await;
 
         let mut events = rig.attached.events;
@@ -961,7 +970,7 @@ maki.api.register_tool({
     impl Rig {
         async fn send(&self, key: &str, command: Command) -> Result<CommandAck, ApiError> {
             let key = CommandKey(key.into());
-            self.attached.session.post(key, command, None).await
+            self.attached.session.post(key, command).await
         }
     }
 
@@ -1056,34 +1065,100 @@ maki.api.register_tool({
         drop(rig.teardown);
     }
 
-    fn prompt(key: &str, run: InputId) -> LocalPost {
+    fn prompt(key: &str) -> (CommandKey, Command) {
         let input = PromptInput {
             text: key.into(),
             images: Vec::new(),
         };
-        let built = AgentInput {
-            message: key.into(),
-            mode: AgentMode::Build,
-            images: Vec::new(),
-            preamble: Vec::new(),
-            earlier: Vec::new(),
-            thinking: ThinkingConfig::default(),
-            fast: false,
-            workflow: false,
-            prompt: None,
-            source: InputSource::Tui,
-        };
-        LocalPost {
-            key: CommandKey(key.into()),
-            command: Command::Prompt { input },
-            local: Some(LocalWork {
-                run,
-                input: LocalInput::Prompt {
-                    input: built,
-                    shown: false,
-                },
-            }),
+        (CommandKey(key.into()), Command::Prompt { input })
+    }
+
+    fn greet() -> CustomCommand {
+        CustomCommand {
+            name: GREET.into(),
+            description: String::new(),
+            content: GREETING.into(),
+            scope: CommandScope::User,
+            accepts_args: true,
+            argument_hint: None,
         }
+    }
+
+    /// The queue has what the user typed and the model reads what that stands for, as in a
+    /// session of any other client.
+    #[tokio::test]
+    async fn a_session_of_a_frontend_expands_its_commands() {
+        let mut rig = rig(vec![Turn::Text(REPLY)]);
+        let line = format!("/user:{GREET} {CLIENT}");
+        let input = PromptInput {
+            text: line.clone(),
+            images: Vec::new(),
+        };
+        rig.send(FIRST, Command::Prompt { input }).await.unwrap();
+
+        let mut view = SessionView::default();
+        let mut queued = Vec::new();
+        while view.root.runs.last().is_none_or(|run| run.ended.is_none()) {
+            let told = rig.attached.events.events.next().await.unwrap();
+            view.apply(&told);
+            if let SessionEvent::Queue { items } = told.event {
+                queued.extend(items.into_iter().map(|item| item.work));
+            }
+        }
+
+        let [QueuedWork::Prompt { input, command, .. }] = &queued[..] else {
+            panic!("{queued:?}");
+        };
+        assert_eq!(input.text, line);
+        assert!(command.is_some());
+        let asked = view.root.transcript[0].message.user_text();
+        assert_eq!(asked, Some(format!("Greet {CLIENT}").as_str()));
+        drop(rig.teardown);
+    }
+
+    /// A tab says each change ahead of the prompt it is for. The last two wait behind the
+    /// first, and neither may join a run of the other workflow.
+    #[tokio::test]
+    async fn a_prompt_runs_in_the_workflow_it_was_sent_under() {
+        let mut rig = rig(vec![
+            Turn::Text(REPLY),
+            Turn::Text(REPLY),
+            Turn::Text(REPLY),
+        ]);
+        let workflow = |key: &str, on| {
+            let change = ConfigChange::Workflow { on };
+            (CommandKey(key.into()), Command::Config { change })
+        };
+        let posts = vec![
+            prompt(FIRST),
+            workflow(GREET, true),
+            prompt(SECOND),
+            workflow(REPLY, false),
+            prompt(THIRD),
+        ];
+        drop(rig.attached.session.post_all(posts));
+
+        let mut view = SessionView::default();
+        let mut sent = Vec::new();
+        let ended = |view: &SessionView| {
+            let runs = view.root.runs.iter();
+            runs.filter(|run| run.ended.is_some()).count()
+        };
+        while ended(&view) < 3 {
+            let told = rig.attached.events.events.next().await.unwrap();
+            view.apply(&told);
+            if let SessionEvent::Queue { items } = &told.event
+                && let Some(item) = items.last()
+                && let QueuedWork::Prompt { workflow, .. } = &item.work
+            {
+                sent.push(*workflow);
+            }
+        }
+
+        assert_eq!(sent, [false, true, false]);
+        let shared = view.root.runs.iter().map(|run| run.cause.items().len());
+        assert_eq!(shared.collect::<Vec<_>>(), [1, 1, 1]);
+        drop(rig.teardown);
     }
 
     /// The host takes them in one step, so no save has only some of them. None is
@@ -1094,7 +1169,7 @@ maki.api.register_tool({
         let session = &mut rig.attached.session;
         let (requests, mut posted) = unbounded_channel();
         let host = mem::replace(&mut session.requests, requests);
-        let acks = session.post_all(vec![prompt(FIRST, 1), prompt(SECOND, 1)]);
+        let acks = session.post_all(vec![prompt(FIRST), prompt(SECOND)]);
         assert!(host.send(posted.try_recv().expect(ONE_STEP)).is_ok());
         assert!(posted.try_recv().is_err(), "{ONE_STEP}");
         session.requests = host;
@@ -1129,12 +1204,8 @@ maki.api.register_tool({
             text: SECOND.into(),
             images: Vec::new(),
         };
-        let steer = LocalPost {
-            key: CommandKey(SECOND.into()),
-            command: Command::Steer { input },
-            local: None,
-        };
-        drop(rig.attached.session.post_all(vec![prompt(FIRST, 1), steer]));
+        let steer = (CommandKey(SECOND.into()), Command::Steer { input });
+        drop(rig.attached.session.post_all(vec![prompt(FIRST), steer]));
 
         let mut events = rig.attached.events.events;
         let queue = loop {
@@ -1152,7 +1223,7 @@ maki.api.register_tool({
     #[tokio::test]
     async fn a_run_is_not_offered_the_prompt_it_has() {
         let mut rig = rig(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
-        let prompts = vec![prompt(FIRST, 1), prompt(SECOND, 1)];
+        let prompts = vec![prompt(FIRST), prompt(SECOND)];
         drop(rig.attached.session.post_all(prompts));
         let mut view = SessionView::default();
         run_ended(&mut rig.attached.events, &mut view).await;
@@ -1210,9 +1281,9 @@ maki.api.register_tool({
         let change = ConfigChange::Model {
             model: OTHER_MODEL.into(),
         };
-        let switched = session.post(CommandKey(SECOND.into()), Command::Config { change }, None);
+        let switched = session.post(CommandKey(SECOND.into()), Command::Config { change });
         switched.await.unwrap();
-        drop(session.post_all(vec![prompt(FIRST, 1)]));
+        drop(session.post_all(vec![prompt(FIRST)]));
 
         let mut started = 0;
         while let Some(told) = events.events.next().await {
@@ -1326,12 +1397,12 @@ maki.api.register_tool({
         let (plugins, probe) = probed_event_handle();
         let script = vec![Turn::Text(REPLY), Turn::Text(REPLY)];
         let mut rig = rig_heard_by(plugins, script);
-        drop(rig.attached.session.post_all(vec![prompt(FIRST, 1)]));
+        drop(rig.attached.session.post_all(vec![prompt(FIRST)]));
         sleep(A_WHILE).await;
 
         let (requests, mut unheard) = unbounded_channel();
         let host = mem::replace(&mut rig.attached.session.requests, requests);
-        drop(rig.attached.session.post_all(vec![prompt(SECOND, 2)]));
+        drop(rig.attached.session.post_all(vec![prompt(SECOND)]));
         let mut view = SessionView::default();
         rig.run_heard(&probe, &mut view).await;
         let ran = |view: &SessionView| -> Vec<RunCause> {
@@ -1383,12 +1454,8 @@ maki.api.register_tool({
             mut events,
             ..
         } = rig.attached;
-        let LocalPost {
-            key,
-            command,
-            local,
-        } = prompt(SECOND, 2);
-        let refused = session.post(key, command, local);
+        let (key, command) = prompt(SECOND);
+        let refused = session.post(key, command);
         saved.leave(Leaving {
             sent: vec![(QueueItemId(SECOND.into()), SECOND.into())],
             ..Leaving::default()
@@ -1398,6 +1465,33 @@ maki.api.register_tool({
         while events.events.next().await.is_some() {}
         let queued = saved.take().unwrap().session.meta.queued_messages.clone();
         assert_eq!(queued, [SECOND]);
+    }
+
+    /// Its own client hears that and still has it, so the tab must not run it as its own.
+    #[tokio::test]
+    async fn a_refused_prompt_of_another_client_is_not_the_tabs_to_keep() {
+        let mut rig = rig(vec![Turn::Stall(REPLY)]);
+        rig.work(false).await;
+        let other = SubscribeRequest {
+            session: rig.attached.session.info.id.clone(),
+            subscriber: subscriber(),
+            resume: None,
+            rebind: None,
+        };
+        let api = rig.host.api();
+        let other = api.subscribe(other).await.unwrap();
+        rig.send(REPLY, Command::EndInput).await.unwrap();
+        let (key, command) = prompt(SECOND);
+        let refused = api.send(&other.id, key, command).await;
+        assert!(matches!(refused, Err(ApiError::Ended { .. })));
+
+        let Attached {
+            saved, mut events, ..
+        } = rig.attached;
+        drop(rig.teardown);
+        while events.events.next().await.is_some() {}
+        let queued = saved.take().unwrap().session.meta.queued_messages.clone();
+        assert!(queued.is_empty(), "{queued:?}");
     }
 
     /// Once nobody holds it any more it can open again, with all it ended with. One its
@@ -1523,8 +1617,8 @@ maki.api.register_tool({
             model: OTHER_MODEL.into(),
         };
         let switch = Command::Config { change };
-        let sent = new.session.post(CommandKey(FIRST.into()), switch, None);
-        drop(new.session.post_all(vec![prompt(SECOND, 1)]));
+        let sent = new.session.post(CommandKey(FIRST.into()), switch);
+        drop(new.session.post_all(vec![prompt(SECOND)]));
         sent.await.unwrap();
         let mut view = SessionView::default();
         run_ended(&mut new.events, &mut view).await;

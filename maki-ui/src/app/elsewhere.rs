@@ -45,8 +45,7 @@ use super::host_lists::{HostLists, provider_names};
 use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::session_events::{counters, subsidised};
 use super::{
-    AUTH_EXPIRED_MSG, App, Msg, PlanState, QueuedMessage, Status, THINKING_UNSUPPORTED_MSG,
-    session_has_content,
+    AUTH_EXPIRED_MSG, App, Msg, PlanState, Status, THINKING_UNSUPPORTED_MSG, session_has_content,
 };
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
@@ -837,7 +836,6 @@ impl App {
             }
             return Some(vec![]);
         }
-        // The host expands it, as it does what any other client typed.
         let is_offered = self.command_palette.is_offered(&cmd.name);
         if is_offered && self.is_over() {
             self.flash(self.why_over().into());
@@ -847,10 +845,7 @@ impl App {
             return Some(self.run_on_host(cmd.line()));
         }
         if is_offered {
-            return Some(self.submit_or_queue(QueuedMessage {
-                text: cmd.line(),
-                images: Vec::new(),
-            }));
+            return None;
         }
         let mut builtins = BUILTIN_COMMANDS.iter();
         let builtin = builtins.find(|builtin| builtin.name == cmd.name);

@@ -526,6 +526,13 @@ impl CommandPalette {
             .any(|command| slash_name(command) == name)
     }
 
+    /// Whether the host of the session expands `name` in the prompt that leads with it.
+    pub fn is_expanded(&self, name: &str) -> bool {
+        self.is_offered(name)
+            || self.find_custom_command(name).is_some()
+            || self.find_mcp_prompt(name).is_some()
+    }
+
     fn rebuild(&mut self, input: &TextBuffer) -> Dirty {
         self.nucleo = Self::build_nucleo(
             &self.custom,

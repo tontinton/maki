@@ -1,7 +1,6 @@
 //! What waits behind a run, of the tab and of the other clients on its session.
 
 use crossterm::event::KeyCode;
-use maki_agent::CompactTrigger;
 use maki_protocol::{
     AttachedClient, Command, Mode, PromptInput, QueueItem, QueueItemId, QueuedWork, RunCause,
     RunId, SessionEvent, SubscriptionId,
@@ -87,7 +86,7 @@ impl There {
 fn the_panel_has_what_waits_of_every_client_in_the_order_it_runs() {
     let mut there = There::beside_a_phone();
     for extra in [None, Some(LINE.to_owned())] {
-        there.app.queue_compact(CompactTrigger::Manual(extra));
+        there.app.queue_compact(extra);
     }
     let own = QueueItem {
         id: there.queue.items()[0].clone(),

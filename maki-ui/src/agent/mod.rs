@@ -190,9 +190,11 @@ impl TabSession {
     /// and the one it had ends. A rewind never comes here: the host cuts
     /// the session it serves.
     pub(crate) fn attach(&mut self, claimed: Claimed, app: &mut App) {
-        // Above every run of the session before, so an Esc meant for that one
-        // covers nothing here. It lives here so no caller can swap without it.
-        app.run_id = app.queue_run().max(self.queue.close()) + 1;
+        // The session before takes nothing more. Its runs stay below those of the next, so an
+        // Esc meant for that one covers nothing here. Both live here so no caller can swap
+        // without them.
+        self.queue.close();
+        app.run_id = app.queue_run() + 1;
         let new = attach_session(
             TabStart::of(app, claimed),
             app.lua_event_handle.clone(),
@@ -423,9 +425,8 @@ pub(crate) mod tests {
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
     use maki_agent::permissions::{LOGIN_RETRY, PermissionAnswer, PermissionCheck, TaggedAnswer};
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, BufferSnapshot, CompactTrigger,
-        Envelope, EventSender, HostPrompt, InputSource, ModelSlot, SessionControl, SubagentInfo,
-        ToolOutputLines, TurnCompleteEvent,
+        AgentConfig, AgentEvent, AgentSeed, BufferSnapshot, Envelope, EventSender, HostPrompt,
+        ModelSlot, SessionControl, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
     };
     use maki_config::project::{self, TrustMode};
     use maki_config::{
@@ -468,7 +469,7 @@ pub(crate) mod tests {
     use tokio::time::timeout;
 
     use self::harness::{Step, World, answer, call};
-    use super::shared_queue::{QueueItem, QueuedInput, mint_key};
+    use super::shared_queue::{QueuedInput, Work, mint_key};
     use super::*;
     use crate::OpenSession;
     use crate::app::mode::PlanState;
@@ -870,6 +871,7 @@ maki.api.register_tool({
             model_policy: Arc::default(),
             defaults: SessionDefaults::default(),
             host_prompt: HostPrompt::default(),
+            commands: Arc::default(),
         };
         AgentDeps {
             mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
@@ -976,23 +978,14 @@ maki.api.register_tool({
     }
 
     fn push_prompt(handles: &TabSession, run_id: u64, text: &str) {
-        handles.queue.push(QueueItem::Message(QueuedInput {
-            text: text.into(),
-            input: AgentInput {
-                message: text.into(),
-                mode: AgentMode::default(),
+        handles.queue.push(QueuedInput {
+            work: Work::Prompt(QueuedMessage {
+                text: text.into(),
                 images: Vec::new(),
-                preamble: Vec::new(),
-                earlier: Vec::new(),
-                thinking: ThinkingConfig::default(),
-                fast: false,
-                workflow: false,
-                prompt: None,
-                source: InputSource::Tui,
-            },
+            }),
             run_id,
             displayed: true,
-        }));
+        });
     }
 
     /// The host read all that was sent to it so far. Only then can the run in flight take
@@ -1154,21 +1147,26 @@ maki.api.register_tool({
         attach_own(&mut handles, &mut app);
         assert_eq!(app.run_id, run_id_before + 2, "{RUN_ID_NOT_BUMPED_ONCE}");
 
-        let mut drained = false;
-        let mut consumed = 0;
-        while !drained {
-            let envelope = next_said(&mut handles);
-            match envelope.event {
-                AgentEvent::QueueItemConsumed { ref text, .. } => {
-                    assert_eq!(text, RESTORED_TEXT);
-                    assert_eq!(envelope.run_id, app.run_id);
-                    consumed += 1;
-                }
-                AgentEvent::QueueDrained => drained |= envelope.run_id == app.run_id,
-                _ => {}
-            }
-        }
-        assert_eq!(consumed, 1, "{RESTORED_NOT_ONCE}");
+        let said = told_until(&mut handles, is_drained(app.run_id));
+        let ran: Vec<_> = said
+            .iter()
+            .filter_map(|update| match update {
+                HostUpdate::Session(told) => match &told.event.event {
+                    SessionEvent::RunStarted { cause, .. } => Some(cause.items().to_vec()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let restored = app.queue.in_flight();
+        let restored: Vec<_> = restored
+            .map(|(item, text, _)| (item.clone(), text))
+            .collect();
+        let [(item, text)] = &restored[..] else {
+            panic!("{RESTORED_NOT_ONCE}: {restored:?}");
+        };
+        assert_eq!(*text, Some(RESTORED_TEXT));
+        assert_eq!(ran, [vec![item.clone()]], "{RESTORED_NOT_ONCE}");
     }
 
     /// If the seeded empty snapshot ever outlived `spawn`, the next checkpoint
@@ -1450,13 +1448,8 @@ maki.api.register_tool({
     }
 
     fn send_out(app: &mut App, action: Action) {
-        if let Action::SendMessage(input) = action {
-            app.queue.send(QueuedInput {
-                text: input.message.clone(),
-                input: *input,
-                run_id: app.run_id,
-                displayed: true,
-            });
+        if let Action::SendMessage(message) = action {
+            app.send_started(message);
         }
     }
 
@@ -1892,7 +1885,7 @@ maki.api.register_tool({
         app.state.session_mut().id = world.handles.mailbox().session_id();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let _ = world.next_request();
-        app.queue_compact(CompactTrigger::Manual(None));
+        app.queue_compact(None);
         release.send(()).expect(GATE_CLOSED);
         stay_busy_until(&mut app, &mut world.handles, |update| {
             is_told(update, |event| {
@@ -2865,7 +2858,7 @@ maki.api.register_tool({
         let spec = test_model().spec();
         assert!(rows.iter().all(|row| row.model == spec));
 
-        app.queue_compact(CompactTrigger::Manual(None));
+        app.queue_compact(None);
         let said = told_until(&mut world.handles, is_drained(app.run_id));
         take(&mut app, &world.handles, said);
         assert_eq!(ledger().len(), DELEGATE_ROUNDS + 1, "{NOT_ONCE}");
