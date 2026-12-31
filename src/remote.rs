@@ -5,12 +5,16 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use maki_storage::paths::expand_tilde;
 use shell_words::quote;
 use thiserror::Error;
 
 /// An ssh host of this name is still reached as `me@local`.
 const LOCAL: &str = "local";
 const FOLDER_SEPARATOR: char = ':';
+/// The home there. The quotes around a folder keep the shell there from reading it.
+const HOME_MARK: &str = "~";
+const SAME_FOLDER: &str = ".";
 const SCRIPT: &str = "maki -p";
 
 /// A machine that keeps sessions running, and a folder of it.
@@ -18,34 +22,31 @@ const SCRIPT: &str = "maki -p";
 pub enum Target {
     /// `host[:folder]`. `host` is anything `ssh` takes as a destination, like
     /// `me@box` or a `Host` alias of `~/.ssh/config`. `folder` is where the
-    /// session works on the host, else the folder it runs in here.
+    /// session works on the host, from the home there unless it is absolute.
     Ssh {
         host: String,
         folder: Option<PathBuf>,
     },
-    /// `local[:folder]`: this machine.
+    /// `local[:folder]`: this machine, from the folder maki runs in.
     Local { folder: Option<PathBuf> },
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TargetError {
-    #[error("name a host, like `box` or `box:/home/me/app`")]
+    #[error("name a host, like `box` or `box:src/app`")]
     NoHost,
-    #[error(
-        "the folder after `{0}:` must be an absolute path on the host, like `{0}:/home/me/app`"
-    )]
-    RelativeFolder(String),
 }
 
 impl Target {
-    /// The folder the session works in on the host: the one named, else
-    /// `here`, which a host of this machine shares.
+    /// The folder the session works in: the one named, else `here`. ssh starts in the home
+    /// there, so what is under `home` here is the same folder under that one.
     #[cfg(any(unix, test))]
-    pub fn folder(&self, here: &Path) -> PathBuf {
-        match self {
-            Self::Ssh { folder, .. } | Self::Local { folder } => {
-                folder.clone().unwrap_or_else(|| here.to_path_buf())
-            }
+    pub fn folder(&self, here: &Path, home: Option<&Path>) -> PathBuf {
+        let (Self::Ssh { folder, .. } | Self::Local { folder }) = self;
+        match (folder, self, home) {
+            (Some(folder), _, _) => folder.clone(),
+            (None, Self::Ssh { .. }, Some(home)) => relative_to(home, here),
+            _ => here.to_path_buf(),
         }
     }
 
@@ -89,24 +90,29 @@ impl FromStr for Target {
     type Err = TargetError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let (host, folder) = match raw.split_once(FOLDER_SEPARATOR) {
-            Some((host, folder)) => (host, Some(folder).filter(|folder| !folder.is_empty())),
-            None => (raw, None),
-        };
+        let (host, folder) = raw.split_once(FOLDER_SEPARATOR).unwrap_or((raw, ""));
         if host.is_empty() {
             return Err(TargetError::NoHost);
         }
-        let folder = folder.map(PathBuf::from);
-        if folder.as_ref().is_some_and(|folder| !folder.is_absolute()) {
-            return Err(TargetError::RelativeFolder(host.to_owned()));
-        }
+        let folder = (!folder.is_empty()).then(|| Path::new(folder));
         Ok(match host {
-            LOCAL => Self::Local { folder },
+            LOCAL => Self::Local {
+                folder: folder.map(expand_tilde),
+            },
             host => Self::Ssh {
                 host: host.to_owned(),
-                folder,
+                folder: folder.map(|folder| relative_to(Path::new(HOME_MARK), folder)),
             },
         })
+    }
+}
+
+/// `path` as it is outside of `home`.
+fn relative_to(home: &Path, path: &Path) -> PathBuf {
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => SAME_FOLDER.into(),
+        Ok(rest) => rest.into(),
+        Err(_) => path.into(),
     }
 }
 
@@ -131,6 +137,7 @@ mod tests {
     use super::*;
 
     const HERE: &str = "/home/me/here";
+    const HOME: &str = "/home/me";
     const SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
 
     fn local(folder: Option<&str>) -> Target {
@@ -150,6 +157,11 @@ mod tests {
     #[test_case("me@box", ssh("me@box", None) ; "a_user_at_a_host")]
     #[test_case("box:", ssh("box", None) ; "an_empty_folder")]
     #[test_case("box:/srv/app", ssh("box", Some("/srv/app")) ; "a_host_and_folder")]
+    #[test_case("box:src/app", ssh("box", Some("src/app")) ; "a_folder_in_the_home_there")]
+    #[test_case("box:~/src/app", ssh("box", Some("src/app")) ; "a_tilde_no_shell_reads")]
+    #[test_case("box:~", ssh("box", Some(".")) ; "the_home_there")]
+    #[test_case("box:~other/app", ssh("box", Some("~other/app")) ; "a_name_with_a_tilde")]
+    #[test_case("local:../lib", local(Some("../lib")) ; "a_folder_from_here")]
     #[test_case("local", local(None) ; "this_machine")]
     #[test_case("local:/srv/app", local(Some("/srv/app")) ; "a_folder_of_this_machine")]
     #[test_case("me@local", ssh("me@local", None) ; "a_host_named_local")]
@@ -161,18 +173,29 @@ mod tests {
 
     #[test_case("", TargetError::NoHost ; "nothing")]
     #[test_case(":/srv/app", TargetError::NoHost ; "no_host")]
-    #[test_case("box:app", TargetError::RelativeFolder("box".into()) ; "a_relative_folder")]
-    #[test_case("local:app", TargetError::RelativeFolder("local".into()) ; "a_relative_folder_of_this_machine")]
     fn a_bad_target_says_what_to_write(raw: &str, expected: TargetError) {
         assert_eq!(raw.parse::<Target>(), Err(expected));
     }
 
-    #[test_case(ssh("box", Some("/srv/app")), "/srv/app" ; "the_named_folder")]
-    #[test_case(ssh("box", None), HERE ; "this_folder_without_one")]
-    #[test_case(local(None), HERE ; "this_folder_on_this_machine")]
-    #[test_case(local(Some("/srv/app")), "/srv/app" ; "the_named_folder_on_this_machine")]
-    fn the_session_works_in(target: Target, expected: &str) {
-        assert_eq!(target.folder(Path::new(HERE)), Path::new(expected));
+    #[test]
+    fn a_tilde_on_this_machine_is_its_home() {
+        let home = expand_tilde(Path::new(HOME_MARK));
+        let folder = Some(home.join("app"));
+        let target = "local:~/app".parse::<Target>();
+        assert_eq!(target, Ok(Target::Local { folder }));
+    }
+
+    #[test_case(ssh("box", Some("/srv/app")), HERE, "/srv/app" ; "the_named_folder")]
+    #[test_case(ssh("box", Some("src/app")), HERE, "src/app" ; "the_named_folder_in_the_home_there")]
+    #[test_case(ssh("box", None), HERE, "here" ; "a_bare_host_means_the_same_folder_under_the_home_there")]
+    #[test_case(ssh("box", None), HOME, "." ; "the_home_itself")]
+    #[test_case(ssh("box", None), "/srv/app", "/srv/app" ; "a_folder_outside_of_the_home")]
+    #[test_case(ssh("box", None), "/home/me2/app", "/home/me2/app" ; "the_home_of_another_user")]
+    #[test_case(local(None), HERE, HERE ; "this_folder_on_this_machine")]
+    #[test_case(local(Some("../lib")), HERE, "../lib" ; "the_named_folder_on_this_machine")]
+    fn the_session_works_in(target: Target, here: &str, expected: &str) {
+        let folder = target.folder(Path::new(here), Some(Path::new(HOME)));
+        assert_eq!(folder, Path::new(expected));
     }
 
     #[test_case("box", "/srv/app", "maki --remote box:/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_host")]

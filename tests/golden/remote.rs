@@ -29,8 +29,8 @@ const PROMPT: &str = "Say hi";
 const INSTEAD: &str = "`ssh box maki -p`";
 
 /// ssh as `maki --remote` runs it: its options, `--` and the host are
-/// dropped, and the rest runs through the login shell, as sshd runs it, whose
-/// exit code is ssh's. With `-t` it gets the terminal. Else the command's stdio
+/// dropped, and the rest runs in the home through the login shell, as sshd runs
+/// it, whose exit code is ssh's. With `-t` it gets the terminal. Else the command's stdio
 /// goes through two `cat`s, the link, whose pids `relay` names, and its stderr
 /// to a log of the link, so nothing left of one holds a pipe the test reads to
 /// its end.
@@ -48,6 +48,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 shift
+cd "$HOME"
 [ -z "$terminal" ] || exec sh -c "$*"
 link="@LINKS@/$$"
 mkdir "$link"

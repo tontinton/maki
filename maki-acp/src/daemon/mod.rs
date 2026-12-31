@@ -40,9 +40,9 @@ use crate::remote_host::{DialedReader, DialedWriter, Dialer};
 use crate::router::SHUTDOWN_GRACE;
 
 /// What a host says of itself. The `SessionApi` has no word for work in the background, and
-/// only makis of the same machine ask. A maki of any wire asks one of any other, so neither
-/// this nor what is in [`Wants`] and [`Status`] ever changes. Fields may join `Status`.
-const STATUS: &str = "maki/host/status";
+/// only makis ask. A maki of any wire asks one of any other, so neither this nor what is in
+/// [`Wants`] and [`Status`] ever changes. Fields may join `Status`.
+pub(crate) const STATUS: &str = "maki/host/status";
 const HOST_PEER: &str = "the maki host";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A first start may install plugins before the host answers.
@@ -69,7 +69,7 @@ pub struct Status {
 /// The params of [`STATUS`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "wants")]
-enum Wants {
+pub(crate) enum Wants {
     Status,
     /// The host ends too, if its answer says that it is not busy. Asked and done by the host
     /// in one step, so no run starts in between.

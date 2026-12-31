@@ -1018,6 +1018,8 @@ redials, so the transport only has to carry bytes.
 - **A race.** Two clients both start a host. The one without the lock exits once the other answers.
   A host that ended is dialed once more, and then its client shows the end of the log.
 - **What a client decides** is the folder, one quoted word behind `--`, canonicalized over there.
+  Over ssh a relative one starts from the home there, where ssh starts, and a bare host means the
+  folder of the client with the home cut off. `maki/host/status` tells the client the full path.
   Never the env, the command line, the socket or the state directory.
 - **The log** of the last start moves to `.log.1`, so the end a failed start shows is its own.
 - **What travels.** A session starts from its open request alone (decision 24): `-m` and `--yolo` go in

@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 use std::io;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
@@ -29,6 +31,8 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use crate::connection::{Connection, Handler, Notification, ResponseFuture, RpcError, lock};
+#[cfg(unix)]
+use crate::daemon::{STATUS, Status, Wants};
 use crate::front::INITIALIZE;
 use crate::native::{
     self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed,
@@ -518,6 +522,14 @@ impl RemoteHost {
     /// once this is dropped.
     pub fn link(&self) -> watch::Receiver<LinkState> {
         self.shared.state.subscribe()
+    }
+
+    /// The full path of the folder the host works in, which the client may only know from
+    /// the home there.
+    #[cfg(unix)]
+    pub async fn folder(&self) -> Result<PathBuf, ApiError> {
+        let status: Status = self.call(STATUS, Wants::Status).await?;
+        Ok(status.folder)
     }
 
     /// Whether it is out of reach for good, so every call fails.

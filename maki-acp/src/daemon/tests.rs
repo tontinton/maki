@@ -237,6 +237,15 @@ async fn a_dropped_link_leaves_the_run_going() {
     );
 }
 
+/// Over ssh it may have named the folder from the home there.
+#[tokio::test]
+async fn a_client_learns_the_folder_of_its_host() {
+    let rig = Rig::new();
+    let _served = rig.serve(Vec::new()).await;
+    let (client, _bridged) = rig.attach().await;
+    assert_eq!(client.folder().await, Ok(rig.folder()));
+}
+
 /// The clock runs ahead as soon as nothing else can happen.
 #[test_case(vec![Turn::Text(REPLY)], true ; "a_run_that_is_over")]
 #[test_case(vec![Turn::Stall(REPLY)], false ; "a_run_that_goes_on")]

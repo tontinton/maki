@@ -4,7 +4,7 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, IsTerminal as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -24,7 +24,7 @@ use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::CancelToken;
 use maki_agent::child_guard::sigkill_process_group;
 use maki_protocol::{ApiError, StartConfig};
-use maki_storage::StateDir;
+use maki_storage::{StateDir, paths};
 use maki_ui::{LeftRemote, RemoteParams};
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
@@ -154,6 +154,8 @@ const NOT_ASKED: &str = "ask whether to trust the folder on";
 const NO_PIPES: &str = "ssh started without its pipes";
 const UNREACHABLE: &str = "reach the maki host on";
 const NO_EXECUTABLE: &str = "find the maki executable";
+const NO_FOLDER: &str =
+    "the session has no folder to work in. Name one behind the host, like `box:src/app`";
 const NO_STATE_DIR: &str = "resolve state directory";
 const CWD_GONE: &str = "read the current directory";
 /// The process group of a redial the host did not answer yet, 0 for none.
@@ -326,7 +328,8 @@ async fn ask_there(host: &str, folder: &Path) -> Result<()> {
 /// without work is replaced, but not on a `redial`.
 pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Result<()> {
     let launcher = launcher()?;
-    let folder = canonical(folder)?;
+    // In full ahead of any error, since the client may not know the home here.
+    let folder = canonical(&path::absolute(folder)?).context(NO_FOLDER)?;
     let storage = StateDir::resolve().context(NO_STATE_DIR)?;
     if asks {
         let policy = serve::client_settings(no_jit).await?.trust;
@@ -377,10 +380,14 @@ async fn open_tui(
     here: &Path,
     stop: CancelToken,
 ) -> Result<RemoteParams> {
-    let cwd = target.folder(here);
+    // `here` has its links resolved, so the home needs that too.
+    let home = paths::home().and_then(|home| canonical(&home).ok());
+    let folder = target.folder(here, home.as_deref());
     // Where a local start would ask.
     let can_answer = io::stdin().is_terminal() && io::stderr().is_terminal();
-    let host = client.connect_to_stay(target, &cwd, can_answer).await?;
+    let host = client.connect_to_stay(target, &folder, can_answer).await?;
+    let failed = || format!("{OPEN_FAILED} {}", target.host());
+    let cwd = host.folder().await.with_context(failed)?;
     let config = StartConfig {
         model: cli.model.clone(),
         yolo: cli.yolo.then_some(true),
@@ -388,7 +395,7 @@ async fn open_tui(
     };
     let opened = resume::open(&host, cli, &cwd, maki_ui::remote_policy(), config);
     let opened = opened.await;
-    let session = opened.with_context(|| format!("{OPEN_FAILED} {}", target.host()))?;
+    let session = opened.with_context(failed)?;
     let ClientSettings { storage, ui, .. } = &client.settings;
     Ok(RemoteParams {
         host: Arc::new(host),
@@ -856,6 +863,7 @@ mod tests {
     const ACT: &str = "act";
     const ALIVE: &str = "alive";
     const NEVER: &str = "never";
+    const MISSING: &str = "no/such/folder";
     /// The bridge at an open question.
     const ASKS: &str = "exit 78";
     const DROP_LINK: &str = "drop";
@@ -1317,6 +1325,17 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         let said = Ssh::to(HOST, session, Arc::default()).ways_out();
         let typed = said.lines().filter_map(|line| line.strip_prefix("  "));
         assert_eq!(typed.collect::<Vec<_>>(), commands, "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_is_missing_there_is_named_in_full() {
+        let missing = env::current_dir().unwrap().join(MISSING);
+
+        let failed = bridge(Path::new(MISSING), false, false, true).await;
+
+        let failed = format!("{:#}", failed.unwrap_err());
+        assert!(failed.contains(NO_FOLDER), "{failed}");
+        assert!(failed.contains(&*missing.to_string_lossy()), "{failed}");
     }
 
     async fn client() -> Client {

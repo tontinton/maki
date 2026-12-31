@@ -68,8 +68,9 @@ While you are connected, every command, plugin and session in that folder can lo
 ## The TUI on a host (preview)
 
 ```bash
-maki --remote devbox:/srv/app                  # a new session there
-maki --remote devbox:/srv/app -c               # its newest session
+maki --remote devbox                           # a new session there, in the same folder as here
+maki --remote devbox:src/app                   # in ~/src/app there
+maki --remote devbox:/srv/app -c               # the newest session of /srv/app
 maki --remote devbox -r <id>                   # one by id
 maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
 ```
@@ -78,12 +79,13 @@ maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
 
 | Target | Reaches |
 |--------|---------|
-| `host` | `host` over ssh. The session works in the folder of the same path as here |
-| `host:/path` | The same, with the session working in `/path` on the host |
+| `host` | `host` over ssh, in the same folder as here. From `~/src/app` that is `~/src/app` there, and outside of your home it is the same absolute path |
+| `host:src/app`, `host:~/src/app` | `src/app` in your home there |
+| `host:/srv/app` | `/srv/app` there |
 | `local` | This machine, in this folder |
-| `local:/path` | This machine, in `/path` |
+| `local:../lib`, `local:/srv/lib` | This machine, in another folder. A relative one starts from here |
 
-`host` is anything `ssh` takes, like `me@devbox` or a `Host` alias from `~/.ssh/config`. An ssh host that is named `local` is `me@local` here. The folder must be an absolute path.
+`host` is anything `ssh` takes, like `me@devbox` or a `Host` alias from `~/.ssh/config`. An ssh host that is named `local` is `me@local` here.
 
 Beside the target, the TUI takes `-c`, `-r`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
 

@@ -424,6 +424,35 @@ fn the_tui_runs_a_session_of_another_host() {
     assert_append_only(&requests);
 }
 
+/// The home there is the one here, but only what ssh gets is read there.
+#[test_case("box:other", None ; "from_the_home_there")]
+#[test_case("box:~/other", None ; "with_a_tilde_no_shell_reads")]
+#[test_case(HOST, Some(OTHER_FOLDER) ; "the_same_under_the_home_there")]
+#[test_case("local:../home/other", None ; "from_here_on_this_machine")]
+fn a_session_works_in_the_folder_of_the_target(target: &str, here: Option<&str>) {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let other = sandbox.home().join(OTHER_FOLDER);
+    fs::create_dir(&other).expect(NO_PROJECT);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, target, "-m", MODEL]);
+    if let Some(here) = here {
+        command.current_dir(sandbox.home().join(here));
+    }
+    let mut far = Tui::start(command);
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+
+    far.types(EXIT_LINE);
+
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let resumes = format!(":{} -r ", other.display());
+    assert!(left.contains(&resumes), "{left}");
+}
+
 /// The file would keep the host from starting. The redial has no terminal, so nothing asks
 /// there either.
 #[test_case(Some(NOT_NOW) ; "not_now")]
