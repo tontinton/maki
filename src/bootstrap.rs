@@ -129,6 +129,7 @@ impl Stack {
         StackFactory {
             model: self.model.clone(),
             config: self.config.agent.clone(),
+            tool_output_lines: self.config.ui.tool_output_lines,
             timeouts: self.timeouts(),
             defaults: self.config.session_defaults,
             model_policy: Arc::new(self.config.provider.model_policy.clone()),

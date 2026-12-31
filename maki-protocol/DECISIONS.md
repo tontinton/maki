@@ -774,6 +774,9 @@ starts before its config lands runs with the wrong one.
   waits for the next run if it is of another provider, if only one of the two models thinks,
   or if it needs another frame. One that cannot be reached leaves the session on the model it
   had, and a `Notice` says why, which the SDK sends its client as a `system` message.
+- **A session whose first model cannot be reached stays open.** A `Notice` says why, also to
+  a user who attaches later, and each run fails with the reason until a switch connects.
+  `-p` and the SDK end it with the error, since nobody there switches.
 - **Every run reads the date anew**, so a session that lives past midnight tells the model in
   a context update. The `system` it opened with stays.
 - What goes wrong before a run asks its model, like a list of models that cannot be read, is

@@ -473,6 +473,16 @@ async fn connect(
     connected.inspect_err(|e| error!(error = %e, model = %model.spec(), "provider error"))
 }
 
+/// What a session runs on that stays up although its model cannot be reached: a notice and
+/// each run say why, until a switch connects.
+fn without_model(error: &AgentError, event_tx: &EventSender) -> Arc<dyn Provider> {
+    let reason = error.user_message();
+    let _ = event_tx.send(AgentEvent::Notice {
+        text: reason.clone(),
+    });
+    Arc::from(provider::unconfigured(reason))
+}
+
 fn switch_failed_notice(wanted: &Model, kept: &Model, error: &AgentError) -> String {
     format!(
         "{SWITCH_FAILED} {}, this turn stays on {}: {}",
@@ -626,6 +636,7 @@ pub struct SessionSetup {
     /// The plugin tools and hooks the session's runs see.
     pub registry: Arc<ToolRegistry>,
     pub config: AgentConfig,
+    pub tool_output_lines: ToolOutputLines,
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
     /// Sessions on the same servers share this, and the last one to end shuts them down.
@@ -672,6 +683,10 @@ pub struct InteractiveParams {
     /// Where every round the session pays for is recorded, its subagents' and
     /// compactions' too. `None` records nothing.
     pub usage: Option<Arc<UsageLog>>,
+    /// Whether a model it cannot reach as it opens ends the session with an error, for a
+    /// host whose user cannot switch to another. Any other session goes on like an
+    /// attached one, see [`spawn_attached`].
+    pub ends_without_model: bool,
 }
 
 /// A host's way to end its session, for a host whose stop is not a signal
@@ -1023,6 +1038,7 @@ async fn spawn_with_vars(
         connector,
         interrupts,
         usage,
+        ends_without_model,
     } = params;
     let spec = ContextSpec {
         host_prompt: params.host_prompt,
@@ -1095,10 +1111,11 @@ async fn spawn_with_vars(
         let provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
             Ok(provider) => provider,
             // Before any run opened: the session itself fails to start.
-            Err(e) => {
+            Err(e) if ends_without_model => {
                 let _ = base_tx.send(AgentEvent::error(&e, RunTotals::default()));
                 return None;
             }
+            Err(e) => without_model(&e, &base_tx),
         };
         let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
             model: model.clone(),
@@ -1109,7 +1126,7 @@ async fn spawn_with_vars(
                 session_ref_clone.clone(),
                 Arc::clone(&slot),
                 params.config.clone(),
-                ToolOutputLines::default(),
+                params.tool_output_lines,
                 Arc::clone(&task_permissions),
                 mcp.clone(),
                 params.timeouts,
@@ -1158,7 +1175,7 @@ async fn spawn_with_vars(
             interrupts,
             subagent_cancels: Some(session_subagents),
             config: params.config,
-            tool_output_lines: ToolOutputLines::default(),
+            tool_output_lines: params.tool_output_lines,
             permissions: task_permissions,
             timeouts: params.timeouts,
             file_access,
@@ -1325,14 +1342,7 @@ pub fn spawn_attached(
         let mut model = model;
         let provider = match connect(&mut model, timeouts, connector.as_deref()).await {
             Ok(provider) => provider,
-            Err(e) => {
-                let reason = e.user_message();
-                let notice = AgentEvent::Notice {
-                    text: reason.clone(),
-                };
-                let _ = base_tx.send(notice);
-                Arc::from(provider::unconfigured(reason))
-            }
+            Err(e) => without_model(&e, &base_tx),
         };
         let models = Connection {
             model,
@@ -2576,6 +2586,7 @@ mod tests {
                     max_turns: Some(max_turns),
                     ..AgentConfig::default()
                 },
+                tool_output_lines: ToolOutputLines::default(),
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
                 mcp_handle: None,
@@ -2598,6 +2609,7 @@ mod tests {
             connector: None,
             interrupts: None,
             usage: None,
+            ends_without_model: true,
         }
     }
 
@@ -2751,6 +2763,53 @@ mod tests {
             matches!(told[..], [update] if update.contains(NEXT_DAY)),
             "{told:?}"
         );
+    }
+
+    /// Its model is not reached as it opens.
+    async fn spawn_unreachable(
+        tmp: &TempDir,
+        model: &GatedModel,
+        ends_without_model: bool,
+    ) -> (InteractiveHandle, SessionEvents) {
+        let mut params = gated_params(tmp, model);
+        params.setup.model = Model::from_spec(UNREACHABLE).unwrap();
+        params.ends_without_model = ends_without_model;
+        model.connects.add_permits(1);
+        spawn_interactive(params).await
+    }
+
+    #[tokio::test]
+    async fn a_session_goes_on_without_its_model_until_a_switch_connects() {
+        let tmp = TempDir::new().unwrap();
+        let (model, mut requests, _connecting) = GatedModel::new();
+        let (handle, mut events) = spawn_unreachable(&tmp, &model, false).await;
+
+        let notice = loop {
+            let told = timeout(RELAY_WAIT, events.next()).await.expect(TURN_ENDS);
+            if let AgentEvent::Notice { text } = told.expect(TURN_ENDS).event {
+                break text;
+            }
+        };
+        assert!(notice.contains(UNREACHABLE), "{notice}");
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        assert_eq!(next_ending(&mut events).await, None);
+
+        model.connects.add_permits(1);
+        model.answers.add_permits(1);
+        let switch = Model::from_spec(SWITCHED_TO).unwrap();
+        handle.model_tx.send(switch).unwrap();
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        next_done(&mut events).await;
+        assert_eq!(next_of(&mut requests).await.model, SWITCHED_TO);
+    }
+
+    /// Nobody could switch in `-p`, and a script waits for the exit.
+    #[tokio::test]
+    async fn a_session_told_to_ends_without_its_model() {
+        let tmp = TempDir::new().unwrap();
+        let (model, _requests, _connecting) = GatedModel::new();
+        let (_handle, mut events) = spawn_unreachable(&tmp, &model, true).await;
+        assert_eq!(endings_until_closed(&mut events).await, [None]);
     }
 
     /// The host announced the switch already, so it must not get lost with the

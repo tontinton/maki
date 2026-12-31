@@ -174,6 +174,8 @@ fn local_host(boot: &Bootstrap, unattended_asks: Option<UnattendedAsks>) -> Arc<
             custom_commands: !launch.cli.no_commands,
             // It prints what happens from here on.
             earlier_bytes: 0,
+            // Its caller waits for a result or an error, and cannot switch.
+            ends_without_model: true,
             ..HostSettings::default()
         },
         ..HostParams::new(Arc::new(factory), launch.storage.clone())

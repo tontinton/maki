@@ -118,13 +118,14 @@ pub(super) fn rows(
     told: &[Projected],
     stored: &StoredSession,
     session: &SessionRef,
+    lines: ToolOutputLines,
     lua: &LuaHost,
 ) -> BoxStream<'static, Projected> {
     let (mut calls, nested): (Vec<_>, Vec<_>) = told.iter().partition(|told| told.origin.is_none());
     calls.extend(nested);
     let undrawn: Vec<Undrawn> = calls
         .into_iter()
-        .filter_map(|told| Undrawn::of(told, stored, session))
+        .filter_map(|told| Undrawn::of(told, stored, session, lines))
         .take(DRAWN_CALLS)
         .collect();
     let lua = lua.clone();
@@ -144,7 +145,12 @@ struct Undrawn {
 
 impl Undrawn {
     /// `None` for an output the clients draw themselves, like a diff.
-    fn of(told: &Projected, stored: &StoredSession, session: &SessionRef) -> Option<Self> {
+    fn of(
+        told: &Projected,
+        stored: &StoredSession,
+        session: &SessionRef,
+        lines: ToolOutputLines,
+    ) -> Option<Self> {
         let SessionEvent::ToolCall { call } = &told.event else {
             return None;
         };
@@ -165,7 +171,7 @@ impl Undrawn {
                 output: text,
                 input: call.raw_input.clone()?,
                 is_error: call.status != ToolStatus::Done,
-                tool_output_lines: ToolOutputLines::default(),
+                tool_output_lines: lines,
                 theme_gen: None,
                 clicks: Vec::new(),
                 state: kept.state().cloned(),
@@ -1176,7 +1182,8 @@ maki.api.register_tool({
         let stored = many(DRAWN_CALLS + 1, None, 0);
         let told = told(&stored, stored.messages(), &ToolRegistry::new(), usize::MAX).await;
 
-        let drawn = rows(&told, &stored, &SessionRef::from(stored.id), &lua);
+        let session = SessionRef::from(stored.id);
+        let drawn = rows(&told, &stored, &session, ToolOutputLines::DEFAULT, &lua);
         let drawn = drawn.map(|drawn| match drawn.event {
             SessionEvent::ToolBody { call, .. } => call.0,
             other => panic!("{other:?}"),

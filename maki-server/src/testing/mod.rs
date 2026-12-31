@@ -14,7 +14,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::tools::{LocalTools, ToolRegistry};
-use maki_agent::{AgentConfig, CancelToken, HostPrompt, PermissionsConfig, SessionDefaults};
+use maki_agent::{
+    AgentConfig, CancelToken, HostPrompt, PermissionsConfig, SessionDefaults, ToolOutputLines,
+};
 use maki_config::ModelPolicy;
 use maki_config::project::{self, TrustMode};
 use maki_protocol::ApiError;
@@ -128,6 +130,7 @@ impl SessionFactory for ScriptedStack {
             model: ScriptedProvider::model(),
             registry: Arc::clone(&self.registry),
             config: AgentConfig::default(),
+            tool_output_lines: ToolOutputLines::default(),
             permissions_config: PermissionsConfig::default(),
             timeouts: Timeouts::default(),
             mcp_handle: None,

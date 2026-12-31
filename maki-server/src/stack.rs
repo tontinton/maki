@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use maki_agent::headless::SessionSetup;
 use maki_agent::permissions::PluginRuleStore;
 use maki_agent::tools::{LocalTools, ToolRegistry};
-use maki_agent::{AgentConfig, CancelToken, HostPrompt};
+use maki_agent::{AgentConfig, CancelToken, HostPrompt, ToolOutputLines};
 use maki_config::project::TrustMode;
 use maki_config::{ModelPolicy, SessionDefaults, TrustConfig, load_permissions};
 use maki_protocol::ApiError;
@@ -27,6 +27,7 @@ use crate::services::trust;
 pub struct StackFactory {
     pub model: Model,
     pub config: AgentConfig,
+    pub tool_output_lines: ToolOutputLines,
     pub timeouts: Timeouts,
     /// The `always_*` knobs.
     pub defaults: SessionDefaults,
@@ -63,6 +64,7 @@ impl SessionFactory for StackFactory {
             model: self.model.clone(),
             registry: Arc::clone(ToolRegistry::global_arc()),
             config: self.config.clone(),
+            tool_output_lines: self.tool_output_lines,
             permissions_config: load_permissions(&project_config),
             timeouts: self.timeouts,
             mcp_handle,
@@ -97,6 +99,10 @@ mod tests {
     use crate::services::mcp::McpStartup;
 
     const MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const OUTPUT_LINES: ToolOutputLines = ToolOutputLines {
+        bash: ToolOutputLines::DEFAULT.bash + 1,
+        ..ToolOutputLines::DEFAULT
+    };
     const CONFIG_DIR: &str = ".maki";
     const CONFIG_FILE: &str = "mcp.toml";
     const SERVERS: &str = r#"
@@ -109,6 +115,7 @@ enabled = false
         StackFactory {
             model: Model::from_spec(MODEL).unwrap(),
             config: AgentConfig::default(),
+            tool_output_lines: OUTPUT_LINES,
             timeouts: Timeouts::default(),
             defaults: SessionDefaults::default(),
             model_policy: Arc::default(),
@@ -123,6 +130,14 @@ enabled = false
         }
     }
 
+    fn request(cwd: &TempDir) -> SetupRequest {
+        SetupRequest {
+            cwd: cwd.path().to_path_buf(),
+            resumed: Resumed::empty(SessionRef::from(MakiId::generate())),
+            mcp_servers: Vec::new(),
+        }
+    }
+
     #[tokio::test]
     async fn two_sessions_of_a_host_share_their_mcp_servers() {
         let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -130,17 +145,18 @@ enabled = false
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join(CONFIG_FILE), SERVERS).unwrap();
         let factory = factory(&state);
-        let open = || {
-            factory.setup(SetupRequest {
-                cwd: cwd.path().to_path_buf(),
-                resumed: Resumed::empty(SessionRef::from(MakiId::generate())),
-                mcp_servers: Vec::new(),
-            })
-        };
 
-        let (first, second) = (open().await.unwrap(), open().await.unwrap());
+        let first = factory.setup(request(&cwd)).await.unwrap();
+        let second = factory.setup(request(&cwd)).await.unwrap();
 
         let [first, second] = [first, second].map(|setup| setup.mcp_handle.unwrap());
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn a_session_draws_as_many_lines_as_the_config_says() {
+        let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let setup = factory(&state).setup(request(&cwd)).await.unwrap();
+        assert_eq!(setup.tool_output_lines, OUTPUT_LINES);
     }
 }

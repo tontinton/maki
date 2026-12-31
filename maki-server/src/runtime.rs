@@ -54,6 +54,8 @@ pub(crate) struct RuntimeParams {
     pub(crate) connector: Option<Arc<dyn Connector>>,
     /// See [`InteractiveParams::usage`].
     pub(crate) usage: Option<Arc<UsageLog>>,
+    /// See [`InteractiveParams::ends_without_model`].
+    pub(crate) ends_without_model: bool,
 }
 
 /// A hosted session's agent, as the host's driver runs it. Every
@@ -247,6 +249,7 @@ impl SessionRuntime {
             lua,
             connector,
             usage,
+            ends_without_model,
         } = params;
         // Before the session starts, so the snapshot is installed ahead of
         // every event it folds.
@@ -271,6 +274,7 @@ impl SessionRuntime {
             connector,
             interrupts: Some(Arc::clone(&steering) as Arc<dyn InterruptSource>),
             usage,
+            ends_without_model,
         })
         .await;
         let (reader, answered, events) = Reader::spawn(events, PluginFeed::to(lua.clone()));
@@ -645,7 +649,7 @@ mod tests {
     use maki_agent::{
         AgentConfig, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
         InputSource, PermissionsConfig, RunOrigin, RunTotals, SessionMailbox, SubagentInfo,
-        TaskEnd, ToolOutput, event_stream,
+        TaskEnd, ToolOutput, ToolOutputLines, event_stream,
     };
     use maki_config::SessionDefaults;
     use maki_config::project::{self, TrustMode};
@@ -815,6 +819,7 @@ maki.api.register_tool({
                     max_turns: Some(NO_TURNS),
                     ..AgentConfig::default()
                 },
+                tool_output_lines: ToolOutputLines::default(),
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
                 mcp_handle: None,
@@ -836,6 +841,7 @@ maki.api.register_tool({
             lua,
             connector: None,
             usage: None,
+            ends_without_model: true,
         }
     }
 

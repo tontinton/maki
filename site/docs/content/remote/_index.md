@@ -207,6 +207,8 @@ ssh is the only way to reach a host from another machine. A host opens no networ
 
 Credentials stay on the host. Sign in there, with `maki auth login` in a shell (`ssh -t devbox maki auth login`) or `/login` in a TUI that runs on that machine.
 
+If the host cannot reach the model of a session as it opens, the session stays open and the chat says why. Pick another model with `/model`. If a login was missing, sign in on the host first.
+
 If a login expires in the middle of a run, the run waits and the chat names the host. Sign in there, then press Enter in the TUI. One Enter retries every run of the session that waits, subagents included. Esc stops the run instead. If no TUI is attached when the login expires, the run fails with the login error.
 
 ## Versions

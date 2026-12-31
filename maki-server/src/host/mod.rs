@@ -407,6 +407,10 @@ pub struct HostSettings {
     /// count, and that nobody answered for its folder yet, so the project files stayed
     /// out. A process that says so before it opens a session leaves it off.
     pub tells_open_trust: bool,
+    /// Whether a session whose model cannot be reached as it opens ends with the error.
+    /// Otherwise it goes on with a notice, and a switch connects it. One to the model it is
+    /// on does too, after a login.
+    pub ends_without_model: bool,
 }
 
 impl Default for HostSettings {
@@ -415,6 +419,7 @@ impl Default for HostSettings {
             folder: None,
             custom_commands: true,
             tells_open_trust: false,
+            ends_without_model: false,
             unattended_asks: UnattendedAsks::default(),
             rebind_grace: DEFAULT_REBIND_GRACE,
             feed_capacity: DEFAULT_FEED_CAPACITY,
@@ -945,6 +950,7 @@ impl LocalHost {
         let context_window = context_cap.map_or(window, |cap| cap.min(window));
         let wakes = matches!(policy.background, BackgroundMode::Wake);
         let registry = Arc::clone(&setup.registry);
+        let tool_output_lines = setup.tool_output_lines;
         let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
             setup,
             policy,
@@ -952,6 +958,7 @@ impl LocalHost {
             lua: self.params.lua.clone(),
             connector: self.params.factory.connector(),
             usage: Some(usage),
+            ends_without_model: self.params.settings.ends_without_model,
         })
         .await;
         let writer = self.writer();
@@ -981,7 +988,9 @@ impl LocalHost {
         // Only a host that serves a wire has clients that cannot draw them.
         let lua = self.params.lua.as_ref();
         let rows = match (&settled, lua.filter(|_| settings.folder.is_some())) {
-            (Some(settled), Some(lua)) => earlier::rows(&earlier, settled, &reference, lua),
+            (Some(settled), Some(lua)) => {
+                earlier::rows(&earlier, settled, &reference, tool_output_lines, lua)
+            }
             _ => stream::empty().boxed(),
         };
         let carried = settled.map(|settled| carried(&settled, unpriced));
@@ -3151,6 +3160,40 @@ maki.api.register_tool({
         switch(&host, &mut subscription, LEVELED).await;
         assert_eq!(run_on(&host, &mut subscription, &model, FIFTH).await, HIGH);
         host.close(resumed).await.unwrap();
+    }
+
+    /// The session said so before the user came, to a client that has none.
+    #[tokio::test]
+    async fn the_first_user_hears_that_the_model_cannot_be_reached() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let model = Attentive::default();
+        let host = attentive_host(&model, &state);
+        let open = OpenSession::New {
+            id: None,
+            cwd: cwd.path().to_path_buf(),
+            policy: policy(),
+            config: StartConfig {
+                model: Some(UNREACHED.into()),
+                ..StartConfig::default()
+            },
+            mcp_servers: Vec::new(),
+        };
+        let session = host.open(open).await.unwrap().id;
+        let mut looks = attach(&host, &session, subscriber(AskKinds::default())).await;
+        send(&host, &looks, FIRST, prompt()).await;
+        events_until(&mut looks, root_run_ended).await;
+
+        let mut user = attach(&host, &session, interactive()).await;
+        events_until(
+            &mut user,
+            |event| matches!(&event.event, SessionEvent::Notice { text } if text == REFUSED),
+        )
+        .await;
+
+        switch(&host, &mut user, LEVELED).await;
+        run_on(&host, &mut user, &model, SECOND).await;
+        host.close(session).await.unwrap();
     }
 
     #[tokio::test]

@@ -276,9 +276,10 @@ pub(super) struct Driver {
     pricing: Option<Pricing>,
     defaults: SessionDefaults,
     /// See [`Opening::configured`].
-    /// See [`Opening::notices`]. The first client with a user gets them, since no
-    /// catch-up tells of one.
-    notices: Vec<String>,
+    /// See [`Opening::notices`], and what the session itself said since, like that its model
+    /// cannot be reached. The first client with a user gets them, since no catch-up tells
+    /// of one. `None` once it did.
+    notices: Option<Vec<String>>,
     configured: Option<SessionDefaults>,
     is_thinking_picked: bool,
     /// The subscriptions of the frontend in this process, whose user
@@ -509,7 +510,7 @@ impl Driver {
             pricing,
             defaults,
             configured,
-            notices,
+            notices: Some(notices),
             is_thinking_picked,
             frontend: Vec::new(),
             commands,
@@ -748,6 +749,11 @@ impl Driver {
             _ => None,
         };
         let has_lapsed = matches!(event, AgentEvent::AuthRequired);
+        if let (AgentEvent::Notice { text }, None, Some(held)) =
+            (&event, &subagent, &mut self.notices)
+        {
+            held.push(text.clone());
+        }
         if subagent.is_none() {
             if let Some(dispatch) = self
                 .dispatched
@@ -1559,7 +1565,7 @@ impl Driver {
             .subscribed(&self.session, &subscription.id);
         self.reattend();
         if has_user {
-            for text in mem::take(&mut self.notices) {
+            for text in self.notices.take().into_iter().flatten() {
                 self.log.publish(None, None, SessionEvent::Notice { text });
             }
         }
