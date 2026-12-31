@@ -12,7 +12,8 @@ local OPEN_READ_CHECK_LINES = 1
 local READ_INPUT_SLOTS = { "tool.read.input", "tool.*.input" }
 local LIST_DIR_INPUT_SLOTS = { "tool.list_dir.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
-local INSPECT_HOOKED_ERR = "os and pathlib cannot look at files while a plugin hooks the list_dir tool, call list_dir() instead"
+local INSPECT_HOOKED_ERR =
+  "os and pathlib cannot look at files while a plugin hooks the list_dir tool, call list_dir() instead"
 local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
 local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool has no append option"
 local NO_OUTPUT = "(no output)"
