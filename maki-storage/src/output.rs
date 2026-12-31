@@ -63,18 +63,16 @@ pub fn err(text: Arguments<'_>) {
     let _ = io::stderr().write_fmt(text);
 }
 
-/// Whether the reader of stdout is gone, so a command that only prints can stop.
-pub fn is_unread() -> bool {
-    FAILED
-        .get()
-        .is_some_and(|error| error.kind() == ErrorKind::BrokenPipe)
+/// Whether stdout failed, so what only prints can stop.
+pub fn is_lost() -> bool {
+    FAILED.get().is_some()
 }
 
 /// Fails if output was lost, like on a full disk. A reader that had enough is no failure,
 /// as with ripgrep.
 pub fn written() -> Result<(), &'static io::Error> {
     match FAILED.get() {
-        Some(error) if !is_unread() => Err(error),
+        Some(error) if error.kind() != ErrorKind::BrokenPipe => Err(error),
         _ => Ok(()),
     }
 }

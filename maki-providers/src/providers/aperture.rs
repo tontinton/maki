@@ -79,7 +79,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     login: Some(LoginConfig {
         protocol: Protocol::Openai,
         default_base_url: "",
-        default_model: "",
+        default_model: None,
         plans: None,
         login_url: None,
         needs_url: true,

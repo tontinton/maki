@@ -1279,7 +1279,7 @@ async fn run_command(
 /// A function `content` is called before every run. Its first value goes in
 /// the system prompt, and later changes reach the model as a context update
 /// until the next compaction. `maki -p`, the SDK and ACP call it once, at
-/// startup.
+/// startup. One that takes longer than 10 seconds is left out of that run.
 ///
 /// @param spec table Hint specification:
 ///   slot    (string)         Required. Aggregate slot name (e.g. "tool_usage", "conventions").
@@ -1328,7 +1328,8 @@ fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaR
 /// Sections target the main agent when `prompt` is omitted. Only identity and
 /// tone accept a function, called before every run with `ctx` as in
 /// `register_prompt_hint`. Its first value goes in the system prompt. Later
-/// changes reach the main agent as a context update.
+/// changes reach the main agent as a context update. One that takes longer than
+/// 10 seconds is left out of that run.
 /// Other replacements require static strings.
 /// A known section missing from the resolved template is ignored, with a warning
 /// for explicit prompt targets.

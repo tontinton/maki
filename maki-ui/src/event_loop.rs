@@ -49,7 +49,8 @@ use maki_protocol::{
 };
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
-use maki_providers::{Model, ModelTier, Role};
+use maki_providers::provider::login_model;
+use maki_providers::{Model, ModelError, ModelTier, Role};
 use maki_server::{AttachingHost, stored_title};
 use maki_storage::id::{MakiId, MakiIdParseError};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
@@ -564,6 +565,9 @@ pub(crate) struct SessionTab {
     pub(crate) notifications: RunNotificationState,
     /// Since when it is behind what plugins heard, see [`Self::holds_plugins_up`].
     behind_since: Option<Instant>,
+    /// Looks up the model a login in this tab lands on. A pick made meanwhile
+    /// in the same tab drops it.
+    login: Option<AbortOnDropHandle<Result<String, ModelError>>>,
 }
 
 impl SessionTab {
@@ -582,6 +586,7 @@ impl SessionTab {
             last_tasks: TaskWatch::default(),
             notifications: RunNotificationState::default(),
             behind_since: None,
+            login: None,
         }
     }
 
@@ -1009,6 +1014,8 @@ enum Wake {
     Pack(Box<PackPreparation>),
     /// `None` when the read panicked, which dropped its reply.
     SessionOpened(Option<Box<OpenedSession>>),
+    /// The model a login in this tab lands on.
+    LoggedIn(usize, Result<String, ModelError>),
     ModelsDiscovered,
     /// The way to the other host changed.
     Link,
@@ -1142,7 +1149,7 @@ async fn delete_stored(
     }
 }
 
-/// The first host update or restored row from any session.
+/// The first host update, restored row or model of a login from any session.
 async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
     let waits: Vec<LocalBoxFuture<'_, Wake>> = sessions
         .iter_mut()
@@ -1152,6 +1159,7 @@ async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
                 TabEnd::Here(session) => (Some(&mut session.restored.rx), &mut session.host_rx),
                 TabEnd::There(tab) => (None, &mut tab.host_rx),
             };
+            let login = &mut rt.login;
             [
                 Box::pin(async move {
                     match restored_rx {
@@ -1160,6 +1168,12 @@ async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
                     }
                 }) as LocalBoxFuture<'_, Wake>,
                 Box::pin(async move { Wake::Host(i, next_or_pending(host_rx).await) }),
+                Box::pin(async move {
+                    match answered(login).await {
+                        Some(spec) => Wake::LoggedIn(i, spec),
+                        None => pending().await,
+                    }
+                }),
             ]
         })
         .collect();
@@ -1674,6 +1688,10 @@ impl<'t> EventLoop<'t> {
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
+            Wake::LoggedIn(i, Ok(spec)) => self.change_model(i, spec, PickOrigin::Picker),
+            Wake::LoggedIn(_, Err(error)) => {
+                self.refuse_pick(PickOrigin::Picker, error.to_string());
+            }
             Wake::ModelsDiscovered => self.rebuild_models(),
             Wake::Link => self.note_link(),
             Wake::OpenedThere(opened) => self.finish_open_there(*opened),
@@ -2981,6 +2999,7 @@ impl<'t> EventLoop<'t> {
     /// cannot reach fails that run, and the tab takes back the model the
     /// session kept.
     fn change_model(&mut self, idx: usize, spec: String, origin: PickOrigin) {
+        self.sessions[idx].login = None;
         match resolve_model(&self.ctx.model_policy, &spec) {
             Ok(model) => self.apply_pick(idx, spec, &model, origin),
             Err(error) => self.refuse_pick(origin, error),
@@ -3067,16 +3086,22 @@ impl<'t> EventLoop<'t> {
     /// one. A tab the user has not looked at would otherwise keep using the
     /// credentials that just failed.
     fn refresh_provider(&mut self, slug: String) {
-        if self
-            .sessions
-            .iter()
-            .any(|rt| *rt.app.state.model.provider == *slug)
-        {
-            self.reconnect_models(Some(&slug));
-        } else if let Some(default_model) =
-            maki_config::providers::builtin_provider(&slug).and_then(|b| b.default_model)
-        {
-            self.change_model(self.focused, default_model.to_owned(), PickOrigin::Picker);
+        let idx = self.focused;
+        let focused_stays = *self.sessions[idx].app.state.model.provider == *slug;
+        self.reconnect_models(Some(&slug));
+        if focused_stays {
+            return;
+        }
+        let Some(builtin) = maki_config::providers::builtin_provider(&slug) else {
+            return;
+        };
+        match builtin.default_model {
+            Some(spec) => self.change_model(idx, spec.to_owned(), PickOrigin::Picker),
+            None => {
+                let policy = Arc::clone(&self.ctx.model_policy);
+                let lookup = tokio::spawn(async move { login_model(&slug, &policy).await });
+                self.sessions[idx].login = Some(AbortOnDropHandle::new(lookup));
+            }
         }
     }
 
@@ -3393,6 +3418,7 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::tests::test_deps;
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_moved_call,
         end_turn, open_question_float, streaming_app, test_app,
@@ -3400,6 +3426,7 @@ mod tests {
 
     use crate::components::test_model;
     use maki_agent::TaskEnd;
+    use maki_lua::test_support::runtime;
     use maki_protocol::{
         CommittedMessage, DoneReason, EndReason, Failure, FailureKind, MessageId, RunId,
         SessionTotals,
@@ -3843,6 +3870,40 @@ mod tests {
         let meta = opened.map(|open| open.session.meta).unwrap();
         assert!(meta.queued_messages.is_empty());
         assert_eq!(meta.input_draft.unwrap().trim_end(), QUEUED);
+    }
+
+    const LOGIN_MODEL: &str = "copilot/listed-model";
+    const LOGIN_GUARD: Duration = Duration::from_secs(30);
+    const NEVER_LANDED: &str = "the model of a login lands";
+
+    fn idle_tab() -> SessionTab {
+        let mut app = test_app();
+        let claimed = app.claim_alone();
+        let handle = EventHandle::disconnected_for_test();
+        let session = TabSession::open(TabStart::of(&app, claimed), handle, test_deps());
+        SessionTab::new(app, session)
+    }
+
+    /// The user may look at another tab by the time the provider answers.
+    #[test]
+    fn a_login_lands_in_the_tab_it_was_made_in() {
+        runtime().block_on(async {
+            let mut tabs = vec![idle_tab(), idle_tab()];
+            let found = tokio::spawn(async { Ok(LOGIN_MODEL.to_owned()) });
+            tabs[1].login = Some(AbortOnDropHandle::new(found));
+            let landing = async {
+                loop {
+                    if let Wake::LoggedIn(idx, found) = session_wake(&mut tabs).await {
+                        break (idx, found.unwrap());
+                    }
+                }
+            };
+
+            let landed = timeout(LOGIN_GUARD, landing).await.expect(NEVER_LANDED);
+
+            assert_eq!(landed, (1, LOGIN_MODEL.to_owned()));
+            assert!(tabs[1].login.is_none());
+        });
     }
 
     const OPEN_ERROR: &str = "no such session";

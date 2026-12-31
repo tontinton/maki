@@ -4,8 +4,6 @@
 //! unchanged. Keep the result's fields a strict subset of theirs. `StreamJson`
 //! is JSONL with the same shape, `Text` prints the raw response only.
 
-use std::fmt::Display;
-use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,6 +16,7 @@ use maki_protocol::{
     AskKinds, ClientKind, Command, DoneReason, Encoder, Image, Mode, PromptInput, SessionEvent,
     SessionId, SessionTotals, SessionView, StartConfig,
 };
+use maki_storage::{eprintln, output, print, println};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, stdin};
 
@@ -97,25 +96,24 @@ enum Verbose {
 }
 
 impl Verbose {
-    fn emit(&mut self, line: Value) -> io::Result<()> {
+    /// `None` once stdout failed, since nobody gets the rest of the stream.
+    fn emit(&mut self, line: Value) -> Option<()> {
         match self {
-            Self::StreamJson => write_out(format_args!("{line}\n"))?,
-            Self::Json(lines) => lines.push(line),
+            Self::StreamJson => {
+                println!("{line}");
+                (!output::is_lost()).then_some(())
+            }
+            Self::Json(lines) => {
+                lines.push(line);
+                Some(())
+            }
         }
-        Ok(())
     }
 }
 
-/// `print!` panics once nobody reads any more, like behind `| head -1`.
-fn write_out(text: impl Display) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    write!(out, "{text}")?;
-    out.flush()
-}
-
 /// `false` when the result is an error, which the process exits with, as
-/// Claude Code does. A run whose output nobody can read any more is stopped
-/// and saved, and is an error too.
+/// Claude Code does. A run whose stream nobody can read any more is stopped
+/// and saved, and is an error too. One that is over by then keeps its result.
 pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let cli = &boot.launch.cli;
     let Some(prompt) = read_prompt(cli.initial_prompt.clone(), &boot.stop()).await? else {
@@ -140,18 +138,19 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
         images,
     };
     let answered = answer(boot, &mut session, input).await;
-    if answered.is_err() {
+    if answered.is_none() {
         session.end().await;
     }
-    answered.with_context(|| session.unwritten())
+    output::written().with_context(|| session.unwritten())?;
+    answered.ok_or_else(|| eyre!(session.unwritten()))
 }
 
-/// Fails only where stdout does.
+/// `None` if the stream lost its reader before the run was over.
 async fn answer(
     boot: &Bootstrap,
     session: &mut HeadlessSession,
     input: PromptInput,
-) -> io::Result<bool> {
+) -> Option<bool> {
     let cli = &boot.launch.cli;
     let id = session.id().clone();
     let mut verbose = match cli.output_format {
@@ -164,7 +163,7 @@ async fn answer(
         // Text mode never says which session it wrote, and a later `-r`
         // needs it. On stderr so a pipe reading the answer is unaffected.
         (None, OutputFormat::Text) => {
-            let _ = writeln!(io::stderr(), "{SESSION_LINE_PREFIX}{id}");
+            eprintln!("{SESSION_LINE_PREFIX}{id}");
         }
         (None, _) => {}
     }
@@ -203,7 +202,7 @@ async fn answer(
     let subtype = summary.subtype.unwrap_or(RESULT_ERROR_DURING_EXECUTION);
     let is_error = subtype != RESULT_SUCCESS;
     match cli.output_format {
-        OutputFormat::Text => write_out(&summary.result)?,
+        OutputFormat::Text => print!("{}", summary.result),
         OutputFormat::Json | OutputFormat::StreamJson => {
             let result = json!({
                 "type": "result",
@@ -221,13 +220,13 @@ async fn answer(
             match verbose {
                 Some(Verbose::Json(mut lines)) => {
                     lines.push(result);
-                    write_out(format_args!("{}\n", Value::Array(lines)))?;
+                    println!("{}", Value::Array(lines));
                 }
-                _ => write_out(format_args!("{result}\n"))?,
+                _ => println!("{result}"),
             }
         }
     }
-    Ok(!is_error)
+    Some(!is_error)
 }
 
 /// Raced with the stop, so a signal still ends a stdin read. `None` once

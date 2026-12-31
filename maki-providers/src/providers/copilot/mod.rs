@@ -33,7 +33,6 @@ pub(crate) const SLUG: &str = "copilot";
 const DISPLAY_NAME: &str = "Copilot";
 const ENV_VAR: &str = "GH_COPILOT_TOKEN";
 const DEFAULT_API_ENDPOINT: &str = "https://api.githubcopilot.com";
-const DEFAULT_MODEL: &str = "copilot/gpt-6.1-terra";
 const LOGIN_URL: &str = "https://github.com/settings/copilot";
 /// Prose, not a value: the real endpoint is discovered over GraphQL.
 const DOC_API_URL: &str =
@@ -66,7 +65,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     login: Some(LoginConfig {
         protocol: Protocol::Openai,
         default_base_url: DEFAULT_API_ENDPOINT,
-        default_model: DEFAULT_MODEL,
+        default_model: None,
         plans: None,
         login_url: Some(LOGIN_URL),
         needs_url: false,
@@ -878,10 +877,12 @@ mod tests {
     use std::collections::BTreeMap;
     use std::env;
 
+    use maki_config::ModelPolicy;
     use maki_config::providers::{ProviderDef, ProvidersConfig};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::provider::login_model;
     use crate::spec::ProviderRegistry;
     use crate::test_support::{Canned, Requests, isolated_home, serve};
     use crate::{ContentBlock, Role, TokenUsage};
@@ -981,6 +982,17 @@ mod tests {
 
         let _ = tokio::join!(copilot.fetch_models(), copilot.fetch_models());
         assert_eq!(discoveries(&requests), 1);
+    }
+
+    #[tokio::test]
+    async fn login_asks_for_the_listing_and_falls_back_to_the_curated_default() {
+        let (_home, _copilot, requests) = tunneled_copilot();
+        let curated = ProviderRegistry::find_default_for_tier(SLUG, ModelTier::Medium).unwrap();
+
+        let spec = login_model(SLUG, &ModelPolicy::default()).await.unwrap();
+
+        assert_eq!(discoveries(&requests), 1);
+        assert_eq!(spec, format!("{SLUG}/{}", curated.prefixes[0]));
     }
 
     #[tokio::test]

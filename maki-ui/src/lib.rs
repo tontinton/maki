@@ -61,10 +61,9 @@ use maki_protocol::{SessionApi, SessionInfo};
 // The host's writer, under the name the tabs have always used for it.
 use maki_server::persist as storage_writer;
 use maki_server::persist::Taken;
-use maki_storage::blocking;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
-use maki_storage::{StateDir, eprintln};
+use maki_storage::{StateDir, blocking, eprintln};
 
 /// The tabs keep their own name, but the type is the same one the drivers
 /// persist, by construction rather than by coincidence.

@@ -1,6 +1,10 @@
 //! `maki -p`: one prompt, one answer, in every output format.
 
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -29,6 +33,8 @@ const FORMAT_FLAG: &str = "--output-format";
 const STREAM_JSON: &str = "stream-json";
 const WRITE_CALL: &str = "toolu_write";
 const FAILED_RUN: i32 = 1;
+#[cfg(target_os = "linux")]
+const FULL_DISK: &str = "/dev/full";
 
 /// A write inside the project, allowed by default, then a command, which an
 /// unattended run denies, then the answer.
@@ -102,12 +108,12 @@ fn a_reader_that_goes_away_leaves_the_session_whole() {
     sandbox.assert_saved(&[PROMPT, WRITE_CALL]);
 }
 
-/// These print once the run is over, so it is whole and only its answer is
-/// lost. With `2>&1` the first word on stderr already finds nobody.
+/// These print once the run is over, so it is whole and a reader that goes away
+/// is no failure. With `2>&1` the first word on stderr already finds nobody.
 #[test_case("text", false ; "text")]
 #[test_case("text", true ; "text_with_stderr")]
 #[test_case("json", false ; "json")]
-fn an_answer_nobody_reads_fails_the_run_and_is_saved(format: &str, with_stderr: bool) {
+fn an_answer_nobody_reads_is_no_error_and_is_saved(format: &str, with_stderr: bool) {
     let sandbox = Sandbox::new();
     let provider = ScriptedProvider::start(vec![Turn::Text(ANSWER)]);
     let mut command = sandbox.command(&provider);
@@ -117,7 +123,35 @@ fn an_answer_nobody_reads_fails_the_run_and_is_saved(format: &str, with_stderr: 
 
     let run = unread(command, with_stderr);
 
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    sandbox.assert_saved(&[PROMPT, ANSWER]);
+}
+
+/// `maki -p ... > file` must not pass for an answer. The error names the
+/// session, which has it.
+#[cfg(target_os = "linux")]
+#[test_case("text" ; "text")]
+#[test_case("json" ; "json")]
+fn an_answer_that_is_lost_fails_the_run_and_is_saved(format: &str) {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(ANSWER)]);
+    let mut command = sandbox.command(&provider);
+    let full = OpenOptions::new().write(true).open(FULL_DISK).unwrap();
+    command
+        .args([PRINT_FLAG, MODEL_FLAG, MODEL, PROMPT])
+        .args([FORMAT_FLAG, format])
+        .stdin(Stdio::null())
+        .stdout(full);
+
+    let run = command.output().unwrap();
+
     assert_eq!(run.status.code(), Some(FAILED_RUN), "{run:?}");
+    let said = String::from_utf8_lossy(&run.stderr);
+    let (id, _) = sandbox.session().unwrap();
+    assert!(
+        said.contains(&format!("{UNWRITTEN} (session {id})")),
+        "{said}"
+    );
     sandbox.assert_saved(&[PROMPT, ANSWER]);
 }
 

@@ -414,7 +414,7 @@ fn tui_subscriber() -> Subscriber {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod background_e2e;
     mod driver_e2e;
     mod harness;
@@ -860,7 +860,7 @@ maki.api.register_tool({
     }
 
     /// Spawns the host's tasks, so it needs a runtime.
-    fn test_deps() -> AgentDeps {
+    pub(crate) fn test_deps() -> AgentDeps {
         deps_on(host_params())
     }
 
