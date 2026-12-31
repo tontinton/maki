@@ -191,7 +191,7 @@ echo "run the tests and fix what fails" | ssh devbox 'cd /srv/app && maki -p'
 ```
 
 - Without the `cd`, the run starts in your home folder.
-- A non-interactive ssh does not read `~/.profile`. API keys exported only there are missing, and so is a `PATH` set there. Put the keys in `~/.config/maki/.env` on the host, or sign in there with `maki auth login`.
+- A non-interactive ssh does not read `~/.profile`. API keys exported only there are missing, and so is a `PATH` set there. If ssh does not find `maki`, write `~/.local/bin/maki`, where the installer puts it. Put the keys in `~/.config/maki/.env` on the host, or sign in there with `maki auth login`.
 - When the connection ends, by `Ctrl+C` or a dropped link, the output is lost and the run can stop halfway. Start a long run in `tmux` or as a service on the host.
 
 To follow a session on another machine yourself, open [the TUI on it](/docs/remote/#the-tui-on-a-host-preview).

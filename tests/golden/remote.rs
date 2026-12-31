@@ -26,7 +26,7 @@ use crate::sdk::SDK_ARGS;
 pub const HOST: &str = "box";
 pub const REMOTE_FLAG: &str = "--remote";
 const PROMPT: &str = "Say hi";
-const INSTEAD: &str = "`ssh box maki -p`";
+const INSTEAD: &str = "`ssh box 'env PATH=";
 
 /// ssh as `maki --remote` runs it: its options, `--` and the host are
 /// dropped, and the rest runs in the home through the login shell, as sshd runs

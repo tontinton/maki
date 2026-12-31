@@ -8,6 +8,7 @@ pub mod frame;
 pub mod id;
 pub mod input_history;
 pub mod intern;
+pub mod last_remote;
 pub mod lock;
 pub mod log;
 pub mod model;

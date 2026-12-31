@@ -417,7 +417,7 @@ async fn command_there(
     cwd: &Path,
     error: &ApiError,
 ) -> Option<String> {
-    let (Some(target), ApiError::AlreadyOpen { session }) = (&cli.remote, error) else {
+    let (Some(Some(target)), ApiError::AlreadyOpen { session }) = (&cli.remote, error) else {
         return None;
     };
     let id: MakiId = session.0.parse().ok()?;

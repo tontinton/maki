@@ -83,6 +83,10 @@ const IN_THE_INPUT: &str = "a prompt that ran came back in the input";
 const NO_WAY: &str = "the refusal names no command";
 const SSH_STAYED: &str = "an ssh outlived the TUI";
 const NO_HOST: &str = "cannot stand in for a host";
+const NO_LAST_TARGET: &str = "no session was opened with --remote yet";
+/// The maki of a host, as a person types it for the shell there.
+const MAKI_THERE: &str = r#"env PATH="$PATH"":$HOME/.local/bin:$HOME/.cargo/bin" maki"#;
+const THERE_PLACEHOLDER: &str = "{maki}";
 const NOT_ONE_HOST: &str = "the folder does not have exactly one host";
 
 /// What a terminal shows, as far as the text goes.
@@ -453,6 +457,33 @@ fn a_session_works_in_the_folder_of_the_target(target: &str, here: Option<&str>)
     assert!(left.contains(&resumes), "{left}");
 }
 
+/// From another folder than the one it was opened from.
+#[test]
+fn remote_alone_opens_the_last_target() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    fs::create_dir(sandbox.home().join(OTHER_FOLDER)).expect(NO_PROJECT);
+    let maki = |args: &[&str]| {
+        let mut command = remote.command(&sandbox, &provider);
+        command.arg(REMOTE_FLAG).args(args);
+        command
+    };
+    let refused = maki(&[]).output().expect(NOT_STARTED);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{said}");
+    assert!(said.contains(NO_LAST_TARGET), "{said}");
+    let mut far = Tui::start(maki(&["box:other", "-m", MODEL]));
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+
+    Tui::start(maki(&["-c"])).shows(FIRST_ANSWER);
+}
+
 /// The file would keep the host from starting. The redial has no terminal, so nothing asks
 /// there either.
 #[test_case(Some(NOT_NOW) ; "not_now")]
@@ -738,7 +769,7 @@ fn answer_as_older(mut client: UnixStream) {
 }
 
 /// On the plain terminal, with each command as he types it.
-#[test_case(HOST, &["ssh -t box maki update", "ssh -t box maki --remote local:@", "ssh box maki serve stop @"] ; "over_ssh")]
+#[test_case(HOST, &["ssh -t box '{maki} update'", "ssh -t box '{maki} --remote local:@'", "ssh box '{maki} serve stop @'"] ; "over_ssh")]
 #[test_case(LOCAL, &["maki serve stop @"] ; "on_this_machine")]
 fn a_host_of_another_wire_at_work_is_refused(target: &str, ways_out: &[&str]) {
     let sandbox = Sandbox::new();
@@ -758,6 +789,7 @@ fn a_host_of_another_wire_at_work_is_refused(target: &str, ways_out: &[&str]) {
     let folder = sandbox.cwd().display().to_string();
     for way in ways_out {
         let way = way.replace('@', &folder);
+        let way = way.replace(THERE_PLACEHOLDER, MAKI_THERE);
         assert!(said.lines().any(|line| line.trim() == way), "{way}: {said}");
     }
     assert!(remote.hosts().is_empty(), "{NOT_ONE_HOST}");

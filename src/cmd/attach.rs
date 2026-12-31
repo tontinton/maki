@@ -24,6 +24,7 @@ use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::CancelToken;
 use maki_agent::child_guard::sigkill_process_group;
 use maki_protocol::{ApiError, StartConfig};
+use maki_storage::last_remote::{persist_last_remote, read_last_remote};
 use maki_storage::{StateDir, paths};
 use maki_ui::{LeftRemote, RemoteParams};
 use rustix::process::{Pid, Signal, kill_process, setsid};
@@ -41,7 +42,7 @@ use super::serve::{self, ClientSettings};
 use super::tui::read_initial_prompt;
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
-use crate::remote::Target;
+use crate::remote::{MAKI, MAKI_THERE, Target};
 use crate::{project_trust, resume, setup};
 
 const SSH: &str = "ssh";
@@ -132,17 +133,22 @@ const SSH_REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// Ends the options, so no host name or folder reads as one.
 const END_OF_OPTIONS: &str = "--";
-/// What runs there: the bridge to the host of the folder, which it starts.
-const REMOTE_COMMAND: [&str; 3] = ["maki", "attach", "--stdio"];
+/// What maki does there: the bridge to the host of the folder, which it starts.
+const BRIDGE_ARGS: [&str; 2] = ["attach", "--stdio"];
 /// Has the bridge exit with [`OPEN_QUESTION_EXIT_CODE`] and start nothing while the
 /// folder waits for an answer.
 const ASK: &str = "--ask";
 /// Has the bridge end no host of another wire. Only the first dial may, or two clients of two
 /// makis would end each other's in turn, for as long as both run.
 const REDIAL: &str = "--redial";
-const ASK_COMMAND: [&str; 3] = ["maki", "trust", "ask"];
+const ASK_ARGS: [&str; 2] = ["trust", "ask"];
 /// `EX_CONFIG`, which neither ssh nor a shell exits with by itself.
 const OPEN_QUESTION_EXIT_CODE: i32 = 78;
+/// What `env` exits with when it cannot run maki, or finds none.
+const NO_MAKI_EXIT_CODES: [i32; 2] = [126, 127];
+/// How a maki from before [`BRIDGE_ARGS`] refuses them.
+const USAGE_EXIT_CODE: i32 = 2;
+const INSTALL: &str = "curl -fsSL https://maki.sh/install.sh | sh";
 /// Ctrl+C at the question, which ends a local maki the same way.
 const INTERRUPTED_EXIT_CODE: i32 = 130;
 const TTY: &str = "/dev/tty";
@@ -150,6 +156,8 @@ const OPEN_FAILED: &str = "open the session on";
 const RESUME_WITH: &str = "\
     The session goes on there. Results of its background tasks go on to the model and\n\
     cost money. `maki serve stop` on that machine ends it. Resume it:\n\n";
+const NO_LAST_TARGET: &str =
+    "no session was opened with --remote yet. Name a host, like `maki --remote box`";
 const NOT_ASKED: &str = "ask whether to trust the folder on";
 const NO_PIPES: &str = "ssh started without its pipes";
 const UNREACHABLE: &str = "reach the maki host on";
@@ -269,9 +277,15 @@ impl Client {
         let first = ssh(can_answer);
         let dialer = Arc::clone(&first);
         let mut connected = RemoteHost::connect_to_stay(dialer).await;
-        if can_answer && connected.is_err() && first.found_a_question().await {
-            ask_there(host, folder).await?;
-            connected = RemoteHost::connect_to_stay(ssh(false)).await;
+        if connected.is_err()
+            && let Some(code) = first.unheard().await
+        {
+            if can_answer && code == OPEN_QUESTION_EXIT_CODE {
+                ask_there(host, folder).await?;
+                connected = RemoteHost::connect_to_stay(ssh(false)).await;
+            } else if let Some(way_out) = without_a_bridge(host, code) {
+                bail!(way_out);
+            }
         }
         let connected = reached(target, connected)?;
         hushed.store(true, Ordering::Release);
@@ -293,6 +307,36 @@ fn launcher() -> Result<Launcher> {
     Ok(Launcher::new(executable, env::vars_os()))
 }
 
+/// What to do about a host whose maki ended with `code` before it said a word, if that is
+/// for want of a maki that has the bridge.
+fn without_a_bridge(host: &str, code: i32) -> Option<String> {
+    let (wrong, command) = match code {
+        USAGE_EXIT_CODE => (
+            "has a maki that is too old for this one. Update it",
+            on_host(&asking_ssh(), host, &["update"]),
+        ),
+        code if NO_MAKI_EXIT_CODES.contains(&code) => (
+            "has no maki that runs. Install it",
+            format!("{SSH} {} {}", quoted(host), quoted(INSTALL)),
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "{host} {wrong}:\n  {command}\nThen start maki again"
+    ))
+}
+
+fn asking_ssh() -> String {
+    format!("{SSH} {WITH_TERMINAL}")
+}
+
+/// Has `ssh` run the maki of `host` on the arguments that follow. `sh` looks for it, since
+/// some login shells cannot read [`MAKI_THERE`], and each takes words in single quotes.
+fn run_maki_of<'a>(host: &str, ssh: &'a mut Command) -> &'a mut Command {
+    let script = quoted(&format!(r#"exec {MAKI_THERE} "$@""#));
+    ssh.args([END_OF_OPTIONS, host, "sh", "-c", &script, MAKI])
+}
+
 fn reached(target: &Target, connected: Result<RemoteHost, ApiError>) -> Result<RemoteHost> {
     connected.map_err(|e| Report::new(e).wrap_err(format!("{UNREACHABLE} {target}")))
 }
@@ -302,11 +346,9 @@ fn reached(target: &Target, connected: Result<RemoteHost, ApiError>) -> Result<R
 /// read, so this side has no word to pass on that could be taken for a yes.
 async fn ask_there(host: &str, folder: &Path) -> Result<()> {
     let mut command = Command::new(SSH);
-    command
-        .arg(WITH_TERMINAL)
-        .args(SSH_ARGS)
-        .args([END_OF_OPTIONS, host])
-        .args(ASK_COMMAND)
+    command.arg(WITH_TERMINAL).args(SSH_ARGS);
+    run_maki_of(host, &mut command)
+        .args(ASK_ARGS)
         .args([END_OF_OPTIONS, &quoted(&folder.to_string_lossy())])
         .kill_on_drop(true);
     prepare(&mut command, false);
@@ -344,9 +386,15 @@ pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Re
     Ok(())
 }
 
-/// `--remote`: the TUI on a session of `target`. However it ends, the session and its
-/// run go on there.
-pub async fn tui(mut cli: Cli, target: Target) -> Result<()> {
+/// `--remote`: the TUI on a session of `target`, or of the last one. However it ends, the
+/// session and its run go on there.
+pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
+    let target = match target {
+        Some(target) => target,
+        None => last_target()?,
+    };
+    // A refused open names it.
+    cli.remote = Some(Some(target.clone()));
     let prompt = read_initial_prompt(cli.initial_prompt.take())?;
     let client = Client::load(cli.no_jit).await?;
     let here = env::current_dir().context(CWD_GONE)?;
@@ -373,6 +421,17 @@ pub async fn tui(mut cli: Cli, target: Target) -> Result<()> {
     result
 }
 
+/// Says which one it is, as the user did not.
+fn last_target() -> Result<Target> {
+    let state = StateDir::resolve().context(NO_STATE_DIR)?;
+    let last = read_last_remote(&state).and_then(|target| target.parse::<Target>().ok());
+    let Some(target) = last else {
+        bail!(NO_LAST_TARGET);
+    };
+    say(&plain_text(&format!("maki: opening {target}\n")));
+    Ok(target)
+}
+
 async fn open_tui(
     client: &Client,
     cli: &Cli,
@@ -396,6 +455,8 @@ async fn open_tui(
     let opened = resume::open(&host, cli, &cwd, maki_ui::remote_policy(), config);
     let opened = opened.await;
     let session = opened.with_context(failed)?;
+    let state = StateDir::resolve().context(NO_STATE_DIR)?;
+    persist_last_remote(&state, &target.at(&cwd).to_string());
     let ClientSettings { storage, ui, .. } = &client.settings;
     Ok(RemoteParams {
         host: Arc::new(host),
@@ -403,7 +464,7 @@ async fn open_tui(
         session: session.info,
         asked_yolo: cli.yolo,
         asked_model: cli.model.clone(),
-        storage: StateDir::resolve().context(NO_STATE_DIR)?,
+        storage: state,
         ui_config: ui.clone(),
         max_log_bytes: storage.max_log_bytes,
         stop,
@@ -488,8 +549,8 @@ struct SessionFolder {
 /// How one ssh ended.
 #[derive(Clone, Default)]
 struct Heard {
-    /// The bridge stopped at the trust question of the folder.
-    question: bool,
+    /// What ssh exited with, if the host never said a word.
+    unheard: Option<i32>,
     /// The refusal of a login that no later try gets through without a person.
     refusal: Option<String>,
     /// The host answered, so the login worked.
@@ -510,12 +571,9 @@ impl Ssh {
         }
     }
 
-    /// Whether the last dial ended at the trust question.
-    async fn found_a_question(&self) -> bool {
-        match self.last() {
-            Some(last) => last.await.question,
-            None => false,
-        }
+    /// See [`Heard::unheard`].
+    async fn unheard(&self) -> Option<i32> {
+        self.last()?.await.unheard
     }
 
     fn last(&self) -> Option<Shared<BoxFuture<'static, Heard>>> {
@@ -554,9 +612,8 @@ impl Ssh {
             command.args(REDIAL_ARGS).env(var, nothing);
         }
         let SessionFolder { path, asks } = &self.session;
-        command
-            .args([END_OF_OPTIONS, &self.host])
-            .args(REMOTE_COMMAND)
+        run_maki_of(&self.host, &mut command)
+            .args(BRIDGE_ARGS)
             .args((*asks && !redial).then_some(ASK))
             .args(redial.then_some(REDIAL))
             .args([END_OF_OPTIONS, &quoted(&path.to_string_lossy())])
@@ -644,11 +701,11 @@ impl Dialer for Ssh {
 
     fn ways_out(&self) -> String {
         let folder = self.session.path.to_string_lossy();
-        let asking = format!("{SSH} {WITH_TERMINAL}");
-        let update = on_host(&asking, &self.host, &["maki", "update"]);
+        let asking = asking_ssh();
+        let update = on_host(&asking, &self.host, &["update"]);
         let local = format!("local:{folder}");
-        let work_there = on_host(&asking, &self.host, &["maki", "--remote", &local]);
-        let stop = on_host(SSH, &self.host, &["maki", "serve", "stop", &folder]);
+        let work_there = on_host(&asking, &self.host, &["--remote", &local]);
+        let stop = on_host(SSH, &self.host, &["serve", "stop", &folder]);
         format!(
             "Update the older one, there or here, or work with the maki that is there:\n  \
              {update}\n  maki update\n  {work_there}\n\
@@ -659,14 +716,12 @@ impl Dialer for Ssh {
     }
 }
 
-/// `words` as a person types them here to run them on `host`: one shell reads them there, and
-/// the one here reads what is typed.
-fn on_host(ssh: &str, host: &str, words: &[&str]) -> String {
-    let command: Vec<String> = words.iter().map(|word| quoted(word)).collect();
-    let is_plain = command == words;
-    let command = command.join(" ");
-    let command = if is_plain { command } else { quoted(&command) };
-    format!("{ssh} {} {command}", quoted(host))
+/// What a person types here to run the maki of `host` on `args`: one shell reads them there,
+/// and the one here reads what is typed.
+fn on_host(ssh: &str, host: &str, args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|arg| quoted(arg)).collect();
+    let command = format!("{MAKI_THERE} {}", args.join(" "));
+    format!("{ssh} {} {}", quoted(host), quoted(&command))
 }
 
 /// Listens to one ssh until it ended. Its refusal is `None` when its link was lost or let
@@ -706,7 +761,7 @@ async fn hear_out(
         ..
     } = words;
     Heard {
-        question: unheard == Some(OPEN_QUESTION_EXIT_CODE),
+        unheard,
         refusal: refusal.filter(|_| unheard == Some(SSH_FAILED)),
         answered,
         shut_out: unheard.is_some_and(|code| logged_in || code != SSH_FAILED),
@@ -837,7 +892,7 @@ mod tests {
     use std::fs::{self, File, Permissions};
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command as StdCommand;
     use std::thread;
 
@@ -857,7 +912,16 @@ mod tests {
     const FOLDER: &str = "/srv/it's; reboot #";
     const QUOTE_BEHIND_BACKSLASH: &str = r"/srv/ \'; reboot #";
     const QUOTED_FOLDER: &str = r"'/srv/it'\''s; reboot #'";
+    /// What goes in front of the arguments of the maki there.
+    const RUNS_MAKI: &str =
+        r#"sh -c 'exec env PATH="$PATH"":$HOME/.local/bin:$HOME/.cargo/bin" maki "$@"' maki"#;
+    const THERE_PLACEHOLDER: &str = "{maki}";
     const PATH_VAR: &str = "PATH";
+    const HOME_VAR: &str = "HOME";
+    const BIN: &str = "bin";
+    const INSTALLED: &str = ".local/bin";
+    const TOOLS: [&str; 2] = ["/bin/sh", "/usr/bin/env"];
+    const SAYS_ITS_ARGS: &str = "#!/bin/sh\necho \"$@\"\n";
     const CALLS: &str = "calls";
     const USER_ASKPASS: &str = "window";
     const ACT: &str = "act";
@@ -1153,7 +1217,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
                 SSH_REDIAL_TIMEOUT
             ]
         );
-        let bridge = format!("-- {HOST} maki attach --stdio");
+        let bridge = format!("-- {HOST} {RUNS_MAKI} attach --stdio");
         let (options, redial) = (SSH_ARGS.join(" "), REDIAL_ARGS.join(" "));
         assert!(options.contains(COMPRESSED));
         assert_eq!(
@@ -1198,13 +1262,13 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         first.chain([(*last).to_owned()]).collect()
     }
 
-    /// Which command each ssh ran on the host, and whether it had a terminal there.
+    /// What each ssh had maki do on the host, and whether it had a terminal there.
     fn commands(fake: &FakeSsh) -> Vec<String> {
         let calls = fake.calls().into_iter();
         let options = SSH_ARGS.join(" ");
         calls
             .map(|call| {
-                let call = call.replace(&format!(" {options} -- {HOST}"), "");
+                let call = call.replace(&format!(" {options} -- {HOST} {RUNS_MAKI}"), "");
                 call.replace(&format!(" -- {QUOTED_FOLDER} [{USER_ASKPASS}]"), "")
             })
             .collect()
@@ -1223,9 +1287,9 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         assert_eq!(
             commands(&fake),
             [
-                "-T maki attach --stdio --ask",
-                "-t maki trust ask",
-                "-T maki attach --stdio",
+                "-T attach --stdio --ask",
+                "-t trust ask",
+                "-T attach --stdio",
             ]
         );
     }
@@ -1306,16 +1370,16 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
 
     /// Each line as he types it, whatever the folder is called.
     #[test_case("/srv/app", [
-        "ssh -t box maki update",
+        "ssh -t box '{maki} update'",
         "maki update",
-        "ssh -t box maki --remote local:/srv/app",
-        "ssh box maki serve stop /srv/app",
+        "ssh -t box '{maki} --remote local:/srv/app'",
+        "ssh box '{maki} serve stop /srv/app'",
     ] ; "a_plain_folder")]
     #[test_case("/srv/my app", [
-        "ssh -t box maki update",
+        "ssh -t box '{maki} update'",
         "maki update",
-        r"ssh -t box 'maki --remote '\''local:/srv/my app'\'''",
-        r"ssh box 'maki serve stop '\''/srv/my app'\'''",
+        r"ssh -t box '{maki} --remote '\''local:/srv/my app'\'''",
+        r"ssh box '{maki} serve stop '\''/srv/my app'\'''",
     ] ; "a_folder_two_shells_would_split")]
     fn a_host_of_another_wire_names_the_ways_out(folder: &str, commands: [&str; 4]) {
         let session = SessionFolder {
@@ -1324,7 +1388,64 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         };
         let said = Ssh::to(HOST, session, Arc::default()).ways_out();
         let typed = said.lines().filter_map(|line| line.strip_prefix("  "));
+        let commands = commands.map(|command| command.replace(THERE_PLACEHOLDER, MAKI_THERE));
         assert_eq!(typed.collect::<Vec<_>>(), commands, "{said}");
+    }
+
+    #[test_case(127, "ssh box 'curl -fsSL https://maki.sh/install.sh | sh'" ; "a_host_without_maki_names_the_install_command")]
+    #[test_case(126, "ssh box 'curl -fsSL https://maki.sh/install.sh | sh'" ; "one_that_does_not_run")]
+    #[test_case(2, "ssh -t box '{maki} update'" ; "one_from_before_the_bridge")]
+    #[tokio::test]
+    async fn a_host_without_the_bridge_names_the_one_command(code: i32, command: &str) {
+        let fake = FakeSsh::new();
+        fake.acts(&says(&[NOT_FOUND], code));
+
+        let failed = connected(true).await.err().expect(REACHED).to_string();
+
+        let typed = failed.lines().filter_map(|line| line.strip_prefix("  "));
+        let command = command.replace(THERE_PLACEHOLDER, MAKI_THERE);
+        assert_eq!(typed.collect::<Vec<_>>(), [command], "{failed}");
+        assert_eq!(fake.calls().len(), 1, "{KNOCKED_AGAIN}");
+    }
+
+    /// Both what a dial runs and what a person types, by the login shell of a host whose
+    /// `PATH` has the tools of the system alone. A shell that is not installed is skipped.
+    #[test_case("/bin/sh" ; "sh")]
+    #[test_case("/usr/bin/zsh" ; "zsh")]
+    #[test_case("/usr/bin/fish" ; "fish")]
+    #[test_case("/usr/bin/tcsh" ; "tcsh")]
+    fn maki_is_found_where_it_gets_installed(shell: &str) {
+        if !Path::new(shell).exists() {
+            return;
+        }
+        let home = TempDir::new().unwrap();
+        let [bin, installed] = [BIN, INSTALLED].map(|dir| home.path().join(dir));
+        fs::create_dir(&bin).unwrap();
+        for tool in TOOLS {
+            symlink(tool, bin.join(Path::new(tool).file_name().unwrap())).unwrap();
+        }
+        fs::create_dir_all(&installed).unwrap();
+        let maki = installed.join(MAKI);
+        fs::write(&maki, SAYS_ITS_ARGS).unwrap();
+        fs::set_permissions(&maki, Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        let mut dial = Command::new(SSH);
+        run_maki_of(HOST, &mut dial).args(BRIDGE_ARGS);
+        let dialed = dial.as_std().get_args().map(|arg| arg.to_str().unwrap());
+        // Behind the `--` and the host.
+        let dialed: Vec<&str> = dialed.skip(2).collect();
+        let typed = shell_words::split(&on_host(SSH, HOST, &BRIDGE_ARGS)).unwrap();
+
+        for command in [dialed.join(" "), typed[2..].join(" ")] {
+            let ran = StdCommand::new(shell)
+                .args(["-c", &command])
+                .env_clear()
+                .env(HOME_VAR, home.path())
+                .env(PATH_VAR, &bin)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert_eq!(said.trim_end(), BRIDGE_ARGS.join(" "), "{ran:?}");
+        }
     }
 
     #[tokio::test]

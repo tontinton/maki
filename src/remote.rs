@@ -15,7 +15,12 @@ const FOLDER_SEPARATOR: char = ':';
 /// The home there. The quotes around a folder keep the shell there from reading it.
 const HOME_MARK: &str = "~";
 const SAME_FOLDER: &str = ".";
-const SCRIPT: &str = "maki -p";
+pub const MAKI: &str = "maki";
+/// [`MAKI`] of an ssh host, for whatever shell reads it there. ssh runs no login shell, so
+/// the `PATH` often lacks where `install.sh` and `cargo install` put maki. fish knows no
+/// `${PATH}`, and tcsh takes a colon right behind a name for a modifier, hence the quotes
+/// between the two.
+pub const MAKI_THERE: &str = r#"env PATH="$PATH"":$HOME/.local/bin:$HOME/.cargo/bin" maki"#;
 
 /// A machine that keeps sessions running, and a folder of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +40,10 @@ pub enum Target {
 pub enum TargetError {
     #[error("name a host, like `box` or `box:src/app`")]
     NoHost,
+    #[error(
+        "a target is `box`, `box:src/app`, or nothing for the last one. A prompt goes ahead of the flag, like `maki \"fix the tests\" --remote`"
+    )]
+    NotAHost,
 }
 
 impl Target {
@@ -50,16 +59,22 @@ impl Target {
         }
     }
 
-    /// The command that opens `session` in the TUI again, which it prints as
-    /// it exits. It names the `folder` of the session, or a shell in another
-    /// one would move it there.
-    pub fn resume_command(&self, session: &str, folder: &Path) -> String {
+    /// The same machine, at the full path `folder`.
+    pub fn at(&self, folder: &Path) -> Self {
         let mut target = self.clone();
         if folder.is_absolute() {
             let (Self::Ssh { folder: named, .. } | Self::Local { folder: named }) = &mut target;
             *named = Some(folder.to_owned());
         }
-        format!("maki --remote {} -r {session}", quote(&target.to_string()))
+        target
+    }
+
+    /// The command that opens `session` in the TUI again, which it prints as
+    /// it exits. It names the `folder` of the session, or a shell in another
+    /// one would move it there.
+    pub fn resume_command(&self, session: &str, folder: &Path) -> String {
+        let target = self.at(folder).to_string();
+        format!("maki --remote {} -r {session}", quote(&target))
     }
 
     /// The host in the status bar, in front of the folder.
@@ -73,15 +88,17 @@ impl Target {
 
     /// What a script runs instead of `--remote`.
     pub fn script_command(&self) -> String {
-        let (Self::Ssh { folder, .. } | Self::Local { folder }) = self;
-        let script = folder.as_ref().map_or_else(
-            || SCRIPT.to_owned(),
-            |folder| format!("cd {} && {SCRIPT}", quote(&folder.to_string_lossy())),
-        );
-        match (self, folder) {
-            (Self::Local { .. }, _) => script,
-            (Self::Ssh { host, .. }, None) => format!("ssh {} {script}", quote(host)),
-            (Self::Ssh { host, .. }, Some(_)) => format!("ssh {} {}", quote(host), quote(&script)),
+        let (host, folder, maki) = match self {
+            Self::Ssh { host, folder } => (Some(host), folder, MAKI_THERE),
+            Self::Local { folder } => (None, folder, MAKI),
+        };
+        let script = match folder {
+            Some(folder) => format!("cd {} && {maki} -p", quote(&folder.to_string_lossy())),
+            None => format!("{maki} -p"),
+        };
+        match host {
+            Some(host) => format!("ssh {} {}", quote(host), quote(&script)),
+            None => script,
         }
     }
 }
@@ -93,6 +110,11 @@ impl FromStr for Target {
         let (host, folder) = raw.split_once(FOLDER_SEPARATOR).unwrap_or((raw, ""));
         if host.is_empty() {
             return Err(TargetError::NoHost);
+        }
+        // Else ssh would look for a host that is called like the start of a prompt or a path.
+        let is_text = |symbol: char| symbol.is_whitespace() || symbol == '/';
+        if host.contains(is_text) || folder.starts_with(char::is_whitespace) {
+            return Err(TargetError::NotAHost);
         }
         let folder = (!folder.is_empty()).then(|| Path::new(folder));
         Ok(match host {
@@ -139,6 +161,7 @@ mod tests {
     const HERE: &str = "/home/me/here";
     const HOME: &str = "/home/me";
     const SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
+    const THERE_PLACEHOLDER: &str = "{maki}";
 
     fn local(folder: Option<&str>) -> Target {
         Target::Local {
@@ -173,6 +196,10 @@ mod tests {
 
     #[test_case("", TargetError::NoHost ; "nothing")]
     #[test_case(":/srv/app", TargetError::NoHost ; "no_host")]
+    #[test_case("fix it", TargetError::NotAHost ; "a_prompt")]
+    #[test_case("fix: the tests", TargetError::NotAHost ; "a_prompt_with_a_colon")]
+    #[test_case("src/main.rs:12 panics", TargetError::NotAHost ; "a_prompt_about_a_file")]
+    #[test_case("../lib", TargetError::NotAHost ; "a_folder_alone")]
     fn a_bad_target_says_what_to_write(raw: &str, expected: TargetError) {
         assert_eq!(raw.parse::<Target>(), Err(expected));
     }
@@ -209,11 +236,12 @@ mod tests {
         assert_eq!(target.resume_command(SESSION, Path::new(folder)), expected);
     }
 
-    #[test_case("me@box", "ssh me@box maki -p" ; "a_host")]
-    #[test_case("box:/srv/app", "ssh box 'cd /srv/app && maki -p'" ; "a_host_and_folder")]
+    #[test_case("me@box", "ssh me@box '{maki} -p'" ; "a_host")]
+    #[test_case("box:/srv/app", "ssh box 'cd /srv/app && {maki} -p'" ; "a_host_and_folder")]
     #[test_case("local", "maki -p" ; "this_machine")]
     #[test_case("local:/srv/app", "cd /srv/app && maki -p" ; "a_folder_of_this_machine")]
     fn a_script_runs(target: &str, expected: &str) {
+        let expected = expected.replace(THERE_PLACEHOLDER, MAKI_THERE);
         assert_eq!(target.parse::<Target>().unwrap().script_command(), expected);
     }
 }

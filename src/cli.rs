@@ -25,6 +25,8 @@ const HOST_PROMPT_PATHS: &[RunPath] = &[
     RunPath::Acp,
     RunPath::SystemPromptPreview,
 ];
+/// Stands for the host of a target nobody named.
+const ANY_HOST: &str = "HOST";
 
 /// Where a run goes, for flags only some paths read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -206,11 +208,12 @@ pub struct Cli {
     pub include_partial_messages: bool,
 
     /// Open the TUI on a session that runs in the background: `host[:folder]`
-    /// over ssh, or `local[:folder]` on this machine. The session goes on there
-    /// if the link drops or maki quits. This is a preview. A script runs
+    /// over ssh, or `local[:folder]` on this machine. Without a target it is
+    /// the last one, and a prompt goes ahead of the flag. The session goes on
+    /// there if the link drops or maki quits. This is a preview. A script runs
     /// `ssh host maki -p` instead
     #[arg(long, value_name = "TARGET")]
-    pub remote: Option<Target>,
+    pub remote: Option<Option<Target>>,
 
     /// How long --print, SDK mode and --exit-on-done stay up for background
     /// tasks once their input ends. Each result that comes back in time wakes
@@ -416,7 +419,11 @@ impl Cli {
     /// cannot tell a script what to run instead.
     pub fn check_remote_flags(&self) -> Result<()> {
         if let Some(target) = self.remote.as_ref().filter(|_| self.print) {
-            let instead = target.script_command();
+            let any = || Target::Ssh {
+                host: ANY_HOST.into(),
+                folder: None,
+            };
+            let instead = target.clone().unwrap_or_else(any).script_command();
             bail!(
                 "--remote only opens the TUI. A script runs maki on the host: `{instead}`, with its input on stdin"
             );
@@ -434,8 +441,9 @@ impl Cli {
             ("no-commands", self.no_commands),
             ("trust", self.trust),
             ("no-plugins", self.no_plugins),
-            ("session-id", self.session_id.is_some()),
-            ("fork-session", self.fork_session),
+            // An editor picks its sessions itself.
+            ("session-id", self.session_id.is_some() && attached),
+            ("fork-session", self.fork_session && attached),
             ("exit-on-done", self.exit_on_done),
             // An editor's sessions do get it.
             (
@@ -740,11 +748,15 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::remote::TargetError;
 
     const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
     const GENERATED_HELP: &str = "help";
     const APPEND: &str = "You review the auth module only.";
     const REPLACE: &str = "You are a reviewer.";
+    const PROMPT: &str = "fix it";
+    const NO_REMOTE: &str = "--remote was not read";
+    const NOT_REFUSED: &str = "a prompt was taken for a host";
     /// Visible flags `Cli::scoped_flags` leaves out: every run path reads them
     /// where they mean something, or they only shape output.
     const UNGUARDED_FLAGS: &[&str] = &[
@@ -898,22 +910,53 @@ mod tests {
         assert_eq!(checked.err().map(|e| e.flag), rejected);
     }
 
+    #[test_case(&["--remote"], None, None ; "alone")]
+    #[test_case(&["--remote", "-c"], None, None ; "with_its_newest_session")]
+    #[test_case(&["--remote", "box", PROMPT], Some("box"), Some(PROMPT) ; "a_prompt_behind_a_target")]
+    #[test_case(&[PROMPT, "--remote"], None, Some(PROMPT) ; "a_prompt_ahead_of_the_flag")]
+    #[test_case(&["--remote", "--", PROMPT], None, Some(PROMPT) ; "a_prompt_behind_the_options")]
+    fn remote_takes_a_target_or_the_last_one(
+        args: &[&str],
+        target: Option<&str>,
+        prompt: Option<&str>,
+    ) {
+        let cli = parse(args);
+        let named = cli.remote.expect(NO_REMOTE);
+        assert_eq!(named.map(|named| named.to_string()).as_deref(), target);
+        assert_eq!(cli.initial_prompt.as_deref(), prompt);
+    }
+
+    #[test]
+    fn a_prompt_is_never_taken_for_a_host() {
+        let Err(refused) = Cli::try_parse_from(["maki", "--remote", PROMPT]) else {
+            panic!("{NOT_REFUSED}");
+        };
+        let refused = refused.to_string();
+        assert!(
+            refused.contains(&TargetError::NotAHost.to_string()),
+            "{refused}"
+        );
+    }
+
     /// The refusal names `rejected`: the flag, or for a script what it runs
     /// instead.
-    #[test_case(&["-p", "--remote", "box"], Some("`ssh box maki -p`") ; "print")]
-    #[test_case(&["-p", "--input-format", "stream-json", "--remote", "box"], Some("`ssh box maki -p`") ; "sdk")]
+    #[test_case(&["-p", "--remote", "box"], Some("`ssh box 'env PATH=") ; "print")]
+    #[test_case(&["-p", "--remote"], Some("`ssh HOST 'env PATH=") ; "print_without_a_target")]
+    #[test_case(&["-p", "--input-format", "stream-json", "--remote", "box"], Some("`ssh box 'env PATH=") ; "sdk")]
     #[test_case(&["-p", "--max-turns", "3"], None ; "local_print")]
     #[test_case(&["--remote", "box", "-m", "a/b", "--yolo", "-c"], None ; "tui")]
     #[test_case(&["--remote", "box:/srv/app", "-r", SESSION_ID], None ; "tui_resume")]
     #[test_case(&["--remote", "box", "--append-system-prompt", APPEND], Some("--append-system-prompt") ; "tui_append")]
     #[test_case(&["--remote", "box", "--trust"], Some("--trust") ; "tui_trust")]
     #[test_case(&["--remote", "box", "--no-plugins"], Some("--no-plugins") ; "tui_no_plugins")]
-    #[test_case(&["--remote", "box", "--session-id", SESSION_ID], Some("--session-id") ; "tui_session_id")]
-    #[test_case(&["--remote", "box", "-c", "--fork-session"], Some("--fork-session") ; "tui_fork")]
+    #[test_case(&["--remote", "box", "--session-id", SESSION_ID], None ; "tui_session_id")]
+    #[test_case(&["--remote", "box", "-c", "--fork-session"], None ; "tui_fork")]
     #[test_case(&["--remote", "box", "--exit-on-done"], Some("--exit-on-done") ; "tui_exit_on_done")]
     #[test_case(&["--remote", "box", "--background-timeout", "9"], Some("--background-timeout") ; "tui_background_timeout")]
     #[test_case(&["acp", "--attach"], None ; "attached")]
     #[test_case(&["--background-timeout", "0", "acp", "--attach"], None ; "attached_background_timeout")]
+    #[test_case(&["--session-id", SESSION_ID, "acp", "--attach"], Some("--session-id") ; "attached_session_id")]
+    #[test_case(&["-c", "--fork-session", "acp", "--attach"], Some("--fork-session") ; "attached_fork")]
     #[test_case(&["--trust", "acp", "--attach"], Some("--trust") ; "attached_trust")]
     #[test_case(&["--no-plugins", "acp", "--attach"], Some("--no-plugins") ; "attached_no_plugins")]
     fn what_never_reaches_a_host_is_refused(args: &[&str], rejected: Option<&str>) {

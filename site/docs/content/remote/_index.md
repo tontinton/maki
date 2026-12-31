@@ -73,12 +73,14 @@ maki --remote devbox:src/app                   # in ~/src/app there
 maki --remote devbox:/srv/app -c               # the newest session of /srv/app
 maki --remote devbox -r <id>                   # one by id
 maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
+maki --remote -c                               # the newest session where you were last
 ```
 
 `--remote` takes one target:
 
 | Target | Reaches |
 |--------|---------|
+| none | The machine and folder where `--remote` last opened a session. Maki prints which one it is |
 | `host` | `host` over ssh, in the same folder as here. From `~/src/app` that is `~/src/app` there, and outside of your home it is the same absolute path |
 | `host:src/app`, `host:~/src/app` | `src/app` in your home there |
 | `host:/srv/app` | `/srv/app` there |
@@ -87,7 +89,9 @@ maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
 
 `host` is anything `ssh` takes, like `me@devbox` or a `Host` alias from `~/.ssh/config`. An ssh host that is named `local` is `me@local` here.
 
-Beside the target, the TUI takes `-c`, `-r`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
+Maki reads the word behind `--remote` as the target. To send a prompt to the last one, put it ahead of the flag: `maki "fix the tests" --remote`.
+
+Beside the target, the TUI takes `-c`, `-r`, `--fork-session`, `--session-id`, `-m`, `--yolo` and a prompt. Any other flag that shapes a run is refused with a message. The theme and the rest of `ui` come from this machine's global `init.lua`, and everything else comes from the host.
 
 Quitting leaves the session as it is, and a run goes on. Maki then prints the command that opens the session again, and any prompt that never got there. The draft in the input comes back with the session.
 
@@ -194,7 +198,8 @@ After `maki serve stop` or a crash the editor says that the thread is lost. Open
 
 ## On the host
 
-- `maki` must be on the `PATH` of a non-interactive ssh shell. Check with `ssh devbox maki --version`.
+- `--remote` looks for Maki on the `PATH` of a non-interactive ssh shell, then in `~/.local/bin` and `~/.cargo/bin`. If it finds none, or one that is too old, it prints the command that installs or updates it.
+- Commands in these docs like `ssh devbox maki serve status` need Maki on that `PATH`. Else write the full path, as in `ssh devbox .local/bin/maki serve status`.
 - Some systems end all processes of a user at logout (`KillUserProcesses=yes` of systemd). There a dropped link ends the host too. Run `loginctl enable-linger` once, or set `KillUserProcesses=no`.
 - `maki trust remove` stops the hosts of the project before it returns. `maki trust add` stops those without work, so the next client gets one that loads the project config. A host at work goes on as it is, and the trust counts from its next start.
 - What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters. During a redial it goes to the log.

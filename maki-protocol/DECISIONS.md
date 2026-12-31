@@ -1033,7 +1033,7 @@ redials, so the transport only has to carry bytes.
   first dial of a `--remote` whose user has one names the folder of the session and `--ask`:
   `maki attach --stdio --ask -- <folder>`. If a start in the folder would ask, by the store
   and the global `init.lua` of that host, the bridge exits with code 78 and starts nothing.
-  The client then runs `ssh -t <host> maki trust ask -- <folder>` on the plain terminal. That
+  The client then runs `maki trust ask -- <folder>` by `ssh -t` on the plain terminal. That
   hidden command draws the card of a local start and records the answer. After any answer,
   "not now" too, the client dials once more without `--ask`, and the host does what its store
   says. Ctrl+C at the card, a question that fails or a second code 78 end the client.
@@ -1042,6 +1042,13 @@ redials, so the transport only has to carry bytes.
   was drawn, as one `y` runs code. For `local` the client asks by itself before it dials.
 - **No redial asks.** It has no terminal and never sends `--ask`. A host that has to start
   then goes on without an answer (decision 10), and so does one for `maki acp --attach`.
+- **Finding maki.** ssh runs no login shell, so its `PATH` often lacks `~/.local/bin`, where
+  `install.sh` puts maki. Each ssh runs `sh -c 'exec env PATH=... maki "$@"' maki ...` with that
+  folder and `~/.cargo/bin` behind the `PATH`. Commands for a person to type carry the same `env
+  PATH=...`, which sh, fish and tcsh read alike. If the first ssh ends with 126 or 127, or with 2 as
+  a maki from before the bridge does, the client prints the one command that installs or updates it.
+- **No target** is the last one a session opened on, from the file `last-remote` in the state
+  directory of the client, with the full folder.
 - **ssh.** The first ssh keeps the terminal, so a password, second factor or key touch
   reaches the user. Its dial gets a handshake deadline of its own, 10 minutes, long
   enough for that and for a host that installs its plugins. `local` gets 2 minutes. ssh runs with
@@ -1085,7 +1092,8 @@ redials, so the transport only has to carry bytes.
   that machine a client that was not updated either goes on with the old host, until it ends.
 - **Only the first dial ends a host.** A redial says `--redial` to the bridge. Two clients of two
   makis would else end each other's host in turn, each time the other dials.
-- **The refusal** names both versions, then each way out as he types it, with his host and folder:
+- **The refusal** names both versions, then each way out as he types it, with his host and folder,
+  and with the `env PATH=...` that is left out here:
   `ssh -t box maki update` or `maki update` for the older side, `ssh -t box maki --remote
   local:/srv/app` to work at once, since the maki over there speaks the wire of its host, and `ssh
   box maki serve stop /srv/app` for a run that keeps an old host up. At the first dial it stands on
@@ -2032,8 +2040,9 @@ the same script on the host without any of that, and nothing needed more.
 - A run no longer goes on when the link of its script drops. Whoever needs that runs `maki -p` in
   `tmux` or under a service manager on the host.
 - What stays refused with `--remote` and `maki acp --attach` is one list, for one reason: the flag
-  does not reach a session that runs in a host. `--session-id`, `--fork-session` and `--exit-on-done` are
-  on it for the editor too, which dropped them before.
+  does not reach a session that runs in a host. `--exit-on-done` is on it for the editor too, which
+  dropped it before. `--session-id` and `--fork-session` are on it for the editor alone, which picks
+  its sessions itself. The host does what they say for a TUI.
 
 ## 41. ACP v2 is parked
 
