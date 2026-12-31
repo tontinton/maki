@@ -581,6 +581,7 @@ impl<'a> Hook<'a> {
             tool_kind: self.layer.native.as_deref().and_then(Tool::tool_kind),
             input,
             session_id: self.ctx.session_id.as_ref().map(SessionRef::as_str),
+            model: self.ctx.model.spec(),
             origin: self.layer.origin,
             output_mode: self.ctx.output_mode,
             authority: self.layer.authority,

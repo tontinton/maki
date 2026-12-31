@@ -105,6 +105,10 @@ pub struct HookCall<'a> {
     /// has to stash the call that produced it.
     pub input: Option<&'a Value>,
     pub session_id: Option<&'a str>,
+    /// The `provider/id` of the model the calling agent runs with. A subagent
+    /// reports its own model, so a layer credits the agent that produced the
+    /// call, never the focused session's.
+    pub model: String,
     pub origin: CallOrigin,
     pub output_mode: ToolOutputMode,
     pub authority: Authority,

@@ -381,6 +381,16 @@ impl UserData for LuaCtx {
             Ok(this.agent().and_then(|agent| agent.tool_use_id.clone()))
         });
 
+        // The `provider/id` of the model the calling agent runs with, as this
+        // run resolved it, so a subagent is credited with its own model rather
+        // than the focused session's. Outside a handler it returns `(nil, err)`.
+        methods.add_method("model_spec", |_, this, ()| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("model_spec"));
+            };
+            Ok((Some(agent.model.spec()), None))
+        });
+
         methods.add_method("restore_reason", |_, this, ()| {
             let Some(reason) = this.restore_reason() else {
                 return Ok(this.cap_err_pair("restore_reason"));
@@ -783,6 +793,41 @@ mod tests {
             error
                 .expect("a restore ctx has no gauge")
                 .contains("context_usage")
+        );
+    }
+
+    /// `ctx:model_spec()` is the `provider/id` of the agent that called the
+    /// tool, so a subagent is credited with the model it actually runs with.
+    #[test]
+    fn model_spec_reports_the_calling_agents_own_model() {
+        let tool_ctx = populated_ctx();
+        let expected = tool_ctx.model.spec();
+        let lua = Lua::new();
+        let ctx = lua.create_userdata(LuaCtx::handler(&tool_ctx)).unwrap();
+
+        let (spec, error): (Option<String>, Option<String>) = lua
+            .load("local ctx = ... return ctx:model_spec()")
+            .call(&ctx)
+            .unwrap();
+        assert!(error.is_none());
+        assert_eq!(spec.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn model_spec_is_a_capability_error_without_a_run() {
+        let lua = Lua::new();
+        let ctx = lua
+            .create_userdata(LuaCtx::restore(RestoreCtx::default()))
+            .unwrap();
+        let (spec, error): (Option<String>, Option<String>) = lua
+            .load("local ctx = ... return ctx:model_spec()")
+            .call(&ctx)
+            .unwrap();
+        assert!(spec.is_none());
+        assert!(
+            error
+                .expect("a restore ctx has no model")
+                .contains("model_spec")
         );
     }
 

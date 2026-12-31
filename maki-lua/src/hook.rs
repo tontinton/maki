@@ -121,6 +121,7 @@ impl ToolHook for SlotHook {
                 "tool_kind": call.tool_kind,
                 "input": call.input,
                 "session_id": call.session_id,
+                "model": call.model,
                 "origin": call.origin.as_str(),
                 "output_mode": call.output_mode.as_str(),
                 "receipt": call.receipt,

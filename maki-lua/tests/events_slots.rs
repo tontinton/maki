@@ -718,6 +718,7 @@ const SLOT_TOOL: &str = "slotted";
 const COMMAND_FIELD: &str = "command";
 const ARGV_FIELD: &str = "argv";
 const TOOL_ID: &str = "t1";
+const MODEL_SPEC: &str = "anthropic/test-model";
 const GUARDED_TOOL: &str = "guarded";
 const LAYER_PLUGIN: &str = "policy_layer";
 const HIJACKED: &str = "hijacked";
@@ -768,6 +769,7 @@ fn call_of<'a>(
         tool_kind: None,
         input: None,
         session_id: None,
+        model: MODEL_SPEC.to_string(),
         origin,
         output_mode: ToolOutputMode::Compact,
         authority,
@@ -2980,9 +2982,10 @@ fn a_tool_slot_that_names_no_stage_never_fires() {
     assert_eq!(input(&reg, SLOT_TOOL, COMMAND), PASS_THROUGH);
 }
 
-/// What a layer is told about the call it filters. `origin` is the one field it
-/// cannot get anywhere else, and it says whether the model asked for this call
-/// or another tool did.
+/// What a layer is told about the call it filters. `origin` and `model` are
+/// fields it cannot get anywhere else: `origin` says whether the model asked
+/// for this call or another tool did, and `model` names the agent that runs,
+/// a subagent's own model included.
 #[test_case(CallOrigin::Model, "model" ; "model")]
 #[test_case(CallOrigin::Nested, "nested" ; "nested")]
 fn the_ctx_table_names_the_call(origin: CallOrigin, expected_origin: &str) {
@@ -2995,14 +2998,17 @@ fn the_ctx_table_names_the_call(origin: CallOrigin, expected_origin: &str) {
             SLOT_TOOL,
             HookStage::Input,
             &format!(
-                r#"value.{COMMAND_FIELD} = ctx.tool_id .. "|" .. ctx.origin; return prev(value, ctx)"#
+                r#"value.{COMMAND_FIELD} = ctx.tool_id .. "|" .. ctx.origin .. "|" .. ctx.model; return prev(value, ctx)"#
             ),
         ),
     );
 
     assert_eq!(
         input_from(&reg, SLOT_TOOL, origin, COMMAND),
-        (Some(format!("{TOOL_ID}|{expected_origin}")), None)
+        (
+            Some(format!("{TOOL_ID}|{expected_origin}|{MODEL_SPEC}")),
+            None
+        )
     );
 }
 
