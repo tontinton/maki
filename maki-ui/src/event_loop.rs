@@ -44,7 +44,9 @@ use maki_providers::{Model, ModelError, ModelTier, Role};
 use maki_server::AttachingHost;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, MakiIdParseError};
+use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
+use maki_storage::paths::project_root;
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -767,6 +769,8 @@ impl SpawnCtx {
         model: &Model,
     ) -> SessionTab {
         let (session, claimed) = open.split();
+        let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(&session.cwd));
+        let project = project_root(&folder);
         let mut app = App::new(
             model,
             session,
@@ -780,7 +784,7 @@ impl SpawnCtx {
             self.input_rules_reader.clone(),
             Arc::clone(&self.storage_writer),
             self.ui_config.clone(),
-            self.input_history_size,
+            InputHistory::load(&self.storage, project, self.input_history_size),
             host.permissions(),
             Arc::clone(&self.custom_commands),
             self.lua_event_handle.clone(),
@@ -813,6 +817,7 @@ impl SpawnCtx {
             storage: self.storage.clone(),
             storage_writer: Arc::clone(&self.storage_writer),
             ui_config: self.ui_config.clone(),
+            input_history_size: self.input_history_size,
             host: Arc::clone(&there.name),
             link: there.link.clone(),
         };
@@ -1296,6 +1301,7 @@ impl<'t> EventLoop<'t> {
             asked_model,
             storage,
             ui_config,
+            input_history_size,
             max_log_bytes: _,
             stop,
         } = params;
@@ -1315,7 +1321,7 @@ impl<'t> EventLoop<'t> {
             model_policy: Arc::default(),
             storage,
             ui_config,
-            input_history_size: 0,
+            input_history_size,
             custom_commands: Arc::from([]),
             lua_command_reader: LuaCommandReader::empty(),
             keymap_reader: KeymapReader::empty(),
@@ -2058,6 +2064,7 @@ impl<'t> EventLoop<'t> {
             self.sessions[idx].attach(claimed);
             idx
         } else if let Some(host) = self.ctx.here() {
+            focused.app.save_input_history();
             let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
             if asker.focus {
                 self.set_focused(idx);
@@ -2293,7 +2300,9 @@ impl<'t> EventLoop<'t> {
         let Some(host) = self.ctx.here() else {
             return;
         };
-        let model = self.sessions[idx].app.state.catalog_model().clone();
+        let app = &self.sessions[idx].app;
+        app.save_input_history();
+        let model = app.state.catalog_model().clone();
         let fork = self.push_runtime(self.ctx.spawn_runtime(host, open, &model));
         self.set_focused(fork);
         let id = self.sessions[self.focused].id();
@@ -2681,6 +2690,7 @@ impl EventLoop<'_> {
         let Some(from) = self.position(opening.from) else {
             return;
         };
+        self.sessions[from].app.save_input_history();
         let opened = match opened {
             Some(Ok((tab, view, info))) => self
                 .ctx

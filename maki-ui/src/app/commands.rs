@@ -238,7 +238,7 @@ impl App {
                     let max_entries = self.input_box.history().max_entries();
                     self.input_box.set_history(InputHistory::load(
                         &self.storage,
-                        &canonical,
+                        paths::project_root(&canonical),
                         max_entries,
                     ));
                     self.set_cwd(canonical);

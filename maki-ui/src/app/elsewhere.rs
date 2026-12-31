@@ -34,7 +34,7 @@ use maki_providers::{
 };
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
-use maki_storage::input_history::{InputHistory, MAX_ENTRIES};
+use maki_storage::input_history::InputHistory;
 use maki_storage::sessions::{StoredWriters, THINKING_OFF};
 use tokio::sync::watch;
 
@@ -83,6 +83,7 @@ pub(crate) struct Client {
     pub(crate) storage: StateDir,
     pub(crate) storage_writer: Arc<StorageWriter>,
     pub(crate) ui_config: UiConfig,
+    pub(crate) input_history_size: usize,
     /// The host, as the status bar names it.
     pub(crate) host: Arc<str>,
     pub(crate) link: watch::Receiver<LinkState>,
@@ -279,9 +280,12 @@ impl App {
             storage,
             storage_writer,
             ui_config,
+            input_history_size,
             host,
             link,
         } = client;
+        let project = PathBuf::from(format!("{host}:{}", cwd.display()));
+        let history = InputHistory::load(&storage, &project, input_history_size);
         let mut blank = AppSession::new("", &cwd.to_string_lossy());
         blank.id = session;
         let permissions = PermissionManager::new(
@@ -304,13 +308,11 @@ impl App {
             InputRulesReader::empty(),
             storage_writer,
             ui_config,
-            MAX_ENTRIES,
+            history,
             Arc::new(permissions),
             Arc::from([]),
             EventHandle::detached(),
         );
-        // Those of the folder the process runs in, which has nothing to do with this one.
-        app.input_box.set_history(InputHistory::default());
         app.permission_prompt.name_host(&host);
         app.host_windows.name_host(&host);
         app.main_chat().show_tips_for_another_host();

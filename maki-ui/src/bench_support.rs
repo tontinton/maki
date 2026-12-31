@@ -15,6 +15,7 @@ use maki_lua::{
 };
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
+use maki_storage::input_history::InputHistory;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -26,7 +27,6 @@ use crate::storage_writer::StorageWriter;
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
 
 const CWD: &str = "/tmp";
-const INPUT_HISTORY_SIZE: usize = 100;
 const PLUGIN: &str = "bench";
 const PROVIDER: &str = "anthropic";
 const MARK_LEN: usize = 6;
@@ -78,7 +78,7 @@ pub fn app(storage: StateDir) -> App {
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
-        INPUT_HISTORY_SIZE,
+        InputHistory::default(),
         permissions,
         Arc::from([]),
         EventHandle::disconnected_for_test(),

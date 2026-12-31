@@ -164,15 +164,19 @@ pub fn canonical_key(path: &Path) -> PathBuf {
     incremental_canonicalize(&abs).unwrap_or_else(|| normalize_path(&abs))
 }
 
-/// Per-project state, laid out exactly like the memory plugin's
-/// `projects/<id>/` so both land in one folder: the project is the nearest
-/// ancestor of `cwd` holding a `.git`, else `cwd` itself, taken as spelled.
-pub fn project_dir(state: &StateDir, cwd: &Path) -> PathBuf {
-    let root = cwd
-        .ancestors()
+/// The project of `cwd` on this machine: the nearest ancestor holding a `.git`,
+/// else `cwd` itself, taken as spelled.
+pub fn project_root(cwd: &Path) -> &Path {
+    cwd.ancestors()
         .find(|dir| dir.join(GIT_MARKER).exists())
-        .unwrap_or(cwd);
-    state.path().join(PROJECTS_DIR).join(project_id(root))
+        .unwrap_or(cwd)
+}
+
+/// Per-project state, laid out exactly like the memory plugin's
+/// `projects/<id>/` so both land in one folder. `project` is a name that is
+/// never looked up, so it may be one of another machine.
+pub fn project_dir(state: &StateDir, project: &Path) -> PathBuf {
+    state.path().join(PROJECTS_DIR).join(project_id(project))
 }
 
 fn project_id(root: &Path) -> String {
@@ -349,7 +353,6 @@ mod tests {
 
     const KEYED_FILE: &str = "f.rs";
     const SUBDIR: &str = "sub";
-    const STATE_SUBDIR: &str = "state";
     #[cfg(unix)]
     const LINK: &str = "link";
     #[cfg(unix)]
@@ -370,14 +373,10 @@ mod tests {
     #[test]
     fn a_dir_outside_any_repo_is_its_own_project() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let state = StateDir::from_path(tmp.path().join(STATE_SUBDIR));
         let dir = tmp.path().join(SUBDIR);
         fs::create_dir(&dir).unwrap();
 
-        assert_eq!(
-            project_dir(&state, &dir),
-            state.path().join(PROJECTS_DIR).join(project_id(&dir))
-        );
+        assert_eq!(project_root(&dir), dir);
     }
 
     #[test_case(|_rel, abs| abs.join(KEYED_FILE); "absolute")]

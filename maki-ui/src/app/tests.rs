@@ -251,7 +251,7 @@ fn build_app_with_session(
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
-        100,
+        InputHistory::default(),
         permissions,
         Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),

@@ -31,9 +31,7 @@ mod typeahead;
 pub(crate) mod view;
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::mem;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -748,7 +746,7 @@ impl App {
         input_rules_reader: InputRulesReader,
         storage_writer: Arc<StorageWriter>,
         ui_config: UiConfig,
-        input_history_size: usize,
+        history: InputHistory,
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
@@ -757,14 +755,7 @@ impl App {
         let state = SessionState::from_session(session, model, &storage);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
-        let mut input_box = InputBox::new(
-            InputHistory::load(
-                &storage,
-                &env::current_dir().unwrap_or_else(|_| PathBuf::from(&state.session.cwd)),
-                input_history_size,
-            ),
-            ui_config.max_input_lines,
-        );
+        let mut input_box = InputBox::new(history, ui_config.max_input_lines);
         let input_rules = input_rules_reader.load_full();
         input_box
             .buffer

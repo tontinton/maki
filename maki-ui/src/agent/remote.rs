@@ -659,7 +659,9 @@ mod tests {
     use maki_agent::permissions::PermissionAnswer;
     use maki_agent::user_shell::told_as;
     use maki_agent::{SnapshotLine, ToolOutput};
-    use maki_config::{ModelDefaults, UiConfig, install_model_settings};
+    use maki_config::{
+        DEFAULT_INPUT_HISTORY_SIZE, ModelDefaults, UiConfig, install_model_settings,
+    };
     use maki_lua::PackCommand;
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
@@ -671,6 +673,7 @@ mod tests {
     };
     use maki_providers::{ContentBlock, Message, Model, ModelTier};
     use maki_storage::StateDir;
+    use maki_storage::input_history::InputHistory;
     use maki_storage::sessions::{Effort, StoredThinking};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -830,9 +833,12 @@ mod tests {
         }
 
         fn on(host: Phony, view: SessionView) -> Self {
+            Self::at(TempDir::new().unwrap(), host, view)
+        }
+
+        fn at(laptop: TempDir, host: Phony, view: SessionView) -> Self {
             let _runtime = enter_runtime();
             let host = Arc::new(host);
-            let laptop = TempDir::new().unwrap();
             let storage = StateDir::from_path(laptop.path().to_path_buf());
             let writer = StorageWriter::new(storage.clone(), unbounded_channel().0);
             let link = watch::channel(LinkState::Up).0;
@@ -840,6 +846,7 @@ mod tests {
                 storage,
                 storage_writer: Arc::new(writer),
                 ui_config: UiConfig::default(),
+                input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
                 host: HOST.into(),
                 link: link.subscribe(),
             };
@@ -1283,6 +1290,25 @@ mod tests {
         assert_eq!(there.flash(), NOT_HERE_MSG);
         assert!(!there.screen().contains(PROMPT));
         assert_eq!(there.app.main_chat().message_count(), 0);
+    }
+
+    /// As after `/new`, and as in another maki on this machine.
+    #[test]
+    fn the_next_session_there_recalls_what_was_typed() {
+        let mut left = There::open(view_with(config()));
+        left.run(PROMPT, "");
+        left.app.save_input_history();
+
+        let mut next = There::at(left.laptop, Phony::default(), view_with(config()));
+        next.app.update(Msg::Key(key(KeyCode::Up)));
+
+        assert_eq!(next.app.input_box.buffer.value(), PROMPT);
+        let same_folder_here = InputHistory::load(
+            &StateDir::from_path(next.laptop.path().to_path_buf()),
+            Path::new(CWD),
+            DEFAULT_INPUT_HISTORY_SIZE,
+        );
+        assert!(same_folder_here.is_empty());
     }
 
     /// Every command, typed in every way it takes.

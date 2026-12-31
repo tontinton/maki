@@ -466,6 +466,7 @@ async fn open_tui(
         asked_model: cli.model.clone(),
         storage: state,
         ui_config: ui.clone(),
+        input_history_size: storage.input_history_size,
         max_log_bytes: storage.max_log_bytes,
         stop,
     })

@@ -48,7 +48,7 @@ use maki_acp::{Dialer, RemoteHost};
 use maki_agent::SessionMailbox;
 use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
-use maki_config::UiConfig;
+use maki_config::{DEFAULT_INPUT_HISTORY_SIZE, UiConfig};
 use maki_protocol::{
     CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason, ListFilter, Mode,
     OpenSession, Policy, PromptInput, QuestionMode, QueueItemId, RunCause, RunId, RunOutcome,
@@ -1318,6 +1318,7 @@ impl Laptop {
             storage: self.storage.clone(),
             storage_writer: Arc::clone(&self.writer),
             ui_config: UiConfig::default(),
+            input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
         }
     }
 

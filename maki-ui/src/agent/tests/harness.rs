@@ -27,6 +27,7 @@ use maki_providers::{
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::input_history::InputHistory;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::EnterGuard;
@@ -68,7 +69,6 @@ const NOTHING_SAVED: &str = "the session file kept no transcript";
 const TRANSCRIPT_DIFFERS: &str = "the session file does not keep what the model read";
 const GAUGE_DIFFERS: &str = "the session file does not keep the context size the tab showed last";
 const CWD: &str = "/tmp";
-const INPUT_HISTORY_SIZE: usize = 100;
 /// What each scripted answer reports reading, so the context size the tab
 /// shows and saves is not a default zero.
 const CONTEXT_TOKENS: u64 = 1_000;
@@ -406,7 +406,7 @@ impl World {
             InputRulesReader::empty(),
             Arc::clone(&writer),
             UiConfig::default(),
-            INPUT_HISTORY_SIZE,
+            InputHistory::default(),
             permissions,
             Arc::from([]),
             host.event_handle(),

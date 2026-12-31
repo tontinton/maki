@@ -256,6 +256,7 @@ pub struct RemoteParams {
     /// Of this machine, for what is of no session, like the theme.
     pub storage: StateDir,
     pub ui_config: UiConfig,
+    pub input_history_size: usize,
     /// See [`EventLoopParams::max_log_bytes`].
     pub max_log_bytes: u64,
     /// Quits as the user does.

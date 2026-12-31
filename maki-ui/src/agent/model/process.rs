@@ -19,6 +19,7 @@ use maki_server::testing::sessions::{
     work_ignores_stops,
 };
 use maki_storage::id::MakiId;
+use maki_storage::input_history::InputHistory;
 use tokio::time::sleep;
 
 use super::Feed;
@@ -37,7 +38,6 @@ use crate::event_loop::SessionTab;
 use crate::{AppSession, OpenSession};
 
 const NEW_COMMAND: &str = "/new!";
-const INPUT_HISTORY_SIZE: usize = 100;
 const STILL_THE_OLD_SESSION: &str = "/new opened no session";
 const NEVER_ENDS: &str = "a session the tab left never ends";
 const NOT_GIVEN_BACK: &str = "nobody gives the session back";
@@ -73,7 +73,7 @@ pub(super) fn open_tab(
         InputRulesReader::empty(),
         Arc::clone(&disk.writer),
         UiConfig::default(),
-        INPUT_HISTORY_SIZE,
+        InputHistory::default(),
         host.permissions(),
         Arc::from([]),
         handle.clone(),

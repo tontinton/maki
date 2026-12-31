@@ -210,7 +210,8 @@ impl App {
         self.queue.set_cwd(cwd);
     }
 
-    pub(super) fn save_input_history(&self) {
+    /// A tab that opens after this can recall what was typed in this one.
+    pub(crate) fn save_input_history(&self) {
         if let Err(e) = self.input_box.history().save() {
             tracing::warn!(error = %e, "input history save failed");
         }

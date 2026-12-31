@@ -115,6 +115,8 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. A fork opens beside it.
 
+`↑` recalls the prompts you sent to that host and folder from this machine, also in a new session. They stay on this machine, apart from those of a local Maki.
+
 `/sessions` (`Ctrl+P`) lists the sessions of the folder on the host. `Enter` opens one in place of the session on screen, or goes to it if it is open already. `Ctrl+N` starts a new one. The draft you leave in the input stays with its session.
 
 `/tasks` (`Ctrl+X`) lists the main chat, the tasks that run and those that ended. `Enter` opens the tab of one, and `Ctrl+S` stops it. A call of a moved `batch` cannot stop alone, so Maki asks before it stops the whole batch.

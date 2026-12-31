@@ -6,10 +6,10 @@ use crate::paths::project_dir;
 use crate::{StateDir, StorageError, atomic_write};
 
 const HISTORY_FILE: &str = "input_history.json";
-pub const MAX_ENTRIES: usize = 100;
+const MAX_ENTRIES: usize = 100;
 
-fn history_path(dir: &StateDir, cwd: &Path) -> PathBuf {
-    project_dir(dir, cwd).join(HISTORY_FILE)
+fn history_path(dir: &StateDir, project: &Path) -> PathBuf {
+    project_dir(dir, project).join(HISTORY_FILE)
 }
 
 #[derive(Debug)]
@@ -20,6 +20,8 @@ pub struct InputHistory {
     /// history rather than re-deriving this, so the prompts typed here can
     /// never overwrite another project's file.
     file: Option<PathBuf>,
+    /// Something was typed since [`Self::load`].
+    has_new: bool,
 }
 
 impl Default for InputHistory {
@@ -28,17 +30,21 @@ impl Default for InputHistory {
             entries: VecDeque::new(),
             max_entries: MAX_ENTRIES,
             file: None,
+            has_new: false,
         }
     }
 }
 
 impl InputHistory {
-    pub fn load(dir: &StateDir, cwd: &Path, max_entries: usize) -> Self {
-        let file = history_path(dir, cwd);
+    /// The prompts typed in `project`: the `project_root` of a folder here, or any name
+    /// the caller has for one of another machine.
+    pub fn load(dir: &StateDir, project: &Path, max_entries: usize) -> Self {
+        let file = history_path(dir, project);
         let mut history = Self {
             entries: VecDeque::with_capacity(max_entries),
             max_entries,
             file: Some(file),
+            has_new: false,
         };
         let Some(data) = history.file.as_ref().and_then(|p| fs::read(p).ok()) else {
             return history;
@@ -51,9 +57,10 @@ impl InputHistory {
     }
 
     /// A history with no file behind it (the [`Default`] one tests build) has
-    /// nowhere to go, so saving it is a no-op rather than an error.
+    /// nowhere to go, so saving it is a no-op rather than an error. So is one
+    /// without a new prompt, whose file may have some of another maki by now.
     pub fn save(&self) -> Result<(), StorageError> {
-        let Some(file) = &self.file else {
+        let Some(file) = self.file.as_ref().filter(|_| self.has_new) else {
             return Ok(());
         };
         if let Some(parent) = file.parent() {
@@ -68,6 +75,7 @@ impl InputHistory {
             return;
         }
         self.push_inner(trimmed);
+        self.has_new = true;
     }
 
     fn push_inner(&mut self, entry: String) {
@@ -100,7 +108,7 @@ impl InputHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paths::GIT_MARKER;
+    use crate::paths::{GIT_MARKER, project_root};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -170,9 +178,9 @@ mod tests {
         history.push("a".into());
         history.save().unwrap();
 
-        assert_eq!(history_path(&dir, &subdir), history_path(&dir, &repo));
+        assert_eq!(project_root(&subdir), repo);
         assert_eq!(
-            InputHistory::load(&dir, &subdir, MAX_ENTRIES).get(0),
+            InputHistory::load(&dir, project_root(&subdir), MAX_ENTRIES).get(0),
             Some("a")
         );
     }
@@ -192,6 +200,22 @@ mod tests {
         let loaded = InputHistory::load(&dir, &cwd, MAX);
         assert_eq!(loaded.len(), MAX);
         assert_eq!(loaded.get(0), Some("entry3"));
+    }
+
+    /// A quit of a tab nobody typed in must not take back what another one saved.
+    #[test]
+    fn a_history_with_nothing_new_leaves_the_file_alone() {
+        let (tmp, dir) = tmp_dir();
+        let cwd = project(&tmp, "one");
+        let idle = InputHistory::load(&dir, &cwd, MAX_ENTRIES);
+        let mut busy = InputHistory::load(&dir, &cwd, MAX_ENTRIES);
+        busy.push("a".into());
+        busy.save().unwrap();
+
+        idle.save().unwrap();
+
+        let loaded = InputHistory::load(&dir, &cwd, MAX_ENTRIES);
+        assert_eq!(loaded.get(0), Some("a"));
     }
 
     #[test]
