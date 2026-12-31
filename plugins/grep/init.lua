@@ -111,7 +111,8 @@ local function dim_spans(spans)
     local style = span[2]
     local fg = type(style) == "table" and style.fg or nil
     local faded = fg and color.dim(fg, DIM_FACTOR)
-    -- A palette color has no value to blend, so the terminal dims it instead.
+    -- A palette color and the name of a scope have no value to blend, so whoever
+    -- draws them dims them instead.
     result[#result + 1] = faded and { span[1], { fg = faded } } or { span[1], { fg = fg, dim = true } }
   end
   return result

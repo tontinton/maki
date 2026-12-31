@@ -2095,3 +2095,29 @@ windows, and the TUI can draw those itself from events it already has.
   megabytes for a large repository, in front of every event on a slow link, and a list cut short
   would lack files at random. The client narrows the last answer itself until the next one is
   there, by the same ranking, so typing does not wait for the link.
+
+## 43. Code has the names of its scopes
+
+**Decision.** Dec 31. A host sends highlighted code as `SpanStyle::Named` with the name
+`syntax:<scopes>`: the TextMate scopes the code sits in, outermost first and parted by spaces.
+A look can follow after a colon: `dim`, or the name of a style whose background lies behind the
+code, like `diff_old`. The client runs its own theme over the scopes. This extends decision 37,
+since a style name is an open string, so the wire has no new type or field.
+
+**Why.** A host does not know the themes of its clients. It used the 16 colors of the terminal,
+so code looked different from a local tab. One short name for each kind of code is not enough:
+a theme picks a color by all scopes around a word, and themes differ in which of them they
+color.
+
+**Consequences.**
+- **Exactly the local colors**, as the same selectors run over what they can match. Scopes of
+  structure that no theme colors (`source`, `text`, most of `meta`) are left out. The table of
+  Helix keys in `maki-ui/src/theme.rs` says which of `meta` stay. A theme of the user that names
+  another one by its TextMate scope gets no color from it on a remote tab.
+  A dim line of `grep` can be off by 1 of 255, since its plugin rounds and the client does not.
+- **A new theme** colors what is on screen again, without asking the host.
+- **A client that does not know the names** shows the text without colors.
+- **Local tabs** still give plugins real colors, since plugins read and blend them.
+- **A plugin on a host** that puts a color of its own beside the name gets a palette color for
+  the code, as before.
+- Nothing of it is in session files, which hold no styled lines.

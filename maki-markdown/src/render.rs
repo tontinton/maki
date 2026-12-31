@@ -39,6 +39,8 @@ pub enum StyleToken {
         bold: bool,
         italic: bool,
         underline: bool,
+        /// See [`StyledSegment::scopes`].
+        scopes: Option<Box<str>>,
     },
     CodeBar,
     Heading,
@@ -589,6 +591,7 @@ fn code_rows(segments: Vec<StyledSegment>, width: u16) -> Vec<Line> {
                 bold: seg.bold,
                 italic: seg.italic,
                 underline: seg.underline,
+                scopes: seg.scopes,
             },
         )
     }));

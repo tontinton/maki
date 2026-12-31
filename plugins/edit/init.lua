@@ -144,9 +144,7 @@ end
 local function apply_highlights(view, fmt, jobs, ext)
   maki.async.run(function()
     for _, job in ipairs(jobs) do
-      local side = maki.ui.theme_style(job.side.style)
-      local bg = side and side.bg
-      local highlighted = bg and maki.ui.highlight(job.text, ext)
+      local highlighted = maki.ui.highlight(job.text, ext, { on = job.side.style })
       for i, hl_line in ipairs(highlighted or {}) do
         local idx = job.first + i - 1
         if not view.all_lines[idx] then
@@ -158,9 +156,7 @@ local function apply_highlights(view, fmt, jobs, ext)
         end
         spans[#spans + 1] = { job.side.prefix, job.side.sign }
         for _, seg in ipairs(hl_line) do
-          local s = type(seg[2]) == "table" and seg[2] or {}
-          s.bg = bg
-          spans[#spans + 1] = { seg[1], s }
+          spans[#spans + 1] = seg
         end
         view:update_line(idx, spans)
       end

@@ -14,7 +14,7 @@ use maki_agent::tools::{
 };
 use maki_agent::{
     AgentEvent, GrepFileEntry, GrepMatchGroup, LineLayout, SnapshotLine, SnapshotSpan, SpanStyle,
-    TextOutput, ToolDoneEvent, ToolOutput, reveal_style,
+    TextOutput, ToolDoneEvent, ToolOutput, reveal_style, syntax_style_name,
 };
 use maki_config::DEFAULT_THINKING_LINES;
 use maki_markdown::render::CODE_BAR;
@@ -2897,6 +2897,27 @@ fn theme_switch_repaints_highlighted_code() {
         code_span_styles(&panel, "t1"),
         "a theme switch must re-highlight, not splice old-palette lines back"
     );
+}
+
+/// A host sends a body once, so its code is looked up anew in each theme.
+#[test]
+fn theme_switch_repaints_the_code_of_a_host() {
+    theme::set(theme::load_by_name("dracula").unwrap());
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    show(&mut panel, &finished("t1"));
+    let line = SnapshotLine::from(vec![SnapshotSpan {
+        text: THEME_CODE_KEYWORDS[0].into(),
+        style: SpanStyle::Named(syntax_style_name("keyword.control.rust", None)),
+    }]);
+    panel.tool_snapshot("t1", BufferSnapshot::from_arc(Arc::new(vec![line])), None);
+    render(&mut panel, 80, 20);
+    let dracula = code_span_styles(&panel, "t1");
+    assert!(!dracula.is_empty(), "no code to compare");
+
+    theme::set(theme::load_by_name("tokyonight").unwrap());
+    render(&mut panel, 80, 20);
+
+    assert_ne!(dracula, code_span_styles(&panel, "t1"));
 }
 
 const FIRST_TEXT: &str = "run the migration";

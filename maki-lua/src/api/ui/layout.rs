@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use maki_agent::types::InlineStyle;
-use maki_agent::{LineLayout, SnapshotLine, SnapshotSpan, SpanStyle};
+use maki_agent::{LineLayout, SnapshotLine, SnapshotSpan, SpanStyle, syntax_style_name};
 use maki_highlight::{BlockSegments, highlight_block, pool, theme_generation};
 use maki_markdown::Emphasis;
 use maki_markdown::render::{Draft, Line as MarkdownLine, PlainCode, Span, StyleToken};
@@ -380,7 +380,7 @@ fn note(line: &SnapshotLine, hidden: usize, opens: bool) -> SnapshotLine {
 }
 
 /// Most spans become a named style. `Highlight` tokens carry their own colors,
-/// so they become an inline one.
+/// so they become an inline one, unless they name their scopes.
 ///
 /// No wildcard arm on `StyleToken`: adding a variant is a compile error
 /// here, so we can't forget to map it.
@@ -389,10 +389,20 @@ pub(super) fn snapshot_span(span: Span) -> SnapshotSpan {
         StyleToken::Text => emphasis_style_name(span.emphasis),
         StyleToken::InlineCode => "inline_code",
         StyleToken::Highlight {
+            scopes: Some(scopes),
+            ..
+        } => {
+            return SnapshotSpan {
+                text: span.text,
+                style: SpanStyle::Named(syntax_style_name(&scopes, None)),
+            };
+        }
+        StyleToken::Highlight {
             fg,
             bold,
             italic,
             underline,
+            scopes: None,
         } => {
             return SnapshotSpan {
                 text: span.text,

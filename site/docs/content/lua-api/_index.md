@@ -8211,6 +8211,12 @@ lines that you can feed into a buffer. Each line is a list of
 color. Pass the span straight to `buf:line` and it resolves correctly in
 every case.
 
+In a session on another host, `fg` is a name like "syntax:keyword.control.rust",
+and `bold`, `italic` and `underline` are not set. Whoever shows the span finds
+all of them in their own theme. A style with this `fg` alone, or with `dim` beside
+it, keeps the name. Any other change to it falls back to a color of the
+terminal's palette. To put code on the background of a style, use `on`.
+
 **Parameters:**
 
 - `{code}` (`string`) Source text to highlight.
@@ -8218,8 +8224,9 @@ every case.
 - `{opts?}` (`table?`) Options. Fields:
   - `independent` (`boolean`) highlight each line without cross-line context. Default false.
   - `prefix` (`string`) the lines before `code`, used as token context. A trailing newline is optional. Only the nearest lines fitting within 16 KiB are parsed, so a comment or string opened before them is missed. Default "".
+  - `on` (`string`) name of a style whose background the code gets, e.g. "diff_old".
 
-**Returns:** (`table`) Lines: `{ { {text, style}, ... }, ... }`. Each style is `{fg, bold?, italic?, underline?}`.
+**Returns:** (`table|nil`) Lines: `{ { {text, style}, ... }, ... }`. Each style is `{fg, bg?, bold?, italic?, underline?}`. Nil when the theme gives the style of `on` no background.
 
 **Example:**
 

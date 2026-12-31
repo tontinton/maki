@@ -78,6 +78,7 @@ fn style_for_token(
             bold,
             italic,
             underline,
+            scopes: _,
         } => {
             let mut s = theme::segment_style(*fg);
             if *bold {

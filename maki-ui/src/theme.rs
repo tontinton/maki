@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use arc_swap::{ArcSwap, Guard};
-use maki_agent::{SpanColor, parse_reveal};
+use maki_agent::{SYNTAX_DIM, SpanColor, parse_reveal, parse_syntax};
 use maki_highlight::SegmentColor;
 use maki_storage::StateDir;
 use ratatui::buffer::Buffer;
@@ -13,6 +13,9 @@ use serde::Deserialize;
 use syntect::highlighting::{
     Color as SynColor, FontStyle, ScopeSelectors, StyleModifier, ThemeItem, ThemeSettings,
 };
+use syntect::parsing::Scope;
+
+use crate::highlight::convert_segment;
 
 const DEFAULT_THEME: &str = "ayu_dark";
 /// Matches grep's context lines, and puts red near `tool_annotation` in ayu_dark.
@@ -20,6 +23,10 @@ const RESULT_DIM: f32 = 0.3;
 const BUNDLED_DEFAULT_THEME_LOADS: &str = "the bundled default theme must parse";
 const THEMES_DIR: &str = "themes";
 const RESERVED_KEYS: &[&str] = &["palette", "ui", "inherits"];
+const STRUCTURE_PREFIX: &str = "meta.";
+/// A language has a few hundred kinds of code. This only bounds what a host can
+/// make us keep.
+const MAX_CODE_STYLES: usize = 4096;
 
 const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
     ("comment", "comment, comment punctuation.definition.comment"),
@@ -289,6 +296,9 @@ macro_rules! named_styles {
             if let Some((_, inner)) = parse_reveal(name) {
                 return style_by_name(inner);
             }
+            if let Some((scopes, look)) = parse_syntax(name) {
+                return code_style(scopes, look);
+            }
             let $t = current();
             match name {
                 $($($name)|+ => $style,)+
@@ -354,9 +364,41 @@ named_styles!(t => {
     "todo_cancelled" | "cancelled" => t.todo_cancelled,
 });
 
+/// Code a host named by its scopes, as a local tab draws it.
+fn code_style(scopes: &str, look: Option<&str>) -> Style {
+    let code = current().code(scopes);
+    match look {
+        None => code,
+        // Like the context lines of a local `grep`, which keep the color alone.
+        Some(SYNTAX_DIM) => dim_style(
+            Style {
+                fg: code.fg,
+                ..Style::new()
+            },
+            RESULT_DIM,
+        ),
+        Some(behind) => {
+            let behind = style_by_name(behind);
+            behind.bg.map_or(behind, |bg| code.bg(bg))
+        }
+    }
+}
+
+/// The scopes of structure a theme can color, for a host that names scopes.
+pub(crate) fn colored_structure() -> Vec<Scope> {
+    HELIX_TO_TEXTMATE
+        .iter()
+        .flat_map(|(_, selectors)| selectors.split([',', ' ']))
+        .filter(|scope| scope.starts_with(STRUCTURE_PREFIX))
+        .filter_map(|scope| Scope::new(scope).ok())
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct Theme {
     name: String,
+    /// What [`Self::code`] looked up so far.
+    code_styles: Mutex<HashMap<String, Style>>,
     pub background: Color,
     pub foreground: Color,
 
@@ -767,6 +809,7 @@ impl Theme {
 
         Ok(Self {
             name: String::new(),
+            code_styles: Mutex::default(),
             background: color("background"),
             foreground: color("foreground"),
 
@@ -890,6 +933,22 @@ impl Theme {
             .and_then(|name| load_from(user_dir, &name).ok())
             .or_else(|| load_from(user_dir, DEFAULT_THEME).ok())
             .unwrap_or_else(|| load_from(None, DEFAULT_THEME).expect(BUNDLED_DEFAULT_THEME_LOADS))
+    }
+
+    fn code(&self, scopes: &str) -> Style {
+        let mut known = self
+            .code_styles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(style) = known.get(scopes) {
+            return *style;
+        }
+        if known.len() >= MAX_CODE_STYLES {
+            known.clear();
+        }
+        let style = convert_segment(&maki_highlight::scopes_style(&self.syntax, scopes));
+        known.insert(scopes.to_owned(), style);
+        style
     }
 
     /// The color of a cancelled todo, without its strike, which would run

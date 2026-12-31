@@ -10,7 +10,7 @@ use syntect::highlighting::{
     FontStyle, HighlightIterator, HighlightState, Highlighter as SynHighlighter, Style as SynStyle,
     Theme,
 };
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 pub mod pool;
@@ -31,6 +31,8 @@ const ANSI_ALPHA_INDEX: u8 = 0x00;
 const ANSI_ALPHA_DEFAULT: u8 = 0x01;
 pub const DEFAULT_COLOR_NAME: &str = "default";
 const HEX_RGB_LEN: usize = 6;
+/// The first atom of a scope that says where code stands and not what it is.
+const STRUCTURE_ATOMS: [&str; 3] = ["source", "text", "meta"];
 
 type Rgb = (u8, u8, u8);
 pub type BlockSegments = Arc<Vec<Vec<StyledSegment>>>;
@@ -132,6 +134,8 @@ static THEME: LazyLock<ArcSwap<Theme>> = LazyLock::new(ArcSwap::default);
 static UI_STYLES: LazyLock<ArcSwap<HashMap<String, UiStyle>>> = LazyLock::new(ArcSwap::default);
 static BLOCK_CACHE: LazyLock<RwLock<BlockCache>> = LazyLock::new(RwLock::default);
 static THEME_GEN: AtomicU64 = AtomicU64::new(0);
+/// Set by [`name_scopes`].
+static COLORED_STRUCTURE: OnceLock<Vec<Scope>> = OnceLock::new();
 
 pub fn warmup() {
     syntax_set();
@@ -153,6 +157,72 @@ pub fn set_theme(theme: Theme) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+}
+
+/// For a process whose clients draw in themes of their own. From now on every
+/// [`StyledSegment`] names its scopes, for as long as the process lives.
+///
+/// `colored` are the scopes of structure a theme can color, like `meta.path`.
+/// Nearly all code sits in several of the others, so those are left out.
+pub fn name_scopes(colored: Vec<Scope>) {
+    let _ = COLORED_STRUCTURE.set(colored);
+}
+
+pub fn names_scopes() -> bool {
+    COLORED_STRUCTURE.get().is_some()
+}
+
+/// How `theme` draws code in `scopes`, see [`StyledSegment::scopes`]. The
+/// segment has no text. It goes through every selector of the theme, so a
+/// caller with many spans keeps what it got.
+pub fn scopes_style(theme: &Theme, scopes: &str) -> StyledSegment {
+    let stack: ScopeStack = scopes.parse().unwrap_or_default();
+    let style = SynHighlighter::new(theme).style_for_stack(stack.as_slice());
+    StyledSegment::from_syntect(style, String::new())
+}
+
+/// The scopes of each piece of `text` that [`HighlightIterator`] gives a style,
+/// so one for each that is not empty.
+fn scope_names(
+    mut stack: ScopeStack,
+    ops: &[(usize, ScopeStackOp)],
+    text: &str,
+    colored: &[Scope],
+) -> Vec<Box<str>> {
+    let mut names = Vec::new();
+    let mut start = 0;
+    for (end, op) in ops {
+        if *end > start {
+            names.push(scope_name(&stack, colored));
+        }
+        start = *end;
+        if stack.apply(op).is_err() {
+            return names;
+        }
+    }
+    if text.len() > start {
+        names.push(scope_name(&stack, colored));
+    }
+    names
+}
+
+/// A theme ranks its selectors by which scope of the stack they match, so
+/// leaving out scopes that none of them matches does not change what wins.
+fn scope_name(stack: &ScopeStack, colored: &[Scope]) -> Box<str> {
+    let mut name = String::new();
+    for &scope in stack.as_slice() {
+        let text = scope.build_string();
+        let root = text.split('.').next().unwrap_or_default();
+        let is_colored = || colored.iter().any(|known| known.is_prefix_of(scope));
+        if STRUCTURE_ATOMS.contains(&root) && !is_colored() {
+            continue;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(&text);
+    }
+    name.into()
 }
 
 /// Bumped by every [`set_theme`]. Anything derived from the theme, like an
@@ -191,7 +261,11 @@ fn segments_bytes(segments: &[Vec<StyledSegment>]) -> usize {
             size_of::<Vec<StyledSegment>>()
                 + line
                     .iter()
-                    .map(|seg| size_of::<StyledSegment>() + seg.text.len())
+                    .map(|seg| {
+                        size_of::<StyledSegment>()
+                            + seg.text.len()
+                            + seg.scopes.as_deref().map_or(0, str::len)
+                    })
                     .sum::<usize>()
         })
         .sum()
@@ -340,28 +414,38 @@ impl Highlighter {
         Self::new(syntax_for_token(lang), theme())
     }
 
-    fn raw_highlight_line<'a>(
+    fn style<'a>(
         &mut self,
+        ops: &[(usize, ScopeStackOp)],
         text: &'a str,
-    ) -> Result<Vec<(SynStyle, &'a str)>, syntect::Error> {
-        let ops = self.parse_state.parse_line(text, syntax_set())?;
+    ) -> Vec<(SynStyle, &'a str)> {
         let syn_hl = SynHighlighter::new(&self.theme);
-        let iter = HighlightIterator::new(&mut self.highlight_state, &ops, text, &syn_hl);
-        Ok(iter.collect())
+        let iter = HighlightIterator::new(&mut self.highlight_state, ops, text, &syn_hl);
+        iter.collect()
     }
 
     pub fn highlight_line(&mut self, text: &str) -> Vec<StyledSegment> {
-        match self.raw_highlight_line(text) {
-            Ok(ranges) => ranges
-                .into_iter()
-                .map(|(style, text)| StyledSegment::from_syntect(style, normalize_text(text)))
-                .collect(),
-            Err(_) => vec![StyledSegment::plain(text)],
-        }
+        let Ok(ops) = self.parse_state.parse_line(text, syntax_set()) else {
+            return vec![StyledSegment::plain(text)];
+        };
+        let names = COLORED_STRUCTURE.get().map(|colored| {
+            let stack = self.highlight_state.path.clone();
+            scope_names(stack, &ops, text, colored)
+        });
+        let mut names = names.unwrap_or_default().into_iter();
+        self.style(&ops, text)
+            .into_iter()
+            .map(|(style, text)| StyledSegment {
+                scopes: names.next(),
+                ..StyledSegment::from_syntect(style, normalize_text(text))
+            })
+            .collect()
     }
 
     pub fn advance(&mut self, text: &str) {
-        let _ = self.raw_highlight_line(text);
+        if let Ok(ops) = self.parse_state.parse_line(text, syntax_set()) {
+            self.style(&ops, text);
+        }
     }
 
     pub fn state(self) -> (HighlightState, ParseState) {
@@ -376,6 +460,10 @@ pub struct StyledSegment {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// The TextMate scopes it sits in, outermost first and parted by spaces.
+    /// Only after [`name_scopes`]. [`scopes_style`] gives the rest back in any
+    /// theme.
+    pub scopes: Option<Box<str>>,
 }
 
 impl StyledSegment {
@@ -386,6 +474,7 @@ impl StyledSegment {
             bold: style.font_style.contains(FontStyle::BOLD),
             italic: style.font_style.contains(FontStyle::ITALIC),
             underline: style.font_style.contains(FontStyle::UNDERLINE),
+            scopes: None,
         }
     }
 
@@ -397,6 +486,7 @@ impl StyledSegment {
             bold: false,
             italic: false,
             underline: false,
+            scopes: None,
         }
     }
 }

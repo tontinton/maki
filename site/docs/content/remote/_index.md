@@ -157,8 +157,6 @@ Maki says so when you try something that does not work on a remote session yet:
 
 The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines, commands and `@` sources never show in a remote TUI.
 
-Code in the output of a call has the colors of your terminal's palette, not of your theme.
-
 When a host opens a stored session, its plugins draw the newest 100 calls again, so they look as they did before. They fill in shortly after the session shows. Older calls show their output as plain text. Notes that a plugin put beside a result, like the number of matches of a `grep`, are not stored and become a count of lines.
 
 ## Editors

@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossterm::terminal;
-use maki_agent::UiWaker;
 use maki_agent::float::{Border, Dimension, FloatConfig};
 use maki_agent::tools::compact_duration;
-use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor};
+use maki_agent::{UiWaker, syntax_style_name};
+use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor, StyledSegment};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_markdown::render::{self as markdown_render, Line as MarkdownLine};
 use maki_storage::id::{MakiId, MakiIdParseError};
@@ -52,6 +52,8 @@ use win::{WinHandle, WinSender, parse_config_patch};
 
 /// `fg`, `bg` and six modifiers.
 const UI_STYLE_FIELDS: usize = 8;
+/// `fg`, `bg`, `bold`, `italic` and `underline`.
+const HIGHLIGHT_STYLE_FIELDS: usize = 5;
 const INPUT_EDIT: &str = "input_edit";
 const INPUT_DECORATE: &str = "input_decorate";
 const INPUT_SUBMIT: &str = "input_submit";
@@ -402,19 +404,38 @@ fn theme_style(lua: &Lua, name: String) -> LuaResult<mlua::Value> {
 /// color. Pass the span straight to `buf:line` and it resolves correctly in
 /// every case.
 ///
+/// In a session on another host, `fg` is a name like "syntax:keyword.control.rust",
+/// and `bold`, `italic` and `underline` are not set. Whoever shows the span finds
+/// all of them in their own theme. A style with this `fg` alone, or with `dim` beside
+/// it, keeps the name. Any other change to it falls back to a color of the
+/// terminal's palette. To put code on the background of a style, use `on`.
+///
 /// @param code string Source text to highlight.
 /// @param lang string Language identifier, e.g. "rust", "python".
 /// @param opts table? Options. Fields:
 ///   - independent (boolean): highlight each line without cross-line context. Default false.
 ///   - prefix (string): the lines before `code`, used as token context. A trailing newline is optional. Only the nearest lines fitting within 16 KiB are parsed, so a comment or string opened before them is missed. Default "".
-/// @return (table) Lines: `{ { {text, style}, ... }, ... }`. Each style is `{fg, bold?, italic?, underline?}`.
+///   - on (string): name of a style whose background the code gets, e.g. "diff_old".
+/// @return (table|nil) Lines: `{ { {text, style}, ... }, ... }`. Each style is `{fg, bg?, bold?, italic?, underline?}`. Nil when the theme gives the style of `on` no background.
 /// @example
 /// local lines = maki.ui.highlight("fn main() {}", "rust")
 /// for _, spans in ipairs(lines) do
 ///   buf:line(spans)
 /// end
 #[lua_fn]
-async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) -> LuaResult<Table> {
+async fn highlight(
+    lua: Lua,
+    code: String,
+    lang: String,
+    opts: Option<Table>,
+) -> LuaResult<Option<Table>> {
+    let on = opts.as_ref().opt::<String>("on")?;
+    if let Some(on) = &on
+        && !maki_highlight::names_scopes()
+        && background_of(on).is_none()
+    {
+        return Ok(None);
+    }
     let independent = opts
         .as_ref()
         .and_then(|t| t.opt_bool("independent"))
@@ -430,7 +451,11 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
         }
     })
     .await;
-    segments_to_lua_lines(&lua, &segments)
+    segments_to_lua_lines(&lua, &segments, on.as_deref()).map(Some)
+}
+
+fn background_of(style: &str) -> Option<SegmentColor> {
+    maki_highlight::ui_style(style)?.bg
 }
 
 /// Renders Markdown into styled lines ready to display in a window you
@@ -1761,14 +1786,24 @@ fn segment_color_to_lua(c: SegmentColor) -> String {
 
 fn highlight_style(
     lua: &Lua,
-    fg: SegmentColor,
-    bold: bool,
-    italic: bool,
-    underline: bool,
+    seg: &StyledSegment,
+    on: Option<&str>,
+    bg: Option<SegmentColor>,
 ) -> LuaResult<Table> {
-    let style = lua.create_table_with_capacity(0, 4)?;
-    style.raw_set("fg", segment_color_to_lua(fg))?;
-    for (name, on) in [("bold", bold), ("italic", italic), ("underline", underline)] {
+    let style = lua.create_table_with_capacity(0, HIGHLIGHT_STYLE_FIELDS)?;
+    if let Some(scopes) = &seg.scopes {
+        style.raw_set("fg", syntax_style_name(scopes, on))?;
+        return Ok(style);
+    }
+    style.raw_set("fg", segment_color_to_lua(seg.fg))?;
+    if let Some(bg) = bg {
+        style.raw_set("bg", segment_color_to_lua(bg))?;
+    }
+    for (name, on) in [
+        ("bold", seg.bold),
+        ("italic", seg.italic),
+        ("underline", seg.underline),
+    ] {
         if on {
             style.raw_set(name, true)?;
         }
@@ -1778,18 +1813,17 @@ fn highlight_style(
 
 fn segments_to_lua_lines(
     lua: &Lua,
-    lines: &[Vec<maki_highlight::StyledSegment>],
+    lines: &[Vec<StyledSegment>],
+    on: Option<&str>,
 ) -> LuaResult<Table> {
+    let bg = on.and_then(background_of);
     let result = lua.create_table_with_capacity(lines.len(), 0)?;
     for (i, segs) in lines.iter().enumerate() {
         let line_tbl = lua.create_table_with_capacity(segs.len(), 0)?;
         for (j, seg) in segs.iter().enumerate() {
             let span = lua.create_table_with_capacity(2, 0)?;
             span.raw_set(1, seg.text.as_str())?;
-            span.raw_set(
-                2,
-                highlight_style(lua, seg.fg, seg.bold, seg.italic, seg.underline)?,
-            )?;
+            span.raw_set(2, highlight_style(lua, seg, on, bg)?)?;
             line_tbl.raw_set(i32::try_from(j + 1).unwrap(), span)?;
         }
         result.raw_set(i32::try_from(i + 1).unwrap(), line_tbl)?;
@@ -1818,7 +1852,6 @@ mod tests {
     use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
     use crate::runtime::mark_loaded;
     use maki_agent::float::{Anchor, Split, TitlePos};
-    use maki_highlight::StyledSegment;
     use mlua::Lua;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
@@ -2095,13 +2128,14 @@ mod tests {
             bold,
             italic: false,
             underline: false,
+            scopes: None,
         }
     }
 
     #[test]
     fn segments_to_lua_lines_empty_input() {
         let lua = Lua::new();
-        let result = segments_to_lua_lines(&lua, &[]).unwrap();
+        let result = segments_to_lua_lines(&lua, &[], None).unwrap();
         assert_eq!(result.len().unwrap(), 0);
     }
 
@@ -2109,7 +2143,7 @@ mod tests {
     fn segments_to_lua_lines_shape_and_fg_hex() {
         let lua = Lua::new();
         let lines = vec![vec![seg("fn ", true), seg("main", false)]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
+        let result = segments_to_lua_lines(&lua, &lines, None).unwrap();
 
         assert_eq!(result.len().unwrap(), 1);
         let line: Table = result.get(1).unwrap();
@@ -2137,7 +2171,7 @@ mod tests {
         let lua = Lua::new();
         let utf8 = "héllo 🦀 ✨";
         let lines = vec![vec![seg(utf8, false)]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
+        let result = segments_to_lua_lines(&lua, &lines, None).unwrap();
         let line: Table = result.get(1).unwrap();
         let span: Table = line.get(1).unwrap();
         let text: String = span.get(1).unwrap();
@@ -2353,6 +2387,7 @@ mod tests {
             bold,
             italic,
             underline,
+            scopes: None,
         }
     }
 
@@ -2363,7 +2398,7 @@ mod tests {
             seg_full("a", false, true, true),
             seg_full("b", false, false, false),
         ]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
+        let result = segments_to_lua_lines(&lua, &lines, None).unwrap();
         let line: Table = result.get(1).unwrap();
         let s1: Table = line.get(1).unwrap();
         let st1: Table = s1.get(2).unwrap();
@@ -2379,7 +2414,7 @@ mod tests {
     fn segments_to_lua_lines_preserves_line_order() {
         let lua = Lua::new();
         let lines = vec![vec![seg("a", false)], vec![seg("b", false)]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
+        let result = segments_to_lua_lines(&lua, &lines, None).unwrap();
         assert_eq!(result.len().unwrap(), 2);
         let l1: Table = result.get(1).unwrap();
         let l2: Table = result.get(2).unwrap();
@@ -2478,6 +2513,7 @@ mod tests {
                     bold,
                     italic,
                     underline,
+                    scopes: None,
                 },
                 emphasis: maki_markdown::Emphasis::default(),
             };

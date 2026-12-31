@@ -1,8 +1,11 @@
 use std::sync::{Arc, Weak};
 
 use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
-use maki_agent::{LineLayout, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
-use maki_highlight::SegmentColor;
+use maki_agent::{
+    LineLayout, SYNTAX_DIM, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, parse_syntax,
+    syntax_style_name,
+};
+use maki_highlight::{SegmentColor, scopes_style};
 use maki_lua_macro::{lua_class, lua_fn};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 
@@ -561,8 +564,11 @@ pub(crate) fn parse_style(val: &LuaValue) -> LuaResult<SpanStyle> {
         }
         LuaValue::Table(t) => {
             let mut inline = InlineStyle::default();
+            let mut code = None;
             if let Ok(LuaValue::String(s)) = t.raw_get::<LuaValue>("fg") {
-                inline.fg = parse_span_color(&s.to_str().map_err(mlua::Error::external)?);
+                let fg = s.to_str().map_err(mlua::Error::external)?.to_owned();
+                inline.fg = parse_span_color(&fg);
+                code = parse_syntax(&fg).is_some().then_some(fg);
             }
             if let Ok(LuaValue::String(s)) = t.raw_get::<LuaValue>("bg") {
                 inline.bg = parse_span_color(&s.to_str().map_err(mlua::Error::external)?);
@@ -573,12 +579,39 @@ pub(crate) fn parse_style(val: &LuaValue) -> LuaResult<SpanStyle> {
             inline.dim = t.opt_bool("dim").unwrap_or(false);
             inline.strikethrough = t.opt_bool("strikethrough").unwrap_or(false);
             inline.reversed = t.opt_bool("reversed").unwrap_or(false);
-            Ok(SpanStyle::Inline(inline))
+            Ok(match code {
+                Some(name) => code_style(name, inline),
+                None => SpanStyle::Inline(inline),
+            })
         }
         _ => Err(mlua::Error::runtime(
             "style must be nil, a string name, or a table {fg?, bg?, bold?, ...}",
         )),
     }
+}
+
+/// {name} is what `maki.ui.highlight` gives as a color on a host, and {mixed}
+/// what a plugin set beside it. The span keeps the name if it can, so the client
+/// finds the color. No name says a color the plugin chose itself, so such a span
+/// has the color of this process.
+fn code_style(name: String, mixed: InlineStyle) -> SpanStyle {
+    let plain = InlineStyle::default();
+    if mixed == plain {
+        return SpanStyle::Named(name);
+    }
+    let (scopes, look) = parse_syntax(&name).unwrap_or_default();
+    let dim = InlineStyle { dim: true, ..plain };
+    if mixed == dim && look.is_none() {
+        return SpanStyle::Named(syntax_style_name(scopes, Some(SYNTAX_DIM)));
+    }
+    let code = scopes_style(&maki_highlight::theme(), scopes);
+    SpanStyle::Inline(InlineStyle {
+        fg: Some(span_color(code.fg)),
+        bold: mixed.bold || code.bold,
+        italic: mixed.italic || code.italic,
+        underline: mixed.underline || code.underline,
+        ..mixed
+    })
 }
 
 pub(crate) fn line_to_lua(lua: &Lua, line: &SnapshotLine) -> LuaResult<Table> {
@@ -791,6 +824,28 @@ mod tests {
         let t = lua.create_table().unwrap();
         let style = parse_style(&LuaValue::Table(t)).unwrap();
         assert_eq!(style, SpanStyle::Inline(InlineStyle::default()));
+    }
+
+    #[test_case(r#"{ fg = "syntax:keyword.rust" }"#, "syntax:keyword.rust" ; "untouched")]
+    #[test_case(r#"{ fg = "syntax:keyword.rust", dim = true }"#, "syntax:keyword.rust:dim" ; "dimmed")]
+    #[test_case(r#"{ fg = "syntax:keyword.rust:diff_old" }"#, "syntax:keyword.rust:diff_old" ; "on_a_diff")]
+    fn code_of_a_host_keeps_its_name(style: &str, name: &str) {
+        let lua = test_lua();
+        let style = lua.load(style).eval().unwrap();
+        assert_eq!(parse_style(&style).unwrap(), SpanStyle::Named(name.into()));
+    }
+
+    /// No name says a background the plugin chose itself.
+    #[test]
+    fn code_of_a_host_on_a_color_of_a_plugin_falls_back_to_a_color() {
+        let lua = test_lua();
+        let style = r##"{ fg = "syntax:keyword.rust", bg = "#ff0000" }"##;
+        let style = lua.load(style).eval().unwrap();
+        let SpanStyle::Inline(style) = parse_style(&style).unwrap() else {
+            panic!("a name would lose the background");
+        };
+        assert!(style.fg.is_some());
+        assert_eq!(style.bg, Some(SpanColor::Rgb((255, 0, 0))));
     }
 
     #[test]

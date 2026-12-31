@@ -1354,6 +1354,32 @@ pub fn parse_reveal(name: &str) -> Option<(u64, &str)> {
     Some((key.parse().ok()?, style))
 }
 
+/// A named style `syntax:<scopes>` is code in these TextMate scopes, outermost
+/// first and parted by spaces. A host does not know the themes of its clients,
+/// so each of them looks up what its own does with such code. A look can
+/// follow, as in `syntax:<scopes>:<look>`: [`SYNTAX_DIM`], or the name of a
+/// style like `diff_old` that lies behind the code.
+const SYNTAX_PREFIX: &str = "syntax:";
+const SYNTAX_SEP: char = ':';
+pub const SYNTAX_DIM: &str = "dim";
+
+pub fn syntax_style_name(scopes: &str, look: Option<&str>) -> String {
+    match look {
+        Some(look) => format!("{SYNTAX_PREFIX}{scopes}{SYNTAX_SEP}{look}"),
+        None => format!("{SYNTAX_PREFIX}{scopes}"),
+    }
+}
+
+/// The scopes and the look of a `syntax:` name. A look has no colon, so it is
+/// never a `syntax:` name again.
+pub fn parse_syntax(name: &str) -> Option<(&str, Option<&str>)> {
+    let rest = name.strip_prefix(SYNTAX_PREFIX)?;
+    Some(match rest.rsplit_once(SYNTAX_SEP) {
+        Some((scopes, look)) => (scopes, Some(look)),
+        None => (rest, None),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotSpan {
     pub text: String,
