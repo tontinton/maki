@@ -48,7 +48,7 @@ Read a file. Returns contents with line numbers (1-indexed).
 |-----------|------|----------|-------------|
 | `path` | string | yes | Absolute path to the file |
 | `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end. |
-| `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
+| `limit` | integer | yes | Positive number of lines to read from offset. Zero and negative values are invalid. |
 
 ### `write` {#write}
 
@@ -181,7 +181,7 @@ Execute Python in a sandbox where every tool is an async function.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `code` | string | yes |  | Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`. |
+| `code` | string | yes |  | Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=200)`. |
 | `timeout` | integer | no | 30 | Script execution timeout in seconds |
 
 ### `question` {#question}

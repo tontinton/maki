@@ -8028,6 +8028,10 @@ mod read_tool_params {
     use super::*;
 
     const MISSING_LIMIT_ERR: &str = "invalid parameter 'limit': required";
+    const LIMIT_HINT: &str = "Pass a positive line count, such as 20.";
+    const INVALID_LIMIT_ERR: &str = "limit must be a positive line count";
+    const INDEX_LIMIT_HINT: &str =
+        "For an index range [start-end], use offset=start and limit=end-start+1";
     const OFFSET_HINT: &str = "Use offset=1 for the top of the file";
     const MAX_OUTPUT_LINES: i32 = 2000;
 
@@ -8070,9 +8074,8 @@ mod read_tool_params {
             .expect("missing limit should fail");
         assert!(err.to_string().contains(MISSING_LIMIT_ERR), "got: {err}");
         assert!(
-            err.to_string()
-                .contains("Use limit=0 to read the whole file"),
-            "the hint must say how to read it all: {err}"
+            err.to_string().contains(LIMIT_HINT),
+            "the hint must ask for a positive line count: {err}"
         );
     }
 
@@ -8089,7 +8092,7 @@ mod read_tool_params {
     }
 
     #[test]
-    fn limit_zero_reads_to_end_with_right_aligned_line_numbers() {
+    fn explicit_limit_past_end_reads_to_end_with_right_aligned_line_numbers() {
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.txt");
@@ -8105,7 +8108,7 @@ mod read_tool_params {
             serde_json::json!({
                 "path": path.to_str().unwrap(),
                 "offset": 1,
-                "limit": 0
+                "limit": MAX_OUTPUT_LINES
             }),
         );
         let out = out.expect("read should succeed");
@@ -8115,13 +8118,35 @@ mod read_tool_params {
         );
         assert!(
             out.ends_with("\n100: line 100"),
-            "limit=0 should read to the end, got: {out}"
+            "a limit past EOF should read to the end, got: {out}"
         );
     }
 
-    #[test_case::test_case(-3, 0, "3: line 3\n4: line 4\n5: line 5" ; "last_lines")]
+    #[test_case::test_case(0 ; "zero")]
+    #[test_case::test_case(-1 ; "negative")]
+    fn non_positive_limit_is_rejected(limit: i32) {
+        let (reg, _host) = builtins_host();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        std::fs::write(&path, "line 1\n").unwrap();
+
+        let err = exec_tool(
+            &reg,
+            "read",
+            serde_json::json!({
+                "path": path.to_str().unwrap(),
+                "offset": 1,
+                "limit": limit
+            }),
+        )
+        .expect_err("non-positive limit should fail");
+        assert!(err.contains(INVALID_LIMIT_ERR), "got: {err}");
+        assert!(err.contains(INDEX_LIMIT_HINT), "got: {err}");
+    }
+
+    #[test_case::test_case(-3, 3, "3: line 3\n4: line 4\n5: line 5" ; "last_lines")]
     #[test_case::test_case(-3, 2, "3: line 3\n4: line 4\n\n...\n\nTruncated lines: 5-5. Use offset=5 to read further." ; "limited_from_the_end")]
-    #[test_case::test_case(-9, 0, "1: line 1\n2: line 2\n3: line 3\n4: line 4\n5: line 5" ; "more_than_the_file_has")]
+    #[test_case::test_case(-9, 5, "1: line 1\n2: line 2\n3: line 3\n4: line 4\n5: line 5" ; "more_than_the_file_has")]
     fn negative_offset_counts_from_the_end(offset: i32, limit: i32, expected: &str) {
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
@@ -8134,46 +8159,6 @@ mod read_tool_params {
             serde_json::json!({ "path": path.to_str().unwrap(), "offset": offset, "limit": limit }),
         );
         assert_eq!(out.as_deref(), Ok(expected));
-    }
-
-    #[test]
-    fn limit_zero_respects_2000_cap() {
-        let (reg, _host) = builtins_host();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("huge.txt");
-        // Write 2500 lines
-        let content = (1..=2500i32)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&path, &content).unwrap();
-
-        let out = exec_tool(
-            &reg,
-            "read",
-            serde_json::json!({
-                "path": path.to_str().unwrap(),
-                "offset": 1,
-                "limit": 0
-            }),
-        );
-        let out = out.expect("read should succeed");
-        // limit=0 capped at 2000, so should have lines 1-2000
-        assert!(out.contains("1: line 1"), "should start at line 1");
-        assert!(
-            out.contains("2000: line 2000"),
-            "should include line 2000, got last lines: {}",
-            out.split('\n').rev().take(5).collect::<Vec<_>>().join("\n")
-        );
-        assert!(
-            !out.contains("2001: line 2001"),
-            "should not include line 2001"
-        );
-        // Should have truncation hint
-        assert!(
-            out.contains("Truncated"),
-            "should mention truncation, got: {out}"
-        );
     }
 
     #[test]
@@ -8301,7 +8286,7 @@ mod read_tool_params {
             serde_json::json!({
                 "path": path.to_str().unwrap(),
                 "offset": 1,
-                "limit": 0
+            "limit": 10
             }),
         )
         .expect("read should succeed");

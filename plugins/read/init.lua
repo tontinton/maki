@@ -8,14 +8,19 @@ local CUT_NOTE_ITEM = "%d (%d bytes)"
 local CUT_NOTE_MORE = " and %d more"
 local CUT_NOTE_WHOLE_LINE = " Read one alone (limit=1) for up to %d bytes of it."
 local CUT_NOTE_MAX_LINES = 5
+local INVALID_LIMIT_ERR = "limit must be a positive line count"
+local INVALID_LIMIT_HINT = "Use index or grep to find a section, then pass a positive limit. "
+  .. "For an index range [start-end], use offset=start and limit=end-start+1; "
+  .. "for the last N lines use offset=-N and limit=N."
 
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
 - Supports absolute, relative, and ~/ paths.
 - **offset** and **limit** are required. Use offset=1 to start at the top of the file.
-- Use limit=0 to read until the end of file (capped at 2000 lines).
-- A negative offset counts from the end: offset=-20 with limit=0 reads the last 20 lines.
+- **limit is a line count, not an end line. It must be positive. Never pass 0 or a negative value.**
+- A negative offset counts from the end: offset=-20 with limit=20 reads the last 20 lines.
 - Use the **index** tool or **grep** tool first to find the offset and limit.
+- An index range [start-end] maps to offset=start and limit=end-start+1. Example: [10-14] means offset=10, limit=5.
 - Only read the sections you actually need.
 - Use truncation hints (e.g. "truncated lines X-Y") to continue with the correct offset.
 - Do not reread the same range (same file and same offset).
@@ -161,14 +166,17 @@ local function cut_note(cut: { { line: number, bytes: number } }, max_line_bytes
 end
 
 local function read_file(path, offset, limit, ctx)
+  if type(limit) ~= "number" or limit <= 0 then
+    return { llm_output = INVALID_LIMIT_ERR .. ". " .. INVALID_LIMIT_HINT, is_error = true }
+  end
   local start, start_err = first_line(path, offset, ctx)
   if not start then
     return { llm_output = "read error: " .. tostring(start_err), is_error = true }
   end
   local max_output_lines = output_limits.resolve(opts, ctx)
-  local max_lines = limit > 0 and limit or nil
+  local max_lines = limit
   if max_output_lines then
-    max_lines = math.min(max_lines or max_output_lines, max_output_lines)
+    max_lines = math.min(max_lines, max_output_lines)
   end
   -- A line read alone is the way to get one the page view cut.
   local max_line_bytes = output_limits.line_bytes(opts, ctx)
@@ -229,7 +237,7 @@ end
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- When using the **read** tool, only read the sections you actually need.",
+  content = "- When using the **read** tool, only read the sections you actually need, with a positive line count as limit.",
 })
 
 maki.api.register_tool({
@@ -258,9 +266,9 @@ maki.api.register_tool({
       {
         name = "limit",
         type = "integer",
-        description = "Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines).",
+        description = "Positive number of lines to read from offset. Zero and negative values are invalid.",
         required = true,
-        hint = "Pass limit. Use limit=0 to read the whole file, capped at 2000 lines.",
+        hint = "Pass a positive line count, such as 20.",
       },
     },
   },

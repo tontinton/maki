@@ -188,9 +188,9 @@ local description = [[Execute Python in a sandbox where every tool is an async f
 
 Use for chained/dependent tool calls and filtering/processing results, e.g. filtering web tool output. **DRAMATICALLY** cheaper than sequential tool calls!
 
-- All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.
+- All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=200)`. Parse output yourself.
 - Tool results are complete. Only what you print/return is capped.
-- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
+- Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=200), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
 - Available libs: re, asyncio, sys, os, json, pathlib, base64, collections, csv, dataclasses, datetime, decimal, functools, hashlib, itertools, math, random, statistics, time, tomllib. No other imports, no network access. `re` has no `subn`. `open()` works on text files, without `errors=`, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
 - Fresh sandbox each run: no state persists between executions.
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
@@ -206,7 +206,7 @@ local schema = {
     {
       name = "code",
       type = "string",
-      description = "Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`.",
+      description = "Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=200)`.",
     },
     { name = "timeout", type = "integer", description = "Script execution timeout in seconds (default 30)" },
   },
@@ -215,7 +215,7 @@ local schema = {
 local examples = {
   {
     code = [[files = (await glob(pattern='**/*.rs')).strip().split('\n')
-results = await gather(*[read(path=f, offset=1, limit=0) for f in files if f.strip()])
+results = await gather(*[read(path=f, offset=1, limit=200) for f in files if f.strip()])
 for f, c in zip(files, results):
     if 'fn main' in c: print(f)]],
   },

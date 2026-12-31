@@ -76,6 +76,7 @@ const ONE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const SAVED_PREFIX: &str = "Page saved to ";
 const LAST_HEADING: &str = "## End";
 const READ_LINE_BYTES: usize = 500;
+const READ_ALL_LIMIT: i32 = 10_000;
 const OUTLINE_HEADINGS: usize = 100;
 const HEADING_ENTRY: &str = ": #";
 const TOP_HEADING_ENTRY: &str = ": # ";
@@ -100,6 +101,7 @@ const RTK_LOG: &str = "MAKI_TEST_RTK_LOG";
 #[cfg(unix)]
 const RTK_COMMAND: &str = "printf original";
 const RELAY: &str = r#"
+local READ_ALL_LIMIT = 10000
 maki.api.register_tool({
     name = "relay_read",
     description = "nested read fixture",
@@ -109,7 +111,7 @@ maki.api.register_tool({
     },
     handler = function(input, ctx)
         local out, err = maki.agent.call_tool(ctx, "read", {
-            path = input.path, offset = 1, limit = 0,
+            path = input.path, offset = 1, limit = READ_ALL_LIMIT,
         }, input.mode and { output_mode = input.mode } or nil)
         return { llm_output = out or err, is_error = err ~= nil }
     end,
@@ -120,7 +122,7 @@ maki.api.register_tool({
     schema = { type = "object", properties = { path = { type = "string" } } },
     handler = function(input, ctx)
         return maki.agent.call_tool(ctx, "batch", { tool_calls = {
-            { tool = "read", parameters = { path = input.path, offset = 1, limit = 0 } },
+            { tool = "read", parameters = { path = input.path, offset = 1, limit = READ_ALL_LIMIT } },
         } })
     end,
 })
@@ -231,7 +233,7 @@ fn final_python_output_keeps_model_limits() {
     );
 }
 
-#[test_case::test_case(1, 0, MODEL_LINES * 3 ; "through_eof")]
+#[test_case::test_case(1, MODEL_LINES * 3, MODEL_LINES * 3 ; "through_eof")]
 #[test_case::test_case(3, MODEL_LINES + 2, MODEL_LINES + 2 ; "explicit_range")]
 fn python_read_preserves_long_lines_and_requested_range(offset: usize, limit: usize, count: usize) {
     let (_registry, _host, ctx) = setup();
@@ -489,7 +491,7 @@ fn lua_calls_default_to_full_with_isolated_compact_overrides() {
         &ctx,
         "batch",
         json!({ "tool_calls": [{ "tool": "read", "parameters": {
-            "path": path, "offset": 1, "limit": 0
+            "path": path, "offset": 1, "limit": READ_ALL_LIMIT
         }}] }),
     )
     .unwrap();
@@ -536,7 +538,7 @@ end)
     let path = dir.path().join("private.txt");
     fs::write(&path, "private\n".repeat(MODEL_LINES * 3) + LAST_ITEM).unwrap();
     let code = format!(
-        "print(await read(path={:?}, offset=1, limit=0))",
+        "print(await read(path={:?}, offset=1, limit={READ_ALL_LIMIT}))",
         path.to_str().unwrap()
     );
     assert_eq!(python(&ctx, &code).unwrap().trim(), "redacted:1");
@@ -552,7 +554,7 @@ maki.api.set_slot("tool.read.input", function() return nil, "read blocked" end)
 "#,
     )
     .unwrap();
-    let error = python(&ctx, "await read(path='does-not-exist', offset=1, limit=0)").unwrap_err();
+    let error = python(&ctx, "await read(path='does-not-exist', offset=1, limit=1)").unwrap_err();
     assert!(error.contains("read blocked"));
     assert!(!error.contains("read error"));
 }
