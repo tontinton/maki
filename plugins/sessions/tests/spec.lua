@@ -164,6 +164,21 @@ case("a_status_shows_on_the_next_tick_and_moves_no_row", function()
   end)
 end)
 
+-- The ages are all that changes by itself, and none of them within a minute.
+case("an_open_list_is_drawn_again_once_a_minute", function()
+  with_sessions(nil, function(host, list)
+    host.scan()
+    host.send(TIMEOUT)
+    host.stored[1].title = "drawn again"
+    for _ = 1, 599 do
+      host.send(TIMEOUT)
+    end
+    th.has(labels(list), STORED)
+    host.send(TIMEOUT)
+    th.has(labels(list), "drawn again")
+  end)
+end)
+
 case("without_any_session_the_list_says_how_to_start_one", function()
   with_sessions(nil, function(host, list)
     host.live, host.stored = {}, {}

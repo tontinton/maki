@@ -1031,6 +1031,7 @@ mod tests {
             | Action::AnswerForm { .. }
             | Action::OpenElsewhere { .. }
             | Action::OpenSession { .. }
+            | Action::Flash(_)
             | Action::ListFiles { .. }
             | Action::Compact(_)
             | Action::Btw(_)
@@ -1870,6 +1871,7 @@ mod tests {
                 path: CWD.into(),
                 text: None,
             },
+            Action::Flash(name()),
             Action::ListFiles {
                 search: FileSearch {
                     cwd: CWD.into(),

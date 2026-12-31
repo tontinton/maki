@@ -2,16 +2,16 @@
 
 use crossterm::event::KeyCode;
 use maki_protocol::{
-    AttachedClient, Command, Mode, PromptInput, QueueItem, QueueItemId, QueuedWork, RunCause,
-    RunId, SessionEvent, SubscriptionId,
+    AttachedClient, CancelTarget, Command, Mode, PromptInput, QueueItem, QueueItemId, QueuedWork,
+    RunCause, RunId, SessionEvent, SubscriptionId,
 };
 
 use super::{LINE, NEXT_PROMPT, PROMPT, There, config, view_with};
-use crate::agent::host::ANOTHER_CLIENT;
+use crate::agent::host::{A_PLUGIN, ANOTHER_CLIENT};
 use crate::agent::tui_subscriber;
 use crate::app::Msg;
-use crate::components::key;
 use crate::components::keybindings::key::POP_QUEUE;
+use crate::components::{Action, key};
 
 const PHONE: &str = "phone";
 const PHONE_AS_TOLD: &str = "pho\u{1b}ne";
@@ -130,6 +130,47 @@ fn the_user_takes_back_what_another_client_queued() {
     assert!(there.panel().is_empty());
     let item = QueueItemId(WAITS.into());
     assert_eq!(there.posts(), [Command::QueueRemove { item }]);
+}
+
+/// Else the run it cuts would only make room for it.
+#[test]
+fn esc_stops_what_a_plugin_has_waiting_and_nothing_of_another_client() {
+    let mut there = There::beside_a_phone();
+    let of_a_plugin = QueueItem {
+        by: Some(SubscriptionId::plugins()),
+        ..queued(LAST, LINE)
+    };
+    there.queues(vec![
+        queued(TAKEN, PROMPT),
+        queued(WAITS, NEXT_PROMPT),
+        of_a_plugin,
+    ]);
+    there.runs_the_taken();
+    there.feed.run_started(
+        RunId(TAKEN.into()),
+        RunCause::Prompt {
+            items: vec![QueueItemId(TAKEN.into())],
+        },
+    );
+    let phones = row(NEXT_PROMPT, Some(PHONE));
+    assert_eq!(there.panel(), [phones.clone(), row(LINE, Some(A_PLUGIN))]);
+    there.posts();
+
+    there.app.update(Msg::Key(key(KeyCode::Esc)));
+    let actions = there.app.update(Msg::Key(key(KeyCode::Esc)));
+    let [Action::CancelAgent { run_id }] = actions[..] else {
+        panic!("{} actions", actions.len());
+    };
+    there.queue.cancel_through(run_id);
+
+    let run = RunId(TAKEN.into());
+    let item = QueueItemId(LAST.into());
+    let targets = [CancelTarget::Run { run }, CancelTarget::Item { item }];
+    let stops = targets.map(|target| Command::Cancel { target });
+    let posts = there.posts().into_iter();
+    let posts = posts.filter(|post| matches!(post, Command::Cancel { .. }));
+    assert_eq!(posts.collect::<Vec<_>>(), stops);
+    assert_eq!(there.panel(), [phones]);
 }
 
 /// Enter removes what the user looks at, also when a run just took the row above.

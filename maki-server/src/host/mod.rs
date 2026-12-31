@@ -438,7 +438,7 @@ struct Registry {
     subscriptions: Mutex<HashMap<SubscriptionId, SessionId>>,
     rules: Arc<SavedRules>,
     /// The session a client looked at last. A plugin that names none means this one.
-    looked_at: Arc<Mutex<Option<MakiId>>>,
+    looked_at: watch::Sender<Option<MakiId>>,
     /// Sessions without a message that a plugin made. The file is only there for whoever
     /// opens it, or the listings would offer a dead entry.
     blanks: Mutex<HashSet<MakiId>>,
@@ -475,10 +475,7 @@ impl Registry {
     }
 
     fn looked_at(&self) -> Option<MakiId> {
-        *self
-            .looked_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        *self.looked_at.borrow()
     }
 
     fn blanks(&self) -> MutexGuard<'_, HashSet<MakiId>> {
@@ -765,8 +762,9 @@ impl LocalHost {
     /// The windows of the session `chat`, whose plugins `lua` runs.
     fn windows(&self, lua: LuaHost, chat: MakiId) -> Option<Windows> {
         let readers = self.plugins.clone()?;
-        let looked_at = Arc::clone(&self.registry.looked_at);
-        Some(Windows::new(lua, readers, chat, looked_at))
+        let looked_at = self.registry.looked_at.clone();
+        let is_here = self.params.keep == Keep::Tab;
+        Some(Windows::new(lua, readers, chat, looked_at, is_here))
     }
 
     fn writer_slot(&self) -> MutexGuard<'_, Weak<StorageWriter>> {

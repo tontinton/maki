@@ -2,11 +2,12 @@
 //! model and tasks. It is what changed since they heard of it last, so nothing that
 //! changes one of them has to say so.
 
+use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 
 use maki_lua::agent_autocmd::HostEvent;
-use maki_protocol::{Task, TaskOwner, TaskStatus};
+use maki_protocol::{Task, TaskOwner, TaskStatus, ToolCallId};
 
 use super::driver::Driver;
 
@@ -28,7 +29,13 @@ pub(super) struct News {
 }
 
 impl News {
-    pub(super) fn tell(&mut self, driver: &Driver, fire: impl Fn(HostEvent<'_>)) {
+    /// The list of tasks is read only if `have_tasks_moved`, as that walks every call.
+    pub(super) fn tell(
+        &mut self,
+        driver: &Driver,
+        have_tasks_moved: bool,
+        fire: impl Fn(HostEvent<'_>),
+    ) {
         let (view, focused) = (driver.view(), driver.is_looked_at());
         let config = view.config.as_ref();
         let spec = config.map_or("", |config| &config.model);
@@ -65,7 +72,9 @@ impl News {
                 fire(HostEvent::SessionCwdChanged { cwd });
             }
         }
-        self.tell_tasks(view.tasks(), |tool| driver.owner_of(tool), fire);
+        if have_tasks_moved {
+            self.tell_tasks(view.tasks(), |tool| driver.owner_of(tool), fire);
+        }
     }
 
     /// A task first seen after it ended is an old one. One that is gone while it was live
@@ -88,19 +97,25 @@ impl News {
                 plugin: plugin.as_deref(),
             });
         };
+        let mut gone: HashMap<_, &Task> = self.tasks.iter().map(|it| (name_of(it), it)).collect();
         for task in &tasks {
-            let seen = self.tasks.iter().find(|seen| seen.id() == task.id());
+            let seen = gone.remove(&name_of(task));
             if seen.map_or(task.status.is_live(), |seen| seen.status != task.status) {
                 tell(task, task.status);
             }
         }
         for seen in self.tasks.iter().filter(|seen| seen.status.is_live()) {
-            if !tasks.iter().any(|task| task.id() == seen.id()) {
+            if gone.contains_key(&name_of(seen)) {
                 tell(seen, TaskStatus::Cancelled);
             }
         }
         self.tasks = tasks;
     }
+}
+
+/// [`Task::id`] without a text of its own.
+fn name_of(task: &Task) -> (&ToolCallId, Option<&str>) {
+    (&task.call, task.part.as_deref())
 }
 
 /// What plugins read as the plugin of a task.
@@ -115,7 +130,6 @@ pub(super) fn owner_name(owner: &TaskOwner, owner_of: impl Fn(&str) -> String) -
 mod tests {
     use std::cell::RefCell;
 
-    use maki_protocol::ToolCallId;
     use test_case::test_case;
 
     use super::*;
@@ -161,5 +175,35 @@ mod tests {
             news.tell_tasks(tasks, |_| OWNER.to_owned(), fire);
         }
         assert_eq!(*heard.borrow(), expected);
+    }
+
+    /// The list goes by the clock, so a task can come up elsewhere in it.
+    #[test]
+    fn a_task_is_known_wherever_it_is_in_the_list() {
+        let named = |call: &str, part: Option<&str>| Task {
+            call: ToolCallId(call.into()),
+            part: part.map(str::to_owned),
+            ..task(TaskStatus::Working)
+        };
+        let tasks = [
+            named(CALL, None),
+            named(CALL, Some(TOOL)),
+            named(TOOL, None),
+        ];
+        let mut news = News::default();
+        news.tell_tasks(tasks.to_vec(), |_| OWNER.to_owned(), |_| {});
+        let mut moved = tasks.to_vec();
+        moved.reverse();
+        moved.pop();
+        let heard = RefCell::new(Vec::new());
+        let fire = |event: HostEvent<'_>| {
+            if let HostEvent::TaskStatusChanged { id, status, .. } = event {
+                heard.borrow_mut().push((id.to_owned(), status.to_owned()));
+            }
+        };
+        news.tell_tasks(moved, |_| OWNER.to_owned(), fire);
+        let cancelled: &str = TaskStatus::Cancelled.into();
+        let stopped = (CALL.to_owned(), cancelled.to_owned());
+        assert_eq!(*heard.borrow(), [stopped]);
     }
 }

@@ -3445,6 +3445,7 @@ fn tell_window(
         to: None,
         focus,
         keys: keys.collect(),
+        bound: Vec::new(),
         config,
         lines,
         cursor: None,
@@ -3459,6 +3460,7 @@ fn close_window(app: &mut App, win: WinId) {
 fn change_window(app: &mut App, win: &WinId, config: FloatConfig) {
     app.tell_ui(UiEvent::Change {
         win: win.clone(),
+        bound: None,
         config: Some(config),
         body: None,
         cursor: None,

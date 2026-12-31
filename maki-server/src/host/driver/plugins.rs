@@ -14,7 +14,7 @@ use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING,
 };
 use maki_lua::{SessionQueueSnapshot, SessionSnapshot, UiReply};
-use maki_protocol::{Ask, Mode, PlanFile, PlanOffer, QueuedWork, SessionView, Task};
+use maki_protocol::{Ask, Mode, OpenWindow, PlanFile, PlanOffer, QueuedWork, SessionView, Task};
 use maki_providers::ThinkingConfig;
 use maki_providers::model::Model;
 use maki_storage::id::MakiId;
@@ -26,15 +26,16 @@ use crate::host::news::{Status, owner_name};
 use crate::host::{MS_PER_SECOND, chat_options, session_ref};
 
 const MAIN_CHAT: &str = "Main";
-const PLAN_READY: &str = "Plan ready";
 const NOT_STORED: &str = "the session is on its way out";
 const NO_THINKING: &str = "Thinking requires a model that supports it";
 const UNKNOWN_TASK: &str = "unknown task: ";
+const QUESTION: &str = "Question requested";
+pub(in crate::host) const PLAN_READY: &str = "Plan ready";
 
 fn attention(ask: &Ask) -> String {
     match ask {
         Ask::Permission(permission) => format!("Permission requested: {}", permission.tool),
-        Ask::Question { .. } => "Question requested".into(),
+        Ask::Question { .. } => QUESTION.into(),
         Ask::Auth { .. } => "Authentication required".into(),
     }
 }
@@ -47,8 +48,9 @@ impl Driver {
             return;
         }
         let mut news = mem::take(&mut self.news);
+        let have_tasks_moved = mem::take(&mut self.log.have_tasks_moved);
         if let Some(ui) = &self.ui {
-            news.tell(self, |event| ui.fire(event));
+            news.tell(self, have_tasks_moved, |event| ui.fire(event));
         }
         self.news = news;
     }
@@ -65,6 +67,14 @@ impl Driver {
         self.ui.as_ref().is_some_and(|ui| ui.is_looked_at())
     }
 
+    /// Whether somebody shows what a plugin of `client` asks for, see [`Windows::whom`].
+    ///
+    /// [`Windows::whom`]: crate::host::ui::Windows::whom
+    pub(in crate::host) fn can_ask(&self, client: Option<&str>) -> bool {
+        let ui = self.ui.as_ref();
+        ui.is_some_and(|ui| ui.whom(client, false).is_some())
+    }
+
     /// Whether a prompt would start at once.
     pub(in crate::host) fn is_free(&self) -> bool {
         self.is_idle() && self.log.view.queue.is_empty()
@@ -75,11 +85,14 @@ impl Driver {
     }
 
     pub(in crate::host) fn status(&self) -> Status {
-        let asked = self.log.view.asks.first();
-        let is_working = self.is_busy() || self.log.view.plan_offer == PlanOffer::Reading;
+        let view = &self.log.view;
+        let asked = view.asks.first().map(|asked| attention(&asked.ask));
+        let is_working = self.is_busy() || view.plan_offer == PlanOffer::Reading;
         let plan_waits = !is_working && self.awaits_plan_answer();
-        let attention = asked.map(|asked| attention(&asked.ask));
-        let attention = attention.or_else(|| plan_waits.then(|| PLAN_READY.into()));
+        let waits = |window: &OpenWindow| window.config.visible && window.config.needs_input;
+        let attention = asked
+            .or_else(|| view.ui.iter().any(waits).then(|| QUESTION.into()))
+            .or_else(|| plan_waits.then(|| PLAN_READY.into()));
         let name = match &attention {
             Some(_) => STATUS_NEEDS_INPUT,
             None if is_working => STATUS_WORKING,

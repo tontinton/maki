@@ -10,7 +10,8 @@ use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_agent::{McpSnapshotReader, SnapshotLine};
 use maki_lua::test_support::wait_next;
 use maki_lua::{
-    LuaCommandInfo, LuaCommandReader, PluginHost, PluginPermissions, PluginReach, UiAction,
+    LuaCommandInfo, LuaCommandReader, PluginHost, PluginPermissions, PluginReach, SLICE_WARN,
+    UiAction,
 };
 use maki_protocol::{
     AskId, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk, ProjectAnswers,
@@ -78,6 +79,7 @@ fn window(to: Option<&str>, line: &str) -> OpenWindow {
         to: to.map(|to| SubscriptionId(to.into())),
         focus: true,
         keys: Vec::new(),
+        bound: Vec::new(),
         config: FloatConfig {
             width: Dimension::Abs(60),
             height: Dimension::Abs(5),
@@ -95,6 +97,7 @@ fn opened(window: OpenWindow) -> UiEvent {
         to: window.to,
         focus: window.focus,
         keys: window.keys,
+        bound: window.bound,
         config: window.config,
         lines: window.lines,
         cursor: window.cursor,
@@ -117,6 +120,16 @@ fn batch(keys: Vec<UiKey>) -> UiInput {
     UiInput::Keys {
         win: WinId(WIN.into()),
         keys,
+        normal: true,
+    }
+}
+
+/// Pressed over the box, which has the keyboard.
+fn popup_key(key: &str) -> UiInput {
+    UiInput::Keys {
+        win: WinId(WIN.into()),
+        keys: vec![UiKey::Key(key.into())],
+        normal: false,
     }
 }
 
@@ -330,6 +343,7 @@ fn a_window_opens_changes_and_closes() {
 
     there.show(UiEvent::Change {
         win: WinId(WIN.into()),
+        bound: None,
         config: Some(FloatConfig {
             title: PROMPT.into(),
             ..window(None, LINE).config
@@ -475,7 +489,15 @@ fn what_was_typed_ahead_lands_in_the_window_that_opens_next() {
 
     there.answer(Ok(1));
     let keys = letters("abc");
-    assert_eq!(there.sent(), [UiInput::Keys { win: next, keys }]);
+    let normal = true;
+    assert_eq!(
+        there.sent(),
+        [UiInput::Keys {
+            win: next,
+            keys,
+            normal
+        }]
+    );
 }
 
 /// Nobody knows any more whether the window took `a`.
@@ -583,6 +605,21 @@ fn what_is_typed_behind_a_command_without_a_window_goes_to_the_box(ends: fn(&mut
     there.posts();
     assert_eq!(there.boxed(), "ab");
     assert!(!there.app.is_working());
+}
+
+/// It may still open its window, but the user has seen none. So what he types from then on he
+/// means for the chat.
+#[test]
+fn a_slow_command_holds_what_is_typed_for_a_second() {
+    let mut there = There::on_plugins(told(Vec::new()));
+    there.run(RUN, "");
+    there.sent();
+    type_text(&mut there.app, "ab");
+    there.app.host_is_silent_for(SLICE_WARN);
+    there.posts();
+    assert_eq!(there.boxed(), "ab");
+    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(matches!(&actions[..], [Action::SendMessage(_)]));
 }
 
 #[test]
@@ -1090,11 +1127,154 @@ fn a_letter_behind_the_key_of_a_popup_waits_for_it() {
     there.screen();
     there.sent();
     there.type_key(KeyCode::Tab);
-    assert_eq!(there.sent(), [batch(vec![UiKey::Key("<Tab>".into())])]);
+    assert_eq!(there.sent(), [popup_key("<Tab>")]);
     type_text(&mut there.app, "a");
     assert_eq!(there.boxed(), "");
     there.answer(Ok(1));
     assert_eq!(there.boxed(), "a");
+}
+
+fn a_binding(key: &str, normal: bool) -> UiBinding {
+    UiBinding {
+        key: key.into(),
+        normal,
+        desc: LINE.into(),
+    }
+}
+
+/// As the popup of `@`: the plugin binds its keys once it is open.
+fn binds(keys: &[(&str, bool)]) -> UiEvent {
+    let keys = keys.iter().map(|(key, normal)| a_binding(key, *normal));
+    UiEvent::Change {
+        win: WinId(WIN.into()),
+        bound: Some(keys.collect()),
+        config: None,
+        body: None,
+        cursor: None,
+    }
+}
+
+impl There {
+    /// On a draft, with a popup that binds `keys`.
+    fn below_a_popup(on: On, keys: &[(&str, bool)]) -> Self {
+        let mut there = on(told(Vec::new()));
+        let mut popup = window(Some(OWN), LINE);
+        popup.focus = false;
+        there.show(opened(popup));
+        there.show(binds(keys));
+        type_text(&mut there.app, PROMPT);
+        there.screen();
+        there.sent();
+        there
+    }
+}
+
+/// Its handler may pass the key on, and then it does what it does without a popup.
+#[test_case(There::on_plugins, 1, false ; "of_another_host_taken")]
+#[test_case(There::on_plugins, 0, true ; "of_another_host_passed_on")]
+#[test_case(There::on_plugins_here, 1, false ; "of_this_process_taken")]
+#[test_case(There::on_plugins_here, 0, true ; "of_this_process_passed_on")]
+fn a_popup_takes_the_keys_bound_for_its_text(on: On, took: u32, sends: bool) {
+    let mut there = There::below_a_popup(on, &[(ENTER, false)]);
+    there.type_key(KeyCode::Enter);
+    assert_eq!(there.sent(), [popup_key(ENTER)]);
+    assert_eq!(there.boxed(), PROMPT);
+
+    there.answer(Ok(took));
+    let actions = std::mem::take(&mut there.app.pending_actions);
+    let has_sent = matches!(&actions[..], [Action::SendMessage(_)]);
+    assert_eq!((has_sent, actions.len()), (sends, usize::from(sends)));
+    assert!(there.screen().contains(LINE), "the popup stays");
+}
+
+#[test]
+fn a_key_bound_for_normal_mode_types_in_the_box() {
+    let mut there = There::below_a_popup(There::on_plugins_here, &[(ENTER, true)]);
+    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+}
+
+/// The one of this process has the word of the user for it.
+#[test_case(There::on_plugins, false ; "of_another_host")]
+#[test_case(There::on_plugins_here, true ; "of_this_process")]
+fn only_a_popup_of_this_process_reads_what_types(on: On, reads: bool) {
+    let mut there = There::below_a_popup(on, &[("a", false), ("<Paste>", false)]);
+    type_text(&mut there.app, "a");
+    let letter = popup_key("a");
+    assert_eq!(there.sent(), if reads { vec![letter] } else { Vec::new() });
+    if reads {
+        there.answer(Ok(1));
+    }
+    there.app.update(Msg::Paste(PASTED.into()));
+    assert_eq!(there.sent().len(), usize::from(reads));
+    let typed = if reads { "" } else { "atwo words" };
+    assert_eq!(there.boxed(), format!("{PROMPT}{typed}"));
+}
+
+/// The popup closes with its first Esc, and the next one is for the chat, as ever.
+#[test]
+fn a_key_that_closes_a_popup_leaves_the_next_one_to_the_chat() {
+    let mut there = There::below_a_popup(There::on_plugins_here, &[("<Esc>", false)]);
+    there.type_key(KeyCode::Esc);
+    there.sent();
+    there.type_key(KeyCode::Enter);
+    there.show(closed());
+    there.answer(Ok(1));
+    let actions = std::mem::take(&mut there.app.pending_actions);
+    assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+}
+
+/// What is typed behind it can be for whatever its handler opens.
+#[test]
+fn a_bound_key_of_a_window_is_the_last_on_its_way() {
+    let mut there = There::in_a_window();
+    there.show(binds(&[(ENTER, true)]));
+    type_text(&mut there.app, "x");
+    there.sent();
+    there.type_key(KeyCode::Enter);
+    type_text(&mut there.app, "a");
+    there.answer(Ok(1));
+    assert_eq!(there.sent(), [batch(vec![UiKey::Key(ENTER.into())])]);
+    let next = OpenWindow {
+        win: WinId(NEXT_WIN.into()),
+        ..window(Some(OWN), PROMPT)
+    };
+    there.show(opened(next));
+    there.answer(Ok(1));
+    let sent = there.sent();
+    assert!(
+        matches!(&sent[..], [UiInput::Keys { win, keys, .. }] if win.0 == NEXT_WIN && *keys == letters("a")),
+        "{sent:?}"
+    );
+}
+
+/// As one of a handler in this process does.
+#[test]
+fn a_handler_that_hangs_holds_the_keys_of_its_window_for_a_second() {
+    let mut there = There::in_a_window();
+    there.show(binds(&[(ENTER, true)]));
+    there.type_key(KeyCode::Enter);
+    there.sent();
+    type_text(&mut there.app, "a");
+    assert_eq!(there.sent(), []);
+    there.app.host_is_silent_for(SLICE_WARN);
+    assert_eq!(there.sent(), [batch(letters("a"))]);
+}
+
+/// Of a session in the background, which the user does not see.
+#[test_case(None, 1 ; "for_whoever_looks")]
+#[test_case(Some(OWN), 0 ; "for_this_client")]
+fn a_flash_for_nobody_in_particular_goes_where_the_user_looks(to: Option<&str>, elsewhere: usize) {
+    let mut there = There::on_plugins(told(Vec::new()));
+    there.app.tell_sight(80, 24, false);
+    there.show(UiEvent::Flash {
+        to: to.map(|to| SubscriptionId(to.into())),
+        text: REASON.into(),
+    });
+    let actions = &there.app.pending_actions;
+    let flashes = |action: &&Action| matches!(action, Action::Flash(text) if text == REASON);
+    assert_eq!(actions.iter().filter(flashes).count(), elsewhere);
+    assert_eq!(there.flash().is_empty(), elsewhere == 1);
 }
 
 #[test_case(There::on_plugins ; "of_another_host")]

@@ -616,11 +616,12 @@ impl SessionTab {
         self.app.queue_compact(instructions);
     }
 
-    /// The tab swapped another session in, which the host runs from here.
-    pub(crate) fn attach(&mut self, claimed: Claimed) {
+    /// The tab swapped another session in, which the host runs from here. See
+    /// [`TabSession::attach_for`] for `asked`.
+    pub(crate) fn attach(&mut self, claimed: Claimed, asked: Option<UiCallId>) {
         self.reset_run_notifications();
         if let TabEnd::Here(session) = &mut self.end {
-            session.attach(claimed, &mut self.app);
+            session.attach_for(asked, claimed, &mut self.app);
         }
     }
 }
@@ -1994,12 +1995,19 @@ impl<'t> EventLoop<'t> {
 
     /// On the session that asked, so ahead of leaving it.
     fn answer_asker(&mut self, asker: &Asker, answer: UiAnswer) {
+        if answer == UiAnswer::Done {
+            self.looks_away(asker);
+        }
         if let Some(from) = self.position(asker.from) {
             let app = &mut self.sessions[from].app;
-            if asker.focus && answer == UiAnswer::Done {
-                app.looks_at(None);
-            }
             app.answer_call(asker.call.clone(), answer);
+        }
+    }
+
+    /// The user goes from the session that asked to the one it asked for.
+    fn looks_away(&mut self, asker: &Asker) {
+        if let Some(from) = self.position(asker.from).filter(|_| asker.focus) {
+            self.sessions[from].app.looks_at(None);
         }
     }
 
@@ -2040,6 +2048,9 @@ impl<'t> EventLoop<'t> {
     /// and a blank idle one (nothing worth keeping), otherwise as a new runtime
     /// so the session you came from stays live. Decided now rather than at the
     /// request, since the read and the build may have taken a while.
+    ///
+    /// The host may prompt the session as soon as it hears the answer, so that goes out once
+    /// it has it.
     fn show_opened(
         &mut self,
         open: OpenSession,
@@ -2047,7 +2058,7 @@ impl<'t> EventLoop<'t> {
         model: &Model,
         fallback: Option<String>,
     ) {
-        self.answer_asker(asker, UiAnswer::Done);
+        self.looks_away(asker);
         let focused = &self.sessions[self.focused];
         let idx = if asker.focus
             && focused.id() == asker.from
@@ -2057,11 +2068,12 @@ impl<'t> EventLoop<'t> {
             let idx = self.focused;
             let app = &mut self.sessions[idx].app;
             let claimed = app.apply_loaded_session(open, model);
-            self.sessions[idx].attach(claimed);
+            self.sessions[idx].attach(claimed, Some(asker.call.clone()));
             idx
         } else if let Some(host) = self.ctx.here() {
             focused.app.save_input_history();
             let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
+            self.answer_asker(asker, UiAnswer::Done);
             if asker.focus {
                 self.set_focused(idx);
             }
@@ -2343,7 +2355,8 @@ impl<'t> EventLoop<'t> {
             Action::AnswerForm { ask, answer } => {
                 self.sessions[idx].end.queue().answer_form(ask, answer);
             }
-            Action::NewSession(claimed) => self.sessions[idx].attach(claimed),
+            Action::NewSession(claimed) => self.sessions[idx].attach(claimed, None),
+            Action::Flash(text) => self.focused_app().flash(text),
             Action::StopTask(call) => self.sessions[idx].end.queue().stop_task(call),
             Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::OpenElsewhere { request, draft } => {

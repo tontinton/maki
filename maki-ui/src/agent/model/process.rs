@@ -249,7 +249,7 @@ impl World {
         let draft = self.tab.app.kept().draft.text;
         let (left, mailbox, shown) = self.about_to_leave(draft);
         let claimed = self.tab.app.apply_loaded_session(open, &test_model());
-        self.tab.attach(claimed);
+        self.tab.attach(claimed, None);
         self.left_behind(left, &mailbox, shown).await;
     }
 

@@ -46,7 +46,7 @@ pub use session::{
     SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
     Subscriber, Subscription, TokenUsage, feature,
 };
-pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, part_task_id};
+pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, moves_tasks, part_task_id};
 pub use ui::{UiAnswer, UiAsk, UiBinding, UiEvent, UiInput, UiKey, UiLists};
 pub use view::{
     CallBody, CallState, Chunk, ContextFill, Encoder, OpenPick, OpenWindow, PendingAsk,
@@ -229,6 +229,7 @@ mod tests {
             to: Some(subscription()),
             focus: true,
             keys: vec![KEY.into()],
+            bound: vec![ui_binding()],
             config: float_config(),
             lines: vec![styled_line()],
             cursor: Some(2),
@@ -238,6 +239,7 @@ mod tests {
     fn window_changed() -> UiEvent {
         UiEvent::Change {
             win: window(),
+            bound: Some(vec![ui_binding()]),
             config: Some(float_config()),
             body: Some(ToolBodyPatch::Append {
                 lines: vec![styled_line()],
@@ -1078,6 +1080,7 @@ mod tests {
                 UiInput::Keys {
                     win: window(),
                     keys: vec![UiKey::Key(KEY.into()), UiKey::Paste(TEXT.into())],
+                    normal: true,
                 },
                 UiInput::Press { key: KEY.into(), normal: true },
                 UiInput::Resize { win: window(), width: 80, height: 24 },
@@ -1228,12 +1231,19 @@ mod tests {
                     to: None,
                     focus: false,
                     keys: Vec::new(),
+                    bound: Vec::new(),
                     config: float_config(),
                     lines: Vec::new(),
                     cursor: None,
                 },
                 window_changed(),
-                UiEvent::Change { win: window(), config: None, body: None, cursor: Some(2) },
+                UiEvent::Change {
+                    win: window(),
+                    bound: None,
+                    config: None,
+                    body: None,
+                    cursor: Some(2),
+                },
                 UiEvent::Close { win: window() },
                 UiEvent::Pick { win: window(), to: Some(subscription()), list: pick_list() },
                 UiEvent::Pick { win: window(), to: None, list: PickList::default() },

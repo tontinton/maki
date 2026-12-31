@@ -25,6 +25,9 @@ local AGE_UNITS = {
   { 3600, "h" },
   { 60, "m" },
 }
+-- In ticks of the list, so a minute. No age has a smaller unit, and a long list takes a
+-- while to draw.
+local AGES_EVERY = 600
 local FOOTER_KEYS = {
   { "Enter", "open" },
   { "Ctrl+N", "new" },
@@ -103,7 +106,8 @@ local function open_list(on_latest)
   local live, stored = {}, nil
   local rank, top = {}, 0
   local deleted, renamed = {}, {}
-  local seen, drawn_at, doomed
+  local seen, doomed
+  local ticks = 0
 
   -- Live sessions are cheap, so they show up and take keys right away. The
   -- scan can be slow, so the next tick merges it in once it lands.
@@ -168,7 +172,7 @@ local function open_list(on_latest)
   end
 
   local function view()
-    drawn_at = os.time()
+    ticks = 0
     local all = sorted()
     local counts = { needs_input = 0, working = 0 }
     for _, s in ipairs(all) do
@@ -241,9 +245,10 @@ local function open_list(on_latest)
       ["<C-d>"] = { confirm = CONFIRM_HINT, run = delete },
     },
     tick = function(pick)
+      ticks = ticks + 1
       if seen ~= changes then
         refresh(pick)
-      elseif os.time() ~= drawn_at then
+      elseif ticks >= AGES_EVERY then
         pick:set(view())
       end
     end,

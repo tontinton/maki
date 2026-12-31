@@ -2976,6 +2976,13 @@ expression: catalog()
   "UiEvent": [
     {
       "open": {
+        "bound": [
+          {
+            "desc": "hello",
+            "key": "<C-n>",
+            "normal": true
+          }
+        ],
         "config": {
           "anchor": "NW",
           "border": "Rounded",
@@ -3080,6 +3087,13 @@ expression: catalog()
           ],
           "type": "append"
         },
+        "bound": [
+          {
+            "desc": "hello",
+            "key": "<C-n>",
+            "normal": true
+          }
+        ],
         "config": {
           "anchor": "NW",
           "border": "Rounded",
@@ -3359,6 +3373,7 @@ expression: catalog()
             "paste": "hello"
           }
         ],
+        "normal": true,
         "win": "w-1"
       }
     },

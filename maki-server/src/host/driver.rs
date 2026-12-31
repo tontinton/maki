@@ -47,11 +47,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use self::plan::{Plan, went_well};
 use self::wake::due;
 use super::acks::Acks;
-use super::asked::PLUGINS;
 use super::earlier::committed;
 use super::inboxes::Inboxes;
 use super::lists::Lists;
-use super::log::{EventLog, Gone};
+use super::log::{Client, EventLog, Gone};
 use super::moves::Moves;
 use super::news::News;
 use super::paths::Found;
@@ -553,7 +552,7 @@ impl Driver {
             ui.tell_lists(&mut driver.log);
             // As it opens the session is no news for plugins.
             let mut news = News::default();
-            news.tell(&driver, |_| {});
+            news.tell(&driver, true, |_| {});
             driver.news = news;
         }
         driver.recorder.opened(&driver.log.view);
@@ -655,6 +654,8 @@ impl Driver {
                     if let Some(ui) = &mut self.ui {
                         ui.take_in(&mut self.log, &mut self.draft_acks);
                     }
+                    // A window can need the user.
+                    self.tell_plugins();
                     continue;
                 }
                 // The file has none of it, so there is nothing to checkpoint.
@@ -878,7 +879,7 @@ impl Driver {
             AgentMode::Build,
             images,
             defaults,
-            self.source(Some(by)),
+            source(&self.log, Some(by)),
         );
         if let Some(opts) = opts {
             message.thinking = opts.thinking;
@@ -1364,19 +1365,8 @@ impl Driver {
             content,
             &mode,
             defaults,
-            self.source(by),
+            source(&self.log, by),
         )
-    }
-
-    /// Where plugins read a prompt came from: the frontend that sent it. An
-    /// item whose sender left reads as headless, since nobody is there.
-    fn source(&self, by: Option<&SubscriptionId>) -> InputSource {
-        let client = by.and_then(|by| self.log.client(by));
-        match client.map(|client| &client.subscriber.client.kind) {
-            Some(ClientKind::Tui) => InputSource::Tui,
-            Some(ClientKind::Acp) => InputSource::Acp,
-            Some(ClientKind::Print | ClientKind::Sdk) | None => InputSource::Headless,
-        }
     }
 
     fn end_if_drained(&mut self) {
@@ -1457,7 +1447,7 @@ impl Driver {
                 reply,
             } => {
                 let sent_as = key.clone();
-                let acked = if self.log.client(&by).is_none() && by.0 != PLUGINS {
+                let acked = if self.log.client(&by).is_none() && !by.is_plugins() {
                     Err(not_subscribed(&by))
                 } else {
                     let model = model.map(|model| *model);
@@ -2588,6 +2578,22 @@ fn has_task(view: &SessionView, call: &ToolCallId, part: Option<&str>) -> bool {
     }
 }
 
+/// Where plugins read a prompt came from: the frontend that sent it. An
+/// item whose sender left reads as headless, since nobody is there. One of a plugin
+/// comes from a TUI if the session has one, as that is where the user sees it.
+fn source(log: &EventLog, by: Option<&SubscriptionId>) -> InputSource {
+    let is_tui = |client: &&Client| client.subscriber.client.kind == ClientKind::Tui;
+    let client = by.and_then(|by| match by.is_plugins() {
+        true => log.clients().iter().find(is_tui),
+        false => log.client(by),
+    });
+    match client.map(|client| &client.subscriber.client.kind) {
+        Some(ClientKind::Tui) => InputSource::Tui,
+        Some(ClientKind::Acp) => InputSource::Acp,
+        Some(ClientKind::Print | ClientKind::Sdk) | None => InputSource::Headless,
+    }
+}
+
 /// Whether `event` only streams a piece of what a later one says whole.
 fn is_piece(event: &AgentEvent) -> bool {
     matches!(
@@ -2631,7 +2637,7 @@ fn background_task(call: &ToolCall) -> Option<BackgroundTask> {
 #[cfg(test)]
 mod tests {
     use maki_agent::{AgentMode, RunOrigin};
-    use maki_protocol::{Seq, Sequenced, ToolPart};
+    use maki_protocol::{AskKinds, ClientInfo, Seq, Sequenced, Subscriber, ToolPart};
     use test_case::test_case;
 
     use super::*;
@@ -2677,6 +2683,28 @@ mod tests {
             by: None,
         };
         assert_eq!(dispatch.opened_by(&event, root_running), opens);
+    }
+
+    /// A handler that goes by it must not take the TUI for `-p`.
+    #[test_case(Some(ClientKind::Tui), InputSource::Tui ; "in_front_of_a_tui")]
+    #[test_case(Some(ClientKind::Sdk), InputSource::Headless ; "in_front_of_an_sdk")]
+    #[test_case(None, InputSource::Headless ; "in_front_of_nobody")]
+    fn a_prompt_of_a_plugin_comes_from_the_tui(kind: Option<ClientKind>, expected: InputSource) {
+        let mut log = EventLog::new(&HostSettings::default(), unbounded_channel().0);
+        let _streams: Vec<_> = kind
+            .into_iter()
+            .map(|kind| {
+                let client = ClientInfo {
+                    name: SENDER.into(),
+                    version: SENDER.into(),
+                    kind,
+                };
+                let asks = AskKinds::default();
+                log.attach(Subscriber { asks, client }, None, None)
+            })
+            .collect();
+        let by = SubscriptionId::plugins();
+        assert_eq!(source(&log, Some(&by)), expected);
     }
 
     /// A moved call with a part that is done and one that `ends` with it.

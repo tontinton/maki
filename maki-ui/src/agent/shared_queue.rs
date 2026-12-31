@@ -27,7 +27,7 @@ use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use super::host::ANOTHER_CLIENT;
+use super::host::{A_PLUGIN, ANOTHER_CLIENT};
 use super::port::{Acked, SessionPort};
 use super::settings::{Kept, Said, Settings};
 use crate::components::input::Submission;
@@ -219,10 +219,15 @@ fn compact_entry(instructions: Option<&str>) -> QueueEntry<'static> {
     }
 }
 
+/// Whether a plugin queued it, in whatever tab or client that was.
+pub(crate) fn is_of_a_plugin(queued: &HostItem) -> bool {
+    queued.by.as_ref().is_some_and(SubscriptionId::is_plugins)
+}
+
 /// A row of the panel.
 enum Row<'a> {
     Own(&'a Entry),
-    /// What another client queued.
+    /// What another client or a plugin queued.
     Other(&'a HostItem),
 }
 
@@ -245,7 +250,11 @@ impl Row<'_> {
         };
         let mut clients = told.clients.iter();
         let client = clients.find(|it| Some(&it.subscription) == queued.by.as_ref());
-        let client = client.map_or(ANOTHER_CLIENT, |it| it.subscriber.client.name.as_str());
+        let unnamed = match is_of_a_plugin(queued) {
+            true => A_PLUGIN,
+            false => ANOTHER_CLIENT,
+        };
+        let client = client.map_or(unnamed, |it| it.subscriber.client.name.as_str());
         QueueEntry {
             text: Cow::Owned(one_line(&entry.text)),
             client: Some(one_line(client)),
@@ -271,6 +280,8 @@ struct Entries {
     /// the tab's host hears of a run before the screen shows it. `None` if the tab did not
     /// say, and then any may.
     shown: Option<Option<RunId>>,
+    /// What plugins had queued as the user hit Esc. It is nobody's own, so any Esc stops it.
+    of_plugins: Vec<QueueItemId>,
     /// The tab is leaving the session, which takes nothing more.
     withdrawn: bool,
     open: Option<OpenRun>,
@@ -452,7 +463,9 @@ impl Entries {
         let sent: Vec<QueueItemId> = sent.map(|entry| entry.item.clone()).collect();
         let resend = self.resend.extract_if(.., |(_, waited)| is_covered(waited));
         self.taken_back.extend(resend.map(|(item, _)| item));
-        self.taken_back.extend(sent.iter().cloned());
+        let mut covered = sent;
+        covered.append(&mut self.of_plugins);
+        self.taken_back.extend(covered.iter().cloned());
 
         let newest = self.open.as_ref().and_then(|open| self.run_of(&open.items));
         let is_newer = newest.is_some_and(|newest| newest >= first_live);
@@ -467,7 +480,7 @@ impl Entries {
                 run: open.run.clone(),
             },
         });
-        let queued = sent.into_iter().filter(|item| !self.runs(item));
+        let queued = covered.into_iter().filter(|item| !self.runs(item));
         let queued = queued.map(|item| match is_newer {
             true => Command::QueueRemove { item },
             false => Command::Cancel {
@@ -701,9 +714,11 @@ impl TabQueue {
         removed
     }
 
-    /// Says which run is on screen, right before the Esc.
-    pub(crate) fn shows(&self, open: Option<RunId>) {
-        self.shared.entries().shown = Some(open);
+    /// Says which run is on screen and what plugins have queued, right before the Esc.
+    pub(crate) fn shows(&self, open: Option<RunId>, of_plugins: Vec<QueueItemId>) {
+        let mut entries = self.shared.entries();
+        entries.shown = Some(open);
+        entries.of_plugins = of_plugins;
     }
 
     /// Esc on {run_id}, a watermark on the tab's run ids: it and everything

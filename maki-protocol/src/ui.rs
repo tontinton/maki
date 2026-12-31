@@ -13,8 +13,8 @@
 //! has no `to` or its own `SubscriptionId` there. A client that cannot draw
 //! windows shows none of it.
 //!
-//! **Acks that wait for a plugin.** Those of `Run`, of `Press` and of a `Pick` that
-//! closes a list of the sender come once a handler that runs for the sender ended.
+//! **Acks that wait for a plugin.** Those of `Run`, of `Press`, of a bound key in
+//! `Keys` and of a `Pick` that closes a list of the sender come once a handler that runs for the sender ended.
 //! Or already once a plugin showed it the next thing to act on: a window with
 //! `focus`, a list, or a call. Whatever came of it until then is told ahead of the
 //! ack. So the sender holds back what is typed until the ack, and knows from then
@@ -49,6 +49,11 @@ pub enum UiEvent {
         /// `maki.keymap` notation like `<C-n>`. They never change. One with
         /// `focus` takes every key, so it names none.
         keys: Vec<String>,
+        /// The keys plugins bound for the text of the window. One without `focus`
+        /// takes them like `keys`, each in its mode. In one with `focus` a client
+        /// needs them only to know what each key does there.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bound: Vec<UiBinding>,
         /// A client places and draws the window by it on its own screen.
         config: FloatConfig,
         /// All of them. Their colors are names of styles, which the client
@@ -63,6 +68,10 @@ pub enum UiEvent {
     /// the cursor is a line of the new body.
     Change {
         win: WinId,
+        /// All of them, replacing the last ones. A plugin binds the keys of a window
+        /// once that is open.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound: Option<Vec<UiBinding>>,
         /// The whole config, `visible` included. `stack` and `reserved_bottom`
         /// stay those of the `Open`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,10 +201,11 @@ pub struct UiLists {
     pub segments: Vec<(String, String)>,
 }
 
-/// A key that a plugin bound for no window, sent as `UiInput::Press`.
-/// The host leaves out what types or edits text, like letters, `<CR>`, `<Tab>`,
-/// `<BS>` and the arrows, since each would wait for the way to the host. A client
-/// ignores one it needs itself, like `<Esc>` while a run goes on.
+/// A key that a plugin bound: for a window, or for none and then sent as
+/// `UiInput::Press`. Of the latter the host leaves out what types or edits text,
+/// like letters, `<CR>`, `<Tab>`, `<BS>` and the arrows, since each would wait for
+/// the way to the host. A client ignores one it needs itself, like `<Esc>` while a
+/// run goes on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiBinding {
     /// In `maki.keymap` notation like `<C-p>`.
@@ -231,14 +241,22 @@ pub enum UiInput {
         task: Option<String>,
     },
     /// What was typed for an open window, in order. Either the window has the
-    /// focus or each key is one of its `keys`.
+    /// focus or each key is one of its `keys` or `bound`.
     ///
     /// The ack is `CommandAck::Took` and comes once the plugin read all of it,
-    /// or once the window closed. A client has one of these on its way per
+    /// or once the window closed. A bound key ends the batch, and its ack waits as
+    /// the module says. If its handler calls `ev.fallback()`, a window with `focus`
+    /// reads the key after all. One without it took none, and the client does with
+    /// the key what it would without plugins. A client has one of these on its way per
     /// window and gathers what is typed meanwhile. What the window did not take
     /// goes to whatever has the keyboard by then, ahead of what was gathered.
     /// So nothing typed is lost, and no two parts of it change places.
-    Keys { win: WinId, keys: Vec<UiKey> },
+    Keys {
+        win: WinId,
+        keys: Vec<UiKey>,
+        /// As in `Press`. A window with `focus` is always in normal mode.
+        normal: bool,
+    },
     /// A key of `UiLists::keys`, as `UiBinding` names it. The ack is
     /// `CommandAck::Took` and waits as the module says. It has a count of 0 if
     /// nobody binds the key any more, or as soon as the handler calls
@@ -266,8 +284,8 @@ pub enum UiInput {
     Reply { call: UiCallId, answer: UiAnswer },
     /// A slash command of a plugin (`CommandInfo::plugin`) as it was typed,
     /// with its slash and arguments. It runs beside a run of the agent and
-    /// queues nothing. The ack waits as the module says. A line that names no such
-    /// command, or gives it more arguments than it takes, is
+    /// queues nothing. The ack waits as the module says. The handler gets whatever
+    /// arguments there are, and a line that names no such command is
     /// `RejectCode::CommandUsage`.
     Run { line: String },
 }

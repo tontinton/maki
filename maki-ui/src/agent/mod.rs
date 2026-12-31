@@ -25,7 +25,10 @@ use maki_agent::headless::Connector;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{CancelToken, CancelTrigger, HistorySnapshot, SessionMailbox, SharedMessages};
 use maki_lua::EventHandle;
-use maki_protocol::{AskKinds, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber};
+use maki_protocol::{
+    AskKinds, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber, UiAnswer, UiCallId,
+    UiInput,
+};
 use maki_providers::Model;
 use maki_server::persist::Recorder;
 use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
@@ -186,7 +189,9 @@ impl TabSession {
     /// host from here on, on the app's settings, permissions and Lua handle,
     /// and the one it had ends. A rewind never comes here: the host cuts
     /// the session it serves.
-    pub(crate) fn attach(&mut self, claimed: Claimed, app: &mut App) {
+    ///
+    /// A plugin `asked` the session before for the next one, and hears that it is there.
+    pub(crate) fn attach_for(&mut self, asked: Option<UiCallId>, claimed: Claimed, app: &mut App) {
         // The session before takes nothing more. Its runs stay below those of the next, so an
         // Esc meant for that one covers nothing here. Both live here so no caller can swap
         // without them.
@@ -205,6 +210,10 @@ impl TabSession {
         self.apply_to_app(app);
         self.show_opened(app);
         app.flush_restored_queue();
+        if let Some(call) = asked {
+            let answer = UiAnswer::Done;
+            old.queue.tell_ui(UiInput::Reply { call, answer });
+        }
         old.cancel_all();
         let session = old.mailbox.session_id();
         let Self {
@@ -730,7 +739,7 @@ maki.api.register_tool({
             app: &mut App,
             _reason: Respawn,
         ) {
-            self.attach(claimed, app);
+            self.attach_for(None, claimed, app);
         }
     }
 
@@ -902,7 +911,7 @@ maki.api.register_tool({
     /// The host takes over the session the tab shows.
     fn attach_own(handles: &mut TabSession, app: &mut App) {
         let claimed = app.claim_alone();
-        handles.attach(claimed, app);
+        handles.attach_for(None, claimed, app);
     }
 
     /// Reports which model the agent handed it, then ends the turn with a
@@ -2343,7 +2352,7 @@ maki.api.register_tool({
         let storage = StateDir::from_path(env::temp_dir());
         let open = OpenSession::claimed(session, &storage);
         let history = app.apply_loaded_session(open, &test_model());
-        world.handles.attach(history, &mut app);
+        world.handles.attach_for(None, history, &mut app);
         assert!(app.is_working(), "{RESTORED_NOT_ONCE}");
         let said = told_until(&mut world.handles, is_drained(app.run_id));
         take(&mut app, &world.handles, said);
@@ -2357,7 +2366,7 @@ maki.api.register_tool({
         let open = OpenSession::fresh(&test_model().spec(), HOST_CWD, &app.storage);
         let id = open.session.id;
         let history = app.apply_loaded_session(open, &test_model());
-        handles.attach(history, app);
+        handles.attach_for(None, history, app);
         id
     }
 
@@ -2413,7 +2422,7 @@ maki.api.register_tool({
         let Ok([Action::NewSession(claimed)]) = <[Action; 1]>::try_from(actions) else {
             panic!("{NO_NEW_SESSION}");
         };
-        world.handles.attach(claimed, &mut app);
+        world.handles.attach_for(None, claimed, &mut app);
         let denies = app.state.session.id;
         assert_ne!(allows, denies);
         run_guarded(&mut app, &mut world, ['d', 'y']);
@@ -2749,7 +2758,7 @@ maki.api.register_tool({
         let open = OpenSession::claimed(session, &app.storage);
         let claimed = app.apply_loaded_session(open, &test_model());
         app.sync_host_now();
-        handles.attach(claimed, &mut app);
+        handles.attach_for(None, claimed, &mut app);
         app.sync_host_now();
         app.set_title(NAMED.into());
 
@@ -3009,7 +3018,7 @@ maki.api.register_tool({
         let mut app = test_app();
         let open = OpenSession::load(id, &storage).unwrap();
         let history = app.apply_loaded_session(open, &test_model());
-        handles.attach(history, &mut app);
+        handles.attach_for(None, history, &mut app);
         app.checkpoint();
 
         let session = &app.state.session;
@@ -3033,7 +3042,7 @@ maki.api.register_tool({
         let open = OpenSession::claimed(session, &StateDir::from_path(env::temp_dir()));
         let claimed = app.apply_loaded_session(open, &test_model());
         let mut handles = spawn_on(&cell, Vec::new());
-        handles.attach(claimed, &mut app);
+        handles.attach_for(None, claimed, &mut app);
 
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut handles, is_drained(app.run_id));

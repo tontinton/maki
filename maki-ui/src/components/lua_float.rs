@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
 use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
-use maki_lua::{Anchor, Axis, Border, Documents, FloatConfig, Key, Split, TitlePos};
+use maki_lua::{Anchor, Axis, Border, Documents, FloatConfig, InputMode, Key, Split, TitlePos};
 use ratatui::Frame;
 use ratatui::layout::{HorizontalAlignment, Position, Rect};
 use ratatui::text::{Line, Span};
@@ -39,6 +39,20 @@ pub(crate) enum FloatEvent {
         height: u16,
     },
     Close,
+}
+
+/// A key a window takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Claim {
+    pub key: Key,
+    /// `None` in any.
+    pub mode: Option<InputMode>,
+}
+
+impl Claim {
+    fn is_of(&self, key: Key, mode: InputMode) -> bool {
+        self.key == key && self.mode.is_none_or(|it| it == mode)
+    }
 }
 
 /// A top band, a bottom band, and the scrollable middle. When the window is too
@@ -116,7 +130,7 @@ struct FloatWindow {
     id: u32,
     config: FloatConfig,
     /// What it takes without focus, see [`FloatManager::take_claimed`].
-    keys: Vec<Key>,
+    keys: Vec<Claim>,
     scroll_offset: usize,
     /// The rows it shows, which are the lines of the plugin without a `row_map`.
     cached_lines: Arc<Vec<SnapshotLine>>,
@@ -346,13 +360,14 @@ impl FloatManager {
         }
     }
 
-    /// {keys} are what it takes without {focus}. Returns the id that everything else here
+    /// {keys} are what it takes without {focus}, and else only say what does something there,
+    /// see [`Self::focused_claims`]. Returns the id that everything else here
     /// knows it by.
     pub fn open(
         &mut self,
         config: FloatConfig,
         lines: Vec<SnapshotLine>,
-        keys: Vec<Key>,
+        keys: Vec<Claim>,
         focus: bool,
     ) -> u32 {
         let id = self.next_id;
@@ -403,6 +418,12 @@ impl FloatManager {
         if let Some(win) = self.window_mut(id) {
             win.show(Arc::new(lines));
             win.bring_cursor_into_view();
+        }
+    }
+
+    pub fn set_keys(&mut self, id: u32, keys: Vec<Claim>) {
+        if let Some(win) = self.window_mut(id) {
+            win.keys = keys;
         }
     }
 
@@ -504,22 +525,28 @@ impl FloatManager {
             .is_some_and(|w| w.visible && w.on_screen != Some(false))
     }
 
-    /// Hands {key} to the front window that declared it in its `keys` at open, and
+    /// Hands {pressed} to the front window that takes {key} in {mode}, and
     /// returns its id. A claimed key is consumed here and never also reaches the chat input
     /// under it, a global binding, or a built-in key.
     ///
     /// Nothing has to be released. The claim list lives on the window, so it
     /// goes when the window does, through the one removal path, and a list can
     /// never outlive what the user can see.
-    pub fn take_claimed(&mut self, key: Key) -> Option<u32> {
-        let id = self.claimant(key)?.id;
-        self.events.push((id, FloatEvent::Key(key)));
+    pub fn take_claimed(&mut self, key: Key, mode: InputMode, pressed: FloatEvent) -> Option<u32> {
+        let id = self.claimant(key, mode)?.id;
+        self.events.push((id, pressed));
         Some(id)
     }
 
     /// Whether [`Self::take_claimed`] would take {key}, without sending it.
-    pub fn claims(&self, key: Key) -> bool {
-        self.claimant(key).is_some()
+    pub fn claims(&self, key: Key, mode: InputMode) -> bool {
+        self.claimant(key, mode).is_some()
+    }
+
+    /// Whether a plugin bound {key} for the focused window, which gets it either way.
+    pub fn focused_claims(&self, key: Key) -> bool {
+        let focused = self.focused();
+        focused.is_some_and(|w| w.keys.iter().any(|it| it.is_of(key, InputMode::Normal)))
     }
 
     /// Front first, so a popup opened over another popup gets the key.
@@ -530,9 +557,10 @@ impl FloatManager {
     /// that has not painted yet and a float the plugin hid all paint nothing,
     /// so none of them takes a key. Otherwise a window nobody can see would
     /// hold keys for the rest of the run while drawing no footer to say so.
-    fn claimant(&self, key: Key) -> Option<&FloatWindow> {
+    fn claimant(&self, key: Key, mode: InputMode) -> Option<&FloatWindow> {
         let mut front_first = self.windows.iter().rev();
-        front_first.find(|w| w.on_screen == Some(true) && w.keys.contains(&key))
+        let takes = |w: &FloatWindow| w.keys.iter().any(|it| it.is_of(key, mode));
+        front_first.find(|w| w.on_screen == Some(true) && takes(w))
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
@@ -1736,6 +1764,11 @@ mod tests {
         Key::parse(lhs).expect(EXPECT_NAMEABLE)
     }
 
+    fn claim(lhs: &str) -> Claim {
+        let key = key(lhs);
+        Claim { key, mode: None }
+    }
+
     /// The terminal event {lhs} names, which is what the app hands the
     /// manager.
     fn press(lhs: &str) -> KeyEvent {
@@ -1749,7 +1782,7 @@ mod tests {
             zindex,
             ..FloatConfig::default()
         };
-        let keys = claims.iter().copied().map(key).collect();
+        let keys = claims.iter().copied().map(claim).collect();
         let id = mgr.open(config, make_lines(&["x"]), keys, false);
         paint(mgr);
         id
@@ -1757,7 +1790,11 @@ mod tests {
 
     fn claimed(mgr: &mut FloatManager, press: KeyEvent) -> bool {
         let key = Key::from_event(press);
-        key.is_some_and(|key| mgr.take_claimed(key).is_some())
+        let mode = InputMode::Insert;
+        key.is_some_and(|key| {
+            let pressed = FloatEvent::Key(key);
+            mgr.take_claimed(key, mode, pressed).is_some()
+        })
     }
 
     fn took_a_key(mgr: &FloatManager, id: u32) -> bool {
@@ -1932,7 +1969,7 @@ mod tests {
             visible: false,
             ..FloatConfig::default()
         };
-        let keys = vec![key("<Tab>")];
+        let keys = vec![claim("<Tab>")];
         let id = mgr.open(config, make_lines(&["x"]), keys, false);
         paint(&mut mgr);
 
@@ -1981,7 +2018,7 @@ mod tests {
             height: Dimension::Abs(0),
             ..FloatConfig::default()
         };
-        let keys = vec![key("<CR>")];
+        let keys = vec![claim("<CR>")];
         let id = mgr.open(config, make_lines(&["x"]), keys, false);
         paint(&mut mgr);
 
@@ -1996,7 +2033,7 @@ mod tests {
     fn a_window_that_has_not_painted_yet_claims_nothing() {
         let mut mgr = FloatManager::new();
         let config = FloatConfig::default();
-        let keys = vec![key("<Tab>")];
+        let keys = vec![claim("<Tab>")];
         let id = mgr.open(config, make_lines(&["x"]), keys, false);
 
         assert!(!claimed(&mut mgr, press("<Tab>")));
@@ -2828,7 +2865,7 @@ mod tests {
             visible: false,
             ..FloatConfig::default()
         };
-        let keys = vec![key("<Tab>")];
+        let keys = vec![claim("<Tab>")];
         let id = mgr.open(config, make_lines(&["x"]), keys, false);
 
         assert_eq!(draw_one_frame(&mut mgr, area), 0, "{EXPECT_NO_ROOM}");

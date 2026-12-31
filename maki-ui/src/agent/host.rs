@@ -49,6 +49,8 @@ const MAY_BE_LOST: &str = "may not have reached the host";
 const CHANGED_ON: &str = "changed on";
 const ANSWERED_ON: &str = "answered on";
 pub(super) const ANOTHER_CLIENT: &str = "another client";
+/// As the panel says it, behind "sent on".
+pub(super) const A_PLUGIN: &str = "behalf of a plugin";
 const ON: &str = "on";
 const OFF: &str = "off";
 const DEFAULT: &str = "default";
@@ -941,8 +943,9 @@ impl TabHost {
         Some(format!("{changed} {CHANGED_ON} {client}"))
     }
 
-    /// The client `by` names when it is another one, as it is attached.
+    /// The client `by` names when it is another one, as it is attached. A plugin is none.
     fn elsewhere(&self, by: Option<&SubscriptionId>) -> Option<&str> {
+        let by = by.filter(|by| !by.is_plugins());
         other_client((&self.own, self.replaying), &self.clients, by)
     }
 

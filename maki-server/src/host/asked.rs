@@ -6,6 +6,7 @@
 use std::fs;
 use std::future::Future;
 use std::io::ErrorKind;
+use std::mem;
 use std::path::{Path, PathBuf, absolute};
 use std::sync::{Arc, Weak};
 
@@ -38,8 +39,6 @@ use super::{Hosted, Hosting, LocalHost, Request, answered, blocking, mint, reque
 use crate::persist::{Keep, retitle_unopened};
 use crate::services::quota;
 
-/// Whose command a plugin's is that acts for no client of the session.
-pub(super) const PLUGINS: &str = "plugins";
 const NOT_LIVE: &str = "session not live";
 const NOBODY_LOOKS: &str = "no session is on screen";
 pub(super) const DELETES_FOCUSED: &str = "cannot delete the focused session";
@@ -59,22 +58,60 @@ const NO_TEXT: &str = "it is no UTF-8 text";
 pub(super) const CHANGED_SINCE: &str = "the file changed since it was opened";
 
 /// Ends with the plugins or the host. Whoever asks then hears at once that nobody answers.
+///
+/// Plugins load before the first tab is there. So on a host of tabs, what is about the
+/// session on screen waits until there is one.
 pub(super) async fn route(
     mut shown: UnboundedReceiver<UiAction>,
     host: Weak<Hosting>,
     direct: Option<UnboundedSender<UiAction>>,
 ) {
-    while let Some(action) = shown.recv().await {
-        let Some(host) = host.upgrade() else {
-            return;
+    let Some(mut looked_at) = host.upgrade().map(|it| it.registry.looked_at.subscribe()) else {
+        return;
+    };
+    let mut early = Vec::new();
+    loop {
+        let actions = tokio::select! {
+            biased;
+            Ok(()) = looked_at.changed(), if !early.is_empty() => mem::take(&mut early),
+            action = shown.recv() => match action {
+                Some(action) => vec![action],
+                None => return,
+            },
         };
-        // One nobody takes is dropped, and the plugin reads an error for that.
-        if let Some(action) = LocalHost(host).take(action)
-            && let Some(direct) = &direct
-        {
-            let _ = direct.send(action);
+        for action in actions {
+            let Some(host) = host.upgrade() else {
+                return;
+            };
+            let is_early = host.params.keep == Keep::Tab && host.registry.looked_at().is_none();
+            if is_early && is_for_the_screen(&action) {
+                early.push(action);
+                continue;
+            }
+            // One nobody takes is dropped, and the plugin reads an error for that.
+            if let Some(action) = LocalHost(host).take(action)
+                && let Some(direct) = &direct
+            {
+                let _ = direct.send(action);
+            }
         }
     }
+}
+
+/// Whether it names no session, and so means the one on screen.
+fn is_for_the_screen(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::OpenWin { session: None, .. }
+            | UiAction::OpenPick { session: None, .. }
+            | UiAction::FlashFor { session: None, .. }
+            | UiAction::Session { session: None, .. }
+            | UiAction::Model { session: None, .. }
+            | UiAction::Task { session: None, .. }
+            | UiAction::Plan { session: None, .. }
+            | UiAction::OpenEditor { session: None, .. }
+            | UiAction::ProviderUsage { .. }
+    )
 }
 
 /// Whom the code of a plugin runs for.
@@ -200,7 +237,7 @@ impl LocalHost {
         let client = asker.client.as_deref().map(|id| SubscriptionId(id.into()));
         let is_its = |client: &SubscriptionId| self.subscription(client).as_ref() == Ok(&session);
         let by = client.filter(is_its);
-        let by = by.unwrap_or_else(|| SubscriptionId(PLUGINS.into()));
+        let by = by.unwrap_or_else(SubscriptionId::plugins);
         let acked = hosted.take(&session, by, CommandKey(mint()), command).await;
         let acked = acked.map_err(said)?;
         drop(on_its_way);
@@ -330,7 +367,12 @@ impl LocalHost {
         let starts = self.look(asker, Driver::is_free).await?;
         let images = Vec::new();
         let input = PromptInput { text, images };
-        self.act(asker, Command::Prompt { input }).await?;
+        // No client typed it, so each shows it as a plugin's and can stop it.
+        let nobody = Asker {
+            client: None,
+            ..*asker
+        };
+        self.act(&nobody, Command::Prompt { input }).await?;
         Ok(json!(if starts { STARTED } else { QUEUED }))
     }
 
@@ -481,10 +523,12 @@ impl LocalHost {
         prompt: Option<String>,
         focus: bool,
     ) -> UiReply {
-        if focus && asker.client.is_none() {
-            return Err(NO_UI_ERR.into());
-        }
-        let blank = self.look(&asker, Driver::blank).await?;
+        let client = asker.client.clone();
+        let blank = self.look(&asker, move |session| {
+            let can_show = !focus || session.can_ask(client.as_deref());
+            can_show.then(|| session.blank())
+        });
+        let blank = blank.await?.ok_or(NO_UI_ERR)?;
         let session = transcript.into_session(blank).map_err(said)?;
         if !focus && prompt.is_none() {
             let storage = self.params.storage.clone();

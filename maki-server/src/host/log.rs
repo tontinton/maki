@@ -22,7 +22,7 @@ use maki_protocol::{
     AttachedClient, CallBody, CommittedMessage, ContextFill, EndReason, LogEpoch, Origin, PlanFile,
     PlanOffer, ResumePoint, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellRun,
     ShellUpdate, Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiEvent,
-    UiLists,
+    UiLists, moves_tasks,
 };
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
@@ -60,6 +60,8 @@ pub(super) struct EventLog {
     /// Epoch milliseconds of the last event that is of the session's own doing, by the
     /// host's clock.
     updated_at: u64,
+    /// Something was told since the last look that can change `SessionView::tasks`.
+    pub(super) have_tasks_moved: bool,
 }
 
 struct Logged {
@@ -115,6 +117,7 @@ impl EventLog {
             rebind_grace: settings.rebind_grace,
             gone,
             updated_at: now_ms(),
+            have_tasks_moved: false,
         }
     }
 
@@ -177,6 +180,7 @@ impl EventLog {
             event,
         });
         self.view.apply(&sequenced);
+        self.have_tasks_moved |= moves_tasks(&sequenced.event);
         self.feed(&sequenced, reserve);
         self.retain(sequenced);
     }
@@ -619,6 +623,7 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
             to: window.to.clone(),
             focus: window.focus,
             keys: window.keys.clone(),
+            bound: window.bound.clone(),
             config: window.config.clone(),
             lines: window.lines.clone(),
             cursor: window.cursor,
@@ -949,6 +954,17 @@ mod tests {
         let expected: Vec<Seq> = (after + 1..=TITLES).map(Seq).collect();
         assert!(subscription.resumed);
         assert_eq!(catch_up(&mut subscription).await, expected);
+    }
+
+    /// To read them walks every call of the session.
+    #[test]
+    fn only_what_can_change_a_task_has_the_tasks_read_again() {
+        let mut log = log();
+        titled(&mut log, 1);
+        assert!(!log.have_tasks_moved);
+        let call = moved_call();
+        log.publish(None, None, SessionEvent::ToolCall { call });
+        assert!(log.have_tasks_moved);
     }
 
     /// What a session opens with is in the prefix alone, and the log starts behind it.
@@ -1340,6 +1356,7 @@ mod tests {
             to: Some(SubscriptionId(CLIENT.into())),
             focus: true,
             keys: Vec::new(),
+            bound: Vec::new(),
             config: FloatConfig::default(),
             lines: vec![plain(TITLE), plain(TOOL)],
             cursor: None,
@@ -1353,6 +1370,7 @@ mod tests {
         let changed = |body, cursor| {
             SessionEvent::Ui(UiEvent::Change {
                 win: WinId(PART.into()),
+                bound: None,
                 config: Some(FloatConfig {
                     title: TITLE.into(),
                     ..FloatConfig::default()

@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::future::poll_fn;
 use std::mem;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -20,8 +20,9 @@ use maki_agent::pick::{PickDid, Then};
 use maki_agent::{BufWatch, SnapshotLine, UiWaker};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
-    CommandCaller, HintReader, InputMode, Key, KeybindTicket, KeymapReader, LuaCommandInfo,
-    LuaCommandReader, PluginHost, UiAction, WinCommand, WinEvent, changed_lines,
+    CommandCaller, HintReader, InputMode, Key, KeybindTicket, KeymapEntry, KeymapReader,
+    LuaCommandInfo, LuaCommandReader, PASTE, PluginHost, UiAction, WinCommand, WinEvent,
+    changed_lines,
 };
 use maki_protocol::{
     ApiError, CommandAck, CommandInfo, CommandKey, OpenWindow, RejectCode, SessionEvent,
@@ -40,12 +41,13 @@ use crate::lua::LuaHost;
 use crate::projection::saturate;
 use crate::services::commands::split;
 
-/// From the first change until all of them are told, as they are by then.
+/// From what was told last until the next, so a plugin that never stops writing is no flood.
 const PACE: Duration = Duration::from_millis(50);
-/// The same for an answer to the user. A plugin sets the lines, the config and the cursor one
-/// after the other, and this is enough to tell them together.
+/// From the first change until all of them are told, as they are by then. A plugin sets the
+/// lines, the config and the cursor one after the other, and this is enough to tell them
+/// together.
 const SETTLE: Duration = Duration::from_millis(3);
-const NO_SUCH_COMMAND: &str = "no plugin has a command that runs as typed";
+const NO_SUCH_COMMAND: &str = "no plugin has this command";
 
 /// The plugins of a host whose clients draw their windows, see [`HostParams::ui`].
 ///
@@ -86,6 +88,8 @@ struct Held {
     key: CommandKey,
     by: SubscriptionId,
     ack: CommandAck,
+    /// Of a key bound for a window with the focus, which reads it if the handler passes it on.
+    passes: Option<(UnboundedSender<WinEvent>, WinEvent)>,
 }
 
 /// What a plugin waits for a client to do.
@@ -111,7 +115,9 @@ pub(super) struct Windows {
     /// See [`Registry::looked_at`].
     ///
     /// [`Registry::looked_at`]: super::Registry
-    looked_at: Arc<Mutex<Option<MakiId>>>,
+    looked_at: watch::Sender<Option<MakiId>>,
+    /// The clients are in this process, so there is one user, whatever he looks at.
+    is_here: bool,
     open: Vec<Window>,
     calls: Vec<Call>,
     held: Vec<Held>,
@@ -119,6 +125,8 @@ pub(super) struct Windows {
     waker: UiWaker,
     /// When to tell what changed. `None` while nothing did.
     due: Option<Instant>,
+    /// Not before this, see [`PACE`].
+    paced: Option<Instant>,
     /// A user did something, and nothing was told since.
     is_awaited: bool,
 }
@@ -128,7 +136,8 @@ impl Windows {
         lua: LuaHost,
         readers: Readers,
         chat: MakiId,
-        looked_at: Arc<Mutex<Option<MakiId>>>,
+        looked_at: watch::Sender<Option<MakiId>>,
+        is_here: bool,
     ) -> Self {
         Self {
             lua,
@@ -138,11 +147,13 @@ impl Windows {
             screens: HashSet::new(),
             looks: Vec::new(),
             looked_at,
+            is_here,
             open: Vec::new(),
             calls: Vec::new(),
             held: Vec::new(),
             waker: UiWaker::default(),
             due: None,
+            paced: None,
             is_awaited: false,
         }
     }
@@ -184,23 +195,12 @@ impl Windows {
                 self.screens.insert(by.clone());
             }
             UiInput::Focus { task } => self.look(by, task),
-            UiInput::Keys { win, keys } => {
-                let keys: Vec<_> = keys.into_iter().map(key_event).collect::<Result<_, _>>()?;
-                let window = self.shown_to(by, &win);
-                let Some(window) = window.filter(|it| it.float.is_some() && !keys.is_empty())
-                else {
-                    return Ok(Some(CommandAck::Took { count: 0 }));
-                };
-                let batch = Batch::hand(key.clone(), keys, &window.events);
-                window.typed.push(batch);
-                return Ok(None);
+            UiInput::Keys { win, keys, normal } => {
+                let keys = keys.into_iter().map(key_event).collect::<Result<_, _>>()?;
+                return Ok(self.typed(by, key, &win, keys, mode_of(normal)));
             }
             UiInput::Press { key: lhs, normal } => {
-                let mode = if normal {
-                    InputMode::Normal
-                } else {
-                    InputMode::Insert
-                };
+                let mode = mode_of(normal);
                 let caller = self.caller(by, key);
                 let press = |ticket: KeybindTicket| self.lua.press(ticket.for_client(caller));
                 if !self.readers.keys.dispatch(parsed(&lhs)?, mode, None, press) {
@@ -260,12 +260,67 @@ impl Windows {
         open.find(|window| window.win == *win && window.to.as_ref().is_none_or(|to| to == client))
     }
 
+    /// A binding for the text of the window goes ahead of its `recv`, and ends the batch, as
+    /// what is typed behind it may be for something else by then. A plugin that binds keys
+    /// need not read any, so nothing waits for that there.
+    fn typed(
+        &mut self,
+        by: &SubscriptionId,
+        key: &CommandKey,
+        win: &WinId,
+        keys: Vec<WinEvent>,
+        mode: InputMode,
+    ) -> Option<CommandAck> {
+        let bindings = self.readers.keys.load();
+        let window = self.shown_to(by, win).filter(|_| !keys.is_empty());
+        let shown = window.and_then(|window| {
+            let float = window.float.as_ref()?;
+            Some((Arc::clone(float.buf.buf()), float.focus, window))
+        });
+        let Some((buf, focus, window)) = shown else {
+            return Some(CommandAck::Took { count: 0 });
+        };
+        if !bindings.entries.iter().any(|bound| bound.is_of(&buf)) {
+            let batch = Batch::hand(key.clone(), keys, &window.events);
+            window.typed.push(batch);
+            return None;
+        }
+        let events = window.events.clone();
+        let mode = if focus { InputMode::Normal } else { mode };
+        let total = saturate(keys.len());
+        for (at, event) in keys.into_iter().enumerate() {
+            let press = |ticket: KeybindTicket| {
+                let ticket = ticket.for_client(self.caller(by, key));
+                self.lua.press(match &event {
+                    WinEvent::Paste { text } => ticket.with_text(text.clone()),
+                    _ => ticket,
+                })
+            };
+            let pressed = match &event {
+                WinEvent::Key { key } => *key,
+                _ => PASTE,
+            };
+            if self.readers.keys.dispatch(pressed, mode, Some(&buf), press) {
+                let passes = focus.then_some((events, event));
+                let count = saturate(at + 1);
+                self.held.push(Held {
+                    key: key.clone(),
+                    by: by.clone(),
+                    ack: CommandAck::Took { count },
+                    passes,
+                });
+                return None;
+            }
+            let _ = events.send(event);
+        }
+        Some(CommandAck::Took { count: total })
+    }
+
     fn run(&self, by: &SubscriptionId, key: &CommandKey, line: &str) -> Result<(), ApiError> {
         let known = self.readers.commands.load();
         let typed = split(line).and_then(|(name, args)| {
             let is_named = |known: &&LuaCommandInfo| bare_name(known).eq_ignore_ascii_case(name);
-            let command = known.commands.iter().find(is_named)?;
-            (args.split_whitespace().count() <= command.max_args).then_some((command, args))
+            Some((known.commands.iter().find(is_named)?, args))
         });
         let (command, args) =
             typed.ok_or_else(|| rejected(RejectCode::CommandUsage, NO_SUCH_COMMAND))?;
@@ -291,6 +346,7 @@ impl Windows {
             key: key.clone(),
             by: by.clone(),
             ack,
+            passes: None,
         });
         None
     }
@@ -306,11 +362,7 @@ impl Windows {
         let Some(task) = task else {
             return;
         };
-        let previous = self
-            .looked_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(self.chat);
+        let previous = self.looked_at.send_replace(Some(self.chat));
         if previous != Some(self.chat) {
             let previous_session_id = previous.map(|session| session.to_string());
             self.fire(HostEvent::SessionFocusChanged {
@@ -339,19 +391,8 @@ impl Windows {
 
     /// The keys and hints plugins have by now, if the clients know others.
     pub(super) fn tell_lists(&self, log: &mut EventLog) {
-        let mut keys: Vec<UiBinding> = Vec::new();
-        for bound in &self.readers.keys.load().entries {
-            if !bound.is_global() || bound.key.edits_text() {
-                continue;
-            }
-            let key = bound.key.notation();
-            let normal = bound.mode == InputMode::Normal;
-            // The newest comes first, and a key finds that one.
-            if !keys.iter().any(|it| it.key == key && it.normal == normal) {
-                let desc = bound.desc.clone();
-                keys.push(UiBinding { key, normal, desc });
-            }
-        }
+        let is_told = |bound: &KeymapEntry| bound.is_global() && !bound.key.edits_text();
+        let keys = bound_keys(&self.readers.keys, is_told);
         let published = self.readers.hints.load_full();
         let hints = published.visible_in(self.chat);
         let segments = published.visible_segments(self.chat);
@@ -389,15 +430,18 @@ impl Windows {
                 let lines = written.map_or_else(Vec::new, |written| written.lines.to_vec());
                 let float = Float {
                     buf,
+                    focus,
                     config: config.clone(),
                     cursor: None,
                 };
+                let bound = float.bound(&self.readers.keys);
                 let window = Window::new(client, Some(float), event_tx, cmd_rx);
                 let opened = UiEvent::Open {
                     win: window.win.clone(),
                     to: window.to.clone(),
                     focus,
                     keys: keys.iter().map(Key::notation).collect(),
+                    bound,
                     config,
                     lines,
                     cursor: None,
@@ -429,7 +473,14 @@ impl Windows {
             // It lets go of its key and may go on.
             UiAction::CommandDone { run, .. } => {
                 for held in self.held.extract_if(.., |held| *held.key.0 == *run) {
-                    acks.done(held.key, Ok(CommandAck::Took { count: 0 }));
+                    let ack = match held.passes {
+                        Some((window, key)) => {
+                            let _ = window.send(key);
+                            held.ack
+                        }
+                        None => CommandAck::Took { count: 0 },
+                    };
+                    acks.done(held.key, Ok(ack));
                 }
             }
             // The host answers all else.
@@ -469,6 +520,23 @@ impl Windows {
         self.open.push(window);
     }
 
+    /// Who does `ask` for a plugin that runs for `client`. Without one it is whoever looks at
+    /// the session, and in this process the tab of the session also behind another.
+    pub(super) fn whom(&self, client: Option<&str>, is_behind: bool) -> Option<&SubscriptionId> {
+        let mut screens = self.screens.iter();
+        let anybody = screens.clone().next();
+        match client {
+            Some(client) => screens
+                .find(|it| it.0 == client)
+                // A session that opens behind takes nobody anywhere.
+                .or(anybody.filter(|_| is_behind)),
+            None => {
+                let looks = self.looks.last().map(|(looks, _)| looks);
+                looks.or(anybody.filter(|_| is_behind || self.is_here))
+            }
+        }
+    }
+
     /// Without an answer nobody does it.
     pub(super) fn ask(
         &mut self,
@@ -479,12 +547,9 @@ impl Windows {
         acks: &mut Acks,
     ) {
         self.take_in(log, acks);
-        // A session that opens behind takes nobody anywhere, so a plugin that runs for no
-        // client can have it too.
         let is_behind = matches!(ask, UiAsk::OpenSession { focus: false, .. });
-        let anybody = || self.screens.iter().next().filter(|_| is_behind).cloned();
-        let to = to.filter(|to| self.screens.contains(to)).or_else(anybody);
-        let Some(to) = to else {
+        let to = to.as_ref().map(|to| to.0.as_str());
+        let Some(to) = self.whom(to, is_behind).cloned() else {
             return;
         };
         let call = UiCallId(mint());
@@ -505,14 +570,16 @@ impl Windows {
     }
 
     /// Resolves once there is something to [`Self::take_in`]. A plugin that never stops
-    /// writing is heard once per [`PACE`], so it keeps the session from nothing.
+    /// writing is heard once per [`PACE`], so it keeps the session from nothing, and one that
+    /// was quiet is heard at once.
     pub(super) async fn heard(&mut self) {
         let due = match self.due {
             Some(due) => due,
             None => {
                 self.news().await;
-                let wait = if self.is_awaited { SETTLE } else { PACE };
-                *self.due.insert(Instant::now() + wait)
+                let settled = Instant::now() + SETTLE;
+                let paced = self.paced.filter(|_| !self.is_awaited);
+                *self.due.insert(paced.map_or(settled, |at| at.max(settled)))
             }
         };
         sleep_until(due).await;
@@ -535,8 +602,9 @@ impl Windows {
     pub(super) fn take_in(&mut self, log: &mut EventLog, acks: &mut Acks) {
         self.due = None;
         for window in &mut self.open {
-            if window.look(log) {
+            if window.look(log, &self.readers.keys) {
                 self.is_awaited = false;
+                self.paced = Some(Instant::now() + PACE);
             }
             for read in window.typed.extract_if(.., |batch| batch.is_read()) {
                 read.done(acks);
@@ -621,7 +689,7 @@ impl Window {
     /// Tells what the plugin changed since the last look, and answers whether that was
     /// anything. Its commands come first: it writes lines before it puts the cursor on one of
     /// them, so the lines are never older than the cursor.
-    fn look(&mut self, log: &mut EventLog) -> bool {
+    fn look(&mut self, log: &mut EventLog, keys: &KeymapReader) -> bool {
         let mut has_told = false;
         while let Some(command) = self.next_command() {
             match (command, &mut self.float) {
@@ -639,7 +707,8 @@ impl Window {
             }
         }
         let float = self.float.as_mut().filter(|_| !self.is_over);
-        if let Some(change) = float.and_then(|float| float.change(&self.win, &log.view.ui)) {
+        let change = float.and_then(|float| float.change(&self.win, &log.view.ui, keys));
+        if let Some(change) = change {
             tell(log, change);
             has_told = true;
         }
@@ -662,21 +731,31 @@ impl Window {
 
 struct Float {
     buf: BufWatch,
+    /// It opened with the keyboard, which it has whenever it is typed into.
+    focus: bool,
     config: FloatConfig,
     /// Where the plugin put it since the last look.
     cursor: Option<u32>,
 }
 
 impl Float {
-    fn change(&mut self, win: &WinId, told: &[OpenWindow]) -> Option<UiEvent> {
+    /// What plugins bound for its text.
+    fn bound(&self, keys: &KeymapReader) -> Vec<UiBinding> {
+        bound_keys(keys, |bound| bound.is_of(self.buf.buf()))
+    }
+
+    fn change(&mut self, win: &WinId, told: &[OpenWindow], keys: &KeymapReader) -> Option<UiEvent> {
         let told = told.iter().find(|told| told.win == *win)?;
+        let bound = Some(self.bound(keys)).filter(|bound| *bound != told.bound);
         let config = (self.config != told.config).then(|| self.config.clone());
         let written = self.buf.changed();
         let body = written.and_then(|written| splice(&told.lines, &written.lines));
         let cursor = self.cursor.take();
         let has_moved = cursor.is_some() && cursor != told.cursor;
-        (config.is_some() || body.is_some() || has_moved).then(|| UiEvent::Change {
+        let has_changed = bound.is_some() || config.is_some() || body.is_some() || has_moved;
+        has_changed.then(|| UiEvent::Change {
             win: win.clone(),
+            bound,
             config,
             body,
             cursor,
@@ -747,6 +826,28 @@ fn bare_name(command: &LuaCommandInfo) -> &str {
     name.strip_prefix(COMMAND_PREFIX).unwrap_or(name)
 }
 
+fn mode_of(normal: bool) -> InputMode {
+    match normal {
+        true => InputMode::Normal,
+        false => InputMode::Insert,
+    }
+}
+
+/// Those of plugins that are `wanted`, one for each key and mode. The newest comes first, and
+/// a key finds that one.
+fn bound_keys(keys: &KeymapReader, wanted: impl Fn(&KeymapEntry) -> bool) -> Vec<UiBinding> {
+    let mut told: Vec<UiBinding> = Vec::new();
+    for bound in keys.load().entries.iter().filter(|bound| wanted(bound)) {
+        let key = bound.key.notation();
+        let normal = bound.mode == InputMode::Normal;
+        if !told.iter().any(|it| it.key == key && it.normal == normal) {
+            let desc = bound.desc.clone();
+            told.push(UiBinding { key, normal, desc });
+        }
+    }
+    told
+}
+
 fn key_event(key: UiKey) -> Result<WinEvent, ApiError> {
     match key {
         UiKey::Key(lhs) => parsed(&lhs).map(|key| WinEvent::Key { key }),
@@ -785,7 +886,7 @@ mod tests {
     use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
     use maki_config::PluginsConfig;
     use maki_lua::session_snapshot::{STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING};
-    use maki_lua::{EventHandle, Interaction};
+    use maki_lua::{EventHandle, Interaction, NO_UI_ERR, SessionRequest, UiReply};
     use maki_protocol::{
         AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ConfigChange,
         ExcludedTools, ListFilter, Mode, OpenPick, OpenSession, PlanAct, Policy, PromptInput,
@@ -823,6 +924,14 @@ mod tests {
     const STARTS: &str = "/starts";
     const DELETES: &str = "/deletes";
     const HEARD: &str = "/heard";
+    const PROMPTS: &str = "/prompts";
+    /// It says for no command how many arguments it takes, so for none.
+    const ECHOES: &str = "/echoes a  b";
+    const ECHOED: &str = "a  b";
+    const POPS: &str = "/pops";
+    const BINDS: &str = "/binds";
+    const NEEDS: &str = "/needs";
+    const CTRL_X: &str = "<C-x>";
     const TODO: &str = "todo_write";
     const TODO_KEY: &str = "<C-t>";
     /// Told of its session, bound to nothing, and one whose handler lets go of it.
@@ -930,6 +1039,38 @@ maki.api.register_command({
   nargs = 1,
   handler = function(opts) answered(maki.ui.open_editor(opts.args)) end,
 })
+maki.api.register_command({
+  name = "/prompts",
+  handler = function() answered(maki.session.prompt("go")) end,
+})
+maki.api.register_command({
+  name = "/echoes",
+  handler = function(opts) maki.ui.flash(opts.args) end,
+})
+maki.api.register_command({
+  name = "/needs",
+  handler = function() maki.ui.open_win(maki.ui.buf(), { focus = false, needs_input = true }) end,
+})
+-- Opened first and bound then, like the popup of `@`.
+local function bind(focus)
+  local buf = maki.ui.buf()
+  local win = maki.ui.open_win(buf, { title = "bound", focus = focus })
+  local mode = focus and "n" or "i"
+  maki.keymap.set(mode, "<CR>", function(ev)
+    maki.ui.flash("bound " .. ev.key .. (ev.session_id and " here" or ""))
+  end, { buffer = buf })
+  maki.keymap.set(mode, "<C-x>", function(ev) ev.fallback() end, { buffer = buf })
+  maki.keymap.set(mode, "<Paste>", function(ev) maki.ui.flash(ev.text) end, { buffer = buf })
+  return win
+end
+maki.api.register_command({ name = "/pops", handler = function() bind(false) end })
+maki.api.register_command({
+  name = "/binds",
+  handler = function()
+    local win = bind(true)
+    maki.ui.flash("read " .. win:recv().key)
+  end,
+})
 maki.keymap.set("i", "<C-g>", function(ev)
   local where = ev.session_id == maki.session.current() and "here" or "elsewhere"
   maki.ui.flash("pressed " .. where .. (ev.input and "" or " without a box"))
@@ -961,7 +1102,7 @@ maki.api.register_command({
         /// Asks the host as a plugin does.
         shown: UnboundedSender<UiAction>,
         cwd: TempDir,
-        _state: TempDir,
+        state: TempDir,
     }
 
     impl Rig {
@@ -1027,7 +1168,7 @@ maki.api.register_command({
                 session,
                 shown,
                 cwd,
-                _state: state,
+                state,
             }
         }
 
@@ -1215,8 +1356,11 @@ maki.api.register_command({
 
     fn keys(win: &WinId, keys: &[&str]) -> UiInput {
         let keys = keys.iter().map(|&key| UiKey::Key(key.into())).collect();
-        let win = win.clone();
-        UiInput::Keys { win, keys }
+        UiInput::Keys {
+            win: win.clone(),
+            keys,
+            normal: false,
+        }
     }
 
     fn took(count: u32) -> Result<CommandAck, ApiError> {
@@ -1480,7 +1624,6 @@ maki.api.register_command({
     }
 
     #[test_case("/nope" ; "of_no_plugin")]
-    #[test_case("/lists a b" ; "with_too_many_arguments")]
     #[test_case("lists" ; "without_its_slash")]
     #[tokio::test]
     async fn a_line_that_is_no_command_is_refused(line: &str) {
@@ -1491,6 +1634,180 @@ maki.api.register_command({
             refused,
             Err(rejected(RejectCode::CommandUsage, NO_SUCH_COMMAND))
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_gets_whatever_arguments_there_are() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let ran = rig.ui(&me, run(ECHOES)).await;
+        assert_eq!(ran, Ok(CommandAck::Accepted));
+        until(&mut watch, |watch| flashed(watch, &me, ECHOED)).await;
+    }
+
+    fn typed(win: &WinId, key: UiKey) -> UiInput {
+        UiInput::Keys {
+            win: win.clone(),
+            keys: vec![key],
+            normal: false,
+        }
+    }
+
+    /// Once the keys that `line` binds for its window are told.
+    async fn bound_window(rig: &Rig, watch: &mut Watch, line: &str) -> WinId {
+        let ran = rig.ui(&watch.id, run(line)).await;
+        assert_eq!(ran, Ok(CommandAck::Accepted));
+        let has_keys = |window: &OpenWindow| window.bound.len() == 3;
+        until(watch, |watch| watch.view.ui.iter().any(has_keys)).await;
+        watch.view.ui[0].win.clone()
+    }
+
+    /// Its plugin reads nothing, so what nobody bound must not hold up what is.
+    #[tokio::test]
+    async fn a_popup_has_the_keys_bound_for_its_text() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let win = bound_window(&rig, &mut watch, POPS).await;
+        let enter = &watch.view.ui[0].bound[2];
+        assert_eq!((enter.key.as_str(), enter.normal), (ENTER, false));
+
+        assert_eq!(rig.ui(&me, keys(&win, &["a"])).await, took(1));
+        assert_eq!(rig.ui(&me, keys(&win, &[ENTER])).await, took(1));
+        until(&mut watch, |watch| flashed(watch, &me, "bound <CR> here")).await;
+        // Its handler passes it on, so the client does with it what it would.
+        assert_eq!(rig.ui(&me, keys(&win, &[CTRL_X])).await, took(0));
+        let paste = typed(&win, UiKey::Paste(NOTE.into()));
+        assert_eq!(rig.ui(&me, paste).await, took(1));
+        until(&mut watch, |watch| flashed(watch, &me, NOTE)).await;
+    }
+
+    /// It reads what no binding took, or passed on. What comes behind a bound key may be for
+    /// something else.
+    #[tokio::test]
+    async fn a_window_with_the_focus_has_its_bound_keys_ahead_of_its_recv() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let win = bound_window(&rig, &mut watch, BINDS).await;
+        assert_eq!(rig.ui(&me, keys(&win, &[ENTER, "a"])).await, took(1));
+        until(&mut watch, |watch| flashed(watch, &me, "bound <CR> here")).await;
+        assert_eq!(rig.ui(&me, keys(&win, &[CTRL_X])).await, took(1));
+        until(&mut watch, |watch| flashed(watch, &me, "read <C-x>")).await;
+    }
+
+    #[tokio::test]
+    async fn a_prompt_of_a_plugin_is_nobodys_own() {
+        let rig = Rig::new(vec![Turn::Text(REPLY)], true).await;
+        let mut watch = rig.drawing().await;
+        let ran = rig.ui(&watch.id, run(PROMPTS)).await;
+        assert_eq!(ran, Ok(CommandAck::Accepted));
+        time::timeout(HANG_GUARD, watch.run_ended())
+            .await
+            .expect(HUNG);
+        let queued = watch.seen.iter().find_map(|told| match &told.event {
+            SessionEvent::Queue { items } => items.first(),
+            _ => None,
+        });
+        let by = queued.and_then(|item| item.by.as_ref());
+        assert!(by.is_some_and(SubscriptionId::is_plugins));
+    }
+
+    /// As a hook or a timer asks.
+    fn goes_somewhere() -> (UiAction, oneshot::Receiver<UiReply>) {
+        let (reply_tx, reply) = oneshot::channel();
+        let asked = UiAction::Session {
+            session: None,
+            client: None,
+            req: SessionRequest::Focus {
+                id: MakiId::generate().to_string(),
+            },
+            reply_tx,
+        };
+        (asked, reply)
+    }
+
+    #[test_case(Keep::Tab ; "in_this_process")]
+    #[test_case(Keep::Headless ; "elsewhere")]
+    #[tokio::test]
+    async fn a_call_without_a_client_is_for_the_one_that_looks(keep: Keep) {
+        let rig = Rig::with(Vec::new(), true, false, keep).await;
+        let _other = rig.drawing().await;
+        let mut watch = rig.drawing().await;
+        rig.ui(&watch.id, looks_at(Some(MAIN_TASK_ID)))
+            .await
+            .unwrap();
+        let (asked, _reply) = goes_somewhere();
+        assert!(rig.shown.send(asked).is_ok());
+        until(&mut watch, |watch| !watch.view.ui_calls.is_empty()).await;
+        assert_eq!(watch.view.ui_calls[0].to, watch.id);
+    }
+
+    /// The tab of the session stands behind another one.
+    #[test_case(Keep::Tab, true ; "in_this_process")]
+    #[test_case(Keep::Headless, false ; "elsewhere")]
+    #[tokio::test]
+    async fn a_call_with_nobody_looking_is_for_the_tab_of_this_process(keep: Keep, asks: bool) {
+        let rig = Rig::with(Vec::new(), true, false, keep).await;
+        let mut watch = rig.drawing().await;
+        for task in [Some(MAIN_TASK_ID), None] {
+            rig.ui(&watch.id, looks_at(task)).await.unwrap();
+        }
+        let (asked, reply) = goes_somewhere();
+        assert!(rig.shown.send(asked).is_ok());
+        if asks {
+            until(&mut watch, |watch| !watch.view.ui_calls.is_empty()).await;
+        } else {
+            let reply = time::timeout(HANG_GUARD, reply).await.expect(HUNG);
+            assert_eq!(reply, Ok(Err(NO_UI_ERR.into())));
+        }
+    }
+
+    /// `init.lua` runs before the first tab is there.
+    #[tokio::test]
+    async fn what_a_plugin_asks_ahead_of_the_first_tab_waits_for_it() {
+        let rig = Rig::with(Vec::new(), true, false, Keep::Tab).await;
+        let flash = UiAction::FlashFor {
+            session: None,
+            client: None,
+            text: NOTE.into(),
+        };
+        let (reply_tx, mut reply) = oneshot::channel();
+        let current = UiAction::Session {
+            session: None,
+            client: None,
+            req: SessionRequest::Current,
+            reply_tx,
+        };
+        for early in [flash, current] {
+            assert!(rig.shown.send(early).is_ok());
+        }
+        let mut watch = rig.drawing().await;
+        assert!(reply.try_recv().is_err());
+        rig.ui(&watch.id, looks_at(Some(MAIN_TASK_ID)))
+            .await
+            .unwrap();
+        let for_all = UiEvent::Flash {
+            to: None,
+            text: NOTE.into(),
+        };
+        until(&mut watch, |watch| told(watch).any(|it| *it == for_all)).await;
+        let current = time::timeout(HANG_GUARD, reply).await.expect(HUNG);
+        assert_eq!(current, Ok(Ok(json!(rig.session.0))));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_needs_input_needs_the_user() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        rig.ui(&me, run(NEEDS)).await.unwrap();
+        rig.hears(&mut watch, STATUS_NEEDS_INPUT).await;
+        let win = watch.view.ui[0].win.clone();
+        rig.ui(&me, UiInput::Close { win }).await.unwrap();
+        let first = format!("{STATUS_NEEDS_INPUT},{STATUS_IDLE}");
+        rig.hears(&mut watch, &first).await;
     }
 
     /// Without a word from any client.
@@ -1903,7 +2220,8 @@ maki.api.register_command({
                 keys: KeymapReader::empty(),
                 hints: HintReader::empty(),
             };
-            let mut windows = Windows::new(lua, readers, MakiId::generate(), Arc::default());
+            let looked_at = watch::Sender::default();
+            let mut windows = Windows::new(lua, readers, MakiId::generate(), looked_at, false);
             let mut log = EventLog::new(&HostSettings::default(), unbounded_channel().0);
             let mut acks = Acks::default();
             let buf = Arc::new(SharedBuf::new());
@@ -1963,24 +2281,27 @@ maki.api.register_command({
         }
     }
 
-    #[test_case(false, PACE ; "by_itself")]
-    #[test_case(true, SETTLE ; "after_a_key")]
+    #[test_case(false ; "by_itself")]
+    #[test_case(true ; "after_a_key")]
     #[tokio::test(start_paused = true)]
-    async fn what_a_plugin_changes_is_told_together(is_answer: bool, wait: Duration) {
+    async fn what_a_plugin_changes_is_told_together_and_at_once(is_answer: bool) {
         let mut bare = Bare::new();
         let _taken = is_answer.then(|| bare.typed());
         bare.write(ALPHA);
         bare.write(BETA);
         assert_eq!(bare.shown(), "");
-        time::advance(wait + TICK).await;
+        time::advance(SETTLE + TICK).await;
         bare.hear();
         assert_eq!(bare.shown(), BETA);
 
-        // That was the answer, and what comes now is not.
+        // It goes on, and not as an answer.
         bare.write(ALPHA);
         time::advance(SETTLE + TICK).await;
         bare.hear();
         assert_eq!(bare.shown(), BETA);
+        time::advance(PACE).await;
+        bare.hear();
+        assert_eq!(bare.shown(), ALPHA);
     }
 
     /// The client gives the key to somebody else, so no plugin may get it as well.

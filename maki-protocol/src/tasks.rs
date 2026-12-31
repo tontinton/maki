@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::iter::once;
 
-use crate::event::{SubagentStatus, ToolCall, ToolPart, ToolStatus};
+use crate::event::{SessionEvent, SubagentStatus, ToolCall, ToolPart, ToolStatus};
 use crate::ids::{SessionId, ToolCallId};
 use crate::view::{SessionView, Subagent};
 
@@ -157,6 +157,21 @@ pub fn part_task_id(call: &str, part: &str) -> String {
 pub fn is_wrapper(is_working: bool, children: impl IntoIterator<Item = bool>) -> bool {
     let mut children = children.into_iter().peekable();
     children.peek().is_some() && (!is_working || children.any(|is_working| is_working))
+}
+
+/// Whether `event` can change which tasks [`SessionView::tasks`] lists or how one does. What
+/// they bill goes on without it.
+pub fn moves_tasks(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Subagent { .. }
+            | SessionEvent::ToolCall { .. }
+            | SessionEvent::RunStarted { .. }
+            | SessionEvent::RunEnded { .. }
+            | SessionEvent::Retry { .. }
+            | SessionEvent::HistoryReset { .. }
+            | SessionEvent::TaskForgotten { .. }
+    )
 }
 
 impl SessionView {

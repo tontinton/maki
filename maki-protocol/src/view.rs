@@ -21,7 +21,7 @@ use crate::ids::{
     AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, UiCallId, WinId,
 };
 use crate::session::{LiveState, SessionTotals};
-use crate::ui::{UiAsk, UiEvent, UiLists};
+use crate::ui::{UiAsk, UiBinding, UiEvent, UiLists};
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -186,6 +186,7 @@ pub struct OpenWindow {
     pub to: Option<SubscriptionId>,
     pub focus: bool,
     pub keys: Vec<String>,
+    pub bound: Vec<UiBinding>,
     pub config: FloatConfig,
     pub lines: Vec<SnapshotLine>,
     pub cursor: Option<u32>,
@@ -606,6 +607,7 @@ impl SessionView {
                 to,
                 focus,
                 keys,
+                bound,
                 config,
                 lines,
                 cursor,
@@ -614,12 +616,14 @@ impl SessionView {
                 to: to.clone(),
                 focus: *focus,
                 keys: keys.clone(),
+                bound: bound.clone(),
                 config: config.clone(),
                 lines: lines.clone(),
                 cursor: *cursor,
             }),
             UiEvent::Change {
                 win,
+                bound,
                 config,
                 body,
                 cursor,
@@ -627,6 +631,9 @@ impl SessionView {
                 let Some(window) = self.ui.iter_mut().find(|window| window.win == *win) else {
                     return;
                 };
+                if let Some(bound) = bound {
+                    window.bound.clone_from(bound);
+                }
                 if let Some(config) = config {
                     window.config.clone_from(config);
                 }
@@ -1863,12 +1870,22 @@ mod tests {
         }
     }
 
+    /// Told along with [`titled`].
+    fn bound() -> Vec<UiBinding> {
+        vec![UiBinding {
+            key: CLAIMED.into(),
+            normal: false,
+            desc: TITLED.into(),
+        }]
+    }
+
     fn window(win: &str) -> OpenWindow {
         OpenWindow {
             win: WinId(win.into()),
             to: Some(SubscriptionId(CLIENT.into())),
             focus: false,
             keys: vec![CLAIMED.into()],
+            bound: Vec::new(),
             config: FloatConfig::default(),
             lines: vec![body_line(COMMAND_LINE), body_line(OUTPUT_LINE)],
             cursor: None,
@@ -1882,6 +1899,7 @@ mod tests {
             to: window.to,
             focus: window.focus,
             keys: window.keys,
+            bound: window.bound,
             config: window.config,
             lines: window.lines,
             cursor: window.cursor,
@@ -1895,6 +1913,7 @@ mod tests {
     ) -> UiEvent {
         UiEvent::Change {
             win: WinId(WINDOW.into()),
+            bound: config.is_some().then(bound),
             config,
             body,
             cursor,
@@ -1929,6 +1948,7 @@ mod tests {
     /// [`window`] behind all of [`window_steps`].
     fn window_changed_last() -> OpenWindow {
         OpenWindow {
+            bound: bound(),
             config: titled(),
             lines: [COMMAND_LINE, NEW_LINE, LAST_LINE].map(body_line).into(),
             cursor: Some(2),

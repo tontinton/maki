@@ -581,7 +581,7 @@ impl World {
                 }
                 Action::Rewind(cursor) => self.tab.app.send_rewind(cursor),
                 Action::Compact(extra) => self.tab.queue_compact(extra),
-                Action::NewSession(claimed) => self.tab.attach(claimed),
+                Action::NewSession(claimed) => self.tab.attach(claimed, None),
                 // The plugin host stops the work of a moved call.
                 Action::StopTask(call) => {
                     self.tab.session().mailbox().cancel_call(&call.0);

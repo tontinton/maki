@@ -89,7 +89,7 @@ impl Driver {
         let user = clients
             .find(|client| client.subscriber.asks.permission)
             .map(|client| client.id.clone());
-        let source = self.source(user.as_ref());
+        let source = super::source(&self.log, user.as_ref());
         let input =
             AgentInput::from_defaults(String::new(), mode, Vec::new(), self.defaults, source);
         let key = batch_key(&input).map(|key| (user, key));

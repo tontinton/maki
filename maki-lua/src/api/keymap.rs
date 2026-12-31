@@ -300,6 +300,11 @@ impl KeymapEntry {
         self.buffer.is_none()
     }
 
+    /// Bound for the windows that show `buffer`.
+    pub fn is_of(&self, buffer: &Arc<SharedBuf>) -> bool {
+        scope_ptr(&self.buffer) == Some(Arc::as_ptr(buffer))
+    }
+
     fn is_for(&self, key: Key, mode: InputMode, buffer: Option<*const SharedBuf>) -> bool {
         self.key == key && self.mode == mode && scope_ptr(&self.buffer) == buffer
     }

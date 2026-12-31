@@ -89,3 +89,17 @@ id!(
     /// logged `Sequenced::by` names one client forever.
     SubscriptionId(String)
 );
+
+impl SubscriptionId {
+    /// Whose command a plugin's is that acts for no client. A prompt of a plugin always
+    /// has it, so every client shows that as nobody's own.
+    const PLUGINS: &str = "plugins";
+
+    pub fn plugins() -> Self {
+        Self(Self::PLUGINS.into())
+    }
+
+    pub fn is_plugins(&self) -> bool {
+        self.0 == Self::PLUGINS
+    }
+}

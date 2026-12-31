@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_acp::router::plain_line;
 use maki_agent::SnapshotLine;
-use maki_lua::{Border, Dimension, FloatConfig, InputMode, Key, TitlePos};
+use maki_lua::{Border, Dimension, FloatConfig, InputMode, Key, PASTE, SLICE_WARN, TitlePos};
 use maki_protocol::{
-    CommandKey, OpenWindow, SessionView, UiCallId, UiEvent, UiInput, UiKey, WinId,
+    CommandKey, OpenWindow, SessionView, UiBinding, UiCallId, UiEvent, UiInput, UiKey, WinId,
 };
 #[cfg(test)]
 use maki_protocol::{Seq, Sequenced, SessionEvent};
@@ -29,10 +29,12 @@ use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
 use crate::agent::NotTaken;
 #[cfg(test)]
 use crate::agent::Told;
+use crate::components::Overlay;
 use crate::components::keybindings::key;
-use crate::components::lua_float::{FloatEvent, FloatManager};
+use crate::components::lua_float::{Claim, FloatEvent, FloatManager};
 use crate::highlight::TAB_SPACES;
 use crate::repaint::Dirty;
+use crate::text_buffer::sanitize;
 
 /// The user notices by then, so he hears what he waits for. Also how long keys wait that
 /// were refused on their way.
@@ -53,6 +55,9 @@ const BORDER_CELLS: u16 = 2;
 struct Batch {
     command: CommandKey,
     keys: Vec<UiKey>,
+    /// The last one runs a handler. It holds up what is typed behind it no longer than one
+    /// in this process does.
+    is_bound: bool,
     since: Instant,
 }
 
@@ -71,20 +76,45 @@ impl Typing {
         self.refused_at.is_some() || batch.is_some_and(|it| it.since.elapsed() >= SILENT_AFTER)
     }
 
-    fn send(&mut self, win: &WinId, queue: &MessageQueue) {
+    /// A `bound` key goes last, and a window without the `focus` gets one at a time, as it can
+    /// pass that on.
+    fn send(
+        &mut self,
+        win: &WinId,
+        focus: bool,
+        normal: bool,
+        bound: &[UiBinding],
+        queue: &MessageQueue,
+    ) {
+        self.on_its_way
+            .take_if(|batch| batch.is_bound && batch.since.elapsed() >= SLICE_WARN);
         let refused_at = self.refused_at;
         let is_early = refused_at.is_some_and(|at| at.elapsed() < WAITS_AFTER);
         if self.waiting.is_empty() || self.on_its_way.is_some() || is_early {
             return;
         }
-        let keys = mem::take(&mut self.waiting);
+        let paste = PASTE.notation();
+        let is_bound = |key: &UiKey| {
+            let key = match key {
+                UiKey::Key(key) => key,
+                UiKey::Paste(_) => &paste,
+            };
+            let mut bound = bound.iter();
+            bound.any(|it| it.key == *key && it.normal == normal)
+        };
+        let first_bound = self.waiting.iter().position(is_bound);
+        let last = if focus { first_bound } else { Some(0) };
+        let count = last.map_or(self.waiting.len(), |at| at + 1);
+        let keys: Vec<UiKey> = self.waiting.drain(..count).collect();
         let input = UiInput::Keys {
             win: win.clone(),
             keys: keys.clone(),
+            normal,
         };
         self.on_its_way = queue.tell_ui(input).map(|command| Batch {
             command,
             keys,
+            is_bound: first_bound.is_some_and(|at| at < count),
             since: Instant::now(),
         });
     }
@@ -106,6 +136,9 @@ struct HostWindow {
     win: WinId,
     /// In the [`FloatManager`].
     id: u32,
+    focus: bool,
+    /// The mode of what was typed for it last. With the focus that is always normal mode.
+    normal: bool,
     typing: Typing,
     /// What its border says of the way to its plugin.
     note: Option<&'static str>,
@@ -167,6 +200,26 @@ fn dressed(told: &OpenWindow, host: Option<&str>, note: Option<&str>) -> FloatCo
     config
 }
 
+/// The keys that do something in `told`. What types stays with the input box, but for a plugin
+/// of this process, which the user let read what he types.
+fn claims(told: &OpenWindow, is_here: bool) -> Vec<Claim> {
+    let of = |lhs: &str, mode| {
+        let key = Key::parse(lhs).ok().filter(|key| !key.is_reserved())?;
+        (is_here || !key.types_text()).then_some(Claim { key, mode })
+    };
+    // A window reads a paste only with the focus, unless it bound that.
+    let keys = told.keys.iter().filter_map(|key| of(key, None));
+    let keys = keys.filter(|claim| claim.key != PASTE);
+    let bound = told.bound.iter().filter_map(|bound| {
+        let mode = match bound.normal {
+            true => InputMode::Normal,
+            false => InputMode::Insert,
+        };
+        of(&bound.key, Some(mode))
+    });
+    keys.chain(bound).collect()
+}
+
 fn told<'a>(view: &'a SessionView, win: &WinId) -> Option<&'a OpenWindow> {
     view.ui.iter().find(|told| told.win == *win)
 }
@@ -189,8 +242,8 @@ pub(super) struct HostWindows {
     pub(super) opening: Option<Opening>,
     /// What the user made of a file, until its call is over.
     pub(super) copies: Vec<(UiCallId, EditedCopy)>,
-    /// The newest that did not show yet.
-    flash: Option<String>,
+    /// The newest that did not show yet, and whether it is for this client alone.
+    flash: Option<(String, bool)>,
     flashed_at: Option<Instant>,
 }
 
@@ -218,11 +271,7 @@ impl HostWindows {
             floats.close(window.id);
         }
         let config = dressed(told, self.host.as_deref(), None);
-        let keys = told.keys.iter().filter_map(|key| Key::parse(key).ok());
-        // What types stays with the input box.
-        let keys = keys
-            .filter(|key| !key.is_reserved() && !key.types_text())
-            .collect();
+        let keys = claims(told, self.host.is_none());
         let id = floats.open(config, clean_lines(&told.lines), keys, told.focus);
         if let Some(line) = told.cursor {
             floats.put_cursor(id, line as usize);
@@ -230,6 +279,8 @@ impl HostWindows {
         self.windows.push(HostWindow {
             win: told.win.clone(),
             id,
+            focus: told.focus,
+            normal: told.focus,
             typing,
             note: None,
         });
@@ -282,14 +333,23 @@ impl HostWindows {
         is_reachable: bool,
     ) {
         for window in &mut self.windows {
+            let told = told(view, &window.win);
             let note = if is_reachable {
-                window.typing.send(&window.win, queue);
+                let bound = told.map_or(&[][..], |told| &told.bound);
+                let HostWindow {
+                    win,
+                    focus,
+                    normal,
+                    typing,
+                    ..
+                } = window;
+                typing.send(win, *focus, *normal, bound, queue);
                 window.typing.is_stuck().then_some(SILENT_NOTE)
             } else {
                 Some(OFFLINE_NOTE)
             };
             if mem::replace(&mut window.note, note) != note
-                && let Some(told) = told(view, &window.win)
+                && let Some(told) = told
             {
                 floats.configure(window.id, dressed(told, self.host.as_deref(), note));
             }
@@ -302,7 +362,7 @@ impl HostWindows {
         Some(&window.typing.on_its_way.as_ref()?.command)
     }
 
-    fn due_flash(&mut self) -> Option<String> {
+    fn due_flash(&mut self) -> Option<(String, bool)> {
         let is_due = |at: Instant| self.host.is_none() || at.elapsed() >= FLASH_GAP;
         let is_due = self.flashed_at.is_none_or(is_due);
         let flash = self.flash.take_if(|_| is_due)?;
@@ -325,6 +385,7 @@ impl App {
             }
             UiEvent::Change {
                 win,
+                bound,
                 config,
                 body,
                 cursor,
@@ -335,6 +396,9 @@ impl App {
                     return;
                 };
                 let floats = &mut self.float_mgr;
+                if bound.is_some() {
+                    floats.set_keys(window.id, claims(told, host.is_none()));
+                }
                 if config.is_some() {
                     let config = dressed(told, host.as_deref(), window.note);
                     floats.configure(window.id, config);
@@ -356,7 +420,7 @@ impl App {
             }
             UiEvent::Flash { to, text } => {
                 if self.queue.is_for_tab(to.as_ref()) {
-                    self.host_windows.flash = Some(clean(text));
+                    self.host_windows.flash = Some((clean(text), to.is_some()));
                     self.show_due_flash();
                 }
             }
@@ -380,8 +444,13 @@ impl App {
     fn show_due_flash(&mut self) -> bool {
         let flash = self.host_windows.due_flash();
         let is_due = flash.is_some();
-        if let Some(flash) = flash {
-            self.flash(flash);
+        // A session in the background has something to say, and the user looks elsewhere.
+        let windows = &self.host_windows;
+        let is_behind = windows.screen.is_some() && windows.focus.is_none();
+        match flash {
+            Some((text, false)) if is_behind => self.pending_actions.push(Action::Flash(text)),
+            Some((text, _)) => self.flash(text),
+            None => {}
         }
         is_due
     }
@@ -410,14 +479,14 @@ impl App {
             self.host_windows.open(told, typing, &mut self.float_mgr);
         }
         for window in before {
-            self.return_typing(window.typing);
+            self.return_typing(window.focus, window.typing);
         }
     }
 
     /// The host has `window` no more.
-    fn let_go(&mut self, HostWindow { id, typing, .. }: HostWindow) {
-        self.float_mgr.close(id);
-        self.return_typing(typing);
+    fn let_go(&mut self, window: HostWindow) {
+        self.float_mgr.close(window.id);
+        self.return_typing(window.focus, window.typing);
     }
 
     /// Ahead of a window that goes, or its last keys would go with it.
@@ -427,9 +496,10 @@ impl App {
             .hear(&mut self.float_mgr, &self.queue, true);
     }
 
-    /// What is typed from now on waits until the host said what the window took.
-    fn return_typing(&mut self, typing: Typing) {
-        if let Some(Batch { command, keys, .. }) = typing.on_its_way {
+    /// What is typed from now on waits until the host said what the window took. Behind the
+    /// key of one without the `focus` it waits already.
+    fn return_typing(&mut self, focus: bool, typing: Typing) {
+        if let Some(Batch { command, keys, .. }) = typing.on_its_way.filter(|_| focus) {
             self.hold_for_host(command, keys);
         }
         self.put_back(typing.waiting);
@@ -449,7 +519,7 @@ impl App {
             let mode = self.sync_input_mode();
             let hold = Hold::for_host(command, keys, self.keyboard_focus(), mode, self.input_at());
             self.typeahead.hold(hold);
-        } else if !self.typeahead.carries(&command, &keys) && !keys.is_empty() {
+        } else if !keys.is_empty() {
             self.flash(HELD_KEYS_ABANDONED.to_owned());
         }
     }
@@ -471,7 +541,7 @@ impl App {
         let Some(command) = self.queue.tell_ui(input) else {
             return false;
         };
-        self.hold_for_key(command, Some(Pressed::Key(key, sight)));
+        self.hold_for_key(command, Pressed::Key(key, sight));
         true
     }
 
@@ -489,21 +559,33 @@ impl App {
             && told.any(|told| told.normal == is_normal && Key::parse(&told.key) == Ok(key))
     }
 
-    /// Gives `key` to a window that takes it without the focus. The box is still where the
+    /// Gives `pressed` to a window that takes it without the focus. The box is still where the
     /// user types, so what he types next waits for what the plugin does there.
-    pub(super) fn send_claimed_key(&mut self, key: Key) -> bool {
-        let Some(id) = self.float_mgr.take_claimed(key) else {
+    pub(super) fn send_claimed_key(&mut self, pressed: &Pressed) -> bool {
+        let Some(key) = pressed.key() else {
             return false;
         };
+        let mode = self.sync_input_mode();
+        let event = match pressed {
+            Pressed::Key(..) => FloatEvent::Key(key),
+            Pressed::Paste(text) => FloatEvent::Paste(sanitize(text)),
+        };
+        let Some(id) = self.float_mgr.take_claimed(key, mode, event) else {
+            return false;
+        };
+        let mut windows = self.host_windows.windows.iter_mut();
+        if let Some(window) = windows.find(|window| window.id == id) {
+            window.normal = mode == InputMode::Normal;
+        }
         let _ = self.tell_plugins();
         if let Some(command) = self.host_windows.on_its_way(id).cloned() {
-            self.hold_for_key(command, None);
+            self.hold_for_key(command, pressed.clone());
         }
         true
     }
 
     /// `pressed` is what the key does if the plugin passes it on.
-    fn hold_for_key(&mut self, command: CommandKey, pressed: Option<Pressed>) {
+    fn hold_for_key(&mut self, command: CommandKey, pressed: Pressed) {
         if self.typeahead.holding() {
             return;
         }
@@ -541,14 +623,25 @@ impl App {
             batch.is_some_and(|batch| batch.command == *command)
         });
         if let Some(window) = window {
-            let has_left = window.typing.answered(count);
+            // A window without the focus passed on the key that it did not take.
+            let is_spent = !window.focus && took.is_ok();
+            let read = if is_spent { usize::MAX } else { count };
+            let has_left = window.typing.answered(read);
             window.typing.refused_at = is_link_lost.then(Instant::now);
-            // Only a window that is gone leaves some.
-            if has_left && took.is_ok() {
+            let is_behind =
+                self.float_mgr.focused_id() != Some(window.id) || self.plugin_picker.is_open();
+            if has_left && took == Ok(0) {
+                // The host has it no more.
                 let win = window.win.clone();
                 if let Some(window) = self.host_windows.take(&win) {
                     self.let_go(window);
                 }
+            } else if window.focus && took.is_ok() && is_behind {
+                // Its key opened something else, which is where the user types by now.
+                let left = mem::take(&mut window.typing.waiting);
+                self.put_back(left);
+                let actions = self.replay_typeahead();
+                self.pending_actions.extend(actions);
             }
         }
         if let Some(mut keys) = self.typeahead.answered(command) {

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::AppSession;
-use crate::agent::shared_queue::mint_key;
+use crate::agent::shared_queue::{is_of_a_plugin, mint_key};
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
@@ -84,7 +84,7 @@ use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, InputDecorate, InputEdit, InputMarks, InputMode,
     InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key, KeymapReader, LuaCommandReader,
-    PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission, PluginReach, WinView,
+    PASTE, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission, PluginReach, WinView,
     is_reserved,
 };
 use maki_protocol::{
@@ -2002,7 +2002,7 @@ impl App {
             return actions;
         }
 
-        if self.dispatch_on_screen_windows(key) {
+        if self.dispatch_on_screen_windows(&Pressed::Key(key, sight)) {
             return vec![];
         }
 
@@ -2029,18 +2029,23 @@ impl App {
 
     /// Whether a plugin binding or a window's `keys` could answer {key} now.
     /// Only the scopes [`Self::handle_key`] would ask count, so a global
-    /// `<C-h>` does not take Backspace from the search field of a picker. Nobody
-    /// tells of the keys of a focused window, where it stays Backspace.
+    /// `<C-h>` does not take Backspace from the search field of a picker.
     fn has_active_binding(&self, key: KeyEvent) -> bool {
         let Some(key) = Key::from_event(key) else {
             return false;
         };
-        self.keyboard_owner() == KeyboardOwner::Chat
-            && (self.float_mgr.claims(key)
-                || self.is_bound_there(key)
-                || self
-                    .keymap_reader
-                    .is_bound(key, self.sync_input_mode(), None))
+        let mode = self.sync_input_mode();
+        match self.keyboard_owner() {
+            KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
+                self.float_mgr.focused_claims(key)
+            }
+            KeyboardOwner::Chat => {
+                self.float_mgr.claims(key, mode)
+                    || self.is_bound_there(key)
+                    || self.keymap_reader.is_bound(key, mode, None)
+            }
+            _ => false,
+        }
     }
 
     /// Step 6, also what `ev.fallback()` runs for a key.
@@ -2073,18 +2078,22 @@ impl App {
     fn dispatch_focused_window(&mut self, pressed: &Pressed, _turn: &Turn) {
         match pressed {
             Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
+            Pressed::Paste(text) if self.float_mgr.focused_claims(PASTE) => {
+                self.float_mgr.handle_paste(&sanitize(text))
+            }
             Pressed::Paste(text) => self.float_mgr.handle_paste(text),
         };
         let _ = self.take_typed_in_windows();
     }
 
-    /// Step 3. Only keys reach a window's `keys` claims: a paste goes to a
-    /// window's `recv` only while it is focused. A window of another host cannot
-    /// keep the user from stopping a run.
-    fn dispatch_on_screen_windows(&mut self, key: KeyEvent) -> bool {
-        let is_kept = self.host_windows.host.is_some() && self.reserved_by_host(key);
-        let claim = Key::from_event(key).filter(|_| !is_kept);
-        claim.is_some_and(|key| self.send_claimed_key(key))
+    /// Step 3. The host asks the bindings of a window's buffer before its `keys`. A window
+    /// of another host cannot keep the user from stopping a run.
+    fn dispatch_on_screen_windows(&mut self, pressed: &Pressed) -> bool {
+        let is_kept = match pressed {
+            Pressed::Key(key, _) => self.host_windows.host.is_some() && self.reserved_by_host(*key),
+            Pressed::Paste(_) => false,
+        };
+        !is_kept && self.send_claimed_key(pressed)
     }
 
     /// The keys the host answers before any plugin *binding* sees them.
@@ -2442,14 +2451,14 @@ impl App {
 
     /// Whether the host is about to start the run of a result, or did and the tab has yet to
     /// hear of it. Only a cancel of all stops that one, so it does not count while another
-    /// client has a prompt queued, which would drop too.
+    /// client has a prompt queued, which would drop too. One of a plugin does with any Esc.
     fn awaits_wake(&self) -> bool {
         let mut queued = self.view.queue.iter();
         self.view.wakes
             && !self.is_over()
             && !self.holds_wakes()
             && self.open_run().is_none()
-            && queued.all(|queued| self.queue.is_own(queued))
+            && queued.all(|queued| self.queue.is_own(queued) || is_of_a_plugin(queued))
     }
 
     fn status_motion(&self) -> Motion<'_> {
@@ -2653,7 +2662,13 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         let open = self.open_run().map(|record| record.run.clone());
-        self.queue.cancel(open, stops_wake);
+        let of_plugins = self
+            .view
+            .queue
+            .iter()
+            .filter(|queued| is_of_a_plugin(queued));
+        let of_plugins = of_plugins.map(|queued| queued.id.clone()).collect();
+        self.queue.cancel(open, of_plugins, stops_wake);
         // Its host may hear of the Esc only once a `/reload` is through.
         if let Some(mailbox) = self.live_mailbox() {
             match stops_wake {
@@ -3000,7 +3015,9 @@ impl App {
             KeyboardOwner::Permissions => self.permissions_picker.handle_paste(text),
             KeyboardOwner::Chat => {
                 let pressed = Pressed::Paste(text.to_owned());
-                if !self.dispatch_binding(&pressed, turn) {
+                if !self.dispatch_on_screen_windows(&pressed)
+                    && !self.dispatch_binding(&pressed, turn)
+                {
                     self.builtin_paste(text);
                 }
             }

@@ -176,7 +176,7 @@ impl Hold {
         command: CommandKey,
         focus: KeyboardFocus,
         mode: InputMode,
-        pressed: Option<Pressed>,
+        pressed: Pressed,
         input: InputAt,
     ) -> Self {
         Self {
@@ -184,7 +184,7 @@ impl Hold {
             since: Instant::now(),
             focus,
             mode,
-            pressed,
+            pressed: Some(pressed),
             input,
         }
     }
@@ -279,24 +279,10 @@ impl Typeahead {
         self.hold.as_ref().is_some_and(|hold| hold.is_of(holder))
     }
 
-    /// The window that {command} brought {keys} to closed. If the hold is for their answer it
-    /// is one of [`HeldBy::Host`] from here on.
-    pub fn carries(&mut self, command: &CommandKey, keys: &[UiKey]) -> bool {
-        let hold = self.hold.as_mut();
-        let Some(hold) = hold.filter(|hold| hold.is_of(Holder::Command(command))) else {
-            return false;
-        };
-        hold.by = HeldBy::Host {
-            command: command.clone(),
-            keys: keys.to_vec(),
-        };
-        true
-    }
-
     /// Whether to stop waiting without the handler: it ran past the slow
     /// handler warning, so a hung plugin cannot freeze typing, or the
-    /// keyboard moved. A host has the way there and back on top. Keys on their
-    /// way to a closed window come back wherever the keyboard is by then.
+    /// keyboard moved. Keys on their way to a closed window come back wherever
+    /// the keyboard is by then, and the host gets longer to say which.
     pub fn stale(&self, focus: impl FnOnce() -> KeyboardFocus) -> bool {
         self.stale_at(Instant::now(), focus)
     }
@@ -305,7 +291,7 @@ impl Typeahead {
         let Some(hold) = &self.hold else {
             return false;
         };
-        let patience = if hold.is_for_host() {
+        let patience = if hold.is_for_window() {
             SILENT_AFTER
         } else {
             SLICE_WARN

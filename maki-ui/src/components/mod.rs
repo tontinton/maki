@@ -366,6 +366,8 @@ pub enum Action {
         path: PathBuf,
         text: Option<String>,
     },
+    /// A plugin tells the user something, in whichever tab he looks at.
+    Flash(String),
     /// Asks another host for its files.
     ListFiles {
         search: FileSearch,
@@ -408,6 +410,7 @@ impl Action {
         match self {
             Self::ManualExit
             | Self::OpenSession { .. }
+            | Self::Flash(_)
             | Self::EditForPlugin { .. }
             | Self::EditInputInEditor
             | Self::Suspend => Reach::Same,

@@ -304,10 +304,16 @@ impl MessageQueue {
 
     /// Esc: nothing in flight is waited for. The run another client's prompt
     /// went to is cut too, but still shows, like any run of that client. `open` is
-    /// the run on screen, and `stops_wake` if a result is about to start one instead.
-    pub(super) fn cancel(&mut self, open: Option<RunId>, stops_wake: bool) {
+    /// the run on screen, `of_plugins` what of theirs waits behind it, and `stops_wake` if a
+    /// result is about to start one instead.
+    pub(super) fn cancel(
+        &mut self,
+        open: Option<RunId>,
+        of_plugins: Vec<QueueItemId>,
+        stops_wake: bool,
+    ) {
         if let Some(shared) = &self.shared {
-            shared.shows(open);
+            shared.shows(open, of_plugins);
             if stops_wake {
                 shared.stop_wake();
             }
