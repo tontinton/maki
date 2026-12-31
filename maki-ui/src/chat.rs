@@ -1139,6 +1139,7 @@ fn build_tool_results_map<M: Borrow<Message>>(messages: &[M]) -> HashMap<&str, (
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AppSession;
     use crate::components::{IMAGE_PLACEHOLDER, PluginItemRole};
     use maki_agent::types::{ALLOWED_BY, TodoItem, TodoPriority, TodoStatus, tool_results};
     use maki_agent::user_shell::told_as;
@@ -1155,10 +1156,12 @@ mod tests {
     };
     use maki_providers::{ImageMediaType, TaskAnswer, TaskEnd, TaskSettled};
     use maki_server::projection::{Child, Input, Projected, Projection};
+    use maki_server::testing::stored_view;
     use serde_json::{Value, json};
     use std::ops::{Deref, DerefMut};
     use test_case::test_case;
 
+    const STORED_MODEL: &str = "anthropic/test-model";
     const IMAGE_DATA: &str = "dGVzdA==";
     const SAID_AT_MS: u64 = 1_700_003_600_000;
     const COMPACTION_SUMMARY: &str = "summary";
@@ -1295,16 +1298,15 @@ mod tests {
         None
     }
 
-    /// Of one that says each ended with `output`.
-    fn ended_with(output: ToolOutput) -> impl Fn(&str) -> Option<CallRow> {
-        let output = Arc::new(output);
+    /// Of one that opened a session of `messages`, whose call `t1` left `output`.
+    fn left(messages: &[Message], output: ToolOutput) -> impl Fn(&str) -> Option<CallRow> {
+        let mut session = AppSession::new(STORED_MODEL, "/");
+        session.replace_messages(messages.to_vec());
+        session.insert_tool_output("t1".into(), Arc::new(output));
+        let told = stored_view(&session, |_| None);
         move |id: &str| {
-            let call = ToolCall {
-                id: ToolCallId(id.into()),
-                output: Some(Arc::clone(&output)),
-                ..wire_call(WireStatus::Done)
-            };
-            Some(CallRow::new(&call, CallFacts::default()))
+            let state = told.root.calls.get(&ToolCallId(id.into()))?;
+            Some(CallRow::new(&state.call, CallFacts::default()))
         }
     }
 
@@ -1754,7 +1756,7 @@ mod tests {
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
             let display = history_to_display(
                 &msgs,
-                ended_with(output),
+                left(&msgs, output),
                 &ToolOutputLines::default(),
                 ClockFormat::Hour24,
             );
@@ -1781,7 +1783,7 @@ mod tests {
         );
         let display = history_to_display(
             &msgs,
-            ended_with(write_output),
+            left(&msgs, write_output),
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );

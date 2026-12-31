@@ -50,6 +50,7 @@ pub enum Mode {
     /// are usually not the folder ACP was started in.
     Acp,
     /// `Acp` for clients that draw what plugins show.
+    #[cfg(unix)]
     Host,
 }
 
@@ -60,6 +61,7 @@ impl Mode {
     fn interaction(self) -> Interaction {
         match self {
             Self::Tui => Interaction::Tty,
+            #[cfg(unix)]
             Self::Host => Interaction::Clients,
             Self::Print | Self::Acp => Interaction::None,
         }
@@ -68,7 +70,7 @@ impl Mode {
     /// Whether a warning about the launch folder's trust is about the folder
     /// the run works in.
     fn works_in_launch_folder(self) -> bool {
-        !matches!(self, Self::Acp | Self::Host)
+        matches!(self, Self::Tui | Self::Print)
     }
 
     /// Whether startup catches SIGINT and SIGTERM for the run. The UI reads

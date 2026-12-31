@@ -731,6 +731,7 @@ mod tests {
         "Token expired. Run `maki auth login` on box, then press Enter to retry.";
     const BAD_KEY: &str = "authentication failed, run `maki auth login` or check your API key";
     const HOSTS_IMAGE: &str = "/srv/project/no-such-file-here/shot.png";
+    const SCREEN: (u16, u16) = (120, 40);
     const LINE: &str = "yes, and then";
     const TYPED: &str = "neither";
     const QUESTION: &str = "Which color?";
@@ -965,7 +966,7 @@ mod tests {
         }
 
         fn screen(&mut self) -> String {
-            let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(SCREEN.0, SCREEN.1)).unwrap();
             let drawn = terminal.draw(|frame| {
                 self.app.view(frame);
             });
@@ -2259,8 +2260,8 @@ mod tests {
 
         there.tell(drawn(LINE));
         let screen = there.screen();
-        let row = screen.lines().position(|line| line.contains(LINE));
-        let row = row.expect(&screen) as u16;
+        let ahead = screen.split_once(LINE).expect(&screen).0;
+        let row = (ahead.chars().count() / usize::from(SCREEN.0)) as u16;
         let button = MouseButton::Left;
         for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
             there.app.update(Msg::Mouse(MouseEvent {

@@ -296,6 +296,18 @@ impl<'a> Thread<'a> {
                 moved.answer = Some((message, settled.end));
             }
         }
+        // The process can go before the receipts of a turn reach its transcript.
+        for (id, call) in &mut calls {
+            if call.moved.is_none()
+                && let Some(end) = owed(id)
+            {
+                call.moved = Some(Moved {
+                    at: messages[call.place.0].created_at.unwrap_or(opened),
+                    answer: None,
+                    owed: Some(end),
+                });
+            }
+        }
         Self {
             messages,
             calls,
@@ -312,7 +324,8 @@ impl Moved<'_> {
             Some((answer, end)) => (Some(answer), end),
             None => (None, self.owed.unwrap_or(TaskEnd::Cancelled)),
         };
-        let result = answer.and_then(|answer| {
+        // What answers a lost one only tells the model so.
+        let result = answer.filter(|_| end != TaskEnd::Lost).and_then(|answer| {
             let text = TextOutput::from(observation_detail(answer)?);
             Some(match answer.markdown {
                 true => ToolOutput::Markdown(text),
@@ -400,17 +413,22 @@ impl Teller<'_> {
         origin: Option<&Origin>,
     ) -> Option<Projected> {
         let used = thread.calls.get(id)?;
-        let is_news = used.moved.is_some() || self.budget.is_none();
-        let output = match self.stored.tool_outputs().get(id) {
-            Some(output) => Arc::clone(output),
-            None => Arc::new(ToolOutput::Plain(used.result.filter(|_| is_news)?.into())),
-        };
         let tool = Arc::from(used.tool);
-        let done = done(id, &tool, output, used.is_error);
         let moved = used.moved.as_ref();
         let moved = moved.map(|moved| (moved.at, moved.end(id, &tool)));
+        let plain = |text: &str| Arc::new(ToolOutput::Plain(text.into()));
+        let stored = self.stored.tool_outputs().get(id).cloned();
+        let (output, has_output) = match (stored, &moved) {
+            (Some(output), _) => (output, true),
+            // The transcript has no more than its receipt.
+            (None, Some((_, end))) => (plain(""), end.done.is_some()),
+            (None, None) if self.budget.is_some() => return None,
+            (None, None) => (plain(used.result?), true),
+        };
+        let done = done(id, &tool, output, used.is_error);
         let start = self.start(id, tool, used.input);
         let mut call = settled_call(start, done, moved);
+        call.output.take_if(|_| !has_output);
         if self.budget.is_some() && thread.pictured.contains(id) {
             leave_out_image(&mut call);
         }
@@ -459,14 +477,15 @@ impl Teller<'_> {
             return Vec::new();
         }
         let messages = committed(chat.to_vec());
-        let cost = task.cost.zip(messages.last()).map(|(cost, last)| {
+        let last = messages.last().map(|last| last.id.clone());
+        let cost = task.cost.map(|cost| {
             let totals = SessionTotals {
                 cost: Some(cost),
                 list_cost: Some(cost),
                 ..SessionTotals::default()
             };
             SessionEvent::Usage {
-                message: last.id.clone(),
+                message: last.unwrap_or_else(|| MessageId(mint())),
                 model: task.model.clone().unwrap_or_default(),
                 turn: SessionTotals::default(),
                 totals,
@@ -990,6 +1009,58 @@ maki.api.register_tool({
         assert_eq!(view.state(), LiveState::Idle);
         assert!(view.root.runs.is_empty());
         assert!(view.background.is_empty());
+    }
+
+    /// Nothing the transcript says of it is a result: a receipt, the word that it is lost, or
+    /// what repaired a turn that was still at work on something else.
+    #[test_case(false, false ; "before_its_receipt")]
+    #[test_case(true, false ; "with_a_receipt")]
+    #[test_case(true, true ; "and_the_model_was_told")]
+    #[tokio::test]
+    async fn a_lost_call_has_no_output_but_what_the_file_kept(has_receipt: bool, is_told: bool) {
+        let mut stored = Stored::new();
+        stored.say(Message {
+            created_at: Some(MOVED_AT),
+            ..calls(&[LOST])
+        });
+        if has_receipt {
+            stored.say(Message {
+                created_at: Some(MOVED_AT),
+                ..tool_results(vec![moved(LOST)])
+            });
+        }
+        if is_told {
+            stored.say(Message {
+                answers: Some(TaskAnswer::Settles(TaskSettled {
+                    task: LOST.into(),
+                    end: TaskEnd::Lost,
+                })),
+                ..Message::observation(RESULT.into())
+            });
+        } else {
+            stored.0.meta.pending_background = vec![LOST.into()];
+        }
+        let rig = Rig::open(stored.0, None).await;
+
+        let (_, view) = rig.attach().await;
+
+        let lost = call(&view.root, LOST);
+        assert_eq!(lost.status, ToolStatus::Lost);
+        assert_eq!(lost.moved_at, Some(MOVED_AT));
+        assert_eq!((&lost.output, &lost.annotation), (&None, &None));
+    }
+
+    /// As one that was cleared leaves it.
+    #[test]
+    fn a_subagent_with_an_empty_chat_says_what_it_cost() {
+        let mut stored = StoredSession::new(MODEL, ROOT);
+        stored.set_subagents(vec![subagent(TASK, None)]);
+        stored.set_subagent_messages(TASK.into(), Vec::new(), tool_use_ids);
+
+        let view = stored_view(&stored, |_| None);
+
+        let spent: Vec<_> = view.children.values().map(|it| it.totals.cost).collect();
+        assert_eq!(spent, [Some(TASK_COST)]);
     }
 
     /// Its message carries it, and every client gets that.

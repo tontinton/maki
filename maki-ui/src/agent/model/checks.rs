@@ -386,12 +386,20 @@ impl World {
         Held::of(stored, &self.disk.storage)?.check(&self.overheard.held(stored.id))
     }
 
-    /// A restore opens no task whose transcript no process ever got.
+    /// A restore opens no task whose transcript no process ever got. A call that moved has its
+    /// row to show, whether its process got to the end of the turn or not.
     pub(super) fn check_restored(&self) -> Checked {
         let app = &self.tab.app;
-        let transcripts = app.state.session.subagent_messages();
+        let session = &app.state.session;
+        let transcripts = session.subagent_messages();
+        let chats = transcripts.values().flat_map(|chat| chat.iter());
+        let receipts = session.messages().iter().chain(chats);
+        let receipts = receipts.flat_map(|message| &message.receipts);
+        let owed = &session.meta.pending_background;
+        let moved: HashSet<&str> = receipts.chain(owed).map(String::as_str).collect();
         let mut tasks = app.task_states();
-        let empty = tasks.find(|task| !transcripts.contains_key(&**task.id));
+        let empty =
+            tasks.find(|task| !transcripts.contains_key(&**task.id) && !moved.contains(&**task.id));
         check!(empty.is_none(), "{NOTHING_TO_SHOW}");
         Ok(())
     }

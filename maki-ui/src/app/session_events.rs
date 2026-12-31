@@ -841,8 +841,8 @@ impl App {
         self.resync_moved_calls(None, &before);
         // The total counts the subagents too, whose chats show their own.
         let children = self.view.children.values();
-        self.chats[MAIN_CHAT].cost =
-            own_cost(self.state.cost, children.map(|child| child.totals.cost));
+        let theirs = children.map(|child| child.totals.cost);
+        self.chats[MAIN_CHAT].cost = own_cost(self.state.cost, theirs.chain(self.untold_costs()));
         let calls: Vec<ToolCall> = self
             .view
             .root
@@ -860,6 +860,18 @@ impl App {
             self.open_permissions();
         }
         self.remake_host_windows();
+    }
+
+    /// What the subagents spent that no host tells of. One whose process went before it had a
+    /// chat has nothing to open, and only the file knows its cost.
+    fn untold_costs(&self) -> impl Iterator<Item = Option<f64>> {
+        let is_told = |id: &str| {
+            let mut told = self.view.subagents.values();
+            told.any(|subagent| subagent.origin.parent_tool_call.0 == id)
+        };
+        let kept = self.state.session.subagents().iter();
+        kept.filter(move |kept| !is_told(&kept.tool_use_id))
+            .map(|kept| kept.cost)
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and
@@ -927,13 +939,15 @@ impl App {
     }
 
     fn resync_subagents(&mut self, before: &SessionView) {
-        // Nothing will say how one ended that the fold has no more, as one that went with
-        // its host.
-        for (child, subagent) in &before.subagents {
+        // One the fold has no more went with its host. The next host tells of it under
+        // another id, or nothing will say how it ended.
+        for (child, Subagent { origin, .. }) in &before.subagents {
             if !self.view.subagents.contains_key(child)
-                && let Some(idx) = self.chat_of_subagent(&subagent.origin)
+                && let Some(idx) = self.chat_of_subagent(origin)
             {
-                self.finish_subagent(idx, None);
+                let call = &origin.parent_tool_call;
+                let ended = self.view.tasks_of(call).find_map(|it| it.ended.clone());
+                self.finish_subagent(idx, ended.as_ref());
             }
         }
         let mut children: Vec<(u64, SessionId)> = self
@@ -1245,9 +1259,10 @@ mod tests {
     use super::super::tasks::TaskStatus;
     use super::super::tests::{
         MOVE_RECEIPT, MOVED_ID, RESEARCH_NAME, SLOW_TOOL, agent_msg, app_with_moved_call,
-        app_with_subagent_call, build_rewind_app, cancel_app, done, end_moved_call, end_turn,
-        host_asks, moved_call_ended, moved_done, moved_subagent_event, rewind_confirmed,
-        rewind_to_second_turn, streaming_app, subagent_info, test_app, tool_start,
+        app_with_plugin_task, app_with_subagent_call, build_rewind_app, cancel_app, done,
+        end_moved_call, end_turn, host_asks, moved_call_ended, moved_done, moved_subagent_event,
+        rewind_confirmed, rewind_to_second_turn, streaming_app, subagent_info, test_app,
+        tool_start,
     };
     use super::*;
     use crate::app::Msg;
@@ -2498,6 +2513,36 @@ mod tests {
         let shown = format_timestamp(called_at, app.ui_config.clock_format);
         let row = app.main_chat().tool_message(CALL).unwrap();
         assert_eq!(row.timestamp, Some(shown));
+    }
+
+    /// A host that restarted tells the tasks of before under ids of its own.
+    #[test]
+    fn a_task_that_went_with_its_host_ends_as_the_next_one_says() {
+        let mut app = app_with_plugin_task();
+        let mut view = Box::new(app.view.clone());
+        let (_, mut task) = view.subagents.pop_first().unwrap();
+        view.children.clear();
+        task.origin.child = SessionId(REPLY.into());
+        task.ended = Some(SubagentEnd {
+            status: SubagentStatus::Error,
+            summary: Some(REPLY.into()),
+            ended_at: Some(CALLED_AT_MS),
+        });
+        view.subagents.insert(task.origin.child.clone(), task);
+
+        app.resync(Resync {
+            view,
+            run: None,
+            attached: false,
+            missed_end: false,
+            rewind_taken: None,
+        });
+
+        let chat = &app.chats[1];
+        assert_eq!(chat.task_status(), TaskStatus::Error);
+        assert_eq!(chat.last_message_text(), REPLY);
+        let ended = chat.clock.as_ref().and_then(TaskClock::ended_at);
+        assert_eq!(ended, Some(CALLED_AT_MS / 1_000));
     }
 
     /// The host cut as asked, but the tab only learned it from the fold.

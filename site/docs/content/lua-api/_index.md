@@ -978,6 +978,8 @@ left. `"FileIndexReady"` and `"ModeChanged"` have none.
 - `"SessionCwdChanged"`: `data.cwd`, the session's new working
   directory, when `/cd` changes it.
 - `"SessionReset"`: `/new` in the TUI, together with `"SessionEnd"`.
+- `"SessionRewound"`: a rewind cut the transcript. `maki.session.messages`
+  returns what is left of it.
 - `"SessionEnd"`: `data.reason` and `data.deadline_ms`, see below.
 - `"TaskStatusChanged"`: `data.id`, `data.name`, and `data.status`
   (`"working"`, `"idle"`, `"done"`, `"error"`, or `"cancelled"`), when a subagent starts
@@ -4540,6 +4542,7 @@ reserved for quit and suspend, on a taken key with `unique`, and with
 - `{lhs}` (`string`) Key in Vim notation, e.g. `"<C-t>"`, `"a"`, or `"<Paste>"` for bracketed paste.
 - `{rhs}` (`function`) Called with an event table `ev`. The return value is ignored. `ev` has:
   - `key` (`string`) the key, in canonical notation.
+  - `session_id` (`string`) the session the key was pressed in. Use it rather than the focused session, which can change before the handler runs.
   - `input` (`table?`) the chat input at the press, as `maki.ui.input` returns it. Pass its `version` and `session_id` to `maki.ui.input_edit`. Only with `session_read`, else nil.
   - `text` (`string?`) `<Paste>` only: the pasted text, with `\n` line endings. maki does not insert it. It is cleaned the way `maki.ui.input_edit` cleans text, so `#ev.text` is what inserting it adds. Only with `session_read`, else nil.
   - `fallback` (`function`) runs maki's own handling of the key, as if no plugin had bound it (see [Key resolution](/docs/lua-api/#key-resolution)). Call it once, before the handler returns.

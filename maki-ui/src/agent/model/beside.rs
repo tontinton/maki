@@ -51,7 +51,7 @@ use crate::agent::remote::{DELETED, NOT_REOPENED, RemoteTab};
 use crate::agent::shared_queue::QueuedInput;
 use crate::agent::{CLIENT_NAME, tui_subscriber};
 use crate::app::elsewhere::policy;
-use crate::app::tests::{drawn_chats, reopen};
+use crate::app::tests::drawn_chats;
 use crate::app::{App, Msg};
 use crate::components::keybindings::key::{FORK, POP_QUEUE};
 use crate::components::{Action, Status, key};
@@ -457,7 +457,7 @@ fn a_remote_tab_draws_what_a_local_one_does(leaves_rows: bool, steps: &[Step]) {
         let mut late = Seat::beside(&world).await;
         late.catch_up().await;
         if leaves_rows {
-            reopen(&mut world.tab.app);
+            world.take(Reload).await?;
         }
         let (mut local, mut remote) = (screens(&mut world.tab.app), screens(&mut late.app));
         forget_the_unsaid(&mut local);

@@ -418,13 +418,6 @@ pub(crate) fn reload(app: &mut App) {
     app.restore_display();
 }
 
-/// What a tab shows that opens its session again.
-pub(crate) fn reopen(app: &mut App) {
-    app.checkpoint();
-    app.reset_ui_chrome();
-    app.restore_resumed_session();
-}
-
 pub(crate) fn subagent_info(parent_id: &str, name: &str) -> SubagentInfo {
     SubagentInfo {
         parent_tool_use_id: parent_id.into(),

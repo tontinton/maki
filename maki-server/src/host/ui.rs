@@ -985,8 +985,9 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
 
         let typed = keys(&win, &["a", "b", ENTER, "c", "d"]);
         assert_eq!(rig.ui(&me, typed).await, took(3));
-        until(&mut watch, |watch| flashed(watch, &me, ENTERED_AB)).await;
-        assert!(watch.view.ui.is_empty());
+        // The plugin does both at once, so either may be told first.
+        let is_done = |watch: &_| flashed(watch, &me, ENTERED_AB) && watch.view.ui.is_empty();
+        until(&mut watch, is_done).await;
         assert!(flashed(&watch, &me, ON_SCREEN));
         assert_eq!(rig.ui(&me, keys(&win, &["e"])).await, took(0));
     }
