@@ -463,9 +463,12 @@ impl App {
         });
         let (mode_label, mode_style) = self.mode_label();
         let own_model = self.state.model.spec();
+        let location = self.view.location.as_ref();
         let ctx = StatusBarContext {
             status: &self.status,
             motion: self.status_motion(),
+            folder: location.map_or("", |location| &location.folder),
+            branch: location.and_then(|location| location.branch.as_deref()),
             mode_label,
             mode_style,
             model_id: chat.model_id.as_deref().unwrap_or(&own_model),

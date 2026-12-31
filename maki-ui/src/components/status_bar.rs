@@ -1,9 +1,6 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::env;
-use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use super::{RetryInfo, Status};
@@ -13,13 +10,11 @@ use crate::components::list_picker::truncate_label;
 use crate::theme;
 
 use maki_providers::format_tokens;
-use notify::{Config, Error, Event, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use tracing::warn;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::repaint::{Cadence, Dirty};
@@ -61,6 +56,9 @@ pub struct Motion<'a> {
 pub struct StatusBarContext<'a> {
     pub status: &'a Status,
     pub motion: Motion<'a>,
+    /// Where the session works, by its host.
+    pub folder: &'a str,
+    pub branch: Option<&'a str>,
     pub mode_label: Cow<'static, str>,
     pub mode_style: Style,
     pub model_id: &'a str,
@@ -83,26 +81,18 @@ pub struct StatusBar {
     /// Messages waiting for the line, oldest first.
     queued: VecDeque<String>,
     started_at: Instant,
-    cwd_branch: String,
     pub flash_duration: Duration,
-    branch_update_rx: Option<Receiver<()>>,
-    /// Nobody reads this. It is here so it dies with the bar, and dropping it
-    /// stops notify's event thread and closes the inotify fd. Every session
-    /// builds its own bar, so a watcher that outlives it leaks a thread.
-    _branch_watcher: Option<RecommendedWatcher>,
+    host: Option<Arc<str>>,
 }
 
 impl StatusBar {
     pub fn new(flash_duration: Duration) -> Self {
-        let (branch_update_rx, branch_watcher) = watch_branch().unzip();
         Self {
             flash: None,
             queued: VecDeque::new(),
             started_at: Instant::now(),
-            cwd_branch: cwd_branch_label(),
             flash_duration,
-            branch_update_rx,
-            _branch_watcher: branch_watcher,
+            host: None,
         }
     }
 
@@ -128,29 +118,9 @@ impl StatusBar {
         self.flash.as_ref().map(|(s, _)| s.as_str())
     }
 
-    pub fn refresh_cwd(&mut self) {
-        self.cwd_branch = cwd_branch_label();
-        (self.branch_update_rx, self._branch_watcher) = watch_branch().unzip();
-    }
-
-    /// The folder of a session on another host, where nothing here can watch the branch.
-    pub fn show_folder(&mut self, folder: String) {
-        self.cwd_branch = folder;
-        self.branch_update_rx = None;
-        self._branch_watcher = None;
-    }
-
-    pub fn poll_branch_update(&mut self) -> Dirty {
-        let Some(rx) = &self.branch_update_rx else {
-            return Dirty::NO;
-        };
-        if rx.try_iter().next().is_none() {
-            return Dirty::NO;
-        }
-        let branch = cwd_branch_label();
-        let changed = branch != self.cwd_branch;
-        self.cwd_branch = branch;
-        Dirty::from(changed)
+    /// The session runs on another {host}, which goes ahead of its folder.
+    pub fn name_host(&mut self, host: &Arc<str>) {
+        self.host = Some(Arc::clone(host));
     }
 
     /// Takes down what is showing and hands the line to the next waiting
@@ -339,9 +309,11 @@ impl StatusBar {
                     + CWD_MODEL_SEPARATOR.width();
                 let available = (area.width as usize).saturating_sub(reserved);
                 let model = truncate_tail(ctx.model_id, available / 2);
-                let cwd = truncate_tail(&self.cwd_branch, available.saturating_sub(model.width()));
+                let place = place(self.host.as_deref(), ctx.folder, ctx.branch);
+                let room = available.saturating_sub(model.width());
+                let place = truncate_tail(&place, room).into_owned();
 
-                right_spans.push(Span::styled(cwd, theme::current().status_dim));
+                right_spans.push(Span::styled(place, theme::current().status_dim));
                 right_spans.push(Span::raw(CWD_MODEL_SEPARATOR));
                 right_spans.push(Span::styled(model, theme::current().status_dim));
                 right_spans.append(&mut rest_spans);
@@ -382,91 +354,16 @@ fn truncate_tail(s: &str, max_width: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{TRUNCATE_PREFIX}{}", &s[start..]))
 }
 
-fn collapse_home(path: &str) -> String {
-    let Some(home) = maki_storage::paths::home() else {
-        return path.to_string();
-    };
-    collapse_home_with(path, &home.to_string_lossy())
-}
-
-fn collapse_home_with(path: &str, home: &str) -> String {
-    path.strip_prefix(home)
-        .map(|rest| format!("~{rest}"))
-        .unwrap_or_else(|| path.to_string())
-}
-
-fn cwd_branch_label() -> String {
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ".".into());
-    let label = collapse_home(&cwd);
-    match detect_branch(&cwd) {
-        Some(branch) => format!("{label}:{branch}"),
-        None => label,
-    }
-}
-
-fn detect_branch(cwd: &str) -> Option<String> {
-    let head = std::fs::read_to_string(find_git_dir(Path::new(cwd))?.join("HEAD")).ok()?;
-    let head = head.trim();
-    head.strip_prefix("ref: refs/heads/")
-        .map(str::to_string)
-        .or_else(|| Some(head.get(..7)?.to_string()))
-}
-
-fn find_git_dir(cwd: &Path) -> Option<std::path::PathBuf> {
-    let mut dir = cwd;
-    loop {
-        let git = dir.join(".git");
-        if git.is_dir() {
-            return Some(git);
-        }
-        if let Ok(contents) = std::fs::read_to_string(&git) {
-            let path = contents.trim().strip_prefix("gitdir: ")?.trim_start();
-            let path = Path::new(path);
-            return Some(if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                dir.join(path)
-            });
-        }
-        dir = dir.parent()?;
-    }
-}
-
-/// Access events are left out. Reading `HEAD` is one, so a watcher that
-/// took them would wake the poll that reads it, and that read would wake
-/// it again, every tick for as long as the app runs.
-fn watch_branch() -> Option<(Receiver<()>, RecommendedWatcher)> {
-    let cwd = env::current_dir().ok()?;
-    let git_dir = find_git_dir(&cwd)?;
-    let (tx, rx) = sync_channel(1);
-    let on_event = move |res: Result<Event, _>| {
-        if res.is_ok_and(|e| e.paths.iter().any(|p| p.ends_with("HEAD"))) {
-            let _ = tx.try_send(());
-        }
-    };
-    let config = Config::default().with_event_kinds(EventKindMask::CORE);
-    let unavailable = |e: &Error| {
-        warn!(error = %e, git_dir = %git_dir.display(), "git branch watcher unavailable");
-    };
-    let mut watcher = RecommendedWatcher::new(on_event, config)
-        .inspect_err(unavailable)
-        .ok()?;
-    watcher
-        .watch(&git_dir, RecursiveMode::NonRecursive)
-        .inspect_err(unavailable)
-        .ok()?;
-    Some((rx, watcher))
+/// `host:folder:branch`, without what is not there.
+fn place(host: Option<&str>, folder: &str, branch: Option<&str>) -> String {
+    let parts = host.into_iter().chain([folder]).chain(branch);
+    parts.collect::<Vec<_>>().join(":")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
     use crate::repaint::expect::QUIET;
-    use tempfile::TempDir;
     use test_case::test_case;
 
     const FLASH_TTL: Duration = Duration::from_secs(3600);
@@ -477,8 +374,8 @@ mod tests {
     const EXPECT_IDLE: &str = "nothing waiting means no frames to claim";
     const EXPECT_TICKING: &str = "a waiting message has to claim the frames that advance it";
     const EXPECT_NEWEST: &str = "a flash answers the user's last action, not an earlier one";
-    const STALE_BRANCH: &str = "/nowhere:gone";
-    const LONG_CWD: &str = "~/projects/a/rather/deep/folder/for/this/repository:feature/branch";
+    const LONG_FOLDER: &str = "~/projects/a/rather/deep/folder/for/this/repository";
+    const LONG_BRANCH: &str = "feature/branch";
     const LONG_FLASH: &str =
         "a plugin wrote part of this shell line: retype it yourself in a fresh input";
     const BAR_WIDTH: u16 = 120;
@@ -533,6 +430,8 @@ mod tests {
         StatusBarContext {
             status,
             motion: STILL,
+            folder: "",
+            branch: None,
             mode_label: "build".into(),
             mode_style: Style::new(),
             model_id: MODEL_ID,
@@ -612,10 +511,11 @@ mod tests {
     #[test]
     fn a_flash_pushes_the_path_and_model_aside() {
         let mut bar = StatusBar::new(FLASH_TTL);
-        bar.cwd_branch = LONG_CWD.into();
         bar.flash(LONG_FLASH.into());
+        let mut ctx = context(&Status::Idle, None, false, false);
+        (ctx.folder, ctx.branch) = (LONG_FOLDER, Some(LONG_BRANCH));
 
-        let text = draw_bar(&bar, &context(&Status::Idle, None, false, false));
+        let text = draw_bar(&bar, &ctx);
 
         assert!(text.contains(&format!("{LONG_FLASH} ")), "{text}");
     }
@@ -630,11 +530,25 @@ mod tests {
         assert!(text.contains(YOLO_LABEL.trim()), "{text}");
     }
 
-    #[test_case("/home/user/projects/app", "/home/user", "~/projects/app" ; "inside_home")]
-    #[test_case("/tmp/other", "/home/user", "/tmp/other"                  ; "outside_home")]
-    #[test_case("/home/user", "/home/user", "~"                           ; "exact_home")]
-    fn collapse_home_cases(path: &str, home: &str, expected: &str) {
-        assert_eq!(collapse_home_with(path, home), expected);
+    #[test_case(None, None, "~/app" ; "no_repository")]
+    #[test_case(None, Some("main"), "~/app:main" ; "a_repository")]
+    #[test_case(Some("box"), None, "box:~/app" ; "on_another_host")]
+    #[test_case(Some("box"), Some("main"), "box:~/app:main" ; "a_repository_on_another_host")]
+    fn the_bar_says_where_the_session_works(
+        host: Option<&str>,
+        branch: Option<&str>,
+        expected: &str,
+    ) {
+        let mut bar = StatusBar::new(FLASH_TTL);
+        if let Some(host) = host {
+            bar.name_host(&host.into());
+        }
+        let mut ctx = context(&Status::Idle, None, false, false);
+        (ctx.folder, ctx.branch) = ("~/app", branch);
+
+        let text = draw_bar(&bar, &ctx);
+
+        assert!(text.contains(&format!(" {expected} ")), "{text}");
     }
 
     #[test_case("~/projects/maki:main", 30, "~/projects/maki:main" ; "fits_untouched")]
@@ -645,52 +559,6 @@ mod tests {
     #[test_case("", 0, ""                                          ; "empty")]
     fn truncate_tail_cases(input: &str, max_width: usize, expected: &str) {
         assert_eq!(truncate_tail(input, max_width), expected);
-    }
-
-    fn tmp_with_head(content: Option<&str>) -> (TempDir, String) {
-        let dir = TempDir::new().unwrap();
-        if let Some(head) = content {
-            let git = dir.path().join(".git");
-            fs::create_dir(&git).unwrap();
-            fs::write(git.join("HEAD"), head).unwrap();
-        }
-        let path = dir.path().to_string_lossy().into_owned();
-        (dir, path)
-    }
-
-    #[test]
-    fn detect_branch_from_worktree() {
-        let dir = TempDir::new().unwrap();
-        let wt_head = dir.path().join("main/.git/worktrees/wt");
-        fs::create_dir_all(&wt_head).unwrap();
-        fs::write(dir.path().join("main/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(wt_head.join("HEAD"), "ref: refs/heads/db/worktree-branch\n").unwrap();
-        let wt = dir.path().join("wt");
-        fs::create_dir(&wt).unwrap();
-        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_head.display())).unwrap();
-        assert_eq!(
-            detect_branch(&wt.to_string_lossy()),
-            Some("db/worktree-branch".to_string())
-        );
-    }
-
-    #[test_case(Some("ref: refs/heads/feature/foo\n"), Some("feature/foo") ; "regular_ref")]
-    #[test_case(Some("abc1234deadbeef\n"),            Some("abc1234")      ; "detached_head")]
-    #[test_case(None,                                 None                 ; "no_git_dir")]
-    fn detect_branch_cases(head: Option<&str>, expected: Option<&str>) {
-        let (_dir, path) = tmp_with_head(head);
-        assert_eq!(detect_branch(&path), expected.map(String::from));
-    }
-
-    #[test]
-    fn detect_branch_from_subdirectory() {
-        let (_dir, path) = tmp_with_head(Some("ref: refs/heads/main\n"));
-        let sub = Path::new(&path).join("sub");
-        fs::create_dir(&sub).unwrap();
-        assert_eq!(
-            detect_branch(&sub.to_string_lossy()),
-            Some("main".to_string())
-        );
     }
 
     /// Once the flash is gone nothing clears the debt, so only the tick that
@@ -766,34 +634,6 @@ mod tests {
         bar.clear_flash();
         assert_eq!(bar.flash_text(), None, "{EXPECT_DRAINS}");
         assert_eq!(bar.cadence(&STILL), Cadence::IDLE, "{EXPECT_IDLE}");
-    }
-
-    /// The watcher fires for any write near `.git/HEAD`, most of which leave
-    /// the branch alone, so repainting on each one means a repaint per commit,
-    /// stash and index refresh while a build touches the repo. Either way the
-    /// poll has to leave the bounded channel empty, or the watcher's
-    /// `try_send` drops the next real switch.
-    #[test_case(false => Dirty::NO  ; "unchanged_branch")]
-    #[test_case(true  => Dirty::YES ; "switched_branch")]
-    fn poll_branch_update_reports_only_real_changes(stale: bool) -> Dirty {
-        let label = cwd_branch_label();
-        let (tx, rx) = sync_channel(1);
-        let mut bar = StatusBar::new(FLASH_TTL);
-        bar.cwd_branch = if stale {
-            STALE_BRANCH.into()
-        } else {
-            label.clone()
-        };
-        bar.branch_update_rx = Some(rx);
-        tx.send(()).unwrap();
-
-        let dirty = bar.poll_branch_update();
-        assert_eq!(bar.cwd_branch, label);
-        assert!(
-            tx.try_send(()).is_ok(),
-            "a full channel makes the watcher drop the next switch"
-        );
-        dirty
     }
 
     /// A key rotation and a shrunk output budget both retry with no delay, so

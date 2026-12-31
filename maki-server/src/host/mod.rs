@@ -22,6 +22,7 @@ mod log;
 mod moves;
 mod news;
 mod paths;
+mod place;
 #[cfg(test)]
 mod restored;
 mod rows;
@@ -82,6 +83,7 @@ pub use self::earlier::stored_view;
 use self::inboxes::Inboxes;
 use self::lists::Lists;
 use self::paths::{Found, Plans, named_plan};
+use self::place::Place;
 use self::rows::Rows;
 use self::shell::Shells;
 pub use self::ui::PluginUi;
@@ -988,11 +990,12 @@ impl LocalHost {
         let mode = mode.unwrap_or_else(|| meta.map_or(Mode::Build, stored::mode));
         let mode = with_plan_file(mode, &self.params.storage)?;
         let start_mode = agent_mode(&mode)?;
-        let trust = {
+        let (trust, place) = {
             let project = setup.project_config.clone();
             let cwd = cwd.clone();
             let storage = self.params.storage.clone();
-            blocking(move || trust::state(&project, &cwd, &storage)).await?
+            let look = move || (trust::state(&project, &cwd, &storage), Place::at(&cwd));
+            blocking(look).await?
         };
         let project_answers = trust::project_answers(&trust);
         if self.params.settings.tells_open_trust {
@@ -1066,6 +1069,7 @@ impl LocalHost {
         let opening = Opening {
             session: session.clone(),
             cwd: cwd.clone(),
+            place,
             model: model.spec(),
             mode,
             defaults,

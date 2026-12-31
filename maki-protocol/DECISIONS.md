@@ -1516,6 +1516,10 @@ waiting for the next prompt.
   process started in (decisions 10 and 27), so a host with a socket never lists `set_cwd`.
   A TUI's own host does, as `/cd` always kept them too. A listing goes by the new folder, and
   the usage log names it for each round from then on.
+- **What a client shows of the folder** is `SessionEvent::Location { folder, branch }`, told by every
+  host as the session opens, after a `Cwd`, and when git has something else checked out there. Only
+  the host can watch the disk and knows its home, which `folder` shows as `~`. It is to show, and
+  `cwd` stays the path to use. A checkout is no work of the session, so it leaves its age alone.
 - **The folder is no grant.** The root of the session's permissions stays the folder it opened
   in, as with `/cd` in the TUI today: writes there go on unasked, and a write to the new folder
   asks. The host must not rebuild the `PermissionManager` of a live session with the new folder.

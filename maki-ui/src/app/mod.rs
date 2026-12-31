@@ -2850,7 +2850,6 @@ impl App {
             | self.poll_paste()
             | self.poll_mouse_paste()
             | self.btw_modal.poll()
-            | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
             | self.command_palette.refresh(&self.input_box.buffer)
             | self.mcp_picker.refresh()

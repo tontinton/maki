@@ -28,12 +28,12 @@ pub use command::{
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
-    CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, McpServer, McpStatus,
-    ModelInfo, ModelSpend, Origin, PermissionRule, PermissionRules, ProviderQuota, QueueItem,
-    QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced,
-    SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SteerKind, StopReason, SubagentEnd,
-    SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo, ToolPart,
-    ToolStatus, splice_lines,
+    CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, Location, McpServer,
+    McpStatus, ModelInfo, ModelSpend, Origin, PermissionRule, PermissionRules, ProviderQuota,
+    QueueItem, QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome,
+    Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SteerKind, StopReason,
+    SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo,
+    ToolPart, ToolStatus, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
@@ -512,6 +512,13 @@ mod tests {
             rules: vec![permission_rule()],
             project_read_only: true,
             error: Some(TEXT.into()),
+        }
+    }
+
+    fn location() -> Location {
+        Location {
+            folder: CWD.into(),
+            branch: Some(TEXT.into()),
         }
     }
 
@@ -1178,6 +1185,7 @@ mod tests {
                 },
                 SessionEvent::Title { title: TEXT.into() },
                 SessionEvent::Cwd { cwd: CWD.into() },
+                SessionEvent::Location(location()),
                 draft(Some(DraftWriters::Unvouched)),
                 draft(None),
                 mcp_servers(),
@@ -1445,6 +1453,7 @@ mod tests {
             ModelSpend => [model_spend()],
             PermissionRules => [permission_rules(), PermissionRules { error: None, ..permission_rules() }],
             PermissionRule => [permission_rule(), PermissionRule { scope: None, ..permission_rule() }],
+            Location => [location(), Location { branch: None, ..location() }],
             SubagentOptions => [subagent_options()],
             SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ended_at: None, ..subagent_end() }],
             Failure => [failure()],

@@ -665,11 +665,11 @@ mod tests {
     use maki_lua::PackCommand;
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
-        CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
-        Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules, PlanFile,
-        ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
-        RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig,
-        ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
+        CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, Location,
+        MessageId, Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules,
+        PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
+        RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate,
+        StartConfig, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
     };
     use maki_providers::{ContentBlock, Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -706,6 +706,9 @@ mod tests {
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const CWD: &str = "/srv/project";
+    const SHOWN_FOLDER: &str = "~/project";
+    const BRANCH: &str = "main";
+    const OTHER_BRANCH: &str = "feature/foo";
     const HOSTS_MODEL: &str = "hosts-plugin/secret-1";
     const KNOWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const WINDOW: u32 = 123_000;
@@ -790,12 +793,20 @@ mod tests {
         }
     }
 
+    fn on_branch(branch: &str) -> Location {
+        Location {
+            folder: SHOWN_FOLDER.into(),
+            branch: Some(branch.into()),
+        }
+    }
+
     fn view_with(config: SessionConfig) -> SessionView {
         let mut view = SessionView {
             context: Some(ContextFill {
                 size: Some(10),
                 window: WINDOW,
             }),
+            location: Some(on_branch(BRANCH)),
             ..SessionView::default()
         };
         view.apply(&Sequenced {
@@ -1916,11 +1927,28 @@ mod tests {
         Instant::now().checked_sub(time).unwrap()
     }
 
+    #[test_case(There::here, "" ; "in_this_process")]
+    #[test_case(There::open, &format!("{HOST}:") ; "on_another_host")]
+    fn the_status_bar_has_the_branch_the_host_tells(open: fn(SessionView) -> There, ahead: &str) {
+        let mut tab = open(view_with(config()));
+        let shown = |branch: &str| format!(" {ahead}{SHOWN_FOLDER}:{branch} ");
+        let screen = tab.screen();
+        assert!(screen.contains(&shown(BRANCH)), "{screen}");
+
+        tab.tell(SessionEvent::Location(on_branch(OTHER_BRANCH)));
+
+        let screen = tab.screen();
+        assert!(screen.contains(&shown(OTHER_BRANCH)), "{screen}");
+    }
+
     #[test]
     fn the_status_bar_says_what_is_wrong_with_the_link() {
         let mut there = There::open(view_with(config()));
         let screen = there.screen();
-        assert!(screen.contains(&format!("{HOST}:{CWD}")), "{screen}");
+        assert!(
+            screen.contains(&format!("{HOST}:{SHOWN_FOLDER}")),
+            "{screen}"
+        );
         assert!(!screen.contains(&format!("{HOST} is")), "{screen}");
 
         let mut down = |why: Option<&str>, said: &str| {

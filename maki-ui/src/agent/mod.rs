@@ -2680,6 +2680,36 @@ maki.api.register_tool({
         assert_eq!(told, Some(app.session_config()));
     }
 
+    /// The next session has it ahead of its first frame.
+    #[test]
+    fn a_tab_shows_the_branch_of_its_folder() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        load_blank(&mut app, &mut handles);
+        let repo = TempDir::new().unwrap();
+        let folder = repo.path().canonicalize().unwrap();
+        fs::create_dir(folder.join(".git")).unwrap();
+        fs::write(
+            folder.join(".git/HEAD"),
+            format!("ref: refs/heads/{NAMED}\n"),
+        )
+        .unwrap();
+        type_line(&mut app, &format!("/cd {}", folder.display()));
+        let is_there = |event: &SessionEvent| match event {
+            SessionEvent::Location(told) => told.branch.as_deref() == Some(NAMED),
+            _ => false,
+        };
+        let said = told_until(&mut handles, |update| is_told(update, is_there));
+        take(&mut app, &handles, said);
+        let told = app.told().location.clone();
+        assert_eq!(told.as_ref().unwrap().folder, paths::tilde(&folder));
+
+        load_blank(&mut app, &mut handles);
+
+        assert_eq!(app.told().location, told);
+    }
+
     /// The folder was gone by the time the host looked. Another client moves the session on.
     #[test]
     fn a_folder_the_host_refused_hides_no_later_one() {

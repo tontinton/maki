@@ -324,7 +324,8 @@ pub fn home() -> Option<PathBuf> {
 /// `path` as a user would type it, with the home directory as `~`.
 pub fn tilde(path: &Path) -> String {
     match home().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
-        Some(rest) => format!("~/{}", rest.display()),
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
         None => path.display().to_string(),
     }
 }
@@ -411,6 +412,22 @@ mod tests {
             canonical_key(Path::new("~").join(KEYED_FILE).as_path()),
             canonical_key(&home.join(KEYED_FILE))
         );
+    }
+
+    #[test_case("", "~" ; "the_home_itself")]
+    #[test_case("/projects/app", "~/projects/app" ; "inside")]
+    #[cfg(unix)]
+    fn a_path_shows_with_a_tilde(inside: &str, expected: &str) {
+        let home = home().expect("no home dir");
+        let path = format!("{}{inside}", home.display());
+        assert_eq!(tilde(Path::new(&path)), expected);
+    }
+
+    #[test]
+    fn a_neighbor_of_the_home_has_no_tilde() {
+        let home = home().expect("no home dir");
+        let neighbor = format!("{}2", home.display());
+        assert_eq!(tilde(Path::new(&neighbor)), neighbor);
     }
 
     #[test]

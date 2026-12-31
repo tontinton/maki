@@ -21,7 +21,7 @@ const CRATES: &[(&str, usize)] = &[
     ("maki-protocol", 34),
     ("maki-providers", 26),
     ("maki-server", 11),
-    ("maki-storage", 24),
+    ("maki-storage", 23),
 ];
 
 /// How often product code tells a host in this process from another one: the variants, fields
@@ -34,7 +34,7 @@ const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
     ("Reach::", 36),
     ("RemoteHost", 10),
     ("RemoteTab", 11),
-    (".elsewhere", 39),
+    (".elsewhere", 38),
     ("is_searched_elsewhere", 5),
     (".cannot_open(", 3),
     (".here(", 8),

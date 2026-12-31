@@ -54,6 +54,7 @@ use super::log::{EventLog, Gone};
 use super::moves::Moves;
 use super::news::News;
 use super::paths::Found;
+use super::place::Place;
 use super::rows::{self, Rows};
 use super::rules::{Rules, Work};
 use super::shell::Shells;
@@ -105,6 +106,8 @@ pub const WRITER_DRAIN: Duration = Duration::from_secs(30);
 pub(super) struct Opening {
     pub(super) session: SessionId,
     pub(super) cwd: PathBuf,
+    /// Of `cwd`.
+    pub(super) place: Place,
     pub(super) model: String,
     /// With its plan file named.
     pub(super) mode: Mode,
@@ -262,6 +265,7 @@ impl Dispatch {
 pub(super) struct Driver {
     session: SessionId,
     cwd: PathBuf,
+    place: Place,
     log: EventLog,
     /// Streams their readers dropped, which start a rebind grace.
     gone: UnboundedReceiver<Gone>,
@@ -389,6 +393,7 @@ impl Driver {
         let Opening {
             session,
             cwd,
+            mut place,
             model,
             mode,
             defaults,
@@ -438,6 +443,7 @@ impl Driver {
         let offered = offered(&commands, ui.as_ref());
         log.publish(None, None, SessionEvent::Commands { commands: offered });
         lists.tell(&mut log);
+        place.tell(&mut log);
         let messages = committed(history);
         let last_message = messages.last().map(|committed| committed.id.clone());
         if !messages.is_empty() {
@@ -485,6 +491,7 @@ impl Driver {
         let mut driver = Self {
             session,
             cwd,
+            place,
             log,
             gone,
             lua,
@@ -621,6 +628,7 @@ impl Driver {
                 () = self.lists.changed(), if matches!(self.lifecycle, Lifecycle::Running(_)) => {
                     self.lists.tell(&mut self.log);
                 }
+                () = self.place.changed() => self.place.tell(&mut self.log),
                 heard = self.rules.heard() => self.rules.hear(heard, &mut self.log, &mut self.acks),
                 cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(&cost),
                 request = self.requests.recv(), if !self.requests_ended => match request {
@@ -2056,7 +2064,10 @@ impl Driver {
         usage_cwd.store(Arc::new(stored.clone()));
         self.recorder.set_cwd(stored);
         self.cwd.clone_from(&cwd);
-        self.set(SessionEvent::Cwd { cwd }, by)
+        self.place = Place::at(&cwd);
+        let set = self.set(SessionEvent::Cwd { cwd }, by);
+        self.place.tell(&mut self.log);
+        set
     }
 
     fn set_plan_file(

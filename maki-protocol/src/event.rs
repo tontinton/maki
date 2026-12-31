@@ -226,6 +226,9 @@ pub enum SessionEvent {
     Cwd {
         cwd: PathBuf,
     },
+    /// Where the session works, for people, replacing the last one. The host tells it as
+    /// the session opens, with a `Cwd`, and when git has something else checked out.
+    Location(Location),
     /// The unsent text the session keeps, replacing the last one.
     Draft {
         text: String,
@@ -890,6 +893,16 @@ pub enum EndReason {
     Shutdown,
     /// An error no run could carry, like a provider that never connected.
     Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Location {
+    /// The folder, with `~` for the home of the host's user. To show, not to open.
+    pub folder: String,
+    /// The branch, or the start of the commit id when none is checked out. `None` outside
+    /// of a git repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// Why a run or a session failed. `RunOutcome::Error` and

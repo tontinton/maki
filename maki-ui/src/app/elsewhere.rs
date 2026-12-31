@@ -315,6 +315,7 @@ impl App {
         );
         app.permission_prompt.name_host(&host);
         app.host_windows.name_host(&host);
+        app.status_bar.name_host(&host);
         app.main_chat().show_tips_for_another_host();
         app.elsewhere = Some(Elsewhere {
             is_stale: false,
@@ -326,7 +327,6 @@ impl App {
             next: None,
             lists: HostLists::default(),
         });
-        app.show_hosts_folder();
         #[cfg(test)]
         {
             app.alone.is_hosted = true;
@@ -436,14 +436,6 @@ impl App {
         }
         if let Some(cwd) = &view.cwd {
             session.set_cwd(cwd.to_string_lossy().into_owned());
-            self.show_hosts_folder();
-        }
-    }
-
-    fn show_hosts_folder(&mut self) {
-        if let Some(Elsewhere { host, .. }) = &self.elsewhere {
-            let folder = &self.state.session.cwd;
-            self.status_bar.show_folder(format!("{host}:{folder}"));
         }
     }
 

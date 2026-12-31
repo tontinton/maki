@@ -13,9 +13,9 @@ use crate::ask::Ask;
 use crate::command::{DraftWriters, Mode};
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
-    McpServer, ModelInfo, Origin, PermissionRules, ProviderQuota, QueueItem, RunCause, RunOutcome,
-    Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd, SubagentOptions,
-    ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
+    Location, McpServer, ModelInfo, Origin, PermissionRules, ProviderQuota, QueueItem, RunCause,
+    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd,
+    SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
 };
 use crate::ids::{
     AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, UiCallId, WinId,
@@ -63,6 +63,7 @@ pub struct SessionView {
     pub title: Option<String>,
     /// `None` until the session moved: it runs where `SessionInfo::cwd` said.
     pub cwd: Option<PathBuf>,
+    pub location: Option<Location>,
     pub draft: String,
     /// `None` when the user alone wrote `draft`, or it is empty.
     pub draft_writers: Option<DraftWriters>,
@@ -523,6 +524,7 @@ impl SessionView {
             SessionEvent::Commands { commands } => self.commands.clone_from(commands),
             SessionEvent::Title { title } => self.title = Some(title.clone()),
             SessionEvent::Cwd { cwd } => self.cwd = Some(cwd.clone()),
+            SessionEvent::Location(location) => self.location = Some(location.clone()),
             SessionEvent::Draft { text, writers } => {
                 self.draft.clone_from(text);
                 self.draft_writers = writers.clone().filter(|_| !text.is_empty());

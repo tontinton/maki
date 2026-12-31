@@ -243,7 +243,6 @@ impl App {
                     ));
                     self.set_cwd(canonical);
                 }
-                self.status_bar.refresh_cwd();
                 self.flash(format!("cd {}", path.display()))
             }
             Err(e) => self.flash(format!("cd: {e}")),

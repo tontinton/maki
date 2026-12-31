@@ -56,7 +56,8 @@ pub(super) struct EventLog {
     feed_capacity: usize,
     rebind_grace: Duration,
     gone: UnboundedSender<Gone>,
-    /// Epoch milliseconds of the last event that is no plugin UI, by the host's clock.
+    /// Epoch milliseconds of the last event that is of the session's own doing, by the
+    /// host's clock.
     updated_at: u64,
 }
 
@@ -165,7 +166,7 @@ impl EventLog {
         reserve: usize,
     ) {
         self.head = Seq(self.head.0 + 1);
-        if !matches!(event, SessionEvent::Ui(_)) {
+        if !matches!(event, SessionEvent::Ui(_) | SessionEvent::Location(_)) {
             self.updated_at = now_ms();
         }
         let sequenced = Arc::new(Sequenced {
@@ -506,6 +507,9 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
     if let Some(cwd) = &view.cwd {
         prefix.push(None, SessionEvent::Cwd { cwd: cwd.clone() });
     }
+    if let Some(location) = &view.location {
+        prefix.push(None, SessionEvent::Location(location.clone()));
+    }
     if let Some(PlanFile { path, shown }) = &view.plan_file {
         prefix.push(
             None,
@@ -831,10 +835,10 @@ mod tests {
     use maki_agent::{SnapshotLine, ToolOutput};
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
-        AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer, McpStatus,
-        MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause, RunId,
-        SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus, UiAsk,
-        UiCallId, WinId,
+        AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, Location, McpServer,
+        McpStatus, MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause,
+        RunId, SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus,
+        UiAsk, UiCallId, WinId,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1224,6 +1228,7 @@ mod tests {
 
     /// No recorded trajectory has any of these.
     #[test_case(SessionEvent::Cwd { cwd: TITLE.into() } ; "folder")]
+    #[test_case(checked_out() ; "location")]
     #[test_case(SessionEvent::Draft { text: TITLE.into(), writers: Some(DraftWriters::Agent) } ; "draft")]
     #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true } ; "plan_file")]
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
@@ -1236,6 +1241,13 @@ mod tests {
         let view = fold([at_root(set)]);
         assert_ne!(view, SessionView::default());
         assert_eq!(fold(prefix(&view, Seq(0))), view);
+    }
+
+    fn checked_out() -> SessionEvent {
+        SessionEvent::Location(Location {
+            folder: TITLE.into(),
+            branch: Some(PART.into()),
+        })
     }
 
     fn mcp_server() -> McpServer {
@@ -1444,12 +1456,14 @@ mod tests {
         assert!(fold(told).ui.is_empty());
     }
 
-    /// The list of sessions sorts by it, and a clock in a window ticks each second.
-    #[test]
-    fn a_window_makes_no_session_younger() {
+    /// The list of sessions sorts by it. A clock in a window ticks each second, and a
+    /// checkout is news to every session of the folder at once.
+    #[test_case(window_opened(PART) ; "a_window")]
+    #[test_case(checked_out() ; "a_checkout")]
+    fn what_is_no_work_makes_no_session_younger(event: SessionEvent) {
         let mut log = log();
         log.updated_at = 0;
-        log.publish(None, None, window_opened(PART));
+        log.publish(None, None, event);
         assert_eq!(log.updated_at(), 0);
         titled(&mut log, 1);
         assert_ne!(log.updated_at(), 0);

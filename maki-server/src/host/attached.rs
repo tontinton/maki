@@ -42,6 +42,7 @@ use super::driver::{Driver, Opening};
 use super::earlier;
 use super::lists::Lists;
 use super::paths::{Plans, named_plan};
+use super::place::Place;
 use super::rows::Rows;
 use super::shell::Shells;
 use super::{
@@ -302,6 +303,7 @@ impl AttachingHost {
         let opening = Opening {
             session: session.clone(),
             cwd: cwd.clone(),
+            place: Place::at(&cwd),
             model: config.model,
             mode,
             defaults,
@@ -556,6 +558,7 @@ mod tests {
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ContentBlock, Message, Role};
+    use maki_storage::paths::tilde;
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
     use maki_storage::usage::{flush, usage_scan};
     use serde_json::json;
@@ -1036,6 +1039,8 @@ maki.api.register_tool({
             view.apply(&told);
         }
         assert_eq!(view.cwd.as_deref(), Some(&*elsewhere));
+        let shown = view.location.map(|location| location.folder);
+        assert_eq!(shown, Some(tilde(&elsewhere)));
         assert_eq!(Some(view.root.totals.usage), spent, "{UNBILLED}");
         flush().await;
         let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();

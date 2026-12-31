@@ -131,7 +131,7 @@ When the host was stopped or crashed, the TUI starts it again and opens the sess
 
 ### When the link drops
 
-The run goes on in the host. The status bar, which names the host before the folder, shows how long the host has been away and the last error from ssh. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new`, `/fork` and `!` commands are refused until then, since the session may have moved on. A `!` command that was on its way as the link dropped is not sent again, because a late `git push` is worse than a missing one. If the host does not show it, the chat says that it may have run.
+The run goes on in the host. The status bar, which names the host before the folder and its git branch, shows how long the host has been away and the last error from ssh. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new`, `/fork` and `!` commands are refused until then, since the session may have moved on. A `!` command that was on its way as the link dropped is not sent again, because a late `git push` is worse than a missing one. If the host does not show it, the chat says that it may have run.
 
 A link can also go silent while it stays open, like when ssh stalls. So Maki asks the host for a sign of life every 10 seconds. If no answer comes and nothing arrives from the host for 10 seconds, Maki treats the link as dropped. While a large prompt uploads, for example one with images, Maki waits longer: 1 second more for each 10 kB. An upload needs a link of at least 10 kB per second.
 
