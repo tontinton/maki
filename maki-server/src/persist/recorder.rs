@@ -128,8 +128,6 @@ pub struct Leaving {
     pub plan: Option<Option<PlanFile>>,
     /// The settings the frontend changed that its host has yet to answer.
     pub changes: Vec<ConfigChange>,
-    /// What the user wants of his model. The host may be at an older wish.
-    pub asked: Option<Asked>,
     /// Prompts the user took back, which a run may have been handed just then.
     pub taken_back: HashSet<QueueItemId>,
     /// The calls of the tasks the user deleted. The host may not have got to some.
@@ -152,11 +150,6 @@ impl Leaving {
         prompts
     }
 
-    /// See [`Record::outdated_wish`].
-    fn drop_outdated(&mut self, wish: Option<Asked>) {
-        self.asked.take_if(|asked| Some(*asked) == wish);
-    }
-
     fn model(&self) -> Option<&String> {
         self.changes.iter().find_map(|change| match change {
             ConfigChange::Model { model } => Some(model),
@@ -171,20 +164,18 @@ impl Leaving {
         if let Some(plan) = &self.plan {
             store_plan(meta, plan.as_ref());
         }
-        if let Some(asked) = self.asked {
-            asked.store(meta);
-        }
         for change in &self.changes {
             match change {
                 ConfigChange::Mode { mode } => meta.mode = Some(stored_mode(mode)),
                 ConfigChange::Workflow { on } => meta.workflow = *on,
                 ConfigChange::ContextWindow { tokens } => meta.context_window = *tokens,
-                // The model is no meta. `asked` has the level and fast mode, and the
-                // permissions have yolo.
-                ConfigChange::Model { .. }
-                | ConfigChange::Thinking { .. }
-                | ConfigChange::Fast { .. }
-                | ConfigChange::Yolo { .. } => {}
+                ConfigChange::Thinking { thinking } => {
+                    meta.thinking = Some(stored_level(thinking.as_deref()));
+                    meta.thinking_explicit = thinking.is_some();
+                }
+                ConfigChange::Fast { on } => meta.fast = *on,
+                // The model is no meta, and the permissions have yolo.
+                ConfigChange::Model { .. } | ConfigChange::Yolo { .. } => {}
             }
         }
     }
@@ -230,24 +221,6 @@ impl Draft {
     pub fn store(&self, meta: &mut SessionMeta) {
         meta.input_draft = Some(&self.text).filter(|text| !text.is_empty()).cloned();
         meta.input_draft_writers = self.writers;
-    }
-}
-
-/// What the user of a tab asked its model for. The model may not do it yet, so
-/// the config of a run can say another level.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Asked {
-    pub thinking: StoredThinking,
-    /// Somebody picked `thinking`, so no config moves it any more.
-    pub thinking_explicit: bool,
-    pub fast: bool,
-}
-
-impl Asked {
-    fn store(self, meta: &mut SessionMeta) {
-        meta.thinking = Some(self.thinking);
-        meta.thinking_explicit = self.thinking_explicit;
-        meta.fast = self.fast;
     }
 }
 
@@ -299,8 +272,6 @@ struct Ended {
     /// The prompts that may not have run. The frontend knows neither all of those a run
     /// took nor those of other clients.
     prompts: Vec<Waiting>,
-    /// See [`Record::outdated_wish`].
-    outdated_wish: Option<Asked>,
     /// The writer got all of it.
     is_sent: bool,
 }
@@ -335,8 +306,7 @@ impl Ended {
     }
 
     /// The agent died a while ago, and the user may have given up on what waited.
-    fn leave(&mut self, mut leaving: Leaving) {
-        leaving.drop_outdated(self.outdated_wish);
+    fn leave(&mut self, leaving: Leaving) {
         self.amend(|session| {
             for call in &leaving.forgotten {
                 session.remove_subagent(call, tool_use_ids);
@@ -362,7 +332,6 @@ impl From<Record> for Ended {
         let prompts = prompts.filter(|(id, _)| !record.dropped.contains(id));
         Self {
             prompts: prompts.cloned().collect(),
-            outdated_wish: record.outdated_wish(),
             is_sent: record.sent.has(&record.session),
             session: record.session,
             claim: record.claim,
@@ -438,10 +407,6 @@ struct Record {
     /// Somebody picked the session's thinking level, so it does not follow the
     /// config any more.
     is_thinking_picked: bool,
-    /// Goes over what the config says, once a frontend told it.
-    asked: Option<Asked>,
-    /// Another client set the level or fast mode since, so the config is newer.
-    is_wish_outdated: bool,
     /// The run that started last, until the transcript hears of it: one that
     /// never got going leaves the session on what the last one ran under.
     starting: Option<Started>,
@@ -614,8 +579,6 @@ impl Recorder {
             writer,
             context_size: session.meta.context_size,
             is_thinking_picked: session.meta.thinking_explicit,
-            asked: None,
-            is_wish_outdated: false,
             starting: None,
             ran: None,
             takes_plan: !is_on_disk,
@@ -825,23 +788,14 @@ impl Recorder {
         self.with(|record| record.is_thinking_picked = is_picked);
     }
 
+    pub fn is_thinking_picked(&self) -> bool {
+        self.with(|record| record.is_thinking_picked)
+            .unwrap_or_default()
+    }
+
     /// A client set the plan file. That is no mode, so it waits for no run.
     pub fn plan_set(&self) {
         self.with(|record| record.takes_plan = true);
-    }
-
-    /// The next checkpoint stores what the user asked for, whatever his model runs.
-    pub fn ask_for(&self, asked: Asked) {
-        self.with(|record| {
-            record.asked = Some(asked);
-            record.is_wish_outdated = false;
-        });
-    }
-
-    /// Another client set the level or fast mode, so what the config runs is what counts
-    /// until the user of the frontend asks for something else.
-    pub fn outdate_wish(&self) {
-        self.with(|record| record.is_wish_outdated = true);
     }
 
     /// The frontend put all of the restored queue in the input box, and `draft` is what that
@@ -913,7 +867,6 @@ impl Recorder {
     pub fn leave(&self, mut leaving: Leaving) {
         match &mut *lock(&self.0) {
             State::Open(record) => {
-                leaving.drop_outdated(record.outdated_wish());
                 let taken_back = mem::take(&mut leaving.taken_back);
                 record.has_queued |= !taken_back.is_empty();
                 record.dropped.extend(taken_back);
@@ -1390,16 +1343,8 @@ impl Record {
         );
     }
 
-    /// What the frontend said last, if that is not what counts any more. It may not know.
-    fn outdated_wish(&self) -> Option<Asked> {
-        self.asked.filter(|_| self.is_wish_outdated)
-    }
-
     /// What the user wants goes over what his host has got to.
     fn settle_wishes(&mut self, meta: &mut SessionMeta) {
-        if let Some(asked) = self.asked.filter(|_| !self.is_wish_outdated) {
-            asked.store(meta);
-        }
         if let Some(draft) = &self.ahead.draft {
             draft.store(meta);
         }
@@ -1679,14 +1624,15 @@ fn plan_of(meta: &SessionMeta) -> Option<SessionEvent> {
 /// What a resume takes from the config a prompt ran under.
 fn settle_config(meta: &mut SessionMeta, config: &SessionConfig) {
     meta.mode = Some(stored_mode(&config.mode));
-    let thinking = config.thinking.as_deref();
-    meta.thinking = Some(
-        thinking
-            .and_then(|setting| StoredThinking::parse_setting(setting).ok())
-            .unwrap_or(StoredThinking::Off),
-    );
+    meta.thinking = Some(stored_level(config.thinking.as_deref()));
     meta.fast = config.fast;
     meta.workflow = config.workflow;
+}
+
+fn stored_level(setting: Option<&str>) -> StoredThinking {
+    setting
+        .and_then(|setting| StoredThinking::parse_setting(setting).ok())
+        .unwrap_or(StoredThinking::Off)
 }
 
 /// How many of `messages` a cut through the one named `through` keeps. All of
@@ -2039,15 +1985,6 @@ mod tests {
 
         fn configure(&mut self, config: SessionConfig) {
             self.publish(SessionEvent::Config { config });
-        }
-
-        fn asked(&mut self, thinking: StoredThinking, thinking_explicit: bool) {
-            self.recorder.ask_for(super::Asked {
-                thinking,
-                thinking_explicit,
-                fast: true,
-            });
-            self.recorder.checkpoint(&self.view, self.cutting);
         }
 
         fn draft(&mut self, text: &str, writers: Option<DraftWriters>) {
@@ -4001,8 +3938,8 @@ mod tests {
         assert!(stored.meta.pending_background.is_empty(), "{CUT_CAME_BACK}");
     }
 
-    /// The config of a run says what the model does, which is not what the user
-    /// asked for if the model cannot do it yet. A mode switch says the config again.
+    /// The config says what the user asked for, whether his model can do it or not, and
+    /// who picked it.
     #[test_case(true ; "a_level_somebody_picked")]
     #[test_case(false ; "a_level_that_follows_the_config")]
     #[tokio::test(start_paused = true)]
@@ -4010,17 +3947,15 @@ mod tests {
         const WISH: StoredThinking = StoredThinking::Effort {
             level: Effort::High,
         };
-        let clamped = |mode| SessionConfig {
-            thinking: Some(StoredThinking::Off.to_string()),
-            fast: false,
-            ..config(MODEL, mode)
-        };
         let mut rig = rig(Keep::Tab);
-        rig.configure(clamped(Mode::Build));
+        rig.configure(config(MODEL, Mode::Build));
         rig.prompt(PROMPT);
-        rig.asked(WISH, explicit);
-        rig.recorder.pick_thinking(!explicit);
-        rig.configure(clamped(plan()));
+        rig.recorder.pick_thinking(explicit);
+        rig.configure(SessionConfig {
+            thinking: Some(WISH.to_string()),
+            fast: true,
+            ..config(MODEL, plan())
+        });
         rig.answered();
         rig.end();
 
@@ -4368,10 +4303,7 @@ mod tests {
             forgotten: vec![TASK_CALL.into()],
             plan: Some(Some(plan_file())),
             changes: changes(),
-            asked: Some(wish()),
         });
-        // The host gets to an older one.
-        rig.asked(StoredThinking::Off, false);
         rig.recorder.checkpoint(&rig.view, false);
         if ended {
             rig.recorder.finish(&rig.view, false);
@@ -4395,15 +4327,9 @@ mod tests {
         }
     }
 
-    fn wish() -> super::Asked {
-        super::Asked {
-            thinking: StoredThinking::Effort {
-                level: Effort::High,
-            },
-            thinking_explicit: true,
-            fast: false,
-        }
-    }
+    const LAST_LEVEL: StoredThinking = StoredThinking::Effort {
+        level: Effort::High,
+    };
 
     fn changes() -> Vec<ConfigChange> {
         vec![
@@ -4419,6 +4345,10 @@ mod tests {
             ConfigChange::ContextWindow {
                 tokens: Some(CONTEXT),
             },
+            ConfigChange::Thinking {
+                thinking: Some(LAST_LEVEL.to_string()),
+            },
+            ConfigChange::Fast { on: false },
         ]
     }
 
@@ -4431,8 +4361,8 @@ mod tests {
         assert_eq!(meta.plan_path.as_deref(), Some(PLAN), "{UNHEARD_CHANGE}");
         assert!(meta.plan_written && meta.workflow, "{UNHEARD_CHANGE}");
         assert_eq!(meta.context_window, Some(CONTEXT), "{UNHEARD_CHANGE}");
-        assert_eq!(meta.thinking, Some(wish().thinking), "{UNHEARD_CHANGE}");
-        assert!(meta.thinking_explicit, "{UNHEARD_CHANGE}");
+        assert_eq!(meta.thinking, Some(LAST_LEVEL), "{UNHEARD_CHANGE}");
+        assert!(meta.thinking_explicit && !meta.fast, "{UNHEARD_CHANGE}");
     }
 
     /// Its user still reads it, and names it, and types. He changes its settings, takes a
@@ -4465,7 +4395,6 @@ mod tests {
             }),
             plan: Some(Some(plan_file())),
             changes: changes(),
-            asked: Some(wish()),
             forgotten: vec![TASK_CALL.into()],
             ..Leaving::default()
         });

@@ -370,8 +370,6 @@ pub enum Action {
         reply: Reply<FoundFiles>,
     },
     ChangeModel(String),
-    /// The session's context window cap moved; re-derive its model slot.
-    ReapplyModel,
     /// A providers.toml model row changed, so every session resolves again.
     RebuildModel,
     RefreshProvider {
@@ -427,7 +425,6 @@ impl Action {
             | Self::NewSession(_)
             | Self::OpenFork(_)
             | Self::ChangeModel(_)
-            | Self::ReapplyModel
             | Self::RebuildModel
             | Self::RefreshProvider { .. }
             | Self::AssignTier(..)

@@ -408,6 +408,7 @@ fn a_provider_goes_by_the_name_its_host_has() {
         vec![ModelInfo {
             spec: KNOWN_MODEL.into(),
             provider_name: name.map(str::to_owned),
+            ..ModelInfo::default()
         }]
     };
     let mut there = There::open(SessionView {

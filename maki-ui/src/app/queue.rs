@@ -10,9 +10,9 @@ use std::time::Duration;
 use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    ConfigChange, Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem,
-    QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView,
-    ShellId, ToolCallId,
+    Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem, QueueItemId,
+    QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView, ShellId,
+    ToolCallId,
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
@@ -713,12 +713,9 @@ impl App {
         self.send_prompt(queued)
     }
 
-    /// The settings go ahead of the prompt that runs under them, and the box it was
-    /// typed in right behind. The other way around, a crash in between would lose it.
+    /// The box it was typed in goes right behind. The other way around, a crash in between
+    /// would lose the prompt.
     pub(crate) fn send_prompt(&mut self, prompt: QueuedInput) -> bool {
-        if let Some(shared) = self.attached_queue() {
-            shared.sync_config(self.session_config());
-        }
         let is_sent = self.queue.send(prompt);
         self.sync_host_now();
         is_sent
@@ -733,7 +730,8 @@ impl App {
         }
     }
 
-    /// Tells the host what of the session it does not know yet, the settings first.
+    /// Tells the host what of the session it does not know yet, but for the settings, see
+    /// [`Self::change`].
     /// The event loop calls this on every pass and before anything goes out, so code
     /// that changes any of it never has to remember to, and an idle tab says
     /// nothing.
@@ -752,23 +750,13 @@ impl App {
 
     fn sync_host_within(&self, draft_gap: Duration) {
         if let Some(shared) = self.attached_queue() {
-            shared.sync_config(self.session_config());
             shared.sync_kept(self.kept(), draft_gap);
-        }
-    }
-
-    /// For a setting the user names. The host hears of it also if the tab shows it already,
-    /// or a change of another client that is on its way here would undo it. A toggle needs
-    /// none of this, as it always changes what the tab shows.
-    pub(crate) fn tell_pick(&self, change: ConfigChange) {
-        if let Some(shared) = self.attached_queue() {
-            shared.pick(change);
         }
     }
 
     /// Between a swap and its attach the queue still leads to the session before,
     /// which must hear nothing of this one.
-    fn attached_queue(&self) -> Option<&TabQueue> {
+    pub(super) fn attached_queue(&self) -> Option<&TabQueue> {
         // A tab on another host never swaps its session, and has no mailbox.
         let is_attached = self.elsewhere.is_some() || self.live_mailbox().is_some();
         self.queue.shared.as_ref().filter(|_| is_attached)

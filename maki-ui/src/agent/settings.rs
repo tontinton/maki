@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use maki_protocol::{Command, CommandKey, ConfigChange, DraftWriters, PlanFile, SessionConfig};
-use maki_server::persist::{Asked, Draft};
+use maki_server::persist::Draft;
 use maki_storage::sessions::{SessionMeta, StoredWriters};
 use tokio::time::Instant;
 
@@ -29,14 +29,12 @@ const MAX_DRAFT_GAP: Duration = Duration::from_secs(3);
 pub(crate) struct Kept {
     pub(crate) draft: Draft,
     pub(crate) plan: Option<PlanFile>,
-    pub(crate) asked: Asked,
 }
 
 /// What of [`Kept`] the tab said last.
 pub(crate) struct Said {
     draft: Draft,
     plan: Option<PlanFile>,
-    asked: Asked,
     drafted_at: Option<Instant>,
     /// The host has yet to say that it knows `plan`.
     is_plan_unheard: bool,
@@ -44,8 +42,8 @@ pub(crate) struct Said {
 }
 
 impl Said {
-    /// The host goes on from what the session has, and was told `asked` as it took it.
-    pub(super) fn starting(meta: &SessionMeta, asked: Asked) -> Self {
+    /// The host goes on from what the session has.
+    pub(super) fn starting(meta: &SessionMeta) -> Self {
         Self {
             draft: Draft {
                 text: meta.input_draft.clone().unwrap_or_default(),
@@ -55,7 +53,6 @@ impl Said {
                 path: path.into(),
                 shown: meta.plan_written,
             }),
-            asked,
             drafted_at: None,
             is_plan_unheard: false,
             holds_wakes: false,
@@ -74,12 +71,8 @@ impl Said {
     /// What changed in the tab since it last said it. A draft waits until the last
     /// one is `draft_gap` old, or longer after a large one. Without a gap it goes at
     /// once.
-    pub(super) fn news(
-        &mut self,
-        kept: Kept,
-        draft_gap: Duration,
-    ) -> (Option<Asked>, Vec<Command>) {
-        let Kept { draft, plan, asked } = kept;
+    pub(super) fn news(&mut self, kept: Kept, draft_gap: Duration) -> Vec<Command> {
+        let Kept { draft, plan } = kept;
         let mut commands = Vec::new();
         if self.plan != plan {
             commands.push(Command::SetPlanFile {
@@ -104,9 +97,7 @@ impl Said {
             self.draft = draft;
             self.drafted_at = Some(Instant::now());
         }
-        let is_news = self.asked != asked;
-        self.asked = asked;
-        (is_news.then_some(asked), commands)
+        commands
     }
 
     /// Whether that is news to the host.
@@ -151,9 +142,6 @@ struct Pending {
 pub(super) struct Settings {
     /// What the host announced last.
     host: SessionConfig,
-    /// What the tab showed when it last sent or adopted, so only its own
-    /// edits go out.
-    told: SessionConfig,
     /// The latest change of each setting.
     pending: Vec<Pending>,
 }
@@ -161,43 +149,13 @@ pub(super) struct Settings {
 impl Settings {
     pub(super) fn new(config: SessionConfig) -> Self {
         Self {
-            host: config.clone(),
-            told: config,
+            host: config,
             pending: Vec::new(),
         }
     }
 
-    /// The changes from what the tab was told to `wanted`, each under the
-    /// key `mint` gives its command, model first.
-    pub(super) fn edits(
-        &mut self,
-        wanted: SessionConfig,
-        mut mint: impl FnMut() -> CommandKey,
-    ) -> Vec<(CommandKey, ConfigChange)> {
-        let changes = config_changes(&self.told, &wanted);
-        self.told = wanted;
-        changes
-            .into_iter()
-            .map(|change| {
-                let key = mint();
-                self.sent(&change, &key);
-                (key, change)
-            })
-            .collect()
-    }
-
-    /// Whether the user set again what the tab said last, which [`Self::edits`] does not
-    /// find. It goes out under `key` all the same: another client can have changed it
-    /// since, and the tab has yet to hear of that.
-    pub(super) fn repeats(&mut self, change: &ConfigChange, key: &CommandKey) -> bool {
-        let is_told = shows(&self.told, change);
-        if is_told {
-            self.sent(change, key);
-        }
-        is_told
-    }
-
-    fn sent(&mut self, change: &ConfigChange, key: &CommandKey) {
+    /// The tab sends `change` as the command `key`.
+    pub(super) fn sent(&mut self, change: &ConfigChange, key: &CommandKey) {
         self.pending
             .retain(|pending| !same_setting(&pending.change, change));
         self.pending.push(Pending {
@@ -230,55 +188,20 @@ impl Settings {
         pending.map(|pending| pending.change.clone()).collect()
     }
 
+    /// The host has yet to say what goes with the model the user picked.
+    pub(super) fn is_switching(&self) -> bool {
+        let mut unshown = self.pending.iter().filter(|pending| !pending.is_shown);
+        unshown.any(|pending| matches!(pending.change, ConfigChange::Model { .. }))
+    }
+
     /// What the tab shows: the host's settings under its pending changes.
     pub(super) fn shown(&self) -> SessionConfig {
         let mut shown = self.host.clone();
         for pending in self.pending.iter().filter(|pending| !pending.is_shown) {
-            apply(&mut shown, &pending.change);
+            apply_change(&mut shown, &pending.change);
         }
         shown
     }
-
-    /// The tab adopted `config`, which then need not go back.
-    pub(super) fn adopted(&mut self, config: SessionConfig) {
-        self.told = config;
-    }
-}
-
-/// What it takes to move the host from `old` to `new`. The model goes
-/// first, since thinking and fast are read against it.
-fn config_changes(old: &SessionConfig, new: &SessionConfig) -> Vec<ConfigChange> {
-    let mut changes = Vec::new();
-    if old.model != new.model {
-        changes.push(ConfigChange::Model {
-            model: new.model.clone(),
-        });
-    }
-    if old.mode != new.mode {
-        changes.push(ConfigChange::Mode {
-            mode: new.mode.clone(),
-        });
-    }
-    if old.thinking != new.thinking {
-        changes.push(ConfigChange::Thinking {
-            thinking: new.thinking.clone(),
-        });
-    }
-    if old.fast != new.fast {
-        changes.push(ConfigChange::Fast { on: new.fast });
-    }
-    if old.yolo != new.yolo {
-        changes.push(ConfigChange::Yolo { on: new.yolo });
-    }
-    if old.workflow != new.workflow {
-        changes.push(ConfigChange::Workflow { on: new.workflow });
-    }
-    if old.context_window != new.context_window {
-        changes.push(ConfigChange::ContextWindow {
-            tokens: new.context_window,
-        });
-    }
-    changes
 }
 
 fn same_setting(one: &ConfigChange, other: &ConfigChange) -> bool {
@@ -297,7 +220,7 @@ fn shows(config: &SessionConfig, change: &ConfigChange) -> bool {
     }
 }
 
-fn apply(config: &mut SessionConfig, change: &ConfigChange) {
+pub(crate) fn apply_change(config: &mut SessionConfig, change: &ConfigChange) {
     match change {
         ConfigChange::Model { model } => config.model.clone_from(model),
         ConfigChange::Mode { mode } => config.mode = mode.clone(),
@@ -312,7 +235,6 @@ fn apply(config: &mut SessionConfig, change: &ConfigChange) {
 #[cfg(test)]
 mod tests {
     use maki_protocol::Mode;
-    use maki_storage::sessions::StoredThinking;
     use test_case::test_case;
     use tokio::time::advance;
 
@@ -328,7 +250,6 @@ mod tests {
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const NOT_A_DRAFT: &str = "nothing but the draft changed";
-    const OUT_OF_KEYS: &str = "a case sends two changes at most";
 
     fn start() -> SessionConfig {
         SessionConfig {
@@ -342,20 +263,17 @@ mod tests {
         }
     }
 
-    fn keys() -> impl FnMut() -> CommandKey {
-        let mut minted = [FIRST, SECOND].into_iter();
-        move || CommandKey(minted.next().expect(OUT_OF_KEYS).into())
-    }
-
     fn key(name: &str) -> CommandKey {
         CommandKey(name.into())
     }
 
-    const ASKED: Asked = Asked {
-        thinking: StoredThinking::Adaptive,
-        thinking_explicit: true,
-        fast: false,
-    };
+    fn fast(on: bool) -> ConfigChange {
+        ConfigChange::Fast { on }
+    }
+
+    fn model(spec: &str) -> ConfigChange {
+        ConfigChange::Model { model: spec.into() }
+    }
 
     fn kept(draft: &str) -> Kept {
         Kept {
@@ -364,17 +282,16 @@ mod tests {
                 writers: (!draft.is_empty()).then_some(StoredWriters::Unknown),
             },
             plan: None,
-            asked: ASKED,
         }
     }
 
     fn started() -> Said {
-        Said::starting(&SessionMeta::default(), ASKED)
+        Said::starting(&SessionMeta::default())
     }
 
     fn drafts(said: &mut Said, draft: &str, gap: Duration) -> Vec<String> {
-        let (_, commands) = said.news(kept(draft), gap);
-        let drafts = commands.into_iter().map(|command| match command {
+        let commands = said.news(kept(draft), gap).into_iter();
+        let drafts = commands.map(|command| match command {
             Command::SetDraft { text, .. } => text,
             other => panic!("{NOT_A_DRAFT}: {other:?}"),
         });
@@ -427,23 +344,13 @@ mod tests {
             ..kept("")
         };
         said.adopted_plan(plan(false));
-        let asked = Asked {
-            fast: true,
-            ..ASKED
-        };
-        let faster = Kept {
-            asked,
-            ..planned(false)
-        };
-        assert_eq!(said.news(planned(false), DRAFT_GAP), (None, Vec::new()));
-        assert_eq!(said.news(faster, DRAFT_GAP), (Some(asked), Vec::new()));
-        said.asked = ASKED;
+        assert_eq!(said.news(planned(false), DRAFT_GAP), []);
         let shown = Command::SetPlanFile {
             path: Some(PLAN.into()),
             shown: true,
         };
-        assert_eq!(said.news(planned(true), DRAFT_GAP), (None, vec![shown]));
-        assert_eq!(said.news(planned(true), DRAFT_GAP), (None, Vec::new()));
+        assert_eq!(said.news(planned(true), DRAFT_GAP), [shown]);
+        assert_eq!(said.news(planned(true), DRAFT_GAP), []);
     }
 
     /// The host has what the file has, and not what became of it since: a plan file can
@@ -457,12 +364,12 @@ mod tests {
             plan_written: true,
             ..SessionMeta::default()
         };
-        let mut said = Said::starting(&meta, ASKED);
+        let mut said = Said::starting(&meta);
         let gone = Command::SetPlanFile {
             path: None,
             shown: false,
         };
-        assert_eq!(said.news(kept(DRAFT), DRAFT_GAP), (None, vec![gone]));
+        assert_eq!(said.news(kept(DRAFT), DRAFT_GAP), [gone]);
     }
 
     /// A tab that leaves says what its host may not have got to, and nothing it heard of,
@@ -487,43 +394,12 @@ mod tests {
         assert_eq!(said.unheard_plan(), None);
     }
 
-    /// Only what changed goes to the host, the model ahead of the rest.
-    #[test]
-    fn a_pass_sends_only_what_changed() {
-        let mut settings = Settings::new(start());
-        assert!(settings.edits(start(), keys()).is_empty());
-        let wanted = SessionConfig {
-            fast: true,
-            model: MODEL_B.into(),
-            ..start()
-        };
-        assert_eq!(
-            settings.edits(wanted, keys()),
-            [
-                (
-                    key(FIRST),
-                    ConfigChange::Model {
-                        model: MODEL_B.into()
-                    }
-                ),
-                (key(SECOND), ConfigChange::Fast { on: true }),
-            ]
-        );
-    }
-
     /// Another client's change lands while the tab's own is on its way, and
     /// the tab keeps showing both.
     #[test]
     fn a_change_elsewhere_keeps_the_tabs_pending_one() {
         let mut settings = Settings::new(start());
-        let edits = settings.edits(
-            SessionConfig {
-                fast: true,
-                ..start()
-            },
-            keys(),
-        );
-        assert_eq!(edits.len(), 1);
+        settings.sent(&fast(true), &key(FIRST));
 
         settings.announced(SessionConfig {
             model: MODEL_C.into(),
@@ -545,23 +421,28 @@ mod tests {
     #[test]
     fn a_setting_picked_again_is_the_last_word() {
         let mut settings = Settings::new(start());
-        let slow = ConfigChange::Fast { on: false };
-        assert!(settings.repeats(&slow, &key(FIRST)));
+        settings.sent(&fast(false), &key(FIRST));
         settings.announced(SessionConfig {
             fast: true,
             ..start()
         });
         assert_eq!(settings.shown(), start());
-        assert_eq!(settings.unheard(), [slow]);
-        assert!(settings.edits(start(), keys()).is_empty());
+        assert_eq!(settings.unheard(), [fast(false)]);
     }
 
-    /// Or it would go out twice.
+    /// The level that goes with the model comes with the word of the host.
     #[test]
-    fn a_new_pick_is_left_to_the_edits() {
+    fn a_switch_lasts_until_the_host_shows_the_model() {
         let mut settings = Settings::new(start());
-        assert!(!settings.repeats(&ConfigChange::Fast { on: true }, &key(FIRST)));
-        assert_eq!(settings.unheard(), []);
+        settings.sent(&fast(true), &key(FIRST));
+        assert!(!settings.is_switching());
+        settings.sent(&model(MODEL_B), &key(SECOND));
+        assert!(settings.is_switching());
+        settings.announced(SessionConfig {
+            model: MODEL_B.into(),
+            ..start()
+        });
+        assert!(!settings.is_switching());
     }
 
     /// A refusal takes back only what it refused, to what the host has now,
@@ -569,14 +450,9 @@ mod tests {
     #[test]
     fn a_refusal_reverts_only_its_own_setting() {
         let mut settings = Settings::new(start());
-        settings.edits(
-            SessionConfig {
-                model: MODEL_B.into(),
-                context_window: Some(CAP),
-                ..start()
-            },
-            keys(),
-        );
+        let cap = ConfigChange::ContextWindow { tokens: Some(CAP) };
+        settings.sent(&model(MODEL_B), &key(FIRST));
+        settings.sent(&cap, &key(SECOND));
         settings.announced(SessionConfig {
             workflow: true,
             ..start()
@@ -599,15 +475,11 @@ mod tests {
     #[test]
     fn an_older_announcement_answers_no_change() {
         let mut settings = Settings::new(start());
-        let fast = SessionConfig {
-            fast: true,
-            ..start()
-        };
-        settings.edits(fast, || key(FIRST));
-        settings.edits(start(), || key(SECOND));
+        settings.sent(&fast(true), &key(FIRST));
+        settings.sent(&fast(false), &key(SECOND));
         settings.announced(start());
         settings.settled(&key(FIRST));
-        assert_eq!(settings.unheard(), [ConfigChange::Fast { on: false }]);
+        assert_eq!(settings.unheard(), [fast(false)]);
         settings.settled(&key(SECOND));
         assert_eq!(settings.unheard(), []);
     }
@@ -617,13 +489,7 @@ mod tests {
     #[test]
     fn a_shown_change_gives_way_to_a_later_one() {
         let mut settings = Settings::new(start());
-        settings.edits(
-            SessionConfig {
-                fast: true,
-                ..start()
-            },
-            keys(),
-        );
+        settings.sent(&fast(true), &key(FIRST));
         settings.announced(SessionConfig {
             fast: true,
             ..start()
@@ -639,15 +505,8 @@ mod tests {
     #[test]
     fn an_older_answer_leaves_a_newer_edit() {
         let mut settings = Settings::new(start());
-        let mut minted = keys();
-        settings.edits(
-            SessionConfig {
-                fast: true,
-                ..start()
-            },
-            &mut minted,
-        );
-        settings.edits(start(), &mut minted);
+        settings.sent(&fast(true), &key(FIRST));
+        settings.sent(&fast(false), &key(SECOND));
 
         assert!(!settings.settled(&key(FIRST)));
         settings.announced(SessionConfig {

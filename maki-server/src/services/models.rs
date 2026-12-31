@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use maki_config::ModelPolicy;
 use maki_protocol::ModelInfo;
+use maki_providers::Model;
 use maki_providers::provider::{available_model_specs, fetch_all_models};
 use maki_providers::spec::ProviderRegistry;
 use tokio::sync::watch;
@@ -12,12 +13,24 @@ pub(crate) fn provider_name(slug: &str) -> Option<String> {
     Some(ProviderRegistry::display_name_or_slug(slug)).filter(|name| name != slug)
 }
 
-fn named(spec: String) -> ModelInfo {
-    ModelInfo {
+fn told(spec: String) -> ModelInfo {
+    let info = ModelInfo {
         provider_name: spec
             .split_once('/')
             .and_then(|(slug, _)| provider_name(slug)),
         spec,
+        ..ModelInfo::default()
+    };
+    let Ok(model) = Model::from_spec(&info.spec) else {
+        return info;
+    };
+    let levels = model.thinking_options().into_iter();
+    ModelInfo {
+        context_window: Some(model.context_window),
+        levels: Some(levels.map(|level| level.name.to_owned()).collect()),
+        fast: (!model.fast_pending()).then(|| model.supports_fast()),
+        images: Some(model.supports_vision()),
+        ..info
     }
 }
 
@@ -30,7 +43,7 @@ pub struct ModelCatalog {
 impl ModelCatalog {
     pub fn new(specs: Vec<String>) -> Self {
         Self {
-            models: specs.into_iter().map(named).collect(),
+            models: specs.into_iter().map(told).collect(),
         }
     }
 
@@ -40,15 +53,19 @@ impl ModelCatalog {
 
     /// Discovery lands in batches after a frontend built its selector from
     /// the offline list, so a batch adds to the list rather than replacing
-    /// it. `true` when it added something worth announcing.
+    /// it. By then more is known of a model that was in there. `true` when it
+    /// changed something worth announcing.
     pub fn merge(&mut self, batch: Vec<String>) -> bool {
-        let known = self.models.len();
-        for spec in batch {
-            if self.models.iter().all(|model| model.spec != spec) {
-                self.models.push(named(spec));
+        let mut is_news = false;
+        for info in batch.into_iter().map(told) {
+            match self.models.iter_mut().find(|model| model.spec == info.spec) {
+                Some(known) if *known == info => continue,
+                Some(known) => *known = info,
+                None => self.models.push(info),
             }
+            is_news = true;
         }
-        self.models.len() != known
+        is_news
     }
 }
 
@@ -75,12 +92,16 @@ mod tests {
 
     use maki_config::providers::{ProviderDef, ProvidersConfig};
     use maki_providers::test_support::isolated_home;
+    use test_case::test_case;
 
     use super::*;
 
     const NAMED: &str = "work-gateway";
     const NAME: &str = "Work Gateway";
     const UNNAMED: &str = "spare-gateway";
+    const THINKS: &str = "anthropic/claude-sonnet-4-6";
+    const PLAIN: &str = "ollama/qwen3";
+    const ONE_MODEL: &str = "one model is told once";
 
     /// Whether it is in the first list or comes with a later batch.
     #[test]
@@ -101,15 +122,28 @@ mod tests {
         let mut catalog = ModelCatalog::new(vec![first.clone()]);
         assert!(catalog.merge(vec![first.clone(), later.clone(), unnamed.clone()]));
 
-        let info = |spec, name: Option<&str>| ModelInfo {
-            spec,
-            provider_name: name.map(str::to_owned),
+        let names = catalog.models().iter();
+        let names: Vec<_> = names
+            .map(|model| (&model.spec, model.provider_name.as_deref()))
+            .collect();
+        let expected = [(&first, Some(NAME)), (&later, Some(NAME)), (&unnamed, None)];
+        assert_eq!(names, expected);
+    }
+
+    /// A client elsewhere offers the settings of a model by this alone.
+    #[test_case(THINKS, true ; "a_model_that_thinks")]
+    #[test_case(PLAIN, false ; "a_model_that_does_not")]
+    fn a_model_brings_what_a_client_offers(spec: &str, thinks: bool) {
+        let _home = isolated_home();
+        let mut catalog = ModelCatalog::new(vec![spec.to_owned()]);
+        let model = Model::from_spec(spec).unwrap();
+        let [told] = catalog.models() else {
+            panic!("{ONE_MODEL}");
         };
-        let expected = [
-            info(first, Some(NAME)),
-            info(later, Some(NAME)),
-            info(unnamed, None),
-        ];
-        assert_eq!(catalog.models(), expected);
+        assert_eq!(told.context_window, Some(model.context_window));
+        assert_eq!(told.images, Some(model.supports_vision()));
+        assert_eq!(told.fast, Some(model.supports_fast()));
+        assert_eq!(told.levels.as_ref().map(Vec::is_empty), Some(!thinks));
+        assert!(!catalog.merge(vec![spec.to_owned()]), "{ONE_MODEL}");
     }
 }

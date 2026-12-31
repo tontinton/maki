@@ -6,7 +6,6 @@ use std::sync::Arc;
 use maki_agent::{InputId, SessionControl};
 use maki_protocol::{ApiError, Command, CommandAck, CommandKey, ResumePoint, Subscription};
 use maki_providers::provider::BoxFuture;
-use maki_server::persist::Asked;
 use maki_server::{LocalPost, LocalSession, LocalWork};
 
 pub(crate) type Acked = Result<CommandAck, ApiError>;
@@ -36,9 +35,6 @@ pub(crate) trait SessionPort: Send + Sync {
             .map(|post| self.post(post.key, post.command, post.local))
             .collect()
     }
-
-    /// See [`LocalSession::ask_for`].
-    fn ask_for(&self, _asked: Asked) {}
 
     /// See [`LocalSession::inbox`].
     fn inbox(&self, _call: &str) -> Option<Arc<SessionControl>> {
@@ -86,10 +82,6 @@ impl SessionPort for LocalSession {
     fn post_all(&self, posts: Vec<LocalPost>) -> Vec<BoxFuture<'static, Acked>> {
         let acks = self.post_all(posts).into_iter();
         acks.map(|ack| Box::pin(ack) as _).collect()
-    }
-
-    fn ask_for(&self, asked: Asked) {
-        self.ask_for(asked);
     }
 
     fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {

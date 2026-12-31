@@ -1429,7 +1429,8 @@ async fn session(
     let opts = session_opts(
         requested_thinking,
         fast,
-        agent_ctx.opts,
+        // As the user asked for them, which his own model may not do.
+        agent_ctx.opts.clamped(&agent_ctx.model),
         &agent_ctx.model.spec(),
         &model,
     );

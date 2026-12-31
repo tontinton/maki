@@ -370,6 +370,10 @@ mod tests {
         ModelInfo {
             spec: MODEL.into(),
             provider_name: Some(TEXT.into()),
+            context_window: Some(200_000),
+            levels: Some(vec![TEXT.into()]),
+            fast: Some(true),
+            images: Some(false),
         }
     }
 
@@ -1262,7 +1266,10 @@ mod tests {
                 SessionConfig { thinking: None, context_window: None, ..session_config() },
             ],
             AttachedClient => [attached_client()],
-            ModelInfo => [model_info(), ModelInfo { provider_name: None, ..model_info() }],
+            ModelInfo => [
+                model_info(),
+                ModelInfo { spec: MODEL.into(), ..ModelInfo::default() },
+            ],
             ToolInfo => [ToolInfo { name: TOOL.into() }],
             CommandInfo => [
                 command_info(),

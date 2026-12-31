@@ -195,6 +195,7 @@ async fn run_ui(
                 mcp,
                 timeouts: stack.timeouts(),
                 model_policy: Arc::new(stack.config.provider.model_policy.clone()),
+                defaults: stack.config.session_defaults,
                 host_prompt: launch.cli.host_prompt(),
             },
         ));
@@ -224,7 +225,6 @@ async fn run_ui(
                 storage: launch.storage.clone(),
                 pen: Pen::clone(&pen),
                 ui_config: stack.config.ui.clone(),
-                session_defaults: stack.config.session_defaults,
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
                 host: Arc::clone(&host),

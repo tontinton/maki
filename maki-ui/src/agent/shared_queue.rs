@@ -864,44 +864,25 @@ impl TabQueue {
         self.ask(key.clone(), Command::Config { change }, Asked::Change(key));
     }
 
-    /// Sends the host every setting the tab changed since it last sent or
-    /// adopted. Called before anything goes out under them, so a pick
-    /// reaches the host ahead of the prompt sent with it.
-    pub(crate) fn sync_config(&self, wanted: SessionConfig) {
-        let Some(edits) = self
-            .shared
-            .settings()
-            .map(|mut settings| settings.edits(wanted, mint_key))
-        else {
-            return;
-        };
-        for (key, change) in edits {
-            self.ask_change(key, change);
-        }
-    }
-
-    /// The user set what `change` says. If that is what the tab said last it goes out now,
-    /// and else with the next [`Self::sync_config`].
-    pub(crate) fn pick(&self, change: ConfigChange) {
+    /// The user set what `change` says. It goes out also if the tab shows it already: another
+    /// client can have changed it since, and the tab has yet to hear of that.
+    pub(crate) fn change(&self, change: ConfigChange) {
         let key = mint_key();
-        let settings = self.shared.settings();
-        if settings.is_some_and(|mut settings| settings.repeats(&change, &key)) {
-            self.ask_change(key, change);
+        if let Some(mut settings) = self.shared.settings() {
+            settings.sent(&change, &key);
         }
+        self.ask_change(key, change);
     }
 
     /// Tells the host what else the session keeps and it does not know yet, see
-    /// [`Said::news`]. Called after [`Self::sync_config`], since in plan mode the
-    /// host takes no plan file but the one its mode names.
+    /// [`Said::news`]. In plan mode the host takes no plan file but the one its mode names,
+    /// which went out ahead of this by [`Self::change`].
     pub(crate) fn sync_kept(&self, kept: Kept, draft_gap: Duration) {
         let Some(mut said) = self.shared.said() else {
             return;
         };
-        let (asked, commands) = said.news(kept, draft_gap);
+        let commands = said.news(kept, draft_gap);
         drop(said);
-        if let (Some(asked), Some(host)) = (asked, self.shared.host()) {
-            host.ask_for(asked);
-        }
         for command in commands {
             self.post(command);
         }
@@ -941,11 +922,10 @@ impl TabQueue {
         self.shared.settings().map(|settings| settings.shown())
     }
 
-    /// The tab took over `config`, so it need not go back.
-    pub(crate) fn adopted_config(&self, config: SessionConfig) {
-        if let Some(mut settings) = self.shared.settings() {
-            settings.adopted(config);
-        }
+    /// See [`Settings::is_switching`].
+    pub(crate) fn is_switching(&self) -> bool {
+        let settings = self.shared.settings();
+        settings.is_some_and(|settings| settings.is_switching())
     }
 
     /// A side question for the host, whose answer comes as updates under
@@ -1382,8 +1362,7 @@ mod tests {
 
     use maki_agent::{InputId, InputSource};
     use maki_protocol::{CursorSide, MessageId, Mode, ResumePoint, Subscription};
-    use maki_server::persist::Asked as Wished;
-    use maki_storage::sessions::{SessionMeta, StoredThinking};
+    use maki_storage::sessions::SessionMeta;
     use test_case::test_case;
 
     use super::*;
@@ -1874,11 +1853,6 @@ mod tests {
 
     /// A tab whose session `host` runs.
     fn hosted(host: Arc<dyn SessionPort>) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
-        let wished = Wished {
-            thinking: StoredThinking::Off,
-            thinking_explicit: false,
-            fast: false,
-        };
         queue(Some(Start {
             host,
             config: SessionConfig {
@@ -1890,7 +1864,7 @@ mod tests {
                 workflow: false,
                 context_window: None,
             },
-            said: Said::starting(&SessionMeta::default(), wished),
+            said: Said::starting(&SessionMeta::default()),
         }))
     }
 

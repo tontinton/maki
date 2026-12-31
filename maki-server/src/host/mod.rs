@@ -79,7 +79,7 @@ use self::shell::Shells;
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
-    Asked, Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
+    Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
 };
 use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
@@ -335,12 +335,6 @@ impl LocalSession {
         }
     }
 
-    /// What the user wants of his model, for the session file. No client on a wire
-    /// has a say in it, since there the host settles the level (decision 24).
-    pub fn ask_for(&self, asked: Asked) {
-        let _ = self.requests.send(Request::Asked(asked));
-    }
-
     /// The inbox of the running subagent the call `call` opened, for the frontend to
     /// show what waits there. The host has it by the time it tells of the subagent.
     /// What is typed for the subagent goes through [`Command::SubagentSend`].
@@ -576,8 +570,6 @@ enum Request {
     },
     /// Commands the session takes in one step, see [`LocalSession::post_all`].
     Together(Vec<Request>),
-    /// See [`LocalSession::ask_for`].
-    Asked(Asked),
     Detach {
         subscription: SubscriptionId,
         reply: oneshot::Sender<Result<(), ApiError>>,
@@ -1000,7 +992,7 @@ impl LocalHost {
             model: model.spec(),
             mode,
             defaults,
-            configured: Some(configured),
+            configured,
             notices,
             is_thinking_picked: picked.is_some(),
             commands,

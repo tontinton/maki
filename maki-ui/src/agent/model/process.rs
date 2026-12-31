@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use maki_agent::channel::try_recv;
 use maki_agent::{McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox};
-use maki_config::{SessionDefaults, UiConfig};
+use maki_config::UiConfig;
 use maki_lua::test_support::{RequestProbe, probed_event_handle};
 use maki_lua::{HintReader, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::SessionId;
@@ -74,7 +74,6 @@ pub(super) fn open_tab(
         InputRulesReader::empty(),
         Arc::clone(&disk.writer),
         UiConfig::default(),
-        SessionDefaults::default(),
         INPUT_HISTORY_SIZE,
         host.permissions(),
         Arc::from([]),

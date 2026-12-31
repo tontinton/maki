@@ -50,8 +50,7 @@ use maki_agent::{
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
-    Effect, ModelDefaults, PermissionRule, PermissionsConfig, PluginsConfig, SessionDefaults,
-    ThinkingDisplay, ToolKey, UiConfig, install_model_settings,
+    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
 };
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
@@ -69,8 +68,8 @@ use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandKey, CommittedMessage, Cursor,
     CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId, PermissionAsk,
     ProjectAnswers as HostProjectAnswers, Question, QueueItemId, RunCause, RunId, RunOutcome, Seq,
-    Sequenced, SessionConfig, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate,
-    SubagentEnd, SubagentStatus, ToolCallId, ToolStatus as WireToolStatus,
+    Sequenced, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate, SubagentEnd,
+    SubagentStatus, ToolCallId, ToolStatus as WireToolStatus,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -92,7 +91,6 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::iter;
@@ -273,7 +271,6 @@ fn build_app_with_session(
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
-        SessionDefaults::default(),
         100,
         permissions,
         Arc::from([]),
@@ -9042,127 +9039,6 @@ fn a_primary_paste_waits_behind_held_keys(paste_bound: bool) {
     }
 }
 
-/// `provider.models` names a level for two models, for as long as this lives.
-struct LeveledModels;
-
-impl LeveledModels {
-    const HIGH: &str = "anthropic/claude-sonnet-4-6";
-    const LOW: &str = "anthropic/claude-opus-4-6";
-
-    fn install() -> Self {
-        let level = |level| ModelDefaults {
-            thinking: Some(StoredThinking::Effort { level }),
-            context_window: None,
-        };
-        let models = [
-            (Self::HIGH.to_owned(), level(Effort::High)),
-            (Self::LOW.to_owned(), level(Effort::Low)),
-        ];
-        install_model_settings(None, models.into());
-        Self
-    }
-
-    fn switch(app: &mut App, spec: &str) {
-        app.state.update_model(&Model::from_spec(spec).unwrap());
-    }
-}
-
-impl Drop for LeveledModels {
-    fn drop(&mut self) {
-        install_model_settings(None, BTreeMap::new());
-    }
-}
-
-/// The host could not connect the model the tab switched to, or another client
-/// switched. The level is the model's then too, and the host has to hear of it.
-#[test]
-fn a_level_follows_the_model_the_host_names() {
-    let _settings = LeveledModels::install();
-    let mut app = test_app();
-    LeveledModels::switch(&mut app, LeveledModels::LOW);
-    let host = SessionConfig {
-        model: LeveledModels::HIGH.into(),
-        ..app.session_config()
-    };
-
-    let known = app.adopt_config(&host);
-
-    assert_eq!(app.state.thinking, ThinkingConfig::Effort(Effort::High));
-    assert_eq!(known.thinking, host.thinking);
-}
-
-#[test]
-fn a_level_another_client_picked_stays_on_a_switch() {
-    let _settings = LeveledModels::install();
-    let mut app = test_app();
-    LeveledModels::switch(&mut app, LeveledModels::HIGH);
-    let picked = StoredThinking::Effort {
-        level: Effort::Medium,
-    };
-    let host = SessionConfig {
-        thinking: Some(picked.to_string()),
-        ..app.session_config()
-    };
-
-    assert_eq!(app.adopt_config(&host), host);
-    LeveledModels::switch(&mut app, LeveledModels::LOW);
-
-    assert_eq!(app.state.thinking, picked.into());
-}
-
-/// The host settles no level for a tab, so one another client took back is
-/// still the tab's, and the host has to hear of it.
-#[test]
-fn a_level_another_client_took_back_stays_the_tabs() {
-    let mut app = test_app();
-    let shown = app.session_config();
-    let host = SessionConfig {
-        thinking: None,
-        ..shown.clone()
-    };
-
-    let known = app.adopt_config(&host);
-
-    assert_eq!(app.session_config(), shown);
-    assert_eq!(known, host);
-}
-
-/// Another client moves two tabs to a model neither level of theirs is for. Each
-/// answers with its own, and an answer is a level alone, which nobody answers.
-#[test]
-fn two_tabs_answer_a_model_switch_once() {
-    let _settings = LeveledModels::install();
-    let mut tabs: Vec<App> = iter::repeat_with(test_app).take(2).collect();
-    let picked = StoredThinking::Effort {
-        level: Effort::Medium,
-    };
-    tabs[1].state.pick_thinking(picked.into());
-    let mut host = SessionConfig {
-        model: LeveledModels::HIGH.into(),
-        thinking: None,
-        ..tabs[0].session_config()
-    };
-
-    let mut news = vec![host.clone()];
-    let mut answers = 0;
-    while !news.is_empty() {
-        for config in mem::take(&mut news) {
-            for tab in tabs.iter_mut().filter(|tab| tab.session_config() != config) {
-                let known = tab.adopt_config(&config);
-                let own = tab.session_config();
-                if own != known {
-                    host.thinking.clone_from(&own.thinking);
-                    news.push(host.clone());
-                    answers += 1;
-                }
-            }
-        }
-        assert!(answers <= tabs.len());
-    }
-    assert_eq!(answers, tabs.len());
-    assert!(tabs.iter().all(|tab| tab.session_config() == host));
-}
-
 fn open_permission_prompt(app: &mut App) {
     ask_tool_permission(app, "bash");
 }
@@ -11650,8 +11526,10 @@ fn restored_and_switched_thinking_selects_a_declared_picker_row(
             session.meta.thinking = Some(thinking.into());
             app.apply_loaded_session(OpenSession::claimed(session, &storage), &model);
         } else {
-            app.state.thinking = thinking;
             app.state.update_model(&model);
+            app.change(ConfigChange::Thinking {
+                thinking: Some(thinking.to_string()),
+            });
         }
         let state = app.model_state();
         let intent = if required && thinking == ThinkingConfig::Off {
@@ -11717,7 +11595,7 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     let session = AppSession::load(id, &dir).unwrap();
     assert_eq!(session.meta.thinking, Some(stored));
     model.thinking_override = Some(ThinkingSupport::Yes);
-    let state = SessionState::from_session(session, &model, &dir, SessionDefaults::default());
+    let state = SessionState::from_session(session, &model, &dir);
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
 }
 

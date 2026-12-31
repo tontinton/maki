@@ -49,7 +49,7 @@ use crate::asks::question_tool;
 #[cfg(any(test, feature = "testing"))]
 use crate::lua::Observer;
 use crate::lua::{LuaHost, LuaSession, PluginFeed};
-use crate::persist::{Asked, Keep, Recorder, Recording, StorageWriter, WeakRecorder};
+use crate::persist::{Keep, Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
 use crate::services::quota::{self, Quotas};
@@ -67,6 +67,9 @@ pub struct AttachedStack {
     pub mcp: Option<McpHandle>,
     pub timeouts: Timeouts,
     pub model_policy: Arc<ModelPolicy>,
+    /// What the config asks for, which gives each model its thinking level until
+    /// somebody picks one.
+    pub defaults: SessionDefaults,
     /// Main agent only, so it stays off the seed, which subagents see.
     pub host_prompt: HostPrompt,
 }
@@ -81,8 +84,6 @@ pub struct AttachRequest {
     pub stored: Arc<StoredSession>,
     /// See [`Recording::is_on_disk`].
     pub is_on_disk: bool,
-    /// What its user wants of his model, see [`LocalSession::ask_for`].
-    pub asked: Asked,
     /// What the session starts on, as the frontend shows it.
     pub model: Model,
     /// The settings the frontend starts the session with. `model` names
@@ -179,7 +180,6 @@ impl AttachingHost {
             claim,
             stored,
             is_on_disk,
-            asked,
             model,
             config,
             permissions,
@@ -212,6 +212,7 @@ impl AttachingHost {
                 .and_then(|setting| StoredThinking::parse_setting(setting).ok()),
         };
         let context_window = model.context_window;
+        let is_thinking_picked = stored.meta.thinking_explicit;
         let history = History::new(opened_history(stored.messages().to_vec(), id))
             .with_call_ids(CallIds::stored(&stored))
             .with_frame(stored.frame().cloned())
@@ -271,7 +272,6 @@ impl AttachingHost {
             spend: runtime.spend().clone(),
             writer: host.writer_slot().clone(),
         });
-        saved.ask_for(asked);
         self.note_recorder(id, &saved);
         let steering = runtime.steering();
         let start_plan = named_plan(&mode).map(Path::to_path_buf);
@@ -282,9 +282,9 @@ impl AttachingHost {
             model: config.model,
             mode,
             defaults,
-            configured: None,
+            configured: stack.defaults,
             notices: Vec::new(),
-            is_thinking_picked: false,
+            is_thinking_picked,
             commands: SessionCommands::new(Arc::from([]), McpSnapshotReader::empty()),
             mcp: stack.mcp.clone(),
             // The frontend read the config files, and shows what is wrong there.
@@ -511,15 +511,16 @@ mod tests {
     use maki_agent::tools::test_support::mock_tool;
     use maki_agent::tools::{ToolAudience, ToolSource};
     use maki_agent::{
-        AgentInput, CancelTrigger, HistorySnapshot, InputId, InputSource, PermissionsConfig,
+        AgentInput, AgentSeed, CancelTrigger, HistorySnapshot, InputId, InputSource,
+        PermissionsConfig,
     };
-    use maki_config::ToolKey;
     use maki_config::project::{self, TrustMode};
+    use maki_config::{ModelDefaults, ToolKey, install_model_settings};
     use maki_lua::test_support::{RequestProbe, probed_event_handle};
     use maki_protocol::{
         ApiError, AskAnswer, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, ResumePoint, RunCause, Seq,
-        SessionApi, SessionEvent, SessionView, SubscribeRequest,
+        ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, RunCause, SessionApi,
+        SessionEvent, SessionView, SubscribeRequest,
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ThinkingConfig};
@@ -546,6 +547,8 @@ mod tests {
     const NO_GRANT: &str = "a folder the session moved to must still ask for a write";
     const ONE_STEP: &str = "prompts posted together must reach the host as one request";
     const TOOK_UNHEARD: &str = "a run took a prompt its host had not heard of";
+    /// Of [`ScriptedProvider::model`].
+    const FIRST_MODEL: &str = "scripted/scripted-model";
     const OTHER_MODEL: &str = "anthropic/claude-opus-4-6";
     const DIED: &str = "the agent is gone";
     const LOST_WITH_IT: &str = "a prompt nobody read stays queued as the agent dies";
@@ -561,6 +564,10 @@ mod tests {
     const WROTE_LATE: &str = "a session taken back is nobody else's to write";
     const PICKED: StoredThinking = StoredThinking::Effort {
         level: Effort::High,
+    };
+    const NAMED: StoredThinking = StoredThinking::Effort { level: Effort::Low };
+    const DEFAULT: StoredThinking = StoredThinking::Effort {
+        level: Effort::Medium,
     };
     const CALL: &str = "toolu_question";
     const UNBILLED: &str = "the end must name what the runs spent";
@@ -602,11 +609,6 @@ mod tests {
             cwd: PathBuf::from(&stored.cwd),
             stored,
             is_on_disk: false,
-            asked: Asked {
-                thinking: StoredThinking::Off,
-                thinking_explicit: false,
-                fast: false,
-            },
             config: SessionConfig {
                 model: model.spec(),
                 mode: Mode::Build,
@@ -647,6 +649,7 @@ mod tests {
             mcp: None,
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
+            defaults: SessionDefaults::default(),
             host_prompt: HostPrompt::default(),
         };
         let storage = StateDir::from_path(cwd.clone());
@@ -1315,16 +1318,10 @@ mod tests {
         assert_eq!(stored.messages().len(), 2);
         assert_eq!(stored.meta.input_draft.as_deref(), Some(SECOND));
         let left = rig.file();
-        let (looked_at, teardown) = request(claim, Arc::new(stored), Vec::new(), &rig.permissions);
-        let asked = Asked {
-            thinking: StoredThinking::Adaptive,
-            ..looked_at.asked
-        };
-        let looked_at = AttachRequest {
-            is_on_disk: true,
-            asked,
-            ..looked_at
-        };
+        let (mut looked_at, teardown) =
+            request(claim, Arc::new(stored), Vec::new(), &rig.permissions);
+        looked_at.is_on_disk = true;
+        looked_at.config.thinking = Some(StoredThinking::Adaptive.to_string());
         rig.attached = rig.host.attach(looked_at);
         rig.teardown = teardown;
         rig.end().await;
@@ -1332,7 +1329,8 @@ mod tests {
         assert_eq!(rig.file(), left);
         let taken = rig.attached.saved.take().unwrap();
         assert!(taken.is_on_disk);
-        assert_eq!(taken.session.meta.thinking, Some(asked.thinking));
+        let stored = taken.session.meta.thinking;
+        assert_eq!(stored, Some(StoredThinking::Adaptive));
     }
 
     /// Both would write one file.
@@ -1343,8 +1341,7 @@ mod tests {
         rig.host.note_recorder(rig.id, &rig.attached.saved);
     }
 
-    /// The frontend goes before it hears of it, and still has the level it said last. One it
-    /// picked since is newer.
+    /// The frontend goes before it hears of it. A level its user picked since is newer.
     #[test_case(false, false, StoredThinking::Adaptive ; "of_another_client")]
     #[test_case(true, false, PICKED ; "the_frontend_picked_one_since")]
     #[test_case(false, true, StoredThinking::Adaptive ; "of_another_client_as_the_agent_died")]
@@ -1373,17 +1370,11 @@ mod tests {
             rig.attached.saved.close();
         }
 
-        let said = if is_picked {
-            PICKED
-        } else {
-            StoredThinking::Off
+        let picked = ConfigChange::Thinking {
+            thinking: Some(PICKED.to_string()),
         };
         rig.attached.saved.leave(Leaving {
-            asked: Some(Asked {
-                thinking: said,
-                thinking_explicit: is_picked,
-                fast: false,
-            }),
+            changes: is_picked.then_some(picked).into_iter().collect(),
             ..Leaving::default()
         });
         let meta = &rig.attached.saved.take().unwrap().session.meta;
@@ -1391,26 +1382,56 @@ mod tests {
         assert!(meta.thinking_explicit);
     }
 
-    /// It comes back under another name. Its model runs another level than its user wants.
-    #[tokio::test]
-    async fn a_frontend_that_was_gone_for_long_is_no_other_client() {
-        let mut rig = rig(vec![Turn::Text(REPLY)]);
-        rig.work(true).await;
-        let old = &rig.attached.events;
-        let resume = ResumePoint {
-            epoch: old.epoch.clone(),
-            seq: Seq(0),
-        };
-        rig.host.api().detach(&old.id).await.unwrap();
-        let new = rig.attached.session.resubscribe(resume).await.unwrap();
-        assert_ne!(new.id, old.id);
-        let change = ConfigChange::Thinking {
-            thinking: Some(StoredThinking::Adaptive.to_string()),
-        };
-        rig.send(SECOND, Command::Config { change }).await.unwrap();
+    /// `named` are the models `provider.models` has a level for, and `default` is the level
+    /// of the rest. A prompt right behind the switch runs on the level the host settled,
+    /// whatever its frontend showed as it built it.
+    #[test_case(&[OTHER_MODEL], None, false, NAMED ; "as_named_for_the_model")]
+    #[test_case(&[OTHER_MODEL], None, true, PICKED ; "a_pick_stays")]
+    #[test_case(&[FIRST_MODEL], Some(DEFAULT), false, DEFAULT ; "back_to_the_default")]
+    #[test_case(&[FIRST_MODEL], None, false, PICKED ; "with_nothing_to_go_back_to")]
+    #[test_case(&[], Some(DEFAULT), false, PICKED ; "no_model_is_named")]
+    #[tokio::test(start_paused = true)]
+    async fn the_host_settles_the_level_of_a_switch(
+        named: &[&str],
+        default: Option<StoredThinking>,
+        is_picked: bool,
+        expected: StoredThinking,
+    ) {
+        let named = named.iter().map(|spec| {
+            let entry = ModelDefaults {
+                thinking: Some(NAMED),
+                context_window: None,
+            };
+            ((*spec).to_owned(), entry)
+        });
+        install_model_settings(None, named.collect());
+        let mut rig = rig(Vec::new());
+        rig.host.stack.defaults.thinking = default;
+        let Taken {
+            mut session, claim, ..
+        } = rig.attached.saved.take().unwrap();
+        assert_eq!(session.model, FIRST_MODEL);
+        Arc::make_mut(&mut session).meta.thinking_explicit = is_picked;
+        let script = vec![Turn::Text(REPLY)];
+        let (mut request, teardown) = request(claim, session, script, &rig.permissions);
+        request.config.thinking = Some(PICKED.to_string());
+        let mut new = rig.host.attach(request);
 
-        let stored = rig.attached.saved.take().unwrap().session;
-        assert_eq!(stored.meta.thinking, Some(StoredThinking::Off));
+        let change = ConfigChange::Model {
+            model: OTHER_MODEL.into(),
+        };
+        let switch = Command::Config { change };
+        let sent = new.session.post(CommandKey(FIRST.into()), switch, None);
+        drop(new.session.post_all(vec![prompt(SECOND, 1)]));
+        sent.await.unwrap();
+        let mut view = SessionView::default();
+        run_ended(&mut new.events, &mut view).await;
+
+        let level = view.config.unwrap().thinking;
+        assert_eq!(level, Some(expected.to_string()));
+        let seed = AgentSeed::live(rig.id).unwrap();
+        assert_eq!(seed.chat_opts().thinking, expected.into());
+        drop(teardown);
     }
 
     /// The tab reads the file itself. A host that told the text would take back

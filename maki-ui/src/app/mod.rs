@@ -80,8 +80,8 @@ use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf, SharedMessages};
+use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
-use maki_config::{SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
@@ -706,7 +706,6 @@ pub struct App {
     pub(crate) ui_config: UiConfig,
     /// What the config asks a new session to run with, which a tab keeps so a
     /// loaded session resolves its level the same way.
-    pub(crate) session_defaults: SessionDefaults,
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) lua_event_handle: EventHandle,
     /// How plugins hear of the session from its host. Silent for one the tab has yet to
@@ -761,14 +760,13 @@ impl App {
         input_rules_reader: InputRulesReader,
         storage_writer: Arc<StorageWriter>,
         ui_config: UiConfig,
-        session_defaults: SessionDefaults,
         input_history_size: usize,
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
-        let state = SessionState::from_session(session, model, &storage, session_defaults);
+        let state = SessionState::from_session(session, model, &storage);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(
@@ -863,7 +861,6 @@ impl App {
             storage_writer,
             sent_lines: Vec::new(),
             ui_config,
-            session_defaults,
             permissions,
             lua_event_handle,
             plugins: PluginFeed::default(),
@@ -1050,10 +1047,11 @@ impl App {
     /// session, which swaps `state` wholesale), so no path has to remember to
     /// speak up. The spec alone decides: the background catalog fetch
     /// re-stores the running model once it learns its context window, and a
-    /// hint has nothing new to draw for that.
+    /// hint has nothing new to draw for that. A switch waits for the level the
+    /// host puts with it.
     pub(crate) fn emit_model_change(&mut self) {
         let spec = self.state.model.spec();
-        if spec == self.announced_model_spec {
+        if spec == self.announced_model_spec || self.is_switching() {
             return;
         }
         let previous_spec = std::mem::replace(&mut self.announced_model_spec, spec);
@@ -1083,37 +1081,24 @@ impl App {
             .filter(|&thinking| thinking != ThinkingConfig::Off.clamped(&self.state.model))
             .unwrap_or(ThinkingConfig::Off);
         let level = ThinkingConfig::parse(input.trim(), current).map_err(str::to_owned)?;
-        self.state.pick_thinking(level);
-        let stored = StoredThinking::from(self.state.thinking);
-        match &mut self.elsewhere {
-            Some(elsewhere) => elsewhere.picked_thinking(),
-            None => self
-                .storage_writer
-                .persist(move |dir| persist_thinking(dir, stored)),
+        let stored = StoredThinking::from(level.clamped(&self.state.model));
+        if self.elsewhere.is_none() {
+            self.storage_writer
+                .persist(move |dir| persist_thinking(dir, stored));
         }
-        self.tell_pick(ConfigChange::Thinking {
+        self.state.thinking_explicit = true;
+        self.change(ConfigChange::Thinking {
             thinking: Some(stored.to_string()),
         });
         Ok(self.state.thinking)
     }
 
     pub(crate) fn set_fast(&mut self, fast: bool) -> Result<(), String> {
-        let model = &self.state.model;
-        if fast && !model.supports_fast() && !model.fast_pending() {
+        if fast && !self.state.model.may_have_fast() {
             return Err(FAST_UNSUPPORTED_MSG.into());
         }
-        self.state.set_fast(fast);
-        // One that waits for the model list goes out once the model is known to have it.
-        if self.state.fast == fast {
-            self.tell_pick(ConfigChange::Fast { on: fast });
-        }
+        self.change(ConfigChange::Fast { on: fast });
         Ok(())
-    }
-
-    /// See [`SessionState::set_context_window`].
-    pub(crate) fn set_context_window(&mut self, tokens: Option<u32>) {
-        self.state.set_context_window(tokens);
-        self.tell_pick(ConfigChange::ContextWindow { tokens });
     }
 
     /// What `maki.model.get` hands to Lua.
@@ -1125,7 +1110,7 @@ impl App {
             "provider": model.provider.to_string(),
             "thinking": self.state.thinking.to_string(),
             "thinking_shown": self.state.thinking.shown(model).to_string(),
-            "thinking_options": model.thinking_options(),
+            "thinking_options": self.thinking_options(),
             "fast": self.state.fast,
             "supports_thinking": model.supports_thinking(),
             "supports_fast": model.supports_fast(),

@@ -4,20 +4,20 @@ use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use crate::agent::QueuedMessage;
+use crate::agent::{QueuedMessage, apply_change};
 use crate::components::DisplayMessage;
 use crate::theme;
-use maki_agent::{AgentInput, AgentMode, InputSource};
+use maki_agent::{AgentInput, AgentMode, InputSource, SessionDefaults};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_protocol::{ConfigChange, Mode as SessionMode, SessionConfig};
-use maki_providers::{Model, RequestOptions, ThinkingConfig};
+use maki_providers::{Model, ThinkingOption};
 use maki_storage::StateDir;
 use maki_storage::plans;
-use maki_storage::sessions::StoredThinking;
 use ratatui::style::{Color, Modifier, Style};
-use tracing::{debug, warn};
+use tracing::debug;
 
-use super::elsewhere::unknown_model;
+use super::elsewhere::{as_told, unknown_model};
+use super::session_state::Asked;
 use super::{App, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +85,11 @@ impl PlanState {
             );
         }
     }
+}
+
+/// The model `spec` as far as this build knows it.
+fn model_of(spec: &str) -> Model {
+    Model::from_spec(spec).unwrap_or_else(|_| unknown_model(spec))
 }
 
 impl App {
@@ -184,14 +189,14 @@ impl App {
             Mode::Build => self.state.mode = Mode::Build,
         }
         let mode = self.session_config().mode;
-        self.tell_pick(ConfigChange::Mode { mode });
+        self.change(ConfigChange::Mode { mode });
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
-        match self.state.mode {
-            Mode::Build => self.enter_plan(),
-            Mode::Plan => self.state.mode = Mode::Build,
-        };
+        self.set_mode(match self.state.mode {
+            Mode::Build => Mode::Plan,
+            Mode::Plan => Mode::Build,
+        });
         vec![]
     }
 
@@ -211,38 +216,22 @@ impl App {
         }
     }
 
-    /// Background subagents are capped by this same value, so they can never
-    /// disagree with the chat's next prompt.
-    pub(crate) fn request_options(&self) -> RequestOptions {
-        RequestOptions {
-            thinking: self.state.thinking,
-            fast: self.state.fast,
-            ..Default::default()
-        }
-    }
-
-    /// The settings the host runs the tab's session with: what the next
-    /// prompt would be sent under. What the user did not change on another host is as
-    /// that has it.
+    /// The settings the host runs the tab's session with, as the tab shows them.
     pub(crate) fn session_config(&self) -> SessionConfig {
-        let shown = self.shown_config();
-        match &self.elsewhere {
-            Some(elsewhere) => elsewhere.as_told(shown),
-            None => shown,
-        }
-    }
-
-    pub(super) fn shown_config(&self) -> SessionConfig {
-        let RequestOptions { thinking, fast, .. } = self.request_options();
+        let Asked {
+            model,
+            thinking,
+            fast,
+        } = self.state.asked.clone();
         SessionConfig {
-            model: self.state.model.spec(),
+            model,
             mode: match self.state.mode {
                 Mode::Build => SessionMode::Build,
                 Mode::Plan => SessionMode::Plan {
                     path: self.state.plan.path().map(Path::to_path_buf),
                 },
             },
-            thinking: Some(StoredThinking::from(thinking).to_string()),
+            thinking,
             fast,
             yolo: self.permissions.is_yolo(),
             workflow: self.state.workflow,
@@ -250,22 +239,38 @@ impl App {
         }
     }
 
-    /// Takes over the settings the host has, which another client changed
-    /// or the host kept when it refused the tab's change. Returns what the host
-    /// now knows of the tab's settings. A thinking level that followed the model,
-    /// or that another client took back, is not among them, so it goes out as the
-    /// tab's own change. Another host finds the level itself.
-    pub(crate) fn adopt_config(&mut self, config: &SessionConfig) -> SessionConfig {
-        let is_same_level = config.thinking == self.session_config().thinking;
-        if config.model != self.state.model.spec() {
-            match (Model::from_spec(&config.model), &self.elsewhere) {
-                (Ok(model), _) => self.state.update_model(&model),
-                (Err(_), Some(_)) => self.state.update_model(&unknown_model(&config.model)),
-                (Err(error), None) => {
-                    warn!(model = %config.model, %error, "a model this tab cannot show")
-                }
-            }
+    /// The user set what `change` says. The host hears of it right away, ahead of a prompt
+    /// that is meant to run under it, and the tab shows it until the host says otherwise.
+    /// A tab that has no host yet starts its session on it.
+    pub(crate) fn change(&mut self, change: ConfigChange) {
+        let mut config = self.session_config();
+        apply_change(&mut config, &change);
+        if let Some(queue) = self.attached_queue() {
+            queue.change(change);
         }
+        self.show_config(&config);
+    }
+
+    /// Shows `config`, which are the settings of the host under what the tab changed since.
+    pub(crate) fn show_config(&mut self, config: &SessionConfig) {
+        let state = &mut self.state;
+        let is_switch = config.model != state.asked.model;
+        // Another client can have picked one too.
+        state.thinking_explicit |= self.saved.is_thinking_picked();
+        if is_switch || config.context_window != state.context_window {
+            state.context_window = config.context_window;
+            let model = match is_switch {
+                true => model_of(&config.model),
+                false => state.catalog_model().clone(),
+            };
+            state.update_model(&as_told(model, &self.view));
+        }
+        state.ask(Asked {
+            model: config.model.clone(),
+            thinking: config.thinking.clone(),
+            fast: config.fast,
+        });
+        state.workflow = config.workflow;
         match &config.mode {
             SessionMode::Build => self.state.mode = Mode::Build,
             // The host's plan file, so every client plans into the same one.
@@ -277,54 +282,45 @@ impl App {
             }
             SessionMode::Plan { path: None } => self.enter_plan(),
         }
-        if let Some(thinking) = config
-            .thinking
-            .as_deref()
-            .filter(|_| !is_same_level)
-            .and_then(|setting| StoredThinking::parse_setting(setting).ok())
-        {
-            self.state.pick_thinking(thinking.into());
-        }
-        if config.fast != self.state.fast {
-            self.state.set_fast(config.fast);
-        }
         if config.yolo != self.permissions.is_yolo() {
             self.permissions.set_session_yolo(Some(config.yolo));
         }
-        self.state.workflow = config.workflow;
-        if config.context_window != self.state.context_window {
-            self.state.set_context_window(config.context_window);
-            let model = self.state.catalog_model().clone();
-            self.state.update_model(&model);
-        }
-        if self.elsewhere.is_some() {
-            if config.thinking.is_none() && !is_same_level {
-                self.state.pick_thinking(ThinkingConfig::Off);
-            }
-            self.takes_as_told(config.clone());
-            return config.clone();
-        }
-        let mut known = self.session_config();
-        if is_same_level || config.thinking.is_none() {
-            known.thinking.clone_from(&config.thinking);
-        }
-        known
     }
 
-    pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {
-        let RequestOptions { thinking, fast, .. } = self.request_options();
-        AgentInput {
-            message: msg.text.clone(),
-            mode: self.agent_mode(),
-            images: msg.images.clone(),
-            preamble: Vec::new(),
-            earlier: Vec::new(),
-            thinking,
-            fast,
-            workflow: self.state.workflow,
-            prompt: None,
-            source: InputSource::Tui,
+    /// Whether the tab has yet to show the level its host puts with the model the user
+    /// picked last. Plugins hear of a model and its level together.
+    pub(crate) fn is_switching(&self) -> bool {
+        self.attached_queue().is_some_and(|queue| {
+            let shown = queue.shown_config();
+            let is_behind = shown.is_some_and(|it| it.thinking != self.state.asked.thinking);
+            queue.is_switching() || is_behind
+        })
+    }
+
+    /// The levels the model takes here, of those the host offers.
+    pub(super) fn thinking_options(&self) -> Vec<ThinkingOption> {
+        let mut options = self.state.model.thinking_options();
+        let mut models = self.view.models.iter();
+        let told = models.find(|told| told.spec == self.state.asked.model);
+        if let Some(levels) = told.and_then(|told| told.levels.as_ref()) {
+            options.retain(|option| levels.iter().any(|level| level == option.name));
         }
+        options
+    }
+
+    /// The host fills in the level and fast mode, which are its own to settle.
+    pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {
+        let defaults = SessionDefaults {
+            workflow: self.state.workflow,
+            ..SessionDefaults::default()
+        };
+        AgentInput::from_defaults(
+            msg.text.clone(),
+            self.agent_mode(),
+            msg.images.clone(),
+            defaults,
+            InputSource::Tui,
+        )
     }
 
     pub(super) fn mode_label(&self) -> (Cow<'static, str>, Style) {

@@ -19,7 +19,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_config::project::ProjectConfig;
-use maki_config::{PermissionsConfig, SessionDefaults, UiConfig};
+use maki_config::{PermissionsConfig, UiConfig};
 use maki_lua::{
     BuiltinAction, EventHandle, HintReader, InputRulesReader, KeymapReader, LuaCommandReader,
 };
@@ -38,7 +38,7 @@ use maki_providers::{
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::input_history::{InputHistory, MAX_ENTRIES};
-use maki_storage::sessions::StoredWriters;
+use maki_storage::sessions::{StoredWriters, THINKING_OFF};
 use tokio::sync::watch;
 
 use super::host_lists::{HostLists, provider_names};
@@ -114,12 +114,6 @@ pub(crate) struct Client {
 
 /// What stands in for the stored session of a tab on another host.
 pub(crate) struct Elsewhere {
-    /// The settings the tab took over last, as the host has them.
-    told: SessionConfig,
-    /// What the app made of `told`. The two can differ, as for a level this build cannot
-    /// read or a model its catalog knows less of. So only a setting that is no longer as
-    /// in here was changed by the user, see [`App::session_config`].
-    shown: SessionConfig,
     /// The fold moved on from the session made of it.
     is_stale: bool,
     /// The host's models, for the picker.
@@ -147,36 +141,6 @@ struct Next {
 pub(crate) struct Typed {
     draft: Draft,
     submits: bool,
-}
-
-impl Elsewhere {
-    /// What the tab says of its settings, which read as `now`. No default of this machine
-    /// may look like a wish of the user, or the host would switch to it.
-    pub(super) fn as_told(&self, now: SessionConfig) -> SessionConfig {
-        fn pick<T: Clone + PartialEq>(now: T, shown: &T, told: &T) -> T {
-            if now == *shown { told.clone() } else { now }
-        }
-        let Self { told, shown, .. } = self;
-        SessionConfig {
-            model: pick(now.model, &shown.model, &told.model),
-            mode: pick(now.mode, &shown.mode, &told.mode),
-            thinking: pick(now.thinking, &shown.thinking, &told.thinking),
-            fast: pick(now.fast, &shown.fast, &told.fast),
-            yolo: pick(now.yolo, &shown.yolo, &told.yolo),
-            workflow: pick(now.workflow, &shown.workflow, &told.workflow),
-            context_window: pick(
-                now.context_window,
-                &shown.context_window,
-                &told.context_window,
-            ),
-        }
-    }
-
-    /// The user picked the level, also if that is the one shown for want of another. The
-    /// app always shows one, so none is as it was.
-    pub(super) fn picked_thinking(&mut self) {
-        self.shown.thinking = None;
-    }
 }
 
 /// As [`Action::reach`]. No wildcard, so a new one has to pick.
@@ -254,8 +218,8 @@ pub(crate) fn start_config(told: SessionConfig) -> StartConfig {
     }
 }
 
-/// A model no catalog of this machine has. What it can do only the host knows, so nothing
-/// is ruled out, and a window of zero reads as unknown.
+/// A model no catalog of this machine has. Until the host says what it can do nothing is
+/// ruled out, and a window of zero reads as unknown.
 pub(crate) fn unknown_model(spec: &str) -> Model {
     let (provider, id) = spec.split_once(SPEC_SEPARATOR).unwrap_or(("", spec));
     Model {
@@ -276,6 +240,30 @@ pub(crate) fn unknown_model(spec: &str) -> Model {
         thinking_fields: None,
         sources: FactSources::default(),
     }
+}
+
+/// `model` with what the host says of it over what this build knows.
+pub(super) fn as_told(mut model: Model, view: &SessionView) -> Model {
+    let spec = model.spec();
+    let Some(told) = view.models.iter().find(|told| told.spec == spec) else {
+        return model;
+    };
+    if let Some(window) = told.context_window {
+        model.context_window = window;
+    }
+    if let Some(levels) = &told.levels {
+        let thinks = !levels.is_empty();
+        let always = thinks && levels.iter().all(|level| level != THINKING_OFF);
+        model.thinking_override = ThinkingSupport::from_flags(Some(thinks), always);
+    }
+    if let Some(fast) = told.fast {
+        model.supports_fast_override = Some(match fast {
+            true => FastSupport::Supported,
+            false => FastSupport::Unsupported,
+        });
+    }
+    model.supports_vision_override = told.images.or(model.supports_vision_override);
+    model
 }
 
 /// The host's list, which is whole: a provider that is not in there serves nothing.
@@ -320,8 +308,6 @@ impl App {
         } = client;
         let mut blank = AppSession::new("", &cwd.to_string_lossy());
         blank.id = session;
-        // Or a switch of the model would move the level by the settings of this machine.
-        blank.meta.thinking_explicit = true;
         let permissions = PermissionManager::new(
             PermissionsConfig::default(),
             PathBuf::new(),
@@ -343,7 +329,6 @@ impl App {
             InputRulesReader::empty(),
             storage_writer,
             ui_config,
-            SessionDefaults::default(),
             MAX_ENTRIES,
             Arc::new(permissions),
             Arc::from([]),
@@ -353,10 +338,7 @@ impl App {
         app.input_box.set_history(InputHistory::default());
         app.permission_prompt.name_host(&host);
         app.main_chat().show_tips_for_another_host();
-        let config = app.session_config();
         app.elsewhere = Some(Elsewhere {
-            told: config.clone(),
-            shown: config,
             is_stale: false,
             models,
             host,
@@ -375,7 +357,7 @@ impl App {
     }
 
     /// Draws the session as its host told it when the tab opened. The host's settings
-    /// come first, so the tab has nothing to say about them. The draft is the user's own
+    /// come first, as the tab starts from them. The draft is the user's own
     /// from before.
     pub(crate) fn show_told(&mut self, view: SessionView) {
         if let Some(PlanFile { path, shown }) = view.plan_file.clone() {
@@ -388,7 +370,7 @@ impl App {
             };
         }
         if let Some(config) = &view.config {
-            self.adopt_config(config);
+            self.show_config(config);
         }
         let writers = view.draft_writers.as_ref().map(|writers| match writers {
             DraftWriters::Agent => StoredWriters::Agent,
@@ -404,15 +386,6 @@ impl App {
         });
         if !draft.is_empty() {
             self.restore_input(&draft, writers);
-        }
-    }
-
-    /// The host has `told`, and what the app shows for it is no wish of the user.
-    pub(super) fn takes_as_told(&mut self, told: SessionConfig) {
-        let shown = self.shown_config();
-        if let Some(elsewhere) = &mut self.elsewhere {
-            elsewhere.told = told;
-            elsewhere.shown = shown;
         }
     }
 
@@ -461,6 +434,9 @@ impl App {
         };
         elsewhere.is_stale = false;
         let view = &self.view;
+        // More of them can be known by now, like the window.
+        let model = as_told(self.state.catalog_model().clone(), view);
+        self.state.update_model(&model);
         let names = provider_names(&view.models);
         self.model_picker.name_providers(names);
         if elsewhere
@@ -735,7 +711,7 @@ impl App {
     fn pick_level(&mut self, level: &str) {
         let shown = match level {
             "" => {
-                let options = self.state.model.thinking_options();
+                let options = self.thinking_options();
                 let names: Vec<_> = options.iter().map(|option| option.name).collect();
                 let now = self.state.thinking.shown(&self.state.model);
                 match names.is_empty() {
@@ -758,7 +734,7 @@ impl App {
     }
 
     fn step_level(&mut self, up: bool) {
-        let options = self.state.model.thinking_options();
+        let options = self.thinking_options();
         let now = self.state.thinking.shown(&self.state.model).to_string();
         let at = options.iter().position(|option| option.name == now);
         let next = at.and_then(|at| match up {
@@ -811,24 +787,11 @@ impl App {
         }
     }
 
-    /// The user picks a model of the host, which says itself what level goes with it.
-    fn pick_told_model(&mut self, spec: String) {
-        let told = SessionConfig {
-            model: spec.clone(),
-            ..self.session_config()
-        };
-        let known = Model::from_spec(&told.model);
-        let model = known.unwrap_or_else(|_| unknown_model(&told.model));
-        self.state.update_model(&model);
-        self.takes_as_told(told);
-        self.tell_pick(ConfigChange::Model { model: spec });
-    }
-
     /// Tiers and logins are the host's own. Which providers are folded stays with the
     /// tab, or its host's would replace those of this machine.
     pub(super) fn pick_elsewhere(&mut self, action: ModelPickerAction) -> Vec<Action> {
         match action {
-            ModelPickerAction::Select(spec) => self.pick_told_model(spec),
+            ModelPickerAction::Select(model) => self.change(ConfigChange::Model { model }),
             ModelPickerAction::AssignTier(..)
             | ModelPickerAction::UnassignTier(..)
             | ModelPickerAction::Login(_) => self.flash(NOT_HERE_MSG.into()),
@@ -878,12 +841,6 @@ impl App {
             }
             "/context" if names_model => {
                 self.flash(NOT_HERE_MSG.into());
-                Some(vec![])
-            }
-            "/context" => {
-                let _ = self.cmd_context(&cmd.args);
-                let model = self.state.catalog_model().clone();
-                self.state.update_model(&model);
                 Some(vec![])
             }
             "/new" => Some(self.new_elsewhere()),

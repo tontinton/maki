@@ -1107,6 +1107,11 @@ impl Model {
         self.supports_fast_override == Some(FastSupport::Pending)
     }
 
+    /// Whether the user may ask for fast mode: the model has it, or nobody knows yet.
+    pub fn may_have_fast(&self) -> bool {
+        self.supports_fast() || self.fast_pending()
+    }
+
     pub fn spec(&self) -> String {
         format!("{}/{}", self.provider, self.id)
     }

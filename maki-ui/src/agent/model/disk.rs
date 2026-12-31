@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{AgentConfig, HostPrompt, ToolOutputLines};
-use maki_config::PermissionsConfig;
 use maki_config::project::{self, TrustMode};
+use maki_config::{PermissionsConfig, SessionDefaults};
 use maki_providers::Timeouts;
 use maki_server::testing::sessions::{block, copy_dir, log_in, state_dir, tear, unblock};
 use maki_server::{AttachedStack, AttachingHost};
@@ -68,6 +68,7 @@ impl Disk {
             mcp: None,
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
+            defaults: SessionDefaults::default(),
             host_prompt: HostPrompt::default(),
         };
         let host = AttachingHost::new(feed.params(self.storage.clone()), stack);

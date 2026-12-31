@@ -136,7 +136,7 @@ impl App {
         self.keep_alone();
         let is_cutting = self.pending_rewind.is_some();
         self.store_subagents();
-        self.saved.ask_for(self.kept().asked);
+        self.saved.pick_thinking(self.state.thinking_explicit);
         self.saved.checkpoint(&self.told_alone(), is_cutting);
         self.saved.save_now();
         self.refresh();

@@ -32,7 +32,7 @@ use maki_agent::{
     UiWaker,
 };
 use maki_config::project::TrustState;
-use maki_config::{ModelPolicy, SessionDefaults, UiConfig};
+use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
@@ -164,8 +164,6 @@ pub struct EventLoopParams {
     /// The same for every generation of the process.
     pub pen: Pen,
     pub ui_config: UiConfig,
-    /// What the config asks a new session to run with.
-    pub session_defaults: SessionDefaults,
     pub input_history_size: usize,
     /// Caps stderr.log, where the TUI sends fd 2.
     pub max_log_bytes: u64,
@@ -565,6 +563,9 @@ pub(crate) struct SessionTab {
     pub(crate) notifications: RunNotificationState,
     /// Since when it is behind what plugins heard, see [`Self::holds_plugins_up`].
     behind_since: Option<Instant>,
+    /// Each `maki.model.set` that waits to hear what became of it, see
+    /// [`Self::answer_picks`].
+    picks: Vec<oneshot::Sender<UiReply>>,
     /// Looks up the model a login in this tab lands on. A pick made meanwhile
     /// in the same tab drops it.
     login: Option<AbortOnDropHandle<Result<String, ModelError>>>,
@@ -586,6 +587,7 @@ impl SessionTab {
             last_tasks: TaskWatch::default(),
             notifications: RunNotificationState::default(),
             behind_since: None,
+            picks: Vec::new(),
             login: None,
         }
     }
@@ -600,6 +602,30 @@ impl SessionTab {
         }
         let behind_since = *self.behind_since.get_or_insert(now);
         now.duration_since(behind_since) < PLUGINS_WAIT
+    }
+
+    fn set(&mut self, (thinking, fast, context_window): PickedSettings) -> Result<(), String> {
+        if let Some(thinking) = thinking {
+            self.app.set_thinking(&thinking)?;
+        }
+        if let Some(fast) = fast {
+            self.app.set_fast(fast)?;
+        }
+        if let Some(tokens) = context_window {
+            self.app.change(ConfigChange::ContextWindow { tokens });
+        }
+        Ok(())
+    }
+
+    /// The host says which level goes with a model, so a plugin that picked one waits for
+    /// that.
+    fn answer_picks(&mut self) {
+        if self.app.is_switching() && !self.end.is_over() {
+            return;
+        }
+        for pick in self.picks.drain(..) {
+            let _ = pick.send(Ok(self.app.model_state()));
+        }
     }
 
     fn id(&self) -> MakiId {
@@ -790,7 +816,6 @@ impl There {
 struct SpawnCtx {
     storage: StateDir,
     ui_config: UiConfig,
-    session_defaults: SessionDefaults,
     input_history_size: usize,
     custom_commands: Arc<[CustomCommand]>,
     lua_command_reader: LuaCommandReader,
@@ -840,7 +865,6 @@ impl SpawnCtx {
             self.input_rules_reader.clone(),
             Arc::clone(&self.storage_writer),
             self.ui_config.clone(),
-            self.session_defaults,
             self.input_history_size,
             host.permissions(),
             Arc::clone(&self.custom_commands),
@@ -977,15 +1001,15 @@ struct OpenedSession(PendingFocus, Result<OpenSession, String>);
 enum PickOrigin {
     /// The model picker or a login, which flash a failure.
     Picker,
-    /// `maki.model.set`, whose thinking, fast and context window go on top of
-    /// the new model before it answers.
+    /// `maki.model.set`, whose settings go on top of the new model before it answers.
     Lua {
-        thinking: Option<String>,
-        fast: Option<bool>,
-        context_window: Option<Option<u32>>,
+        settings: PickedSettings,
         reply_tx: oneshot::Sender<UiReply>,
     },
 }
+
+/// The thinking level, fast mode and the context window, each if it is to change.
+type PickedSettings = (Option<String>, Option<bool>, Option<Option<u32>>);
 
 /// A session `maki.session.new` opens in a tab, which answers with its id.
 struct CreatedSession {
@@ -1284,7 +1308,6 @@ impl<'t> EventLoop<'t> {
             storage,
             pen,
             ui_config,
-            session_defaults,
             input_history_size,
             max_log_bytes: _,
             host,
@@ -1320,7 +1343,6 @@ impl<'t> EventLoop<'t> {
             model_policy,
             storage,
             ui_config,
-            session_defaults,
             input_history_size,
             custom_commands: Arc::from(commands),
             lua_command_reader,
@@ -1427,7 +1449,6 @@ impl<'t> EventLoop<'t> {
             model_policy: Arc::default(),
             storage,
             ui_config,
-            session_defaults: SessionDefaults::default(),
             input_history_size: 0,
             custom_commands: Arc::from([]),
             lua_command_reader: LuaCommandReader::empty(),
@@ -1579,8 +1600,9 @@ impl<'t> EventLoop<'t> {
                 }
                 Err(e) => break Err(e),
             }
-            for rt in &self.sessions {
+            for rt in &mut self.sessions {
                 rt.app.sync_host();
+                rt.answer_picks();
             }
             let paint_in = last_paint.map_or(Duration::ZERO, |at| {
                 FRAME_BUDGET.saturating_sub(at.elapsed())
@@ -2337,12 +2359,8 @@ impl<'t> EventLoop<'t> {
                 fast,
                 context_window,
             } => {
-                let origin = PickOrigin::Lua {
-                    thinking,
-                    fast,
-                    context_window,
-                    reply_tx,
-                };
+                let settings = (thinking, fast, context_window);
+                let origin = PickOrigin::Lua { settings, reply_tx };
                 return self.change_model(self.focused, spec, origin);
             }
             ModelRequest::Set {
@@ -2350,7 +2368,10 @@ impl<'t> EventLoop<'t> {
                 thinking,
                 fast,
                 context_window,
-            } => self.apply_settings(self.focused, thinking, fast, context_window),
+            } => {
+                let settings = (thinking, fast, context_window);
+                return self.apply_settings(self.focused, settings, reply_tx);
+            }
         };
         let _ = reply_tx.send(reply);
     }
@@ -2777,33 +2798,20 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// The only writer of a tab's model, so the app that draws it and the host the next
-    /// pass tells move together.
-    fn apply_model(&mut self, idx: usize, model: &Model) {
-        self.sessions[idx].app.state.update_model(model);
-    }
-
-    /// `maki.model.set`'s answer, with whatever model the session is on by now.
+    /// The settings of `maki.model.set`, on top of whatever model the session is on by now.
     fn apply_settings(
         &mut self,
         idx: usize,
-        thinking: Option<String>,
-        fast: Option<bool>,
-        context_window: Option<Option<u32>>,
-    ) -> UiReply {
-        let app = &mut self.sessions[idx].app;
-        if let Some(thinking) = thinking {
-            app.set_thinking(&thinking)?;
+        settings: PickedSettings,
+        reply_tx: oneshot::Sender<UiReply>,
+    ) {
+        let tab = &mut self.sessions[idx];
+        match tab.set(settings) {
+            Ok(()) => tab.picks.push(reply_tx),
+            Err(error) => {
+                let _ = reply_tx.send(Err(error));
+            }
         }
-        if let Some(fast) = fast {
-            app.set_fast(fast)?;
-        }
-        if let Some(window) = context_window {
-            app.set_context_window(window);
-            let model = app.state.catalog_model().clone();
-            self.apply_model(idx, &model);
-        }
-        Ok(self.sessions[idx].app.model_state())
     }
 
     /// Discovery landed, so each tab reads its model off the catalog again:
@@ -2818,7 +2826,7 @@ impl<'t> EventLoop<'t> {
     fn reread_model(&mut self, idx: usize) {
         let spec = self.sessions[idx].app.state.model.spec();
         if let Ok(model) = resolve_model(&self.ctx.model_policy, &spec) {
-            self.apply_model(idx, &model);
+            self.sessions[idx].app.state.update_model(&model);
         }
     }
 
@@ -2908,10 +2916,6 @@ impl<'t> EventLoop<'t> {
                 self.ask_there(reply, |host| async move { host.files(search).await });
             }
             Action::ChangeModel(spec) => self.change_model(self.focused, spec, PickOrigin::Picker),
-            Action::ReapplyModel => {
-                let model = self.sessions[idx].app.state.catalog_model().clone();
-                self.apply_model(idx, &model);
-            }
             Action::RebuildModel => self.reconnect_models(None),
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
             Action::AssignTier(spec, tier) => {
@@ -3002,17 +3006,15 @@ impl<'t> EventLoop<'t> {
     fn change_model(&mut self, idx: usize, spec: String, origin: PickOrigin) {
         self.sessions[idx].login = None;
         match resolve_model(&self.ctx.model_policy, &spec) {
-            Ok(model) => self.apply_pick(idx, spec, &model, origin),
+            Ok(model) => self.apply_pick(idx, spec, model.spec(), origin),
             Err(error) => self.refuse_pick(origin, error),
         }
     }
 
     /// The one explicit pick, which is why it alone writes the last-used file.
     /// Opening an old session must not change what the next `maki` starts on.
-    fn apply_pick(&mut self, idx: usize, spec: String, model: &Model, origin: PickOrigin) {
-        let picked = model.spec();
-        self.apply_model(idx, model);
-        self.sessions[idx].app.tell_pick(ConfigChange::Model {
+    fn apply_pick(&mut self, idx: usize, spec: String, picked: String, origin: PickOrigin) {
+        self.sessions[idx].app.change(ConfigChange::Model {
             model: picked.clone(),
         });
         self.ctx
@@ -3022,15 +3024,8 @@ impl<'t> EventLoop<'t> {
             persist_model(dir, &picked);
             push_recent(dir, &spec);
         });
-        if let PickOrigin::Lua {
-            thinking,
-            fast,
-            context_window,
-            reply_tx,
-        } = origin
-        {
-            let reply = self.apply_settings(idx, thinking, fast, context_window);
-            let _ = reply_tx.send(reply);
+        if let PickOrigin::Lua { settings, reply_tx } = origin {
+            self.apply_settings(idx, settings, reply_tx);
         }
     }
 

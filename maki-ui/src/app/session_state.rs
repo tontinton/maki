@@ -1,14 +1,22 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use maki_config::{Effect, SessionDefaults};
+use maki_config::Effect;
 use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
 use maki_storage::StateDir;
-use maki_storage::sessions::{StoredEffect, StoredMode, StoredRule};
+use maki_storage::sessions::{StoredEffect, StoredMode, StoredRule, StoredThinking};
 
 use crate::AppSession;
 
 use super::mode::{Mode, PlanState};
+
+/// What the session asks for, spelled as its host does, whether the model can do it or not.
+#[derive(Clone)]
+pub(crate) struct Asked {
+    pub(crate) model: String,
+    pub(crate) thinking: Option<String>,
+    pub(crate) fast: bool,
+}
 
 pub(crate) struct SessionState {
     /// The session as its host stores it, see [`App::refresh`](super::App::refresh).
@@ -35,19 +43,15 @@ pub(crate) struct SessionState {
     pub mode: Mode,
     pub plan: PlanState,
     pub warnings: Vec<String>,
+    /// The word of the host, under what the tab changed since.
+    pub(crate) asked: Asked,
+    /// What the model makes of the level in `asked`.
     pub thinking: ThinkingConfig,
-    pub pending_thinking: Option<ThinkingConfig>,
-    /// The user picked `thinking` here, so a model switch stops following the
-    /// `provider.models` entry for the model they move to.
+    /// Somebody picked the level, so in a session that starts from this one it follows no
+    /// config either.
     pub thinking_explicit: bool,
-    /// What the config asks for, which a switch resolves the same way the
-    /// session opening did.
-    defaults: SessionDefaults,
     /// What we actually bill and send.
     pub fast: bool,
-    /// A wish parked until discovery answers, so a `/fast` typed while the
-    /// model list is still loading is not thrown on the floor.
-    pub pending_fast: bool,
     pub workflow: bool,
     #[cfg(test)]
     is_touched: bool,
@@ -55,27 +59,22 @@ pub(crate) struct SessionState {
 
 const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
 
-/// The badge, the cost line and the request all read the same gate, so none of
-/// them can advertise a mode this model lacks, or miss one it demands. Fast
-/// comes back split into "on now" and "still waiting", which is the only place
-/// those two bits are derived.
-fn clamp(
-    thinking: ThinkingConfig,
-    fast: bool,
-    model: &Model,
-) -> (ThinkingConfig, Option<ThinkingConfig>, bool, bool) {
-    let opts = RequestOptions {
-        thinking,
-        fast,
-        ..Default::default()
+impl Asked {
+    /// A level this build cannot read is none.
+    fn level(&self) -> ThinkingConfig {
+        let setting = self.thinking.as_deref();
+        let level = setting.and_then(|setting| StoredThinking::parse_setting(setting).ok());
+        level.into()
     }
-    .clamped(model);
-    (
-        opts.thinking,
-        (thinking.is_enabled() && !model.supports_thinking()).then_some(thinking),
-        opts.fast,
-        fast && model.fast_pending(),
-    )
+
+    fn on(&self, model: &Model) -> RequestOptions {
+        let options = RequestOptions {
+            thinking: self.level(),
+            fast: self.fast,
+            ..Default::default()
+        };
+        options.clamped(model)
+    }
 }
 
 impl SessionState {
@@ -83,12 +82,7 @@ impl SessionState {
     /// provider. Deciding again here is exactly how the app and the agent used
     /// to drift apart, so this adopts what it is handed, and the host is told the
     /// same.
-    pub fn from_session(
-        mut session: AppSession,
-        model: &Model,
-        storage: &StateDir,
-        defaults: SessionDefaults,
-    ) -> Self {
+    pub fn from_session(mut session: AppSession, model: &Model, storage: &StateDir) -> Self {
         let catalog_model = model.clone();
         let context_window = session.meta.context_window;
         let model = model
@@ -129,8 +123,12 @@ impl SessionState {
 
         // Saved model may differ from the live one (updated, removed, etc), so
         // reconcile before anyone reads the toggles or prices history with them.
-        let (thinking, pending_thinking, fast, pending_fast) =
-            clamp(session.meta.thinking.into(), session.meta.fast, &model);
+        let asked = Asked {
+            model: model.spec(),
+            thinking: session.meta.thinking.map(|level| level.to_string()),
+            fast: session.meta.fast && model.may_have_fast(),
+        };
+        let RequestOptions { thinking, fast, .. } = asked.on(&model);
         let token_usage = session.token_usage;
         // The host settles the rows it stores.
         let mut rows = session.usage_by_spec().clone();
@@ -147,12 +145,10 @@ impl SessionState {
         let context_size = session.meta.context_size;
 
         Self {
+            asked,
             thinking,
-            pending_thinking,
-            defaults,
             thinking_explicit: session.meta.thinking_explicit,
             fast,
-            pending_fast,
             workflow: session.meta.workflow,
             session: Arc::new(session),
             model,
@@ -182,14 +178,24 @@ impl SessionState {
         std::mem::take(&mut self.is_touched)
     }
 
-    /// What the user asked for, whether or not the model can honour it yet.
-    /// This is the bit that gets persisted.
-    pub fn fast_intent(&self) -> bool {
-        self.fast || self.pending_fast
+    /// The user asked for fast mode, and the model list that says whether the model has it
+    /// is still loading.
+    pub fn pending_fast(&self) -> bool {
+        self.asked.fast && self.model.fast_pending()
     }
 
+    /// What a session that starts from this one gets, whether or not the model can honour
+    /// it yet.
+    pub fn fast_intent(&self) -> bool {
+        self.fast || self.pending_fast()
+    }
+
+    /// The same for the level.
     pub fn thinking_intent(&self) -> ThinkingConfig {
-        self.pending_thinking.unwrap_or(self.thinking)
+        match self.model.supports_thinking() {
+            true => self.thinking,
+            false => self.asked.level(),
+        }
     }
 
     /// The model's own window, before any session cap.
@@ -201,55 +207,29 @@ impl SessionState {
         &self.catalog_model
     }
 
-    pub fn set_fast(&mut self, fast: bool) {
-        (
-            self.thinking,
-            self.pending_thinking,
-            self.fast,
-            self.pending_fast,
-        ) = clamp(self.thinking_intent(), fast, &self.model);
+    pub(crate) fn ask(&mut self, asked: Asked) {
+        self.asked = asked;
+        self.settle();
     }
 
-    /// Somebody chose `level` for this session, so no config moves it any more.
-    pub fn pick_thinking(&mut self, level: ThinkingConfig) {
-        self.thinking = level.clamped(&self.model);
-        self.pending_thinking = None;
-        self.thinking_explicit = true;
+    /// The badge, the cost line and the request all read the same gate, so none of
+    /// them can advertise a mode this model lacks, or miss one it demands.
+    fn settle(&mut self) {
+        let RequestOptions { thinking, fast, .. } = self.asked.on(&self.model);
+        self.thinking = thinking;
+        self.fast = fast;
     }
 
+    /// Also for the model the session has, once more is known of it.
     pub fn update_model(&mut self, model: &Model) {
-        // This also runs on a re-apply with the model the session already has,
-        // where discovery is answering, so only a real switch moves the level.
-        // A switch resolves the level the way the session opening did, so a
-        // model with no entry of its own falls back to what the config asks for
-        // instead of keeping the level of the model it came from. A level the
-        // user picked stays, and what the old model parked steps aside once
-        // something does state a level for the new one.
-        //
-        // A session saved before `provider.models` has no pick flag, so the
-        // fallback is only reached where an entry names a level for one of the
-        // two models. Otherwise a switch would move the level for a config that
-        // never named a model, which it never did before.
-        let entry_names_a_level = maki_config::model_thinking_default(&self.model.spec()).is_some()
-            || maki_config::model_thinking_default(&model.spec()).is_some();
-        if model.spec() != self.model.spec()
-            && !self.thinking_explicit
-            && entry_names_a_level
-            && let Some(level) = self.defaults.thinking_for(&model.spec())
-        {
-            self.pending_thinking = None;
-            self.thinking = level.into();
+        if model.spec() != self.model.spec() {
+            self.asked.model = model.spec();
         }
-        (
-            self.thinking,
-            self.pending_thinking,
-            self.fast,
-            self.pending_fast,
-        ) = clamp(self.thinking_intent(), self.fast_intent(), model);
         self.catalog_model = model.clone();
         self.model = model
             .capped_context(self.context_window)
             .unwrap_or_else(|| model.clone());
+        self.settle();
     }
 
     /// What the host of the session measures against. Under a cap that says nothing of
@@ -259,13 +239,6 @@ impl SessionState {
         if self.context_window.is_none_or(|cap| window < cap) {
             self.catalog_model.context_window = window;
         }
-    }
-
-    /// Sets or lifts this session's context window cap. It reaches the model
-    /// and the agent on the next `update_model`, which takes the uncapped
-    /// model.
-    pub fn set_context_window(&mut self, window: Option<u32>) {
-        self.context_window = window;
     }
 }
 
@@ -336,7 +309,7 @@ mod tests {
     use crate::components::{TEST_CONTEXT_WINDOW, test_model, test_pricing};
     use maki_providers::model::FastSupport;
     use maki_providers::{FastPricing, ModelPricing, ThinkingSupport};
-    use maki_storage::sessions::{Effort, StoredThinking};
+    use maki_storage::sessions::Effort;
     use test_case::test_case;
 
     const RECORDED_COST: f64 = 0.42;
@@ -360,174 +333,11 @@ mod tests {
         "a model that requires thinking must not show, or send, thinking off";
     const USAGE_REATTRIBUTED: &str =
         "usage earned under another model must stay keyed to it, not move onto the adopted one";
-    const A_SWITCH_MOVES_NO_LEVEL_WITHOUT_AN_ENTRY: &str = "a switch must not move the level when no entry names one, or a session saved before provider.models loses what the user set";
-    const A_SWITCH_WITHOUT_AN_ENTRY_FOLLS_BACK: &str = "a model with no entry of its own must fall back to the config level, not keep the level of the model it came from";
-    const SWITCH_FOLLOWS_THE_ENTRY: &str =
-        "a switch follows the entry for the model it moves to, unless the user picked the level";
-    const REAPPLY_LEAVES_THE_LEVEL: &str =
-        "a re-apply carries the model the session already has, so the level must not move";
-    const PARKED_LEVEL_STEPS_ASIDE: &str =
-        "a level parked for a model that could not hold it must not answer for the next one";
 
     fn resumed(session: AppSession, model: &Model) -> SessionState {
-        resumed_with(session, model, SessionDefaults::default())
-    }
-
-    fn resumed_with(session: AppSession, model: &Model, defaults: SessionDefaults) -> SessionState {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
-        SessionState::from_session(session, model, &storage, defaults)
-    }
-
-    /// Every model resolution reads the installed settings, so a test that
-    /// installs one has to put the empty table back.
-    struct RestoreModelSettings;
-
-    impl Drop for RestoreModelSettings {
-        fn drop(&mut self) {
-            maki_config::install_model_settings(None, std::collections::BTreeMap::new());
-        }
-    }
-
-    fn entry_for(spec: &str, level: Effort) {
-        maki_config::install_model_settings(
-            None,
-            std::collections::BTreeMap::from([(
-                spec.to_string(),
-                maki_config::ModelDefaults {
-                    thinking: Some(StoredThinking::Effort { level }),
-                    context_window: None,
-                },
-            )]),
-        );
-    }
-
-    /// A model under another id on the same provider, so a switch has a spec to
-    /// move to.
-    fn model_named(id: &str) -> Model {
-        let mut model = test_model();
-        model.id = id.into();
-        model.thinking_override = Some(ThinkingSupport::Yes);
-        model
-    }
-
-    /// A model with no entry of its own has to fall back to what the config
-    /// asks for, or a switch keeps the level of the model it came from.
-    #[test]
-    fn a_switch_to_a_model_without_an_entry_falls_back() {
-        let _restore = RestoreModelSettings;
-        entry_for("anthropic/configured", Effort::High);
-        let mut session = AppSession::new("anthropic/configured", "/tmp");
-        session.meta.thinking = Some(StoredThinking::Effort {
-            level: Effort::High,
-        });
-        let mut state = resumed_with(
-            session,
-            &model_named("configured"),
-            SessionDefaults {
-                thinking: Some(StoredThinking::Effort { level: Effort::Low }),
-                ..SessionDefaults::default()
-            },
-        );
-        state.update_model(&model_named("other"));
-        assert_eq!(
-            state.thinking,
-            ThinkingConfig::Effort(Effort::Low),
-            "{A_SWITCH_WITHOUT_AN_ENTRY_FOLLS_BACK}"
-        );
-    }
-
-    /// A switch moves the level only where `provider.models` names one. A
-    /// session saved before the table has no pick flag, so without this a
-    /// switch would move the level for a config that never named a model.
-    #[test]
-    fn a_switch_moves_no_level_when_no_entry_names_one() {
-        let _restore = RestoreModelSettings;
-        maki_config::install_model_settings(None, std::collections::BTreeMap::new());
-        let mut session = AppSession::new("anthropic/test-model", "/tmp");
-        session.meta.thinking = Some(StoredThinking::Effort {
-            level: Effort::High,
-        });
-        let mut state = resumed_with(
-            session,
-            &model_named("test-model"),
-            SessionDefaults {
-                thinking: Some(StoredThinking::Effort { level: Effort::Low }),
-                ..SessionDefaults::default()
-            },
-        );
-        state.update_model(&model_named("other"));
-        assert_eq!(
-            state.thinking,
-            ThinkingConfig::Effort(Effort::High),
-            "{A_SWITCH_MOVES_NO_LEVEL_WITHOUT_AN_ENTRY}"
-        );
-    }
-
-    /// A level the config seeded belongs to the model it names, so a switch
-    /// follows it. A level the user picked stays where they put it.
-    #[test_case(false, true ; "a_seeded_level_follows_the_switch")]
-    #[test_case(true, false ; "a_level_the_user_picked_stays")]
-    fn a_model_switch_follows_the_config_entry(explicit: bool, follows: bool) {
-        let _restore = RestoreModelSettings;
-        entry_for("anthropic/target", Effort::High);
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.thinking = Some(StoredThinking::Off);
-        session.meta.thinking_explicit = explicit;
-        let mut state = resumed(session, &model_named("test-model"));
-        state.update_model(&model_named("target"));
-        assert_eq!(
-            state.thinking,
-            if follows {
-                ThinkingConfig::Effort(Effort::High)
-            } else {
-                ThinkingConfig::Off
-            },
-            "{SWITCH_FOLLOWS_THE_ENTRY}"
-        );
-    }
-
-    /// A re-apply carries the model the session already has, which is what
-    /// discovery answering looks like, so the level must not move.
-    #[test]
-    fn a_reapply_with_the_same_model_leaves_the_level_alone() {
-        let _restore = RestoreModelSettings;
-        entry_for("anthropic/test-model", Effort::High);
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.thinking = Some(StoredThinking::Off);
-        let mut state = resumed(session, &model_named("test-model"));
-        state.update_model(&model_named("test-model"));
-        assert_eq!(
-            state.thinking,
-            ThinkingConfig::Off,
-            "{REAPPLY_LEAVES_THE_LEVEL}"
-        );
-    }
-
-    /// What the old model parked was held back because it could not hold it, so
-    /// an entry for the model it moves to beats it.
-    #[test]
-    fn an_entry_beats_the_level_parked_for_the_old_model() {
-        let _restore = RestoreModelSettings;
-        entry_for("anthropic/target", Effort::Medium);
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.thinking = Some(StoredThinking::Effort {
-            level: Effort::High,
-        });
-        let mut blind = test_model();
-        blind.thinking_override = Some(ThinkingSupport::No);
-        let mut state = resumed(session, &blind);
-        assert_eq!(
-            state.pending_thinking,
-            Some(ThinkingConfig::Effort(Effort::High)),
-            "{PARKED_LEVEL_STEPS_ASIDE}"
-        );
-        state.update_model(&model_named("target"));
-        assert_eq!(
-            state.thinking,
-            ThinkingConfig::Effort(Effort::Medium),
-            "{PARKED_LEVEL_STEPS_ASIDE}"
-        );
+        SessionState::from_session(session, model, &storage)
     }
 
     /// An old session: counters, no per-model breakdown.
@@ -627,7 +437,7 @@ mod tests {
             output: test_pricing().output,
         });
         let state = resumed(session, &model);
-        assert_eq!((state.fast, state.pending_fast), (fast, pending));
+        assert_eq!((state.fast, state.pending_fast()), (fast, pending));
         assert_eq!(
             state.cost,
             Some(if fast { FAST_INPUT_RATE } else { LIST_PRICE })
@@ -644,13 +454,13 @@ mod tests {
         let mut model = test_model();
         model.supports_fast_override = Some(FastSupport::Pending);
         let mut state = resumed(session, &model);
-        assert_eq!((state.fast, state.pending_fast), (false, true));
+        assert_eq!((state.fast, state.pending_fast()), (false, true));
         if switch {
             model.id = UNRESOLVABLE_MODEL.into();
         }
         model.supports_fast_override = Some(support);
         state.update_model(&model);
-        assert_eq!((state.fast, state.pending_fast), (fast, pending));
+        assert_eq!((state.fast, state.pending_fast()), (fast, pending));
     }
 
     #[test]
@@ -658,12 +468,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let session = make_plan_session(Some(StoredMode::Plan), None);
-        let state = SessionState::from_session(
-            session,
-            &test_model(),
-            &storage,
-            SessionDefaults::default(),
-        );
+        let state = SessionState::from_session(session, &test_model(), &storage);
         assert_eq!(state.mode, Mode::Plan);
         assert!(state.plan.path().is_some(), "plan path should be allocated");
     }
@@ -674,12 +479,7 @@ mod tests {
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let session =
             make_plan_session(Some(StoredMode::Plan), Some("/nonexistent/plan.md".into()));
-        let state = SessionState::from_session(
-            session,
-            &test_model(),
-            &storage,
-            SessionDefaults::default(),
-        );
+        let state = SessionState::from_session(session, &test_model(), &storage);
         assert_eq!(state.mode, Mode::Plan);
         let path = state.plan.path().expect("plan path should be allocated");
         assert_ne!(path, Path::new("/nonexistent/plan.md"));
@@ -697,12 +497,7 @@ mod tests {
             Some(StoredMode::Plan),
             Some(plan_file.to_string_lossy().into_owned()),
         );
-        let state = SessionState::from_session(
-            session,
-            &test_model(),
-            &storage,
-            SessionDefaults::default(),
-        );
+        let state = SessionState::from_session(session, &test_model(), &storage);
         assert_eq!(state.mode, Mode::Plan);
         assert_eq!(state.plan.path(), Some(plan_file.as_path()));
     }
@@ -715,8 +510,7 @@ mod tests {
         let mut session = make_plan_session(Some(StoredMode::Build), None);
         session.model = "openai/gpt-5".into();
 
-        let state =
-            SessionState::from_session(session, &resolved, &storage, SessionDefaults::default());
+        let state = SessionState::from_session(session, &resolved, &storage);
 
         assert_eq!(state.model.spec(), resolved.spec());
     }
@@ -726,12 +520,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let session = make_plan_session(Some(StoredMode::Build), None);
-        let state = SessionState::from_session(
-            session,
-            &test_model(),
-            &storage,
-            SessionDefaults::default(),
-        );
+        let state = SessionState::from_session(session, &test_model(), &storage);
         assert_eq!(state.mode, Mode::Build);
         assert!(state.plan.path().is_none());
     }
@@ -772,7 +561,7 @@ mod tests {
         state.update_model(&test_model());
         assert_eq!(state.model.context_window, CAP);
 
-        state.set_context_window(None);
+        state.context_window = None;
         state.update_model(&test_model());
         assert_eq!(state.model.context_window, TEST_CONTEXT_WINDOW);
         assert_eq!(state.context_window, None);
@@ -813,7 +602,11 @@ mod tests {
         let mut state = resumed(session, &model);
         assert_eq!(state.thinking, ThinkingConfig::Off);
 
-        state.set_fast(false);
+        let slow = Asked {
+            fast: false,
+            ..state.asked.clone()
+        };
+        state.ask(slow);
         model.thinking_override = Some(ThinkingSupport::Yes);
         state.update_model(&model);
 

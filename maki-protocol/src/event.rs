@@ -633,13 +633,27 @@ pub struct AttachedClient {
     pub subscriber: Subscriber,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What a host offers of a model, by its own catalog and settings. A fact it leaves out
+/// it does not know yet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     /// `provider/model`.
     pub spec: String,
     /// What the host calls the provider, if not by the name in `spec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_name: Option<String>,
+    /// In tokens, under no cap of a session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// The thinking levels to pick from, cheapest first. Empty if it does not think,
+    /// and without `off` if it always does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
+    /// Whether it reads images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

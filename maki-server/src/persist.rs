@@ -56,7 +56,7 @@ pub use held::{hold_queued_prompts, runs_on_enter};
 #[cfg(any(test, feature = "testing"))]
 pub use recorder::GAP;
 pub(crate) use recorder::WeakRecorder;
-pub use recorder::{Asked, Draft, Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
+pub use recorder::{Draft, Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";

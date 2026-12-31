@@ -24,9 +24,8 @@ use maki_protocol::{
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
 use maki_server::LocalWork;
-use maki_server::persist::Asked;
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SessionMeta, StoredThinking, StoredWriters};
+use maki_storage::sessions::{SessionMeta, StoredWriters};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
@@ -370,13 +369,7 @@ fn said(view: &SessionView) -> Said {
         plan_written: plan.is_some_and(|plan| plan.shown),
         ..SessionMeta::default()
     };
-    // Nobody hears of it, see [`SessionPort::ask_for`].
-    let asked = Asked {
-        thinking: StoredThinking::Off,
-        thinking_explicit: false,
-        fast: false,
-    };
-    Said::starting(&meta, asked)
+    Said::starting(&meta)
 }
 
 fn refused(message: impl Into<String>) -> ApiError {
@@ -671,7 +664,7 @@ mod tests {
     };
     use maki_providers::{Message, Model, ModelTier};
     use maki_storage::StateDir;
-    use maki_storage::sessions::Effort;
+    use maki_storage::sessions::{Effort, StoredThinking};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use strum::IntoEnumIterator;
@@ -977,7 +970,6 @@ mod tests {
             | Action::NewSession(_)
             | Action::OpenFork(_)
             | Action::ChangeModel(_)
-            | Action::ReapplyModel
             | Action::RebuildModel
             | Action::RefreshProvider { .. }
             | Action::AssignTier(..)
@@ -1064,6 +1056,34 @@ mod tests {
         assert!(screen.contains(CWD), "{screen}");
     }
 
+    /// This machine knows the model as well, and its host serves it in another way.
+    #[test]
+    fn what_a_model_can_do_is_the_word_of_its_host() {
+        const LOW: &str = "low";
+        settings_of_this_machine();
+        let mut there = There::open(SessionView {
+            models: vec![ModelInfo {
+                spec: KNOWN_MODEL.into(),
+                context_window: Some(WINDOW),
+                levels: Some(vec![LOW.into(), HIGH.into()]),
+                fast: Some(true),
+                images: Some(false),
+                ..ModelInfo::default()
+            }],
+            ..view_with(config())
+        });
+        let model = KNOWN_MODEL.to_owned();
+        there.app.change(ConfigChange::Model { model });
+
+        let state = there.app.model_state();
+        assert_eq!(state["context_window"], WINDOW);
+        assert_eq!(state["supports_fast"], true);
+        let levels = state["thinking_options"].as_array().unwrap();
+        let levels: Vec<_> = levels.iter().map(|level| &level["name"]).collect();
+        assert_eq!(levels, [LOW, HIGH]);
+        assert!(!there.app.state.model.supports_vision());
+    }
+
     /// A pick says the model and nothing else, as the host finds the level itself.
     #[test]
     fn a_picked_model_brings_no_level_of_this_machine() {
@@ -1072,7 +1092,7 @@ mod tests {
             models: [HOSTS_MODEL, KNOWN_MODEL]
                 .map(|spec| ModelInfo {
                     spec: spec.into(),
-                    provider_name: None,
+                    ..ModelInfo::default()
                 })
                 .into(),
             ..view_with(config())
@@ -1113,7 +1133,7 @@ mod tests {
         let mut there = There::open(SessionView {
             models: vec![ModelInfo {
                 spec,
-                provider_name: None,
+                ..ModelInfo::default()
             }],
             ..view_with(config())
         });
@@ -1307,7 +1327,7 @@ mod tests {
             let mut there = There::open(SessionView {
                 models: vec![ModelInfo {
                     spec: KNOWN_MODEL.into(),
-                    provider_name: None,
+                    ..ModelInfo::default()
                 }],
                 ..view_with(config())
             });
@@ -1783,7 +1803,6 @@ mod tests {
                 reply: oneshot::channel().0,
             },
             Action::ChangeModel(name()),
-            Action::ReapplyModel,
             Action::RebuildModel,
             Action::RefreshProvider { slug: name() },
             Action::AssignTier(name(), tier),

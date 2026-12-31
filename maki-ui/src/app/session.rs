@@ -20,7 +20,7 @@ use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
 use maki_providers::{Message, Model, RequestOptions};
-use maki_server::persist::{Asked, Draft, Recorder, hold_queued_prompts, unnamed_tasks};
+use maki_server::persist::{Draft, Recorder, hold_queued_prompts, unnamed_tasks};
 use maki_server::{last_cut, stored_message_id};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, SessionMeta, StoredWriters};
@@ -202,9 +202,7 @@ impl App {
         if let Some(mailbox) = self.live_mailbox() {
             mailbox.give_back_wake();
         }
-        let Kept { draft, asked, .. } = self.kept();
-        leaving.draft = Some(draft);
-        leaving.asked = Some(asked);
+        leaving.draft = Some(self.kept().draft);
         // Of a session whose agent died, whose queue the panel has no more.
         leaving
             .waiting
@@ -227,11 +225,6 @@ impl App {
                 path: path.to_path_buf(),
                 shown: state.plan.is_ready(),
             }),
-            asked: Asked {
-                thinking: state.thinking_intent().into(),
-                thinking_explicit: state.thinking_explicit,
-                fast: state.fast_intent(),
-            },
         }
     }
 
@@ -680,15 +673,15 @@ impl App {
         self.refresh();
         let mut copy = AppSession::clone(&self.state.session);
         let state = &self.state;
-        let Kept { plan, asked, .. } = self.kept();
+        let plan = self.kept().plan;
         let meta = SessionMeta {
             mode: Some(state.mode.into()),
             plan_written: plan.as_ref().is_some_and(|plan| plan.shown),
             plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
             context_window: state.context_window,
-            thinking: Some(asked.thinking),
-            thinking_explicit: asked.thinking_explicit,
-            fast: asked.fast,
+            thinking: Some(state.thinking_intent().into()),
+            thinking_explicit: state.thinking_explicit,
+            fast: state.fast_intent(),
             workflow: state.workflow,
             ..copy.meta.clone()
         };
@@ -895,8 +888,7 @@ impl App {
             self.end_for_plugins(SessionEndReason::Load);
         }
         self.take_permissions(&session.meta);
-        self.state =
-            SessionState::from_session(session, model, &self.storage, self.session_defaults);
+        self.state = SessionState::from_session(session, model, &self.storage);
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
         }
@@ -935,16 +927,16 @@ mod tests {
             app.set_fast(false).unwrap();
         }
         assert!(!app.state.fast);
-        assert_eq!(app.state.pending_fast, !cancel);
-        assert_eq!(app.kept().asked.fast, !cancel);
+        assert_eq!(app.state.pending_fast(), !cancel);
+        assert_eq!(app.session_config().fast, !cancel);
         assert_eq!(app.blank_session().session.meta.fast, !cancel);
 
         let mut model = app.state.model.clone();
         model.supports_fast_override = Some(FastSupport::Supported);
         app.state.update_model(&model);
         assert_eq!(app.state.fast, !cancel);
-        assert!(!app.state.pending_fast);
-        assert_eq!(app.kept().asked.fast, !cancel);
+        assert!(!app.state.pending_fast());
+        assert_eq!(app.session_config().fast, !cancel);
     }
 
     #[test]
@@ -962,6 +954,6 @@ mod tests {
             assert_eq!(app.status_bar.flash_text(), Some(expected));
             assert!(!app.state.fast);
         }
-        assert!(!app.state.pending_fast);
+        assert!(!app.state.pending_fast());
     }
 }

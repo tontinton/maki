@@ -1414,7 +1414,7 @@ mod tests {
 
         let models = [OFFERED, SWITCHED_TO].map(|spec| ModelInfo {
             spec: spec.into(),
-            provider_name: None,
+            ..ModelInfo::default()
         });
         let models = models.into();
         host.push(told(2, SessionEvent::Models { models }));

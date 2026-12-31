@@ -27,7 +27,7 @@ use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_lua::EventHandle;
 use maki_protocol::{AskKinds, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber};
 use maki_providers::Model;
-use maki_server::persist::{Asked, Recorder};
+use maki_server::persist::Recorder;
 use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -41,7 +41,7 @@ use self::host::TabHost;
 pub(crate) use self::host::{HostUpdate, Resync, Told};
 pub(crate) use self::remote::{Left, RemoteTab, Unanswered};
 use self::settings::Said;
-pub(crate) use self::settings::{DRAFT_GAP, Kept};
+pub(crate) use self::settings::{DRAFT_GAP, Kept, apply_change};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 #[cfg(test)]
 use self::spoken::Spoken;
@@ -82,7 +82,6 @@ pub(crate) struct TabStart {
     /// As the catalog has it, before the session's cap.
     pub(crate) model: Model,
     pub(crate) config: SessionConfig,
-    pub(crate) asked: Asked,
     pub(crate) permissions: Arc<PermissionManager>,
 }
 
@@ -93,7 +92,6 @@ impl TabStart {
             claimed,
             model: app.state.catalog_model().clone(),
             config: app.session_config(),
-            asked: app.kept().asked,
             permissions: Arc::clone(&app.permissions),
         }
     }
@@ -280,13 +278,11 @@ impl TabQueue {
     /// The tab shows the host's settings under its own changes the host has
     /// not shown yet, and the host announced new ones or refused a change.
     pub(crate) fn follow_config(&self, app: &mut App) {
-        self.sync_config(app.session_config());
-        let Some(shown) = self.shown_config() else {
-            return;
-        };
-        if shown != app.session_config() {
+        if let Some(shown) = self.shown_config()
+            && shown != app.session_config()
+        {
             self.sync_kept(app.kept(), DRAFT_GAP);
-            self.adopted_config(app.adopt_config(&shown));
+            app.show_config(&shown);
             self.adopted_plan(app.kept().plan);
         }
     }
@@ -333,7 +329,6 @@ fn attach_session(
         claimed: Claimed { claim, is_on_disk },
         model,
         config,
-        asked,
         permissions,
     } = start;
     let id = claim.id();
@@ -352,7 +347,6 @@ fn attach_session(
         claim,
         stored: Arc::clone(&opened),
         is_on_disk,
-        asked,
         model,
         config: config.clone(),
         permissions,
@@ -368,7 +362,7 @@ fn attach_session(
     let (queue, queue_feed, posted) = shared_queue::queue(Some(shared_queue::Start {
         host: Arc::clone(&session) as _,
         config,
-        said: Said::starting(&opened.meta, asked).holding_wakes(),
+        said: Said::starting(&opened.meta).holding_wakes(),
     }));
     let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
@@ -446,7 +440,8 @@ pub(crate) mod tests {
     };
     use maki_config::project::{self, TrustMode};
     use maki_config::{
-        Effect, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey, load_permissions,
+        Effect, ModelDefaults, PermissionRule, PermissionsConfig, ProjectConfig, SessionDefaults,
+        ToolKey, install_model_settings, load_permissions,
     };
     use maki_lua::agent_autocmd::HostEvent;
     use maki_lua::test_support::{
@@ -468,7 +463,9 @@ pub(crate) mod tests {
     use maki_server::persist::StorageWriter;
     use maki_server::{AttachedStack, HostParams, LocalHost};
     use maki_storage::id::SessionRef;
-    use maki_storage::sessions::{SESSIONS_DIR, StoredEffect, StoredThinking};
+    use maki_storage::sessions::{
+        Effort, SESSIONS_DIR, StoredEffect, StoredThinking, THINKING_ADAPTIVE,
+    };
     use maki_storage::usage::{flush, usage_scan};
     use maki_storage::{StateDir, paths};
     use serde_json::json;
@@ -596,6 +593,7 @@ maki.api.register_tool({
     const RULE_COMMAND: &str = "git log";
     const STILL_ALLOWED: &str = "the rule went, and its work still runs unasked";
     const OWN_RULES: &str = "a session keeps the rules its own user gave it";
+    const NAMES_A_LEVEL: &str = "which level goes with a model is for the host to say";
     const ANSWERS_BACK: &str = "a tab must not answer what another client set";
     const DELEGATE_TOOL: &str = "delegate_probe";
     const DELEGATE_CALL: &str = "toolu_delegate";
@@ -710,11 +708,6 @@ maki.api.register_tool({
             let model = model_slot.load().model.clone();
             let (session, claimed) = open.split();
             let start = TabStart {
-                asked: Asked {
-                    thinking: StoredThinking::Off,
-                    thinking_explicit: false,
-                    fast: false,
-                },
                 session: Arc::new(session),
                 claimed,
                 config: SessionConfig {
@@ -887,6 +880,7 @@ maki.api.register_tool({
             mcp: None,
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
+            defaults: SessionDefaults::default(),
             host_prompt: HostPrompt::default(),
         };
         AgentDeps {
@@ -2662,6 +2656,57 @@ maki.api.register_tool({
         assert_eq!(Phone::attach(&handles).view.plan_file, None);
     }
 
+    /// `provider.models` names a level for both models. The tab says the model alone and
+    /// shows what its host makes of that.
+    #[test_case(None, Effort::Low ; "of_the_config")]
+    #[test_case(Some(Effort::Medium), Effort::Medium ; "of_the_user")]
+    fn a_tab_never_names_a_level_the_user_did_not_pick(picked: Option<Effort>, level: Effort) {
+        let _runtime = enter_runtime();
+        let named = |level| ModelDefaults {
+            thinking: Some(StoredThinking::Effort { level }),
+            context_window: None,
+        };
+        let levels = [
+            (test_model().spec(), named(Effort::High)),
+            (SPEC_B.to_owned(), named(Effort::Low)),
+        ];
+        install_model_settings(None, levels.into());
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        load_blank(&mut app, &mut handles);
+        if let Some(picked) = picked {
+            app.set_thinking(picked.as_str()).unwrap();
+        }
+
+        let model = SPEC_B.to_owned();
+        app.change(ConfigChange::Model { model });
+        assert_eq!(app.state.model.spec(), SPEC_B);
+        let on_b = |update: &HostUpdate| {
+            is_told(
+                update,
+                |event| matches!(event, SessionEvent::Config { config } if config.model == SPEC_B),
+            )
+        };
+        let mut announced = 0;
+        while app.is_switching() {
+            let is_config = |update: &HostUpdate| matches!(update, HostUpdate::Config { .. });
+            let said = told_until(&mut handles, is_config);
+            announced += said.iter().filter(|update| on_b(update)).count();
+            take(&mut app, &handles, said);
+        }
+        assert_eq!(app.state.thinking, ThinkingConfig::Effort(level));
+
+        app.sync_host();
+        app.set_title(NAMED.into());
+        let said = told_until(&mut handles, |update| {
+            is_told(update, |event| matches!(event, SessionEvent::Title { .. }))
+        });
+        announced += said.iter().filter(|update| on_b(update)).count();
+        assert_eq!(announced, 1, "{NAMES_A_LEVEL}");
+        let told = Phone::attach(&handles).view.config;
+        assert_eq!(told, Some(app.session_config()));
+    }
+
     /// The folder was gone by the time the host looked. Another client moves the session on.
     #[test]
     fn a_folder_the_host_refused_hides_no_later_one() {
@@ -2909,7 +2954,6 @@ maki.api.register_tool({
             claim,
             stored: Arc::clone(&app.state.session),
             is_on_disk,
-            asked: app.kept().asked,
             model: test_model(),
             config: app.session_config(),
             permissions: test_permissions(),
@@ -3263,12 +3307,12 @@ maki.api.register_tool({
         let (mut handles, _model_slot) = stub_spawn();
         let mut app = test_app();
         app.set_mode(Mode::Plan);
-        app.state.thinking = ThinkingConfig::Adaptive;
+        app.set_thinking(THINKING_ADAPTIVE).unwrap();
 
         attach_own(&mut handles, &mut app);
         let id = app.state.session.id;
         let seed = AgentSeed::live(id).expect(SEED_NOT_LIVE);
-        assert_eq!(seed.chat_opts(), app.request_options());
+        assert_eq!(seed.chat_opts().thinking, ThinkingConfig::Adaptive);
         assert_eq!(
             AgentSeed::background_write_block(id).as_deref(),
             Some(BACKGROUND_PLAN_WRITE_DENIED)
@@ -3319,9 +3363,8 @@ maki.api.register_tool({
         let (provider, reported) = recorder();
         let mut app = test_app();
         let mut handles = open_for(&mut app, RefusesModelB { provider });
-        app.state.update_model(&named_model(MODEL_A));
-
-        handles.queue.sync_config(app.session_config());
+        let model = named_model(MODEL_A).spec();
+        handles.queue.change(ConfigChange::Model { model });
 
         assert_eq!(
             drive_turn(&mut handles, &reported, 1, FIRST_PROMPT),
@@ -3339,8 +3382,8 @@ maki.api.register_tool({
         let kept = app.state.model.spec();
         let mut handles = open_for(&mut app, RefusesModelB { provider });
         app.state.update_model(&named_model(MODEL_B));
-
-        handles.queue.sync_config(app.session_config());
+        let model = SPEC_B.to_owned();
+        handles.queue.change(ConfigChange::Model { model });
         push_prompt(&handles, 1, FIRST_PROMPT);
 
         while app.state.model.spec() != kept {

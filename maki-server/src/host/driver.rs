@@ -25,6 +25,7 @@ use maki_agent::{
     Envelope, InputId, InputSource, McpCommand, RunTotals, SessionDefaults, SessionEndReason,
     SessionSpend, SubagentInfo,
 };
+use maki_config::model_thinking_default;
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
     ClientKind, Command, CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor,
@@ -103,9 +104,8 @@ pub(super) struct Opening {
     pub(super) mode: Mode,
     pub(super) defaults: SessionDefaults,
     /// What the config asks for, which gives each model its thinking level
-    /// until somebody picks one. `None` for an attached session, whose frontend
-    /// settles it.
-    pub(super) configured: Option<SessionDefaults>,
+    /// until somebody picks one.
+    pub(super) configured: SessionDefaults,
     /// What the user has to hear about how the session opened.
     pub(super) notices: Vec<String>,
     pub(super) is_thinking_picked: bool,
@@ -275,16 +275,13 @@ pub(super) struct Driver {
     settled: SessionTotals,
     pricing: Option<Pricing>,
     defaults: SessionDefaults,
-    /// See [`Opening::configured`].
     /// See [`Opening::notices`], and what the session itself said since, like that its model
     /// cannot be reached. The first client with a user gets them, since no catch-up tells
     /// of one. `None` once it did.
     notices: Option<Vec<String>>,
-    configured: Option<SessionDefaults>,
+    /// See [`Opening::configured`].
+    configured: SessionDefaults,
     is_thinking_picked: bool,
-    /// The subscriptions of the frontend in this process, whose user
-    /// [asks](Request::Asked) for a level. It gets another when it was gone for long.
-    frontend: Vec<SubscriptionId>,
     commands: SessionCommands,
     /// Taken once its servers are up, when their prompts join `commands`.
     mcp_pending: Option<McpHandle>,
@@ -512,7 +509,6 @@ impl Driver {
             configured,
             notices: Some(notices),
             is_thinking_picked,
-            frontend: Vec::new(),
             commands,
             mcp_pending: mcp.clone(),
             mcp,
@@ -1457,10 +1453,6 @@ impl Driver {
             } => {
                 let rebinding = rebind.clone();
                 let subscription = self.subscribe(subscriber, resume, rebind);
-                let is_frontend = |id| self.frontend.contains(id);
-                if rebinding.as_ref().is_some_and(is_frontend) && !is_frontend(&subscription.id) {
-                    self.frontend.push(subscription.id.clone());
-                }
                 if let Err(unclaimed) = reply.send(subscription)
                     && rebinding.as_ref() != Some(&unclaimed.id)
                 {
@@ -1503,7 +1495,6 @@ impl Driver {
                     self.on_request(request);
                 }
             }
-            Request::Asked(asked) => self.recorder.ask_for(asked),
             Request::Detach {
                 subscription,
                 reply,
@@ -1539,7 +1530,6 @@ impl Driver {
     pub(super) fn subscribe_frontend(&mut self, subscriber: Subscriber) -> Subscription {
         let subscription = self.subscribe(subscriber, None, None);
         self.log.hold_wakes(&subscription.id, true);
-        self.frontend.push(subscription.id.clone());
         subscription
     }
 
@@ -1757,8 +1747,8 @@ impl Driver {
         }
     }
 
-    /// What a prompt queues as. One an in-process frontend built runs as
-    /// built, under the mode and workflow it was built in.
+    /// What a prompt queues as. One an in-process frontend built keeps the mode and
+    /// workflow it was built in.
     fn queued_work(
         &self,
         input: PromptInput,
@@ -1833,7 +1823,12 @@ impl Driver {
             }
             return Err(ended(&self.session));
         }
-        if let Some(local) = local {
+        if let Some(mut local) = local {
+            // It runs on the level of now, also if the host moved that a moment ago.
+            if let LocalInput::Prompt { input, .. } = &mut local.input {
+                input.thinking = self.defaults.thinking.into();
+                input.fast = self.defaults.fast;
+            }
             if let Lifecycle::Running(runtime) = &mut self.lifecycle {
                 runtime.number_past(local.run);
             }
@@ -2139,18 +2134,17 @@ impl Driver {
             })?;
         let mut defaults = self.defaults;
         let mut is_picked = self.is_thinking_picked;
-        let is_wish = matches!(
-            change,
-            ConfigChange::Thinking { .. } | ConfigChange::Fast { .. }
-        );
         match change {
             ConfigChange::Model { model: spec } => {
                 let switched = model.ok_or_else(|| internal(&UNRESOLVED_MODEL))?;
+                // Or it would come back by itself on a later switch, at its price.
+                defaults.fast &= switched.may_have_fast() || spec == config.model;
                 runtime
                     .switch_model(switched)
                     .map_err(|_| ended(&self.session))?;
-                defaults.thinking = self.level_on(&spec);
+                defaults.thinking = self.level_on(&config.model, &spec);
                 config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
+                config.fast = defaults.fast;
                 config.model = spec;
             }
             ConfigChange::Mode { mode } => {
@@ -2168,7 +2162,7 @@ impl Driver {
                 let picked = thinking.as_deref().map(parse_thinking).transpose()?;
                 is_picked = picked.is_some();
                 self.recorder.pick_thinking(is_picked);
-                defaults.thinking = picked.or_else(|| self.configured?.thinking_for(&config.model));
+                defaults.thinking = picked.or_else(|| self.configured.thinking_for(&config.model));
                 config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
             }
             ConfigChange::Fast { on } => {
@@ -2187,9 +2181,6 @@ impl Driver {
         runtime.set_chat_opts(chat_options(&defaults));
         self.defaults = defaults;
         self.is_thinking_picked = is_picked;
-        if is_wish && !self.frontend.contains(by) {
-            self.recorder.outdate_wish();
-        }
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Config { config });
         Ok(CommandAck::Accepted)
@@ -2316,12 +2307,15 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// The thinking level of the session on the model `spec`: what the config
-    /// asks for there, unless somebody picked one.
-    fn level_on(&self, spec: &str) -> Option<StoredThinking> {
-        self.configured
-            .filter(|_| !self.is_thinking_picked)
-            .map_or(self.defaults.thinking, |asked| asked.thinking_for(spec))
+    /// The thinking level of the session once it goes from the model `from` to `to`: what
+    /// the config asks for there, unless somebody picked one. A config that names no level
+    /// for either of the two moves none, or a session stored before anybody could pick one
+    /// would lose its own.
+    fn level_on(&self, from: &str, to: &str) -> Option<StoredThinking> {
+        let is_named = |spec| model_thinking_default(spec).is_some();
+        let follows = from != to && !self.is_thinking_picked && (is_named(from) || is_named(to));
+        let configured = follows.then(|| self.configured.thinking_for(to)).flatten();
+        configured.or(self.defaults.thinking)
     }
 
     /// A switch the session could not connect leaves it on the model it
@@ -2335,7 +2329,7 @@ impl Driver {
         if config.model == kept {
             return;
         }
-        self.defaults.thinking = self.level_on(&kept);
+        self.defaults.thinking = self.level_on(&config.model, &kept);
         let config = SessionConfig {
             model: kept,
             thinking: self.defaults.thinking.map(|thinking| thinking.to_string()),

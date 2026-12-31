@@ -5,6 +5,7 @@ use std::sync::Arc;
 use maki_agent::CompactTrigger;
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
+use maki_protocol::ConfigChange;
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
 
@@ -101,8 +102,9 @@ impl App {
             }
             "/cd" => self.cmd_cd(&cmd.args),
             "/yolo" => {
-                let enabled = self.permissions.toggle_yolo();
-                let msg = if enabled { YOLO_ON_MSG } else { YOLO_OFF_MSG };
+                let on = !self.permissions.is_yolo();
+                self.change(ConfigChange::Yolo { on });
+                let msg = if on { YOLO_ON_MSG } else { YOLO_OFF_MSG };
                 self.flash(msg.into());
                 vec![]
             }
@@ -110,7 +112,7 @@ impl App {
             "/fast" => {
                 match self.set_fast(!self.state.fast_intent()) {
                     Ok(()) => self.flash(
-                        if self.state.pending_fast {
+                        if self.state.pending_fast() {
                             FAST_PENDING_MSG
                         } else if self.state.fast {
                             FAST_ON_MSG
@@ -125,7 +127,8 @@ impl App {
             }
             "/context" => self.cmd_context(&cmd.args),
             "/workflow" => {
-                self.state.workflow = !self.state.workflow;
+                let on = !self.state.workflow;
+                self.change(ConfigChange::Workflow { on });
                 self.flash(
                     if self.state.workflow {
                         WORKFLOW_ON_MSG
@@ -316,7 +319,7 @@ impl App {
             return vec![];
         };
         let catalog = self.state.catalog_context_window();
-        self.set_context_window(cap);
+        self.change(ConfigChange::ContextWindow { tokens: cap });
         self.flash(match cap {
             Some(n) if n < catalog => format!("context window: {n} tokens for this session"),
             Some(n) => format!(
@@ -324,7 +327,7 @@ impl App {
             ),
             None => format!("context window restored to {catalog}"),
         });
-        vec![Action::ReapplyModel]
+        vec![]
     }
 
     fn cmd_context_model(&mut self, arg: &str) -> Vec<Action> {

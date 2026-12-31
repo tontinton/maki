@@ -768,8 +768,15 @@ starts before its config lands runs with the wrong one.
   session could not connect gives the old level back. A level in a `StartConfig` or a
   `ConfigChange::Thinking` is a choice, which stays on every later switch and, once a run
   used it, on a `Resume`. A `ConfigChange::Thinking` that names no level takes the choice
-  back, which a `Resume` knows once a run came after it. A session that a frontend attached
-  leaves this to its frontend, which sends the level it wants as a change of its own.
+  back, which a `Resume` knows once a run came after it. A switch between two models that
+  `provider.models` names no level for moves none, nor does one the config has none for. All
+  of this holds for a session that a frontend attached as well, so no client works out a level.
+- **`Config` says what was asked for**, also if the model does less of it. The agent cuts it to
+  the model for each request, and a client for what it shows. So a level outlives a model that
+  does not think. Fast mode does not: a switch to a model without it turns it off, or it would
+  come back later at its price.
+- **A client offers what `ModelInfo` says** of the model: its window, its levels, fast mode and
+  images. A fact the host left out is not known yet, and then the client goes by its own catalog.
 - **A model switched to in mid-run answers the next turn** of that run, on every host. It
   waits for the next run if it is of another provider, if only one of the two models thinks,
   or if it needs another frame. One that cannot be reached leaves the session on the model it
@@ -1474,11 +1481,11 @@ waiting for the next prompt.
   folder, the plan file, the draft or the task list. A hold is the exception and belongs to its
   sender.
 - **A client says only what its own user changed.** It never answers what another one set, or two
-  tabs on one session would answer each other for good. The one exception is the thinking level
-  after a switch of the model, which the host leaves to its frontend (decision 24). Each tab names
-  its own once, and nobody answers a level. A TUI sends its draft when its input box changed, at
-  once and then at most every 200 ms, and what was held back before it leaves the session. It does
-  not show another client's draft, plan file or folder yet, and says nothing about them.
+  tabs on one session would answer each other for good. A setting goes out as the user picks it,
+  also if the tab shows it already, and the tab shows it until the host answered. A TUI sends
+  its draft when its input box changed, at once and then at most every 200 ms, and what was held
+  back before it leaves the session. It does not show another client's draft, plan file or
+  folder yet, and says nothing about them.
 - **Drafts have acks of their own.** One comes with every keystroke, and they would push out the
   acks of prompts. A draft that is resent sets nothing again, or it would replace what another
   client typed since.
@@ -1693,17 +1700,12 @@ a tab.
   the box, the prompts that wait behind a rewind or that the host may not have got to, those the
   user took back, the tasks he deleted, and the settings and the plan file he changed that the host
   has yet to show. What the host showed already is not in there, so a tab that is behind undoes
-  nothing another client set. A thinking level or fast mode another client set goes over the tab's
-  until its user picks again. Prompts keep the order they were typed in, and one a plugin dropped is
+  nothing another client set. Prompts keep the order they were typed in, and one a plugin dropped is
   not stored. The agent names that one (`AgentEvent::Steered::item`). The host then stores what the
   session still says until it ended, also after `/new`. A quit and a `/reload` wait 3 s for that.
   Then they take each session as it is, and whatever its agent says later goes nowhere.
 - **A restored prompt of an MCP server** is resolved again, since the file has only its text. If the
   server is not up yet, the text goes into the input box and nothing is sent.
-- **What the user asked his model for** is what a tab's file keeps of the thinking level and fast
-  mode. `Config` says what the model runs, and one that cannot do the level yet runs another. So the
-  TUI tells its host the wish with a request in process (`LocalSession::ask_for`), which no wire has:
-  for any other client the host settles the level (decision 24).
 - **A session somebody only looks at** keeps its file byte by byte. What the open changed, like
   a repaired message, a price, or in a tab a model that is gone, stays in memory and goes out
   with the first real change. `maki -c` still goes on with it, since a TUI that opens it moves the

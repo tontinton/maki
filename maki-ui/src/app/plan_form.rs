@@ -295,7 +295,7 @@ impl App {
         let parallel = self.plan_form.parallel();
         self.plan_form.reset();
         self.state.plan = PlanState::None;
-        self.state.mode = Mode::Build;
+        self.set_mode(Mode::Build);
 
         let mut actions = if clear_context {
             self.reset_session()
