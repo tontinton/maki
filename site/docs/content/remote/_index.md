@@ -36,7 +36,17 @@ A host ends by itself 30 minutes after it was last needed. It stays while a clie
 
 `maki serve stop` cuts off a run. A TUI or an editor that is still open connects again and starts a new host, which reads the config anew.
 
-A host gets the env of a login, because your login shell starts it (`$SHELL -l -c`). So a key or base URL you export in a shell profile, like `ANTHROPIC_API_KEY` in `~/.profile`, reaches every session. Variables that only the starting shell has, like a project's direnv exports or a one-off `export`, stay out. From that shell the login shell takes `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `XDG_*`, `TERM` and `SSH_CONNECTION`. When `SHELL` is unset, or the login shell does not get to Maki within 15 seconds, the host starts on that list alone and Maki warns on stderr. A profile that execs another shell has this effect too.
+A host gets the env you have after `ssh`, because your shell starts it as an interactive login shell (`$SHELL -l -i -c`). So a key you export in `~/.profile`, like `ANTHROPIC_API_KEY`, reaches every session, and so do the tools that `.bashrc` or `.zshrc` sets up, like those of nvm or pyenv. As after `ssh`, bash reads `.bashrc` only if your profile sources it.
+
+Variables that only the starting shell has, like a project's direnv exports or a one-off `export`, stay out. From that shell your shell takes `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `XDG_*`, `TERM` and `SSH_CONNECTION`.
+
+Your shell runs without a terminal here. An rc file that starts tmux or another shell, or that waits for something, never gets to Maki. The host then takes the next way in this list, and Maki warns on stderr:
+
+1. The interactive login shell, for up to 10 seconds
+2. A plain login shell (`$SHELL -l -c`), until 15 seconds after the start
+3. The variables above alone, also when `SHELL` is unset
+
+What a shell started before it was given up on is ended with it. To keep such a line in your rc file, run it only on a terminal: `[ -t 0 ] && exec fish`. What the shell printed on stderr is in the log of the host.
 
 The host then loads its folder's config, `.env` files included. Put a key for one project in that project's `.maki/.env`, or sign in with `maki auth login`.
 

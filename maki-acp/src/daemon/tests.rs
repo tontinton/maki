@@ -3,14 +3,15 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,13 +30,14 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::io::{AsyncReadExt, duplex, split};
 use tokio::process::Command as Process;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, pause, resume, sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::host::{IDLE_LIMIT, Listening};
 use super::socket::{Place, connect};
-use super::start::{Launcher, StartError, canonical, greeted};
+use super::start::{HOST_BEGINS, INTERACTIVE_LIMIT, Launcher, StartError, canonical, greeted};
 use super::{
     FAILED_STARTS_MAX, HostDialer, Status, Wants, bridge, live_sessions, status, stop, stop_if_idle,
 };
@@ -389,19 +391,28 @@ const ENV_FILE: &str = "env";
 const ARGS_FILE: &str = "args";
 const STARTS_FILE: &str = "starts";
 const SCRIPT_MODE: u32 = 0o755;
-/// What a login shell does with `-l -c SCRIPT`, after its profile.
-const RUNS: &str = "eval \"$3\"";
+const ALIVE_FILE: &str = "alive";
+/// What a shell does with the script of its `-c`, the last argument, after its profile.
+const RUNS: &str = "for script do :; done\neval \"$script\"";
 const LONG_NAP: &str = "sleep 1000";
 const BROKEN: &str = "init.lua: unexpected symbol";
+const NO_JOB_CONTROL: &str = "bash: no job control in this shell";
 const NOT_STARTED: &str = "the host was not started";
 const WRONG_ENV: &str = "the host runs on another env";
+const TOO_LATE: &str = "a shell that was gone held up the start";
+const OUTLIVED: &str = "a shell that was given up on left a process running";
 
 fn script(at: &Path, body: &str) {
     fs::write(at, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(at, Permissions::from_mode(SCRIPT_MODE)).unwrap();
 }
 
-/// A fake maki, and a client whose login shell has `profile`.
+/// What only an interactive login shell does.
+fn interactive(does: &str) -> String {
+    format!("case \"$*\" in '-l -i -c '*)\n{does}\n;; esac")
+}
+
+/// A fake maki, and a client whose shell has `profile`.
 struct Launch {
     rig: Rig,
     dir: PathBuf,
@@ -483,6 +494,77 @@ async fn a_host_starts_by_the_login_shell(name: &str, expected: Option<&str>) {
     assert_eq!(args, format!("host\n--socket\n{socket}\n--\n{folder}\n"));
 }
 
+/// As nvm, pyenv and cargo do in a `.bashrc` or `.zshrc`.
+#[tokio::test]
+async fn a_host_has_what_only_an_interactive_shell_exports() {
+    let launch = Launch::telling();
+    let rc_file = interactive(&format!("export {KEY_VAR}={LOGIN_KEY}"));
+
+    launch.start(Some(&format!("{rc_file}\n{RUNS}"))).await;
+
+    let found = launch.var(KEY_VAR);
+    assert_eq!(found.as_deref(), Some(LOGIN_KEY), "{WRONG_ENV}");
+}
+
+/// It costs the host what it sets up itself, not the keys of the profile.
+#[test_case("exit 1" ; "ends")]
+#[test_case("exec /bin/sh" ; "execs_another_shell")]
+#[test_case(&format!("{LONG_NAP} & exit 1") ; "leaves_a_job_that_holds_its_output")]
+#[tokio::test]
+async fn an_rc_file_that_never_gets_to_the_host_leaves_it_the_login_env(does: &str) {
+    let launch = Launch::telling();
+    let starts = launch.dir.join(STARTS_FILE);
+    let rc_file = interactive(&format!("echo 1 >>'{}'\n{does}", starts.display()));
+    let begun = Instant::now();
+
+    let profile = format!("export {KEY_VAR}={LOGIN_KEY}\n{rc_file}\n{RUNS}");
+    launch.start(Some(&profile)).await;
+
+    assert!(begun.elapsed() < INTERACTIVE_LIMIT, "{TOO_LATE}");
+    let found = launch.var(KEY_VAR);
+    assert_eq!(found.as_deref(), Some(LOGIN_KEY), "{WRONG_ENV}");
+    assert_eq!(launch.starts(), 1);
+}
+
+/// Its jobs lead groups of their own after a `set -m`, and only a system with `/proc` finds
+/// those. They hold a fifo open, whose reader reads the end once nothing holds it any more.
+/// The clock runs ahead once they are up, and only to the limit of that shell.
+#[tokio::test]
+async fn an_rc_file_that_hangs_is_ended_with_its_jobs() {
+    let launch = Launch::telling();
+    let alive = launch.dir.join(ALIVE_FILE);
+    let made = Process::new("mkfifo").arg(&alive).status().await;
+    assert!(made.unwrap().success());
+    let groups = match cfg!(target_os = "linux") {
+        true => "set -m",
+        false => ":",
+    };
+    let holds = format!("(exec 9>{}; {LONG_NAP})", alive.display());
+    let rc_file = interactive(&format!("exec bash -c '{groups}; {holds} & {LONG_NAP}'"));
+    let (opened, up) = oneshot::channel();
+    let (gone, all_gone) = oneshot::channel();
+    thread::spawn(move || {
+        let mut alive = File::open(alive).unwrap();
+        let _ = opened.send(());
+        gone.send(alive.read_to_end(&mut Vec::new()).is_ok())
+    });
+
+    let begun = Instant::now();
+    let profile = format!("export {KEY_VAR}={LOGIN_KEY}\n{rc_file}\n{RUNS}");
+    let runs_ahead = async {
+        up.await.unwrap();
+        pause();
+        sleep_until(begun + INTERACTIVE_LIMIT).await;
+        resume();
+    };
+    tokio::join!(launch.start(Some(&profile)), runs_ahead);
+
+    let found = launch.var(KEY_VAR);
+    assert_eq!(found.as_deref(), Some(LOGIN_KEY), "{WRONG_ENV}");
+    let all_gone = timeout(HANG_GUARD, all_gone).await;
+    assert!(matches!(all_gone, Ok(Ok(true))), "{OUTLIVED}");
+}
+
 /// The paused clock runs the wait out as soon as the shell keeps the test waiting.
 #[test_case(Some("exit 1") ; "a_shell_that_fails")]
 #[test_case(Some("exec /bin/sh") ; "a_profile_that_execs_another_shell")]
@@ -520,6 +602,23 @@ async fn a_host_that_does_not_come_up_says_why() {
         panic!("{failed:?}");
     };
     assert_eq!((log.as_str(), launch.starts()), (BROKEN, 2));
+}
+
+/// An interactive shell without a terminal complains, and the log has that too.
+#[tokio::test]
+async fn the_shell_is_no_reason_why_a_host_failed() {
+    let launch = Launch::new(&format!(
+        "printf '\\0maki host\\0'\necho '{HOST_BEGINS}' >&2\necho '{BROKEN}' >&2\nexit 1"
+    ));
+    let launcher = launch.launcher(Some(&format!("echo '{NO_JOB_CONTROL}' >&2\n{RUNS}")));
+    let (place, folder) = (launch.rig.place(), launch.rig.folder());
+
+    let failed = reached(launcher.reach(&place, &folder, true)).await;
+
+    let Err(StartError::Exited { log, .. }) = failed else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(log, BROKEN);
 }
 
 /// Else a client that stays would start it over and over.

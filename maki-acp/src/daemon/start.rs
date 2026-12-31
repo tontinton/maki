@@ -7,32 +7,33 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use maki_agent::child_guard::sigkill_process_group;
 use maki_storage::eprintln;
 use rustix::io::write;
-use rustix::process::setsid;
+use rustix::process::{Pid, getpgid, getsid, setsid};
 use rustix::stdio::{dup2_stdout, stdout};
 use shell_words::quote;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::process::{Child, Command};
-use tokio::time::{sleep, timeout};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{debug, info, warn};
 
-use super::renew;
 use super::socket::{self, Place, SocketError};
+use super::{as_pid, renew};
 
 /// The hidden command a host runs as.
 pub const HOST_COMMAND: &str = "host";
 pub const SOCKET_FLAG: &str = "--socket";
 /// Ends the options, so no folder reads as one.
 const END_OF_OPTIONS: &str = "--";
-/// What a host takes of the env of the client that starts it. The login shell runs on it
-/// alone, and so does the host when no login shell gets it started. A name ending in `*`
+/// What a host takes of the env of the client that starts it. The user's shell runs on it
+/// alone, and so does the host when no shell gets it started. A name ending in `*`
 /// takes every variable it starts. `SSH_CONNECTION` lets a login name the site it runs on.
 const BASE_ENV: &[&str] = &[
     "HOME",
@@ -50,17 +51,40 @@ const BASE_ENV: &[&str] = &[
 ];
 const ENV_PREFIX_MARK: char = '*';
 const SHELL_VAR: &str = "SHELL";
-const LOGIN_ARGS: [&str; 2] = ["-l", "-c"];
+/// As after `ssh`: an interactive shell comes first, since most rc files stop at once in any
+/// other, ahead of what sets up nvm, pyenv or cargo. One that execs another shell or waits
+/// for something never gets to the host, and the plain login shell is next.
+const SHELL_TRIES: [ShellTry; 2] = [
+    ShellTry {
+        args: &["-l", "-i", "-c"],
+        limit: INTERACTIVE_LIMIT,
+        lacks: None,
+    },
+    ShellTry {
+        args: &["-l", "-c"],
+        limit: SHELLS_LIMIT,
+        lacks: Some(NO_RC_FILE),
+    },
+];
 /// The host goes to its folder by itself.
 const LAUNCH_DIR: &str = "/";
-/// What a host says first on its stdout, so its starter knows that the login shell got
-/// there. NULs keep apart what the profile prints.
+/// What a host says first on its stdout, so its starter knows that the shell got there. NULs
+/// keep apart what the profile prints.
 const STARTED: &[u8] = b"\0maki host\0";
+/// Where the words of the host begin in its log, after those of the shell. An interactive one
+/// complains about its missing terminal, which is no reason why a host failed.
+pub(super) const HOST_BEGINS: &str = "maki: the host starts";
 const NUL: u8 = b'\0';
 const DEV_NULL: &str = "/dev/null";
-/// A profile that hangs, like on a network mount, must not hold the start. A heavy one on
-/// a loaded machine still gets through, since without it the host misses the user's keys.
-const LOGIN_LIMIT: Duration = Duration::from_secs(15);
+const PROC: &str = "/proc";
+/// For all shells together. A profile that hangs, like on a network mount, must not hold the
+/// start. A heavy one on a loaded machine still gets through, since without it the host
+/// misses the user's keys.
+const SHELLS_LIMIT: Duration = Duration::from_secs(15);
+/// Leaves some of [`SHELLS_LIMIT`] to the plain login shell.
+pub(super) const INTERACTIVE_LIMIT: Duration = Duration::from_secs(10);
+/// How long the last words of a shell that ended may take to get here.
+const LAST_WORDS_LIMIT: Duration = Duration::from_secs(1);
 /// A host answers a client once its plugins are loaded, which the first start of a folder
 /// may have to install.
 const REACH_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -68,6 +92,7 @@ const POLL: Duration = Duration::from_millis(50);
 const LOG_MODE: u32 = 0o600;
 const OLD_LOG_EXTENSION: &str = "log.1";
 const LOG_TAIL_LINES: usize = 20;
+const NO_RC_FILE: &str = "maki: the interactive shell did not start the host, so it runs without what only an rc file like .bashrc or .zshrc sets up";
 const BASE_ENV_ONLY: &str = "maki: the login shell did not start the host, so it runs without what your shell profile exports";
 
 #[derive(Debug, Error)]
@@ -88,6 +113,15 @@ pub enum StartError {
     },
     #[error("the maki host of {0} did not answer in time, see {1}")]
     Silent(PathBuf, PathBuf),
+}
+
+/// One way to have the user's shell start the host.
+struct ShellTry {
+    args: &'static [&'static str],
+    /// Counted from the first try.
+    limit: Duration,
+    /// What to tell the user if this one got there.
+    lacks: Option<&'static str>,
 }
 
 /// What every host runs, whoever asked for it.
@@ -181,32 +215,37 @@ impl Launcher {
         }
     }
 
-    /// By the user's login shell, which gives it the keys of his profile, or without it
-    /// when that does not get there in time.
+    /// By the user's shell, which gives it his keys and tools, or without it when that does
+    /// not get there in time.
     pub(super) async fn start(&self, place: &Place, folder: &Path) -> Result<Child, StartError> {
         let spawn_failed = |e| StartError::Spawn(folder.into(), e);
         place.make_dir()?;
         let log = new_log(&place.log()).map_err(spawn_failed)?;
-        if let Some(mut login) = self.login(place, folder)? {
-            login.stderr(log.try_clone().map_err(spawn_failed)?);
-            match login.spawn() {
-                Ok(mut shell) => {
-                    if timeout(LOGIN_LIMIT, says_started(&mut shell)).await == Ok(true) {
-                        return Ok(shell);
+        let shell = self.base_env.iter().find(|(name, _)| name == SHELL_VAR);
+        if let Some((_, shell)) = shell {
+            let script = self.script(place, folder)?;
+            let begun = Instant::now();
+            for ShellTry { args, limit, lacks } in SHELL_TRIES {
+                let mut command = Command::new(shell);
+                command
+                    .args(args)
+                    .arg(&script)
+                    .stdout(Stdio::piped())
+                    .stderr(log.try_clone().map_err(spawn_failed)?);
+                match self.detached(&mut command).spawn() {
+                    Ok(shell) => {
+                        if let Some(host) = as_host(shell, begun + limit).await {
+                            if let Some(lacks) = lacks {
+                                tell(lacks);
+                            }
+                            return Ok(host);
+                        }
                     }
-                    if let Some(pid) = shell.id() {
-                        sigkill_process_group(pid);
-                    }
-                    let _ = shell.wait().await;
+                    Err(error) => warn!(%error, ?args, "the shell did not run"),
                 }
-                Err(error) => warn!(%error, "the login shell did not run"),
             }
         }
-        warn!("{BASE_ENV_ONLY}");
-        // Read by the client of a bridge, which has no log. A TUI may draw by now.
-        if !io::stdin().is_terminal() {
-            eprintln!("{BASE_ENV_ONLY}");
-        }
+        tell(BASE_ENV_ONLY);
         let mut host = Command::new(&self.executable);
         host.args([HOST_COMMAND, SOCKET_FLAG])
             .arg(place.socket())
@@ -217,30 +256,23 @@ impl Launcher {
         self.detached(&mut host).spawn().map_err(spawn_failed)
     }
 
-    /// `None` without a `SHELL`.
-    fn login(&self, place: &Place, folder: &Path) -> Result<Option<Command>, StartError> {
-        let shell = self.base_env.iter().find(|(name, _)| name == SHELL_VAR);
-        let Some((_, shell)) = shell else {
-            return Ok(None);
-        };
+    /// What a shell runs to become the host.
+    fn script(&self, place: &Place, folder: &Path) -> Result<String, StartError> {
         let word = |path: &Path| {
             let word = path.to_str().map(quoted);
             word.ok_or_else(|| StartError::NotUtf8(path.into()))
         };
-        let script = format!(
+        Ok(format!(
             "exec {} {HOST_COMMAND} {SOCKET_FLAG} {} {END_OF_OPTIONS} {}",
             word(&self.executable)?,
             word(place.socket())?,
             word(folder)?,
-        );
-        let mut login = Command::new(shell);
-        login.args(LOGIN_ARGS).arg(script).stdout(Stdio::piped());
-        self.detached(&mut login);
-        Ok(Some(login))
+        ))
     }
 
-    /// In a session of its own, so it outlives the terminal and an ssh logout, and leads a
-    /// process group that can be killed with all in it.
+    /// In a session of its own, so it outlives the terminal and an ssh logout, and can be
+    /// killed with all in it. No terminal belongs to that session, so nothing in it can ask on
+    /// one or be stopped by it.
     fn detached<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         let env = self.base_env.iter().map(|(name, value)| (name, value));
         command
@@ -288,20 +320,70 @@ pub fn quoted(word: &str) -> String {
     parts.join(r"\\")
 }
 
-/// Tells the starter that the login shell got here, if it still listens. Nobody reads the
-/// stdout after that, and a write to a pipe without a reader is an error.
+/// Tells the starter that the shell got here, if it still listens. Nobody reads the stdout
+/// after that, and a write to a pipe without a reader is an error.
 pub fn say_started() -> io::Result<()> {
     let _ = write(stdout(), STARTED);
     dup2_stdout(OpenOptions::new().write(true).open(DEV_NULL)?)?;
+    eprintln!("{HOST_BEGINS}");
     Ok(())
 }
 
-/// `false` once its output ended. Reads no further than the word, since a job the profile
-/// left running may hold the output open for good.
+/// For the log, and for the client of a bridge, which has none. A TUI may draw by now.
+fn tell(warning: &str) {
+    warn!("{warning}");
+    if !io::stdin().is_terminal() {
+        eprintln!("{warning}");
+    }
+}
+
+/// The host that `shell` turned into by `deadline`. One that did not is ended with all it
+/// began, since the next one begins the same again.
+async fn as_host(mut shell: Child, deadline: Instant) -> Option<Child> {
+    // Gone once the shell was waited for.
+    let pid = shell.id();
+    if timeout_at(deadline, says_started(&mut shell)).await == Ok(true) {
+        return Some(shell);
+    }
+    if let Some(pid) = pid {
+        end_session(pid);
+    }
+    None
+}
+
+/// Kills all in the session that `leader` began. After a `set -m` in an rc file every job
+/// leads a group of its own. A system without `/proc` only finds the leader's group.
+fn end_session(leader: u32) {
+    sigkill_process_group(leader);
+    let Some(session) = as_pid(leader) else {
+        return;
+    };
+    let processes = fs::read_dir(PROC).into_iter().flatten().flatten();
+    let groups = processes
+        .filter_map(|entry| Pid::from_raw(entry.file_name().to_str()?.parse().ok()?))
+        .filter(|pid| getsid(Some(*pid)) == Ok(session))
+        .filter_map(|pid| getpgid(Some(pid)).ok());
+    for group in groups {
+        sigkill_process_group(group.as_raw_nonzero().get().cast_unsigned());
+    }
+}
+
+/// `false` once the shell ended without the word, or closed its output.
 async fn says_started(shell: &mut Child) -> bool {
     let Some(printed) = shell.stdout.take() else {
         return false;
     };
+    let mut said = pin!(has_started(printed));
+    tokio::select! {
+        started = &mut said => started,
+        // All it said is in the pipe by now. A job it left may hold that open for good.
+        _ = shell.wait() => timeout(LAST_WORDS_LIMIT, said).await == Ok(true),
+    }
+}
+
+/// Reads no further than the word, since a job the profile left running may hold the output
+/// open for good.
+async fn has_started(printed: ChildStdout) -> bool {
     let mut printed = BufReader::new(printed);
     let mut said = Vec::new();
     loop {
@@ -350,9 +432,7 @@ fn new_log(log: &Path) -> io::Result<File> {
 fn log_tail(log: &Path) -> String {
     let text = fs::read(log).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
+    let own = text.rsplit_once(HOST_BEGINS).map_or(&*text, |(_, own)| own);
+    let lines: Vec<&str> = own.lines().filter(|line| !line.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(LOG_TAIL_LINES)..].join("\n")
 }
