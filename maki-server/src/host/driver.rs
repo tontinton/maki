@@ -28,11 +28,11 @@ use maki_agent::{
 use maki_config::model_thinking_default;
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
-    ClientKind, Command, CommandAck, CommandKey, CommittedMessage, ConfigChange, Cursor,
-    DraftWriters, DropReason, EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
-    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind,
-    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
+    ClientKind, Command, CommandAck, CommandKey, ConfigChange, Cursor, DraftWriters, DropReason,
+    EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
+    QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig,
+    SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind, Subscriber,
+    Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -46,6 +46,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use self::wake::due;
 use super::acks::Acks;
+use super::earlier::committed;
 use super::inboxes::Inboxes;
 use super::lists::Lists;
 use super::log::{EventLog, Gone};
@@ -438,13 +439,7 @@ impl Driver {
         let offered = commands.list().0;
         log.publish(None, None, SessionEvent::Commands { commands: offered });
         lists.tell(&mut log);
-        let messages: Vec<CommittedMessage> = history
-            .into_iter()
-            .map(|mut message| CommittedMessage {
-                id: projection::named(&mut message, || MessageId(mint())),
-                message: message.into(),
-            })
-            .collect();
+        let messages = committed(history);
         let last_message = messages.last().map(|committed| committed.id.clone());
         if !messages.is_empty() {
             let reset = SessionEvent::HistoryReset {
@@ -2433,7 +2428,7 @@ impl Driver {
             .view
             .thread(origin.as_ref())
             .and_then(|thread| thread.calls.get(&call))
-            .and_then(|state| state.call.raw_input.clone())
+            .and_then(|state| state.call.raw_input.as_deref().cloned())
             .unwrap_or_default();
         let ask = Ask::Permission(Box::new(PermissionAsk {
             tool_call: call.clone(),

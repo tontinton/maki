@@ -1,8 +1,8 @@
 //! The `!` and `!!` lines of the user. The host of the session runs them in its folder, and
 //! tells every client what they print.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use maki_agent::ToolInput;
 use maki_agent::user_shell::told_as;
@@ -78,19 +78,22 @@ pub(crate) struct SentLine {
 
 /// The transcript with each command where it ran. The message that tells the model of one came
 /// later, and would show it twice. A command whose place was cut goes last.
-pub(super) fn with_shells(transcript: Vec<CommittedMessage>, shells: &[ShellRun]) -> Vec<Message> {
-    let rows = |is_here: &dyn Fn(Option<&MessageId>) -> bool| -> Vec<Message> {
+pub(super) fn with_shells<'a>(
+    transcript: &'a [CommittedMessage],
+    shells: &[ShellRun],
+) -> Vec<Cow<'a, Message>> {
+    let rows = |is_here: &dyn Fn(Option<&MessageId>) -> bool| -> Vec<Cow<'a, Message>> {
         let here = shells.iter().filter(|shell| is_here(shell.after.as_ref()));
-        here.map(row_of).collect()
+        here.map(row_of).map(Cow::Owned).collect()
     };
     let last =
         rows(&|after| after.is_some_and(|after| transcript.iter().all(|told| told.id != *after)));
     let mut messages = rows(&|after| after.is_none());
     for CommittedMessage { id, message } in transcript {
         if !shells.iter().any(|shell| shell.id.0 == id.0) {
-            messages.push(Arc::unwrap_or_clone(message));
+            messages.push(Cow::Borrowed(message.as_ref()));
         }
-        messages.extend(rows(&|after| after == Some(&id)));
+        messages.extend(rows(&|after| after == Some(id)));
     }
     messages.extend(last);
     messages
@@ -236,7 +239,7 @@ mod tests {
             ran("sh-4", Some("sh-2")),
             ran("sh-5", Some("cut")),
         ];
-        let messages = with_shells(transcript, &shells);
+        let messages = with_shells(&transcript, &shells);
         let ids = messages.iter().filter_map(|it| it.message_id.as_deref());
         let expected = ["sh-1", "m-1", "sh-2", "sh-3", "sh-4", "m-2", "sh-5"];
         assert_eq!(ids.collect::<Vec<_>>(), expected);

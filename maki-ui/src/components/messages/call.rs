@@ -56,7 +56,7 @@ impl CallRow {
                 .map(|line| BufferSnapshot::from_arc(Arc::new(vec![line]))),
             annotation: notes(call, model),
             input: None,
-            raw_input: call.raw_input.clone().map(Arc::new),
+            raw_input: call.raw_input.clone(),
             output: call
                 .output
                 .as_ref()

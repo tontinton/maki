@@ -585,7 +585,7 @@ mod tests {
             tool: TOOL.into(),
             status: ToolStatus::Done,
             summary: Some(TEXT.into()),
-            raw_input: Some(json!({ "command": TEXT })),
+            raw_input: Some(Arc::new(json!({ "command": TEXT }))),
             annotation: Some(TEXT.into()),
             allowed_by: Some(PLUGIN.into()),
             written_path: Some(PATH.into()),

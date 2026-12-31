@@ -430,7 +430,8 @@ pub struct ToolCall {
     pub status: ToolStatus,
     /// What the call is about, plain.
     pub summary: Option<String>,
-    pub raw_input: Option<Value>,
+    /// Shared like `output`, as a written file is in here whole.
+    pub raw_input: Option<Arc<Value>>,
     /// The notes beside the header in one string: what the call started
     /// with, then what its result says, like `120s timeout · 12 lines`. A
     /// moved call has no deadline, so it loses its timeout.

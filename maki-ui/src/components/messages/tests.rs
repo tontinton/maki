@@ -150,7 +150,7 @@ fn running(id: &str, tool: &str) -> ToolCall {
 
 fn running_command(id: &str) -> ToolCall {
     ToolCall {
-        raw_input: Some(serde_json::json!({ "command": "true" })),
+        raw_input: Some(Arc::new(serde_json::json!({ "command": "true" }))),
         ..running(id, BASH_TOOL_NAME)
     }
 }
@@ -2140,7 +2140,7 @@ fn tool_start_propagates_raw_input(pre_pending: bool) {
         pending(&mut panel, "t1", BASH_TOOL_NAME);
     }
     let started = ToolCall {
-        raw_input: Some(serde_json::json!({"command": "echo"})),
+        raw_input: Some(Arc::new(serde_json::json!({"command": "echo"}))),
         ..running("t1", BASH_TOOL_NAME)
     };
     show(&mut panel, &started);

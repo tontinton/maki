@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use futures::FutureExt;
+use futures::future::maybe_done;
 use maki_agent::agent::publish_live_history;
+use maki_agent::channel::try_recv;
 use maki_agent::headless::Connector;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{
@@ -177,6 +180,13 @@ impl TabSession {
         }
     }
 
+    /// Draws the session as its host opened it, right behind [`Self::apply_to_app`].
+    pub(crate) fn show_opened(&mut self, app: &mut App) {
+        if let Ok(HostUpdate::Resync(told)) = try_recv(&mut self.host_rx) {
+            app.show_opened(told);
+        }
+    }
+
     /// Connects the session's model again at its next run, which is how a
     /// login or new provider settings reach it.
     pub(crate) fn reconnect(&self, app: &App) {
@@ -216,6 +226,7 @@ impl TabSession {
         // Repoint the app at the new queue before the restored items go in,
         // so they land where the new host serves them.
         self.apply_to_app(app);
+        self.show_opened(app);
         app.flush_restored_queue();
         old.cancel_all();
         let session = old.mailbox.session_id();
@@ -369,10 +380,14 @@ fn attach_session(
     #[cfg(test)]
     let host = host.telling_drains(restored.spoken.speaker());
     let (ended, let_go) = CancelToken::new();
-    let task = AbortOnDropHandle::new(tokio::spawn(async move {
+    let mut serving = Box::pin(maybe_done(async move {
         let _ended = ended;
         host.serve(session, events).await;
     }));
+    // The host has its catch-up ready, so the first step reads all of it, and the tab has the
+    // session ahead of its first frame, see [`TabSession::show_opened`].
+    let _ = (&mut serving).now_or_never();
+    let task = AbortOnDropHandle::new(tokio::spawn(serving));
 
     TabSession {
         restored,

@@ -1,6 +1,7 @@
 //! Rebuilds display messages from stored sessions. Tool outputs get syntax
 //! highlighted, missing outputs fall back to plain text from `ToolResult`.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,8 +21,7 @@ use crate::markdown::{TRUNCATION_PREFIX, truncate_output};
 
 use crate::selection::{DocPos, RowPos, Selection};
 use jiff::Timestamp;
-use maki_agent::diff::{DiffLine, compute_hunks};
-use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
+use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::user_shell::read_told;
 use maki_agent::{
@@ -35,10 +35,11 @@ use maki_protocol::{
 };
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{StoredSubagent, StoredThinking};
+use maki_storage::sessions::StoredThinking;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
+use serde_json::Value;
 
 use crate::repaint::{Cadence, Dirty};
 
@@ -932,9 +933,10 @@ impl Chat {
     }
 }
 
-pub fn history_to_display(
-    messages: &[Message],
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
+/// The rows of `messages`. `call_row` has those of the calls as their host tells of them.
+pub fn history_to_display<M: Borrow<Message>>(
+    messages: &[M],
+    call_row: impl Fn(&str) -> Option<CallRow>,
     tool_output_lines: &ToolOutputLines,
     clock_format: ClockFormat,
 ) -> Vec<DisplayMessage> {
@@ -944,7 +946,7 @@ pub fn history_to_display(
         let msg = match item {
             DisplayItem::Message(msg) => msg,
             DisplayItem::ObservationLine { index, text } => {
-                let message = &messages[index];
+                let message: &Message = messages[index].borrow();
                 display.push(task_notice(
                     text.to_owned(),
                     observation_detail(message).map(|text| NoticeDetail {
@@ -1005,64 +1007,15 @@ pub fn history_to_display(
                         ContentBlock::ToolUse {
                             id, name, input, ..
                         } => {
-                            let static_name = name.as_str();
-                            let tool_call: Option<Box<dyn ToolInvocation>> = ToolRegistry::global()
-                                .get(name)
-                                .and_then(|entry| entry.try_parse(input));
-                            let tool_call = tool_call.as_deref();
-                            // A call no tool took never started, so it had none live either.
-                            let summary = tool_call
-                                .map(|call| call.start_header().into_ready().text())
-                                .unwrap_or_default();
-                            let (status, result_text) = results
-                                .get(id.as_str())
-                                .map(|(err, text)| {
-                                    let s = if *err {
-                                        ToolStatus::Error
-                                    } else {
-                                        ToolStatus::Success
-                                    };
-                                    (s, Some(&**text))
-                                })
-                                .unwrap_or((ToolStatus::Success, None));
-                            let stored = tool_outputs.get(id.as_str());
-                            let (text, truncated_lines, tool_output, note) = build_loaded_tool(
-                                static_name,
-                                &summary,
-                                stored.cloned(),
-                                result_text,
-                                tool_output_lines,
-                            );
-                            let mut annotation = tool_call.and_then(|call| call.start_annotation());
-                            if let Some(note) = note {
-                                append_annotation(&mut annotation, &note);
-                            }
-                            display.push(DisplayMessage {
-                                role: DisplayRole::Tool(Box::new(ToolRole {
-                                    id: id.clone(),
-                                    status,
-                                    name: static_name.into(),
-                                })),
-                                text,
-                                images: Vec::new(),
-                                tool_input: None,
-                                tool_raw_input: Some(Arc::new(input.clone())),
-                                tool_output,
-                                annotation,
-                                plan_path: None,
-                                timestamp: tool_clock(msg, clock_format),
-                                turn_usage: None,
-                                truncated_lines,
-                                render_snapshot: None,
-                                render_header: None,
-                                snapshot_theme_gen: 0,
-                                thinking_expanded: false,
-                                movable: false,
-                                background: None,
-                                detail: None,
-                                detail_expanded: false,
-                                task_end: None,
-                            });
+                            let mut row = match call_row(id) {
+                                Some(call) => call.into_message(tool_output_lines),
+                                None => {
+                                    let result = results.get(id.as_str()).copied();
+                                    untold_row(id, name, input, result, tool_output_lines)
+                                }
+                            };
+                            row.timestamp = tool_clock(msg, clock_format);
+                            display.push(row);
                         }
                         _ => {}
                     }
@@ -1073,18 +1026,42 @@ pub fn history_to_display(
     display
 }
 
-/// The rows of the calls that opened `subagents` name their models, ahead of any other note.
-pub(crate) fn note_models(rows: &mut [DisplayMessage], subagents: &[StoredSubagent]) {
-    for subagent in subagents {
-        let row = rows.iter_mut().rfind(
-            |row| matches!(&row.role, DisplayRole::Tool(tool) if tool.id == subagent.tool_use_id),
-        );
-        if let (Some(row), Some(model)) = (row, &subagent.model) {
-            let note = row.annotation.replace(model.clone());
-            if let Some(note) = note {
-                append_annotation(&mut row.annotation, &note);
-            }
-        }
+/// The row of a call its host says nothing of, from what the model read.
+fn untold_row(
+    id: &str,
+    tool: &str,
+    input: &Value,
+    result: Option<(bool, &str)>,
+    tool_output_lines: &ToolOutputLines,
+) -> DisplayMessage {
+    let known = ToolRegistry::global().get(tool);
+    let call = known.and_then(|known| known.try_parse(input));
+    // A call no tool took never started, so it had none live either.
+    let summary = call
+        .as_ref()
+        .map(|call| call.start_header().into_ready().text())
+        .unwrap_or_default();
+    let (is_error, result) = result.unwrap_or_default();
+    let (text, truncated_lines, tool_output, note) =
+        build_loaded_tool(tool, &summary, result, tool_output_lines);
+    let mut annotation = call.and_then(|call| call.start_annotation());
+    if let Some(note) = note {
+        append_annotation(&mut annotation, &note);
+    }
+    let role = DisplayRole::Tool(Box::new(ToolRole {
+        id: id.to_owned(),
+        status: match is_error {
+            true => ToolStatus::Error,
+            false => ToolStatus::Success,
+        },
+        name: tool.into(),
+    }));
+    DisplayMessage {
+        tool_raw_input: Some(Arc::new(input.clone())),
+        tool_output,
+        annotation,
+        truncated_lines,
+        ..DisplayMessage::new(role, text)
     }
 }
 
@@ -1094,7 +1071,7 @@ fn shell_row(msg: &Message, tool_output_lines: &ToolOutputLines) -> Option<Displ
     let command = command_of(msg.display_text.as_deref()?)?;
     let (output, is_error) = read_told(command, msg.first_text_content()?)?;
     let (text, truncated_lines, tool_output, annotation) =
-        build_loaded_tool(SHELL_TOOL, command, None, Some(output), tool_output_lines);
+        build_loaded_tool(SHELL_TOOL, command, output, tool_output_lines);
     let status = match is_error {
         true => ToolStatus::Error,
         false => ToolStatus::Success,
@@ -1161,58 +1138,23 @@ pub(crate) fn restore_item_for(
     })
 }
 
-/// Mirrors the live `tool_done` path so restored sessions
-/// look the same as streamed ones.
+/// The text, the lines left out of it, the output and the note of a row that shows `result`.
 fn build_loaded_tool(
     tool: &str,
     summary: &str,
-    reconstructed: Option<Arc<ToolOutput>>,
-    result_text: Option<&str>,
+    result: &str,
     tool_output_lines: &ToolOutputLines,
 ) -> (String, usize, Option<Arc<ToolOutput>>, Option<String>) {
-    match reconstructed {
-        Some(output) => {
-            let annotation = output.annotation().or_else(|| diff_stat(&output));
-            (summary.to_owned(), 0, Some(output), annotation)
-        }
-        None => {
-            let result = result_text.unwrap_or("");
-            if result.is_empty() {
-                return (summary.to_owned(), 0, None, None);
-            }
-            // Kept like `tool_done` keeps it, so a restore can be built from
-            // this message when it scrolls into view.
-            let output = Arc::new(ToolOutput::Plain(result.into()));
-            let annotation = output.annotation();
-            let tr = truncate_output(result, tool_output_lines.get(tool));
-            (
-                format!("{summary}\n{}", tr.kept),
-                tr.skipped,
-                Some(output),
-                annotation,
-            )
-        }
+    if result.is_empty() {
+        return (summary.to_owned(), 0, None, None);
     }
-}
-
-/// The lines an edit added and removed. Its plugin says so live, and the session keeps only
-/// the texts.
-fn diff_stat(output: &ToolOutput) -> Option<String> {
-    let ToolOutput::Diff { before, after, .. } = output else {
-        return None;
-    };
-    let (mut added, mut removed) = (0, 0);
-    for line in compute_hunks(before, after)
-        .iter()
-        .flat_map(|hunk| &hunk.lines)
-    {
-        match line {
-            DiffLine::Added(_) => added += 1,
-            DiffLine::Removed(_) => removed += 1,
-            DiffLine::Unchanged(_) => {}
-        }
-    }
-    Some(format!("+{added} -{removed}"))
+    // Kept like `tool_done` keeps it, so a restore can be built from
+    // this message when it scrolls into view.
+    let output = Arc::new(ToolOutput::Plain(result.into()));
+    let annotation = output.annotation();
+    let shown = truncate_output(result, tool_output_lines.get(tool));
+    let text = format!("{summary}\n{}", shown.kept);
+    (text, shown.skipped, Some(output), annotation)
 }
 
 /// Images the user attached. A tool result also rides in a user message, and
@@ -1242,9 +1184,9 @@ fn tool_clock(message: &Message, format: ClockFormat) -> Option<String> {
     Some(format_timestamp(at, format))
 }
 
-fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
+fn build_tool_results_map<M: Borrow<Message>>(messages: &[M]) -> HashMap<&str, (bool, &str)> {
     let mut map = HashMap::new();
-    for msg in messages {
+    for msg in messages.iter().map(<M as Borrow<Message>>::borrow) {
         if !matches!(msg.role, Role::User) || msg.is_from_host() {
             continue;
         }
@@ -1329,7 +1271,7 @@ mod tests {
                 tool_result,
                 assistant,
             ],
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1426,8 +1368,23 @@ mod tests {
         }
     }
 
-    fn empty_outputs() -> HashMap<String, Arc<ToolOutput>> {
-        HashMap::new()
+    /// Of a host that says nothing of any call.
+    fn no_row(_: &str) -> Option<CallRow> {
+        None
+    }
+
+    /// Of one that says each ended with `output`.
+    fn ended_with(output: ToolOutput) -> impl Fn(&str) -> Option<CallRow> {
+        let output = Arc::new(output);
+        move |id: &str| {
+            let call = ToolCall {
+                id: ToolCallId(id.into()),
+                raw_input: Some(Arc::default()),
+                output: Some(Arc::clone(&output)),
+                ..wire_call(WireStatus::Done)
+            };
+            Some(CallRow::new(&call, CallFacts::default()))
+        }
     }
 
     const MAIN_NAME: &str = "Main";
@@ -1574,7 +1531,7 @@ mod tests {
         assert!(
             history_to_display(
                 &msgs,
-                &empty_outputs(),
+                no_row,
                 &ToolOutputLines::default(),
                 ClockFormat::Hour24
             )
@@ -1592,7 +1549,7 @@ mod tests {
         }];
         let display = history_to_display(
             &msgs,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1614,7 +1571,7 @@ mod tests {
         let msgs = vec![host, Message::user(USER_TEXT.into())];
         let display = history_to_display(
             &msgs,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1642,7 +1599,7 @@ mod tests {
 
         let display = history_to_display(
             &restored,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1676,7 +1633,7 @@ mod tests {
 
         let display = history_to_display(
             &[observation],
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1734,7 +1691,7 @@ mod tests {
                 older[0].clone(),
                 older[1].clone(),
             ],
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1755,7 +1712,7 @@ mod tests {
         msgs[0].created_at = Some(SAID_AT_MS);
         let display = history_to_display(
             &msgs,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1788,7 +1745,7 @@ mod tests {
         );
         let display = history_to_display(
             &msgs,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1825,7 +1782,7 @@ mod tests {
         ];
         let display = history_to_display(
             &msgs,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1875,10 +1832,9 @@ mod tests {
         for (tool_name, input_json, output) in variants {
             let discriminant = std::mem::discriminant(&output);
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
-            let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
             let display = history_to_display(
                 &msgs,
-                &outputs,
+                ended_with(output),
                 &ToolOutputLines::default(),
                 ClockFormat::Hour24,
             );
@@ -1903,32 +1859,13 @@ mod tests {
             "wrote 12 bytes",
             false,
         );
-        let outputs = HashMap::from([("t1".into(), Arc::new(write_output))]);
         let display = history_to_display(
             &msgs,
-            &outputs,
+            ended_with(write_output),
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
         assert!(display[0].annotation.is_some());
-    }
-
-    #[test]
-    fn a_restored_edit_counts_its_lines() {
-        let edit = ToolOutput::Diff {
-            path: "a".into(),
-            before: "keep\nold\nkeep too\nlast\n".into(),
-            after: "keep\nnew\nnewer\nkeep too\n".into(),
-            summary: "edited a".into(),
-        };
-        let msgs = tool_use_pair("edit", json!({"path": "a"}), "edited a", false);
-        let display = history_to_display(
-            &msgs,
-            &HashMap::from([("t1".into(), Arc::new(edit))]),
-            &ToolOutputLines::default(),
-            ClockFormat::Hour24,
-        );
-        assert_eq!(display[0].annotation.as_deref(), Some("+2 -2"));
     }
 
     /// The row says which tool it was already.
@@ -1936,7 +1873,7 @@ mod tests {
     fn a_restored_call_no_tool_took_has_no_header() {
         let display = history_to_display(
             &tool_use_pair("frobnicate", json!({}), "unknown tool", true),
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1955,7 +1892,7 @@ mod tests {
         );
         let display = history_to_display(
             &msgs,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -1976,7 +1913,7 @@ mod tests {
         );
         let display = history_to_display(
             &msgs,
-            &empty_outputs(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -2008,7 +1945,7 @@ mod tests {
         }];
         let display = history_to_display(
             &msgs,
-            &HashMap::new(),
+            no_row,
             &ToolOutputLines::default(),
             ClockFormat::Hour24,
         );
@@ -2062,21 +1999,19 @@ mod tests {
             "edited a",
             false,
         );
-        let outputs = HashMap::from([("t1".to_owned(), Arc::new(edit_output("a")))]);
         let tol = ToolOutputLines::default();
-        let restorable = |outputs| {
-            history_to_display(&msgs, outputs, &tol, ClockFormat::Hour24)
-                .iter()
+        let restorable = |display: Vec<DisplayMessage>| {
+            let items = display.iter();
+            items
                 .filter_map(|msg| restore_item_for(msg, tol, RESTORE_THEME_GEN))
                 .count()
         };
+        let edited = ended_with(edit_output("a"));
+        let edited = history_to_display(&msgs, edited, &tol, ClockFormat::Hour24);
+        let told_nothing = history_to_display(&msgs, no_row, &tol, ClockFormat::Hour24);
+        assert_eq!(restorable(edited), 0, "Rust owns Diff rendering on restore");
         assert_eq!(
-            restorable(&outputs),
-            0,
-            "Rust owns Diff rendering on restore"
-        );
-        assert_eq!(
-            restorable(&empty_outputs()),
+            restorable(told_nothing),
             1,
             "text-only history still restores via Lua"
         );

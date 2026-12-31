@@ -575,7 +575,11 @@ impl ClaudeStream {
         if !thread.started.insert(call.id.clone()) {
             return;
         }
-        let input = call.raw_input.as_ref().unwrap_or(&Value::Null).to_string();
+        let input = call
+            .raw_input
+            .as_deref()
+            .unwrap_or(&Value::Null)
+            .to_string();
         let events = thread.synth.tool_use(model, &call.id.0, tool_name, &input);
         self.partial_events(origin, events);
     }

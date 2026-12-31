@@ -3,6 +3,7 @@
 //! still on screen. It is read for the call, the part or the subagent an event
 //! is about, and never while painting. Only a resync draws the chats from it.
 
+use std::collections::HashSet;
 use std::mem;
 use std::slice;
 use std::sync::Arc;
@@ -12,9 +13,10 @@ use maki_agent::ToolOutput;
 use maki_protocol::{
     CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin, PromptInput,
     QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subagent,
-    SubagentEnd, SubagentStatus, SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+    SubagentEnd, SubagentStatus, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall, ToolCallId,
+    ToolStatus,
 };
-use maki_providers::{IMAGE_PLACEHOLDER, Role, TokenUsage, add_cost};
+use maki_providers::{ContentBlock, IMAGE_PLACEHOLDER, Role, TokenUsage, add_cost};
 
 use super::queue::Bubble;
 use super::session::cut_calls;
@@ -23,12 +25,11 @@ use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
 use crate::agent::{Resync, Told};
 use crate::chat::{
-    ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display, note_models,
+    Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display,
 };
-use crate::components::messages::CallFacts;
+use crate::components::messages::{CallFacts, CallRow};
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
-    ToolStatus as RowStatus,
 };
 
 /// What a moved call has as its output once it ended.
@@ -78,10 +79,7 @@ pub(super) fn subsidised(turn: &SessionTotals) -> Option<f64> {
 
 /// What the main chat spent of the session's `total`, given what each subagent did. Another
 /// host counts what they spent last only with the session's next turn.
-pub(super) fn own_cost(
-    total: Option<f64>,
-    theirs: impl Iterator<Item = Option<f64>>,
-) -> Option<f64> {
+fn own_cost(total: Option<f64>, theirs: impl Iterator<Item = Option<f64>>) -> Option<f64> {
     let theirs: f64 = theirs.flatten().sum();
     total.map(|total| (total - theirs).max(0.0))
 }
@@ -99,6 +97,25 @@ fn subagent_of<'a>(
 
 fn is_open(call: &ToolCall) -> bool {
     matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
+}
+
+/// Whether all that `call` left of itself is the receipt the model got as it moved.
+fn left_its_receipt(thread: &ThreadView, call: &ToolCall) -> bool {
+    let Some(output) = &call.output else {
+        return true;
+    };
+    let output = output.as_text();
+    let mut blocks = thread
+        .transcript
+        .iter()
+        .flat_map(|told| &told.message.content);
+    blocks.any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult { tool_use_id, content, .. }
+                if *tool_use_id == call.id.0 && *content == output
+        )
+    })
 }
 
 fn whole(body: &CallBody) -> ToolBodyPatch {
@@ -634,11 +651,15 @@ impl App {
         if is_left && !is_plugin_session && self.moved_with(subagent).is_none() {
             return None;
         }
+        // Of an earlier process, whose plugin had it off every turn.
+        let is_its_plugins = subagent.ended.is_some() && self.calls_of(subagent).next().is_none();
+        let plugin = subagent.plugin.as_deref();
+        let plugin = plugin.filter(|_| is_plugin_session || is_its_plugins);
         let mut chat = self.new_chat(Some(id), subagent.name.clone());
         chat.clock = Some(TaskClock::started_at_ms(subagent.started_at));
         let idx = self.chats.len();
-        if is_plugin_session {
-            chat.plugin = subagent.plugin.as_deref().map(Arc::from);
+        if let Some(plugin) = plugin {
+            chat.plugin = Some(Arc::from(plugin));
             // Its first run says so when it starts.
             chat.idle = true;
         } else {
@@ -729,6 +750,9 @@ impl App {
             Some(error) => chat.mark_finished(TaskOutcome::Error, &error),
             None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
         }
+        if let (Some(clock), Some(ended)) = (&mut chat.clock, ended) {
+            clock.end_at_ms(ended.ended_at);
+        }
         let badge = match chat.finish_outcome() {
             Some(TaskOutcome::Error) => BackgroundOutcome::Error,
             _ => BackgroundOutcome::Done,
@@ -740,8 +764,7 @@ impl App {
 
     /// The host told its fold in place of events the tab never got, so the
     /// chats are drawn from that. A tab that just attached has drawn it all
-    /// from the session file, or from what another host told as it opened, and
-    /// only takes the fold.
+    /// from what another host told as it opened, and only takes the fold.
     pub(crate) fn resync(
         &mut self,
         Resync {
@@ -1004,6 +1027,15 @@ impl App {
         }
         let opened_by = child.and_then(|child| self.view.subagents.get(child));
         let opened_by = opened_by.map(|subagent| subagent.origin.parent_tool_call.0.clone());
+        let is_receipt = |call: &ToolCall| {
+            let thread = child.map_or(Some(&self.view.root), |child| self.view.children.get(child));
+            thread.is_some_and(|thread| left_its_receipt(thread, call))
+        };
+        let receipts: HashSet<ToolCallId> = moved
+            .iter()
+            .filter(|state| is_receipt(&state.call))
+            .map(|state| state.call.id.clone())
+            .collect();
         for state in moved {
             let id = &state.call.id;
             let stored = || self.saved.late_result(opened_by.as_deref(), &id.0);
@@ -1011,13 +1043,21 @@ impl App {
             // One that moved and ended unheard left its result.
             let is_news = known.is_none_or(|known| known.call.moved_at.is_none());
             let left = if is_news && state.call.ended_at.is_some() {
-                Some(EndOutput::Result(stored()))
+                Some(match receipts.contains(id) {
+                    true => EndOutput::Receipt,
+                    false => EndOutput::Result(stored()),
+                })
             } else {
                 EndOutput::of(known, &state.call, stored)
             };
             self.follow_call(idx, child, &state.call, left);
-            if let Some(body) = &state.body {
-                self.moved_body(child, id, &whole(body));
+            match &state.body {
+                Some(body) => self.moved_body(child, id, &whole(body)),
+                None => {
+                    if let Some(tab) = self.tab_of_call(child, &id.0) {
+                        self.chats[tab].defer_restores();
+                    }
+                }
             }
             for (part, body) in &state.part_bodies {
                 self.sync_parts(child, &id.0, Some((part, &whole(body))));
@@ -1028,92 +1068,99 @@ impl App {
     /// The rows of a thread from its fold: the transcript, then what its calls
     /// show beyond it, then what no message holds yet.
     fn draw_thread(&mut self, idx: usize, child: Option<&SessionId>) {
+        let view = &self.view;
         let thread = match child {
-            None => Some(&self.view.root),
-            Some(child) => self.view.children.get(child),
-        };
-        let Some(thread) = thread.cloned() else {
-            return;
+            None => &view.root,
+            Some(child) => match view.children.get(child) {
+                Some(thread) => thread,
+                None => return,
+            },
         };
         let shells = match child {
-            None => self.view.shells.clone(),
-            Some(_) => Vec::new(),
+            None => &view.shells[..],
+            Some(_) => &[],
         };
-        let messages = with_shells(thread.transcript, &shells);
+        let stored = self.state.session.tool_outputs();
+        let facts = |call: &ToolCall| CallFacts {
+            subagent: subagent_of(view, child, &call.id),
+            stored: stored.get(&call.id.0),
+        };
+        let call_row = |id: &str| {
+            let state = thread.calls.get(&ToolCallId(id.to_owned()))?;
+            Some(CallRow::new(&state.call, facts(&state.call)))
+        };
         let mut rows = history_to_display(
-            &messages,
-            self.state.session.tool_outputs(),
+            &with_shells(&thread.transcript, shells),
+            call_row,
             &self.ui_config.tool_output_lines,
             self.ui_config.clock_format,
         );
-        // The transcript shows a call without a result as done, and one still
-        // to start would open a second row beside that.
-        for row in &mut rows {
-            if let DisplayRole::Tool(tool) = &mut row.role
-                && let Some(state) = thread.calls.get(&ToolCallId(tool.id.clone()))
-                && is_open(&state.call)
-            {
-                tool.status = RowStatus::InProgress;
-            }
-        }
-        if child.is_none() {
-            note_models(&mut rows, self.state.session.subagents());
-        }
-        if let Some(subagent) = child.and_then(|child| self.view.subagents.get(child)) {
+        let chat = &mut self.chats[idx];
+        if let Some(subagent) = child.and_then(|child| view.subagents.get(child)) {
             if let (true, Some(prompt)) = (rows.is_empty(), &subagent.prompt) {
                 rows.push(DisplayMessage::new(DisplayRole::User, prompt.clone()));
             }
             // The tab of a moved call opens with its row.
             let call = &subagent.origin.parent_tool_call.0;
-            let head = Some(&self.chats[idx]).filter(|chat| chat.opens_with_tool(call));
+            let head = Some(&*chat).filter(|chat| chat.opens_with_tool(call));
             rows.splice(..0, head.and_then(|chat| chat.tool_message(call)));
         }
-        let badges = self.chats[idx].background_badges();
-        self.chats[idx].redraw(rows);
+        let named: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| match &row.role {
+                DisplayRole::Tool(tool) => Some(tool.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let badges = chat.background_badges();
+        chat.redraw(rows);
         for badge in badges {
             let id = ToolCallId(badge.id.clone());
             if !thread.calls.contains_key(&id) {
-                self.chats[idx].set_tool_background(&id.0, badge);
+                chat.set_tool_background(&id.0, badge);
             }
         }
-        let (named, unnamed): (Vec<CallState>, Vec<CallState>) = thread
-            .calls
-            .into_values()
-            .partition(|state| self.chats[idx].has_tool(&state.call.id.0));
+        let draw = |chat: &mut Chat, state: &CallState| {
+            let id = &state.call.id;
+            // The row of one that is over has the rest already.
+            if is_open(&state.call) {
+                chat.tool_call(&state.call, facts(&state.call));
+            }
+            if let Some(body) = &state.body {
+                chat.tool_body(&id.0, &whole(body));
+            }
+            if state.movable {
+                chat.draw(&SessionEvent::ToolMovable {
+                    call: id.clone(),
+                    movable: true,
+                });
+            }
+        };
+        let calls = thread.calls.values();
+        let (named, unnamed): (Vec<_>, Vec<_>) =
+            calls.partition(|state| named.contains(&state.call.id.0));
         for state in named {
-            self.draw_state(idx, child, &state);
+            draw(chat, state);
         }
         let is_cut = child.is_none() && self.root_cut;
-        for streaming in thread.streaming.into_iter().filter(|_| !is_cut) {
-            for chunk in streaming.chunks {
-                self.chats[idx].draw(&SessionEvent::MessageChunk {
+        for streaming in thread.streaming.iter().filter(|_| !is_cut) {
+            for chunk in &streaming.chunks {
+                chat.draw(&SessionEvent::MessageChunk {
                     message: streaming.id.clone(),
-                    kind: chunk.kind,
-                    delta: chunk.text,
+                    kind: chunk.kind.clone(),
+                    delta: chunk.text.clone(),
                 });
             }
         }
-        for state in unnamed.iter().filter(|_| !is_cut) {
-            self.draw_state(idx, child, state);
+        for state in unnamed.into_iter().filter(|_| !is_cut) {
+            draw(chat, state);
         }
         if is_cut {
-            self.chats[idx].cancel_in_progress();
+            chat.cancel_in_progress();
         }
-        for shell in &shells {
-            show_again(&mut self.chats[idx], shell);
+        for shell in shells {
+            show_again(chat, shell);
         }
-    }
-
-    fn draw_state(&mut self, idx: usize, child: Option<&SessionId>, state: &CallState) {
-        let id = &state.call.id;
-        self.draw_call(idx, child, &state.call);
-        if let Some(body) = &state.body {
-            self.chats[idx].tool_body(&id.0, &whole(body));
-        }
-        self.chats[idx].draw(&SessionEvent::ToolMovable {
-            call: id.clone(),
-            movable: state.movable,
-        });
     }
 
     /// Either way the prompt has returned, and the session waits for the next
@@ -1184,7 +1231,7 @@ mod tests {
         SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, ToolPart, TurnCompleteEvent,
     };
     use maki_protocol::{AskId, CommittedMessage, MessageId, Seq};
-    use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
+    use maki_providers::{ImageMediaType, ImageSource, Message};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
     use proptest::bool::weighted;
     use proptest::collection::vec;
@@ -1203,7 +1250,7 @@ mod tests {
     use super::*;
     use crate::app::Msg;
     use crate::app::queue::{QueuedMessage, SubmitOutcome};
-    use crate::chat::Chat;
+    use crate::components::ToolStatus as RowStatus;
     use crate::components::tool_display::format_timestamp;
     use jiff::Timestamp;
 

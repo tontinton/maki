@@ -1,25 +1,25 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::agent::Kept;
-use crate::app::tasks::{BackgroundMoves, TaskClock, TaskOutcome, TaskParent, tab_ending};
-use crate::chat::{Chat, DONE_TEXT, history_to_display, note_models};
+use crate::agent::{Kept, Resync};
+use crate::app::tasks::BackgroundMoves;
+use crate::chat::Chat;
+use crate::components::Action;
 use crate::components::command::PROMPT_NEEDS;
 use crate::components::host_forms::HostForms;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask, drops_receipt};
-use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::{SessionHeader, tool_use_ids};
-use maki_agent::{SessionMailbox, TaskEnd, Transcript, cut_size, owe_cut_answers};
+use maki_agent::{SessionMailbox, Transcript, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
-use maki_providers::{Message, Model, RequestOptions};
+use maki_providers::{Message, Model};
 use maki_server::persist::{Draft, Recorder, hold_queued_prompts, unnamed_tasks};
 use maki_server::{last_cut, stored_message_id};
 use maki_storage::id::MakiId;
@@ -31,7 +31,6 @@ pub(crate) use maki_server::persist::session_has_content;
 
 #[cfg(test)]
 use super::agent_events;
-use super::session_events::own_cost;
 use super::session_state::{SessionState, stored_to_rules};
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
 
@@ -111,38 +110,6 @@ pub(super) fn cut_calls<'a>(
         cut.extend(messages.filter_map(|it| Some(it.settles()?.task.clone())));
     }
     cut
-}
-
-/// How each call in {messages} that moved to the background ended. A receipt
-/// says a call moved and the notice that settled it how it ended. One
-/// {pending} still waits on ends as the answer {queued_end} still holds for
-/// it says, since the model reads that answer next. With none it is lost. A
-/// receipt nothing else answered was cancelled: the model's `task_stop` took
-/// its output.
-fn moved_outcomes(
-    messages: &[Message],
-    pending: &[String],
-    queued_end: impl Fn(&str) -> Option<TaskEnd>,
-) -> Vec<(String, BackgroundOutcome)> {
-    let mut outcomes = HashMap::new();
-    for message in messages {
-        if let Some(settled) = message.settles() {
-            outcomes.insert(settled.task.as_str(), settled.end.into());
-        }
-        for id in &message.receipts {
-            outcomes
-                .entry(id.as_str())
-                .or_insert(BackgroundOutcome::Cancelled);
-        }
-    }
-    for id in pending {
-        let end = queued_end(id).unwrap_or(TaskEnd::Lost);
-        outcomes.insert(id, end.into());
-    }
-    outcomes
-        .into_iter()
-        .map(|(id, outcome)| (id.to_owned(), outcome))
-        .collect()
 }
 
 impl OpenSession {
@@ -292,80 +259,23 @@ impl App {
         self.plan_answers.abandon();
     }
 
-    pub(crate) fn restore_display(&mut self) {
-        let mut display_msgs = history_to_display(
-            self.state.session.messages(),
-            self.state.session.tool_outputs(),
-            &self.ui_config.tool_output_lines,
-            self.ui_config.clock_format,
-        );
-        note_models(&mut display_msgs, self.state.session.subagents());
-        self.main_chat().load_messages(display_msgs);
-        let subagents = self.state.session.subagents().iter();
-        let cost = own_cost(self.state.cost, subagents.map(|subagent| subagent.cost));
-        let context_size = self.state.context_size;
-        let main = self.main_chat();
-        main.cost = cost;
-        main.context_size = context_size;
+    /// Draws a session as the host of this process opened it, ahead of the first frame.
+    pub(crate) fn show_opened(&mut self, told: Resync) {
+        self.resync(Resync {
+            attached: false,
+            ..told
+        });
+        // The host measures the context only with the next turn.
+        self.set_context_size(MAIN_CHAT, self.state.context_size);
+        self.await_restores();
+    }
+
+    pub(super) fn restore_draft(&mut self) {
         let meta = &self.state.session.meta;
         if let Some(draft) = meta.input_draft.clone() {
             let writers = meta.input_draft_writers;
             self.restore_input(&draft, writers);
         }
-
-        self.chats[MAIN_CHAT].request_restores();
-
-        for sa in self.state.session.subagents().to_vec() {
-            // A subagent reaches disk when it spawns but its transcript only
-            // when it ends, so one without an entry here never got to finish:
-            // leftovers from a kill mid-turn. It has nothing to show, and
-            // restoring it would park a task no agent backs at the top of the
-            // picker, running forever.
-            let Some(messages) = self.state.session.subagent_messages().get(&sa.tool_use_id) else {
-                continue;
-            };
-            if self.chat_of_task(&sa.tool_use_id).is_ok() {
-                continue;
-            }
-            let display = history_to_display(
-                messages,
-                self.state.session.tool_outputs(),
-                &self.ui_config.tool_output_lines,
-                self.ui_config.clock_format,
-            );
-            // Plugin tasks are never routed through `chat_index`.
-            if sa.plugin.is_none() {
-                self.chat_index
-                    .insert(sa.tool_use_id.clone(), self.chats.len());
-            }
-            let mut chat = self.new_chat(Some(&sa.tool_use_id), sa.name);
-            chat.plugin = sa.plugin;
-            chat.parent = sa
-                .parent_call
-                .map(|call| TaskParent::Started(Arc::from(call)));
-            chat.cost = sa.cost;
-            chat.model_id = sa.model;
-            chat.opts = sa.thinking.map(|thinking| RequestOptions {
-                thinking: thinking.into(),
-                fast: sa.fast,
-                ..Default::default()
-            });
-            chat.load_messages(display);
-            // The session file says how a task ended only when it failed. For
-            // the rest a reload admits it does not know instead of guessing.
-            match &sa.error {
-                Some(error) => chat.mark_finished(TaskOutcome::Error, error),
-                None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
-            }
-            // After mark_finished, which would stop a still-running clock at
-            // the reload instead of the task's end.
-            chat.clock = TaskClock::from_unix(sa.started_at, sa.ended_at);
-            // A subagent chat is only seen once opened, so its restores wait
-            // for that instead of holding up the spinner.
-            chat.defer_restores();
-            self.chats.push(chat);
-        }
-        self.await_restores();
     }
 
     /// The tab reads as busy until the plugins restored the rows it asked for.
@@ -413,61 +323,14 @@ impl App {
     /// Resume at process start, or a stored session loaded, forked or handed
     /// over by `/reload` into a new tab: the agent was already spawned with
     /// this history, so no attach follows and the restored queue must be
-    /// flushed here.
+    /// flushed here. Its host drew the rest, see [`Self::show_opened`].
     pub(crate) fn restore_resumed_session(&mut self) {
-        self.restore_display();
-        self.rebadge_moves();
+        #[cfg(test)]
+        self.open_alone();
+        self.restore_draft();
         self.flush_restored_queue();
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
-        }
-    }
-
-    /// A history read back from disk shows every receipt as a success, so
-    /// each moved row and any tab it left get their ending back from the
-    /// history they came from and the answers the mailbox still queues, see
-    /// [`moved_outcomes`]. A `/reload` hands the mailbox over, so a result
-    /// that came in before it is still there. Only the main chat's receipts
-    /// are in the stored meta. A task still live here has no ending yet.
-    fn rebadge_moves(&mut self) {
-        let session = &self.state.session;
-        let mailbox = self.live_mailbox();
-        let queued_end = |id: &str| mailbox.and_then(|mailbox| mailbox.queued_end(id));
-        let mut badges = Vec::new();
-        for (idx, chat) in self.chats.iter().enumerate() {
-            let (messages, pending) = if idx == MAIN_CHAT {
-                (session.messages(), &session.meta.pending_background[..])
-            } else {
-                match chat
-                    .task_id()
-                    .and_then(|id| session.subagent_messages().get(&**id))
-                {
-                    Some(messages) => (&messages[..], &[][..]),
-                    None => continue,
-                }
-            };
-            badges.extend(
-                moved_outcomes(messages, pending, queued_end)
-                    .into_iter()
-                    .map(|(id, outcome)| (idx, id, outcome)),
-            );
-        }
-        for (idx, id, outcome) in badges {
-            let outcome = match self.chat_of_task(&id) {
-                Ok(tab) if !self.chats[tab].is_finished() => None,
-                Ok(tab) => {
-                    let (ending, text) = tab_ending(outcome);
-                    self.chats[tab].mark_finished(ending, text);
-                    Some(outcome)
-                }
-                Err(_) => Some(outcome),
-            };
-            let badge = BackgroundBadge {
-                id: id.clone(),
-                started_at: None,
-                outcome,
-            };
-            self.chats[idx].set_tool_background(&id, badge);
         }
     }
 
@@ -893,10 +756,10 @@ impl App {
             self.status_bar.flash(w);
         }
         self.reset_ui_chrome();
-        self.restore_display();
-        self.rebadge_moves();
-
+        self.restore_draft();
         self.drop_live_history();
+        #[cfg(test)]
+        self.open_alone();
         claimed
     }
 }

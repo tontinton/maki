@@ -1,6 +1,8 @@
 //! A session in the order a reader first saw it. That order differs from
 //! history in one place: the line of an accepted observation.
 
+use std::borrow::Borrow;
+
 use maki_providers::{Message, Role};
 
 use crate::live_session::notice_body;
@@ -43,10 +45,14 @@ pub fn observation_detail(message: &Message) -> Option<&str> {
 /// frontends drew those prompts first, so its line waits for them. A reply
 /// or a cancelled run's hidden marker closes those prompts. A run that fails
 /// before any reply leaves neither, so its line moves past the next prompt.
-pub fn display_order(messages: &[Message]) -> Vec<DisplayItem<'_>> {
+pub fn display_order<M: Borrow<Message>>(messages: &[M]) -> Vec<DisplayItem<'_>> {
     let mut items = Vec::with_capacity(messages.len());
     let mut lines = Vec::new();
-    for (index, message) in messages.iter().enumerate() {
+    for (index, message) in messages
+        .iter()
+        .map(<M as Borrow<Message>>::borrow)
+        .enumerate()
+    {
         if matches!(message.role, Role::Assistant) || message.display_text.as_deref() == Some("") {
             items.append(&mut lines);
         }

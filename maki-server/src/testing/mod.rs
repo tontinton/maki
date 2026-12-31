@@ -24,6 +24,7 @@ use maki_providers::Timeouts;
 use maki_storage::StateDir;
 use tempfile::TempDir;
 
+pub use crate::host::stored_view;
 pub use bodies::{BodyEdit, LiveBody, body_edit, body_runner};
 pub use provider::{ScriptedProvider, Turn};
 pub use suite::{Case, Watch, body_lines, chatty_call, guarded_call};

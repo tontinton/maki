@@ -156,9 +156,9 @@ fn tool_start(call: &HostToolCall, cwd: &Path, home: Option<&Path>) -> SessionUp
     let mut fields = ToolCallUpdateFields::new()
         .status(ToolCallStatus::InProgress)
         .title(call.summary.clone())
-        .raw_input(call.raw_input.clone());
+        .raw_input(call.raw_input.as_deref().cloned());
 
-    let locations = tool_locations(&call.tool, call.raw_input.as_ref(), cwd, home);
+    let locations = tool_locations(&call.tool, call.raw_input.as_deref(), cwd, home);
     if !locations.is_empty() {
         fields = fields.locations(locations);
     }
@@ -1199,7 +1199,7 @@ mod tests {
             tool: tool.into(),
             status,
             summary: None,
-            raw_input,
+            raw_input: raw_input.map(Arc::new),
             annotation: None,
             allowed_by: None,
             written_path: None,

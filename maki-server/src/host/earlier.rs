@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use futures::stream::{self, BoxStream, StreamExt};
+use maki_agent::diff::{DiffLine, compute_hunks};
 use maki_agent::session::StoredSession;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
@@ -24,20 +25,25 @@ use maki_protocol::{
     CommittedMessage, MessageId, Origin, SessionEvent, SessionId, SessionTotals, SubagentEnd,
     SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
+#[cfg(any(test, feature = "testing"))]
+use maki_protocol::{Seq, Sequenced, SessionView};
 use maki_providers::{ContentBlock, Message};
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::StoredSubagent;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::time::timeout;
 
 use super::log::wire_bytes;
+#[cfg(any(test, feature = "testing"))]
+use super::opened_history;
 use super::{MS_PER_SECOND, mint};
 use crate::lua::LuaHost;
 use crate::projection::{
     MovedEnd, Projected, TOP_LEVEL_DEPTH, header_line, named, saturate, settled_call,
 };
 
-/// What is left of the budget once it counts as used up, one part in so many. A larger
+/// What is left of a [`Budget`] once it counts as used up, one part in so many. A larger
 /// output that does not fit is left out, and the smaller ones behind it still go.
 const LAST_PART: usize = 8;
 /// The calls their plugins are asked to name, a few screens of rows. Any older one goes by
@@ -51,24 +57,99 @@ const DRAWN_CALLS: usize = 100;
 
 /// The newest calls and subagents of `stored` that fit into `budget` bytes on the wire,
 /// each subagent ahead of its chat. `history` is the transcript as the clients get it,
-/// which goes to them first, and the tools of `registry` name their calls.
+/// which goes to them first, the tools of `registry` name their calls, and `queued_end`
+/// knows how a moved call ended whose result still waits for a run.
 pub(super) async fn told(
     stored: &StoredSession,
     history: &[Message],
     registry: &ToolRegistry,
+    queued_end: impl Fn(&str) -> Option<TaskEnd>,
     budget: usize,
 ) -> Vec<Projected> {
     if budget == 0 {
         return Vec::new();
     }
-    let mut teller = Teller {
-        stored,
-        registry,
+    let budget = Budget {
         left: budget,
         least: budget / LAST_PART,
     };
+    let mut told = tell(stored, history, registry, queued_end, Some(budget));
+    let calls = told.iter_mut().filter_map(|told| match &mut told.event {
+        SessionEvent::ToolCall { call } => Some(call),
+        _ => None,
+    });
+    // All at once, or each would wait for a plugin's thread by itself.
+    let newest = calls.take(NAMED_CALLS);
+    let named = join_all(newest.map(|call| name(call, registry)));
+    let _ = timeout(HEADERS_WAIT, named).await;
+    told
+}
+
+/// [`told`] for a tab of this process, which gets all of it at once: it shares the outputs,
+/// and asks the plugins about a row once that is on screen.
+pub(super) fn told_whole(
+    stored: &StoredSession,
+    history: &[Message],
+    queued_end: impl Fn(&str) -> Option<TaskEnd>,
+) -> Vec<Projected> {
+    tell(stored, history, ToolRegistry::global(), queued_end, None)
+}
+
+/// What a client has of `stored` as its host opened it, for tests that have no host.
+#[cfg(any(test, feature = "testing"))]
+pub fn stored_view(
+    stored: &StoredSession,
+    queued_end: impl Fn(&str) -> Option<TaskEnd>,
+) -> SessionView {
+    let history = opened_history(stored.messages().to_vec(), stored.id);
+    let earlier = told_whole(stored, &history, queued_end);
+    let reset = SessionEvent::HistoryReset {
+        keep_through: None,
+        messages: committed(history),
+    };
+    let reset = Projected {
+        origin: None,
+        event: reset,
+    };
+    let mut view = SessionView::default();
+    for Projected { origin, event } in once(reset).chain(earlier) {
+        view.apply(&Sequenced {
+            seq: Seq(0),
+            origin,
+            by: None,
+            event,
+        });
+    }
+    view
+}
+
+/// `messages` under the names their clients know them by.
+pub(super) fn committed(messages: Vec<Message>) -> Vec<CommittedMessage> {
+    let named = |mut message| CommittedMessage {
+        id: named(&mut message, || MessageId(mint())),
+        message: message.into(),
+    };
+    messages.into_iter().map(named).collect()
+}
+
+fn tell(
+    stored: &StoredSession,
+    history: &[Message],
+    registry: &ToolRegistry,
+    queued_end: impl Fn(&str) -> Option<TaskEnd>,
+    budget: Option<Budget>,
+) -> Vec<Projected> {
+    let mut teller = Teller {
+        stored,
+        registry,
+        budget,
+    };
     let pending = &stored.meta.pending_background;
-    let root = Thread::of(history, pending, stored.created_at * MS_PER_SECOND);
+    let owed = |id: &str| {
+        let is_owed = pending.iter().any(|owed| owed == id);
+        is_owed.then(|| queued_end(id).unwrap_or(TaskEnd::Lost))
+    };
+    let root = Thread::of(history, owed, stored.created_at * MS_PER_SECOND);
     let mut newest_first: Vec<(Place, Did)> = root
         .calls
         .iter()
@@ -85,23 +166,15 @@ pub(super) async fn told(
         }
         match did {
             Did::Call(id) => told.extend(teller.call(&root, id, None)),
-            Did::Task(task, chat) => told.extend(teller.task(task, chat)),
+            Did::Task(task, chat, child) => told.extend(teller.task(task, chat, child)),
         }
     }
-    let calls = told.iter_mut().filter_map(|told| match &mut told.event {
-        SessionEvent::ToolCall { call } => Some(call),
-        _ => None,
-    });
-    // All at once, or each would wait for a plugin's thread by itself.
-    let newest = calls.take(NAMED_CALLS);
-    let named = join_all(newest.map(|call| name(call, registry)));
-    let _ = timeout(HEADERS_WAIT, named).await;
     told
 }
 
 /// Gives `call` the header its plugin has for it, once that answers.
 async fn name(call: &mut ToolCall, registry: &ToolRegistry) {
-    let input = call.raw_input.as_ref();
+    let input = call.raw_input.as_deref();
     let Some(asked) = input.and_then(|input| registry.start_header(&call.tool, input)) else {
         return;
     };
@@ -169,7 +242,7 @@ impl Undrawn {
                 tool: Arc::from(call.tool.as_str()),
                 tool_use_id: call.id.0.clone(),
                 output: text,
-                input: call.raw_input.clone()?,
+                input: call.raw_input.as_deref()?.clone(),
                 is_error: call.status != ToolStatus::Done,
                 tool_output_lines: lines,
                 theme_gen: None,
@@ -208,20 +281,22 @@ type Place = (usize, usize);
 
 enum Did<'a> {
     Call(&'a str),
-    Task(&'a StoredSubagent, &'a [Message]),
+    /// With its chat, and the id it is told under.
+    Task(&'a StoredSubagent, &'a [Message], SessionId),
 }
 
 impl Did<'_> {
     fn id(&self) -> &str {
         match self {
             Self::Call(id) => id,
-            Self::Task(task, _) => &task.tool_use_id,
+            Self::Task(task, ..) => &task.tool_use_id,
         }
     }
 }
 
 /// The subagents that have a chat, each where the call it ran under is. One no message
-/// names, as a plugin's own or one a compaction took the call of, goes by its time.
+/// names, as a plugin's own or one a compaction took the call of, goes by its time. Their
+/// ids sort as the session lists them, which tells those of one second apart.
 fn tasks<'a>(
     stored: &'a StoredSession,
     root: &Thread<'a>,
@@ -237,7 +312,7 @@ fn tasks<'a>(
                 (root.messages.partition_point(before), 0)
             }
         };
-        Some((place, Did::Task(task, chat)))
+        Some((place, Did::Task(task, chat, SessionId(mint()))))
     })
 }
 
@@ -255,6 +330,7 @@ struct Used<'a> {
     tool: &'a str,
     input: &'a Value,
     is_error: bool,
+    result: Option<&'a str>,
     moved: Option<Moved<'a>>,
 }
 
@@ -262,14 +338,14 @@ struct Used<'a> {
 struct Moved<'a> {
     at: u64,
     answer: Option<(&'a Message, TaskEnd)>,
-    /// The model still waits for it.
-    is_owed: bool,
+    /// How it ended, if the model still waits for it.
+    owed: Option<TaskEnd>,
 }
 
 impl<'a> Thread<'a> {
-    /// `pending` has the calls whose result the session never got to. What is older than
+    /// `owed` knows the calls whose result the session never got to. What is older than
     /// the times messages have goes by `opened`.
-    fn of(messages: &'a [Message], pending: &[String], opened: u64) -> Self {
+    fn of(messages: &'a [Message], owed: impl Fn(&str) -> Option<TaskEnd>, opened: u64) -> Self {
         let mut calls: HashMap<&str, Used> = HashMap::new();
         let mut pictured = HashSet::new();
         for (index, message) in messages.iter().enumerate() {
@@ -283,17 +359,20 @@ impl<'a> Thread<'a> {
                             tool: name,
                             input,
                             is_error: false,
+                            result: None,
                             moved: None,
                         };
                         calls.insert(id, used);
                     }
                     ContentBlock::ToolResult {
                         tool_use_id,
+                        content,
                         is_error,
                         ..
                     } => {
                         if let Some(call) = calls.get_mut(tool_use_id.as_str()) {
                             call.is_error = *is_error;
+                            call.result = Some(content);
                         }
                     }
                     ContentBlock::Image {
@@ -310,7 +389,7 @@ impl<'a> Thread<'a> {
                     call.moved = Some(Moved {
                         at: message.created_at.unwrap_or(opened),
                         answer: None,
-                        is_owed: pending.contains(id),
+                        owed: owed(id),
                     });
                 }
             }
@@ -335,8 +414,7 @@ impl Moved<'_> {
     fn end(&self, id: &str, tool: &Arc<str>) -> MovedEnd {
         let (answer, end) = match self.answer {
             Some((answer, end)) => (Some(answer), end),
-            None if self.is_owed => (None, TaskEnd::Lost),
-            None => (None, TaskEnd::Cancelled),
+            None => (None, self.owed.unwrap_or(TaskEnd::Cancelled)),
         };
         let result = answer.and_then(|answer| {
             let text = TextOutput::from(observation_detail(answer)?);
@@ -356,70 +434,109 @@ impl Moved<'_> {
 }
 
 fn done(id: &str, tool: &Arc<str>, output: Arc<ToolOutput>, is_error: bool) -> ToolDoneEvent {
+    let annotation = diff_stat(&output);
     ToolDoneEvent {
         id: id.to_owned(),
         tool: Arc::clone(tool),
         output,
         is_error,
-        annotation: None,
+        annotation,
         written_path: None,
         call: None,
         backgrounded: false,
     }
 }
 
-struct Teller<'a> {
-    stored: &'a StoredSession,
-    registry: &'a ToolRegistry,
+/// The lines an edit added and removed. Its plugin says so live, and the session keeps only
+/// the texts.
+fn diff_stat(output: &ToolOutput) -> Option<String> {
+    let ToolOutput::Diff { before, after, .. } = output else {
+        return None;
+    };
+    let (mut added, mut removed) = (0, 0);
+    for line in compute_hunks(before, after)
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+    {
+        match line {
+            DiffLine::Added(_) => added += 1,
+            DiffLine::Removed(_) => removed += 1,
+            DiffLine::Unchanged(_) => {}
+        }
+    }
+    Some(format!("+{added} -{removed}"))
+}
+
+/// What may still go over the wire, in bytes.
+struct Budget {
     left: usize,
     least: usize,
 }
 
+struct Teller<'a> {
+    stored: &'a StoredSession,
+    registry: &'a ToolRegistry,
+    /// `None` where nothing goes over a wire.
+    budget: Option<Budget>,
+}
+
 impl Teller<'_> {
     fn has_room(&self) -> bool {
-        self.left > self.least
+        let budget = self.budget.as_ref();
+        budget.is_none_or(|budget| budget.left > budget.least)
     }
 
-    fn takes(&mut self, bytes: usize) -> bool {
-        let fits = bytes <= self.left;
-        if fits {
-            self.left -= bytes;
-        }
-        fits
+    fn takes(&mut self, told: &impl Serialize) -> bool {
+        let Some(budget) = &mut self.budget else {
+            return true;
+        };
+        let left = budget.left.checked_sub(wire_bytes(told));
+        budget.left = left.unwrap_or(budget.left);
+        left.is_some()
     }
 
-    /// `None` for one with no output beyond the result in the transcript, which every
-    /// client has, and for one that does not fit.
+    /// `None` for one that does not fit, and for one with no output beyond the result in the
+    /// transcript, which a client on a wire has already. How a moved one ended is news.
     fn call(
         &mut self,
         thread: &Thread<'_>,
         id: &str,
         origin: Option<&Origin>,
     ) -> Option<Projected> {
-        let output = self.stored.tool_outputs().get(id)?;
         let used = thread.calls.get(id)?;
+        let is_news = used.moved.is_some() || self.budget.is_none();
+        let output = match self.stored.tool_outputs().get(id) {
+            Some(output) => Arc::clone(output),
+            None => Arc::new(ToolOutput::Plain(used.result.filter(|_| is_news)?.into())),
+        };
         let tool = Arc::from(used.tool);
-        let done = done(id, &tool, Arc::clone(output), used.is_error);
+        let done = done(id, &tool, output, used.is_error);
         let moved = used.moved.as_ref();
         let moved = moved.map(|moved| (moved.at, moved.end(id, &tool)));
         let start = self.start(id, tool, used.input);
         let mut call = settled_call(start, done, moved);
-        if thread.pictured.contains(id) {
+        if self.budget.is_some() && thread.pictured.contains(id) {
             leave_out_image(&mut call);
         }
         let told = Projected {
             origin: origin.cloned(),
             event: SessionEvent::ToolCall { call },
         };
-        self.takes(wire_bytes(&told.event)).then_some(told)
+        self.takes(&told.event).then_some(told)
     }
 
     fn start(&self, id: &str, tool: Arc<str>, input: &Value) -> ToolStartEvent {
         let known = self.registry.get(&tool);
         let invocation = known.and_then(|known| known.try_parse(input));
+        let summary = match &invocation {
+            Some(call) => call.start_header().into_ready().text(),
+            // The row of a tab says which tool it was already.
+            None if self.budget.is_none() => String::new(),
+            None => tool.to_string(),
+        };
         ToolStartEvent {
             id: id.to_owned(),
-            summary: tool.to_string(),
+            summary,
             tool,
             render_header: None,
             annotation: invocation.and_then(|call| call.start_annotation()),
@@ -431,23 +548,21 @@ impl Teller<'_> {
 
     /// The subagent `task` opened, then its chat and what it cost, then the newest of its
     /// calls. Nothing of one whose chat does not fit.
-    fn task(&mut self, task: &StoredSubagent, chat: &[Message]) -> Vec<Projected> {
-        let opened = self.opened(task);
+    fn task(
+        &mut self,
+        task: &StoredSubagent,
+        chat: &[Message],
+        child: SessionId,
+    ) -> Vec<Projected> {
+        let opened = self.opened(task, child);
         let SessionEvent::Subagent { origin, .. } = &opened else {
             return Vec::new();
         };
         let origin = origin.clone();
-        if !self.takes(wire_bytes(&opened) + wire_bytes(&chat)) {
+        if !self.takes(&(&opened, chat)) {
             return Vec::new();
         }
-        let messages: Vec<CommittedMessage> = chat
-            .iter()
-            .cloned()
-            .map(|mut message| CommittedMessage {
-                id: named(&mut message, || MessageId(mint())),
-                message: message.into(),
-            })
-            .collect();
+        let messages = committed(chat.to_vec());
         let cost = task.cost.zip(messages.last()).map(|(cost, last)| {
             let totals = SessionTotals {
                 cost: Some(cost),
@@ -479,7 +594,7 @@ impl Teller<'_> {
         let mut told: Vec<Projected> = once(opened).chain(said).collect();
 
         // No receipt of a subagent is owed once its process is gone.
-        let thread = Thread::of(chat, &[], started_at(task, self.stored));
+        let thread = Thread::of(chat, |_| None, started_at(task, self.stored));
         let mut newest_first: Vec<(Place, &str)> = thread
             .calls
             .iter()
@@ -496,7 +611,7 @@ impl Teller<'_> {
     }
 
     /// The file says how a subagent ended only if it failed.
-    fn opened(&self, task: &StoredSubagent) -> SessionEvent {
+    fn opened(&self, task: &StoredSubagent, child: SessionId) -> SessionEvent {
         let started_at = started_at(task, self.stored);
         let status = match (&task.error, task.started_at, task.ended_at) {
             (Some(_), ..) => SubagentStatus::Error,
@@ -508,7 +623,7 @@ impl Teller<'_> {
         SessionEvent::Subagent {
             origin: Origin {
                 parent_tool_call: ToolCallId(task.tool_use_id.clone()),
-                child: SessionId(mint()),
+                child,
                 depth: TOP_LEVEL_DEPTH,
             },
             name: task.name.clone(),
@@ -586,6 +701,7 @@ mod tests {
     const TOOL: &str = "work";
     const HEADER: &str = "ls -la";
     const NAMED_LINES: &str = "1 line";
+    const EDITED_LINES: &str = "+1 -1";
     const SAID: &str = "what a call said";
     const FAILED: &str = "why a call failed";
     const RECEIPT: &str = "moved to the background";
@@ -945,10 +1061,12 @@ maki.api.register_tool({
 
         let first = call(&view.root, CALL);
         assert_eq!(first.summary.as_deref(), Some(TOOL));
-        assert_eq!(first.raw_input, Some(json!({ "of": CALL })));
+        assert_eq!(first.raw_input.as_deref(), Some(&json!({ "of": CALL })));
         assert_eq!(first.annotation.as_deref(), Some(NAMED_LINES));
         let edit = call(&view.root, EDIT).output.as_ref().unwrap();
         assert!(matches!(**edit, ToolOutput::Diff { .. }));
+        let lines = call(&view.root, EDIT).annotation.as_deref();
+        assert_eq!(lines, Some(EDITED_LINES));
         for id in [CALL, MOVED, STOPPED, LOST] {
             let call = call(&view.root, id);
             assert!(!call.backgrounded, "{id}");
@@ -1180,7 +1298,14 @@ maki.api.register_tool({
         let plugins = plugins();
         let lua = LuaHost::shared(plugins.event_handle());
         let stored = many(DRAWN_CALLS + 1, None, 0);
-        let told = told(&stored, stored.messages(), &ToolRegistry::new(), usize::MAX).await;
+        let told = told(
+            &stored,
+            stored.messages(),
+            &ToolRegistry::new(),
+            |_| None,
+            usize::MAX,
+        )
+        .await;
 
         let session = SessionRef::from(stored.id);
         let drawn = rows(&told, &stored, &session, ToolOutputLines::DEFAULT, &lua);
@@ -1264,7 +1389,7 @@ maki.api.register_tool({
         let stored = many(NAMED_CALLS + 1, None, 0);
         let before = Instant::now();
 
-        let told = told(&stored, stored.messages(), &registry, usize::MAX).await;
+        let told = told(&stored, stored.messages(), &registry, |_| None, usize::MAX).await;
 
         assert!(before.elapsed() <= 2 * HEADERS_WAIT);
         let names = told.iter().map(|told| match &told.event {

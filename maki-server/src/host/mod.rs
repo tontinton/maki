@@ -72,6 +72,8 @@ use tokio::task;
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 use self::driver::{Carried, Driver, Opening, PendingCost};
 pub use self::driver::{WRITER_DRAIN, stored_title};
+#[cfg(any(test, feature = "testing"))]
+pub use self::earlier::stored_view;
 use self::inboxes::Inboxes;
 use self::lists::Lists;
 use self::paths::{Found, Plans, named_plan};
@@ -973,7 +975,10 @@ impl LocalHost {
         let settled = recorder.session().filter(|_| is_stored);
         let earlier = match &settled {
             Some(settled) => {
-                earlier::told(settled, &history, &registry, settings.earlier_bytes).await
+                let mailbox = runtime.mailbox().clone();
+                let queued_end = move |call: &str| mailbox.queued_end(call);
+                let budget = settings.earlier_bytes;
+                earlier::told(settled, &history, &registry, queued_end, budget).await
             }
             None => Vec::new(),
         };

@@ -386,67 +386,22 @@ impl MessagesPanel {
     /// retry said before it. A settled row never runs again, and a call first
     /// heard of by its result gets none.
     pub fn tool_call(&mut self, call: CallRow) {
-        let CallRow {
-            id,
-            tool,
-            pending,
-            status,
-            summary,
-            header,
-            annotation,
-            input,
-            raw_input,
-            output,
-            badge,
-        } = call;
+        let id = call.id.clone();
         let known = self
             .tool_index(&id)
-            .filter(|&index| !pending || self.is_in_progress(index));
+            .filter(|&index| !call.pending || self.is_in_progress(index));
         let index = match known {
             Some(index) => index,
             // It ran inside another call, whose row is the one to see.
-            None if status != ToolStatus::InProgress => return,
-            None => self.open_row(id.clone(), Arc::clone(&tool)),
+            None if call.is_settled() => return,
+            None => self.open_row(id.clone(), Arc::clone(&call.tool)),
         };
-        let max_output_lines = self.tool_output_lines.get(&tool);
-        let theme_generation = self.theme_generation;
-        let msg = &mut self.messages[index];
-        let ended = badge.as_ref().and_then(|badge| badge.outcome);
-        // The row a call moved out of keeps its receipt. The final result is
-        // the task tab's to show, and a stop that was drawn already stands.
-        if let (Some(shown), Some(outcome)) = (&mut msg.background, ended) {
-            shown.outcome.get_or_insert(outcome);
-            self.rebuild_tool_segment(&id);
-            return;
-        }
-        if let DisplayRole::Tool(row) = &mut msg.role {
-            row.name = tool;
-            if status != ToolStatus::InProgress {
-                row.status = status;
-                msg.movable = false;
-            }
-        }
-        msg.text = summary;
-        msg.annotation = annotation;
-        if header.is_some() {
-            msg.render_header = header;
-            msg.snapshot_theme_gen = theme_generation;
-        }
-        if input.is_some() {
-            msg.tool_input = input;
-        }
-        if raw_input.is_some() {
-            msg.tool_raw_input = raw_input;
-        }
-        if msg.background.is_none() {
-            msg.background = badge;
-        }
-        if let Some(mut output) = output {
-            if let Some(shown) = &msg.tool_output {
-                add_images(&mut output, shown.images());
-            }
-            show_output(msg, output, max_output_lines);
-        }
+        let max_output_lines = self.tool_output_lines.get(&call.tool);
+        call.show_on(
+            &mut self.messages[index],
+            max_output_lines,
+            self.theme_generation,
+        );
         self.rebuild_tool_segment(&id);
     }
 
@@ -1879,6 +1834,59 @@ impl MessagesPanel {
         seg.gutter = view.gutter;
         seg.set_lines(view.lines);
         seg.truncation.output = view.collapsed;
+    }
+}
+
+impl CallRow {
+    /// A row of its own, for a chat drawn from what its host told.
+    pub fn into_message(self, tool_output_lines: &ToolOutputLines) -> DisplayMessage {
+        let role = DisplayRole::Tool(Box::new(ToolRole {
+            id: self.id.clone(),
+            status: self.status,
+            name: Arc::clone(&self.tool),
+        }));
+        let max_output_lines = tool_output_lines.get(&self.tool);
+        let mut msg = DisplayMessage::new(role, String::new());
+        self.show_on(&mut msg, max_output_lines, theme::generation());
+        msg
+    }
+
+    fn show_on(self, msg: &mut DisplayMessage, max_output_lines: usize, theme_generation: u64) {
+        let ended = self.badge.as_ref().and_then(|badge| badge.outcome);
+        // The row a call moved out of keeps its receipt. The final result is
+        // the task tab's to show, and a stop that was drawn already stands.
+        if let (Some(shown), Some(outcome)) = (&mut msg.background, ended) {
+            shown.outcome.get_or_insert(outcome);
+            return;
+        }
+        if let DisplayRole::Tool(row) = &mut msg.role {
+            row.name = self.tool;
+            if self.status != ToolStatus::InProgress {
+                row.status = self.status;
+                msg.movable = false;
+            }
+        }
+        msg.text = self.summary;
+        msg.annotation = self.annotation;
+        if self.header.is_some() {
+            msg.render_header = self.header;
+            msg.snapshot_theme_gen = theme_generation;
+        }
+        if self.input.is_some() {
+            msg.tool_input = self.input;
+        }
+        if self.raw_input.is_some() {
+            msg.tool_raw_input = self.raw_input;
+        }
+        if msg.background.is_none() {
+            msg.background = self.badge;
+        }
+        if let Some(mut output) = self.output {
+            if let Some(shown) = &msg.tool_output {
+                add_images(&mut output, shown.images());
+            }
+            show_output(msg, output, max_output_lines);
+        }
     }
 }
 

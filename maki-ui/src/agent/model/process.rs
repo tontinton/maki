@@ -84,8 +84,9 @@ pub(super) fn open_tab(
         host: Arc::clone(host),
         connector: Some(Arc::new(script.clone())),
     };
-    let session = TabSession::open(TabStart::of(&app, claimed), handle, deps);
+    let mut session = TabSession::open(TabStart::of(&app, claimed), handle, deps);
     session.apply_to_app(&mut app);
+    session.show_opened(&mut app);
     if app.has_something_to_restore() {
         app.restore_resumed_session();
     }

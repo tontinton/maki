@@ -871,7 +871,7 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
         );
         app.trust = self.trust.clone();
-        let session = TabSession::open(
+        let mut session = TabSession::open(
             TabStart::of(&app, claimed),
             self.lua_event_handle.clone(),
             AgentDeps {
@@ -882,6 +882,7 @@ impl SpawnCtx {
             },
         );
         session.apply_to_app(&mut app);
+        session.show_opened(&mut app);
         if app.has_something_to_restore() {
             app.restore_resumed_session();
         }

@@ -679,7 +679,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
         .collect();
     let restored = crate::chat::history_to_display(
         &history,
-        &HashMap::new(),
+        |_| None,
         &app.ui_config.tool_output_lines,
         app.ui_config.clock_format,
     );
@@ -2796,7 +2796,7 @@ fn a_restored_row_leaves_its_namesakes_alone() {
 
     let namesake = crate::chat::history_to_display(
         &[tool_use_msg(NAMESAKE)],
-        &HashMap::new(),
+        |_| None,
         &app.ui_config.tool_output_lines,
         app.ui_config.clock_format,
     );
@@ -5071,17 +5071,11 @@ fn a_task_row_and_its_tab_name_the_model() {
 
 /// The session file has it beside the call, for a tab that opens the session and for one
 /// that draws its chat anew.
-#[test_case(App::restore_display ; "opened")]
+#[test_case(|_| {} ; "opened")]
 #[test_case(App::redraw ; "drawn_anew")]
 fn a_stored_task_row_names_the_model(draw: fn(&mut App)) {
     let mut app = test_app();
     let messages = vec![tool_use_msg(TASK_ID), tool_result_msg(TASK_ID, "found it")];
-    let told = messages.iter().enumerate();
-    let told = told.map(|(at, message)| CommittedMessage {
-        id: MessageId(at.to_string()),
-        message: message.clone().into(),
-    });
-    app.view.root.transcript = told.collect();
     let task = StoredSubagent {
         model: Some(TEST_MODEL_SPEC.into()),
         ..stored_task(TASK_ID, None, None)
@@ -5089,7 +5083,9 @@ fn a_stored_task_row_names_the_model(draw: fn(&mut App)) {
     let session = app.state.session_mut();
     session.replace_messages(messages);
     session.set_subagents(vec![task]);
+    session.set_subagent_messages(TASK_ID.into(), Vec::new(), |_: &Message| Vec::new());
 
+    app.restore_display();
     draw(&mut app);
 
     let expected = format!("{TEST_MODEL_SPEC} · 1 line");
@@ -12974,7 +12970,7 @@ fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
             tool_use_msg(SUB_TOOL_ID),
             tool_result_msg(SUB_TOOL_ID, &tool_text(SUB_TOOL_ID)),
         ],
-        &HashMap::new(),
+        |_| None,
         &app.ui_config.tool_output_lines,
         app.ui_config.clock_format,
     );
@@ -14006,7 +14002,7 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
 
     let restored = crate::chat::history_to_display(
         &[notice],
-        &HashMap::new(),
+        |_| None,
         &app.ui_config.tool_output_lines,
         app.ui_config.clock_format,
     );
@@ -14152,7 +14148,7 @@ fn moved_call_history(receipt: bool, notice: Option<(bool, bool)>) -> Vec<Messag
             MOVED_ID,
             failed,
             stopped,
-            "output",
+            MOVED_OUTPUT,
         );
         let mut message = Message::observation(text);
         message.display_text = Some(display);
@@ -14197,6 +14193,43 @@ fn a_restored_moved_row_tells_how_its_task_ended(
     assert_eq!(badge.map(|badge| badge.outcome), expected.map(Some));
 }
 
+const MOVED_OUTPUT: &str = "output";
+
+/// Once a tab opens the session again, a call that moved has its badge, its tab and what it
+/// left, as in the tab that saw it end. A receipt is no result.
+#[test_case(Some((false, false)), false, TaskEnd::Finished,  Some(MOVED_OUTPUT) ; "moved")]
+#[test_case(None,                 true,  TaskEnd::Lost,      None               ; "lost")]
+#[test_case(None,                 false, TaskEnd::Cancelled, None               ; "stopped")]
+fn a_stored_session_draws_as_it_did_live(
+    notice: Option<(bool, bool)>,
+    pending: bool,
+    end: TaskEnd,
+    output: Option<&str>,
+) {
+    let drawn = |app: &App| {
+        let tab = &app.chats[app.chat_of_task(MOVED_ID).unwrap()];
+        let row = tab.tool_message(MOVED_ID).unwrap();
+        (
+            moved_badge_outcome(app),
+            tab.task_status(),
+            tab.last_message_text().to_owned(),
+            row.tool_output.map(|output| output.as_text()),
+        )
+    };
+    let (mut live, _buf) = app_with_moved_call();
+    end_moved_call(&mut live, MOVED_ID, end, output);
+
+    let mut opened = test_app();
+    let session = opened.state.session_mut();
+    session.replace_messages(moved_call_history(true, notice));
+    if pending {
+        session.meta.pending_background = vec![MOVED_ID.into()];
+    }
+    opened.restore_resumed_session();
+
+    assert_eq!(drawn(&opened), drawn(&live));
+}
+
 /// A `/reload` hands the mailbox over with every result no run took yet, and
 /// the model reads that result next, so the row tells the same ending. Only a
 /// receipt with nothing queued reads lost.
@@ -14216,7 +14249,7 @@ fn a_reloaded_moved_row_tells_the_ending_its_queued_result_gives(
             MOVED_ID,
             failed,
             stopped,
-            "output",
+            MOVED_OUTPUT,
         );
         let notice = BackgroundNotice {
             markdown: false,

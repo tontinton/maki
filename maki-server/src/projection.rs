@@ -336,7 +336,7 @@ impl Call {
         told.summary = Some(summary);
         told.header = render_header.as_ref().and_then(header_line);
         told.annotation = annotation;
-        told.raw_input = raw_input;
+        told.raw_input = raw_input.map(Arc::new);
     }
 
     /// The call left its turn, which lifted its deadline.
@@ -378,7 +378,7 @@ impl Call {
         if let Some(record) = record {
             let ran = u64::try_from(record.duration.as_millis());
             told.duration_ms = Some(ran.unwrap_or(u64::MAX));
-            told.raw_input = Some(record.input);
+            told.raw_input = Some(Arc::new(record.input));
         }
         told.written_path = written_path;
         told.output = Some(told_output(output, has_images));

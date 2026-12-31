@@ -38,6 +38,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use super::driver::{Driver, Opening};
+use super::earlier;
 use super::lists::Lists;
 use super::paths::{Plans, named_plan};
 use super::shell::Shells;
@@ -273,6 +274,10 @@ impl AttachingHost {
             writer: host.writer_slot().clone(),
         });
         self.note_recorder(id, &saved);
+        let queued_end = |call: &str| runtime.mailbox().queued_end(call);
+        let earlier = saved.session().map_or_else(Vec::new, |opened| {
+            earlier::told_whole(&opened, &prefix, queued_end)
+        });
         let steering = runtime.steering();
         let start_plan = named_plan(&mode).map(Path::to_path_buf);
         let plans = Plans::new(host.params.storage.clone(), start_plan);
@@ -294,8 +299,8 @@ impl AttachingHost {
             storage: host.params.storage.clone(),
             usage_cwd: Some(usage_cwd),
             history: prefix,
-            // Its frontend draws them from the session itself.
-            earlier: Vec::new(),
+            earlier,
+            // Its frontend asks for them itself.
             rows: stream::empty().boxed(),
             context_window,
             context_cap: config.context_window,
@@ -523,7 +528,7 @@ mod tests {
         SessionEvent, SessionView, SubscribeRequest,
     };
     use maki_providers::provider::BoxFuture;
-    use maki_providers::{AgentError, ThinkingConfig};
+    use maki_providers::{AgentError, ContentBlock, Message, Role, ThinkingConfig};
     use maki_storage::sessions::{Effort, SESSIONS_DIR};
     use maki_storage::usage::{flush, usage_scan};
     use serde_json::json;
@@ -570,6 +575,8 @@ mod tests {
         level: Effort::Medium,
     };
     const CALL: &str = "toolu_question";
+    /// More than the host names for a client on a wire.
+    const STORED_CALLS: usize = 300;
     const UNBILLED: &str = "the end must name what the runs spent";
 
     struct Rig {
@@ -726,6 +733,38 @@ mod tests {
         let items = vec![QueueItemId(FIRST.into())];
         assert_eq!(causes, [&RunCause::Wake, &RunCause::Prompt { items }]);
         drop(rig.teardown);
+    }
+
+    /// Without waiting for the driver, or the first frame would lack them.
+    #[tokio::test]
+    async fn a_tab_gets_every_call_of_its_session_at_once() {
+        let rig = rig(Vec::new());
+        let claim = SessionClaim::fresh(&rig.storage);
+        let mut stored = StoredSession::new(&ScriptedProvider::model().spec(), ELSEWHERE);
+        stored.id = claim.id();
+        for nth in 0..STORED_CALLS {
+            let id = nth.to_string();
+            stored.push_message(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(id.as_str(), WRITE, json!({}))],
+                ..Message::default()
+            });
+            stored.push_message(Message {
+                content: vec![ContentBlock::tool_result(id, REPLY, false)],
+                ..Message::default()
+            });
+        }
+        let (request, _teardown) = request(claim, Arc::new(stored), Vec::new(), &rig.permissions);
+        let mut events = rig.host.attach(request).events;
+
+        let mut view = SessionView::default();
+        while let Some(Some(told)) = events.events.next().now_or_never() {
+            view.apply(&told);
+        }
+
+        assert_eq!(view.root.calls.len(), STORED_CALLS);
+        let mut calls = view.root.calls.values();
+        assert!(calls.all(|state| state.call.output.is_some()));
     }
 
     /// Both hosts wait on one mailbox until the old one is gone. The old one goes to

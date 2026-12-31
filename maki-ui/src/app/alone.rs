@@ -16,9 +16,11 @@ use maki_protocol::{
 use maki_providers::Message;
 use maki_server::persist::{Keep, Recorder, Recording};
 use maki_server::stored_message_id;
+use maki_server::testing::stored_view;
 use maki_storage::sessions::{SessionClaim, StoredWriters};
 
 use super::App;
+use crate::agent::Resync;
 use crate::{AppSession, Claimed};
 
 /// What stands in for the host.
@@ -63,6 +65,29 @@ impl App {
         if let Some(mirror) = &self.shared_history {
             self.alone.transcript.store(mirror.load_full());
         }
+    }
+
+    /// What the host of a tab that opens the session would tell it first.
+    pub(crate) fn open_alone(&mut self) {
+        if self.alone.is_hosted {
+            return;
+        }
+        let mailbox = self.live_mailbox().cloned();
+        let queued_end = |call: &str| mailbox.as_ref()?.queued_end(call);
+        let view = stored_view(&self.state.session, queued_end);
+        self.show_opened(Resync {
+            view: Box::new(view),
+            run: None,
+            attached: true,
+            missed_end: false,
+            rewind_taken: None,
+        });
+    }
+
+    /// The session on screen, without what waits in its queue.
+    pub(crate) fn restore_display(&mut self) {
+        self.open_alone();
+        self.restore_draft();
     }
 
     fn record_alone(&mut self) {

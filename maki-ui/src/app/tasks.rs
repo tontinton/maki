@@ -140,14 +140,6 @@ pub(crate) struct TaskClock {
 }
 
 impl TaskClock {
-    pub(crate) fn from_unix(started_at: Option<u64>, ended_at: Option<u64>) -> Option<Self> {
-        let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
-        Some(Self {
-            started: at(started_at?),
-            ended: ended_at.map(at),
-        })
-    }
-
     pub(crate) fn started_at(&self) -> Option<u64> {
         unix_secs(self.started)
     }
@@ -172,6 +164,11 @@ impl TaskClock {
 
     pub(crate) fn stop(&mut self) {
         self.ended.get_or_insert_with(SystemTime::now);
+    }
+
+    /// The end as the host saw it, `None` for work whose process went first.
+    pub(crate) fn end_at_ms(&mut self, epoch_ms: Option<u64>) {
+        self.ended = epoch_ms.map(|at| UNIX_EPOCH + Duration::from_millis(at));
     }
 
     pub(crate) fn resume(&mut self) {
@@ -506,6 +503,7 @@ impl App {
             return;
         };
         let told = BackgroundOutcome::of_ended_call(&call.status);
+        let was_finished = self.chats[tab].is_finished();
         // What the call started goes down with a call that was stopped or
         // lost. One that ended by itself leaves its subagents to end by
         // themselves too.
@@ -526,6 +524,9 @@ impl App {
         };
         let (ending, text) = tab_ending(outcome);
         chat.mark_finished(ending, text);
+        if let Some(clock) = chat.clock.as_mut().filter(|_| !was_finished) {
+            clock.end_at_ms(call.ended_at);
+        }
         self.chats[origin].set_background_outcome(id, outcome);
     }
 
