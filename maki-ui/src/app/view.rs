@@ -14,6 +14,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
 
+use super::host_windows::clean_hints;
 use super::{App, KeyboardOwner};
 
 /// A tab without an input box, a finished task's or a moved call's, has
@@ -59,10 +60,9 @@ impl App {
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.float_mgr.focused_caret()
             }
-            KeyboardOwner::Search
+            KeyboardOwner::PluginPicker
+            | KeyboardOwner::Search
             | KeyboardOwner::FilePicker
-            | KeyboardOwner::SessionPicker
-            | KeyboardOwner::TaskPicker
             | KeyboardOwner::RewindPicker
             | KeyboardOwner::ThemePicker
             | KeyboardOwner::ModelPicker
@@ -117,7 +117,11 @@ impl App {
             self.render_splits(frame, &layout);
             let (overlay_rect, picker_caret) = self.render_picker_overlays(frame, &layout, owner);
             self.render_status_bar(frame, layout.status_area, render_chat);
-            let overlay_rect = self.render_top_modals(frame, overlay_rect, caret);
+            let (overlay_rect, list_caret) = self.render_top_modals(frame, overlay_rect, caret);
+            let picker_caret = match owner {
+                KeyboardOwner::PluginPicker => list_caret,
+                _ => picker_caret,
+            };
             (overlay_rect, caret, prompt_caret, picker_caret)
         });
         self.register_zones(&layout, overlay_rect);
@@ -315,8 +319,7 @@ impl App {
                 .plan_toggle_ready()
                 .then(|| self.plan_form.hint_line())
                 .flatten()
-                .or_else(|| self.lua_hint_line())
-                .or_else(|| self.todos_hint());
+                .or_else(|| self.plugin_hint_line());
             let caret = self.input_box.view(
                 frame,
                 layout.input_area,
@@ -370,18 +373,6 @@ impl App {
                 self.file_picker.view(frame, full),
             );
         }
-        if self.session_picker.is_open() {
-            record(
-                KeyboardOwner::SessionPicker,
-                self.session_picker.view(frame, full),
-            );
-        }
-        if self.task_picker.is_open() {
-            record(
-                KeyboardOwner::TaskPicker,
-                self.task_picker.view(frame, full),
-            );
-        }
         if self.rewind_picker.is_open() {
             record(
                 KeyboardOwner::RewindPicker,
@@ -420,17 +411,21 @@ impl App {
     }
 
     /// {caret} is the cell `render_bottom_panel` just drew the input caret in,
-    /// so a float anchored to it is placed against the frame being painted.
+    /// so a float anchored to it is placed against the frame being painted. Returns the
+    /// caret of the list of a plugin beside the topmost rect.
     fn render_top_modals(
         &mut self,
         frame: &mut Frame,
         overlay_rect: Rect,
         caret: Option<Position>,
-    ) -> Rect {
+    ) -> (Rect, Option<Position>) {
         let full = frame.area();
-        [
+        let bound = self.view.ui_lists.keys.iter();
+        let bound = bound.map(|told| (told.key.as_str(), told.normal, told.desc.as_str()));
+        let modals = [
             self.btw_modal.view(frame, full),
-            self.help_modal.view(frame, full, &self.keymap_reader),
+            self.help_modal
+                .view(frame, full, &self.keymap_reader, bound),
             self.usage_modal.view(
                 frame,
                 full,
@@ -446,11 +441,14 @@ impl App {
                 },
             ),
             self.float_mgr.view(frame, full, caret),
-            self.alert_modal.view(frame, full),
-        ]
-        .into_iter()
-        .rfind(|rect| rect.width > 0)
-        .unwrap_or(overlay_rect)
+        ];
+        let (list, list_caret) = self.plugin_picker.view(frame, full);
+        let alert = self.alert_modal.view(frame, full);
+        let mut topmost_last = modals.into_iter().chain([list, alert]);
+        let overlay_rect = topmost_last
+            .rfind(|rect| rect.width > 0)
+            .unwrap_or(overlay_rect);
+        (overlay_rect, list_caret)
     }
 
     fn render_status_bar(&mut self, frame: &mut Frame, status_area: Rect, render_chat: usize) {
@@ -487,11 +485,7 @@ impl App {
             workflow: self.state.workflow,
             restricted: self.trust.question().is_some(),
             yolo: self.permissions.is_yolo(),
-            plugin_segments: self.hints.get().map_or_else(Vec::new, |snap| {
-                snap.visible_segments(self.state.session.id)
-                    .map(|segment| (segment.text.clone(), segment.style.clone()))
-                    .collect()
-            }),
+            plugin_segments: clean_hints(&self.view.ui_lists.segments),
         };
         self.status_bar.view(frame, status_area, &ctx);
     }
@@ -572,13 +566,10 @@ impl App {
         }
     }
 
-    fn lua_hint_line(&self) -> Option<Line<'static>> {
-        let spans: Vec<_> = self
-            .hints
-            .get()?
-            .visible_in(self.state.session.id)
-            .flat_map(|entry| &entry.spans)
-            .map(|(text, style_name)| Span::styled(text.clone(), theme::style_by_name(style_name)))
+    fn plugin_hint_line(&self) -> Option<Line<'static>> {
+        let hints = clean_hints(&self.view.ui_lists.hints).into_iter();
+        let spans: Vec<_> = hints
+            .map(|(text, style)| Span::styled(text, theme::style_by_name(&style)))
             .collect();
         (!spans.is_empty()).then(|| Line::from(spans))
     }

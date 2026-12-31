@@ -1,3 +1,4 @@
+use crate::app::clean;
 use crate::components::ModalScroll;
 use crate::components::Overlay;
 use crate::components::keybindings::{
@@ -145,9 +146,15 @@ fn plugin_keys(entries: &[KeymapEntry]) -> Vec<PluginKey<'_>> {
 /// Who answers each key plugins took, and every action `maki.ui.action` can
 /// run, with its owner. Built from the published snapshots on every frame the
 /// modal is open, which is a walk over a few dozen bindings.
-fn plugin_lines(keymaps: &KeymapReader) -> Vec<Line<'static>> {
+///
+/// {told} are those the host tells of, by key, whether it is for normal mode, and what it
+/// does. It names no owner, so they only add what the plugins here do not have.
+fn plugin_lines<'a>(
+    keymaps: &KeymapReader,
+    told: impl Iterator<Item = (&'a str, bool, &'a str)>,
+) -> Vec<Line<'static>> {
     let snapshot = keymaps.load();
-    let keys: Vec<(String, String)> = plugin_keys(&snapshot.entries)
+    let mut keys: Vec<(String, String)> = plugin_keys(&snapshot.entries)
         .into_iter()
         .map(|key| {
             let desc = Some(key.entry.desc.as_str())
@@ -160,6 +167,18 @@ fn plugin_lines(keymaps: &KeymapReader) -> Vec<Line<'static>> {
             )
         })
         .collect();
+    for (key, normal, desc) in told {
+        let mode = if normal {
+            InputMode::Normal
+        } else {
+            InputMode::Insert
+        };
+        let (key, desc) = (clean(key), clean(desc));
+        if !keys.iter().any(|(known, _)| *known == key) {
+            let does = format!("{:<MODES_WIDTH$} {desc}", mode.letter());
+            keys.push((key, does));
+        }
+    }
     let actions = keymaps.actions();
     let builtins = BuiltinAction::VARIANTS
         .iter()
@@ -241,7 +260,13 @@ impl HelpModal {
         true
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect, keymaps: &KeymapReader) -> Rect {
+    pub fn view<'a>(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        keymaps: &KeymapReader,
+        told: impl Iterator<Item = (&'a str, bool, &'a str)>,
+    ) -> Rect {
         if !self.open {
             return Rect::default();
         }
@@ -326,7 +351,7 @@ impl HelpModal {
             }
         }
 
-        lines.extend(plugin_lines(keymaps));
+        lines.extend(plugin_lines(keymaps, told));
 
         let total = lines.len() as u16;
         let content_cols = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
@@ -416,7 +441,8 @@ maki.keymap.set("i", "<C-t>", function() end, { desc = "Pong" })
         host.load_source("helper", HELPER_PLUGIN).unwrap();
         host.load_source("later", LATER_PLUGIN).unwrap();
 
-        let text: Vec<String> = plugin_lines(&host.keymap_reader())
+        let told = [("<C-t>", false, "Ping"), ("<C-p>", false, "Sessions")];
+        let text: Vec<String> = plugin_lines(&host.keymap_reader(), told.into_iter())
             .iter()
             .map(|line| {
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -427,6 +453,7 @@ maki.keymap.set("i", "<C-t>", function() end, { desc = "Pong" })
         for row in [
             "<C-t> i Pong (later)",
             "<C-t> n Ping (helper)",
+            "<C-p> i Sessions",
             "undo built-in",
             "helper.ping helper",
         ] {

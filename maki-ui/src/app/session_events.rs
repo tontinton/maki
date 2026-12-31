@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use maki_agent::ToolOutput;
 use maki_protocol::{
-    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, Origin, PromptInput,
-    QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, Subagent,
-    SubagentEnd, SubagentStatus, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall, ToolCallId,
-    ToolStatus,
+    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, EndReason, Origin,
+    PromptInput, QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
+    Subagent, SubagentEnd, SubagentStatus, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall,
+    ToolCallId, ToolStatus,
 };
 use maki_providers::{ContentBlock, IMAGE_PLACEHOLDER, Role, TokenUsage, add_cost};
 
@@ -193,7 +193,6 @@ impl App {
         if reads_saved(&told.event) {
             self.refresh();
         }
-        self.forget_ended_tasks();
         let Sequenced {
             origin, event, by, ..
         } = told;
@@ -224,7 +223,10 @@ impl App {
                             self.queue.settled(record.cause.items());
                         }
                     }
-                    SessionEvent::SessionEnded { .. } => self.remake_host_windows(),
+                    SessionEvent::SessionEnded { reason, .. } => {
+                        self.is_deleted = *reason == EndReason::Deleted;
+                        self.remake_host_windows();
+                    }
                     _ => {}
                 }
                 self.follow_root(event, by.as_ref(), left, cut);
@@ -374,6 +376,9 @@ impl App {
             }
             SessionEvent::PermissionRules(rules) => self.permissions_picker.show(&rules),
             SessionEvent::Ui(event) => self.follow_ui(&event),
+            SessionEvent::TaskForgotten { call, part } => {
+                self.drop_forgotten(&call, part.as_deref());
+            }
             SessionEvent::Shell { id, update } => self.follow_shell(&id, &update),
             _ if cut => {}
             SessionEvent::Retry {
@@ -778,7 +783,8 @@ impl App {
 
     /// The host told its fold in place of events the tab never got, so the
     /// chats are drawn from that. A tab that just attached has drawn it all
-    /// from what another host told as it opened, and only takes the fold.
+    /// from what another host told as it opened, and only takes the fold and what
+    /// plugins have open.
     pub(crate) fn resync(
         &mut self,
         Resync {
@@ -791,11 +797,10 @@ impl App {
     ) {
         let before = mem::replace(&mut self.view, *view);
         if attached {
-            return;
+            return self.remake_host_windows();
         }
         self.note_resync();
         self.refresh();
-        self.forget_ended_tasks();
         if let Some(asked) = &self.pending_rewind {
             // The word of its cut may be in the gap, and what it took is in the fold
             // from before.
@@ -2306,7 +2311,7 @@ mod tests {
             from_run(&mut app, 1, event);
         }
         app.stop_task(MOVED_ID).unwrap();
-        app.remove_task(MOVED_ID).unwrap();
+        app.host_forgets(MOVED_ID);
 
         from_run(&mut app, 1, end_with_state());
 

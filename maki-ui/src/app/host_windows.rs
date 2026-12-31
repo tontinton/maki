@@ -1,5 +1,6 @@
 //! The windows plugins open in a session: from its fold and its events to the screen, and
-//! what the user does in them back to the host as commands.
+//! what the user does in them back to the host as commands. The lists they open are in
+//! [`super::plugin_picker`], and what they ask of the tab in [`super::plugin_calls`].
 //!
 //! What is typed for a window goes out in batches, one on its way at a time. What the
 //! window did not take goes to whatever has the keyboard by then, ahead of what was typed
@@ -14,16 +15,22 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_acp::router::plain_text;
 use maki_agent::SnapshotLine;
-use maki_lua::{Border, Dimension, FloatConfig, Key, Split, TitlePos, WinEvent};
-use maki_protocol::{CommandKey, OpenWindow, SessionView, UiEvent, UiInput, UiKey, WinId};
+use maki_lua::{Border, Dimension, FloatConfig, InputMode, Key, TitlePos};
+use maki_protocol::{
+    CommandKey, OpenWindow, SessionView, UiCallId, UiEvent, UiInput, UiKey, WinId,
+};
+#[cfg(test)]
+use maki_protocol::{Seq, Sequenced, SessionEvent};
 
-use super::float_feed::FloatFeed;
+use super::plugin_calls::{EditedCopy, Opening};
 use super::queue::MessageQueue;
-use super::typeahead::Hold;
+use super::typeahead::{Hold, Holder, Pressed, Sight};
 use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
 use crate::agent::NotTaken;
+#[cfg(test)]
+use crate::agent::Told;
 use crate::components::keybindings::key;
-use crate::components::lua_float::FloatManager;
+use crate::components::lua_float::{FloatEvent, FloatManager};
 use crate::components::question_form::one_line;
 use crate::repaint::Dirty;
 
@@ -33,8 +40,9 @@ const WAITS_AFTER: Duration = Duration::from_millis(300);
 /// After this long without an answer the user can close a window without its plugin, and
 /// what waits for a command goes on without it.
 pub(super) const SILENT_AFTER: Duration = Duration::from_secs(3);
+/// Between two notes of another host, which could flood the bar.
 const FLASH_GAP: Duration = Duration::from_secs(1);
-const OFFLINE_NOTE: &str = "offline, Esc closes";
+pub(super) const OFFLINE_NOTE: &str = "offline, Esc closes";
 const SILENT_NOTE: &str = "no answer, Esc closes";
 const KEYS_REFUSED: &str = "The host refused what you typed";
 const SEPARATOR: &str = " · ";
@@ -71,7 +79,7 @@ impl Typing {
         }
         let keys = mem::take(&mut self.waiting);
         let input = UiInput::Keys {
-            win: Some(win.clone()),
+            win: win.clone(),
             keys: keys.clone(),
         };
         self.on_its_way = queue.tell_ui(input).map(|command| Batch {
@@ -96,46 +104,11 @@ impl Typing {
 
 struct HostWindow {
     win: WinId,
-    float: FloatFeed,
+    /// In the [`FloatManager`].
+    id: u32,
     typing: Typing,
     /// What its border says of the way to its plugin.
     note: Option<&'static str>,
-}
-
-/// What the user did in a window.
-#[derive(PartialEq)]
-enum Heard {
-    All,
-    /// He typed while the host is out of reach, which goes nowhere.
-    Refused,
-    Closed,
-}
-
-impl HostWindow {
-    fn hear(&mut self, queue: &MessageQueue, is_reachable: bool) -> Heard {
-        let is_stuck = !is_reachable || self.typing.is_stuck();
-        let mut heard = Heard::All;
-        while let Some(event) = self.float.next() {
-            let typed = match event {
-                WinEvent::Resize { width, height } => {
-                    let win = self.win.clone();
-                    queue.tell_ui(UiInput::Resize { win, width, height });
-                    continue;
-                }
-                WinEvent::Close => return Heard::Closed,
-                WinEvent::Key { key } if is_stuck && closes(key) => return Heard::Closed,
-                WinEvent::Key { key } => UiKey::Key(key.notation()),
-                WinEvent::Paste { text } => UiKey::Paste(text),
-                // Only a host makes one.
-                WinEvent::Typed { .. } => continue,
-            };
-            match is_reachable {
-                true => self.typing.waiting.push(typed),
-                false => heard = Heard::Refused,
-            }
-        }
-        heard
-    }
 }
 
 fn closes(pressed: Key) -> bool {
@@ -153,7 +126,7 @@ fn reorders(c: char) -> bool {
 
 /// What a host says, for one row. It can neither drive the terminal with it nor have it
 /// read as something else.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     let mut text = one_line(&plain_text(text));
     text.retain(|c| !reorders(c));
     text
@@ -167,14 +140,27 @@ fn clean_lines(lines: &[SnapshotLine]) -> Vec<SnapshotLine> {
     lines
 }
 
+pub(super) fn clean_hints(hints: &[(String, String)]) -> Vec<(String, String)> {
+    let clean = hints.iter().map(|(key, does)| (clean(key), clean(does)));
+    clean.collect()
+}
+
+/// For a border. The name of the host goes first, where no title can push it off.
+pub(super) fn title_of(host: Option<&str>, note: Option<&str>, title: &str) -> String {
+    let title = clean(title);
+    let title = Some(title.trim()).filter(|title| !title.is_empty());
+    let parts: Vec<&str> = [host, note, title].into_iter().flatten().collect();
+    match parts.is_empty() {
+        true => String::new(),
+        false => format!(" {} ", parts.join(SEPARATOR)),
+    }
+}
+
 /// The config `told` has here. One that takes the keyboard names its host on its border, so
-/// it cannot pass for a prompt of maki. The name goes first, where no title can push it off.
+/// it cannot pass for a prompt of maki.
 fn dressed(told: &OpenWindow, host: Option<&str>, note: Option<&str>) -> FloatConfig {
     let mut config = told.config.clone();
-    for (key, does) in &mut config.footer {
-        *key = clean(key);
-        *does = clean(does);
-    }
+    config.footer = clean_hints(&config.footer);
     let host = host.filter(|_| told.focus);
     if host.is_some() {
         config.title_pos = TitlePos::Left;
@@ -187,13 +173,7 @@ fn dressed(told: &OpenWindow, host: Option<&str>, note: Option<&str>) -> FloatCo
             }
         }
     }
-    let title = clean(&config.title);
-    let title = Some(title.trim()).filter(|title| !title.is_empty());
-    let parts: Vec<&str> = [host, note, title].into_iter().flatten().collect();
-    config.title = match parts.is_empty() {
-        true => String::new(),
-        false => format!(" {} ", parts.join(SEPARATOR)),
-    };
+    config.title = title_of(host, note, &config.title);
     config
 }
 
@@ -203,15 +183,22 @@ fn told<'a>(view: &'a SessionView, win: &WinId) -> Option<&'a OpenWindow> {
 
 #[derive(Default)]
 pub(super) struct HostWindows {
-    /// As the borders name it.
-    host: Option<Arc<str>>,
+    /// As the borders name it, `None` for the host in this process.
+    pub(super) host: Option<Arc<str>>,
     windows: Vec<HostWindow>,
-    /// The user closed them, and the host has yet to say so.
-    closed: Vec<WinId>,
+    /// The user closed them, and the host has yet to say so. Lists too.
+    pub(super) closed: Vec<WinId>,
     /// The size of the terminal the host knows.
     screen: Option<(u16, u16)>,
+    /// The task it knows to be on screen.
+    focus: Option<String>,
     /// The last command line of a plugin, until the host answers it.
     run: Option<CommandKey>,
+    /// The calls the tab began, for as long as the host tells of them.
+    pub(super) begun: Vec<UiCallId>,
+    pub(super) opening: Option<Opening>,
+    /// What the user made of a file, until its call is over.
+    pub(super) copies: Vec<(UiCallId, EditedCopy)>,
     /// The newest that did not show yet.
     flash: Option<String>,
     flashed_at: Option<Instant>,
@@ -222,27 +209,37 @@ impl HostWindows {
         self.host = Some(Arc::clone(host));
     }
 
-    fn open(&mut self, told: &OpenWindow, typing: Typing, floats: &mut FloatManager) {
-        // The tab still draws the todo list itself, and a panel here would be a second one.
-        // This goes with that native panel, once local tabs are clients of a host too.
-        if told.config.split == Split::Panel {
-            return;
+    /// The tab goes to another session, whose host knows nothing of it yet.
+    pub(super) fn leave(&mut self, floats: &mut FloatManager) {
+        for window in &self.windows {
+            floats.close(window.id);
         }
+        let _ = floats.take_events();
+        *self = Self {
+            host: self.host.take(),
+            opening: self.opening.take().map(Opening::acked),
+            ..Self::default()
+        };
+    }
+
+    fn open(&mut self, told: &OpenWindow, typing: Typing, floats: &mut FloatManager) {
         // Two under one id, and closing it would leave one behind.
-        drop(self.take(&told.win));
+        if let Some(window) = self.take(&told.win) {
+            floats.close(window.id);
+        }
         let config = dressed(told, self.host.as_deref(), None);
         let keys = told.keys.iter().filter_map(|key| Key::parse(key).ok());
         // What types stays with the input box.
         let keys = keys
             .filter(|key| !key.is_reserved() && !key.types_text())
             .collect();
-        let float = FloatFeed::open(floats, config, clean_lines(&told.lines), keys, told.focus);
+        let id = floats.open(config, clean_lines(&told.lines), keys, told.focus);
         if let Some(line) = told.cursor {
-            float.put_cursor(line);
+            floats.put_cursor(id, line as usize);
         }
         self.windows.push(HostWindow {
             win: told.win.clone(),
-            float,
+            id,
             typing,
             note: None,
         });
@@ -253,20 +250,48 @@ impl HostWindows {
         Some(self.windows.remove(at))
     }
 
-    /// Sends what the user did since the last look. `true` if he typed in vain.
-    fn sync(&mut self, view: &SessionView, queue: &MessageQueue, is_reachable: bool) -> bool {
-        let host = self.host.as_deref();
-        let closed = &mut self.closed;
+    /// Takes in what the user did in the windows. `true` if he typed in vain.
+    fn hear(&mut self, floats: &mut FloatManager, queue: &MessageQueue, can_type: bool) -> bool {
         let mut is_refused = false;
-        self.windows.retain_mut(|window| {
-            let heard = window.hear(queue, is_reachable);
-            if heard == Heard::Closed {
-                let win = window.win.clone();
-                closed.push(win.clone());
-                queue.tell_ui(UiInput::Close { win });
-                return false;
+        for (id, event) in floats.take_events() {
+            let Some(at) = self.windows.iter().position(|window| window.id == id) else {
+                continue;
+            };
+            let window = &mut self.windows[at];
+            let is_stuck = !can_type || window.typing.is_stuck();
+            let typed = match event {
+                FloatEvent::Resize { width, height } => {
+                    let win = window.win.clone();
+                    queue.tell_ui(UiInput::Resize { win, width, height });
+                    continue;
+                }
+                FloatEvent::Key(key) if !(is_stuck && closes(key)) => UiKey::Key(key.notation()),
+                FloatEvent::Paste(text) => UiKey::Paste(text),
+                FloatEvent::Close | FloatEvent::Key(_) => {
+                    let HostWindow { win, id, .. } = self.windows.remove(at);
+                    floats.close(id);
+                    self.closed.push(win.clone());
+                    queue.tell_ui(UiInput::Close { win });
+                    continue;
+                }
+            };
+            match can_type {
+                true => window.typing.waiting.push(typed),
+                false => is_refused = true,
             }
-            is_refused |= heard == Heard::Refused;
+        }
+        is_refused
+    }
+
+    /// Sends what waits for the windows, and says on their borders what holds it up.
+    fn send(
+        &mut self,
+        view: &SessionView,
+        floats: &mut FloatManager,
+        queue: &MessageQueue,
+        is_reachable: bool,
+    ) {
+        for window in &mut self.windows {
             let note = if is_reachable {
                 window.typing.send(&window.win, queue);
                 window.typing.is_stuck().then_some(SILENT_NOTE)
@@ -276,15 +301,20 @@ impl HostWindows {
             if mem::replace(&mut window.note, note) != note
                 && let Some(told) = told(view, &window.win)
             {
-                window.float.configure(dressed(told, host, note));
+                floats.configure(window.id, dressed(told, self.host.as_deref(), note));
             }
-            true
-        });
-        is_refused
+        }
+    }
+
+    /// The batch on its way to the window `id`.
+    fn on_its_way(&self, id: u32) -> Option<&CommandKey> {
+        let window = self.windows.iter().find(|window| window.id == id)?;
+        Some(&window.typing.on_its_way.as_ref()?.command)
     }
 
     fn due_flash(&mut self) -> Option<String> {
-        let is_due = self.flashed_at.is_none_or(|at| at.elapsed() >= FLASH_GAP);
+        let is_due = |at: Instant| self.host.is_none() || at.elapsed() >= FLASH_GAP;
+        let is_due = self.flashed_at.is_none_or(is_due);
         let flash = self.flash.take_if(|_| is_due)?;
         self.flashed_at = Some(Instant::now());
         Some(flash)
@@ -314,19 +344,22 @@ impl App {
                 let Some((window, told)) = window.zip(told(&self.view, win)) else {
                     return;
                 };
+                let floats = &mut self.float_mgr;
                 if config.is_some() {
                     let config = dressed(told, host.as_deref(), window.note);
-                    window.float.configure(config);
+                    floats.configure(window.id, config);
                 }
                 if body.is_some() {
-                    window.float.show(clean_lines(&told.lines));
+                    floats.show(window.id, clean_lines(&told.lines));
                 }
                 if let Some(line) = cursor {
-                    window.float.put_cursor(*line);
+                    floats.put_cursor(window.id, *line as usize);
                 }
             }
             UiEvent::Close { win } => {
+                self.hear_windows();
                 self.host_windows.closed.retain(|closed| closed != win);
+                self.plugin_picker.end(win);
                 if let Some(window) = self.host_windows.take(win) {
                     self.let_go(window);
                 }
@@ -334,56 +367,74 @@ impl App {
             UiEvent::Flash { to, text } => {
                 if self.queue.is_for_tab(to.as_ref()) {
                     self.host_windows.flash = Some(clean(text));
+                    self.show_due_flash();
                 }
             }
-            // Not drawn, asked or bound here yet, and the host sends none of it.
-            UiEvent::Pick { .. }
-            | UiEvent::PickChange { .. }
-            | UiEvent::Call { .. }
-            | UiEvent::CallOver { .. }
-            | UiEvent::Lists(_) => {}
+            UiEvent::Pick { win, to, .. } => {
+                if self.queue.is_for_tab(to.as_ref()) {
+                    self.show_pick(win);
+                }
+            }
+            UiEvent::PickChange { win, patch } => self.change_pick(win, patch),
+            UiEvent::Call { call, to, ask } => {
+                if self.queue.is_for_tab(Some(to)) {
+                    self.begin_call(call, ask);
+                }
+            }
+            UiEvent::CallOver { call, failed } => self.call_over(call, failed.as_deref()),
+            // Read from the fold, by each frame and each key.
+            UiEvent::Lists(_) => {}
         }
+    }
+
+    fn show_due_flash(&mut self) -> bool {
+        let flash = self.host_windows.due_flash();
+        let is_due = flash.is_some();
+        if let Some(flash) = flash {
+            self.flash(flash);
+        }
+        is_due
     }
 
     /// The fold came anew, or the session is over. A window that is still there goes on
     /// with what was typed for it.
     pub(super) fn remake_host_windows(&mut self) {
+        self.remake_pick();
+        self.remake_calls();
         if self.host_windows.windows.is_empty() && self.view.ui.is_empty() {
             return;
         }
-        let queue = &self.queue;
-        let before = mem::take(&mut self.host_windows.windows).into_iter();
-        let mut before: Vec<(WinId, Typing)> = before
-            .map(|mut window| {
-                let _ = window.hear(queue, true);
-                (window.win, window.typing)
-            })
-            .collect();
-        let _ = self.float_mgr.drain_commands();
-        let HostWindows { closed, .. } = &mut self.host_windows;
-        closed.retain(|win| told(&self.view, win).is_some());
+        self.hear_windows();
+        let mut before = mem::take(&mut self.host_windows.windows);
+        for window in &before {
+            self.float_mgr.close(window.id);
+        }
+        let _ = self.float_mgr.take_events();
         for told in &self.view.ui {
             let is_closed = self.host_windows.closed.contains(&told.win);
             if is_closed || !self.queue.is_for_tab(told.to.as_ref()) {
                 continue;
             }
-            let known = before.iter().position(|(win, _)| *win == told.win);
-            let typing = known.map(|at| before.remove(at).1).unwrap_or_default();
+            let known = before.iter().position(|window| window.win == told.win);
+            let typing = known.map(|at| before.remove(at).typing).unwrap_or_default();
             self.host_windows.open(told, typing, &mut self.float_mgr);
         }
-        for (_, typing) in before {
-            self.return_typing(typing);
+        for window in before {
+            self.return_typing(window.typing);
         }
     }
 
     /// The host has `window` no more.
-    fn let_go(&mut self, mut window: HostWindow) {
-        let _ = window.hear(&self.queue, true);
-        let typing = mem::take(&mut window.typing);
-        drop(window);
-        // Or it would go on taking keys until the next tick.
-        let _ = self.float_mgr.drain_commands();
+    fn let_go(&mut self, HostWindow { id, typing, .. }: HostWindow) {
+        self.float_mgr.close(id);
         self.return_typing(typing);
+    }
+
+    /// Ahead of a window that goes, or its last keys would go with it.
+    fn hear_windows(&mut self) {
+        let _ = self
+            .host_windows
+            .hear(&mut self.float_mgr, &self.queue, true);
     }
 
     /// What is typed from now on waits until the host said what the window took.
@@ -403,25 +454,97 @@ impl App {
         }
     }
 
-    fn hold_for_host(&mut self, command: CommandKey, keys: Vec<UiKey>) {
+    pub(super) fn hold_for_host(&mut self, command: CommandKey, keys: Vec<UiKey>) {
         if !self.typeahead.holding() {
-            let hold = Hold::for_host(command, keys, self.keyboard_focus(), self.input_at());
+            let mode = self.sync_input_mode();
+            let hold = Hold::for_host(command, keys, self.keyboard_focus(), mode, self.input_at());
             self.typeahead.hold(hold);
-        } else if !keys.is_empty() {
+        } else if !self.typeahead.carries(&command, &keys) && !keys.is_empty() {
             self.flash(HELD_KEYS_ABANDONED.to_owned());
         }
+    }
+
+    /// Sends `key` to the plugin of the host that bound it everywhere, if one did. What is
+    /// typed behind it waits until the handler ended, as for a handler in this process.
+    pub(super) fn send_bound_key(&mut self, key: KeyEvent, sight: Sight) -> bool {
+        let Some(bound) = Key::from_event(key).filter(|bound| self.is_bound_there(*bound)) else {
+            return false;
+        };
+        if let Some(why) = self.out_of_reach() {
+            self.flash(why.into());
+            return true;
+        }
+        let input = UiInput::Press {
+            key: bound.notation(),
+            normal: self.is_normal_mode(),
+        };
+        let Some(command) = self.queue.tell_ui(input) else {
+            return false;
+        };
+        self.hold_for_key(command, Some(Pressed::Key(key, sight)));
+        true
+    }
+
+    /// What is typed does not go into the box.
+    fn is_normal_mode(&self) -> bool {
+        self.sync_input_mode() != InputMode::Insert
+    }
+
+    /// Letters are never bound, whatever a host says.
+    pub(super) fn is_bound_there(&self, key: Key) -> bool {
+        let is_normal = self.is_normal_mode();
+        let mut told = self.view.ui_lists.keys.iter();
+        !key.types_text()
+            && !key.is_reserved()
+            && told.any(|told| told.normal == is_normal && Key::parse(&told.key) == Ok(key))
+    }
+
+    /// Gives `key` to a window that takes it without the focus. The box is still where the
+    /// user types, so what he types next waits for what the plugin does there.
+    pub(super) fn send_claimed_key(&mut self, key: Key) -> bool {
+        let Some(id) = self.float_mgr.take_claimed(key) else {
+            return false;
+        };
+        let _ = self.tell_plugins();
+        if let Some(command) = self.host_windows.on_its_way(id).cloned() {
+            self.hold_for_key(command, None);
+        }
+        true
+    }
+
+    /// `pressed` is what the key does if the plugin passes it on.
+    fn hold_for_key(&mut self, command: CommandKey, pressed: Option<Pressed>) {
+        if self.typeahead.holding() {
+            return;
+        }
+        let mode = self.sync_input_mode();
+        let hold = Hold::for_key(
+            command,
+            self.keyboard_focus(),
+            mode,
+            pressed,
+            self.input_at(),
+        );
+        self.typeahead.hold(hold);
     }
 
     /// The host answered `command`, after all it told that came of it. `took` is how many
     /// keys the window took, or why it got none.
     pub(crate) fn host_answered(&mut self, command: &CommandKey, took: Result<u32, NotTaken>) {
         let is_link_lost = took.as_ref().is_err_and(|error| error.is_link_lost);
+        self.plugin_picker.answered(command);
+        // Nobody binds the key any more, or its handler passed it on.
+        if took == Ok(0) {
+            let actions = self.fall_back(Holder::Command(command));
+            self.pending_actions.extend(actions);
+        }
         let count = match &took {
             Ok(count) => *count as usize,
             Err(_) if is_link_lost => 0,
             // It would refuse them again, so none is left to send.
             Err(_) => usize::MAX,
         };
+        self.hear_windows();
         let mut windows = self.host_windows.windows.iter_mut();
         let window = windows.find(|window| {
             let batch = window.typing.on_its_way.as_ref();
@@ -437,11 +560,18 @@ impl App {
                     self.let_go(window);
                 }
             }
-        } else if let Some(mut keys) = self.typeahead.answered(command) {
+        }
+        if let Some(mut keys) = self.typeahead.answered(command) {
             keys.drain(..count.min(keys.len()));
             self.put_back(keys);
-            let actions = self.release_typeahead();
-            self.pending_actions.extend(actions);
+            match self.host_windows.opening.take() {
+                // It is for the session on its way.
+                Some(opening) => self.host_windows.opening = Some(opening.acked()),
+                None => {
+                    let actions = self.release_typeahead();
+                    self.pending_actions.extend(actions);
+                }
+            }
         }
         let run = self.host_windows.run.take_if(|run| run == command);
         match took {
@@ -454,17 +584,24 @@ impl App {
     }
 
     pub(super) fn tick_host_windows(&mut self) -> Dirty {
+        let is_told = self.tell_plugins() | self.show_due_flash();
+        Dirty::from(is_told || self.waits_for_host().is_some())
+    }
+
+    /// Sends what the user did in the windows and the list of plugins since the last look.
+    /// `true` if he hears that it goes nowhere.
+    pub(crate) fn tell_plugins(&mut self) -> bool {
         let offline = self.out_of_reach();
-        let is_refused = self
-            .host_windows
-            .sync(&self.view, &self.queue, offline.is_none());
-        let refusal = offline.filter(|_| is_refused).map(str::to_owned);
-        let flash = refusal.or_else(|| self.host_windows.due_flash());
-        let is_told = flash.is_some();
-        if let Some(flash) = flash {
-            self.flash(flash);
+        let is_reachable = offline.is_none();
+        self.tell_pick(is_reachable);
+        let windows = &mut self.host_windows;
+        let is_refused = windows.hear(&mut self.float_mgr, &self.queue, is_reachable);
+        windows.send(&self.view, &mut self.float_mgr, &self.queue, is_reachable);
+        let refusal = offline.filter(|_| is_refused);
+        if let Some(why) = refusal {
+            self.flash(why.to_owned());
         }
-        Dirty::from(is_told || self.waits_for_host().is_some()) | self.float_mgr.drain_commands()
+        refusal.is_some()
     }
 
     /// For how long the host owes an answer to what the user typed, once he notices. After
@@ -479,11 +616,24 @@ impl App {
             .max()
     }
 
-    /// The terminal has this many cells. The host opens no window before it knows.
-    pub(crate) fn tell_screen(&mut self, cols: u16, rows: u16) {
+    /// The terminal has this many cells, and the tab has it or stands behind another. The
+    /// host opens no window before it knows the first, and plugins ask it for the second.
+    pub(crate) fn tell_sight(&mut self, cols: u16, rows: u16, is_in_front: bool) {
+        if self.attached_queue().is_none() {
+            return;
+        }
         let screen = Some((cols, rows));
         if mem::replace(&mut self.host_windows.screen, screen) != screen {
             self.queue.tell_ui(UiInput::Screen { cols, rows });
+        }
+        self.looks_at(is_in_front.then(|| self.active_task_id().to_string()));
+    }
+
+    /// Which task is on screen, or none ahead of an answer that leaves the session.
+    pub(crate) fn looks_at(&mut self, task: Option<String>) {
+        if self.host_windows.focus != task {
+            self.host_windows.focus.clone_from(&task);
+            self.queue.tell_ui(UiInput::Focus { task });
         }
     }
 
@@ -501,6 +651,28 @@ impl App {
 
 #[cfg(test)]
 impl App {
+    pub(crate) fn tell_ui(&mut self, event: UiEvent) {
+        let event = Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event: SessionEvent::Ui(event),
+        };
+        self.follow(Told { event, run: None }, |_| {});
+    }
+
+    /// The plugin reads what is on its way to its window.
+    pub(super) fn reads_window(&mut self, win: &WinId) -> Vec<UiKey> {
+        let mut windows = self.host_windows.windows.iter();
+        let window = windows.find(|window| window.win == *win);
+        let Some(batch) = window.and_then(|window| window.typing.on_its_way.as_ref()) else {
+            return Vec::new();
+        };
+        let (command, keys) = (batch.command.clone(), batch.keys.clone());
+        self.host_answered(&command, Ok(u32::try_from(keys.len()).unwrap()));
+        keys
+    }
+
     /// As if the host had given no answer for `time` by now.
     pub(crate) fn host_is_silent_for(&mut self, time: Duration) {
         for window in &mut self.host_windows.windows {

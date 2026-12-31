@@ -23,7 +23,7 @@ use maki_protocol::{
     CursorSide, MessageId, PermissionRule as ToldRule, PlanFile, PromptInput, QueueItemId,
     ResumePoint, RuleEffect, RuleLayer, RunCause, RunId, RunRecord, Seq, Sequenced, SessionApi,
     SessionEvent, SessionId, SessionView, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId,
+    SubscriptionId, ToolCallId,
 };
 use maki_providers::{AgentError, ContentBlock, Message, Role};
 use maki_server::persist::rules_to_stored;
@@ -582,8 +582,8 @@ impl World {
                 Action::Compact(extra) => self.tab.queue_compact(extra),
                 Action::NewSession(claimed) => self.tab.attach(claimed),
                 // The plugin host stops the work of a moved call.
-                Action::CancelPluginTask { id, .. } => {
-                    self.tab.session().mailbox().cancel_call(&id);
+                Action::StopTask(call) => {
+                    self.tab.session().mailbox().cancel_call(&call.0);
                 }
                 Action::CancelSubagent { tool_use_id } => {
                     self.tab.session().queue.cancel_subagent(tool_use_id);
@@ -738,18 +738,22 @@ impl World {
             }
             ShowPlan => self.show_plan(),
             ForgetTask(nth) => {
-                let app = &mut self.tab.app;
-                let tasks: Vec<_> = app.task_states().map(|task| Arc::clone(task.id)).collect();
-                if let Some(at) = pick(nth, tasks.len()) {
-                    // The tab refuses one that still runs.
-                    if app.remove_task(&tasks[at]).is_ok() {
-                        self.overheard.deleted(app.state.session.id, &tasks[at]);
-                    }
+                let app = &self.tab.app;
+                let told = app.told();
+                let calls = app
+                    .task_states()
+                    .map(|task| ToolCallId(task.id.to_string()));
+                // The host refuses one that still runs.
+                let calls: Vec<_> = calls.filter(|call| !told.runs_task(call, None)).collect();
+                if let Some(at) = pick(nth, calls.len()) {
+                    let call = calls[at].clone();
+                    self.overheard.deleted(app.state.session.id, &call.0);
+                    self.phone.send(Command::TaskForget { call, part: None });
                 }
             }
             PickThinking(nth) => {
                 let level = LEVELS[usize::from(nth) % LEVELS.len()];
-                let picked = self.tab.app.set_thinking(level)?;
+                let picked = self.tab.app.pick_thinking(level)?;
                 self.wanted.level = Some(picked.into());
             }
             PhoneDraft => {

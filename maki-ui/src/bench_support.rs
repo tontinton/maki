@@ -10,8 +10,8 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
 use maki_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use maki_lua::{
-    EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
-    LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
+    EventHandle, InputEdit, InputRule, InputRulesReader, KeymapReader, LuaCommandReader,
+    PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
 };
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
@@ -75,7 +75,6 @@ pub fn app(storage: StateDir) -> App {
         McpConfigErrors::new(PathBuf::new()),
         LuaCommandReader::empty(),
         KeymapReader::empty(),
-        HintReader::empty(),
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),

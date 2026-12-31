@@ -12,16 +12,16 @@ const NEW_NAME: &str = "only asks where the host is. Do without it, or list it f
 /// Our crates in `[dependencies]`, and how many product files name each.
 const CRATES: &[(&str, usize)] = &[
     ("maki-acp", 6),
-    ("maki-agent", 41),
+    ("maki-agent", 40),
     ("maki-config", 21),
     ("maki-highlight", 8),
-    ("maki-lua", 38),
+    ("maki-lua", 36),
     ("maki-markdown", 6),
     ("maki-otel", 2),
     ("maki-protocol", 34),
-    ("maki-providers", 27),
-    ("maki-server", 12),
-    ("maki-storage", 25),
+    ("maki-providers", 26),
+    ("maki-server", 11),
+    ("maki-storage", 24),
 ];
 
 /// How often product code tells a host in this process from another one: the variants, fields
@@ -34,14 +34,13 @@ const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
     ("Reach::", 36),
     ("RemoteHost", 10),
     ("RemoteTab", 11),
-    (".elsewhere", 49),
+    (".elsewhere", 39),
     ("is_searched_elsewhere", 5),
-    (".cannot_open(", 4),
-    (".here(", 10),
+    (".cannot_open(", 3),
+    (".here(", 8),
     (".here_mut(", 1),
     (".is_awaiting_next(", 3),
-    (".is_over(", 13),
-    (".todos_hint(", 1),
+    (".is_over(", 12),
     (".why_over(", 8),
 ];
 

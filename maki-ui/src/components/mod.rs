@@ -26,13 +26,11 @@ pub mod queue_panel;
 pub(crate) mod rewind_picker;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
-pub(crate) mod session_picker;
 pub(crate) mod split_layout;
 pub mod status_bar;
 pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
-pub(crate) mod todo_panel;
 pub(crate) mod tool_display;
 pub(crate) mod usage_modal;
 
@@ -44,8 +42,8 @@ use maki_agent::permissions::PermissionAnswer;
 use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
 use maki_protocol::{
-    AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession, SessionSummary,
-    ShellId, TaskEnd as WireTaskEnd, ToolCallId, ToolStatus as WireToolStatus,
+    AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession, SessionId,
+    ShellId, TaskEnd as WireTaskEnd, ToolCallId, ToolStatus as WireToolStatus, UiCallId,
 };
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
@@ -328,13 +326,7 @@ pub enum Action {
     CancelSubagent {
         tool_use_id: String,
     },
-    /// Esc in a plugin task's tab: closes the plugin session behind it.
-    CancelPluginTask {
-        id: String,
-        /// Read at the stop: a rewind drops the tab before this runs.
-        plugin: Arc<str>,
-    },
-    /// The same for a plugin on the host of the session.
+    /// The same for a task of a plugin, whose host has the plugin stop it.
     StopTask(ToolCallId),
     /// The host cuts the session back to the cursor.
     Rewind(Cursor),
@@ -359,12 +351,21 @@ pub enum Action {
         request: Box<HostedSession>,
         draft: Option<String>,
     },
-    /// Asks another host for the sessions of `cwd`.
-    ListSessions {
-        cwd: PathBuf,
-        reply: Reply<Vec<SessionSummary>>,
+    /// A plugin wants the user in this session of the host, and waits for the answer to
+    /// `call`.
+    OpenSession {
+        call: UiCallId,
+        session: SessionId,
+        /// Or in a tab behind the one on screen.
+        focus: bool,
     },
-    /// The same for files.
+    /// The same for a file in his editor. With `text` it is one of another host.
+    EditForPlugin {
+        call: UiCallId,
+        path: PathBuf,
+        text: Option<String>,
+    },
+    /// Asks another host for its files.
     ListFiles {
         search: FileSearch,
         reply: Reply<FoundFiles>,
@@ -406,7 +407,11 @@ impl Action {
     /// wrong machine.
     pub(crate) fn reach(&self) -> Reach {
         match self {
-            Self::ManualExit | Self::EditInputInEditor | Self::Suspend => Reach::Same,
+            Self::ManualExit
+            | Self::OpenSession { .. }
+            | Self::EditForPlugin { .. }
+            | Self::EditInputInEditor
+            | Self::Suspend => Reach::Same,
             Self::SendMessage(_)
             | Self::ShellCommand { .. }
             | Self::CancelAgent { .. }
@@ -416,13 +421,11 @@ impl Action {
             | Self::AnswerAsk { .. }
             | Self::AnswerForm { .. }
             | Self::OpenElsewhere { .. }
-            | Self::ListSessions { .. }
             | Self::ListFiles { .. }
             | Self::Compact(_)
             | Self::ToggleMcp(..)
             | Self::Btw(_) => Reach::Host,
-            Self::CancelPluginTask { .. }
-            | Self::NewSession(_)
+            Self::NewSession(_)
             | Self::OpenFork(_)
             | Self::ChangeModel(_)
             | Self::RebuildModel

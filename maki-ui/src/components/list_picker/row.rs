@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use maki_agent::SnapshotSpan;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
@@ -19,6 +19,8 @@ const NO_MARKER: &str = "  ";
 const NESTED_INDENT: &str = "  ";
 const SUFFIX_GAP: &str = "  ";
 const SECONDARY_DIM: f32 = 0.4;
+/// How far the background of a peer goes to that of the selected row.
+const PEER_BLEND: f32 = 0.25;
 /// What parts keep before the label is cut for them.
 const MIN_PARTS_COLS: usize = 6;
 const PARTS_GAP: usize = 1;
@@ -26,6 +28,8 @@ const PARTS_GAP: usize = 1;
 /// What the list knows about a row and its item does not.
 pub(super) struct Look<'a> {
     pub(super) is_selected: bool,
+    /// It has the key of the selected row, so it is the same thing once more.
+    pub(super) is_peer: bool,
     /// For a list that switches its rows on and off.
     pub(super) enabled: Option<bool>,
     /// Waits for an answer, so it takes the place of the detail.
@@ -115,7 +119,26 @@ pub(super) fn line<'a, T: PickerItem>(item: &'a T, look: Look<'a>, width: usize)
         Some(right) => spans.extend(spread(left, suffix, right, width, style)),
         None => spans.extend(left.into_iter().chain(suffix)),
     }
+    if look.is_peer {
+        for span in &mut spans {
+            span.style = tinted(span.style);
+        }
+    }
     Line::from(spans)
+}
+
+/// A color of the palette cannot be blended, so there the text takes that of the selection.
+fn tinted(style: Style) -> Style {
+    let theme = theme::current();
+    match (theme.background, theme.item_selected.bg) {
+        (Color::Rgb(r, g, b), Some(Color::Rgb(to_r, to_g, to_b))) => style.bg(Color::Rgb(
+            theme::lerp_u8(r, to_r, PEER_BLEND),
+            theme::lerp_u8(g, to_g, PEER_BLEND),
+            theme::lerp_u8(b, to_b, PEER_BLEND),
+        )),
+        (_, Some(selected)) => style.fg(selected),
+        _ => style,
+    }
 }
 
 pub(super) fn header<'a>(section: &str, detail: &'a [SnapshotSpan], width: usize) -> Line<'a> {

@@ -3911,7 +3911,8 @@ fn spawn_keybind_callback(lua: &Lua, gate: &Rc<InflightGate>, mut ticket: Keybin
 /// leaves `ev.input` nil.
 async fn with_input_of_this_process(lua: &Lua, ticket: KeybindTicket) -> KeybindTicket {
     let session = ticket.caller().map(|caller| caller.session.to_string());
-    let read = ui_roundtrip(host_ui(lua).as_ref(), |reply_tx| UiAction::Input {
+    let ui = host_ui(lua);
+    let read = ui_roundtrip(ui.as_ref(), |reply_tx| UiAction::Input {
         req: InputRequest::Read,
         reply_tx,
     });

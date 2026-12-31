@@ -1,13 +1,9 @@
 mod filter;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the pickers of plugins come with `maki.ui.pick`")
-)]
 pub mod own_keys;
 mod row;
 
 use self::filter::{Filter, Query};
-use self::own_keys::{Asks, PickKey, RowId};
+use self::own_keys::{Asks, PickKey};
 use self::row::Look;
 use crate::components::Overlay;
 use crate::components::keybindings::key;
@@ -19,8 +15,9 @@ use crate::text_buffer::TextBuffer;
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_agent::SnapshotSpan;
-use maki_lua::Key;
+pub use maki_agent::SnapshotSpan;
+pub use maki_agent::pick::{PickDid, PickList, PickPatch, PickRow, RowId, Then};
+pub use maki_lua::Key;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
@@ -124,7 +121,7 @@ pub struct ListPicker<T> {
     state: Option<State<T>>,
     title: String,
     max_visible: Option<u16>,
-    footer: Hints,
+    footer: Vec<(String, String)>,
     error_text: Option<String>,
     filter: Filter,
     keys: Vec<PickKey>,
@@ -140,7 +137,7 @@ struct State<T> {
     inner_area: Rect,
     enabled: Option<Vec<bool>>,
     query: Query,
-    notice: Option<&'static str>,
+    notice: Option<String>,
     /// Always about the selected row, so it ends when the cursor leaves it.
     asks: Option<Asks>,
 }
@@ -319,7 +316,7 @@ impl<T: PickerItem> ListPicker<T> {
             state: None,
             title: String::new(),
             max_visible: None,
-            footer: &[],
+            footer: Vec::new(),
             error_text: None,
             filter: Filter::Fuzzy,
             keys: Vec::new(),
@@ -332,8 +329,17 @@ impl<T: PickerItem> ListPicker<T> {
     }
 
     pub fn with_footer(mut self, hints: Hints) -> Self {
-        self.footer = hints;
+        let owned = |&(key, does): &(&str, &str)| (key.to_owned(), does.to_owned());
+        self.footer = hints.iter().map(owned).collect();
         self
+    }
+
+    pub fn set_footer(&mut self, hints: Vec<(String, String)>) {
+        self.footer = hints;
+    }
+
+    pub fn set_title(&mut self, title: String) {
+        self.title = title;
     }
 
     pub fn open_toggleable(&mut self, items: Vec<T>, enabled: Vec<bool>, title: impl Into<String>) {
@@ -386,14 +392,15 @@ impl<T: PickerItem> ListPicker<T> {
         self.error_text = text;
     }
 
+    #[cfg(test)]
     pub(crate) fn alert_text(&self) -> Option<&str> {
         self.error_text.as_deref()
     }
 
     /// A dim line under the list, for state that is not an item.
-    pub fn set_notice(&mut self, notice: Option<&'static str>) {
+    pub fn set_notice(&mut self, notice: Option<impl Into<String>>) {
         if let Some(s) = self.state.as_mut() {
-            s.notice = notice;
+            s.notice = notice.map(Into::into);
         }
     }
 
@@ -596,7 +603,6 @@ impl<T: PickerItem> ListPicker<T> {
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
-        let footer = self.footer;
         match self.state.as_mut() {
             None => (Rect::default(), None),
             Some(s) => render_ready(
@@ -605,7 +611,7 @@ impl<T: PickerItem> ListPicker<T> {
                 s,
                 &self.title,
                 self.max_visible,
-                footer,
+                &self.footer,
                 self.error_text.as_deref(),
                 &self.owner,
             ),
@@ -638,11 +644,11 @@ fn render_ready<T: PickerItem>(
     s: &mut State<T>,
     title: &str,
     max_visible: Option<u16>,
-    footer: Hints,
+    footer: &[(String, String)],
     error_text: Option<&str>,
     owner: &ScrollOwner,
 ) -> (Rect, Option<Position>) {
-    let notice = s.notice;
+    let notice = s.notice.clone();
     let content_rows = if s.filtered.is_empty() {
         1
     } else {
@@ -795,6 +801,10 @@ pub(crate) fn truncate_label(label: &str, max_width: usize) -> String {
 
 fn render_list<T: PickerItem>(frame: &mut Frame, area: Rect, s: &mut State<T>) {
     if s.filtered.is_empty() {
+        // The notice says why there is nothing.
+        if s.items.is_empty() && s.notice.is_some() {
+            return;
+        }
         let line = Line::from(Span::styled(
             format!("  {NO_MATCHES}"),
             theme::current().item_desc,
@@ -809,6 +819,8 @@ fn render_list<T: PickerItem>(frame: &mut Frame, area: Rect, s: &mut State<T>) {
         Some(Asks::Again(question)) => Some(question.text.as_str()),
         _ => None,
     };
+    let key = |idx: usize| s.items[idx].row_id().map(|id| &id.key);
+    let selected_key = s.selected_item_index().and_then(key).cloned();
     let mut lines: Vec<Line> = Vec::new();
     let mut last_section: Option<&str> = None;
 
@@ -839,6 +851,9 @@ fn render_list<T: PickerItem>(frame: &mut Frame, area: Rect, s: &mut State<T>) {
         let is_selected = i == s.selected;
         let look = Look {
             is_selected,
+            is_peer: !is_selected
+                && selected_key.is_some()
+                && item.row_id().map(|id| &id.key) == selected_key.as_ref(),
             enabled: s.enabled.as_ref().map(|enabled| enabled[item_idx]),
             question: question.filter(|_| is_selected),
             hits: s.query.hits(item.label()),

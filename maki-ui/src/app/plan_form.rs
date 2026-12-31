@@ -252,26 +252,6 @@ impl App {
         }
     }
 
-    /// Snapshot of the current plan for `maki.plan.read()`. `content` stays
-    /// `None` when the plan is not ready or the file cannot be read, which an
-    /// empty plan is not.
-    pub(crate) fn plan_snapshot(&self) -> serde_json::Value {
-        let mode = if self.state.mode == Mode::Plan {
-            "plan"
-        } else {
-            "build"
-        };
-        let path = self.state.plan.path();
-        let ready = self.state.plan.is_ready();
-        let content = path.filter(|_| ready).and_then(|p| self.read_plan(p).ok());
-        serde_json::json!({
-            "mode": mode,
-            "path": path.map(|p| p.display().to_string()),
-            "ready": ready,
-            "content": content,
-        })
-    }
-
     /// The user may have edited the plan since it was shown, so we read it
     /// again and print it once more only if it changed. A cleared session has
     /// lost the old copy, so it always gets one.

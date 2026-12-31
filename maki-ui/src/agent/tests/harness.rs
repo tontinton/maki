@@ -19,9 +19,7 @@ use maki_agent::{
 use maki_config::project::{self, TrustMode};
 use maki_config::{PermissionsConfig, PluginsConfig, UiConfig};
 use maki_lua::test_support::{runtime, wait_next};
-use maki_lua::{
-    HintReader, InputRulesReader, KeymapReader, LuaCommandReader, PluginHost, UiAction,
-};
+use maki_lua::{InputRulesReader, KeymapReader, LuaCommandReader, PluginHost, UiAction};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -405,7 +403,6 @@ impl World {
             handles.deps.mcp_config_errors.clone(),
             LuaCommandReader::empty(),
             KeymapReader::empty(),
-            HintReader::empty(),
             InputRulesReader::empty(),
             Arc::clone(&writer),
             UiConfig::default(),

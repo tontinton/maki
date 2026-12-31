@@ -10,14 +10,14 @@ use maki_agent::{
     SessionControl, SessionDefaults, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
 };
 use maki_protocol::{
-    CommittedMessage, DraftWriters, MessageId, Mode, PromptInput, QueueItem, QueueItemId,
-    QueuedWork, Seq, Sequenced, SessionEvent, SessionView, ToolCallId,
+    CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PromptInput, QueueItem,
+    QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, ToolCallId,
 };
-use maki_providers::Message;
+use maki_providers::{Message, ThinkingConfig};
 use maki_server::persist::{Keep, Recorder, Recording};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
-use maki_storage::sessions::{SessionClaim, StoredWriters};
+use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
 
 use super::App;
 use crate::agent::Resync;
@@ -219,15 +219,23 @@ impl App {
         true
     }
 
-    /// What the host did about the subagents it told of and the tasks the tab had it
-    /// forget.
+    /// What the host does as a plugin sets the level. The hunts and tests have none.
+    pub(crate) fn pick_thinking(&mut self, level: &str) -> Result<ThinkingConfig, String> {
+        let level = ThinkingConfig::parse(level, self.state.thinking).map_err(str::to_owned)?;
+        let level = StoredThinking::from(level.clamped(&self.state.model));
+        self.state.thinking_explicit = true;
+        let thinking = Some(level.to_string());
+        self.change(ConfigChange::Thinking { thinking });
+        Ok(self.state.thinking)
+    }
+
+    /// What the host did about the subagents it told of and the tasks it forgot.
     pub(super) fn store_subagents(&mut self) {
         if self.alone.is_hosted {
             return;
         }
         let deleted = self.deleted_tasks.iter().map(|id| ToolCallId(id.clone()));
-        let is_waiting = |call: &ToolCallId| self.unforgotten.iter().any(|(it, _)| it == call);
-        let forgotten: Vec<_> = deleted.filter(|call| !is_waiting(call)).collect();
+        let forgotten: Vec<_> = deleted.collect();
         for call in forgotten {
             self.saved.forget(&call.0);
             let event = SessionEvent::TaskForgotten { call, part: None };

@@ -81,6 +81,8 @@ struct SaidLast {
     holds_wakes: bool,
     /// The size of the terminal, for which the same holds.
     screen: Option<Command>,
+    /// What of the session is on it.
+    focus: Option<Command>,
     /// A host that restarted has none, or an older one.
     draft: Command,
 }
@@ -209,6 +211,7 @@ impl RemoteTab {
             said_last: Mutex::new(SaidLast {
                 holds_wakes: false,
                 screen: None,
+                focus: None,
                 draft: Command::SetDraft {
                     text: view.draft.clone(),
                     writers: view.draft_writers.clone(),
@@ -517,8 +520,8 @@ impl RemotePort {
     /// Right behind each new subscription of the outbox.
     fn say_again(&self) {
         let said = lock(&self.said_last);
-        if let Some(screen) = &said.screen {
-            drop(self.outbox.post(mint_key(), screen.clone()));
+        for sight in [&said.screen, &said.focus].into_iter().flatten() {
+            drop(self.outbox.post(mint_key(), sight.clone()));
         }
         if said.holds_wakes {
             let hold = Command::HoldWakes { on: true };
@@ -559,6 +562,7 @@ impl SessionPort for RemotePort {
             Command::HoldWakes { on } => said.holds_wakes = *on,
             Command::SetDraft { .. } => said.draft.clone_from(&command),
             Command::Ui(UiInput::Screen { .. }) => said.screen = Some(command.clone()),
+            Command::Ui(UiInput::Focus { .. }) => said.focus = Some(command.clone()),
             _ => {}
         }
         // A plugin may take its time, which is no trouble of the link.
@@ -643,7 +647,7 @@ impl SessionPort for RemotePort {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::future::ready;
     use std::mem;
@@ -653,18 +657,17 @@ mod tests {
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
     use maki_agent::permissions::PermissionAnswer;
-    use maki_agent::tools::ToolRegistry;
     use maki_agent::user_shell::told_as;
     use maki_agent::{SnapshotLine, ToolOutput};
-    use maki_config::{ModelDefaults, PluginsConfig, UiConfig, install_model_settings};
-    use maki_lua::{PackCommand, PluginHost};
+    use maki_config::{ModelDefaults, UiConfig, install_model_settings};
+    use maki_lua::PackCommand;
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
         Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules, PlanFile,
         ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
         RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig,
-        ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+        ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
     };
     use maki_providers::{ContentBlock, Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -678,12 +681,12 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::{oneshot, watch};
 
-    use super::super::host::Told;
+    use super::super::host::{Resync, Told};
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
-    use crate::app::elsewhere::{PLUGIN_COMMANDS, YOLO_NOT_TAKEN_MSG, model_not_taken, policy};
-    use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes};
+    use crate::app::elsewhere::{YOLO_NOT_TAKEN_MSG, model_not_taken, policy};
+    use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
     use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
@@ -727,7 +730,6 @@ mod tests {
     const TYPED: &str = "neither";
     const QUESTION: &str = "Which color?";
     const OPTIONS: [&str; 2] = ["Red", "Blue"];
-    const NO_COMMANDS: &str = "the bundled plugins load";
     const NO_THUMB: &str = "a long form has a scrollbar";
     const NOT_COVERED: &str = "the test leaves an action out";
     const SAYS_NOTHING: &str = "a tab must not tell its host what nobody asked for";
@@ -863,6 +865,24 @@ mod tests {
             }
         }
 
+        /// A tab on a session of this process, which reaches its host by the same port.
+        fn here(mut view: SessionView) -> Self {
+            view.config.as_mut().unwrap().model = KNOWN_MODEL.into();
+            let mut there = Self::open(view.clone());
+            let mut app = test_app();
+            app.alone.is_hosted = true;
+            app.queue.set_shared(there.queue.clone());
+            app.resync(Resync {
+                view: Box::new(view),
+                run: None,
+                attached: true,
+                missed_end: false,
+                rewind_taken: None,
+            });
+            there.app = app;
+            there
+        }
+
         /// All the event loop does between two events, and what reached the host by then.
         fn posts(&mut self) -> Vec<Command> {
             self.app.refresh();
@@ -870,6 +890,7 @@ mod tests {
             self.app.sync_host();
             self.queue.follow_config(&mut self.app);
             self.app.sync_host();
+            let _ = self.app.tell_plugins();
             mem::take(&mut *self.host.posted.lock().unwrap())
         }
 
@@ -966,8 +987,7 @@ mod tests {
     /// No wildcard, so a new one has to pick.
     fn acts_here(action: &Action) -> bool {
         match action {
-            Action::CancelPluginTask { .. }
-            | Action::NewSession(_)
+            Action::NewSession(_)
             | Action::OpenFork(_)
             | Action::ChangeModel(_)
             | Action::RebuildModel
@@ -978,8 +998,9 @@ mod tests {
             | Action::OpenEditor(_)
             | Action::OpenUrl(_)
             | Action::PreparePack(_) => true,
-            // The editor gets the text of the input box, which is of this machine.
+            // The editor gets the text of the input box, which is of this machine, or a copy.
             Action::EditInputInEditor
+            | Action::EditForPlugin { .. }
             | Action::SendMessage(_)
             | Action::ShellCommand { .. }
             | Action::ManualExit
@@ -990,7 +1011,7 @@ mod tests {
             | Action::AnswerAsk { .. }
             | Action::AnswerForm { .. }
             | Action::OpenElsewhere { .. }
-            | Action::ListSessions { .. }
+            | Action::OpenSession { .. }
             | Action::ListFiles { .. }
             | Action::Compact(_)
             | Action::ToggleMcp(..)
@@ -1075,13 +1096,10 @@ mod tests {
         let model = KNOWN_MODEL.to_owned();
         there.app.change(ConfigChange::Model { model });
 
-        let state = there.app.model_state();
-        assert_eq!(state["context_window"], WINDOW);
-        assert_eq!(state["supports_fast"], true);
-        let levels = state["thinking_options"].as_array().unwrap();
-        let levels: Vec<_> = levels.iter().map(|level| &level["name"]).collect();
-        assert_eq!(levels, [LOW, HIGH]);
-        assert!(!there.app.state.model.supports_vision());
+        let model = &there.app.state.model;
+        assert_eq!(model.context_window, WINDOW);
+        assert!(model.supports_fast() && model.supports_thinking());
+        assert!(!model.supports_vision());
     }
 
     /// A pick says the model and nothing else, as the host finds the level itself.
@@ -1207,7 +1225,7 @@ mod tests {
             ..config()
         }));
         for level in ["low", "off"] {
-            there.app.set_thinking(level).unwrap();
+            there.app.pick_thinking(level).unwrap();
             let thinking = Some(level.to_owned());
             assert_eq!(there.changes(), [ConfigChange::Thinking { thinking }]);
         }
@@ -1789,10 +1807,6 @@ mod tests {
             Action::CancelSubagent {
                 tool_use_id: name(),
             },
-            Action::CancelPluginTask {
-                id: name(),
-                plugin: BASH.into(),
-            },
             Action::StopTask(ToolCallId(name())),
             Action::Rewind(cursor),
             Action::AnswerAsk {
@@ -1809,9 +1823,15 @@ mod tests {
                 request: Box::new(request),
                 draft: None,
             },
-            Action::ListSessions {
-                cwd: CWD.into(),
-                reply: oneshot::channel().0,
+            Action::OpenSession {
+                call: UiCallId(name()),
+                session: SessionId(name()),
+                focus: true,
+            },
+            Action::EditForPlugin {
+                call: UiCallId(name()),
+                path: CWD.into(),
+                text: None,
             },
             Action::ListFiles {
                 search: FileSearch {
@@ -1853,72 +1873,17 @@ mod tests {
         }
     }
 
-    /// Without a row for one, its name would do nothing and say nothing.
-    #[test]
-    fn every_command_of_a_bundled_plugin_is_known() {
-        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).expect(NO_COMMANDS);
-        let plugins = PluginsConfig::from_plugins(HashMap::new());
-        host.load_builtins(&plugins).expect(NO_COMMANDS);
-        let commands = host.command_reader().load().commands.clone();
-        let commands = commands.iter().map(|command| command.name.to_string());
-        let commands: BTreeSet<String> = commands.collect();
-        let known = PLUGIN_COMMANDS.iter().map(|(name, _)| format!("/{name}"));
-        assert_eq!(commands, known.collect());
-    }
-
-    #[test]
-    fn a_command_of_a_bundled_plugin_says_that_it_is_not_there() {
-        let works = ["thinking", "sessions", "tasks"];
-        let missing = PLUGIN_COMMANDS.iter().map(|(name, _)| name);
-        for name in missing.filter(|name| !works.contains(name)) {
-            for args in ["", "more words than one"] {
-                let mut there = There::open(view_with(config()));
-                let actions = there.run(&format!("/{name}"), args);
-                assert!(actions.is_empty(), "{name} {args}");
-                assert_eq!(there.flash(), NOT_HERE_MSG, "{name} {args}");
-            }
-        }
-    }
-
-    /// The host may run one of the same name itself.
     #[test]
     fn a_command_the_host_offers_goes_to_the_host() {
-        let (name, _) = PLUGIN_COMMANDS[0];
         let mut there = There::open(SessionView {
             commands: vec![CommandInfo {
-                name: name.into(),
+                name: GREET.into(),
                 ..CommandInfo::default()
             }],
             ..view_with(config())
         });
-        let actions = there.run(&format!("/{name}"), "");
+        let actions = there.run(&format!("/{GREET}"), "");
         assert!(matches!(&actions[..], [Action::SendMessage(_)]));
-    }
-
-    /// `/thinking` and its keys are a plugin's, which a tab here has none of.
-    #[test]
-    fn the_level_is_set_without_the_plugin() {
-        let mut there = There::open(view_with(config()));
-        let level = |level: &str| ConfigChange::Thinking {
-            thinking: Some(level.into()),
-        };
-        assert!(there.run("/thinking", "low").is_empty());
-        assert_eq!(there.changes(), [level("low")]);
-        assert_eq!(there.flash(), "Thinking: low");
-
-        let more = KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT);
-        assert!(there.app.update(Msg::Key(more)).is_empty());
-        let stepped = there.app.state.thinking.to_string();
-        assert_ne!(stepped, "low");
-        assert_eq!(there.changes(), [level(&stepped)]);
-        let less = KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT);
-        there.app.update(Msg::Key(less));
-        assert_eq!(there.changes(), [level("low")]);
-
-        assert!(there.run("/thinking", "").is_empty());
-        assert!(there.flash().contains("low"), "{}", there.flash());
-        assert_eq!(there.changes(), []);
-        assert_eq!(there.files(), 0);
     }
 
     fn ago(time: Duration) -> Instant {

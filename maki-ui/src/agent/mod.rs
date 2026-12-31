@@ -1641,7 +1641,7 @@ maki.api.register_tool({
             args: String::new(),
             bang: false,
         };
-        assert!(app.execute_command(command, 0).is_empty());
+        assert!(app.execute_command(command).is_empty());
         for _ in 0..2 {
             let said = told_until(&mut world.handles, |update| is_told(update, is_answer));
             take(&mut app, &world.handles, said);
@@ -2457,7 +2457,7 @@ maki.api.register_tool({
             args: String::new(),
             bang: false,
         };
-        assert!(app.execute_command(command, 0).is_empty());
+        assert!(app.execute_command(command).is_empty());
         rules_told(app, handles).rules
     }
 
@@ -2648,7 +2648,7 @@ maki.api.register_tool({
         let mut app = test_app();
         load_blank(&mut app, &mut handles);
         if let Some(picked) = picked {
-            app.set_thinking(picked.as_str()).unwrap();
+            app.pick_thinking(picked.as_str()).unwrap();
         }
 
         let model = SPEC_B.to_owned();
@@ -2744,11 +2744,9 @@ maki.api.register_tool({
         assert!(app.flash_text().is_some());
     }
 
-    /// After a stop the tab shows the task as ended, so the user can delete it, while
-    /// its work still winds down. The host forgets it once that is over, and nothing
-    /// brings it back.
+    /// The host lists a task no more, and nothing brings its tab back.
     #[test]
-    fn a_deleted_task_that_still_stops_does_not_come_back() {
+    fn a_task_the_host_forgot_does_not_come_back() {
         let _runtime = enter_runtime();
         let (mut handles, _model_slot) = stub_spawn();
         let mut app = test_app();
@@ -2764,29 +2762,27 @@ maki.api.register_tool({
         };
         say(tool_start(MOVED_ID, SLOW_TOOL));
         say(moved_done(MOVED_ID));
-        let moved = |event: &SessionEvent| matches!(event, SessionEvent::ToolCall { call } if call.moved_at.is_some());
-        let said = told_until(&mut handles, |update| is_told(update, moved));
-        take(&mut app, &handles, said);
-        app.stop_task(MOVED_ID).unwrap();
-        app.remove_task(MOVED_ID).unwrap();
-        app.sync_host();
-        let call = ToolCallId(MOVED_ID.into());
-        let view = Phone::attach(&handles).view;
-        assert!(!view.is_forgotten(&call, None), "{MOVED_ID}");
-
         say(AgentEvent::MovedCallEnded {
             id: MOVED_ID.into(),
-            end: TaskEnd::Cancelled,
+            end: TaskEnd::Finished,
             done: None,
         });
         let ended = |event: &SessionEvent| matches!(event, SessionEvent::ToolCall { call } if call.ended_at.is_some());
         let said = told_until(&mut handles, |update| is_told(update, ended));
         take(&mut app, &handles, said);
+        assert_eq!(app.task_states().count(), 1);
+
+        let call = ToolCallId(MOVED_ID.into());
+        let forget = Command::TaskForget {
+            call: call.clone(),
+            part: None,
+        };
+        Phone::attach(&handles).send(forget);
         let forgotten = |event: &SessionEvent| matches!(event, SessionEvent::TaskForgotten { call, .. } if call.0 == MOVED_ID);
         let said = told_until(&mut handles, |update| is_told(update, forgotten));
         take(&mut app, &handles, said);
         assert!(app.told().is_forgotten(&call, None));
-        assert!(app.tracked().is_empty());
+        assert_eq!(app.task_states().count(), 0);
     }
 
     /// The host has the inbox of a session a plugin opened beside the chat like that of
@@ -2971,7 +2967,9 @@ maki.api.register_tool({
         old.push_message(answer(FIRST_ANSWER).message);
         store_work_beside(&mut old);
         let id = old.id;
-        OpenSession::claimed(old, &storage).store(&storage).unwrap();
+        let stored = OpenSession::claimed(old, &storage);
+        stored.claim.persist(&stored.session).unwrap();
+        drop(stored);
 
         let _runtime = enter_runtime();
         let (mut handles, _model_slot) = stub_spawn();
@@ -3280,7 +3278,7 @@ maki.api.register_tool({
         let (mut handles, _model_slot) = stub_spawn();
         let mut app = test_app();
         app.set_mode(Mode::Plan);
-        app.set_thinking(THINKING_ADAPTIVE).unwrap();
+        app.pick_thinking(THINKING_ADAPTIVE).unwrap();
 
         attach_own(&mut handles, &mut app);
         let id = app.state.session.id;

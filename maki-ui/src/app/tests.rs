@@ -34,18 +34,18 @@ use crate::selection::{RowPos, SelectableZone, SelectionState, SelectionZone};
 use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark};
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use maki_agent::agent::TranscriptError;
 use maki_agent::command::{CommandScope, CustomCommand};
 use maki_agent::mcp::USAGE_PREFIX;
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
-use maki_agent::session::{NOTHING_TO_STORE, tool_use_ids};
+use maki_agent::pick::PickList;
+use maki_agent::session::tool_use_ids;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     BackgroundNotice, CallRecord, Cutter, DoneReason, EndReason, HistorySnapshot, ImageMediaType,
     ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo, McpServerInfo, McpServerStatus,
     McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals, SessionControl, SharedBuf, SnapshotLine,
     SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent,
-    ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent, result_notice,
+    ToolOutput, ToolStartEvent, TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -53,35 +53,35 @@ use maki_config::{
 };
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
-    HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
-    move_probed_event_handle, probed_event_handle, runtime, set_mode,
+    RequestProbe, TestBinding, keymap_reader_from, move_probed_event_handle, probed_event_handle,
+    runtime, set_mode,
 };
 use maki_lua::{
-    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
-    InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
-    LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
-    Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
-    Split, TextEdit, UiAction, WinCommand, WinEvent,
+    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, InputRequest,
+    InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo, LuaCommandReader,
+    Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport, Permission,
+    PlanActionOutcome, PluginHost, PluginPermissions, SessionEndReason, Split, TextEdit, UiAction,
+    WinCommand,
 };
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandKey, CommittedMessage, Cursor,
     CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId, Mode as SessionMode,
     PermissionAsk, ProjectAnswers as HostProjectAnswers, Question, QueueItemId, RunCause, RunId,
     RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate,
-    SubagentEnd, SubagentStatus, ToolCallId, ToolStatus as WireToolStatus,
+    SubagentEnd, SubagentStatus, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent,
+    UiKey, WinId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
-    ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, THINKING_USAGE,
-    TaskAnswer, TaskSettled, ThinkingSupport, TokenUsage,
+    ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
+    TaskSettled, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
 use maki_server::persist::runs_on_enter;
 use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
-use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
     FORK_TITLE_PREFIX, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
-    StoredTokenUsage, StoredWriters, THINKING_ADAPTIVE, ThinkingParseError,
+    StoredTokenUsage, StoredWriters,
 };
 use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use ratatui::Terminal;
@@ -100,7 +100,6 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
 mod hosted;
@@ -111,10 +110,6 @@ const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved"
 const TASK_ID: &str = "task1";
 /// The child session the host runs for the subagent of [`TASK_ID`].
 const HELD_INPUT: &str = "hi";
-pub(crate) const STARTED_AT_KEY: &str = "started_at";
-const ENDED_AT_KEY: &str = "ended_at";
-const COST_KEY: &str = "cost";
-const TOOL_KEY: &str = "tool";
 const TASK_TOOL: &str = "task";
 const PACKUPDATE: &str = "/packupdate";
 const PACK_NAME: &str = "demo";
@@ -127,9 +122,6 @@ const TOOL_OUTPUT_LINE: &str = "hello from the subagent";
 const LATE_MODEL_SPEC: &str = "zai/glm-5";
 const PRIMARY_TEXT: &str = "selected text";
 const CLIPBOARD_TEXT: &str = "copied text";
-const HINT_PLUGIN: &str = "statusline";
-const HINT_TEXT: &str = "2/4 staged";
-const HINT_STYLE: &str = "fg";
 const RETRY_MESSAGE: &str = "overloaded";
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const NOTICE_BODY: &str = "Background task find auth finished:\n\nok";
@@ -144,17 +136,11 @@ const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
-const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
 const PROMPT_ERROR: &str = "API error (400)";
 /// The task plugin puts its own words before the error of the prompt.
 const FAILED_LEAD: &str = "sub-agent error: ";
 const FAILED_REASON: &str = "sub-agent error: API error (400)";
-const THINKING_OPTIONS: &str = "thinking_options";
-const THINKING_SHOWN: &str = "thinking_shown";
-const FIXED_ADAPTIVE_PROVIDER: &str = "xai";
-const MODEL_CHANGED_EVENT: &str = "ModelChanged";
 const INPUT_CHANGED_EVENT: &str = "InputChanged";
-const PLAN_READY_EVENT: &str = "PlanReady";
 const MODE_CHANGED_EVENT: &str = "ModeChanged";
 const NORMAL_MODE_TEXT: &str = "ab\\";
 const PASTED: &str = "pasted ";
@@ -183,8 +169,6 @@ const MEASURED_CONTEXT: u32 = 100_000;
 const CAPPED_CONTEXT: u32 = 50_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
-const DOCUMENT_TEXT: &str = "moved in from another maki";
-const UNKNOWN_THINKING: &str = "lukewarm";
 const PERMISSIONS_CWD: &str = "/tmp";
 /// The rewind fixture holds a few dozen bytes of chat, far below this, so it
 /// doubles as the window the gauge is allowed to land in.
@@ -264,7 +248,6 @@ fn build_app_with_session(
         McpConfigErrors::new(PathBuf::new()),
         lua_commands,
         KeymapReader::empty(),
-        HintReader::empty(),
         InputRulesReader::empty(),
         writer,
         UiConfig::default(),
@@ -335,18 +318,6 @@ fn app_with_model_slot() -> (App, Arc<ArcSwapOption<ModelList>>) {
     let mut app = test_app();
     app.model_picker = ModelPicker::new(Arc::clone(&models));
     (app, models)
-}
-
-/// Hands back the end a plugin publishes hints through. That is the Lua thread
-/// in production, and this test here. Seeding the watch from the new reader is
-/// what `App::new` does, and skipping it would make the first poll report the
-/// swap itself.
-fn app_with_hints() -> (App, HintWriterHandle) {
-    let (writer, reader) = hint_writer_pair();
-    let mut app = test_app();
-    app.hints = Watch::seeded(reader.load_full());
-    app.hint_reader = reader;
-    (app, writer)
 }
 
 fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
@@ -1273,110 +1244,6 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
     assert_eq!(session.cwd, app.state.session.cwd);
 }
 
-/// `maki.session.new` lays its document over this same blank session, so a
-/// plugin's "new session" starts where `Ctrl-N` would. A blank one keeps the
-/// tab's yolo like `Ctrl-N` does, and a conversation never brings it along.
-#[test_case(Vec::new(), Some(true) ; "blank_keeps_yolo")]
-#[test_case(vec![Message::user(DOCUMENT_TEXT.into())], None ; "conversation_drops_yolo")]
-fn a_plugin_made_session_starts_from_the_focused_tab(messages: Vec<Message>, yolo: Option<bool>) {
-    let mut app = test_app();
-    app.state.fast = true;
-    app.state.workflow = true;
-    app.permissions.set_session_yolo(Some(true));
-    let transcript = Transcript {
-        messages,
-        ..Default::default()
-    };
-
-    let session = app.session_from(transcript).unwrap().session;
-
-    assert_eq!(session.cwd, app.state.session.cwd);
-    assert_eq!(session.model, app.state.model.spec());
-    assert!(session.meta.fast);
-    assert!(session.meta.workflow);
-    assert_eq!(session.meta.yolo, yolo);
-}
-
-/// Without `prompt` or `focus`, `maki.session.new` only stores, and a bad
-/// document has to fail before anything reaches the disk.
-#[test_case(None ; "a_valid_document_is_stored")]
-#[test_case(Some(UNKNOWN_THINKING) ; "an_invalid_document_answers_its_error_and_stores_nothing")]
-fn a_plugin_made_session_is_stored_only_when_valid(thinking: Option<&str>) {
-    let (_tmp, dir, _writer, app) = tempdir_app();
-    let transcript = Transcript {
-        thinking: thinking.map(str::to_owned),
-        messages: vec![Message::user(DOCUMENT_TEXT.into())],
-        ..Default::default()
-    };
-
-    let stored = app
-        .session_from(transcript)
-        .map(|open| open.store(&dir).unwrap());
-
-    let listed: Vec<MakiId> = AppSession::list_all(&dir)
-        .unwrap()
-        .into_iter()
-        .map(|summary| summary.id)
-        .collect();
-    match (thinking, stored) {
-        (None, Ok(id)) => assert_eq!(listed, [id]),
-        (Some(bad), Err(e)) => {
-            let expected = TranscriptError::from(ThinkingParseError::Unknown(bad.into()));
-            assert_eq!(e, expected.to_string());
-            assert!(listed.is_empty());
-        }
-        (_, stored) => panic!("unexpected outcome {stored:?}"),
-    }
-}
-
-/// A history that repairs down to nothing would be a dead entry in the
-/// picker, so it is refused at the write rather than stored empty.
-#[test]
-fn a_plugin_made_session_without_messages_is_not_stored() {
-    let (_tmp, dir, _writer, app) = tempdir_app();
-    let emptied = Message {
-        content: Vec::new(),
-        ..Message::user(DOCUMENT_TEXT.into())
-    };
-    let transcript = Transcript {
-        messages: vec![emptied],
-        ..Default::default()
-    };
-
-    let error = app
-        .session_from(transcript)
-        .unwrap()
-        .store(&dir)
-        .unwrap_err();
-
-    assert_eq!(error.to_string(), NOTHING_TO_STORE);
-    assert!(AppSession::list_all(&dir).unwrap().is_empty());
-}
-
-/// `maki.session.export` answers an open tab from memory, so a turn that has
-/// not reached disk and a setting changed since the last checkpoint both
-/// travel.
-#[test_case(true ; "from_the_agents_mirror")]
-#[test_case(false ; "from_a_tab_whose_agent_never_started")]
-fn a_tab_exports_its_unsaved_messages_and_live_settings(agent_started: bool) {
-    let mut app = test_app();
-    let unsaved = vec![Message::user(DOCUMENT_TEXT.into())];
-    if agent_started {
-        let mirror = HistorySnapshot::new(unsaved.clone());
-        app.shared_history = Some(Arc::new(ArcSwap::from_pointee(mirror)));
-    } else {
-        app.state.session_mut().push_message(unsaved[0].clone());
-    }
-    app.state.fast = true;
-    app.state.mode = Mode::Plan;
-
-    let export = app.export();
-
-    assert_eq!(*export.messages, unsaved);
-    assert!(export.header.fast);
-    assert_eq!(export.header.mode, Some(StoredMode::Plan));
-}
-
 /// A setting written into the meta but never read back still opens the tab
 /// wrong, so only the round trip through a whole `App` proves `Ctrl-N` works.
 /// Yolo rides in the permission manager rather than in `SessionState`, which
@@ -1451,9 +1318,7 @@ fn reset_session_assigns_new_plan_path_in_plan_mode() {
 #[test]
 fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
     let mut app = test_app();
-    let probe = probe_events(&mut app);
     let _dir = draft_plan(&mut app, PLAN_V1);
-    let path = app.state.plan.path().unwrap().display().to_string();
     app.status = Status::Streaming;
     app.run_id = 1;
 
@@ -1462,17 +1327,14 @@ fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
 
     app.on_queue_drained();
     assert!(app.plan_form.is_visible());
-    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
     app.update(Msg::Key(key(KeyCode::Esc)));
 
     drain_turn(&mut app);
     assert!(!app.plan_form.is_visible());
-    assert!(plan_ready_paths(&probe).is_empty());
 
     rewrite_plan(&app, PLAN_V2);
     drain_turn(&mut app);
     assert!(app.plan_form.is_visible());
-    assert_eq!(plan_ready_paths(&probe), [path.as_str()]);
     assert_eq!(plan_cards(&app), [PLAN_V1, PLAN_V2]);
 }
 
@@ -1482,7 +1344,6 @@ fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
 #[test_case(|app: &mut App| app.status = Status::error(TURN_FAILED.into()) ; "after_an_error")]
 fn no_plan_is_offered(setup: fn(&mut App)) {
     let mut app = test_app();
-    let probe = probe_events(&mut app);
     let _dir = draft_plan(&mut app, PLAN_V1);
     setup(&mut app);
 
@@ -1490,7 +1351,6 @@ fn no_plan_is_offered(setup: fn(&mut App)) {
 
     assert!(!app.plan_form.is_visible());
     assert!(!app.state.plan.is_ready());
-    assert!(plan_ready_paths(&probe).is_empty());
 }
 
 /// With nothing layering the plan form there is nothing to ask, so a stock
@@ -2522,9 +2382,8 @@ fn plugin_task_opens_a_chat_by_id_with_its_first_prompt() {
     assert_eq!(chat.task_status(), TaskStatus::Working);
     assert_eq!(chat.message_count(), 1);
     assert_eq!(chat.last_message_text(), MONITOR_PROMPT);
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    assert_eq!(tasks[1]["plugin"], MONITOR_PLUGIN);
-    assert_eq!(tasks[0].get("plugin"), None);
+    let owner = app.view.tasks().remove(0).owner;
+    assert_eq!(owner, Some(TaskOwner::Plugin(MONITOR_PLUGIN.into())));
 }
 
 /// `Done` and `Error` end the prompt, not the session: the task goes idle
@@ -2594,7 +2453,7 @@ fn esc_in_a_plugin_task_tab_stops_its_session() {
 
     assert!(matches!(
         actions.as_slice(),
-        [Action::CancelPluginTask { id, .. }] if id == MONITOR_ID
+        [Action::StopTask(call)] if call.0 == MONITOR_ID
     ));
     assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
     assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);
@@ -2638,32 +2497,27 @@ fn plugin_task_restores_with_its_owner_and_cost() {
     assert!(app.chat_index.is_empty());
 }
 
-/// The picker's clock and price tag. The main chat reports none of them, and
-/// a reload keeps all of them, the clock as the checkpoint last saw it.
+/// The clock and the price tag of `/tasks`, which a reload keeps as the checkpoint last
+/// saw them.
 #[test]
 fn tasks_report_running_time_and_cost() {
     let mut app = app_with_plugin_task();
     plugin_event(&mut app, monitor_turn());
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    for key in [STARTED_AT_KEY, ENDED_AT_KEY, COST_KEY] {
-        assert_eq!(tasks[0].get(key), None);
-    }
-    assert!(tasks[1][STARTED_AT_KEY].is_u64());
-    assert_eq!(tasks[1].get(ENDED_AT_KEY), None);
-    assert_eq!(tasks[1][COST_KEY].as_f64(), MONITOR_TURN.cost);
+    let task = app.view.tasks().remove(0);
+    assert!(task.started_at.is_some());
+    assert_eq!((task.ended_at, task.cost), (None, MONITOR_TURN.cost));
 
     plugin_event(&mut app, monitor_history(vec![]));
     plugin_event(&mut app, AgentEvent::StreamClosed);
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    let started = tasks[1][STARTED_AT_KEY].as_u64().unwrap();
-    let ended = tasks[1][ENDED_AT_KEY].as_u64().unwrap();
-    assert!(ended >= started);
+    let closed = app.view.tasks().remove(0);
+    assert!(closed.ended_at.unwrap() >= closed.started_at.unwrap());
 
     reload(&mut app);
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    assert_eq!(tasks[1][STARTED_AT_KEY].as_u64(), Some(started));
-    assert_eq!(tasks[1][ENDED_AT_KEY].as_u64(), Some(ended));
-    assert_eq!(tasks[1][COST_KEY].as_f64(), MONITOR_TURN.cost);
+    let restored = app.view.tasks().remove(0);
+    let seconds = |at: Option<u64>| at.map(|at| Duration::from_millis(at).as_secs());
+    assert_eq!(seconds(restored.started_at), seconds(closed.started_at));
+    assert_eq!(seconds(restored.ended_at), seconds(closed.ended_at));
+    assert_eq!(restored.cost, MONITOR_TURN.cost);
 }
 
 /// A reload of a task the file left running, killed mid-run, has a start
@@ -2676,25 +2530,22 @@ fn a_restored_task_killed_mid_run_shows_no_end_time() {
 
     reload(&mut app);
 
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    assert!(tasks[1][STARTED_AT_KEY].is_u64());
-    assert_eq!(tasks[1].get(ENDED_AT_KEY), None);
+    let task = app.view.tasks().remove(0);
+    assert!(task.started_at.is_some());
+    assert_eq!(task.ended_at, None);
 }
 
 /// Every row says who runs it the same way: a subagent names `task` whether
-/// it moved or not, a moved command its tool, and the main chat nothing.
+/// it moved or not, and a moved command its tool.
 #[test]
 fn tasks_name_the_tool_behind_their_call() {
     let (mut app, _buf) = app_with_moved_call();
     app.update(agent_msg(tool_start(TASK_ID, TASK_TOOL)));
     start_subagent(&mut app, TASK_ID, RESEARCH_NAME);
 
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    let tool = |i: usize| tasks[i][TOOL_KEY].as_str();
-
-    assert_eq!(tool(0), None);
-    assert_eq!(tool(1), Some(SLOW_TOOL));
-    assert_eq!(tool(2), Some(TASK_TOOL));
+    let tools = app.view.tasks().into_iter().map(|task| task.tool);
+    let tools: Vec<_> = tools.map(Option::unwrap).collect();
+    assert_eq!(tools, [SLOW_TOOL, TASK_TOOL]);
 }
 
 /// A rewind rebuilds the main chat, not the monitor a plugin runs beside it.
@@ -2954,10 +2805,8 @@ fn app_with_subagent() -> App {
     app_with_subagent_id(TASK_ID)
 }
 
-/// The shape the picker filters on: the main chat first without a status, then
-/// every status a subagent can report, spelled the way Lua reads it.
 #[test]
-fn tasks_report_main_chat_then_subagent_outcomes() {
+fn the_fold_reports_every_outcome_of_a_subagent() {
     let mut app = app_with_subagent_id("task1");
     for (id, name) in [("task2", "build"), ("task3", "deploy")] {
         start_subagent(&mut app, id, name);
@@ -2965,21 +2814,14 @@ fn tasks_report_main_chat_then_subagent_outcomes() {
     finish_subagent(&mut app, "task1", false);
     finish_subagent(&mut app, "task2", true);
 
-    let mut tasks = serde_json::to_value(app.tasks()).unwrap();
-    for task in tasks.as_array_mut().unwrap() {
-        let task = task.as_object_mut().unwrap();
-        task.remove(STARTED_AT_KEY);
-        task.remove(ENDED_AT_KEY);
-    }
-    assert_eq!(
-        tasks,
-        serde_json::json!([
-            { "session": app.state.session.id, "id": "main", "name": "Main", "focused": true },
-            { "session": app.state.session.id, "id": "task1", "name": "research", "status": "done", "tool": TASK_TOOL, "focused": false },
-            { "session": app.state.session.id, "id": "task2", "name": "build", "status": "error", "tool": TASK_TOOL, "focused": false },
-            { "session": app.state.session.id, "id": "task3", "name": "deploy", "status": "working", "tool": TASK_TOOL, "focused": false },
-        ])
-    );
+    let tasks = app.view.tasks().into_iter();
+    let tasks: Vec<_> = tasks.map(|task| (task.id(), task.status)).collect();
+    let told = [
+        ("task1", TaskStatus::Done),
+        ("task2", TaskStatus::Error),
+        ("task3", TaskStatus::Working),
+    ];
+    assert_eq!(tasks, told.map(|(id, status)| (id.to_owned(), status)));
 }
 
 /// Escaping out of a subagent takes the single-chat cancel path instead of the
@@ -2990,10 +2832,7 @@ fn cancelling_from_inside_a_subagent_reports_cancelled() {
     let mut app = app_with_subagent();
     app.focus_task(TASK_ID).unwrap();
     cancel_app(&mut app);
-    assert_eq!(
-        serde_json::to_value(app.tasks()).unwrap()[1]["status"],
-        serde_json::json!("cancelled")
-    );
+    assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
 }
 
 const OVERLAY_BLOCKED_KEYS: &[KeyEvent] = &[
@@ -3086,7 +2925,7 @@ const COMPACT_WITH_GUIDANCE: &str = "/compact keep the failing test names";
 #[test_case(COMPACT_WITH_GUIDANCE, Some(COMPACT_GUIDANCE) ; "guidance_forwarded")]
 fn compact_command_sets_streaming(cmdline: &str, expected: Option<&str>) {
     let mut app = test_app();
-    let actions = app.execute_command(cmd(cmdline), 0);
+    let actions = app.execute_command(cmd(cmdline));
     assert!(
         matches!(&actions[0], Action::Compact(instructions) if instructions.as_deref() == expected)
     );
@@ -3100,7 +2939,7 @@ fn compact_during_streaming_queues_item(cmdline: &str) {
     app.status = Status::Streaming;
     app.run_id = 1;
 
-    let actions = app.execute_command(cmd(cmdline), 0);
+    let actions = app.execute_command(cmd(cmdline));
     assert!(actions.is_empty());
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.panel_entries(&app.view)[0].text, cmdline);
@@ -3395,7 +3234,7 @@ fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
 #[test]
 fn model_list_arriving_in_the_background_owes_a_frame() {
     let (mut app, models) = app_with_model_slot();
-    app.execute_command(cmd("/model"), 0);
+    app.execute_command(cmd("/model"));
     assert!(app.model_picker.is_open());
 
     assert_owes_one_frame(&mut app, || {
@@ -3430,79 +3269,6 @@ fn tick_drains_live_bufs_of_background_chats() {
     assert_owes_one_frame(&mut app, || {
         buf.append(maki_agent::SnapshotLine::plain(TOOL_OUTPUT_LINE.into()));
     });
-}
-
-/// A plugin publishes hints from the Lua thread, and the loop never hears back
-/// from that thread. The footer they draw in is on screen the whole time, so a
-/// publish nobody polled for shows up on some later, unrelated keypress, or
-/// never.
-#[test]
-fn status_hints_published_by_a_plugin_reach_the_screen() {
-    let (mut app, plugin) = app_with_hints();
-    plugin.publish(vec![hint_for(None)], Vec::new());
-
-    assert!(
-        !rendered(&mut app).contains(HINT_TEXT),
-        "a hint no poller has seen must not be on screen"
-    );
-    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
-    assert!(rendered(&mut app).contains(HINT_TEXT));
-
-    plugin.publish(Vec::new(), Vec::new());
-    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
-    assert!(!rendered(&mut app).contains(HINT_TEXT));
-}
-
-fn hint_for(session: Option<MakiId>) -> HintEntry {
-    HintEntry {
-        plugin: Arc::from(HINT_PLUGIN),
-        session,
-        spans: vec![(HINT_TEXT.into(), HINT_STYLE.into())],
-    }
-}
-
-#[test_case(true ; "own_session")]
-#[test_case(false ; "other_session")]
-fn session_hint_shows_only_in_its_tab(own: bool) {
-    let (mut app, plugin) = app_with_hints();
-    let owner = if own {
-        app.state.session.id
-    } else {
-        MakiId::generate()
-    };
-    plugin.publish(vec![hint_for(Some(owner))], Vec::new());
-
-    let _ = app.tick();
-
-    assert_eq!(rendered(&mut app).contains(HINT_TEXT), own);
-}
-
-const SEGMENT_TEXT: &str = "2 running";
-
-fn segment_for(session: Option<MakiId>) -> SegmentEntry {
-    SegmentEntry {
-        plugin: Arc::from(HINT_PLUGIN),
-        id: "jobs".into(),
-        session,
-        text: SEGMENT_TEXT.into(),
-        style: "status_dim".into(),
-    }
-}
-
-#[test_case(true ; "own_session")]
-#[test_case(false ; "other_session")]
-fn session_segment_shows_only_in_its_tab(own: bool) {
-    let (mut app, plugin) = app_with_hints();
-    let owner = if own {
-        app.state.session.id
-    } else {
-        MakiId::generate()
-    };
-    plugin.publish(Vec::new(), vec![segment_for(Some(owner))]);
-
-    let _ = app.tick();
-
-    assert_eq!(rendered(&mut app).contains(SEGMENT_TEXT), own);
 }
 
 const RENDERED_WIDTH: u16 = 80;
@@ -3677,11 +3443,51 @@ const CARET_FLOAT_DRAWN: &str = "the caret anchored float has to be on screen";
 const CARET_EXPECTED: &str = "the input box draws a caret with nothing in its way";
 
 fn open_float(app: &mut App, line: SnapshotLine, config: FloatConfig, focus: bool) {
-    let buf = Arc::new(SharedBuf::new());
-    buf.append(line);
-    let (event_tx, _event_rx) = unbounded_channel::<WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    app.float_mgr.open(buf, config, focus, event_tx, cmd_rx);
+    tell_window(app, config, vec![line], &[], focus);
+}
+
+fn tell_window(
+    app: &mut App,
+    config: FloatConfig,
+    lines: Vec<SnapshotLine>,
+    keys: &[(KeyCode, KeyModifiers)],
+    focus: bool,
+) -> WinId {
+    let win = WinId(shared_queue::mint_key().0);
+    let keys = keys
+        .iter()
+        .map(|(code, held)| plugin_key(*code, *held).notation());
+    app.tell_ui(UiEvent::Open {
+        win: win.clone(),
+        to: None,
+        focus,
+        keys: keys.collect(),
+        config,
+        lines,
+        cursor: None,
+    });
+    win
+}
+
+fn close_window(app: &mut App, win: WinId) {
+    app.tell_ui(UiEvent::Close { win });
+}
+
+fn change_window(app: &mut App, win: &WinId, config: FloatConfig) {
+    app.tell_ui(UiEvent::Change {
+        win: win.clone(),
+        config: Some(config),
+        body: None,
+        cursor: None,
+    });
+}
+
+fn hide_window(app: &mut App, win: &WinId) {
+    let config = FloatConfig {
+        visible: false,
+        ..FloatConfig::default()
+    };
+    change_window(app, win, config);
 }
 
 /// A borderless float for the input caret, holding one line nothing else on
@@ -4512,15 +4318,7 @@ fn open_overlay_motion_reaches_app_cadence() {
     let mut app = app_without_splash();
     assert_eq!(app.cadence(), Cadence::IDLE);
 
-    let (event_tx, _event_rx) = unbounded_channel::<maki_lua::WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<maki_lua::WinCommand>();
-    app.float_mgr.open(
-        Arc::new(maki_agent::SharedBuf::new()),
-        maki_lua::FloatConfig::default(),
-        true,
-        event_tx,
-        cmd_rx,
-    );
+    tell_window(&mut app, FloatConfig::default(), Vec::new(), &[], true);
     assert_eq!(
         app.cadence(),
         Cadence::SPINNER,
@@ -4773,7 +4571,7 @@ fn queue_command_sets_focus(has_queue: bool) {
     } else {
         test_app()
     };
-    app.execute_command(cmd("/queue"), 0);
+    app.execute_command(cmd("/queue"));
     assert_eq!(app.queue.focus(&app.view).is_some(), has_queue);
 }
 
@@ -4981,7 +4779,7 @@ fn help_toggles_modal() {
     assert!(!app.help_modal.is_open());
     app.update(Msg::Key(kb::HELP.to_key_event()));
     assert!(app.help_modal.is_open());
-    app.execute_command(cmd("/help"), 0);
+    app.execute_command(cmd("/help"));
     assert!(!app.help_modal.is_open());
 }
 
@@ -5135,7 +4933,7 @@ fn reload_persists_session_with_content_to_disk() {
     app.state
         .session_mut()
         .push_message(Message::user("hello".into()));
-    let actions = app.execute_command(cmd("/reload"), 0);
+    let actions = app.execute_command(cmd("/reload"));
     assert_eq!(app.exit_request, ExitRequest::Reload);
     assert!(matches!(actions.as_slice(), [Action::ManualExit]));
     app.checkpoint();
@@ -5148,7 +4946,7 @@ fn reload_persists_session_with_content_to_disk() {
 #[test]
 fn reload_leaves_empty_session_unpersisted_on_disk() {
     let (tmp, _dir, writer, mut app) = tempdir_app();
-    app.execute_command(cmd("/reload"), 0);
+    app.execute_command(cmd("/reload"));
     drain_writer(app, writer);
 
     let storage = StateDir::from_path(tmp.path().to_path_buf());
@@ -5392,7 +5190,7 @@ fn a_rewind_takes_a_summarized_call_only_with_its_summary(turn_index: usize, kep
     mailbox.track(CUT_TURN_ID);
     let actions = app.rewound(SMALL_HISTORY);
 
-    let stops = |action: &Action| matches!(action, Action::CancelPluginTask { .. });
+    let stops = |action: &Action| matches!(action, Action::StopTask(_));
     assert_eq!(actions.iter().any(stops), !kept);
     assert_eq!(app.chat_of_task(RECEIPT_TURN_ID).is_ok(), kept);
     assert!(app.chat_of_task(MONITOR_ID).is_ok());
@@ -6082,10 +5880,10 @@ fn apply_loaded_session_defers_queued_messages_until_attach() {
 fn yolo_toggle() {
     let mut app = test_app();
     assert!(!app.permissions.is_yolo());
-    app.execute_command(cmd("/yolo"), 0);
+    app.execute_command(cmd("/yolo"));
     assert!(app.permissions.is_yolo());
     assert_eq!(app.status_bar.flash_text().unwrap(), YOLO_ON_MSG);
-    app.execute_command(cmd("/yolo"), 0);
+    app.execute_command(cmd("/yolo"));
     assert!(!app.permissions.is_yolo());
     assert_eq!(app.status_bar.flash_text().unwrap(), YOLO_OFF_MSG);
 }
@@ -6098,11 +5896,11 @@ fn checkpoint_mirrors_the_yolo_toggle_into_meta() {
     app.checkpoint();
     assert_eq!(app.state.session.meta.yolo, None);
 
-    app.execute_command(cmd("/yolo"), 0);
+    app.execute_command(cmd("/yolo"));
     app.checkpoint();
     assert_eq!(app.state.session.meta.yolo, Some(true));
 
-    app.execute_command(cmd("/yolo"), 0);
+    app.execute_command(cmd("/yolo"));
     app.checkpoint();
     assert_eq!(app.state.session.meta.yolo, Some(false));
 }
@@ -6180,16 +5978,16 @@ fn resetting_the_session_drops_what_the_last_one_was_granted(seed: bool) -> (boo
 fn usage_command_toggles_modal() {
     let mut app = test_app();
     assert!(!app.usage_modal.is_open());
-    app.execute_command(cmd("/usage"), 0);
+    app.execute_command(cmd("/usage"));
     assert!(app.usage_modal.is_open());
-    app.execute_command(cmd("/usage"), 0);
+    app.execute_command(cmd("/usage"));
     assert!(!app.usage_modal.is_open());
 }
 
 #[test]
 fn cd_command_behavior() {
     let mut app = test_app();
-    app.execute_command(cmd("/cd /tmp"), 0);
+    app.execute_command(cmd("/cd /tmp"));
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.starts_with("cd /tmp"), "flash={flash:?}");
     // Use `canonicalize_clean` (resolves symlinks like the OS does) rather
@@ -6199,41 +5997,9 @@ fn cd_command_behavior() {
     let resolved = maki_storage::paths::canonicalize_clean(Path::new("/tmp"));
     assert_eq!(app.state.session.cwd, resolved.to_string_lossy());
 
-    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
+    app.execute_command(cmd("/cd /nonexistent_path_12345"));
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.starts_with("cd: "), "error flash={flash:?}");
-}
-
-/// Plugins that track the working directory retitle windows and rerun
-/// project detection on this event, so it has to fire only on a real move.
-#[test]
-fn cd_fires_cwd_changed_with_the_new_directory() {
-    let mut app = test_app();
-    let probe = probe_events(&mut app);
-
-    app.execute_command(cmd("/cd /tmp"), 0);
-
-    let (event, data) = probe.try_recv_autocmd().expect("SessionCwdChanged fired");
-    assert_eq!(event, "SessionCwdChanged");
-    let resolved = maki_storage::paths::canonicalize_clean(Path::new("/tmp"));
-    assert_eq!(data["cwd"], serde_json::json!(resolved.to_string_lossy()));
-    assert_eq!(
-        data["session_id"],
-        serde_json::json!(app.state.session.id.to_string())
-    );
-}
-
-#[test]
-fn failed_cd_fires_no_cwd_changed() {
-    let mut app = test_app();
-    let probe = probe_events(&mut app);
-
-    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
-
-    assert!(
-        probe.try_recv_autocmd().is_none(),
-        "no event on a failed cd"
-    );
 }
 
 #[test]
@@ -6246,7 +6012,7 @@ fn cd_swaps_input_history_to_the_new_dir() {
     seeded.push(CD_TARGET_PROMPT.into());
     seeded.save().unwrap();
 
-    app.execute_command(cmd(&format!("/cd {}", target.display())), 0);
+    app.execute_command(cmd(&format!("/cd {}", target.display())));
 
     assert_eq!(app.input_box.history().get(0), Some(CD_TARGET_PROMPT));
 }
@@ -7173,7 +6939,7 @@ fn search_escape_restores_scroll(scroll: ScrollPos, auto_scroll: bool) {
 #[test]
 fn mcp_command_opens_picker() {
     let mut app = test_app();
-    app.execute_command(cmd("/mcp"), 0);
+    app.execute_command(cmd("/mcp"));
     assert!(app.mcp_picker.is_open());
 }
 
@@ -7199,7 +6965,7 @@ fn mcp_toggle_dispatches_action() {
         }),
         McpConfigErrors::new(PathBuf::new()),
     );
-    app.execute_command(cmd("/mcp"), 0);
+    app.execute_command(cmd("/mcp"));
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(matches!(
@@ -7265,7 +7031,7 @@ fn alt_o_opens_editor_for_input() {
 #[test]
 fn btw_empty_flashes_error() {
     let mut app = test_app();
-    let actions = app.execute_command(cmd("/btw"), 0);
+    let actions = app.execute_command(cmd("/btw"));
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text().unwrap(), BTW_USAGE_MSG);
 }
@@ -7273,7 +7039,7 @@ fn btw_empty_flashes_error() {
 #[test]
 fn btw_with_question_returns_action() {
     let mut app = test_app();
-    let actions = app.execute_command(cmd("/btw what is rust?"), 0);
+    let actions = app.execute_command(cmd("/btw what is rust?"));
     assert!(matches!(&actions[..], [Action::Btw(q)] if q == "what is rust?"));
 }
 
@@ -7680,14 +7446,6 @@ fn plan_app() -> (TempDir, App) {
     (dir, app)
 }
 
-/// The paths of the `PlanReady` events fired since the last call.
-fn plan_ready_paths(probe: &RequestProbe) -> Vec<String> {
-    iter::from_fn(|| probe.try_recv_autocmd())
-        .filter(|(event, _)| event == PLAN_READY_EVENT)
-        .filter_map(|(_, data)| data["path"].as_str().map(str::to_owned))
-        .collect()
-}
-
 /// The plan bodies the main transcript shows, oldest first.
 fn plan_cards(app: &App) -> Vec<&str> {
     let chat = &app.chats[MAIN_CHAT];
@@ -7830,7 +7588,6 @@ fn implementing_shows_the_plan_it_builds(downs: usize, edit: Option<&str>, cards
 #[test_case(maki_lua::PlanRowAction::Refine    ; "refine")]
 fn a_plugin_row_pick_keeps_the_offered_revision(then: maki_lua::PlanRowAction) {
     let (_dir, mut app) = plan_app();
-    let probe = probe_events(&mut app);
     app.handle_plan_form_action(PlanFormAction::Plugin {
         row: 0,
         generation: PLAN_MENU_GENERATION,
@@ -7848,7 +7605,6 @@ fn a_plugin_row_pick_keeps_the_offered_revision(then: maki_lua::PlanRowAction) {
     drain_turn(&mut app);
 
     assert_eq!(plan_cards(&app), [PLAN_V1]);
-    assert!(plan_ready_paths(&probe).is_empty());
     assert!(!app.plan_form.is_visible());
 }
 
@@ -7927,12 +7683,12 @@ fn tab_through_the_plan_form_never_reaches_the_palette_behind_an_owner(below: fn
 #[test]
 fn tab_passes_through_the_plan_form_to_a_focused_window() {
     let mut app = test_app();
-    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    let win = open_window(&mut app, true);
     open_plan_form(&mut app);
 
     press(&mut app, KeyCode::Tab);
 
-    assert!(took_a_key(&mut events), "{TAB_TOOK_THE_OWNER_BELOW}");
+    assert!(took_a_key(&mut app, &win), "{TAB_TOOK_THE_OWNER_BELOW}");
     assert_eq!(app.state.mode, Mode::Plan, "{TAB_LEFT_THE_MODE_ALONE}");
 }
 
@@ -8229,14 +7985,11 @@ fn permission_request_reason_reaches_the_prompt() {
 }
 
 pub(crate) fn open_question_float(app: &mut App) {
-    let config = maki_lua::FloatConfig {
+    let config = FloatConfig {
         needs_input: true,
-        ..maki_lua::FloatConfig::default()
+        ..FloatConfig::default()
     };
-    let (event_tx, _event_rx) = unbounded_channel::<maki_lua::WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<maki_lua::WinCommand>();
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
+    tell_window(app, config, Vec::new(), &[], true);
 }
 
 fn open_plan_form(app: &mut App) {
@@ -8303,9 +8056,9 @@ fn held_keys_never_reach_a_plan_form_opened_again() {
 #[test_case("/usage" ; "usage")]
 fn a_modal_toggled_open_counts_as_a_prompt_opened(cmdline: &str) {
     let mut app = test_app();
-    app.execute_command(cmd(cmdline), 0);
+    app.execute_command(cmd(cmdline));
     assert_eq!(app.prompts_opened, 1);
-    app.execute_command(cmd(cmdline), 0);
+    app.execute_command(cmd(cmdline));
     assert_eq!(app.prompts_opened, 1);
 }
 
@@ -8319,18 +8072,13 @@ fn held_keys_follow_a_window_the_handler_opened_over_a_prompt() {
 
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_keys(&mut app, "x");
-    let (event_tx, mut events) = unbounded_channel();
-    let (_cmd_tx, cmd_rx) = unbounded_channel();
-    app.float_mgr.open(
-        Arc::new(SharedBuf::new()),
-        FloatConfig::default(),
-        true,
-        event_tx,
-        cmd_rx,
-    );
+    let win = open_window(&mut app, true);
     app.keybind_done(tab.id());
 
-    assert!(took_a_key(&mut events), "the held key reached the window");
+    assert!(
+        took_a_key(&mut app, &win),
+        "the held key reached the window"
+    );
     assert_ne!(app.status_bar.flash_text(), Some(HELD_KEYS_DROPPED));
 }
 
@@ -8457,20 +8205,15 @@ fn ctrl_c_drops_a_lone_fallback_and_acts() {
 }
 
 /// `Ctrl+C` skips the wait, so it can come while a popup's handler holds.
-/// It can never be bound, so it walks past the popup's bindings and acts.
+/// No window can claim it, so it walks past the popup and acts.
 #[test]
 fn ctrl_c_walks_past_a_popup_while_its_handler_holds() {
     let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let _window = open_window(&mut app, &buf, false, WINDOW_Z);
-    let probe = bind_all(
-        &mut app,
-        plugin_key(KeyCode::Tab, KeyModifiers::NONE),
-        &[(UNDER_PLUGIN, INSERT, Some(&buf))],
-    );
+    open_claiming_popup(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     type_keys(&mut app, "hi");
 
-    press_bound(&mut app, &probe, KeyCode::Tab);
+    app.update(Msg::Key(key(KeyCode::Tab)));
+    assert!(app.typeahead.holding());
     app.update(Msg::Key(kb::QUIT.to_key_event()));
 
     assert_eq!(app.input_box.buffer.value(), "");
@@ -8540,31 +8283,13 @@ fn keys_held_behind_a_fork_land_in_the_fork() {
     assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == TYPED));
 }
 
-const FRONT_PLUGIN: &str = "front";
-const UNDER_PLUGIN: &str = "under";
-const FOCUSED_PLUGIN: &str = "focused";
 const GLOBAL_PLUGIN: &str = "global";
-const WINDOW_Z: u16 = 50;
-const BOUND_CHAR: char = 'x';
 
-/// Painted once, because only a window on screen is asked for keys. Keep the
-/// command sender alive, dropping it closes the window.
-fn open_window(
-    app: &mut App,
-    buf: &Arc<SharedBuf>,
-    focus: bool,
-    zindex: u16,
-) -> (UnboundedReceiver<WinEvent>, UnboundedSender<WinCommand>) {
-    let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
-    let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    let config = FloatConfig {
-        zindex,
-        ..FloatConfig::default()
-    };
-    app.float_mgr
-        .open(Arc::clone(buf), config, focus, event_tx, cmd_rx);
+/// Painted once, because only a window on screen is asked for keys.
+fn open_window(app: &mut App, focus: bool) -> WinId {
+    let win = tell_window(app, FloatConfig::default(), Vec::new(), &[], focus);
     let _ = draw_to_buffer(app);
-    (event_rx, cmd_tx)
+    win
 }
 
 /// Plugins like todo_write forget a session's window when the session ends
@@ -8573,136 +8298,36 @@ fn open_window(
 #[test]
 fn windows_close_when_their_session_leaves_the_tab() {
     let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let (mut events, _cmd_tx) = open_window(&mut app, &buf, false, WINDOW_Z);
+    open_window(&mut app, false);
 
     app.reset_session();
 
     assert!(!app.float_mgr.is_open());
-    assert!(iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(ev, WinEvent::Close)));
 }
 
 fn owner(probe: &RequestProbe) -> Option<String> {
     probe.try_recv_ticket().map(|t| t.plugin().to_string())
 }
 
-/// The windows are opened back to front on purpose, so the front one wins by
-/// its `zindex` and not by when it opened.
-#[test_case(&[FRONT_PLUGIN, UNDER_PLUGIN, GLOBAL_PLUGIN] => Some(FRONT_PLUGIN.into()) ; "front_popup_beats_the_one_under_it")]
-#[test_case(&[UNDER_PLUGIN, GLOBAL_PLUGIN] => Some(UNDER_PLUGIN.into()) ; "popup_beats_a_global_binding")]
-#[test_case(&[GLOBAL_PLUGIN] => Some(GLOBAL_PLUGIN.into()) ; "global_binding_beats_the_built_in_key")]
-#[test_case(&[] => None ; "built_in_key_comes_last")]
-fn a_key_goes_to_the_first_binding_in_resolution_order(bound: &[&str]) -> Option<String> {
+/// The binding is global, and the popup is in front of what that acts on.
+#[test_case(true => None ; "popup_beats_a_global_binding")]
+#[test_case(false => Some(GLOBAL_PLUGIN.into()) ; "global_binding_beats_the_built_in_key")]
+fn a_key_goes_to_the_first_that_takes_it(is_claimed: bool) -> Option<String> {
     let mut app = test_app();
-    let (front, under) = (Arc::new(SharedBuf::new()), Arc::new(SharedBuf::new()));
-    let _under = open_window(&mut app, &under, false, WINDOW_Z);
-    let _front = open_window(&mut app, &front, false, WINDOW_Z + 1);
-    let binds: Vec<Bind> = bound
-        .iter()
-        .map(|&plugin| {
-            let buffer = match plugin {
-                FRONT_PLUGIN => Some(&front),
-                UNDER_PLUGIN => Some(&under),
-                _ => None,
-            };
-            (plugin, INSERT, buffer)
-        })
-        .collect();
-    let probe = bind_all(
+    let mode = app.state.mode;
+    let probe = install_binding(
         &mut app,
-        plugin_key(KeyCode::Char(BOUND_CHAR), KeyModifiers::NONE),
-        &binds,
+        EVERY_MODE,
+        plugin_key(KeyCode::Tab, KeyModifiers::NONE),
     );
+    if is_claimed {
+        open_claiming_popup(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    }
 
-    app.update(Msg::Key(key(KeyCode::Char(BOUND_CHAR))));
+    app.update(Msg::Key(key(KeyCode::Tab)));
 
-    let owner = owner(&probe);
-    assert_eq!(
-        app.input_box.buffer.is_empty(),
-        owner.is_some(),
-        "the chat input typed the key only when no binding took it"
-    );
-    owner
-}
-
-/// A focused window gets every key, so its own bindings go first and nothing
-/// under it sees the key. The chat input is hidden behind the window, so the
-/// fallback goes to the window's `recv` instead.
-#[test]
-fn a_focused_windows_binding_beats_its_recv_and_falls_back_to_it() {
-    let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let (mut events, _cmd_tx) = open_window(&mut app, &buf, true, WINDOW_Z);
-    let probe = bind_all(
-        &mut app,
-        plugin_key(KeyCode::Enter, KeyModifiers::NONE),
-        &[
-            (FOCUSED_PLUGIN, EVERY_MODE, Some(&buf)),
-            (GLOBAL_PLUGIN, EVERY_MODE, None),
-        ],
-    );
-
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    let ticket = probe.try_recv_ticket().expect(OVERRIDE_DISPATCHED);
-    assert_eq!(ticket.plugin().as_ref(), FOCUSED_PLUGIN);
-    assert!(
-        !took_a_key(&mut events),
-        "the binding took it before the window"
-    );
-
-    app.keybind_fallback(ticket.id());
-    assert!(took_a_key(&mut events), "the window got the key back");
-}
-
-/// A picker's `<CR>` selects and closes. The close comes over the window's
-/// own channel, so it may still be waiting when the done report arrives, and
-/// the keys typed after the `<CR>` must not go to the window that is gone.
-#[test]
-fn keys_held_behind_a_window_that_closed_itself_reach_the_chat_input() {
-    const TYPED: &str = "hi";
-    let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let (mut events, cmd_tx) = open_window(&mut app, &buf, true, WINDOW_Z);
-    let probe = bind_all(
-        &mut app,
-        plugin_key(KeyCode::Enter, KeyModifiers::NONE),
-        &[(FOCUSED_PLUGIN, EVERY_MODE, Some(&buf))],
-    );
-
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    let ticket = probe.try_recv_ticket().expect(OVERRIDE_DISPATCHED);
-    type_keys(&mut app, TYPED);
-    cmd_tx.send(WinCommand::Close).unwrap();
-    app.keybind_done(ticket.id());
-
-    assert!(!took_a_key(&mut events));
-    assert_eq!(app.input_box.buffer.value(), TYPED);
-}
-
-/// The `<CR>` was meant for the picker, which its `<C-n>` handler closed
-/// while the `<CR>` waited. It follows the keyboard to the chat input, but
-/// the user never saw that input when they pressed it, so it sends nothing.
-#[test]
-fn an_enter_held_while_a_picker_closed_sends_nothing() {
-    const DRAFT: &str = "rm -rf";
-    let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let (_events, cmd_tx) = open_window(&mut app, &buf, true, WINDOW_Z);
-    let next = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
-    let probe = bind_all(
-        &mut app,
-        plugin_key(next.code, next.modifiers),
-        &[(FOCUSED_PLUGIN, EVERY_MODE, Some(&buf))],
-    );
-    app.input_box.set_input(DRAFT);
-
-    app.update(Msg::Key(next));
-    let ticket = probe.try_recv_ticket().expect(OVERRIDE_DISPATCHED);
-    app.update(Msg::Key(key(KeyCode::Enter)));
-    cmd_tx.send(WinCommand::Close).unwrap();
-    let actions = app.keybind_done(ticket.id());
-
-    assert_unsent(&app, &actions, DRAFT);
+    assert_eq!(app.state.mode, mode, "the built-in key comes last");
+    owner(&probe)
 }
 
 /// The handler switched tabs while the `<CR>` waited, so the draft it lands
@@ -8730,67 +8355,34 @@ fn an_enter_held_across_a_tab_switch_sends_nothing() {
 #[test]
 fn a_second_enter_behind_a_completion_sends_nothing() {
     let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let (_events, cmd_tx) = open_window(&mut app, &buf, false, WINDOW_Z);
-    let probe = bind_all(
-        &mut app,
-        plugin_key(KeyCode::Enter, KeyModifiers::NONE),
-        &[(FRONT_PLUGIN, INSERT, Some(&buf))],
-    );
+    let popup = open_claiming_popup(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     type_keys(&mut app, COMPLETED_WORD);
 
-    let mut accept = press_bound(&mut app, &probe, KeyCode::Enter);
     app.update(Msg::Key(key(KeyCode::Enter)));
-    let seen = serde_json::json!(accept.take_input().expect("the ticket carries the input"));
-    let edit = edit_planned_on(&seen, 0, COMPLETED_WORD.len(), COMPLETION);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let edit = planned_edit(&app, 0, COMPLETED_WORD.len(), COMPLETION);
     apply_edit(&mut app, edit).unwrap();
-    cmd_tx.send(WinCommand::Close).unwrap();
-    let actions = app.keybind_done(accept.id());
+    let command = app.typeahead.command().unwrap();
+    close_window(&mut app, popup);
+    app.host_answered(&command, Ok(1));
+    let actions = mem::take(&mut app.pending_actions);
 
     assert_unsent(&app, &actions, COMPLETION);
 }
 
 /// The popup's keys come back as soon as the modal over it closes.
 #[test]
-fn a_host_modal_outranks_a_popups_bindings() {
+fn a_host_modal_outranks_the_keys_of_a_popup() {
     let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let _window = open_window(&mut app, &buf, false, WINDOW_Z);
-    let probe = bind_all(
-        &mut app,
-        plugin_key(KeyCode::Esc, KeyModifiers::NONE),
-        &[(FRONT_PLUGIN, EVERY_MODE, Some(&buf))],
-    );
+    let popup = open_claiming_popup(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     app.run_builtin(BuiltinAction::Help);
     app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(!app.help_modal.is_open(), "the modal took the Esc");
-    assert_eq!(owner(&probe), None);
+    assert!(!took_a_key(&mut app, &popup));
 
     app.update(Msg::Key(key(KeyCode::Esc)));
-    assert_eq!(owner(&probe).as_deref(), Some(FRONT_PLUGIN));
-}
-
-/// A vim plugin in normal mode must keep its `<Esc>` even while the completion
-/// popup is up, so the popup's insert mode binding has to step aside.
-#[test]
-fn a_popup_binding_rests_outside_its_mode() {
-    let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let _window = open_window(&mut app, &buf, false, WINDOW_Z);
-    let probe = bind_all(
-        &mut app,
-        plugin_key(KeyCode::Esc, KeyModifiers::NONE),
-        &[
-            (GLOBAL_PLUGIN, NORMAL, None),
-            (FRONT_PLUGIN, INSERT, Some(&buf)),
-        ],
-    );
-    set_mode(&app.keymap_reader, InputMode::Normal);
-
-    app.update(Msg::Key(key(KeyCode::Esc)));
-
-    assert_eq!(owner(&probe).as_deref(), Some(GLOBAL_PLUGIN));
+    assert!(took_a_key(&mut app, &popup));
 }
 
 /// The fallback types the key in the spot the user pressed it: after the
@@ -8836,11 +8428,11 @@ fn an_enter_behind_a_fallback_sends() {
 fn fallback_is_dropped_once_the_keyboard_moved() {
     let (mut app, probe) = app_binding(KeyCode::Char('a'));
     let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
-    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    let win = open_window(&mut app, true);
 
     app.keybind_fallback(pressed.id());
 
-    assert!(!took_a_key(&mut events));
+    assert!(!took_a_key(&mut app, &win));
     assert_eq!(app.input_box.buffer.value(), "");
 }
 
@@ -8849,14 +8441,13 @@ fn fallback_is_dropped_once_the_keyboard_moved() {
 #[test]
 fn a_fallback_skips_a_hidden_focused_window() {
     let (mut app, probe) = app_binding(KeyCode::Char('a'));
-    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
-    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-    let _ = app.float_mgr.drain_commands();
+    let win = open_window(&mut app, true);
+    hide_window(&mut app, &win);
 
     let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
     app.keybind_fallback(pressed.id());
 
-    assert!(!took_a_key(&mut events));
+    assert!(!took_a_key(&mut app, &win));
     assert_eq!(app.input_box.buffer.value(), "a");
 }
 
@@ -8960,14 +8551,13 @@ pub(crate) fn ask_tool_permission(app: &mut App, tool: &str) {
 #[test_case(false ; "unfocused")]
 fn permission_waits_for_a_focused_window(focused: bool) {
     let mut app = test_app();
-    let (mut events, _cmd_tx) =
-        open_window(&mut app, &Arc::new(SharedBuf::new()), focused, WINDOW_Z);
+    let win = open_window(&mut app, focused);
     open_permission_prompt(&mut app);
 
     if focused {
         assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
         press(&mut app, KeyCode::Char('y'));
-        assert!(took_a_key(&mut events));
+        assert!(took_a_key(&mut app, &win));
         assert!(app.permission_prompt.is_open());
         app.float_mgr.close_all();
     }
@@ -8983,19 +8573,19 @@ fn permission_waits_for_a_focused_window(focused: bool) {
 #[test]
 fn ctrl_c_denies_the_permission_prompt_under_a_focused_float() {
     let mut app = streaming_app();
-    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    let win = open_window(&mut app, true);
 
     app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(took_a_key(&mut events));
+    assert!(took_a_key(&mut app, &win));
 
     open_permission_prompt(&mut app);
     assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
     press(&mut app, KeyCode::Char('y'));
-    assert!(took_a_key(&mut events));
+    assert!(took_a_key(&mut app, &win));
     assert!(app.permission_prompt.is_open());
 
     app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(!took_a_key(&mut events));
+    assert!(!took_a_key(&mut app, &win));
     assert!(!app.permission_prompt.is_open());
     assert_prompt_answered(&app);
     assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
@@ -9005,12 +8595,12 @@ fn ctrl_c_denies_the_permission_prompt_under_a_focused_float() {
 fn permission_answers_before_the_plan_form_once_the_float_closes() {
     let mut app = streaming_app();
     open_plan_form(&mut app);
-    let (mut events, _cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    let win = open_window(&mut app, true);
     open_permission_prompt(&mut app);
 
     assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(took_a_key(&mut events));
+    assert!(took_a_key(&mut app, &win));
     assert!(actions.is_empty());
     assert!(app.plan_form.is_visible());
     assert!(app.permission_prompt.is_open());
@@ -9054,18 +8644,17 @@ fn a_focused_split_does_not_take_keys_from_the_permission_prompt() {
 #[test]
 fn a_hidden_focused_float_gives_the_keys_back_to_the_permission_prompt() {
     let mut app = streaming_app();
-    let (mut events, cmd_tx) = open_window(&mut app, &Arc::new(SharedBuf::new()), true, WINDOW_Z);
+    let win = open_window(&mut app, true);
     open_permission_prompt(&mut app);
     assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
 
-    cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-    let _ = app.float_mgr.drain_commands();
+    hide_window(&mut app, &win);
     assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
     let _ = draw_to_buffer(&mut app);
     assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
 
     press(&mut app, KeyCode::Char('y'));
-    assert!(!took_a_key(&mut events));
+    assert!(!took_a_key(&mut app, &win));
     assert!(!app.permission_prompt.is_open());
     assert_prompt_answered(&app);
 }
@@ -9075,22 +8664,18 @@ fn a_hidden_focused_float_gives_the_keys_back_to_the_permission_prompt() {
 #[test]
 fn a_focused_float_sized_to_nothing_leaves_the_keys_to_the_permission_prompt() {
     let mut app = streaming_app();
-    let (event_tx, mut events) = unbounded_channel::<WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
     let config = FloatConfig {
         width: Dimension::Abs(0),
         height: Dimension::Abs(0),
-        zindex: WINDOW_Z,
         ..FloatConfig::default()
     };
-    app.float_mgr
-        .open(Arc::new(SharedBuf::new()), config, true, event_tx, cmd_rx);
+    let win = tell_window(&mut app, config, Vec::new(), &[], true);
     let _ = draw_to_buffer(&mut app);
     open_permission_prompt(&mut app);
 
     assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
     press(&mut app, KeyCode::Char('y'));
-    assert!(!took_a_key(&mut events));
+    assert!(!took_a_key(&mut app, &win));
     assert!(!app.permission_prompt.is_open());
     assert_prompt_answered(&app);
 }
@@ -9151,15 +8736,15 @@ fn open_rewind(app: &mut App) {
 }
 
 fn open_theme(app: &mut App) {
-    app.execute_command(cmd("/theme"), 0);
+    app.execute_command(cmd("/theme"));
 }
 
 fn open_mcp(app: &mut App) {
-    app.execute_command(cmd("/mcp"), 0);
+    app.execute_command(cmd("/mcp"));
 }
 
 fn open_permissions(app: &mut App) {
-    app.execute_command(cmd("/permissions"), 0);
+    app.execute_command(cmd("/permissions"));
 }
 
 /// An empty scope list is a reason to open the picker, not to flash past it.
@@ -9167,7 +8752,7 @@ fn open_permissions(app: &mut App) {
 fn permissions_opens_even_without_any_rule() {
     let mut app = test_app();
 
-    app.execute_command(cmd("/permissions"), 0);
+    app.execute_command(cmd("/permissions"));
 
     assert_eq!(app.keyboard_owner(), KeyboardOwner::Permissions);
 }
@@ -9210,35 +8795,16 @@ fn open_login_provider_list(app: &mut App) {
 const TABBED_PASTE: &str = "a\tb\r\nc";
 const TABBED_PASTE_LF: &str = "a\tb\nc";
 
-/// Every `<Paste>` binding gets `ev.text` cleaned the way the input cleans
-/// text, so `#ev.text` is what inserting it adds wherever it was bound. A
-/// focused window with no binding gets the tabs as pasted in `recv`, with
-/// `\n` line endings.
-#[test_case(true, true   ; "binding_of_a_focused_window")]
-#[test_case(false, true  ; "binding_of_an_unfocused_window")]
-#[test_case(true, false  ; "recv_of_a_focused_window")]
-fn a_window_paste_is_cleaned_only_for_a_binding(focus: bool, bound: bool) {
+/// A focused window gets the tabs as pasted, with `\n` line endings.
+#[test]
+fn a_window_gets_a_paste_as_it_is() {
     let mut app = test_app();
-    let buf = Arc::new(SharedBuf::new());
-    let (mut events, _cmd_tx) = open_window(&mut app, &buf, focus, WINDOW_Z);
-    let binds = [(FOCUSED_PLUGIN, EVERY_MODE, Some(&buf))];
-    let probe = bind_all(&mut app, PASTE, if bound { &binds } else { &[] });
+    let win = open_window(&mut app, true);
 
     app.update(Msg::Paste(TABBED_PASTE.into()));
 
-    let pasted = match probe.try_recv_ticket() {
-        Some(ticket) => ticket.text().map(str::to_owned),
-        None => iter::from_fn(|| events.try_recv().ok()).find_map(|e| match e {
-            WinEvent::Paste { text } => Some(text),
-            _ => None,
-        }),
-    };
-    let expected = if bound {
-        sanitize(TABBED_PASTE)
-    } else {
-        TABBED_PASTE_LF.to_owned()
-    };
-    assert_eq!(pasted, Some(expected));
+    let pasted = UiKey::Paste(TABBED_PASTE_LF.into());
+    assert_eq!(app.reads_window(&win), [pasted]);
 }
 
 /// The `\` + Enter continuation, written as a plugin. The built-in editor
@@ -10079,11 +9645,11 @@ fn with_mcp_prompt(app: &mut App) {
 fn a_command_goes_to_the_host_as_it_was_typed(offer: fn(&mut App), line: &str) {
     let mut app = test_app();
     offer(&mut app);
-    let actions = app.execute_command(cmd(line), 0);
+    let actions = app.execute_command(cmd(line));
     assert!(matches!(&actions[..], [Action::SendMessage(sent)] if sent.text == line));
     assert_eq!(app.main_chat().last_message_text(), line);
 
-    assert!(app.execute_command(cmd(line), 0).is_empty());
+    assert!(app.execute_command(cmd(line)).is_empty());
     assert_eq!(app.queue.text_messages(), [line]);
 }
 
@@ -10092,7 +9658,7 @@ fn a_command_goes_to_the_host_as_it_was_typed(offer: fn(&mut App), line: &str) {
 fn an_mcp_prompt_that_lacks_an_argument_is_not_sent() {
     let mut app = test_app();
     offer_mcp_prompt(&mut app, true);
-    let actions = app.execute_command(cmd(&format!("/{MCP_PROMPT}")), 0);
+    let actions = app.execute_command(cmd(&format!("/{MCP_PROMPT}")));
     assert!(actions.is_empty());
     assert_eq!(app.status, Status::Idle);
     let told = app.flash_text().unwrap_or_default();
@@ -10860,15 +10426,7 @@ fn a_key_no_notation_names_never_reaches_the_chat_behind_a_focused_float(code: K
     app.input_box.set_input(HIDDEN_DRAFT);
     app.input_box.buffer.move_to_end();
     let mode = app.state.mode;
-    let (event_tx, mut event_rx) = unbounded_channel::<WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    app.float_mgr.open(
-        Arc::new(SharedBuf::new()),
-        FloatConfig::default(),
-        true,
-        event_tx,
-        cmd_rx,
-    );
+    let win = open_window(&mut app, true);
 
     let actions = app.update(Msg::Key(KeyEvent::new(code, KeyModifiers::SUPER)));
 
@@ -10876,7 +10434,7 @@ fn a_key_no_notation_names_never_reaches_the_chat_behind_a_focused_float(code: K
     assert_eq!(app.input_box.buffer.value(), HIDDEN_DRAFT);
     assert_eq!(app.state.mode, mode);
     assert!(
-        !iter::from_fn(|| event_rx.try_recv().ok()).any(|e| matches!(e, WinEvent::Key { .. })),
+        !took_a_key(&mut app, &win),
         "a key no notation names has no event to send"
     );
 }
@@ -10885,35 +10443,24 @@ const CLAIM_DELIVERED: &str = "the popup that claimed the key must be handed it"
 const CLAIM_NOT_DELIVERED: &str = "the popup must not be handed a key it never claimed";
 
 /// Opens an unfocused float claiming {keys}, the way the completion popup
-/// does: the user goes on typing into the chat input under it. The command end
-/// comes back because dropping it is what closes the window.
+/// does: the user goes on typing into the chat input under it.
 ///
 /// One frame is painted before it returns, because a claim is only live for a
 /// window the last frame put on screen.
-fn open_claiming_popup_keys(
-    app: &mut App,
-    keys: &[(KeyCode, KeyModifiers)],
-) -> (UnboundedReceiver<WinEvent>, UnboundedSender<WinCommand>) {
-    let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
-    let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    let keys = keys.iter().map(|(c, m)| plugin_key(*c, *m)).collect();
-    let (buf, config) = (Arc::new(SharedBuf::new()), FloatConfig::default());
-    app.float_mgr
-        .open_claiming(buf, config, keys, false, event_tx, cmd_rx);
+fn open_claiming_popup_keys(app: &mut App, keys: &[(KeyCode, KeyModifiers)]) -> WinId {
+    let win = tell_window(app, FloatConfig::default(), Vec::new(), keys, false);
     let _ = draw_to_buffer(app);
-    (event_rx, cmd_tx)
+    win
 }
 
-fn open_claiming_popup(
-    app: &mut App,
-    key: KeyCode,
-    modifiers: KeyModifiers,
-) -> (UnboundedReceiver<WinEvent>, UnboundedSender<WinCommand>) {
+fn open_claiming_popup(app: &mut App, key: KeyCode, modifiers: KeyModifiers) -> WinId {
     open_claiming_popup_keys(app, &[(key, modifiers)])
 }
 
-fn took_a_key(events: &mut UnboundedReceiver<WinEvent>) -> bool {
-    iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, WinEvent::Key { .. }))
+/// Whether one went to its plugin, which then reads it.
+fn took_a_key(app: &mut App, win: &WinId) -> bool {
+    let read = app.reads_window(win);
+    read.iter().any(|key| matches!(key, UiKey::Key(_)))
 }
 
 /// The gap every layer, scope and priority rule existed to close: a popup the
@@ -10923,21 +10470,20 @@ fn took_a_key(events: &mut UnboundedReceiver<WinEvent>) -> bool {
 fn a_key_an_unfocused_popup_claimed_never_reaches_the_chat_input() {
     const TYPED: char = '@';
     let mut app = test_app();
-    let (mut events, _cmd_tx) = open_claiming_popup(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let win = open_claiming_popup(&mut app, KeyCode::Enter, KeyModifiers::NONE);
 
     app.update(Msg::Key(key(KeyCode::Char(TYPED))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
 
     assert!(actions.is_empty(), "no turn was sent");
     assert_eq!(app.input_box.buffer.value(), TYPED.to_string());
-    assert!(took_a_key(&mut events), "{CLAIM_DELIVERED}");
+    assert!(took_a_key(&mut app, &win), "{CLAIM_DELIVERED}");
 }
 
 #[test]
 fn a_ctrl_h_a_popup_claimed_is_not_a_backspace() {
     let mut app = test_app();
-    let (_events, _cmd_tx) =
-        open_claiming_popup(&mut app, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    open_claiming_popup(&mut app, KeyCode::Char('h'), KeyModifiers::CONTROL);
 
     let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
     assert_eq!(app.backspace_unless_bound(ctrl_h), ctrl_h);
@@ -10949,12 +10495,12 @@ fn a_ctrl_h_a_popup_claimed_is_not_a_backspace() {
 fn a_key_no_popup_claimed_still_reaches_the_chat_input() {
     const TYPED: char = 'a';
     let mut app = test_app();
-    let (mut events, _cmd_tx) = open_claiming_popup(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let win = open_claiming_popup(&mut app, KeyCode::Enter, KeyModifiers::NONE);
 
     app.update(Msg::Key(key(KeyCode::Char(TYPED))));
 
     assert_eq!(app.input_box.buffer.value(), TYPED.to_string());
-    assert!(!took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
+    assert!(!took_a_key(&mut app, &win), "{CLAIM_NOT_DELIVERED}");
 }
 
 /// A claim is not a priority. The popup is up while the user works under it,
@@ -10969,7 +10515,7 @@ fn a_modal_opened_over_a_popup_outranks_the_keys_it_claimed() {
         (KeyCode::Enter, KeyModifiers::NONE),
         (KeyCode::Esc, KeyModifiers::NONE),
     ];
-    let (mut events, _cmd_tx) = open_claiming_popup_keys(&mut app, &claims);
+    let win = open_claiming_popup_keys(&mut app, &claims);
 
     app.update(Msg::Key(kb::FILE_PICKER.to_key_event()));
     assert!(
@@ -10978,11 +10524,11 @@ fn a_modal_opened_over_a_popup_outranks_the_keys_it_claimed() {
     );
 
     app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(!took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
+    assert!(!took_a_key(&mut app, &win), "{CLAIM_NOT_DELIVERED}");
 
     app.file_picker.close();
     app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(took_a_key(&mut events), "{CLAIM_DELIVERED}");
+    assert!(took_a_key(&mut app, &win), "{CLAIM_DELIVERED}");
 }
 
 /// The command palette is one of those overlays, so it is answered with the
@@ -10997,7 +10543,7 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
         (KeyCode::Enter, KeyModifiers::NONE),
         (KeyCode::Tab, KeyModifiers::NONE),
     ];
-    let (mut events, _cmd_tx) = open_claiming_popup_keys(&mut app, &claims);
+    let win = open_claiming_popup_keys(&mut app, &claims);
 
     type_slash(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('n'))));
@@ -11014,7 +10560,7 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
         matches!(&actions[0], Action::NewSession(_)),
         "Enter ran the command the user was typing"
     );
-    assert!(!took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
+    assert!(!took_a_key(&mut app, &win), "{CLAIM_NOT_DELIVERED}");
 }
 
 /// What bounds a claim, and why there is nothing to release: the list lives on
@@ -11023,13 +10569,13 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
 fn a_popup_that_closed_gives_its_keys_back() {
     let mut app = test_app();
     let mode = app.state.mode;
-    let (_events, cmd_tx) = open_claiming_popup(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    let win = open_claiming_popup(&mut app, KeyCode::Tab, KeyModifiers::NONE);
 
     app.update(Msg::Key(key(KeyCode::Tab)));
     assert_eq!(app.state.mode, mode, "the popup had the key");
+    assert!(took_a_key(&mut app, &win), "{CLAIM_DELIVERED}");
 
-    drop(cmd_tx);
-    let _ = app.float_mgr.tick();
+    close_window(&mut app, win);
     app.update(Msg::Key(key(KeyCode::Tab)));
 
     assert_ne!(
@@ -11089,12 +10635,12 @@ fn a_popup_claiming_esc_closes_before_the_streaming_cancel_is_armed() {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (mut events, cmd_tx) = open_claiming_popup(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let win = open_claiming_popup(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
     assert!(actions.is_empty(), "the popup took the Esc");
-    assert!(took_a_key(&mut events), "{CLAIM_DELIVERED}");
+    assert!(took_a_key(&mut app, &win), "{CLAIM_DELIVERED}");
     assert_eq!(app.status, Status::Streaming);
     assert!(
         app.last_esc.is_none(),
@@ -11103,8 +10649,7 @@ fn a_popup_claiming_esc_closes_before_the_streaming_cancel_is_armed() {
 
     // The popup answers its own Esc by closing, which is what hands the key
     // back for the press the user was reaching for.
-    drop(cmd_tx);
-    let _ = app.float_mgr.tick();
+    close_window(&mut app, win);
     app.update(Msg::Key(key(KeyCode::Esc)));
 
     assert!(app.last_esc.is_some(), "the second Esc arms the cancel");
@@ -11195,7 +10740,7 @@ fn package_update_preserves_typed_bang() {
         bang: true,
     };
 
-    let actions = app.execute_command(typed(), 0);
+    let actions = app.execute_command(typed());
     assert_eq!(app.exit_request, ExitRequest::None);
     let [Action::PreparePack(PackCommand::Update { name, options })] = actions.as_slice() else {
         panic!("expected one package preparation action");
@@ -11208,7 +10753,7 @@ fn package_update_preserves_typed_bang() {
 fn invalid_package_command_stays_in_the_current_tui() {
     let mut app = test_app();
 
-    let actions = app.execute_command(cmd("/packdel one two"), 0);
+    let actions = app.execute_command(cmd("/packdel one two"));
 
     assert!(actions.is_empty());
     assert_eq!(app.exit_request, ExitRequest::None);
@@ -11264,11 +10809,11 @@ fn fast_toggle_on_off_on_opus() {
     set_opus_model(&mut app);
     assert!(!app.state.fast);
 
-    app.execute_command(cmd("/fast"), 0);
+    app.execute_command(cmd("/fast"));
     assert!(app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_ON_MSG));
 
-    app.execute_command(cmd("/fast"), 0);
+    app.execute_command(cmd("/fast"));
     assert!(!app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_OFF_MSG));
 }
@@ -11278,11 +10823,11 @@ fn workflow_toggle_flows_into_the_settings_of_the_session() {
     let mut app = test_app();
     assert!(!app.session_config().workflow);
 
-    app.execute_command(cmd("/workflow"), 0);
+    app.execute_command(cmd("/workflow"));
     assert!(app.session_config().workflow);
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_ON_MSG));
 
-    app.execute_command(cmd("/workflow"), 0);
+    app.execute_command(cmd("/workflow"));
     assert!(!app.session_config().workflow);
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
 }
@@ -11323,96 +10868,9 @@ fn fast_flashes_error_on_ineligible_model(spec: &str) {
     let mut app = test_app();
     app.state.model = Model::from_spec(spec).unwrap();
 
-    app.execute_command(cmd("/fast"), 0);
+    app.execute_command(cmd("/fast"));
     assert!(!app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_UNSUPPORTED_MSG));
-}
-
-#[test]
-fn model_state_reports_the_model_and_what_it_supports() {
-    let mut app = test_app();
-    app.state.model = Model::from_spec(PLAIN_MODEL_SPEC).unwrap();
-    assert_eq!(
-        model_state_scalars(&app),
-        serde_json::json!({
-            "spec": PLAIN_MODEL_SPEC,
-            "id": "qwen3",
-            "provider": "ollama",
-            "thinking": "off",
-            "thinking_shown": "off",
-            "fast": false,
-            "supports_thinking": false,
-            "supports_fast": false,
-            "context_window": 128_000,
-            "context_window_override": serde_json::Value::Null,
-        })
-    );
-
-    set_opus_model(&mut app);
-    app.set_thinking("high").unwrap();
-    app.set_fast(true).unwrap();
-    assert_eq!(
-        model_state_scalars(&app),
-        serde_json::json!({
-            "spec": OPUS_SPEC,
-            "id": "claude-opus-4-8",
-            "provider": "anthropic",
-            "thinking": "high",
-            "thinking_shown": "high",
-            "fast": true,
-            "supports_thinking": true,
-            "supports_fast": true,
-            "context_window": 200_000,
-            "context_window_override": serde_json::Value::Null,
-        })
-    );
-}
-
-/// The ladder moves with the model table, so it gets its own test and the
-/// pinned payloads stay on the fields that do not.
-fn model_state_scalars(app: &App) -> serde_json::Value {
-    let mut state = app.model_state();
-    state
-        .as_object_mut()
-        .expect("model_state is an object")
-        .remove(THINKING_OPTIONS);
-    state
-}
-
-/// The `/thinking` picker draws its rows from this payload alone, so the state
-/// has to carry the ladder, named rows with their budgets, and an empty one
-/// where there is nothing to pick from. Which rows there are is
-/// `Model::thinking_options`'s business.
-#[test]
-fn model_state_carries_the_thinking_ladder() {
-    let mut app = test_app();
-    set_opus_model(&mut app);
-
-    let ladder = app.model_state()[THINKING_OPTIONS].clone();
-    assert_eq!(ladder[0]["name"], "off");
-    assert!(
-        ladder
-            .as_array()
-            .expect("the ladder is an array")
-            .iter()
-            .any(|option| option["tokens"].is_u64()),
-        "an effort row carries what it costs: {ladder}"
-    );
-
-    app.state.model = Model::from_spec(PLAIN_MODEL_SPEC).unwrap();
-    assert_eq!(app.model_state()[THINKING_OPTIONS], serde_json::json!([]));
-}
-
-/// `Off` is not a state a model that requires thinking can be in, so storing it
-/// would report one level while the request sent another.
-#[test]
-fn set_thinking_clamps_to_what_the_model_will_run() {
-    let mut app = test_app();
-    app.state.model.thinking_override = Some(ThinkingSupport::Required);
-
-    let lifted = ThinkingConfig::Effort(Effort::Minimal);
-    assert_eq!(app.set_thinking("off").unwrap(), lifted);
-    assert_eq!(app.state.thinking, lifted);
 }
 
 #[test_case(ThinkingConfig::Off, true, false, "low" ; "required_native_starts_at_low")]
@@ -11459,31 +10917,24 @@ fn restored_and_switched_thinking_selects_a_declared_picker_row(
                 thinking: Some(thinking.to_string()),
             });
         }
-        let state = app.model_state();
         let intent = if required && thinking == ThinkingConfig::Off {
             ThinkingConfig::Effort(Effort::Minimal)
         } else {
             thinking
         };
-        assert_eq!(state["thinking"], intent.to_string());
-        assert_eq!(state[THINKING_SHOWN], expected);
-        assert!(
-            state[THINKING_OPTIONS]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|option| option["name"] == expected)
-        );
-        assert_eq!(app.set_thinking(&intent.to_string()).unwrap(), intent);
-        assert_eq!(app.model_state(), state);
+        let (thinking, model) = (&app.state.thinking, &app.state.model);
+        assert_eq!(*thinking, intent);
+        assert_eq!(thinking.shown(model).to_string(), expected);
+        let options = model.thinking_options();
+        assert!(options.iter().any(|option| option.name == expected));
     }
 }
 
 #[test_case("off", ThinkingConfig::Off)]
 #[test_case("low", ThinkingConfig::Effort(Effort::Low))]
 fn explicit_thinking_choice_replaces_pending_level(input: &str, expected: ThinkingConfig) {
-    let (_tmp, dir, writer, mut app) = tempdir_app();
-    app.set_thinking("high").unwrap();
+    let (_tmp, _dir, writer, mut app) = tempdir_app();
+    app.pick_thinking("high").unwrap();
     let mut model = app.state.model.clone();
     model.thinking_override = Some(ThinkingSupport::No);
     app.state.update_model(&model);
@@ -11491,14 +10942,13 @@ fn explicit_thinking_choice_replaces_pending_level(input: &str, expected: Thinki
 
     model.thinking_override = Some(ThinkingSupport::Yes);
     app.state.model = model.clone();
-    assert_eq!(app.set_thinking(input).unwrap(), expected);
+    assert_eq!(app.pick_thinking(input).unwrap(), expected);
     app.state.update_model(&model);
     app.checkpoint();
 
     assert_eq!(app.state.thinking, expected);
     assert_eq!(app.state.session.meta.thinking, Some(expected.into()));
     drain_writer(app, writer);
-    assert_eq!(read_thinking(&dir), Some(expected.into()));
 }
 
 #[test_case(StoredThinking::Adaptive)]
@@ -11525,54 +10975,6 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     model.thinking_override = Some(ThinkingSupport::Yes);
     let state = SessionState::from_session(session, &model, &dir);
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
-}
-
-/// A plugin redraws its badge from the payload alone, and only when the model
-/// really moved: the catalog fetch re-stores the running model once it learns
-/// its context window, and startup has nothing to announce yet.
-#[test]
-fn model_change_fires_once_per_real_swap() {
-    let (_tmp, _storage, _writer, mut app) = tempdir_app();
-    let probe = probe_events(&mut app);
-    let before = app.state.model.spec();
-
-    app.emit_model_change();
-    assert_eq!(probe.try_recv_autocmd(), None);
-
-    app.state
-        .update_model(&Model::from_spec(OPUS_SPEC).unwrap());
-    app.emit_model_change();
-    app.emit_model_change();
-
-    let (event, data) = probe.try_recv_autocmd().expect(MODEL_CHANGED_EVENT);
-    assert_eq!(event, MODEL_CHANGED_EVENT);
-    assert_eq!(
-        data["session_id"],
-        serde_json::json!(app.state.session.id.to_string())
-    );
-    assert_eq!(data["model"], app.model_state());
-    assert_eq!(data["model"]["spec"], serde_json::json!(OPUS_SPEC));
-    assert_eq!(data["previous_spec"], serde_json::json!(before));
-    assert_eq!(probe.try_recv_autocmd(), None);
-}
-
-/// Loading a session swaps the whole state in instead of going through
-/// `update_model`, so the diff has to catch that one on its own.
-#[test]
-fn loading_a_session_on_another_model_announces_the_swap() {
-    let (_tmp, _storage, _writer, mut app) = tempdir_app();
-    let probe = probe_events(&mut app);
-    let resolved = Model::from_spec(OPUS_SPEC).unwrap();
-
-    app.apply_loaded_session(
-        OpenSession::claimed(AppSession::new(OPUS_SPEC, "/tmp/test"), &app.storage),
-        &resolved,
-    );
-    app.emit_model_change();
-
-    let (event, data) = probe.try_recv_autocmd().expect(MODEL_CHANGED_EVENT);
-    assert_eq!(event, MODEL_CHANGED_EVENT);
-    assert_eq!(data["model"]["spec"], serde_json::json!(OPUS_SPEC));
 }
 
 /// A fast typist must not wake a handler per keystroke, so the event is
@@ -11921,84 +11323,17 @@ fn esc_with_a_selection(status: Status, expected_flash: Option<&str>) {
     assert_eq!(app.status_bar.flash_text(), expected_flash);
 }
 
-/// What `model_state` reports has to parse back into the same state, or a
-/// `maki.model.get` -> `maki.model.set` hop would silently change it.
-#[test_case(ThinkingConfig::Off, "off" ; "off")]
-#[test_case(ThinkingConfig::Adaptive, "adaptive" ; "adaptive")]
-#[test_case(ThinkingConfig::Effort(Effort::High), "high" ; "effort")]
-#[test_case(ThinkingConfig::Budget(8192), "8192" ; "budget")]
-fn model_state_thinking_round_trips_into_set_thinking(thinking: ThinkingConfig, expected: &str) {
-    let mut app = test_app();
-    app.state.thinking = thinking;
-
-    let reported = app.model_state()["thinking"].as_str().unwrap().to_owned();
-    assert_eq!(reported, expected);
-    assert_eq!(app.set_thinking(&reported).unwrap(), thinking);
-    assert_eq!(app.set_thinking(&reported).unwrap(), thinking);
-}
-
-/// xAI sends `high` for `adaptive`. The picker and the flash read the level,
-/// while `thinking` keeps what the session holds, so handing it back to
-/// `maki.model.set` changes nothing.
-#[test]
-fn model_state_shows_the_level_a_hidden_adaptive_is_sent_as() {
-    let mut app = test_app();
-    app.state.model.provider = Arc::from(FIXED_ADAPTIVE_PROVIDER);
-    app.state.model.thinking_override = Some(ThinkingSupport::Yes);
-    app.state.thinking = ThinkingConfig::Adaptive;
-
-    let state = app.model_state();
-    assert_eq!(state[THINKING_SHOWN], Effort::High.as_str());
-    assert_eq!(state["thinking"], THINKING_ADAPTIVE);
-    let offered = state[THINKING_OPTIONS].as_array().unwrap();
-    assert!(offered.iter().all(|row| row["name"] != THINKING_ADAPTIVE));
-}
-
-#[test]
-fn set_thinking_toggles_on_blank_input() {
-    let mut app = test_app();
-    assert_eq!(app.set_thinking("").unwrap(), ThinkingConfig::Adaptive);
-    assert_eq!(app.set_thinking("").unwrap(), ThinkingConfig::Off);
-}
-
-#[test]
-fn set_thinking_toggles_back_on_where_off_rises_to_minimal() {
-    let mut app = test_app();
-    app.state.model.id = "claude-opus-5".into();
-
-    assert_eq!(app.set_thinking("").unwrap(), ThinkingConfig::Adaptive);
-    assert_eq!(
-        app.set_thinking("").unwrap(),
-        ThinkingConfig::Effort(Effort::Minimal)
-    );
-    assert_eq!(app.set_thinking("").unwrap(), ThinkingConfig::Adaptive);
-}
-
-#[test_case(true, "garbage", THINKING_USAGE ; "unknown_word")]
-#[test_case(true, "0", THINKING_USAGE ; "zero_budget")]
-#[test_case(false, "low", THINKING_UNSUPPORTED_MSG ; "model_without_thinking")]
-fn set_thinking_keeps_state_on_rejected_input(supported: bool, input: &str, expected: &str) {
-    let mut app = test_app();
-    app.set_thinking("high").unwrap();
-    if !supported {
-        app.state.model.thinking_override = Some(ThinkingSupport::No);
-    }
-
-    assert_eq!(app.set_thinking(input).unwrap_err(), expected);
-    assert_eq!(app.state.thinking, ThinkingConfig::Effort(Effort::High));
-}
-
 /// Fast must never get stuck on: after switching to a model without fast mode,
 /// you still have to be able to turn it off.
 #[test]
 fn fast_turns_off_on_a_model_that_lost_fast_support() {
     let mut app = test_app();
     set_opus_model(&mut app);
-    app.execute_command(cmd("/fast"), 0);
+    app.execute_command(cmd("/fast"));
     assert!(app.state.fast);
 
     app.state.model = Model::from_spec(SONNET_SPEC).unwrap();
-    app.execute_command(cmd("/fast"), 0);
+    app.execute_command(cmd("/fast"));
     assert!(!app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_OFF_MSG));
 }
@@ -12066,7 +11401,6 @@ const TEST_AREA: Rect = Rect {
 const SPLIT_EXTENT: u16 = 8;
 
 fn open_split_window(app: &mut App, dir: maki_lua::Split) {
-    let buf = Arc::new(maki_agent::SharedBuf::new());
     let config = maki_lua::FloatConfig {
         width: maki_lua::Dimension::Abs(SPLIT_EXTENT),
         height: maki_lua::Dimension::Abs(SPLIT_EXTENT),
@@ -12074,9 +11408,7 @@ fn open_split_window(app: &mut App, dir: maki_lua::Split) {
         split: dir,
         ..maki_lua::FloatConfig::default()
     };
-    let (event_tx, _event_rx) = unbounded_channel::<maki_lua::WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<maki_lua::WinCommand>();
-    app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
+    tell_window(app, config, Vec::new(), &[], true);
 }
 
 /// A plan form waits for the turn to end, but the review takes the keys as
@@ -12091,31 +11423,26 @@ fn a_package_review_waits_on_the_user_while_a_turn_streams() {
 #[test]
 fn attention_float_marks_app_as_awaiting_input_until_close() {
     let mut app = test_app();
-    let buf = Arc::new(maki_agent::SharedBuf::new());
-    let config = maki_lua::FloatConfig {
+    let config = FloatConfig {
         needs_input: true,
-        ..maki_lua::FloatConfig::default()
+        ..FloatConfig::default()
     };
-    let (event_tx, _event_rx) = unbounded_channel::<maki_lua::WinEvent>();
-    let (cmd_tx, cmd_rx) = unbounded_channel::<maki_lua::WinCommand>();
-
-    app.float_mgr.open(buf, config, true, event_tx, cmd_rx);
+    let win = tell_window(&mut app, config.clone(), Vec::new(), &[], true);
     assert!(app.awaiting_input());
     assert_eq!(app.attention(), Some(Attention::Question));
 
-    cmd_tx
-        .send(maki_lua::WinCommand::SetVisible(false))
-        .unwrap();
-    let _ = app.float_mgr.tick();
+    let hidden = FloatConfig {
+        visible: false,
+        ..config.clone()
+    };
+    change_window(&mut app, &win, hidden);
     assert!(!app.awaiting_input());
     assert_eq!(app.attention(), None);
 
-    cmd_tx.send(maki_lua::WinCommand::SetVisible(true)).unwrap();
-    let _ = app.float_mgr.tick();
+    change_window(&mut app, &win, config);
     assert_eq!(app.attention(), Some(Attention::Question));
 
-    cmd_tx.send(maki_lua::WinCommand::Close).unwrap();
-    let _ = app.float_mgr.tick();
+    close_window(&mut app, win);
     assert!(!app.awaiting_input());
     assert_eq!(app.attention(), None);
 }
@@ -12140,10 +11467,7 @@ fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
         needs_input: true,
         ..FloatConfig::default()
     };
-    let (event_tx, mut event_rx) = unbounded_channel::<WinEvent>();
-    let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    app.float_mgr
-        .open(Arc::new(SharedBuf::new()), config, true, event_tx, cmd_rx);
+    let win = tell_window(&mut app, config, Vec::new(), &[], true);
 
     let backend = TestBackend::new(TEST_AREA.width, TEST_AREA.height);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -12189,10 +11513,7 @@ fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
     );
 
     app.update(Msg::Key(key(KeyCode::Char('j'))));
-    assert!(
-        iter::from_fn(|| event_rx.try_recv().ok())
-            .any(|event| matches!(event, WinEvent::Key { key } if key == plugin_key(KeyCode::Char('j'), KeyModifiers::NONE)))
-    );
+    assert_eq!(app.reads_window(&win), [UiKey::Key("j".into())]);
     assert!(app.input_box.is_empty());
     assert!(app.awaiting_input());
 }
@@ -13464,7 +12785,7 @@ fn trust_command_records_the_folder_and_reloads(gated: bool) {
     let folder = state.grantable().unwrap().folder.clone();
     app.trust = state;
 
-    app.execute_command(cmd(TRUST), 0);
+    app.execute_command(cmd(TRUST));
 
     assert!(
         TrustedFolders::new(&storage).contains(&folder).unwrap(),
@@ -13482,7 +12803,7 @@ fn trust_command_without_a_question_flashes_and_stays(state: TrustState, expecte
     let (_state, _storage, _writer, mut app) = tempdir_app();
     app.trust = state;
 
-    let actions = app.execute_command(cmd(TRUST), 0);
+    let actions = app.execute_command(cmd(TRUST));
 
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(expected_flash));
@@ -13596,8 +12917,8 @@ fn a_moved_call_task_counts_from_the_call_start() {
     app.update(agent_msg(AgentEvent::ToolDone(receipt)));
 
     let after = SystemTime::now();
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    let started = UNIX_EPOCH + Duration::from_secs(tasks[1][STARTED_AT_KEY].as_u64().unwrap());
+    let started = app.view.tasks()[0].started_at.unwrap();
+    let started = UNIX_EPOCH + Duration::from_millis(started);
     let ran = after.duration_since(started).unwrap();
     assert!(ran >= RAN_BEFORE_MOVE, "{ran:?}");
     let badge = app.chats[MAIN_CHAT]
@@ -13739,13 +13060,10 @@ fn ending_running_background_tasks_by_command_needs_the_bang(
     end_turn(&mut app);
     let session = app.state.session.id;
 
-    let actions = app.execute_command(
-        ParsedCommand {
-            bang,
-            ..cmd(command)
-        },
-        0,
-    );
+    let actions = app.execute_command(ParsedCommand {
+        bang,
+        ..cmd(command)
+    });
 
     assert_eq!(actions.is_empty(), !bang);
     assert_eq!(app.status_bar.flash_text(), (!bang).then_some(refusal));
@@ -13883,14 +13201,10 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
         },
     );
 
-    let cancelled = actions.iter().any(|action| {
-        matches!(action, Action::CancelPluginTask { id, plugin }
-            if id == RECEIPT_TURN_ID && &**plugin == SLOW_TOOL)
-    });
-    assert_eq!(
-        cancelled, stops,
-        "the stop names the task's plugin, its tab is gone by then"
-    );
+    let cancelled = actions
+        .iter()
+        .any(|action| matches!(action, Action::StopTask(call) if call.0 == RECEIPT_TURN_ID));
+    assert_eq!(cancelled, stops);
     assert!(matches!(actions.first(), Some(Action::Rewind(_))));
     assert_eq!(app.chat_of_task(RECEIPT_TURN_ID).is_ok(), !stops);
     assert_eq!(
@@ -14333,7 +13647,7 @@ fn esc_in_an_adopted_nested_subagents_tab_stops_it_by_its_own_id(after_the_move:
 
     assert!(matches!(
         actions.as_slice(),
-        [Action::CancelPluginTask { id, .. }] if id == NESTED_ID
+        [Action::StopTask(call)] if call.0 == NESTED_ID
     ));
     assert_eq!(
         app.chats[app.active_chat].task_status(),
@@ -14747,7 +14061,7 @@ fn a_final_result_after_its_tab_was_deleted_is_dropped() {
     let (mut app, _buf) = app_with_moved_call();
     end_turn(&mut app);
     app.stop_task(MOVED_ID).unwrap();
-    app.remove_task(MOVED_ID).unwrap();
+    app.host_forgets(MOVED_ID);
 
     deliver_moved_result(&mut app);
 
@@ -14768,7 +14082,7 @@ fn clicking_a_moved_row_whose_tab_is_gone_takes_the_rows_own_click() {
     let (mut app, _buf) = app_with_moved_call();
     end_turn(&mut app);
     deliver_moved_result(&mut app);
-    app.remove_task(MOVED_ID).unwrap();
+    app.host_forgets(MOVED_ID);
     let zone = Rect::new(0, 0, 80, 20);
     set_zone(&mut app, SelectionZone::Messages, zone);
     let mut terminal = Terminal::new(TestBackend::new(zone.width, zone.bottom())).unwrap();
@@ -15000,6 +14314,14 @@ fn a_question_takes_the_keys_of_a_plan_form() {
     assert_eq!(app.keyboard_owner(), KeyboardOwner::PlanForm);
 }
 
+fn open_plugin_picker(app: &mut App) {
+    app.tell_ui(UiEvent::Pick {
+        win: WinId(shared_queue::mint_key().0),
+        to: None,
+        list: PickList::default(),
+    });
+}
+
 /// Exhaustive on purpose: a new owner does not build until it can be opened.
 fn open_owner(app: &mut App, owner: KeyboardOwner) {
     match owner {
@@ -15011,12 +14333,11 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::Help => open_help(app),
         KeyboardOwner::Usage => open_usage(app),
         KeyboardOwner::Btw => open_btw(app),
+        KeyboardOwner::PluginPicker => open_plugin_picker(app),
         KeyboardOwner::FocusedFloat => open_cursor_float(app),
         KeyboardOwner::FocusedSplit => open_split_window(app, Split::Below),
         KeyboardOwner::Search => open_search(app),
         KeyboardOwner::FilePicker => open_file_picker(app),
-        KeyboardOwner::SessionPicker => app.session_picker.open(),
-        KeyboardOwner::TaskPicker => app.open_tasks(),
         KeyboardOwner::Queue => focus_queue(app),
         KeyboardOwner::RewindPicker => open_rewind(app),
         KeyboardOwner::ThemePicker => open_theme(app),
@@ -15040,8 +14361,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::FocusedSplit ; "focused_split")]
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
-#[test_case(KeyboardOwner::SessionPicker ; "session_picker")]
-#[test_case(KeyboardOwner::TaskPicker ; "task_picker")]
+#[test_case(KeyboardOwner::PluginPicker ; "plugin_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
 #[test_case(KeyboardOwner::RewindPicker ; "rewind_picker")]
 #[test_case(KeyboardOwner::ThemePicker ; "theme_picker")]
@@ -15074,7 +14394,9 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
     assert!(!app.any_overlay_open(), "{OWNER_NOT_CLOSED}: {owner:?}");
 }
 
-#[test_case(KeyboardOwner::Alert, KeyboardOwner::FocusedFloat ; "alert_over_focused_float")]
+#[test_case(KeyboardOwner::Alert, KeyboardOwner::PluginPicker ; "alert_over_plugin_picker")]
+#[test_case(KeyboardOwner::PluginPicker, KeyboardOwner::FocusedFloat ; "plugin_picker_over_focused_float")]
+#[test_case(KeyboardOwner::PluginPicker, KeyboardOwner::Permission ; "plugin_picker_over_permission")]
 #[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::Permission ; "focused_float_over_permission")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::PackReview ; "permission_over_pack_review")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::HostForm ; "permission_over_host_form")]
@@ -15088,9 +14410,7 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::Btw, KeyboardOwner::FocusedSplit ; "btw_over_focused_split")]
 #[test_case(KeyboardOwner::FocusedSplit, KeyboardOwner::Search ; "focused_split_over_search")]
 #[test_case(KeyboardOwner::Search, KeyboardOwner::FilePicker ; "search_over_file_picker")]
-#[test_case(KeyboardOwner::FilePicker, KeyboardOwner::SessionPicker ; "file_picker_over_session_picker")]
-#[test_case(KeyboardOwner::SessionPicker, KeyboardOwner::TaskPicker ; "session_picker_over_task_picker")]
-#[test_case(KeyboardOwner::TaskPicker, KeyboardOwner::Queue ; "task_picker_over_queue")]
+#[test_case(KeyboardOwner::FilePicker, KeyboardOwner::Queue ; "file_picker_over_queue")]
 #[test_case(KeyboardOwner::Queue, KeyboardOwner::RewindPicker ; "queue_over_rewind_picker")]
 #[test_case(KeyboardOwner::RewindPicker, KeyboardOwner::ThemePicker ; "rewind_picker_over_theme_picker")]
 #[test_case(KeyboardOwner::ThemePicker, KeyboardOwner::ModelPicker ; "theme_picker_over_model_picker")]
@@ -15147,8 +14467,7 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 #[test_case(KeyboardOwner::FocusedSplit ; "focused_split")]
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
-#[test_case(KeyboardOwner::SessionPicker ; "session_picker")]
-#[test_case(KeyboardOwner::TaskPicker ; "task_picker")]
+#[test_case(KeyboardOwner::PluginPicker ; "plugin_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
 #[test_case(KeyboardOwner::RewindPicker ; "rewind_picker")]
 #[test_case(KeyboardOwner::ThemePicker ; "theme_picker")]

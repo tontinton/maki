@@ -1,8 +1,6 @@
 use std::env;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
 use maki_protocol::ConfigChange;
 use maki_storage::input_history::InputHistory;
@@ -37,19 +35,14 @@ impl App {
         let resolved = self
             .command_palette
             .resolve_for_plugin(&format!("/{}", name.trim_start_matches('/')), caller)?;
-        Ok(self.execute_command(
-            ParsedCommand {
-                name: resolved,
-                args: args.trim().to_string(),
-                bang: false,
-            },
-            depth,
-        ))
+        Ok(self.execute_command(ParsedCommand {
+            name: resolved,
+            args: args.trim().to_string(),
+            bang: false,
+        }))
     }
 
-    /// {depth} is the `maki.api.run_command` hop count, forwarded to a Lua
-    /// handler so an alias cycle keeps counting. 0 when the user typed it.
-    pub(crate) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
+    pub(crate) fn execute_command(&mut self, cmd: ParsedCommand) -> Vec<Action> {
         if let Some(actions) = self.execute_elsewhere(&cmd) {
             return actions;
         }
@@ -154,23 +147,10 @@ impl App {
             }
             name if self.command_palette.is_expanded(name) => self.submit_command(&cmd),
             name if self.command_palette.find_lua_command(name).is_some() => {
-                self.run_lua_command(name, cmd.args, depth);
-                vec![]
+                self.run_on_host(cmd.line())
             }
             _ => vec![],
         }
-    }
-
-    fn run_lua_command(&self, name: &str, args: String, depth: u8) {
-        let Some(lua_cmd) = self.command_palette.find_lua_command(name) else {
-            return;
-        };
-        self.lua_event_handle.run_command(
-            Arc::clone(&lua_cmd.plugin),
-            Arc::clone(&lua_cmd.name),
-            args,
-            depth,
-        );
     }
 
     pub(crate) fn handle_pack_preparation(&mut self, preparation: PackPreparation) -> Vec<Action> {
@@ -228,10 +208,7 @@ impl App {
                         &canonical,
                         max_entries,
                     ));
-                    self.set_cwd(canonical.clone());
-                    self.fire_session_event(HostEvent::SessionCwdChanged {
-                        cwd: &canonical.to_string_lossy(),
-                    });
+                    self.set_cwd(canonical);
                 }
                 self.status_bar.refresh_cwd();
                 self.flash(format!("cd {}", path.display()))

@@ -189,6 +189,7 @@ impl Settings {
     }
 
     /// The host has yet to say what goes with the model the user picked.
+    #[cfg(test)]
     pub(super) fn is_switching(&self) -> bool {
         let mut unshown = self.pending.iter().filter(|pending| !pending.is_shown);
         unshown.any(|pending| matches!(pending.change, ConfigChange::Model { .. }))

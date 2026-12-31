@@ -511,7 +511,7 @@ impl Wire {
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
             PickThinking(nth) => {
                 let level = LEVELS[usize::from(nth) % LEVELS.len()];
-                self.app.set_thinking(level)?;
+                self.app.pick_thinking(level)?;
                 self.picked = Some(level);
             }
             TogglePlan => self.press(KeyCode::Tab),

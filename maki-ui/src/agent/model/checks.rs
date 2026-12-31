@@ -323,8 +323,7 @@ impl World {
     pub(super) fn check_stored(&mut self) -> Checked {
         let app = &self.tab.app;
         let stored = app.saved.session().ok_or(NOT_RECORDED)?;
-        let is_forgetting = app.tracked().contains(&"unforgotten");
-        let waits = is_forgetting || self.overheard.is_rewinding(stored.id);
+        let waits = self.overheard.is_rewinding(stored.id);
         if self.is_deaf && is_working() && waits {
             // Work that ignores its stop holds up the cut and the end of its task, and until
             // then the document stays as it was.

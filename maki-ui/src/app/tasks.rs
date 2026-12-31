@@ -2,28 +2,28 @@
 //! goes by [`MAIN_TASK_ID`] and carries no status, since its work is the
 //! session's own and `maki.session.live()` already reports that.
 //!
-//! Which tasks there are and how each does says [`SessionView::tasks`], for
-//! `maki.task.list()`. Here is what the tabs that show them add to it.
+//! Which tasks there are and how each does says [`SessionView::tasks`], which the host
+//! lists for plugins. Here is what the tabs that show them need.
 //!
 //! [`SessionView::tasks`]: maki_protocol::SessionView::tasks
 
-use std::iter::once;
 use std::mem;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_lua::MoveOutcome;
 pub(crate) use maki_protocol::TaskStatus;
 use maki_protocol::{
-    CallState, SessionId, Task, TaskOwner, ToolBodyPatch, ToolCall, ToolCallId, ToolPart,
-    ToolStatus as CallStatus, is_wrapper, part_task_id,
+    CallState, SessionId, ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus as CallStatus,
+    is_wrapper, part_task_id,
 };
-use maki_storage::id::MakiId;
-use serde::Serialize;
+#[cfg(test)]
+use maki_protocol::{Seq, Sequenced, SessionEvent};
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
+#[cfg(test)]
+use crate::agent::Told;
 use crate::app::session_events::EndOutput;
 use crate::app::{App, MAIN_CHAT};
 use crate::chat::{CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, LOST_TEXT};
@@ -35,17 +35,13 @@ use crate::components::{
 use crate::repaint::Dirty;
 
 const UNKNOWN_TASK_ERR: &str = "unknown task: ";
-const MAIN_DELETE_ERR: &str = "cannot delete the main chat";
-const RUNNING_DELETE_ERR: &str = "task is still running: ";
 const MAIN_STOP_ERR: &str = "cannot stop the main chat";
 const NOT_RUNNING_ERR: &str = "task is not running: ";
-const SESSION_CHANGED_ERR: &str = "task session is no longer focused: ";
 const MOVED_ONE_MSG: &str = "Moved 1 call to the background";
 const MOVED_PREFIX: &str = "Moved ";
 const MOVED_MANY_SUFFIX: &str = " calls to the background";
 pub(crate) const NOTHING_TO_MOVE_MSG: &str = "Nothing here can run in the background";
 const AWAITING_PERMISSION_SUFFIX: &str = " is waiting for your permission answer";
-const MS_PER_SECOND: u64 = 1_000;
 
 /// How a chat ended, from the vaguest to the most specific. A subagent mostly
 /// closes before the result of its call, which knows whether it failed, so
@@ -126,42 +122,6 @@ pub(super) fn tab_ending(outcome: BackgroundOutcome) -> (TaskOutcome, &'static s
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct TaskState<'a> {
-    pub(crate) id: &'a Arc<str>,
-    pub(crate) name: &'a str,
-    pub(crate) status: TaskStatus,
-    pub(crate) plugin: Option<&'a Arc<str>>,
-}
-
-/// The shape of `maki.task.list()`, a [`Task`] as its docs have it. The main chat
-/// leaves `status`, the times and `cost` unset.
-#[derive(Serialize)]
-pub(crate) struct TaskInfo {
-    id: String,
-    session: MakiId,
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    plugin: Option<Arc<str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    part: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    wrapper: bool,
-    focused: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    started_at: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ended_at: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cost: Option<f64>,
-}
-
 /// The answers to the last Ctrl+B, or click on a call's hint, folded as they
 /// come in. One flash sums them up once the last one is in.
 #[derive(Default)]
@@ -208,21 +168,6 @@ impl BackgroundMoves {
             1 => MOVED_ONE_MSG.to_owned(),
             moved => format!("{MOVED_PREFIX}{moved}{MOVED_MANY_SUFFIX}"),
         }
-    }
-}
-
-/// Ends {task} as {chat} shows it, where that is ahead of the fold. Esc and a stop
-/// end a task here at once, and a stop stands whatever its call says after that.
-/// Nobody tells when a part ended, so it did when the tab heard of it.
-fn end_as_shown(chat: &Chat, task: &mut Task) {
-    let shown = chat.task_status();
-    let is_ahead = task.status.is_live() && !shown.is_live();
-    if is_ahead || shown == TaskStatus::Cancelled {
-        task.status = shown;
-    }
-    if is_ahead || task.part.is_some() {
-        let since = chat.ended.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
-        task.ended_at = since.and_then(|since| u64::try_from(since.as_millis()).ok());
     }
 }
 
@@ -642,7 +587,7 @@ impl App {
             .sum()
     }
 
-    /// The rule of [`Task::is_wrapper`] for the counts, which go by what the tabs
+    /// The rule of [`maki_protocol::Task::is_wrapper`] for the counts, which go by what the tabs
     /// show and have no time to list all tasks.
     pub(super) fn is_wrapper(&self, chat: &Chat) -> bool {
         let Some(id) = chat.task_id() else {
@@ -654,67 +599,6 @@ impl App {
             .iter()
             .filter(|child| child.parent.as_ref().map(TaskParent::call) == Some(id));
         is_wrapper(working(chat), children.map(working))
-    }
-
-    /// Subagent chats only, in chat order.
-    pub(crate) fn task_states(&self) -> impl Iterator<Item = TaskState<'_>> {
-        self.chats.iter().filter_map(|chat| {
-            Some(TaskState {
-                id: chat.task_id()?,
-                name: &chat.name,
-                status: chat.task_status(),
-                plugin: chat.plugin.as_ref(),
-            })
-        })
-    }
-
-    /// The main chat, then the tasks of the session that have a tab, in the order of
-    /// the tabs.
-    pub(crate) fn tasks(&self) -> Vec<TaskInfo> {
-        let session = self.state.session.id;
-        let main = TaskInfo {
-            id: MAIN_TASK_ID.to_owned(),
-            session,
-            name: self.chats[MAIN_CHAT].name.clone(),
-            status: None,
-            plugin: None,
-            tool: None,
-            parent: None,
-            part: false,
-            wrapper: false,
-            focused: self.active_chat == MAIN_CHAT,
-            started_at: None,
-            ended_at: None,
-            cost: None,
-        };
-        let told = self.view.tasks().into_iter();
-        let shown = told.filter_map(|mut task| {
-            let tab = self.tab_of_call(task.thread.as_ref(), &task.id())?;
-            end_as_shown(&self.chats[tab], &mut task);
-            Some((tab, task))
-        });
-        let mut shown: Vec<(usize, Task)> = shown.collect();
-        shown.sort_by_key(|(tab, _)| *tab);
-        let (tabs, tasks): (Vec<usize>, Vec<Task>) = shown.into_iter().unzip();
-        let listed = tabs.into_iter().zip(&tasks).map(|(tab, task)| TaskInfo {
-            id: task.id(),
-            session,
-            name: task.name.clone(),
-            status: Some(task.status.into()),
-            plugin: task.owner.as_ref().map(|owner| match owner {
-                TaskOwner::Plugin(plugin) => Arc::from(plugin.as_str()),
-                TaskOwner::Tool(tool) => tool_owner(&Arc::from(tool.as_str())),
-            }),
-            tool: task.tool.clone(),
-            parent: task.parent.as_ref().map(|call| call.0.clone()),
-            part: task.part.is_some(),
-            wrapper: task.is_wrapper(&tasks),
-            focused: tab == self.active_chat,
-            started_at: task.started_at.map(|at| at / MS_PER_SECOND),
-            ended_at: task.ended_at.map(|at| at / MS_PER_SECOND),
-            cost: task.cost,
-        });
-        once(main).chain(listed).collect()
     }
 
     /// The task whose transcript is on screen, in the ids `maki.task` uses.
@@ -751,14 +635,7 @@ impl App {
         let chat = &self.chats[idx];
         let live = !chat.is_finished();
         let action = match &chat.plugin {
-            // The plugin runs on that host.
-            Some(_) if live && self.elsewhere.is_some() => {
-                Action::StopTask(ToolCallId(id.to_owned()))
-            }
-            Some(plugin) if live => Action::CancelPluginTask {
-                id: id.to_owned(),
-                plugin: Arc::clone(plugin),
-            },
+            Some(_) if live => Action::StopTask(ToolCallId(id.to_owned())),
             None if live && self.chat_index.get(id) == Some(&idx) => Action::CancelSubagent {
                 tool_use_id: id.to_owned(),
             },
@@ -799,53 +676,16 @@ impl App {
         self.set_badge_outcome(tab, outcome);
     }
 
-    /// The picker sends the session its row came from. By the time the stop
-    /// lands the user may have switched to another session, where the same
-    /// task id can name a different task.
-    pub(crate) fn stop_task_in_session(
-        &mut self,
-        id: &str,
-        session: &str,
-    ) -> Result<Action, String> {
-        if self.state.session.id.to_string() != session {
-            return Err(format!("{SESSION_CHANGED_ERR}{session}"));
+    /// The host lists the task no more. It holds the tab to that too, as events of its
+    /// work can still come.
+    pub(super) fn drop_forgotten(&mut self, call: &ToolCallId, part: Option<&str>) {
+        let id = part.map_or_else(|| call.0.clone(), |part| part_task_id(&call.0, part));
+        if let Ok(pos) = self.chat_of_task(&id)
+            && pos != MAIN_CHAT
+        {
+            self.remove_chat_at(pos);
         }
-        self.stop_task(id)
-    }
-
-    /// Drops a finished subagent chat and its stored transcript, so a reload
-    /// cannot bring it back. A running task is refused, since its agent would
-    /// keep writing into a chat that is gone.
-    pub(crate) fn remove_task(&mut self, id: &str) -> Result<(), String> {
-        let pos = self.chat_of_task(id)?;
-        if pos == 0 {
-            return Err(MAIN_DELETE_ERR.to_owned());
-        }
-        if !self.chats[pos].is_finished() {
-            return Err(format!("{RUNNING_DELETE_ERR}{id}"));
-        }
-
-        let call = self.chats[pos].part_of().map_or(id, |call| call);
-        let part = id.strip_prefix(part_task_id(call, "").as_str());
-        let named = (ToolCallId(call.to_owned()), part.map(str::to_owned));
-        self.unforgotten.push(named);
-        self.remove_chat_at(pos);
-        self.deleted_tasks.insert(id.to_owned());
-        self.forget_ended_tasks();
-        Ok(())
-    }
-
-    /// Has the host forget the deleted tasks that are over by now. After Esc the tab
-    /// shows a task as ended while its work still stops, and until then its host
-    /// would refuse.
-    pub(super) fn forget_ended_tasks(&mut self) {
-        let view = &self.view;
-        let ended = |(call, part): &mut (ToolCallId, Option<String>)| {
-            !view.runs_task(call, part.as_deref())
-        };
-        for (call, part) in self.unforgotten.extract_if(.., ended) {
-            self.queue.forget_task(call, part);
-        }
+        self.deleted_tasks.insert(id);
     }
 
     /// Takes out every chat {doomed} picks, the main chat never among them.
@@ -891,70 +731,36 @@ impl App {
     }
 }
 
-/// What the last frame saw of a task: enough to announce its end once its
-/// tab is gone.
-struct SeenTask {
-    id: Arc<str>,
-    name: String,
-    status: TaskStatus,
-    plugin: Option<Arc<str>>,
+#[cfg(test)]
+pub(crate) struct TaskState<'a> {
+    pub(crate) id: &'a Arc<str>,
+    pub(crate) name: &'a str,
+    pub(crate) status: TaskStatus,
 }
 
-/// The tasks of one session as the last frame saw them, keyed by id, because
-/// a session reset reuses positions.
-#[derive(Default)]
-pub(crate) struct TaskWatch {
-    session: Option<MakiId>,
-    tasks: Vec<SeenTask>,
-}
+#[cfg(test)]
+impl App {
+    /// What the tabs show of the tasks, in their order.
+    pub(crate) fn task_states(&self) -> impl Iterator<Item = TaskState<'_>> {
+        self.chats.iter().filter_map(|chat| {
+            Some(TaskState {
+                id: chat.task_id()?,
+                name: &chat.name,
+                status: chat.task_status(),
+            })
+        })
+    }
 
-impl TaskWatch {
-    /// Fires when a known task changes status, or when a new live task
-    /// appears. A task first seen already finished is recorded quietly, so a
-    /// restored session does not replay yesterday's tasks. A live task whose
-    /// tab went in between, as a rewind's stop takes it, ends as cancelled:
-    /// only a stop takes a live tab. A session swapped under the tab starts
-    /// over quietly, since `SessionReset` already speaks for the old one.
-    pub(crate) fn diff<'a>(
-        &mut self,
-        session: MakiId,
-        current: impl Iterator<Item = TaskState<'a>>,
-        mut emit: impl FnMut(TaskState<'_>),
-    ) {
-        if self.session.replace(session) != Some(session) {
-            self.tasks.clear();
-        }
-        let mut next = Vec::with_capacity(self.tasks.len());
-        for task in current {
-            let seen = self
-                .tasks
-                .iter()
-                .position(|seen| seen.id == *task.id)
-                .map(|at| self.tasks.swap_remove(at));
-            let announce = seen
-                .as_ref()
-                .map_or_else(|| task.status.is_live(), |seen| seen.status != task.status);
-            if announce {
-                emit(task);
-            }
-            let mut name = seen.map(|seen| seen.name).unwrap_or_default();
-            task.name.clone_into(&mut name);
-            next.push(SeenTask {
-                id: Arc::clone(task.id),
-                name,
-                status: task.status,
-                plugin: task.plugin.cloned(),
-            });
-        }
-        for gone in self.tasks.drain(..).filter(|seen| seen.status.is_live()) {
-            emit(TaskState {
-                id: &gone.id,
-                name: &gone.name,
-                status: TaskStatus::Cancelled,
-                plugin: gone.plugin.as_ref(),
-            });
-        }
-        self.tasks = next;
+    /// As if somebody had deleted the task in `/tasks`.
+    pub(crate) fn host_forgets(&mut self, id: &str) {
+        let call = ToolCallId(id.to_owned());
+        let event = Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event: SessionEvent::TaskForgotten { call, part: None },
+        };
+        self.follow(Told { event, run: None }, |_| {});
     }
 }
 
@@ -964,9 +770,9 @@ mod tests {
     use crate::app::Msg;
     use crate::app::tests::{
         MONITOR_ID, MONITOR_PLUGIN, MOVE_RECEIPT, MOVED_ID, NESTED_ID, RESEARCH_NAME, SLOW_TOOL,
-        STARTED_AT_KEY, agent_msg, app_with_moved_call, app_with_plugin_task,
-        app_with_subagent_call, app_with_subagent_id, cancel_app, close_subagent_transcript, done,
-        end_moved_call, end_turn, error_app, finish_subagent, host_asks, monitor_turn, moved_done,
+        agent_msg, app_with_moved_call, app_with_plugin_task, app_with_subagent_call,
+        app_with_subagent_id, cancel_app, close_subagent_transcript, done, end_moved_call,
+        end_turn, error_app, finish_subagent, host_asks, monitor_turn, moved_done,
         moved_subagent_event, nested_event, open_plugin_task, plugin_event, reload, start_subagent,
         streaming_app, subagent_info, tell_background, test_app, tool_start,
     };
@@ -978,6 +784,7 @@ mod tests {
     use maki_agent::{
         AgentEvent, Envelope, PartStatus, SharedBuf, SnapshotLine, TaskEnd, ToolPart as AgentPart,
     };
+    use maki_protocol::TaskOwner;
     use test_case::test_case;
     use tokio::sync::oneshot;
 
@@ -1126,9 +933,9 @@ mod tests {
             badge.map(|badge| (badge.id, badge.started_at.is_some(), badge.outcome)),
             Some((MOVED_ID.to_owned(), true, None))
         );
-        let tasks = serde_json::to_value(app.tasks()).unwrap();
-        assert_eq!(tasks[1]["status"], "working");
-        assert!(tasks[1][STARTED_AT_KEY].is_u64());
+        let tasks = app.view.tasks();
+        assert_eq!(tasks[0].status, TaskStatus::Working);
+        assert!(tasks[0].started_at.is_some());
     }
 
     /// A moved call may run for hours, and its tab keeps the spinner of the
@@ -1193,7 +1000,7 @@ mod tests {
         if matches!(stopped_by, StoppedBy::User) {
             assert!(matches!(
                 app.stop_task(MOVED_ID),
-                Ok(Action::CancelPluginTask { id, .. }) if id == MOVED_ID
+                Ok(Action::StopTask(call)) if call.0 == MOVED_ID
             ));
         }
         end_moved_call(&mut app, MOVED_ID, end, Some(FINAL_OUTPUT));
@@ -1281,10 +1088,10 @@ mod tests {
         }));
 
         assert_eq!(app.running_background_tasks().count(), expected);
-        let listed = app
-            .tasks()
-            .into_iter()
-            .filter(|task| task.status == Some(TaskStatus::Working.into()) && !task.wrapper)
+        let tasks = app.view.tasks();
+        let listed = tasks
+            .iter()
+            .filter(|task| task.status == TaskStatus::Working && !task.is_wrapper(&tasks))
             .count();
         assert_eq!(listed, expected, "/tasks lists what the flash counts");
 
@@ -1377,12 +1184,10 @@ mod tests {
         assert_eq!(tab.part_of().map(|call| &**call), Some(MOVED_ID));
         let drawn = tab.tool_message(&part).and_then(|row| row.render_snapshot);
         assert_eq!(drawn.map(|body| body.text()).as_deref(), Some(FINAL_OUTPUT));
-        let listed = app.tasks().into_iter().find(|task| *task.id == *part);
-        assert!(listed.as_ref().is_some_and(|task| task.part));
-        assert_eq!(
-            listed.and_then(|task| task.parent).as_deref(),
-            Some(MOVED_ID)
-        );
+        let listed = app.view.tasks().into_iter().find(|task| task.id() == part);
+        let listed = listed.unwrap();
+        assert!(listed.part.is_some());
+        assert_eq!(listed.parent, Some(ToolCallId(MOVED_ID.into())));
     }
 
     #[test]
@@ -1391,7 +1196,7 @@ mod tests {
 
         assert!(matches!(
             app.stop_task(&part),
-            Ok(Action::CancelPluginTask { id, .. }) if id == MOVED_ID
+            Ok(Action::StopTask(call)) if call.0 == MOVED_ID
         ));
         app.settle_stranded_parts();
         assert_eq!(part_status(&app, &part), Some(TaskStatus::Cancelled));
@@ -1407,7 +1212,7 @@ mod tests {
 
     fn delete_call(app: &mut App) {
         finish_call(app);
-        app.remove_task(MOVED_ID).unwrap();
+        app.host_forgets(MOVED_ID);
     }
 
     /// A part's last report travels apart from its call's result and may
@@ -1547,7 +1352,7 @@ mod tests {
         }
         assert!(matches!(
             app.stop_task(MONITOR_ID),
-            Ok(Action::CancelPluginTask { id, .. }) if id == MONITOR_ID
+            Ok(Action::StopTask(call)) if call.0 == MONITOR_ID
         ));
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
         assert_eq!(app.active_task_id().as_ref(), MAIN_TASK_ID);
@@ -1557,10 +1362,12 @@ mod tests {
     fn plugin_task_is_listed_and_stoppable_before_its_first_prompt() {
         let mut app = test_app();
         open_plugin_task(&mut app, MONITOR_ID, BUILD_NAME);
-        let tasks = serde_json::to_value(app.tasks()).unwrap();
-        assert_eq!(tasks[1]["id"], MONITOR_ID);
-        assert_eq!(tasks[1]["status"], "idle");
-        assert_eq!(tasks[1]["plugin"], MONITOR_PLUGIN);
+        let task = app.view.tasks().remove(0);
+        assert_eq!(
+            (task.id().as_str(), task.status),
+            (MONITOR_ID, TaskStatus::Idle)
+        );
+        assert_eq!(task.owner, Some(TaskOwner::Plugin(MONITOR_PLUGIN.into())));
 
         assert!(app.stop_task(MONITOR_ID).is_ok());
         // The bill of a turn announces the subagent again.
@@ -1578,23 +1385,10 @@ mod tests {
     fn stop_refuses_without_touching_any_task(id: &str, setup: fn(&mut App), expected: String) {
         let mut app = app_with_two_subagents();
         setup(&mut app);
-        let before = serde_json::to_value(app.tasks()).unwrap();
+        let shown = |app: &App| -> Vec<_> { app.task_states().map(|task| task.status).collect() };
+        let before = shown(&app);
         assert_eq!(app.stop_task(id).err(), Some(expected));
-        assert_eq!(serde_json::to_value(app.tasks()).unwrap(), before);
-    }
-
-    #[test]
-    fn stop_refuses_a_session_that_lost_focus() {
-        let mut app = app_with_two_subagents();
-        let stale = MakiId::generate().to_string();
-        assert_eq!(
-            app.stop_task_in_session(TASK_ID, &stale).err(),
-            Some(format!("{SESSION_CHANGED_ERR}{stale}"))
-        );
-        assert_eq!(app.chats[1].task_status(), TaskStatus::Working);
-
-        let own = app.state.session.id.to_string();
-        assert!(app.stop_task_in_session(TASK_ID, &own).is_ok());
+        assert_eq!(shown(&app), before);
     }
 
     /// Restores the two subagents in the reverse of the order their ids
@@ -1609,46 +1403,6 @@ mod tests {
         close_subagent_transcript(&mut app, TASK_ID);
         reload(&mut app);
         app
-    }
-
-    fn state(id: &Arc<str>, status: TaskStatus) -> TaskState<'_> {
-        TaskState {
-            id,
-            name: "task",
-            status,
-            plugin: None,
-        }
-    }
-
-    fn collect_in(
-        watch: &mut TaskWatch,
-        session: MakiId,
-        current: &[(Arc<str>, TaskStatus)],
-    ) -> Vec<(String, TaskStatus)> {
-        let mut fired = Vec::new();
-        watch.diff(
-            session,
-            current.iter().map(|(id, status)| state(id, *status)),
-            |task| fired.push((task.id.to_string(), task.status)),
-        );
-        fired
-    }
-
-    /// One session throughout, the way a tab sees its own tasks.
-    fn collect(
-        watch: &mut TaskWatch,
-        current: &[(Arc<str>, TaskStatus)],
-    ) -> Vec<(String, TaskStatus)> {
-        let session = watch.session.unwrap_or_else(MakiId::generate);
-        collect_in(watch, session, current)
-    }
-
-    fn watched(watch: &TaskWatch) -> Vec<(Arc<str>, TaskStatus)> {
-        watch
-            .tasks
-            .iter()
-            .map(|seen| (Arc::clone(&seen.id), seen.status))
-            .collect()
     }
 
     /// Identity lives on the chat, not in `chat_index`: that one is wiped at
@@ -1761,91 +1515,13 @@ mod tests {
         );
     }
 
-    /// The picker remembers the focused id before it previews anything and
-    /// goes back there on cancel. With two entries claiming focus, or none,
-    /// the user is stranded on a task they were only peeking at.
-    #[test_case(MAIN_TASK_ID, 0 ; "main")]
-    #[test_case(TASK_ID, 1      ; "first_task")]
-    #[test_case(OTHER_ID, 2     ; "second_task")]
-    fn exactly_one_task_reports_focused(id: &str, expected: usize) {
-        let mut app = app_with_two_subagents();
-        app.focus_task(OTHER_ID).unwrap();
-        app.focus_task(id).unwrap();
-
-        let tasks = app.tasks();
-        let focused: Vec<_> = tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, task)| task.focused)
-            .map(|(idx, task)| (idx, &*task.id))
-            .collect();
-        assert_eq!(focused, vec![(expected, id)]);
-    }
-
-    /// A task announces itself the moment it shows up working and on every
-    /// change after, never twice for the same state. A session reset forgets
-    /// it, so running the same task again reads as new.
-    #[test]
-    fn diff_announces_first_sight_and_every_change() {
-        let id: Arc<str> = Arc::from(TASK_ID);
-        let working = [(Arc::clone(&id), TaskStatus::Working)];
-        let mut watch = TaskWatch::default();
-
-        assert_eq!(
-            collect(&mut watch, &working),
-            vec![(TASK_ID.to_owned(), TaskStatus::Working)]
-        );
-        assert!(collect(&mut watch, &working).is_empty());
-        assert_eq!(
-            collect(&mut watch, &[(Arc::clone(&id), TaskStatus::Done)]),
-            vec![(TASK_ID.to_owned(), TaskStatus::Done)]
-        );
-
-        assert!(collect(&mut watch, &[]).is_empty());
-        assert!(watch.tasks.is_empty());
-        assert_eq!(
-            collect(&mut watch, &working),
-            vec![(TASK_ID.to_owned(), TaskStatus::Working)]
-        );
-    }
-
-    /// A rewind stops a task and takes its tab in the same frame, so the
-    /// diff never sees it finished. Its end is announced all the same, or a
-    /// count kept from these events stays up.
-    #[test_case(TaskStatus::Working ; "working")]
-    #[test_case(TaskStatus::Idle    ; "idle")]
-    fn diff_announces_a_live_task_whose_tab_went(status: TaskStatus) {
-        let mut watch = TaskWatch::default();
-        collect(&mut watch, &[(Arc::from(TASK_ID), status)]);
-
-        assert_eq!(
-            collect(&mut watch, &[]),
-            vec![(TASK_ID.to_owned(), TaskStatus::Cancelled)]
-        );
-        assert!(collect(&mut watch, &[]).is_empty());
-    }
-
-    /// `SessionReset` speaks for the tasks of a session swapped out, and
-    /// their ids mean nothing in the new one.
-    #[test]
-    fn diff_stays_quiet_about_the_tasks_of_a_swapped_session() {
-        let mut watch = TaskWatch::default();
-        collect_in(
-            &mut watch,
-            MakiId::generate(),
-            &[(Arc::from(TASK_ID), TaskStatus::Working)],
-        );
-
-        assert!(collect_in(&mut watch, MakiId::generate(), &[]).is_empty());
-    }
-
     #[test]
     fn removing_a_finished_task_drops_it_everywhere() {
         let mut app = app_with_two_subagents();
         close_subagent_transcript(&mut app, TASK_ID);
         assert!(app.state.session.subagent_messages().contains_key(TASK_ID));
 
-        app.remove_task(TASK_ID).unwrap();
+        app.host_forgets(TASK_ID);
         finish_subagent(&mut app, TASK_ID, false);
         app.checkpoint();
 
@@ -1869,7 +1545,7 @@ mod tests {
         let mut app = app_with_subagent_id(TASK_ID);
         app.focus_task(TASK_ID).unwrap();
         app.handle_subagent_cancel();
-        app.remove_task(TASK_ID).unwrap();
+        app.host_forgets(TASK_ID);
 
         late(&mut app);
         close_subagent_transcript(&mut app, TASK_ID);
@@ -1880,29 +1556,6 @@ mod tests {
         assert!(!app.state.session.subagent_messages().contains_key(TASK_ID));
     }
 
-    #[test_case(MAIN_TASK_ID, MAIN_DELETE_ERR ; "main")]
-    #[test_case(MISSING_ID, UNKNOWN_TASK_ERR  ; "unknown_id")]
-    #[test_case(TASK_ID, RUNNING_DELETE_ERR   ; "running")]
-    fn remove_refuses_without_touching_chats(id: &str, prefix: &str) {
-        let mut app = app_with_two_subagents();
-        assert!(app.remove_task(id).unwrap_err().starts_with(prefix));
-        assert_eq!(app.chats.len(), 3);
-    }
-
-    /// An idle plugin task is alive: its session answers the next prompt.
-    #[test]
-    fn remove_refuses_an_idle_plugin_task() {
-        let mut app = app_with_plugin_task();
-        plugin_event(&mut app, done());
-        assert_eq!(app.chats[1].task_status(), TaskStatus::Idle);
-        assert!(
-            app.remove_task(MONITOR_ID)
-                .unwrap_err()
-                .starts_with(RUNNING_DELETE_ERR)
-        );
-        assert_eq!(app.chats.len(), 2);
-    }
-
     /// `chat_index` routes by position, so the chats after the deleted one
     /// have to shift down with it.
     #[test]
@@ -1910,7 +1563,7 @@ mod tests {
         let mut app = app_with_two_finished_subagents();
         app.focus_task(OTHER_ID).unwrap();
 
-        app.remove_task(TASK_ID).unwrap();
+        app.host_forgets(TASK_ID);
 
         assert_eq!(app.active_chat, 1);
         assert_eq!(app.chats[app.active_chat].name, BUILD_NAME);
@@ -1926,43 +1579,9 @@ mod tests {
         app.update(Msg::Paste(MAIN_DRAFT.into()));
         app.focus_task(TASK_ID).unwrap();
 
-        app.remove_task(TASK_ID).unwrap();
+        app.host_forgets(TASK_ID);
 
         assert_eq!(app.active_chat, 0);
         assert_eq!(app.main_draft().0, MAIN_DRAFT);
-    }
-
-    /// A plugin task shows up idle the moment it opens, long before its first
-    /// prompt, and has to announce itself just like a working one.
-    #[test_case(TaskStatus::Working ; "working")]
-    #[test_case(TaskStatus::Idle ; "idle")]
-    fn diff_announces_a_live_task_on_first_sight(status: TaskStatus) {
-        let mut watch = TaskWatch::default();
-        assert_eq!(
-            collect(&mut watch, &[(Arc::from(TASK_ID), status)]),
-            vec![(TASK_ID.to_owned(), status)]
-        );
-    }
-
-    /// A task first seen already finished stays quiet, so a reload does not
-    /// replay old news. It is still recorded, or its next change would look
-    /// like another first sight and stay quiet too.
-    #[test]
-    fn a_task_first_seen_finished_is_recorded_silently() {
-        let one: Arc<str> = Arc::from(TASK_ID);
-        let two: Arc<str> = Arc::from(OTHER_ID);
-        let mut watch = TaskWatch::default();
-
-        assert!(collect(&mut watch, &[(Arc::clone(&one), TaskStatus::Done)]).is_empty());
-        assert_eq!(
-            collect(&mut watch, &[(one, TaskStatus::Error)]),
-            vec![(TASK_ID.to_owned(), TaskStatus::Error)]
-        );
-
-        assert_eq!(
-            collect(&mut watch, &[(Arc::clone(&two), TaskStatus::Working)]),
-            vec![(OTHER_ID.to_owned(), TaskStatus::Working)]
-        );
-        assert_eq!(watched(&watch), vec![(two, TaskStatus::Working)]);
     }
 }

@@ -116,7 +116,6 @@ impl App {
     pub(crate) fn tracked(&self) -> Vec<&'static str> {
         [
             ("pending_rewind", self.pending_rewind.is_some()),
-            ("unforgotten", !self.unforgotten.is_empty()),
             ("retry_info", self.retry_info.is_some()),
         ]
         .into_iter()

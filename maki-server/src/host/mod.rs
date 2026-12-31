@@ -2018,9 +2018,13 @@ maki.api.register_tool({
 
     /// One that keeps its sessions as it does a tab's.
     fn tabs_host(script: Vec<Turn>, settings: HostSettings, state: &TempDir) -> LocalHost {
-        let mut host = host(ScriptedProvider::new(script), state, settings);
-        host.params.keep = Keep::Tab;
-        LocalHost::new(host.params)
+        let stack = Arc::new(ScriptedStack::new(ScriptedProvider::new(script)));
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        LocalHost::new(HostParams {
+            keep: Keep::Tab,
+            settings,
+            ..HostParams::new(stack, storage)
+        })
     }
 
     crate::every_case! {

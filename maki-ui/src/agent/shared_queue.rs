@@ -894,16 +894,13 @@ impl TabQueue {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_title(&self, title: String) {
         self.post(Command::SetTitle { title });
     }
 
     pub(crate) fn set_cwd(&self, cwd: PathBuf) {
         self.ask(mint_key(), Command::SetCwd { cwd }, Asked::Cwd);
-    }
-
-    pub(crate) fn forget_task(&self, call: ToolCallId, part: Option<String>) {
-        self.post(Command::TaskForget { call, part });
     }
 
     /// See [`Command::DrawCall`].
@@ -917,6 +914,7 @@ impl TabQueue {
     }
 
     /// See [`Settings::is_switching`].
+    #[cfg(test)]
     pub(crate) fn is_switching(&self) -> bool {
         let settings = self.shared.settings();
         settings.is_some_and(|settings| settings.is_switching())

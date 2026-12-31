@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::agent::{Kept, Resync};
+use crate::app::plugin_picker::PluginPicker;
 use crate::app::tasks::BackgroundMoves;
 use crate::chat::Chat;
 use crate::components::Action;
@@ -12,9 +13,8 @@ use crate::components::host_forms::HostForms;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask, drops_receipt};
 use crate::text_buffer::Writers;
-use maki_agent::agent::SessionExport;
-use maki_agent::session::{SessionHeader, tool_use_ids};
-use maki_agent::{SessionMailbox, Transcript, cut_size, owe_cut_answers};
+use maki_agent::session::tool_use_ids;
+use maki_agent::{SessionMailbox, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
@@ -194,15 +194,16 @@ impl App {
         }
     }
 
-    /// The user names the session, which every reader sees at once. The host then
-    /// tells it to all.
+    /// Names the session, which every reader sees at once. The host then tells it to all. It
+    /// does so itself for `/rename`.
+    #[cfg(test)]
     pub(crate) fn set_title(&mut self, title: String) {
         self.saved.rename(title.clone());
         self.refresh();
         self.queue.set_title(title);
     }
 
-    /// The same for the folder.
+    /// The folder, which every reader sees at once as well.
     pub(super) fn set_cwd(&mut self, cwd: PathBuf) {
         self.saved.move_to(cwd.to_string_lossy().into_owned());
         self.refresh();
@@ -353,17 +354,19 @@ impl App {
         self.start_view();
         self.shared_history = None;
         self.pending_rewind = None;
-        self.unforgotten.clear();
     }
 
     /// The fold of the session just swapped in starts here.
     pub(super) fn start_view(&mut self) {
         self.view = SessionView::default();
+        self.host_windows.leave(&mut self.float_mgr);
+        self.plugin_picker = PluginPicker::default();
         #[cfg(test)]
         {
             self.projection = agent_events::projection();
         }
         self.root_cut = false;
+        self.is_deleted = false;
         self.plan_due = None;
     }
 
@@ -400,50 +403,6 @@ impl App {
             pending_background: Vec::new(),
         };
         open
-    }
-
-    /// `maki.session.new` lays its document over [`Self::blank_session`], so
-    /// a plugin's session starts where `Ctrl-N` would.
-    pub(crate) fn session_from(&self, transcript: Transcript) -> Result<OpenSession, String> {
-        let OpenSession {
-            session,
-            claim,
-            is_on_disk,
-        } = self.blank_session();
-        let session = transcript
-            .into_session(session)
-            .map_err(|e| e.to_string())?;
-        Ok(OpenSession {
-            session,
-            claim,
-            is_on_disk,
-        })
-    }
-
-    /// Settings come from live state rather than the session, because a
-    /// plugin can change one and export in the same drain, before the host
-    /// hears of it. The agent's mirror runs ahead of what the host
-    /// last saved and is shared, not copied. A tab whose agent never started
-    /// shares the session's own.
-    pub(crate) fn export(&self) -> SessionExport {
-        let state = &self.state;
-        let session = &state.session;
-        let header = SessionHeader {
-            mode: Some(state.mode.into()),
-            thinking: Some(state.thinking_intent().into()),
-            fast: state.fast_intent(),
-            usage: state.token_usage,
-            context_size: state.context_size,
-            ..SessionHeader::of(session)
-        };
-        match &self.shared_history {
-            Some(mirror) => SessionExport::live(header, &mirror.load()),
-            None => SessionExport {
-                header,
-                messages: Arc::clone(session.shared_messages()),
-                frame: session.frame().cloned(),
-            },
-        }
     }
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
@@ -789,14 +748,11 @@ mod tests {
     fn fast_command_flashes_pending_while_discovery_runs() {
         let mut app = pending_app();
         for expected in [FAST_PENDING_MSG, FAST_OFF_MSG] {
-            app.execute_command(
-                ParsedCommand {
-                    name: "/fast".into(),
-                    args: String::new(),
-                    bang: false,
-                },
-                0,
-            );
+            app.execute_command(ParsedCommand {
+                name: "/fast".into(),
+                args: String::new(),
+                bang: false,
+            });
             assert_eq!(app.status_bar.flash_text(), Some(expected));
             assert!(!app.state.fast);
         }

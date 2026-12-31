@@ -2,30 +2,11 @@
 //! act. The native pickers go through [`ListPicker::handle_key`] and have none of this.
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_lua::Key;
 
 use super::filter::Filter;
-use super::{ListPicker, PickerItem};
+use super::{Key, ListPicker, PickDid, PickerItem, Then};
 use crate::components::keybindings::key;
 use crate::text_buffer::{EditResult, TextBuffer};
-
-/// Names a row for as long as its list is open, whatever rows come and go around it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RowId {
-    pub key: String,
-    /// Which of the rows with this key, as a list by tags has one row for each tag.
-    pub nth: u16,
-}
-
-/// What becomes of the list once a key acted.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Then {
-    Stay,
-    /// Closes with any row, a locked one too, or none.
-    Close,
-    /// Closes like Enter, with a row that can be picked. Without one the key does nothing.
-    Pick,
-}
 
 /// One that asks something needs a row to ask it about.
 #[derive(Clone)]
@@ -51,22 +32,13 @@ impl PickKey {
     }
 }
 
-/// A key that acts, with everything it is about.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Press {
-    pub key: Key,
-    pub row: Option<RowId>,
-    pub query: String,
-    /// What the user typed for a key with a prompt.
-    pub text: Option<String>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Did {
     Consumed,
     /// The row cannot be picked, and this is why.
     Locked(String),
-    Pressed(Press),
+    /// A key acts, a [`PickDid::Key`]. The list is closed already if it closes.
+    Pressed(PickDid),
     /// The user left, or the list was closed already.
     Closed,
 }
@@ -102,6 +74,26 @@ impl<T: PickerItem> ListPicker<T> {
         self
     }
 
+    /// Whether {event} acts, or asks before it does. All others need nobody but the list.
+    pub fn acts(&self, event: KeyEvent) -> bool {
+        let Some(s) = &self.state else {
+            return false;
+        };
+        if event.code == KeyCode::Esc || key::QUIT.matches(event) {
+            return false;
+        }
+        match &s.asks {
+            Some(Asks::Text(_)) => event.code == KeyCode::Enter,
+            _ => self.own_key(event).is_some(),
+        }
+    }
+
+    fn own_key(&self, event: KeyEvent) -> Option<PickKey> {
+        let pressed = Key::from_event(event)?;
+        let own = self.keys.iter().find(|own| own.key == pressed).cloned();
+        own.or_else(|| PickKey::built_in(pressed))
+    }
+
     /// [`Self::handle_key`] for a list with keys of its own. The filter line also takes the
     /// editing keys of the chat input, where the list has no use for them.
     pub fn handle_own_key(&mut self, event: KeyEvent) -> Did {
@@ -131,13 +123,12 @@ impl<T: PickerItem> ListPicker<T> {
             (Some(Asks::Again(question)), _) => Some(question),
             (None, _) => None,
         };
-        let own = Key::from_event(event).and_then(|pressed| {
-            let own = self.keys.iter().find(|own| own.key == pressed).cloned();
-            own.or_else(|| PickKey::built_in(pressed))
-        });
-        if let Some(own) = own {
+        if let Some(own) = self.own_key(event) {
             return self.run(own, asked);
         }
+        let Some(s) = self.state.as_mut() else {
+            return Did::Closed;
+        };
         if !s.navigate(event) && s.search.handle_key(event) == EditResult::Changed {
             s.update_search_and_clamp();
         }
@@ -191,8 +182,8 @@ impl<T: PickerItem> ListPicker<T> {
         let Some(s) = self.state.as_ref() else {
             return Did::Closed;
         };
-        let press = Press {
-            key,
+        let did = PickDid::Key {
+            key: key.notation(),
             row: self.selected_item().and_then(T::row_id).cloned(),
             query: s.search.value().to_owned(),
             text,
@@ -200,12 +191,13 @@ impl<T: PickerItem> ListPicker<T> {
         if then != Then::Stay {
             self.close();
         }
-        Did::Pressed(press)
+        Did::Pressed(did)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::RowId;
     use super::*;
     use crate::components::buffer_text;
     use crate::components::scrollbar::ScrollOwner;
@@ -329,8 +321,8 @@ mod tests {
     }
 
     fn pressed(key: &str, row: Option<&str>, query: &str, text: Option<&str>) -> Did {
-        Did::Pressed(Press {
-            key: named(key),
+        Did::Pressed(PickDid::Key {
+            key: key.into(),
             row: row.map(|key| id(key, 0)),
             query: query.into(),
             text: text.map(str::to_owned),
@@ -587,6 +579,41 @@ mod tests {
         assert!(screen.contains(" $0.10  task "), "{screen}");
         assert!(screen.contains("  Running "), "{screen}");
         assert!(screen.contains(" 2 of 3 "), "{screen}");
+    }
+
+    #[test_case("<CR>", None => true          ; "enter")]
+    #[test_case(DELETE, None => true          ; "a_key_of_the_list")]
+    #[test_case("a", None => false            ; "typing")]
+    #[test_case("<Down>", None => false       ; "moving")]
+    #[test_case("<Esc>", None => false        ; "leaving")]
+    #[test_case(REFRESH, Some(RENAME) => false ; "a_letter_of_a_new_name")]
+    #[test_case(ENTER, Some(RENAME) => true   ; "the_end_of_a_new_name")]
+    fn a_key_that_acts_is_known_ahead(key: &str, asks: Option<&str>) -> bool {
+        let mut picker = opened(rows(&["a"]));
+        if let Some(asks) = asks {
+            press(&mut picker, asks);
+        }
+        picker.acts(named(key).into())
+    }
+
+    /// As in a list by tags, where one file has a row for each of its own.
+    #[test]
+    fn rows_with_the_key_of_the_selected_one_are_tinted() {
+        let twice = Row {
+            id: Some(id("a", 1)),
+            ..row("a again")
+        };
+        let mut picker = opened(vec![row("a"), row("b"), twice]);
+        let mut terminal = Terminal::new(TestBackend::new(SCREEN.0, SCREEN.1)).unwrap();
+        terminal.draw(|f| _ = picker.view(f, f.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen = buffer_text(buffer);
+        let style_of = |label: &str| {
+            let before = &screen[..screen.find(label).unwrap()];
+            let cell = &buffer.content()[before.chars().count()];
+            (cell.fg, cell.bg)
+        };
+        assert_ne!(style_of("a again"), style_of("b"));
     }
 
     #[test_case("spinner:accent", Cadence::SPINNER ; "spinning")]

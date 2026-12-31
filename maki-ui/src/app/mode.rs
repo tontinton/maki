@@ -7,9 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::agent::apply_change;
 use crate::components::DisplayMessage;
 use crate::theme;
-use maki_lua::agent_autocmd::HostEvent;
 use maki_protocol::{ConfigChange, Mode as SessionMode, SessionConfig};
-use maki_providers::{Model, ThinkingOption};
+use maki_providers::Model;
 use maki_storage::StateDir;
 use maki_storage::plans;
 use ratatui::style::{Color, Modifier, Style};
@@ -158,7 +157,6 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::plan(content, path.clone()));
         self.offer_plan_form(&path);
-        self.fire_session_event(HostEvent::PlanReady { path: &path });
         true
     }
 
@@ -271,24 +269,14 @@ impl App {
     }
 
     /// Whether the tab has yet to show the level its host puts with the model the user
-    /// picked last. Plugins hear of a model and its level together.
+    /// picked last.
+    #[cfg(test)]
     pub(crate) fn is_switching(&self) -> bool {
         self.attached_queue().is_some_and(|queue| {
             let shown = queue.shown_config();
             let is_behind = shown.is_some_and(|it| it.thinking != self.state.asked.thinking);
             queue.is_switching() || is_behind
         })
-    }
-
-    /// The levels the model takes here, of those the host offers.
-    pub(super) fn thinking_options(&self) -> Vec<ThinkingOption> {
-        let mut options = self.state.model.thinking_options();
-        let mut models = self.view.models.iter();
-        let told = models.find(|told| told.spec == self.state.asked.model);
-        if let Some(levels) = told.and_then(|told| told.levels.as_ref()) {
-            options.retain(|option| levels.iter().any(|level| level == option.name));
-        }
-        options
     }
 
     pub(super) fn mode_label(&self) -> (Cow<'static, str>, Style) {

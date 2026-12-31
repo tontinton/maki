@@ -222,8 +222,7 @@ fn a_print_session_resumes_with_all_it_did() {
     assert_eq!(chat.model_id.as_deref(), Some(HELPER_MODEL));
     assert_eq!(chat.cost, Some(HELPER_COST));
     assert_eq!(chat.task_status(), TaskStatus::Done);
-    let tasks = serde_json::to_value(app.tasks()).unwrap();
-    assert!(tasks[1][ENDED_AT_KEY].is_u64());
+    assert!(app.view.tasks()[0].ended_at.is_some());
 
     app.active_chat = 1;
     let shown = rendered(&mut app);

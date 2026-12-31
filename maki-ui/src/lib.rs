@@ -53,7 +53,6 @@ use std::time::Instant;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use maki_acp::RemoteHost;
-use maki_agent::session::StoreError;
 use maki_agent::{CancelToken, SessionMailbox};
 use maki_config::UiConfig;
 use maki_lua::PackPlan;
@@ -146,13 +145,6 @@ impl OpenSession {
             Ok(Self::loaded(session, claim))
         })
         .await
-    }
-
-    /// For a session no tab opens. The host stores it, and the write lands
-    /// before this returns, so a caller told the id already finds it in a
-    /// listing.
-    pub(crate) fn store(self, storage: &StateDir) -> Result<MakiId, StoreError> {
-        storage_writer::store_unopened(self.session, &self.claim, storage)
     }
 }
 

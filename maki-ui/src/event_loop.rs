@@ -13,7 +13,7 @@ use std::future::{Future, pending, ready};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
@@ -25,51 +25,42 @@ use crossterm::event::{
 };
 use futures::future::{LocalBoxFuture, join_all, select_all};
 use maki_acp::{LinkState, RemoteHost};
-use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
-use maki_agent::{CancelToken, McpConfigErrors, SessionMailbox, Transcript, UiWaker};
+use maki_agent::{CancelToken, McpConfigErrors, SessionMailbox, UiWaker};
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
-use maki_lua::agent_autocmd::HostEvent;
-use maki_lua::session_snapshot::{
-    MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
-    SessionSnapshot,
-};
 use maki_lua::{
-    EventHandle, HintReader, InputMode, InputRequest, InputRulesReader, Key, KeymapReader,
-    LuaCommandReader, ModelRequest, PackCommand, PackPreparation, PlanRequest, SessionEndReason,
-    SessionRequest, TaskRequest, UiAction, UiReply, WinEvent, fetch_provider_usage,
+    EventHandle, InputMode, InputRequest, InputRulesReader, Key, KeymapReader, LuaCommandReader,
+    PackCommand, PackPreparation, SessionEndReason, UiAction, UiReply,
 };
 use maki_protocol::{
-    ApiError, CompactionStage, ConfigChange, ListFilter, OpenSession as HostedSession, RunCause,
-    RunOutcome, SessionApi, SessionEvent, SessionInfo, SessionView,
+    ApiError, CompactionStage, ConfigChange, OpenSession as HostedSession, RunCause, RunOutcome,
+    SessionApi, SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, UiAnswer, UiCallId,
 };
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::provider::login_model;
 use maki_providers::{Model, ModelError, ModelTier, Role};
-use maki_server::{AttachingHost, stored_title};
+use maki_server::AttachingHost;
+use maki_storage::StateDir;
 use maki_storage::id::{MakiId, MakiIdParseError};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::sessions::SessionError;
-use maki_storage::{StateDir, blocking};
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
-use tokio_util::task::{AbortOnDropHandle, TaskTracker};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use crate::agent::{AgentDeps, HostUpdate, Left, RemoteTab, TabQueue, TabSession, TabStart};
-use crate::app::elsewhere::unknown_model;
-use crate::app::mode::Mode;
-use crate::app::tasks::TaskWatch;
+use crate::app::elsewhere::{STAYED_MSG, policy, unknown_model};
+use crate::app::plugin_calls::EditedCopy;
 use crate::app::{
-    App, Attention, Client, Msg, NOT_HERE_MSG, Notification, QueuedMessage, SubmitOutcome,
-    normalize_preview, session_has_content, turn_response,
+    App, Attention, Client, Msg, NOT_HERE_MSG, Notification, QueuedMessage, normalize_preview,
+    session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -85,7 +76,7 @@ use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, Claimed, LeftRemote, OpenSession, RemoteParams};
 
-use crate::storage_writer::{self, Pen, StorageWriter};
+use crate::storage_writer::{Pen, StorageWriter};
 use crate::terminal::{
     self, BlockedKind, ProgramResumeReporter, ProgramState, ProgramStatusReporter, cursor_style,
 };
@@ -94,14 +85,13 @@ use crate::terminal_image;
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
+const NO_TAB_BEHIND: &str = "a tab on another host opens only on screen";
 const SESSIONS_COMMAND: &str = "/sessions";
 /// Read by `plugins/sessions`.
 const SESSIONS_ON_LATEST: &str = "latest";
 const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
-const UNKNOWN_MODE_ERR: &str = "unknown mode; expected \"build\" or \"plan\"";
 const PACK_PANIC_ERR: &str = "the package command stopped unexpectedly";
 /// How long what plugins ask for waits for a tab that is behind what they heard. That
 /// takes a moment, but a host that hangs must not hold up the plugins of every tab.
@@ -169,8 +159,8 @@ pub struct EventLoopParams {
     pub background_wait: Option<Duration>,
     pub lua_command_reader: LuaCommandReader,
     pub keymap_reader: KeymapReader,
-    pub hint_reader: HintReader,
     pub input_rules_reader: InputRulesReader,
+    /// What plugins ask of the input box and the terminal. The host answers all else.
     pub ui_action_rx: UnboundedReceiver<UiAction>,
     pub ui_waker: UiWaker,
     pub lua_event_handle: EventHandle,
@@ -328,35 +318,12 @@ impl SessionStatus {
         }
     }
 
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Working => STATUS_WORKING,
-            Self::NeedsInput(_) => STATUS_NEEDS_INPUT,
-            Self::Idle => STATUS_IDLE,
-        }
-    }
-
     fn attention(&self) -> Option<&Attention> {
         match self {
             Self::NeedsInput(attention) => Some(attention),
             Self::Working | Self::Idle => None,
         }
     }
-}
-
-/// One entry of `maki.session.live()`.
-fn live_entry(app: &App, focused: bool) -> serde_json::Value {
-    let session = &app.state.session;
-    let status = SessionStatus::of(app);
-    json!({
-        "id": session.id,
-        "title": session.title,
-        "status": status.as_str(),
-        "attention": status.attention().map(Attention::message),
-        "resumable": session_has_content(session),
-        "updated_at": session.updated_at,
-        "focused": focused,
-    })
 }
 
 fn select_notification(
@@ -491,14 +458,6 @@ fn parse_session_id(id: &str) -> Result<MakiId, String> {
     id.parse().map_err(|e: MakiIdParseError| e.to_string())
 }
 
-fn parse_mode(mode: &str) -> Result<Mode, String> {
-    match mode {
-        MODE_BUILD => Ok(Mode::Build),
-        MODE_PLAN => Ok(Mode::Plan),
-        other => Err(format!("{UNKNOWN_MODE_ERR}, got {other:?}")),
-    }
-}
-
 /// A tab's end of its session, by where that runs.
 pub(crate) enum TabEnd {
     Here(TabSession),
@@ -550,15 +509,9 @@ pub(crate) struct SessionTab {
     /// The prompts another host never got. The user sees them in the chat, and once the
     /// session is over also as maki exits.
     unsent: Vec<String>,
-    last_status: SessionStatus,
-    last_title: String,
-    last_tasks: TaskWatch,
     pub(crate) notifications: RunNotificationState,
     /// Since when it is behind what plugins heard, see [`Self::holds_plugins_up`].
     behind_since: Option<Instant>,
-    /// Each `maki.model.set` that waits to hear what became of it, see
-    /// [`Self::answer_picks`].
-    picks: Vec<oneshot::Sender<UiReply>>,
     /// Looks up the model a login in this tab lands on. A pick made meanwhile
     /// in the same tab drops it.
     login: Option<AbortOnDropHandle<Result<String, ModelError>>>,
@@ -570,17 +523,12 @@ impl SessionTab {
     }
 
     fn on(app: App, end: TabEnd) -> Self {
-        let last_title = app.state.session.title.clone();
         Self {
             app,
             end,
             unsent: Vec::new(),
-            last_status: SessionStatus::Idle,
-            last_title,
-            last_tasks: TaskWatch::default(),
             notifications: RunNotificationState::default(),
             behind_since: None,
-            picks: Vec::new(),
             login: None,
         }
     }
@@ -595,30 +543,6 @@ impl SessionTab {
         }
         let behind_since = *self.behind_since.get_or_insert(now);
         now.duration_since(behind_since) < PLUGINS_WAIT
-    }
-
-    fn set(&mut self, (thinking, fast, context_window): PickedSettings) -> Result<(), String> {
-        if let Some(thinking) = thinking {
-            self.app.set_thinking(&thinking)?;
-        }
-        if let Some(fast) = fast {
-            self.app.set_fast(fast)?;
-        }
-        if let Some(tokens) = context_window {
-            self.app.change(ConfigChange::ContextWindow { tokens });
-        }
-        Ok(())
-    }
-
-    /// The host says which level goes with a model, so a plugin that picked one waits for
-    /// that.
-    fn answer_picks(&mut self) {
-        if self.app.is_switching() && !self.end.is_over() {
-            return;
-        }
-        for pick in self.picks.drain(..) {
-            let _ = pick.send(Ok(self.app.model_state()));
-        }
     }
 
     fn id(&self) -> MakiId {
@@ -644,7 +568,7 @@ impl SessionTab {
     }
 
     fn program_state(&self) -> (ProgramState, Option<String>) {
-        match &self.last_status {
+        match &SessionStatus::of(&self.app) {
             SessionStatus::NeedsInput(attention) => (
                 ProgramState::Blocked(blocked_kind(attention)),
                 Some(attention.message()),
@@ -709,7 +633,11 @@ pub(crate) fn follow_host(
     update: HostUpdate,
 ) -> Vec<Action> {
     match update {
-        HostUpdate::Session(told) => app.follow(*told, |event| notifications.follow(event)),
+        HostUpdate::Session(told) => {
+            app.follow(*told, |event| notifications.follow(event));
+            // What a plugin asked for acts ahead of the next word of the host.
+            return mem::take(&mut app.pending_actions);
+        }
         HostUpdate::Resync(resync) => {
             if !resync.attached {
                 notifications.resync(&resync.view);
@@ -809,7 +737,6 @@ struct SpawnCtx {
     custom_commands: Arc<[CustomCommand]>,
     lua_command_reader: LuaCommandReader,
     keymap_reader: KeymapReader,
-    hint_reader: HintReader,
     input_rules_reader: InputRulesReader,
     lua_event_handle: EventHandle,
     mcp_config_errors: McpConfigErrors,
@@ -850,7 +777,6 @@ impl SpawnCtx {
             self.mcp_config_errors.clone(),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
-            self.hint_reader.clone(),
             self.input_rules_reader.clone(),
             Arc::clone(&self.storage_writer),
             self.ui_config.clone(),
@@ -917,19 +843,12 @@ fn resolve_model(policy: &ModelPolicy, spec: &str) -> Result<Model, String> {
     Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))
 }
 
-/// A plugin polling a slug needs the instance a session is signed in with,
-/// whatever tab it is in, so the host answers.
-async fn provider_usage_reply(host: Arc<AttachingHost>, slug: String) -> UiReply {
-    let provider = host.provider(&slug).await?;
-    fetch_provider_usage(provider.as_ref(), &slug).await
-}
-
 pub(crate) struct EventLoop<'t> {
     terminal: &'t mut Tui,
     sessions: Vec<SessionTab>,
     focused: usize,
-    /// The `(session, task)` pair whose transcript was on screen last frame.
-    last_focus: Option<(MakiId, Arc<str>)>,
+    /// The session that was on screen last frame.
+    last_focus: Option<MakiId>,
     /// The mode `ModeChanged` last announced, one for all tabs.
     last_mode: InputMode,
     focus: Focus,
@@ -951,10 +870,7 @@ pub(crate) struct EventLoop<'t> {
     /// requests in `queued_focus`, so they land in the order they were made,
     /// as they did when each one read inline.
     opening: Option<AbortOnDropHandle<Box<OpenedSession>>>,
-    queued_focus: VecDeque<(MakiId, oneshot::Sender<UiReply>)>,
-    /// Writes to sessions no tab has open, which shutdown waits for like it
-    /// waits for the storage writer.
-    stored_writes: TaskTracker,
+    queued_focus: VecDeque<(MakiId, Asker)>,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
     /// The session another host opens for the tab of `/new` or `/fork`.
@@ -974,40 +890,23 @@ struct OpeningThere {
     /// The session of a fork runs beside the one it came from. A new one takes its place.
     is_fork: bool,
     draft: Option<String>,
+    /// The plugin that wants the user there.
+    asker: Option<Asker>,
     task: Option<AbortOnDropHandle<OpenedThere>>,
 }
 
-/// A focus that reads a stored session.
-struct PendingFocus {
-    reply_tx: oneshot::Sender<UiReply>,
-    /// The tab focused when it was asked, the only one it may take over.
+/// A plugin that asked for another session, and waits to hear how that went.
+#[derive(Clone)]
+struct Asker {
+    /// The tab it asked, the only one the session may take over.
     from: MakiId,
+    call: UiCallId,
+    /// The session goes on screen, or else into a tab behind that.
+    focus: bool,
 }
 
 /// A stored session a focus read off the loop, for the loop to bring up.
-struct OpenedSession(PendingFocus, Result<OpenSession, String>);
-
-/// Who hears how a model pick went.
-enum PickOrigin {
-    /// The model picker or a login, which flash a failure.
-    Picker,
-    /// `maki.model.set`, whose settings go on top of the new model before it answers.
-    Lua {
-        settings: PickedSettings,
-        reply_tx: oneshot::Sender<UiReply>,
-    },
-}
-
-/// The thinking level, fast mode and the context window, each if it is to change.
-type PickedSettings = (Option<String>, Option<bool>, Option<Option<u32>>);
-
-/// A session `maki.session.new` opens in a tab, which answers with its id.
-struct CreatedSession {
-    open: OpenSession,
-    prompt: Option<String>,
-    focus: bool,
-    reply_tx: oneshot::Sender<UiReply>,
-}
+struct OpenedSession(Asker, Result<OpenSession, String>);
 
 /// One item from any of the event loop's sources; `None` from `next_wake`
 /// means the wait timed out (animation/idle tick).
@@ -1015,9 +914,8 @@ enum Wake {
     Input(Event),
     InputGone,
     Ui(UiAction),
-    /// Nothing to handle. The tick after every wake is what reads plugin
-    /// windows.
-    PluginWindow,
+    /// Nothing to handle. The tick after every wake takes in what plugins changed.
+    Plugins,
     /// Nothing to handle either. The tick takes in what the worker finished
     /// for the chat input.
     Decor,
@@ -1144,21 +1042,6 @@ async fn open_stored(
         .map_err(|e| format!("Failed to load session: {e}"))?;
     open.hold_queued_prompts();
     Ok(open)
-}
-
-/// A session another process owns is refused as busy. The writer is only
-/// borrowed for the moment it takes to queue this, or a shutdown meanwhile
-/// could not drain it.
-async fn delete_stored(
-    id: MakiId,
-    writer: Weak<StorageWriter>,
-    let_go: impl Future<Output = ()>,
-    done: impl FnOnce(Result<(), SessionError>) + Send + 'static,
-) {
-    let_go.await;
-    if let Some(writer) = writer.upgrade() {
-        writer.delete(id, None, done);
-    }
 }
 
 /// The first host update or model of a login from any session.
@@ -1298,7 +1181,6 @@ impl<'t> EventLoop<'t> {
             background_wait,
             lua_command_reader,
             keymap_reader,
-            hint_reader,
             input_rules_reader,
             ui_action_rx,
             ui_waker,
@@ -1329,7 +1211,6 @@ impl<'t> EventLoop<'t> {
             custom_commands: Arc::clone(host.commands()),
             lua_command_reader,
             keymap_reader,
-            hint_reader,
             input_rules_reader,
             lua_event_handle,
             mcp_config_errors,
@@ -1368,7 +1249,10 @@ impl<'t> EventLoop<'t> {
                 args: SESSIONS_ON_LATEST.into(),
                 bang: false,
             };
-            app.execute_command(command, 0);
+            // The host opens nothing before it knows the size.
+            let Rect { width, height, .. } = size_of(terminal);
+            app.tell_sight(width, height, true);
+            app.execute_command(command);
         }
         if !ctx.mcp_config_errors.is_empty() {
             let msg = format!("MCP config error: {}", ctx.mcp_config_errors);
@@ -1435,7 +1319,6 @@ impl<'t> EventLoop<'t> {
             custom_commands: Arc::from([]),
             lua_command_reader: LuaCommandReader::empty(),
             keymap_reader: KeymapReader::empty(),
-            hint_reader: HintReader::empty(),
             input_rules_reader: InputRulesReader::empty(),
             lua_event_handle: EventHandle::detached(),
             mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
@@ -1511,7 +1394,6 @@ impl<'t> EventLoop<'t> {
             pack: None,
             opening: None,
             queued_focus: VecDeque::new(),
-            stored_writes: TaskTracker::new(),
             cwd_lost: false,
             opening_there: None,
             left: Vec::new(),
@@ -1556,7 +1438,7 @@ impl<'t> EventLoop<'t> {
     }
 
     async fn serve(&mut self, initial_prompt: Option<String>) -> Result<()> {
-        self.tell_screen();
+        self.tell_sight();
         if let Some(prompt) = initial_prompt {
             let sub = Submission {
                 text: prompt,
@@ -1583,10 +1465,10 @@ impl<'t> EventLoop<'t> {
                 }
                 Err(e) => break Err(e),
             }
-            self.tell_screen();
+            self.tell_sight();
             for rt in &mut self.sessions {
                 rt.app.sync_host();
-                rt.answer_picks();
+                let _ = rt.app.tell_plugins();
             }
             let paint_in = last_paint.map_or(Duration::ZERO, |at| {
                 FRAME_BUDGET.saturating_sub(at.elapsed())
@@ -1595,6 +1477,8 @@ impl<'t> EventLoop<'t> {
                 if let Err(e) = self.paint() {
                     break Err(e);
                 }
+                // A window hears its size from the frame that drew it.
+                let _ = self.focused_app().tell_plugins();
                 last_paint = Some(Instant::now());
                 input_owed = false;
             }
@@ -1641,14 +1525,11 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Ahead of all the user does at that size. The plugins of this process ask for it.
-    fn tell_screen(&mut self) {
-        if self.ctx.here().is_some() {
-            return;
-        }
+    /// Ahead of all the user does there.
+    fn tell_sight(&mut self) {
         let Rect { width, height, .. } = self.terminal_area();
-        for rt in &mut self.sessions {
-            rt.app.tell_screen(width, height);
+        for (idx, rt) in self.sessions.iter_mut().enumerate() {
+            rt.app.tell_sight(width, height, idx == self.focused);
         }
     }
 
@@ -1681,7 +1562,7 @@ impl<'t> EventLoop<'t> {
             biased;
             event = self.input.next() => event.map_or(Wake::InputGone, Wake::Input),
             action = next_or_pending(&mut self.ui_action_rx), if hears_plugins => Wake::Ui(action),
-            () = self.ui_waker.woken() => Wake::PluginWindow,
+            () = self.ui_waker.woken() => Wake::Plugins,
             () = decor_worker::wakes().woken() => Wake::Decor,
             Some(warning) = self.warn_rx.recv() => Wake::Warn(warning),
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
@@ -1699,15 +1580,13 @@ impl<'t> EventLoop<'t> {
             Wake::Input(ev) => self.handle_input(ev),
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
-            Wake::PluginWindow | Wake::Decor => {}
+            Wake::Plugins | Wake::Decor => {}
             Wake::Host(i, update) => self.handle_host(i, update),
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
-            Wake::LoggedIn(i, Ok(spec)) => self.change_model(i, spec, PickOrigin::Picker),
-            Wake::LoggedIn(_, Err(error)) => {
-                self.refuse_pick(PickOrigin::Picker, error.to_string());
-            }
+            Wake::LoggedIn(i, Ok(spec)) => self.change_model(i, spec),
+            Wake::LoggedIn(_, Err(error)) => self.focused_app().flash(error.to_string()),
             Wake::ModelsDiscovered => self.rebuild_models(),
             Wake::Link => self.note_link(),
             Wake::OpenedThere(opened) => self.finish_open_there(*opened),
@@ -1771,6 +1650,7 @@ impl<'t> EventLoop<'t> {
         }
         self.replay_typeahead();
         self.end_lost_sessions();
+        self.close_deleted_sessions();
         self.drop_unwanted_opening();
         dirty
     }
@@ -1797,25 +1677,19 @@ impl<'t> EventLoop<'t> {
             }
         }
 
-        // Only an announcer for Lua, not a second authority. Diffing is the
-        // sturdiest way to fire the autocmd however the model got changed.
         for rt in &mut self.sessions {
             rt.app.refresh();
-            rt.app.emit_model_change();
         }
 
         // These only fire Lua autocmds. Anything a handler does comes back
         // as a `UiAction` on the next wake, which repaints then.
-        self.emit_focus_changes();
+        self.announce_input_of_another_tab();
         self.sessions[self.focused]
             .app
             .announce_mode(&mut self.last_mode);
-        self.emit_status_changes();
-        self.emit_title_changes();
         for rt in &mut self.sessions {
             rt.app.settle_stranded_parts();
         }
-        self.emit_task_changes();
         self.emit_notifications();
         self.emit_program_status();
         self.emit_program_resume();
@@ -1835,69 +1709,18 @@ impl<'t> EventLoop<'t> {
         Ok((dirty, input))
     }
 
+    /// What acts on the box or the terminal at once. The host has all else.
     fn handle_ui_action(&mut self, action: UiAction) {
         match action {
-            UiAction::FlashFor { text: msg, .. } => {
-                self.focused_app().flash(msg);
-            }
             UiAction::SetWindowTitle(title) => {
                 if let Err(error) = terminal::set_window_title(&title) {
                     warn!(%error, "failed to set window title");
                 }
             }
-            UiAction::OpenEditor { path, reply_tx, .. } => {
-                let code = self.open_editor(self.focused, &path);
-                let _ = reply_tx.send(code);
-            }
-            UiAction::OpenWin {
-                session,
-                buf,
-                config,
-                keys,
-                focus,
-                event_tx,
-                cmd_rx,
-                client: _,
-            } => {
-                let Some(idx) = self.tab_of(session) else {
-                    debug!(session = ?session, "open_win for a session open in no tab, closed");
-                    let _ = event_tx.send(WinEvent::Close);
-                    return;
-                };
-                self.sessions[idx]
-                    .app
-                    .float_mgr
-                    .open_claiming(buf, config, keys, focus, event_tx, cmd_rx);
-            }
-            UiAction::Session { req, reply_tx, .. } => {
-                self.handle_session_request(req, reply_tx);
-            }
-            UiAction::ExportSession { id, reply_tx } => match self.position(id) {
-                Some(idx) => {
-                    let _ = reply_tx.send(Ok(self.sessions[idx].app.export()));
-                }
-                None => self
-                    .answer_from_disk(id, reply_tx, |session| Ok(SessionExport::stored(session))),
-            },
-            UiAction::Model { req, reply_tx, .. } => self.handle_model_request(req, reply_tx),
-            UiAction::ProviderUsage { slug, reply_tx } => {
-                let Some(host) = self.ctx.here().cloned() else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let _ = reply_tx.send(provider_usage_reply(host, slug).await);
-                });
-            }
             UiAction::Input { req, reply_tx } => {
                 let (reply, actions) = self.handle_input_request(req);
                 let _ = reply_tx.send(reply);
                 self.dispatch(self.focused, actions);
-            }
-            UiAction::Task { req, reply_tx, .. } => {
-                let _ = reply_tx.send(self.handle_task_request(req));
-            }
-            UiAction::Plan { req, reply_tx, .. } => {
-                let _ = reply_tx.send(self.handle_plan_request(req));
             }
             UiAction::WinSaveView { reply_tx } => {
                 let _ = reply_tx.send(self.focused_app().win_view());
@@ -1957,16 +1780,13 @@ impl<'t> EventLoop<'t> {
                     }
                 }
             }
-            // The end of the call comes on the session's stream.
-            UiAction::PluginTaskEvent { .. } => {}
-            // Only a session host hears of these.
-            UiAction::CommandDone { .. } | UiAction::OpenPick { .. } => {}
+            _ => debug!("a plugin asked the terminal for what its host answers"),
         }
     }
 
     /// Exits with the editor's status code; `-1` (flashed on the session's
     /// app) when the editor could not be launched.
-    fn open_editor(&mut self, idx: usize, path: &std::path::Path) -> i32 {
+    fn open_editor(&mut self, idx: usize, path: &Path) -> i32 {
         let result = {
             let _pause = self.input.pause();
             terminal::open_in_editor(path, self.terminal)
@@ -1981,73 +1801,22 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn emit_status_changes(&mut self) {
-        let handle = &self.ctx.lua_event_handle;
-        for (i, rt) in self.sessions.iter_mut().enumerate() {
-            let status = SessionStatus::of(&rt.app);
-            if status == rt.last_status {
-                continue;
+    fn edit_for_plugin(&mut self, idx: usize, call: UiCallId, path: &Path, text: Option<String>) {
+        let Some(text) = text else {
+            let code = self.open_editor(idx, path);
+            let answer = UiAnswer::Edited { code, text: None };
+            return self.sessions[idx].app.answer_call(call, answer);
+        };
+        match EditedCopy::of(path, text) {
+            Ok(copy) => {
+                let code = self.open_editor(idx, copy.path());
+                self.sessions[idx].app.edited_copy(call, code, copy);
             }
-            rt.last_status = status;
-            handle.fire(
-                Some(&rt.id()),
-                HostEvent::SessionStatusChanged {
-                    title: &rt.app.state.session.title,
-                    status: rt.last_status.as_str(),
-                    attention: rt.last_status.attention().map(Attention::message),
-                    focused: i == self.focused,
-                },
-            );
-        }
-    }
-
-    /// `/rename` and title auto-generation change the title without touching
-    /// the status diff above, so the title gets its own diff per frame.
-    fn emit_title_changes(&mut self) {
-        let handle = &self.ctx.lua_event_handle;
-        for (i, rt) in self.sessions.iter_mut().enumerate() {
-            if rt.app.state.session.title == rt.last_title {
-                continue;
+            Err(why) => {
+                let answer = UiAnswer::Refused { why };
+                self.sessions[idx].app.answer_call(call, answer);
             }
-            rt.last_title = rt.app.state.session.title.clone();
-            handle.fire(
-                Some(&rt.id()),
-                HostEvent::SessionTitleChanged {
-                    title: &rt.last_title,
-                    focused: i == self.focused,
-                },
-            );
         }
-    }
-
-    /// One diff per frame covers every path that finishes, cancels or errors a
-    /// chat, so none of them has to remember to fire an event.
-    fn emit_task_changes(&mut self) {
-        let handle = &self.ctx.lua_event_handle;
-        for rt in &mut self.sessions {
-            let session_id = rt.app.state.session.id;
-            rt.last_tasks
-                .diff(session_id, rt.app.task_states(), |task| {
-                    handle.fire(
-                        Some(&session_id),
-                        HostEvent::TaskStatusChanged {
-                            id: task.id,
-                            name: task.name,
-                            status: task.status.into(),
-                            plugin: task.plugin.map(|plugin| &**plugin),
-                        },
-                    );
-                });
-        }
-    }
-
-    /// Called only after the cancel went out, so a handler that checks
-    /// `maki.agent.list()` already finds a stopped plugin task gone.
-    fn emit_task_stopped(&self, idx: usize, id: &str, plugin: Option<&str>) {
-        self.ctx.lua_event_handle.fire(
-            Some(&self.sessions[idx].app.state.session.id),
-            HostEvent::TaskStopped { id, plugin },
-        );
     }
 
     fn emit_notifications(&mut self) {
@@ -2110,197 +1879,14 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// One diff per frame covers the session picker, the chat cycling keys
-    /// and `maki.task.focus`, so none of them has to remember to fire an
-    /// event. A session switch is a task switch too, so `TaskFocusChanged`
-    /// always follows `SessionFocusChanged`.
-    ///
-    /// A switch also republishes the input the newly focused tab holds. Only
-    /// the focused session ticks, so a background tab never diffs its own
-    /// input, and without the announcement a handler keeps acting on the text
-    /// of the tab it came from.
-    fn emit_focus_changes(&mut self) {
-        let rt = &self.sessions[self.focused];
-        let current = (rt.id(), rt.app.active_task_id());
-        if self.last_focus.as_ref() == Some(&current) {
-            return;
-        }
-        let previous_session = self.last_focus.replace(current.clone()).map(|(id, _)| id);
-        let (session_id, task_id) = current;
-        let switched = previous_session.is_some() && previous_session != Some(session_id);
-        let eh = &self.ctx.lua_event_handle;
-        if previous_session != Some(session_id) {
-            eh.fire(
-                Some(&session_id),
-                HostEvent::SessionFocusChanged {
-                    previous_session_id: previous_session.map(|id| id.to_string()),
-                },
-            );
-        }
-        eh.fire(
-            Some(&session_id),
-            HostEvent::TaskFocusChanged { id: &task_id },
-        );
-        if switched {
+    /// One diff per frame covers whatever brings another session to the front. Only the
+    /// focused tab ticks, so one in the background never diffs its own input, and without
+    /// this a handler keeps acting on the text of the tab it came from.
+    fn announce_input_of_another_tab(&mut self) {
+        let id = self.sessions[self.focused].id();
+        let last = self.last_focus.replace(id);
+        if last.is_some_and(|last| last != id) {
             self.focused_app().announce_input();
-        }
-    }
-
-    /// `List` replies from a background task (the scan can be slow); every
-    /// other request is answered synchronously by the event loop, which owns
-    /// the live runtimes.
-    fn handle_session_request(&mut self, req: SessionRequest, reply_tx: oneshot::Sender<UiReply>) {
-        match req {
-            SessionRequest::List => {
-                let storage = self.ctx.storage.clone();
-                spawn_blocking(move || {
-                    let cwd = std::env::current_dir().unwrap_or_default();
-                    let reply = AppSession::list(&cwd.to_string_lossy(), &storage)
-                        .map_err(|e| e.to_string())
-                        .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
-                    let _ = reply_tx.send(reply);
-                });
-            }
-            // Deletes run on the storage writer thread after any queued
-            // flushes, so the loop never blocks on disk and a queued save
-            // cannot resurrect the files.
-            SessionRequest::Delete { id } => {
-                let id = match parse_session_id(&id) {
-                    Ok(id) => id,
-                    Err(e) => {
-                        let _ = reply_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let open = self.position(id);
-                if open == Some(self.focused) {
-                    let _ = reply_tx.send(Err(DELETE_FOCUSED_ERR.into()));
-                    return;
-                }
-                let done = move |res: Result<(), SessionError>| {
-                    let reply = match res {
-                        Ok(()) => Ok(json!(true)),
-                        Err(e) if e.is_not_found() => Ok(json!(true)),
-                        Err(e) => Err(e.to_string()),
-                    };
-                    let _ = reply_tx.send(reply);
-                };
-                match open {
-                    // Sealed first, so nothing its agent still says brings it back.
-                    Some(i) => {
-                        let mut rt = self.remove_runtime(i);
-                        rt.app.end_for_plugins(SessionEndReason::Delete);
-                        let TabEnd::Here(session) = rt.end else {
-                            return;
-                        };
-                        session.cancel_all();
-                        rt.app.saved.delete(done);
-                        if let Some(focused) = self.sessions[self.focused].end.here_mut() {
-                            focused.take_leaving(session);
-                        }
-                    }
-                    None => {
-                        let writer = Arc::downgrade(&self.ctx.storage_writer);
-                        let let_go = self.until_let_go(id);
-                        self.stored_writes
-                            .spawn(delete_stored(id, writer, let_go, done));
-                    }
-                }
-            }
-            SessionRequest::Live => {
-                let list: Vec<_> = self
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, rt)| live_entry(&rt.app, i == self.focused))
-                    .collect();
-                let _ = reply_tx.send(Ok(json!(list)));
-            }
-            SessionRequest::Current => {
-                let _ = reply_tx.send(Ok(json!(self.sessions[self.focused].id())));
-            }
-            // A stored session is read from disk, off the loop like `List`.
-            SessionRequest::Read { id } => {
-                let id = match id.as_deref().map(parse_session_id).transpose() {
-                    Ok(id) => id,
-                    Err(e) => {
-                        let _ = reply_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let live = match id {
-                    None => Ok(self.focused),
-                    Some(id) => self.position(id).ok_or(id),
-                };
-                match live {
-                    Ok(idx) => {
-                        let _ = reply_tx.send(Ok(self.session_snapshot_json(idx)));
-                    }
-                    Err(id) => self.answer_from_disk(id, reply_tx, |session| {
-                        serde_json::to_value(SessionSnapshot::stored(&session))
-                            .map_err(|e| e.to_string())
-                    }),
-                }
-            }
-            SessionRequest::New {
-                transcript,
-                prompt,
-                focus,
-            } => self.create_session(*transcript, prompt, focus, reply_tx),
-            SessionRequest::Prompt { id, text } => {
-                let idx = match id {
-                    None => Ok(self.focused),
-                    Some(id) => parse_session_id(&id).and_then(|id| {
-                        self.position(id)
-                            .ok_or_else(|| format!("{NOT_LIVE_ERR}: {id}"))
-                    }),
-                };
-                let _ = reply_tx.send(idx.and_then(|idx| self.submit_text(idx, text)));
-            }
-            SessionRequest::Focus { id } => match parse_session_id(&id) {
-                Ok(id) => self.focus_session(id, reply_tx),
-                Err(e) => {
-                    let _ = reply_tx.send(Err(e));
-                }
-            },
-            // Resolved by id like the rest: a plan form row asking for build
-            // mode fires for the session whose plan landed, which may be in
-            // the background.
-            SessionRequest::SetMode { id, mode } => {
-                let reply = parse_mode(&mode).and_then(|mode| {
-                    let idx = self.resolve_session_index(id.as_deref())?;
-                    self.sessions[idx].app.set_mode(mode);
-                    Ok(json!(true))
-                });
-                let _ = reply_tx.send(reply);
-            }
-            SessionRequest::SetTitle { id, title } => {
-                let title = stored_title(&title).map_err(str::to_owned);
-                let (id, title) = match parse_session_id(&id).and_then(|id| Ok((id, title?))) {
-                    Ok(named) => named,
-                    Err(e) => {
-                        let _ = reply_tx.send(Err(e));
-                        return;
-                    }
-                };
-                if let Some(i) = self.position(id) {
-                    self.sessions[i].app.set_title(title);
-                    let _ = reply_tx.send(Ok(json!(true)));
-                    return;
-                }
-                // No tab has it, so the claim the host takes is the only writer.
-                let storage = self.ctx.storage.clone();
-                let let_go = self.until_let_go(id);
-                self.stored_writes.spawn(async move {
-                    let_go.await;
-                    let reply =
-                        blocking(move || storage_writer::retitle_unopened(id, title, &storage))
-                            .await
-                            .map(|()| json!(true))
-                            .map_err(|e| e.to_string());
-                    let _ = reply_tx.send(reply);
-                });
-            }
         }
     }
 
@@ -2333,164 +1919,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn terminal_area(&self) -> Rect {
-        self.terminal.size().map(Rect::from).unwrap_or_default()
-    }
-
-    /// Lua acts on the focused session, the same target the model picker
-    /// writes to.
-    fn handle_model_request(&mut self, req: ModelRequest, reply_tx: oneshot::Sender<UiReply>) {
-        let reply = match req {
-            ModelRequest::Get => Ok(self.focused_app().model_state()),
-            ModelRequest::Available => {
-                let available = self.ctx.available_models.load();
-                Ok(json!(
-                    available
-                        .as_deref()
-                        .map(|list| list.specs.as_slice())
-                        .unwrap_or(&[])
-                ))
-            }
-            ModelRequest::Set {
-                spec: Some(spec),
-                thinking,
-                fast,
-                context_window,
-            } => {
-                let settings = (thinking, fast, context_window);
-                let origin = PickOrigin::Lua { settings, reply_tx };
-                return self.change_model(self.focused, spec, origin);
-            }
-            ModelRequest::Set {
-                spec: None,
-                thinking,
-                fast,
-                context_window,
-            } => {
-                let settings = (thinking, fast, context_window);
-                return self.apply_settings(self.focused, settings, reply_tx);
-            }
-        };
-        let _ = reply_tx.send(reply);
-    }
-
-    /// Route a plan-surface request to the session it names, or the focused
-    /// one when it names none. Plan state is per session, so a plugin woken
-    /// by a background tab's `PlanReady` would otherwise read the wrong plan.
-    fn handle_plan_request(&mut self, req: PlanRequest) -> UiReply {
-        let idx = self.resolve_session_index(req.session())?;
-        match req {
-            PlanRequest::Read { .. } => Ok(self.sessions[idx].app.plan_snapshot()),
-        }
-    }
-
-    fn handle_task_request(&mut self, req: TaskRequest) -> UiReply {
-        match req {
-            TaskRequest::List => Ok(json!(self.focused_app().tasks())),
-            TaskRequest::Focus { id } => self.focused_app().focus_task(&id).map(|()| json!(true)),
-            TaskRequest::Remove { id } => self.focused_app().remove_task(&id).map(|()| json!(true)),
-            TaskRequest::Stop { id, session } => {
-                let action = self.focused_app().stop_task_in_session(&id, &session)?;
-                self.dispatch(self.focused, vec![action]);
-                Ok(json!(true))
-            }
-        }
-    }
-
-    fn submit_text(&mut self, idx: usize, text: String) -> UiReply {
-        let msg = QueuedMessage {
-            text,
-            images: Vec::new(),
-        };
-        match self.sessions[idx].app.submit_prompt(msg) {
-            SubmitOutcome::Started(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("started"))
-            }
-            SubmitOutcome::Queued => Ok(json!("queued")),
-            SubmitOutcome::Rejected(e) => Err(e.into()),
-        }
-    }
-
-    /// Without `prompt` or `focus` the session is only stored, and the reply
-    /// waits for the write. Otherwise it opens in a tab, whose host stores it.
-    fn create_session(
-        &mut self,
-        transcript: Transcript,
-        prompt: Option<String>,
-        focus: bool,
-        reply_tx: oneshot::Sender<UiReply>,
-    ) {
-        let inherits_model = transcript.model.is_none();
-        let open = match self.sessions[self.focused].app.session_from(transcript) {
-            Ok(open) => open,
-            Err(e) => {
-                let _ = reply_tx.send(Err(e));
-                return;
-            }
-        };
-        if prompt.is_none() && !focus {
-            let storage = self.ctx.storage.clone();
-            self.stored_writes.spawn_blocking(move || {
-                let reply = open.store(&storage).map(|id| json!(id));
-                let _ = reply_tx.send(reply.map_err(|e| e.to_string()));
-            });
-            return;
-        }
-        let (model, fallback) = if inherits_model {
-            let focused = &self.sessions[self.focused].app.state;
-            (focused.catalog_model().clone(), None)
-        } else {
-            self.ctx.session_model(&open.session.model)
-        };
-        let created = CreatedSession {
-            open,
-            prompt,
-            focus,
-            reply_tx,
-        };
-        self.show_created(created, &model, fallback);
-    }
-
-    fn show_created(&mut self, created: CreatedSession, model: &Model, fallback: Option<String>) {
-        let CreatedSession {
-            open,
-            prompt,
-            focus,
-            reply_tx,
-        } = created;
-        let Some(host) = self.ctx.here() else {
-            return;
-        };
-        let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
-        let id = self.sessions[idx].id();
-        maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(&id.to_string()));
-        if let Some(reason) = fallback {
-            self.sessions[idx].app.flash(reason);
-        }
-        if let Some(prompt) = prompt {
-            let _ = self.submit_text(idx, prompt);
-        }
-        if focus {
-            self.set_focused(idx);
-        }
-        let _ = reply_tx.send(Ok(json!(id)));
-    }
-
-    /// Reads a session no tab has open off the loop, without claiming it, so
-    /// one another maki holds still answers.
-    fn answer_from_disk<T: Send + 'static>(
-        &self,
-        id: MakiId,
-        reply_tx: oneshot::Sender<Result<T, String>>,
-        answer: impl FnOnce(AppSession) -> Result<T, String> + Send + 'static,
-    ) {
-        let storage = self.ctx.storage.clone();
-        spawn_blocking(move || {
-            let reply = AppSession::read_only(id, &storage)
-                .map_err(|e| e.to_string())
-                .and_then(answer);
-            let _ = reply_tx.send(reply);
-        });
+        size_of(self.terminal)
     }
 
     fn until_let_go(&self, id: MakiId) -> impl Future<Output = ()> + Send + use<> {
@@ -2501,53 +1930,6 @@ impl<'t> EventLoop<'t> {
 
     fn position(&self, id: MakiId) -> Option<usize> {
         self.sessions.iter().position(|rt| rt.id() == id)
-    }
-
-    /// No session means the focused tab. A session that is open in no tab
-    /// has none, and the request should not land on some other tab instead.
-    fn tab_of(&self, session: Option<MakiId>) -> Option<usize> {
-        match session {
-            None => Some(self.focused),
-            Some(id) => self.position(id),
-        }
-    }
-
-    /// A plugin holding the id of a tab that has since closed gets
-    /// `session not live` back, so it knows to stop.
-    fn resolve_session_index(&self, id: Option<&str>) -> Result<usize, String> {
-        let session = id.map(parse_session_id).transpose()?;
-        self.tab_of(session).ok_or_else(|| NOT_LIVE_ERR.into())
-    }
-
-    /// The totals live on the session, so a plugin that reloads mid run keeps
-    /// the accounting it would lose by summing `TurnEnd` payloads itself.
-    fn session_snapshot_json(&self, idx: usize) -> serde_json::Value {
-        let rt = &self.sessions[idx];
-        let app = &rt.app;
-        let snapshot = SessionSnapshot {
-            id: rt.id().to_string(),
-            cwd: app.state.session.cwd.clone(),
-            title: Some(app.state.session.title.clone()),
-            model: app.state.model.spec(),
-            mode: if app.state.mode == Mode::Plan {
-                MODE_PLAN
-            } else {
-                MODE_BUILD
-            },
-            thinking: Some(app.state.thinking.to_string()),
-            fast: Some(app.state.fast),
-            status: SessionStatus::of(app).as_str(),
-            focused: idx == self.focused,
-            updated_at: app.state.session.updated_at,
-            queue: Some(SessionQueueSnapshot {
-                count: app.queue.text_messages().len(),
-            }),
-            usage: app.state.token_usage,
-            context_size: app.state.context_size,
-            context_window: Some(app.state.model.context_window),
-            cost: app.state.cost,
-        };
-        json!(snapshot)
     }
 
     /// The single place that removes a runtime: keeps `focused` pointing at
@@ -2582,36 +1964,60 @@ impl<'t> EventLoop<'t> {
         self.sessions.len() - 1
     }
 
-    /// Focus a live session, or read a stored one off the loop and bring it up
+    /// Goes to a live session, or reads a stored one off the loop and brings it up
     /// once [`Wake::SessionOpened`] lands, see [`Self::show_opened`].
-    fn focus_session(&mut self, id: MakiId, reply_tx: oneshot::Sender<UiReply>) {
+    fn focus_session(&mut self, id: MakiId, asker: Asker) {
         if self.opening.is_some() {
-            self.queued_focus.push_back((id, reply_tx));
+            self.queued_focus.push_back((id, asker));
             return;
         }
         if let Some(i) = self.position(id) {
-            self.set_focused(i);
-            let _ = reply_tx.send(Ok(json!(true)));
-            return;
+            self.answer_asker(&asker, UiAnswer::Done);
+            if asker.focus {
+                self.set_focused(i);
+            }
+            return self.opening_is_over(&asker);
         }
-        let focus = PendingFocus {
-            reply_tx,
-            from: self.sessions[self.focused].id(),
-        };
+        if asker.focus
+            && let Some(from) = self.position(asker.from)
+        {
+            let app = &mut self.sessions[from].app;
+            app.awaits_opening(asker.call.clone());
+        }
         let opened = open_stored(id, self.ctx.storage.clone(), self.until_let_go(id));
         self.opening = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            Box::new(OpenedSession(focus, opened.await))
+            Box::new(OpenedSession(asker, opened.await))
         })));
+    }
+
+    /// On the session that asked, so ahead of leaving it.
+    fn answer_asker(&mut self, asker: &Asker, answer: UiAnswer) {
+        if let Some(from) = self.position(asker.from) {
+            let app = &mut self.sessions[from].app;
+            if asker.focus && answer == UiAnswer::Done {
+                app.looks_at(None);
+            }
+            app.answer_call(asker.call.clone(), answer);
+        }
+    }
+
+    /// What was typed meanwhile goes on, in whichever tab has the keyboard by now.
+    fn opening_is_over(&mut self, asker: &Asker) {
+        for rt in &mut self.sessions {
+            rt.app.opening_is_over(&asker.call);
+        }
     }
 
     fn finish_open(&mut self, answer: Option<Box<OpenedSession>>) {
         match answer.map(|answer| *answer) {
-            Some(OpenedSession(focus, Ok(open))) => {
+            Some(OpenedSession(asker, Ok(open))) => {
                 let (model, fallback) = self.ctx.session_model(&open.session.model);
-                self.show_opened(open, focus, &model, fallback);
+                self.show_opened(open, &asker, &model, fallback);
+                self.opening_is_over(&asker);
             }
-            Some(OpenedSession(focus, Err(e))) => {
-                let _ = focus.reply_tx.send(Err(e));
+            Some(OpenedSession(asker, Err(why))) => {
+                self.answer_asker(&asker, UiAnswer::Refused { why });
+                self.opening_is_over(&asker);
             }
             None => {}
         }
@@ -2622,9 +2028,9 @@ impl<'t> EventLoop<'t> {
     /// one that has to wait for one too.
     fn next_focus(&mut self) {
         while self.opening.is_none()
-            && let Some((id, reply_tx)) = self.queued_focus.pop_front()
+            && let Some((id, asker)) = self.queued_focus.pop_front()
         {
-            self.focus_session(id, reply_tx);
+            self.focus_session(id, asker);
         }
     }
 
@@ -2635,12 +2041,14 @@ impl<'t> EventLoop<'t> {
     fn show_opened(
         &mut self,
         open: OpenSession,
-        focus: PendingFocus,
+        asker: &Asker,
         model: &Model,
         fallback: Option<String>,
     ) {
+        self.answer_asker(asker, UiAnswer::Done);
         let focused = &self.sessions[self.focused];
-        if focused.id() == focus.from
+        let idx = if asker.focus
+            && focused.id() == asker.from
             && SessionStatus::of(&focused.app) == SessionStatus::Idle
             && focused.app.is_blank()
         {
@@ -2648,14 +2056,68 @@ impl<'t> EventLoop<'t> {
             let app = &mut self.sessions[idx].app;
             let claimed = app.apply_loaded_session(open, model);
             self.sessions[idx].attach(claimed);
+            idx
         } else if let Some(host) = self.ctx.here() {
             let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
-            self.set_focused(idx);
-        }
+            if asker.focus {
+                self.set_focused(idx);
+            }
+            idx
+        } else {
+            return;
+        };
         if let Some(reason) = fallback {
-            self.focused_app().flash(reason);
+            self.sessions[idx].app.flash(reason);
         }
-        let _ = focus.reply_tx.send(Ok(json!(true)));
+    }
+
+    /// Goes where a plugin wants the user, on whichever host that is.
+    fn open_for_plugin(&mut self, idx: usize, call: UiCallId, session: SessionId, focus: bool) {
+        let from = self.sessions[idx].id();
+        let asker = Asker { from, call, focus };
+        let id = match parse_session_id(&session.0) {
+            Ok(id) => id,
+            Err(why) => return self.answer_asker(&asker, UiAnswer::Refused { why }),
+        };
+        if self.ctx.here().is_some() {
+            return self.focus_session(id, asker);
+        }
+        let is_known = self.position(id).is_some();
+        if !focus {
+            let why = NO_TAB_BEHIND.to_owned();
+            let answer = match is_known {
+                true => UiAnswer::Done,
+                false => UiAnswer::Refused { why },
+            };
+            return self.answer_asker(&asker, answer);
+        }
+        if let Some(why) = self.sessions[idx].app.cannot_open().filter(|_| !is_known) {
+            let why = why.to_owned();
+            return self.answer_asker(&asker, UiAnswer::Refused { why });
+        }
+        let request = HostedSession::Resume {
+            id: session,
+            cwd: None,
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        self.open_there(idx, request, None, Some(asker));
+    }
+
+    /// One the user deletes in `/sessions` while a tab in the background has it. The one in
+    /// front stays, as something has to.
+    fn close_deleted_sessions(&mut self) {
+        for idx in (0..self.sessions.len()).rev() {
+            if idx != self.focused && self.sessions[idx].app.is_deleted() {
+                let closed = self.remove_runtime(idx);
+                if let TabEnd::Here(closed) = closed.end
+                    && let Some(focused) = self.sessions[self.focused].end.here_mut()
+                {
+                    focused.take_leaving(closed);
+                }
+            }
+        }
     }
 
     /// Handles one input event plus any leftover produced while coalescing
@@ -2795,22 +2257,6 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// The settings of `maki.model.set`, on top of whatever model the session is on by now.
-    fn apply_settings(
-        &mut self,
-        idx: usize,
-        settings: PickedSettings,
-        reply_tx: oneshot::Sender<UiReply>,
-    ) {
-        let tab = &mut self.sessions[idx];
-        match tab.set(settings) {
-            Ok(()) => tab.picks.push(reply_tx),
-            Err(error) => {
-                let _ = reply_tx.send(Err(error));
-            }
-        }
-    }
-
     /// Discovery landed, so each tab reads its model off the catalog again:
     /// its window and prices may only be known now. The host reads them
     /// again itself as each run starts.
@@ -2864,7 +2310,7 @@ impl<'t> EventLoop<'t> {
         let app = &mut self.sessions[idx].app;
         let needs_no_session = matches!(
             action,
-            Action::OpenElsewhere { .. } | Action::ListSessions { .. } | Action::ListFiles { .. }
+            Action::OpenElsewhere { .. } | Action::ListFiles { .. }
         );
         match action.reach() {
             Reach::NotYet => app.flash(NOT_HERE_MSG.into()),
@@ -2883,13 +2329,7 @@ impl<'t> EventLoop<'t> {
             Action::CancelAgent { run_id } => self.sessions[idx].cancel(run_id),
             Action::CancelSubagent { tool_use_id } => {
                 let queue = self.sessions[idx].end.queue();
-                queue.cancel_subagent(tool_use_id.clone());
-                self.emit_task_stopped(idx, &tool_use_id, None);
-            }
-            Action::CancelPluginTask { id, plugin } => {
-                let chat = self.sessions[idx].app.state.session.id;
-                self.ctx.lua_event_handle.stop_task(chat, &id);
-                self.emit_task_stopped(idx, &id, Some(&plugin));
+                queue.cancel_subagent(tool_use_id);
             }
             Action::Rewind(cursor) => self.sessions[idx].app.send_rewind(cursor),
             Action::AnswerAsk { ask, answer } => {
@@ -2901,18 +2341,21 @@ impl<'t> EventLoop<'t> {
             Action::NewSession(claimed) => self.sessions[idx].attach(claimed),
             Action::StopTask(call) => self.sessions[idx].end.queue().stop_task(call),
             Action::OpenFork(open) => self.open_fork(idx, *open),
-            Action::OpenElsewhere { request, draft } => self.open_there(idx, *request, draft),
-            Action::ListSessions { cwd, reply } => self.ask_there(reply, |host| async move {
-                let filter = ListFilter {
-                    cwd: Some(cwd),
-                    live_only: false,
-                };
-                host.list(filter).await
-            }),
+            Action::OpenElsewhere { request, draft } => {
+                self.open_there(idx, *request, draft, None);
+            }
+            Action::OpenSession {
+                call,
+                session,
+                focus,
+            } => self.open_for_plugin(idx, call, session, focus),
+            Action::EditForPlugin { call, path, text } => {
+                self.edit_for_plugin(idx, call, &path, text);
+            }
             Action::ListFiles { search, reply } => {
                 self.ask_there(reply, |host| async move { host.files(search).await });
             }
-            Action::ChangeModel(spec) => self.change_model(self.focused, spec, PickOrigin::Picker),
+            Action::ChangeModel(spec) => self.change_model(self.focused, spec),
             Action::RebuildModel => self.reconnect_models(None),
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
             Action::AssignTier(spec, tier) => {
@@ -3000,20 +2443,17 @@ impl<'t> EventLoop<'t> {
     /// The host connects the model at the session's next run. One it
     /// cannot reach fails that run, and the tab takes back the model the
     /// session kept.
-    fn change_model(&mut self, idx: usize, spec: String, origin: PickOrigin) {
-        self.sessions[idx].login = None;
-        match resolve_model(&self.ctx.model_policy, &spec) {
-            Ok(model) => self.apply_pick(idx, spec, model.spec(), origin),
-            Err(error) => self.refuse_pick(origin, error),
-        }
-    }
-
-    /// The one explicit pick, which is why it alone writes the last-used file.
+    ///
+    /// It is the one explicit pick here, which is why it alone writes the last-used file.
     /// Opening an old session must not change what the next `maki` starts on.
-    fn apply_pick(&mut self, idx: usize, spec: String, picked: String, origin: PickOrigin) {
-        self.sessions[idx].app.change(ConfigChange::Model {
-            model: picked.clone(),
-        });
+    fn change_model(&mut self, idx: usize, spec: String) {
+        self.sessions[idx].login = None;
+        let model = match resolve_model(&self.ctx.model_policy, &spec) {
+            Ok(model) => model.spec(),
+            Err(error) => return self.focused_app().flash(error),
+        };
+        let picked = model.clone();
+        self.sessions[idx].app.change(ConfigChange::Model { model });
         self.ctx
             .picker_memory
             .record_recent(&spec, &self.ctx.model_policy);
@@ -3021,18 +2461,6 @@ impl<'t> EventLoop<'t> {
             persist_model(dir, &picked);
             push_recent(dir, &spec);
         });
-        if let PickOrigin::Lua { settings, reply_tx } = origin {
-            self.apply_settings(idx, settings, reply_tx);
-        }
-    }
-
-    fn refuse_pick(&mut self, origin: PickOrigin, error: String) {
-        match origin {
-            PickOrigin::Picker => self.focused_app().flash(error),
-            PickOrigin::Lua { reply_tx, .. } => {
-                let _ = reply_tx.send(Err(error));
-            }
-        }
     }
 
     /// Prepares a package command as a task.
@@ -3089,7 +2517,7 @@ impl<'t> EventLoop<'t> {
             return;
         };
         match builtin.default_model {
-            Some(spec) => self.change_model(idx, spec.to_owned(), PickOrigin::Picker),
+            Some(spec) => self.change_model(idx, spec.to_owned()),
             None => {
                 let policy = Arc::clone(&self.ctx.model_policy);
                 let lookup = tokio::spawn(async move { login_model(&slug, &policy).await });
@@ -3189,15 +2617,6 @@ impl<'t> EventLoop<'t> {
         if let Some(host) = self.ctx.here() {
             host.seal_sessions();
         }
-        // Ahead of the writer, which a delete that waited for a host just now
-        // still goes to.
-        self.stored_writes.close();
-        if timeout(AGENT_SHUTDOWN_TIMEOUT, self.stored_writes.wait())
-            .await
-            .is_err()
-        {
-            warn!("stored session writes did not finish within {AGENT_SHUTDOWN_TIMEOUT:?}");
-        }
         let writer = &self.ctx.storage_writer;
         let unsaved = writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await;
         let storage_drain_ms = lap();
@@ -3222,11 +2641,20 @@ impl<'t> EventLoop<'t> {
 /// On the sessions of another host.
 impl EventLoop<'_> {
     /// A tab next to this one shares the connection.
-    fn open_there(&mut self, idx: usize, request: HostedSession, draft: Option<String>) {
+    fn open_there(
+        &mut self,
+        idx: usize,
+        request: HostedSession,
+        draft: Option<String>,
+        asker: Option<Asker>,
+    ) {
         if let HostedSession::Resume { id, .. } = &request
             && let Ok(id) = id.0.parse::<MakiId>()
             && let Some(at) = self.position(id)
         {
+            if let Some(asker) = &asker {
+                self.answer_asker(asker, UiAnswer::Done);
+            }
             return self.set_focused(at);
         }
         let Backend::There(there) = &self.ctx.backend else {
@@ -3241,6 +2669,7 @@ impl EventLoop<'_> {
             from: app.state.session.id,
             is_fork,
             draft,
+            asker,
             task: Some(AbortOnDropHandle::new(opening)),
         });
     }
@@ -3260,8 +2689,17 @@ impl EventLoop<'_> {
             Some(Err(error)) => Err(self.describe(&error)),
             None => Err(NO_NEXT.to_owned()),
         };
+        let is_wanted = self.sessions[from].app.is_awaiting_next();
+        if let Some(asker) = &opening.asker {
+            let answer = match &opened {
+                Ok(_) if is_wanted => UiAnswer::Done,
+                Ok(_) => refused_by_user(),
+                Err(why) => UiAnswer::Refused { why: why.clone() },
+            };
+            self.answer_asker(asker, answer);
+        }
         let mut next = match opened {
-            Ok(next) if self.sessions[from].app.is_awaiting_next() => next,
+            Ok(next) if is_wanted => next,
             // The user took it back as it came.
             Ok(next) => return self.leave_tab(next),
             Err(why) => return self.sessions[from].app.no_next(why),
@@ -3364,7 +2802,10 @@ impl EventLoop<'_> {
         };
         let from = self.sessions.iter().find(|rt| rt.id() == opening.from);
         if !from.is_some_and(|rt| rt.app.is_awaiting_next()) {
-            self.opening_there = None;
+            let opening = self.opening_there.take();
+            if let Some(asker) = opening.and_then(|opening| opening.asker) {
+                self.answer_asker(&asker, refused_by_user());
+            }
         }
     }
 
@@ -3398,6 +2839,15 @@ impl EventLoop<'_> {
             result,
         }
     }
+}
+
+fn refused_by_user() -> UiAnswer {
+    let why = STAYED_MSG.to_owned();
+    UiAnswer::Refused { why }
+}
+
+fn size_of(terminal: &Tui) -> Rect {
+    terminal.size().map(Rect::from).unwrap_or_default()
 }
 
 fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
@@ -3743,27 +3193,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_live_entry_names_the_prompt_and_whether_the_session_resumes() {
-        let mut app = test_app();
-        let blank = live_entry(&app, true);
-        assert_eq!(blank["status"], STATUS_IDLE);
-        assert!(blank["attention"].is_null());
-        assert_eq!(blank["resumable"], false);
-
-        app.state
-            .session_mut()
-            .push_message(Message::user(USER_TEXT.into()));
-        ask_tool_permission(&mut app, ASKED_TOOL);
-        let waiting = live_entry(&app, true);
-        let asked = Attention::Permission {
-            tool: Some(ASKED_TOOL.into()),
-        };
-        assert_eq!(waiting["status"], STATUS_NEEDS_INPUT);
-        assert_eq!(waiting["attention"], asked.message());
-        assert_eq!(waiting["resumable"], true);
-    }
-
     const PACK_ANSWER: &str = "prepared";
 
     #[tokio::test]
@@ -3798,22 +3227,12 @@ mod tests {
     /// Longer than any retry of a claim. The clock is paused.
     const HOLDS_ON: Duration = Duration::from_secs(5);
 
-    /// What the event loop does with a session of the list.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Picked {
-        Open,
-        Delete,
-    }
-
     /// The host of a session a tab left writes its end for longer than a claim
     /// is tried for, and the user hears what holds it up.
-    #[test_case(Picked::Open ; "to_open")]
-    #[test_case(Picked::Delete ; "to_delete")]
     #[tokio::test(start_paused = true)]
-    async fn a_session_a_tab_left_is_waited_for(picked: Picked) {
+    async fn a_session_a_tab_left_is_waited_for() {
         let dir = TempDir::new().unwrap();
         let storage = StateDir::from_path(dir.path().to_path_buf());
-        let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
         let mut session = AppSession::new(&test_model().spec(), CWD);
         session.push_message(Message::user(USER_TEXT.into()));
         let id = session.id;
@@ -3823,16 +3242,8 @@ mod tests {
         let (host, left) = CancelToken::new();
         let (tell, mut told) = unbounded_channel();
         let let_go = until_let_go(Some(left), tell);
-        let (weak, dir) = (Arc::downgrade(&writer), storage.clone());
-        let mut answer = tokio::spawn(async move {
-            if picked == Picked::Open {
-                return open_stored(id, dir, let_go).await.map(drop);
-            }
-            let (done, deleted) = oneshot::channel();
-            let done = |result| drop(done.send(result));
-            delete_stored(id, weak, let_go, done).await;
-            deleted.await.unwrap().map_err(|error| error.to_string())
-        });
+        let opens = open_stored(id, storage.clone(), let_go);
+        let mut answer = tokio::spawn(async move { opens.await.map(drop) });
         let waited = timeout(HOLDS_ON, &mut answer).await;
         assert!(waited.is_err(), "{NOT_WAITED_FOR}");
         assert_eq!(told.recv().await.as_deref(), Some(LEAVING_MSG));
@@ -3840,8 +3251,6 @@ mod tests {
         drop(held);
         host.cancel();
         assert_eq!(answer.await.unwrap(), Ok(()), "{NOT_LET_GO}");
-        let is_stored = AppSession::read_only(id, &storage).is_ok();
-        assert_eq!(is_stored, picked == Picked::Open);
     }
 
     const QUEUED: &str = "and now the tests";
@@ -3913,13 +3322,13 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_open_wait_keeps_the_read() {
         let (go_tx, go_rx) = oneshot::channel::<()>();
-        let (reply_tx, _reply_rx) = oneshot::channel();
         let mut opening = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             go_rx.await.unwrap();
             Box::new(OpenedSession(
-                PendingFocus {
-                    reply_tx,
+                Asker {
                     from: MakiId::generate(),
+                    call: UiCallId(PACK_ANSWER.into()),
+                    focus: true,
                 },
                 Err(OPEN_ERROR.to_owned()),
             ))

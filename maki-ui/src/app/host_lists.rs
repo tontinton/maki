@@ -1,25 +1,17 @@
-//! What the plugins of this machine show in windows of their own, for a tab on another
-//! host: the sessions of its folder, its files behind an `@`, and the todo list. And what
-//! only the host of a session knows of its providers: their names, and what is left of the
-//! quota.
+//! The files of another host behind an `@`, and what only the host of a session knows of its
+//! providers: their names, and what is left of the quota.
 
 use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::FileIndex;
-use maki_protocol::{
-    FileSearch, FoundFiles, ModelInfo, OpenSession, SessionId, SessionSummary, StartConfig,
-};
-use ratatui::text::Line;
+use maki_protocol::{FileSearch, FoundFiles, ModelInfo};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
-use super::elsewhere::policy;
-use super::{App, InputWriter, MAIN_CHAT};
+use super::{App, InputWriter};
 use crate::components::input::InputAction;
 use crate::components::question_form::one_line;
-use crate::components::session_picker::SessionPickerAction;
-use crate::components::todo_panel::TodoPanel;
 use crate::components::{Action, Reply};
 use crate::repaint::Dirty;
 
@@ -58,7 +50,6 @@ impl<T> Asked<T> {
 }
 
 pub(super) struct HostLists {
-    sessions: Asked<Vec<SessionSummary>>,
     /// What the host found last, for the open file picker. That narrows it at once as the
     /// user types, and the answer of the host takes its place.
     files: FileIndex,
@@ -67,18 +58,15 @@ pub(super) struct HostLists {
     searched: Option<String>,
     /// An `@` opened the file picker, and is still in the box.
     is_mention: bool,
-    pub(super) todos: TodoPanel,
 }
 
 impl Default for HostLists {
     fn default() -> Self {
         Self {
-            sessions: Asked::default(),
             files: FileIndex::detached(""),
             found: Asked::default(),
             searched: None,
             is_mention: false,
-            todos: TodoPanel::default(),
         }
     }
 }
@@ -94,45 +82,6 @@ pub(super) fn provider_names(models: &[ModelInfo]) -> HashMap<String, String> {
 }
 
 impl App {
-    pub(super) fn open_sessions(&mut self) -> Vec<Action> {
-        if let Some(why) = self.cannot_open() {
-            self.flash(why.into());
-            return vec![];
-        }
-        let cwd = self.state.session.cwd.clone().into();
-        let Some(elsewhere) = &mut self.elsewhere else {
-            return vec![];
-        };
-        self.session_picker.open();
-        let reply = elsewhere.lists.sessions.ask();
-        vec![Action::ListSessions { cwd, reply }]
-    }
-
-    pub(super) fn pick_session(&mut self, action: SessionPickerAction) -> Vec<Action> {
-        let current = SessionId(self.state.session.id.to_string());
-        let id = match action {
-            SessionPickerAction::Open(id) if id != current => id,
-            SessionPickerAction::New => return self.new_elsewhere(),
-            SessionPickerAction::Open(_) | SessionPickerAction::Consumed => return vec![],
-        };
-        if let Some(why) = self.cannot_open() {
-            self.flash(why.into());
-            return vec![];
-        }
-        self.set_active_chat(MAIN_CHAT);
-        let request = OpenSession::Resume {
-            id,
-            cwd: None,
-            policy: policy(),
-            config: StartConfig::default(),
-            mcp_servers: Vec::new(),
-        };
-        vec![Action::OpenElsewhere {
-            request: Box::new(request),
-            draft: None,
-        }]
-    }
-
     /// Over the files of the host. `false` while it is out of reach.
     pub(super) fn open_hosts_files(&mut self) -> bool {
         if let Some(why) = self.out_of_reach() {
@@ -152,6 +101,9 @@ impl App {
     /// Whether `key` is an `@` that starts a word, which goes into the box and opens the
     /// file picker over it.
     pub(super) fn starts_mention(&mut self, key: KeyEvent) -> bool {
+        if self.elsewhere.is_none() {
+            return false;
+        }
         let is_typed = key.code == KeyCode::Char(MENTION)
             && !key
                 .modifiers
@@ -224,58 +176,9 @@ impl App {
         }
     }
 
-    /// Takes in what the host answered and asks what the pickers need next. Ahead of the
-    /// ticks of the file picker and the windows, which draw it.
-    pub(super) fn tick_host_lists(&mut self) -> Dirty {
-        if self.elsewhere.is_none() {
-            return Dirty::NO;
-        }
-        self.tick_sessions() | self.tick_hosts_files() | self.tick_todos() | self.tick_task_list()
-    }
-
-    /// `false` without a list to show or hide.
-    pub(super) fn toggle_todos(&mut self) -> bool {
-        let elsewhere = self.elsewhere.as_mut();
-        elsewhere.is_some_and(|it| it.lists.todos.toggle())
-    }
-
-    pub(super) fn todos_hint(&self) -> Option<Line<'static>> {
-        self.elsewhere.as_ref()?.lists.todos.hint()
-    }
-
-    fn tick_todos(&mut self) -> Dirty {
-        let task = self.active_task_id();
-        let Some(elsewhere) = &mut self.elsewhere else {
-            return Dirty::NO;
-        };
-        elsewhere.lists.todos.sync(&task, &mut self.float_mgr)
-    }
-
-    fn tick_sessions(&mut self) -> Dirty {
-        let Some(elsewhere) = &mut self.elsewhere else {
-            return Dirty::NO;
-        };
-        let asked = &mut elsewhere.lists.sessions;
-        if !self.session_picker.is_open() {
-            *asked = Asked::default();
-            return Dirty::NO;
-        }
-        match asked.answer() {
-            None => return Dirty::NO,
-            Some(Ok(told)) => {
-                let current = SessionId(self.state.session.id.to_string());
-                self.session_picker.show(told, &current);
-            }
-            Some(Err(why)) => {
-                self.session_picker.close();
-                self.flash(why);
-            }
-        }
-        Dirty::YES
-    }
-
-    /// The picker draws what `files` has, so nothing here owes a frame but a refusal.
-    fn tick_hosts_files(&mut self) -> Dirty {
+    /// Takes in what the host found and asks for what the file picker needs next, ahead of
+    /// its tick. It draws what `files` has, so nothing here owes a frame but a refusal.
+    pub(super) fn tick_hosts_files(&mut self) -> Dirty {
         let Some(elsewhere) = &mut self.elsewhere else {
             return Dirty::NO;
         };

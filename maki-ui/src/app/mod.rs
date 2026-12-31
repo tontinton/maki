@@ -11,19 +11,19 @@ mod alone;
 mod btw;
 mod commands;
 pub(crate) mod elsewhere;
-mod float_feed;
 mod host_lists;
 mod host_windows;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
 mod plan_form;
+pub(crate) mod plugin_calls;
+mod plugin_picker;
 mod queue;
 mod session;
 mod session_events;
 pub(crate) mod session_state;
 pub(crate) mod shell;
-mod task_list;
 pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -52,7 +52,6 @@ use crate::components::help_modal::HelpModal;
 use crate::components::host_forms::HostForms;
 use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
 use crate::components::keybindings::key;
-use crate::components::list_picker::ListPicker;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
@@ -65,7 +64,6 @@ use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::scrollbar::{self, ScrollOwner, ScrollTarget};
 use crate::components::search_modal::{SearchAction, SearchModal};
-use crate::components::session_picker::SessionPicker;
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::usage_modal::UsageModal;
@@ -81,27 +79,26 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
-use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedBuf, SharedMessages};
+use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedMessages};
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
-    BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
-    InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
-    KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
-    PluginReach, WinView, is_reserved,
+    BuiltinAction, ChatItem, EventHandle, InputDecorate, InputEdit, InputMarks, InputMode,
+    InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key, KeymapReader, LuaCommandReader,
+    PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission, PluginReach, WinView,
+    is_reserved,
 };
 use maki_protocol::{
     AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, SessionId, SessionView, ShellId,
     ToolCallId,
 };
 use maki_providers::models_cache::ModelList;
-use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
+use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model};
 use maki_server::PluginFeed;
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
-use maki_storage::model::{persist_expanded_providers, persist_thinking};
-use maki_storage::sessions::StoredThinking;
+use maki_storage::model::persist_expanded_providers;
 
 use crate::storage_writer::{Recorder, StorageWriter, Waiting};
 use ratatui::layout::{Position, Rect};
@@ -115,6 +112,7 @@ pub(crate) use elsewhere::Client;
 use elsewhere::Elsewhere;
 pub(crate) use elsewhere::NOT_HERE_MSG;
 use host_windows::HostWindows;
+pub(crate) use host_windows::clean;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
@@ -124,12 +122,14 @@ use mouse::EDGE_SCROLL_LINES;
 #[cfg(test)]
 use plan_form::PlanAction;
 use plan_form::PlanAnswers;
-pub(crate) use queue::{MessageQueue, SubmitOutcome};
+use plugin_picker::PluginPicker;
+pub(crate) use queue::MessageQueue;
+#[cfg(test)]
+pub(crate) use queue::SubmitOutcome;
 pub(crate) use session::session_has_content;
 use session_state::SessionState;
 use shell::{SentLine, ShellPrefix, typed_as};
-use task_list::TaskRow;
-use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
+use typeahead::{Hold, Holder, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
 const CANCEL_MSG: &str = "Cancelled.";
 const MAIN_CHAT: usize = 0;
@@ -173,7 +173,6 @@ const PLAN_FORM_ANSWER_WAIT: Duration =
 const PLAN_ACTION_ANSWER_WAIT: Duration =
     Duration::from_secs(PLAN_ROW_HANDLER_DEADLINE.as_secs() + PLAN_FORM_QUEUE_SLACK_SECS);
 const FAST_UNSUPPORTED_MSG: &str = "Fast mode needs Anthropic Opus 4.6+ with an API key, or an eligible Codex model with a ChatGPT subscription";
-const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
 const FAST_ON_MSG: &str = "Fast mode: on";
 const FAST_PENDING_MSG: &str = "Fast mode: pending model discovery";
 const FAST_OFF_MSG: &str = "Fast mode: off";
@@ -238,7 +237,10 @@ pub(crate) const UNKNOWN_WRITER: &str = "a plugin";
 enum KeyboardOwner {
     /// Drawn above everything else, so it answers keys before anything else.
     Alert,
-    /// A focused floating Lua window, drawn under only [`Self::Alert`], so it
+    /// The list of a plugin, drawn over its windows. It has the rank of
+    /// [`Self::FocusedFloat`] against all that is under that, `<C-c>` included.
+    PluginPicker,
+    /// A focused floating Lua window, drawn under only those two, so it
     /// answers before the permission prompt, pack review and plan form. The
     /// one exception is `<C-c>`, which still denies a permission prompt under
     /// it, so a plugin that stopped reading keys cannot hang the tool call.
@@ -265,8 +267,6 @@ enum KeyboardOwner {
     FocusedSplit,
     Search,
     FilePicker,
-    SessionPicker,
-    TaskPicker,
     Queue,
     RewindPicker,
     ThemePicker,
@@ -602,9 +602,6 @@ pub struct App {
     /// so the user can delete it before its last events arrive. Those events
     /// would bring it back, so we drop them.
     pub(super) deleted_tasks: HashSet<String>,
-    /// Those of them whose work the host still has at it, by the call and the part
-    /// of it. It refuses to forget one until it ended.
-    pub(super) unforgotten: Vec<(ToolCallId, Option<String>)>,
     pub(crate) input_box: InputBox,
     pub(super) command_palette: CommandPalette,
     pub(super) theme_picker: ThemePicker,
@@ -623,14 +620,11 @@ pub struct App {
     pub(super) usage_modal: UsageModal,
     pub(super) btw_modal: BtwModal,
     pub(super) float_mgr: FloatManager,
-    /// Those of `float_mgr` that plugins on the host of the session opened.
+    /// Whose windows those of `float_mgr` are, on the host of the session.
     host_windows: HostWindows,
+    pub(super) plugin_picker: PluginPicker,
     pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
-    /// For a session on another host.
-    pub(super) session_picker: SessionPicker,
-    /// The same, with its tasks.
-    pub(super) task_picker: ListPicker<TaskRow>,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
     /// The other asks of a session on another host.
@@ -674,6 +668,8 @@ pub struct App {
     /// The session is in a run the tab stopped following, or between that and
     /// the next.
     root_cut: bool,
+    /// Somebody deleted the session.
+    is_deleted: bool,
     /// The text of a finished plan that is offered once the run of a result, which goes
     /// first, is over.
     plan_due: Option<String>,
@@ -712,10 +708,6 @@ pub struct App {
     /// How plugins hear of the session from its host. Silent for one the tab has yet to
     /// attach, and for one on another host.
     pub(crate) plugins: PluginFeed,
-    /// The spec Lua was last told about. Seeded with the live model rather
-    /// than the session's stored one: a restored session may name another
-    /// model, and the event loop swaps the live one in on the first tick.
-    announced_model_spec: String,
     /// The input Lua was last told about. A fast typist would otherwise wake
     /// every handler once per keystroke. A caret or a selection that moved on
     /// its own is reported once, and a frame that moved nothing is silent.
@@ -729,8 +721,6 @@ pub struct App {
     /// holds was last announced in an earlier frame.
     input_fired_this_frame: bool,
     pub(super) keymap_reader: KeymapReader,
-    pub(super) hint_reader: HintReader,
-    hints: Watch<HintSnapshot>,
     pub(super) input_rules_reader: InputRulesReader,
     input_rules: Watch<Vec<InputRule>>,
     pub(super) plan_answers: PlanAnswers,
@@ -755,7 +745,6 @@ impl App {
         mcp_config_errors: McpConfigErrors,
         lua_command_reader: LuaCommandReader,
         keymap_reader: KeymapReader,
-        hint_reader: HintReader,
         input_rules_reader: InputRulesReader,
         storage_writer: Arc<StorageWriter>,
         ui_config: UiConfig,
@@ -790,7 +779,6 @@ impl App {
             active_chat: 0,
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
-            unforgotten: Vec::new(),
             input_box,
             command_palette: CommandPalette::new(
                 custom_commands,
@@ -810,10 +798,9 @@ impl App {
             btw_modal: BtwModal::new(typewriter, ui_config.thinking_lines),
             float_mgr: FloatManager::new(),
             host_windows: HostWindows::default(),
+            plugin_picker: PluginPicker::default(),
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
-            session_picker: SessionPicker::new(),
-            task_picker: task_list::picker(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
             host_forms: HostForms::default(),
@@ -843,6 +830,7 @@ impl App {
             background_moves: BackgroundMoves::default(),
             view: SessionView::default(),
             root_cut: false,
+            is_deleted: false,
             plan_due: None,
             first_live: 0,
             #[cfg(test)]
@@ -863,13 +851,10 @@ impl App {
             permissions,
             lua_event_handle,
             plugins: PluginFeed::default(),
-            announced_model_spec: model.spec(),
             announced_input: InputAt::default(),
             input_writer: InputWriter::Untouched,
             input_fired_this_frame: false,
-            hints: Watch::seeded(hint_reader.load_full()),
             keymap_reader,
-            hint_reader,
             input_rules: Watch::seeded(input_rules),
             input_rules_reader,
             plan_answers: PlanAnswers::default(),
@@ -1039,81 +1024,12 @@ impl App {
         self.is_main_chat() && self.plan_form_open() && !self.host_forms.is_open()
     }
 
-    /// One diff per frame covers every way a model can change (the picker,
-    /// `/model`, `maki.model.set`, the provider fallback, loading another
-    /// session, which swaps `state` wholesale), so no path has to remember to
-    /// speak up. The spec alone decides: the background catalog fetch
-    /// re-stores the running model once it learns its context window, and a
-    /// hint has nothing new to draw for that. A switch waits for the level the
-    /// host puts with it.
-    pub(crate) fn emit_model_change(&mut self) {
-        let spec = self.state.model.spec();
-        if spec == self.announced_model_spec || self.is_switching() {
-            return;
-        }
-        let previous_spec = std::mem::replace(&mut self.announced_model_spec, spec);
-        self.fire_session_event(HostEvent::ModelChanged {
-            model: self.model_state(),
-            previous_spec,
-        });
-    }
-
-    /// Takes the spelling `maki.model.set` accepts, which is what the
-    /// `/thinking` plugin passes through. A blank {input} toggles.
-    ///
-    /// Stores the clamped value rather than the typed one, so the status bar
-    /// can never read `off` on a model that is really sending minimal effort.
-    ///
-    /// The value is also queued for disk here, and only here: the next run
-    /// seeds its sessions from it (`SessionDefaults`), the same way the model
-    /// is remembered. A clamp on model change is not the user's choice, so it
-    /// does not overwrite the file.
-    pub(crate) fn set_thinking(&mut self, input: &str) -> Result<ThinkingConfig, String> {
-        if !self.state.model.supports_thinking() {
-            return Err(THINKING_UNSUPPORTED_MSG.into());
-        }
-        // A model that can't turn thinking off stores `off` as its floor, which
-        // a toggle has to read as off again or it never turns thinking back on.
-        let current = Some(self.state.thinking)
-            .filter(|&thinking| thinking != ThinkingConfig::Off.clamped(&self.state.model))
-            .unwrap_or(ThinkingConfig::Off);
-        let level = ThinkingConfig::parse(input.trim(), current).map_err(str::to_owned)?;
-        let stored = StoredThinking::from(level.clamped(&self.state.model));
-        if self.elsewhere.is_none() {
-            self.storage_writer
-                .persist(move |dir| persist_thinking(dir, stored));
-        }
-        self.state.thinking_explicit = true;
-        self.change(ConfigChange::Thinking {
-            thinking: Some(stored.to_string()),
-        });
-        Ok(self.state.thinking)
-    }
-
     pub(crate) fn set_fast(&mut self, fast: bool) -> Result<(), String> {
         if fast && !self.state.model.may_have_fast() {
             return Err(FAST_UNSUPPORTED_MSG.into());
         }
         self.change(ConfigChange::Fast { on: fast });
         Ok(())
-    }
-
-    /// What `maki.model.get` hands to Lua.
-    pub(crate) fn model_state(&self) -> serde_json::Value {
-        let model = &self.state.model;
-        serde_json::json!({
-            "spec": model.spec(),
-            "id": model.id,
-            "provider": model.provider.to_string(),
-            "thinking": self.state.thinking.to_string(),
-            "thinking_shown": self.state.thinking.shown(model).to_string(),
-            "thinking_options": self.thinking_options(),
-            "fast": self.state.fast,
-            "supports_thinking": model.supports_thinking(),
-            "supports_fast": model.supports_fast(),
-            "context_window": model.context_window,
-            "context_window_override": self.state.context_window,
-        })
     }
 
     /// What `maki.ui.input` hands to Lua: text and offsets only. The terminal
@@ -1377,6 +1293,10 @@ impl App {
             .fire(Some(&self.state.session.id), event);
     }
 
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.is_deleted
+    }
+
     pub fn tick_error_expiry(&mut self) -> Dirty {
         if !self.status.is_error_expired() {
             return Dirty::NO;
@@ -1501,10 +1421,6 @@ impl App {
     /// A float or picker under {pos} takes the scroll, so it does not leak to
     /// the zone behind it.
     fn scroll_surface_at(&mut self, pos: Position, delta: i32) -> bool {
-        if self.float_mgr.is_open() && self.float_mgr.contains(pos) {
-            self.float_mgr.scroll(delta);
-            return true;
-        }
         macro_rules! try_picker {
             ($picker:expr) => {
                 if $picker.is_open() {
@@ -1515,9 +1431,12 @@ impl App {
                 }
             };
         }
+        try_picker!(self.plugin_picker);
+        if self.float_mgr.is_open() && self.float_mgr.contains(pos) {
+            self.float_mgr.scroll(delta);
+            return true;
+        }
         try_picker!(self.file_picker);
-        try_picker!(self.session_picker);
-        try_picker!(self.task_picker);
         try_picker!(self.rewind_picker);
         try_picker!(self.theme_picker);
         try_picker!(self.model_picker);
@@ -1680,10 +1599,14 @@ impl App {
                 self.btw_modal.handle_key(key);
                 Some(vec![])
             }
-            KeyboardOwner::FocusedFloat
+            KeyboardOwner::PluginPicker | KeyboardOwner::FocusedFloat
                 if key::QUIT.matches(key) && self.holds_keyboard(KeyboardOwner::Permission) =>
             {
                 self.dispatch_to_owner(KeyboardOwner::Permission, key, sight, turn)
+            }
+            KeyboardOwner::PluginPicker => {
+                self.plugin_picker_key(key);
+                Some(vec![])
             }
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Key(key, sight), turn);
@@ -1731,11 +1654,6 @@ impl App {
                     vec![]
                 }
             }),
-            KeyboardOwner::SessionPicker => {
-                let action = self.session_picker.handle_key(key);
-                Some(self.pick_session(action))
-            }
-            KeyboardOwner::TaskPicker => Some(self.task_list_key(key)),
             KeyboardOwner::Queue => {
                 match key.code {
                     KeyCode::Up => self.queue.move_focus_up(&self.view),
@@ -1813,11 +1731,11 @@ impl App {
                 Some(vec![])
             }
             KeyboardOwner::Chat => {
-                if self.host_forms.comes_back(key) || self.holds_for_next(key) {
+                if self.host_forms.comes_back(key)
+                    || self.holds_for_next(key)
+                    || self.starts_mention(key)
+                {
                     return Some(vec![]);
-                }
-                if let Some(actions) = self.plugin_key(key) {
-                    return Some(actions);
                 }
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
@@ -1911,7 +1829,7 @@ impl App {
                 }
                 self.input_box.discard();
                 self.set_active_chat(MAIN_CHAT);
-                PaletteKey::Handled(self.execute_command(cmd, 0))
+                PaletteKey::Handled(self.execute_command(cmd))
             }
             CommandAction::Complete(text) => {
                 self.input_box.rewrite_input(&text);
@@ -2079,7 +1997,8 @@ impl App {
     /// 3. Windows on screen, front first, [`Self::dispatch_on_screen_windows`].
     /// 4. `<Esc>` while the agent runs, which [`Self::reserved_by_host`] keeps
     ///    from the global bindings, so it reaches the cancel in step 6.
-    /// 5. Global bindings, [`Self::dispatch_binding`] without a buffer.
+    /// 5. Global bindings: those the host tells of, [`Self::send_bound_key`],
+    ///    then the ones that type or edit, [`Self::dispatch_binding`].
     /// 6. maki's built-in keys and the chat input, [`Self::handle_builtin_key`].
     ///
     /// A focused float is above the overlays opened under it because it is
@@ -2096,8 +2015,8 @@ impl App {
     /// Every step either answers the key or passes it on untouched, and no key
     /// is ever handed back after the fact, because a keystroke replayed into a
     /// UI that has moved on lands somewhere the user never aimed it. The one
-    /// way back is `ev.fallback()`, which runs step 6, or the focused window's
-    /// `recv` for its own buffer's binding, while the keys after it still wait.
+    /// way back is `ev.fallback()`, which runs step 6, while the keys after it
+    /// still wait.
     fn handle_key(&mut self, key: KeyEvent, sight: Sight, turn: &Turn) -> Vec<Action> {
         let key = if ctrl_h_is_backspace() {
             self.backspace_unless_bound(key)
@@ -2117,13 +2036,14 @@ impl App {
             return actions;
         }
 
-        let pressed = Pressed::Key(key, sight);
-
-        if self.dispatch_on_screen_windows(&pressed, turn) {
+        if self.dispatch_on_screen_windows(key) {
             return vec![];
         }
 
-        if !self.reserved_by_host(key) && self.dispatch_binding(None, &pressed, turn) {
+        if !self.reserved_by_host(key)
+            && (self.send_bound_key(key, sight)
+                || self.dispatch_binding(&Pressed::Key(key, sight), turn))
+        {
             return vec![];
         }
 
@@ -2132,7 +2052,7 @@ impl App {
 
     /// Asked at the key's turn, since a handler it waited for may have switched
     /// the mode or moved the keyboard.
-    fn backspace_unless_bound(&mut self, key: KeyEvent) -> KeyEvent {
+    fn backspace_unless_bound(&self, key: KeyEvent) -> KeyEvent {
         let unbound = ctrl_h_to_backspace(key);
         if unbound != key && self.has_active_binding(key) {
             key
@@ -2143,30 +2063,18 @@ impl App {
 
     /// Whether a plugin binding or a window's `keys` could answer {key} now.
     /// Only the scopes [`Self::handle_key`] would ask count, so a global
-    /// `<C-h>` does not take Backspace from the search field of a picker.
-    fn has_active_binding(&mut self, key: KeyEvent) -> bool {
+    /// `<C-h>` does not take Backspace from the search field of a picker. Nobody
+    /// tells of the keys of a focused window, where it stays Backspace.
+    fn has_active_binding(&self, key: KeyEvent) -> bool {
         let Some(key) = Key::from_event(key) else {
             return false;
         };
-        let mode = self.sync_input_mode();
-        let owner = self.keyboard_owner();
-        let bound =
-            |buffer: Option<&Arc<SharedBuf>>| self.keymap_reader.is_bound(key, mode, buffer);
-        match owner {
-            KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => self
-                .float_mgr
-                .focused_buf()
-                .is_some_and(|buf| bound(Some(&buf))),
-            KeyboardOwner::Chat => {
-                bound(None)
-                    || self
-                        .float_mgr
-                        .on_screen_bufs()
-                        .iter()
-                        .any(|(id, buf)| bound(Some(buf)) || self.float_mgr.claims(*id, key))
-            }
-            _ => false,
-        }
+        self.keyboard_owner() == KeyboardOwner::Chat
+            && (self.float_mgr.claims(key)
+                || self.is_bound_there(key)
+                || self
+                    .keymap_reader
+                    .is_bound(key, self.sync_input_mode(), None))
     }
 
     /// Step 6, also what `ev.fallback()` runs for a key.
@@ -2193,40 +2101,24 @@ impl App {
         self.handle_chat_key(key, sight, mode)
     }
 
-    /// Step 2: the focused window's buffer bindings, then its `recv`. A
-    /// focused window takes everything, so nothing is handed on.
-    fn dispatch_focused_window(&mut self, pressed: &Pressed, turn: &Turn) {
-        if let Some(buf) = self.float_mgr.focused_buf()
-            && !self.dispatch_binding(Some(&buf), pressed, turn)
-        {
-            self.send_to_focused_window(pressed);
-        }
-    }
-
-    /// A press no notation names is still spent on the window, see
-    /// [`FloatManager::handle_focused_key`]. A hidden window keeps the focus,
-    /// so a global binding's `ev.fallback()` must not reach it.
-    fn send_to_focused_window(&self, pressed: &Pressed) -> bool {
-        self.float_mgr.focused_on_screen()
-            && match pressed {
-                Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
-                Pressed::Paste(text) => self.float_mgr.handle_paste(text),
-            }
+    /// Step 2. A focused window takes everything, so nothing is handed on, not even a
+    /// press no notation names, see [`FloatManager::handle_focused_key`]. The host asks
+    /// the bindings of its buffer before its `recv`.
+    fn dispatch_focused_window(&mut self, pressed: &Pressed, _turn: &Turn) {
+        match pressed {
+            Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
+            Pressed::Paste(text) => self.float_mgr.handle_paste(text),
+        };
+        let _ = self.tell_plugins();
     }
 
     /// Step 3. Only keys reach a window's `keys` claims: a paste goes to a
     /// window's `recv` only while it is focused. A window of another host cannot
     /// keep the user from stopping a run.
-    fn dispatch_on_screen_windows(&mut self, pressed: &Pressed, turn: &Turn) -> bool {
-        let claim = match pressed {
-            Pressed::Key(key, _) if self.elsewhere.is_some() && self.reserved_by_host(*key) => None,
-            Pressed::Key(key, _) => Key::from_event(*key),
-            Pressed::Paste(_) => None,
-        };
-        self.float_mgr.on_screen_bufs().iter().any(|(window, buf)| {
-            self.dispatch_binding(Some(buf), pressed, turn)
-                || claim.is_some_and(|key| self.float_mgr.take_claimed(*window, key))
-        })
+    fn dispatch_on_screen_windows(&mut self, key: KeyEvent) -> bool {
+        let is_kept = self.host_windows.host.is_some() && self.reserved_by_host(key);
+        let claim = Key::from_event(key).filter(|_| !is_kept);
+        claim.is_some_and(|key| self.send_claimed_key(key))
     }
 
     /// The keys the host answers before any plugin *binding* sees them.
@@ -2257,10 +2149,9 @@ impl App {
         is_reserved(key) || (self.is_stoppable() && key.code == KeyCode::Esc)
     }
 
-    /// Whether a plugin binding in {buffer}'s scope, or a global one when it is
-    /// `None`, claimed {pressed}. The binding the keymap matched travels with the
-    /// request, so one dropped on the Lua thread cannot leave this having
-    /// consumed a key nothing will act on.
+    /// Whether a global binding of a plugin in this process claimed {pressed}. The
+    /// binding the keymap matched travels with the request, so one dropped on the Lua
+    /// thread cannot leave this having consumed a key nothing will act on.
     ///
     /// `false` is the only fall-through there is, and it is answered here, in
     /// the keystroke the user pressed: no binding matched or its load is gone.
@@ -2273,19 +2164,14 @@ impl App {
     /// `ev.fallback()`. Only a press that waited its [`Turn`] gets here, so
     /// none starts a second handler while one holds: the keys that skip the
     /// wait can never be bound.
-    fn dispatch_binding(
-        &mut self,
-        buffer: Option<&Arc<SharedBuf>>,
-        pressed: &Pressed,
-        _turn: &Turn,
-    ) -> bool {
+    fn dispatch_binding(&mut self, pressed: &Pressed, _turn: &Turn) -> bool {
         let Some(key) = pressed.key().filter(|key| !key.is_reserved()) else {
             return false;
         };
         debug_assert!(!self.typeahead.holding(), "a bound press got past the wait");
         let mode = self.sync_input_mode();
         let mut hold = None;
-        let claimed = self.keymap_reader.dispatch(key, mode, buffer, |ticket| {
+        let claimed = self.keymap_reader.dispatch(key, mode, None, |ticket| {
             let mut ticket = ticket.with_input(self.snapshot_input());
             if let Pressed::Paste(text) = pressed {
                 ticket = ticket.with_text(sanitize(text));
@@ -2310,33 +2196,29 @@ impl App {
     /// Everything the handler of {ticket} asked of the UI arrived before this,
     /// so the keys typed after it can go now.
     pub(crate) fn keybind_done(&mut self, ticket: u64) -> Vec<Action> {
-        if !self.typeahead.held_by(ticket) {
+        if !self.typeahead.held_by(Holder::Ticket(ticket)) {
             return vec![];
         }
-        // The handler's window changes come on their own channel, so they land
-        // before its held keys follow the keyboard.
-        let _ = self.float_mgr.drain_commands();
         self.release_typeahead()
     }
 
-    /// `ev.fallback()` from the handler of {ticket}. While a window has focus
-    /// only its own bindings run, so the fallback is its `recv` and not the
-    /// chat input hidden behind it.
+    /// `ev.fallback()` from the handler of {ticket}.
+    pub(crate) fn keybind_fallback(&mut self, ticket: u64) -> Vec<Action> {
+        self.fall_back(Holder::Ticket(ticket))
+    }
+
+    /// The handler that {holder} waits for passed its key on.
     ///
     /// The press is only still around while it holds the keys typed after it
     /// and neither the keyboard nor the caret has moved. Any later and the
     /// key would land behind those keys, or somewhere the user never aimed
     /// it, like a `!` put in front of the draft.
-    pub(crate) fn keybind_fallback(&mut self, ticket: u64) -> Vec<Action> {
-        // The handler's window changes come on their own channel, so they land
-        // before the focus is read.
-        let _ = self.float_mgr.drain_commands();
+    fn fall_back(&mut self, holder: Holder<'_>) -> Vec<Action> {
         let focus = self.keyboard_focus();
         let input = self.input_at();
         let mode = self.sync_input_mode();
-        let Some(mut pressed) = self.typeahead.take_fallback(ticket, focus, mode, &input) else {
+        let Some(mut pressed) = self.typeahead.take_fallback(holder, focus, mode, &input) else {
             tracing::debug!(
-                ticket,
                 "ev.fallback() dropped: its key no longer holds the keys after it, or the keyboard, the mode, the cursor or the selection moved"
             );
             return vec![];
@@ -2348,9 +2230,6 @@ impl App {
         {
             *key = ctrl_h_to_backspace(*key);
         }
-        if self.send_to_focused_window(&pressed) {
-            return vec![];
-        }
         let actions = match pressed {
             Pressed::Key(key, sight) => self.handle_builtin_key(key, sight, mode),
             Pressed::Paste(text) => {
@@ -2358,7 +2237,7 @@ impl App {
                 vec![]
             }
         };
-        self.typeahead.fell_back(ticket, &input, self.input_at());
+        self.typeahead.fell_back(holder, &input, self.input_at());
         actions
     }
 
@@ -2851,11 +2730,10 @@ impl App {
             KeyboardOwner::Help => &self.help_modal,
             KeyboardOwner::Usage => &self.usage_modal,
             KeyboardOwner::Btw => &self.btw_modal,
+            KeyboardOwner::PluginPicker => &self.plugin_picker,
             KeyboardOwner::FocusedFloat => &self.float_mgr,
             KeyboardOwner::Search => &self.search_modal,
             KeyboardOwner::FilePicker => &self.file_picker,
-            KeyboardOwner::SessionPicker => &self.session_picker,
-            KeyboardOwner::TaskPicker => &self.task_picker,
             KeyboardOwner::RewindPicker => &self.rewind_picker,
             KeyboardOwner::ThemePicker => &self.theme_picker,
             KeyboardOwner::ModelPicker => &self.model_picker,
@@ -2878,11 +2756,10 @@ impl App {
             KeyboardOwner::Help => &mut self.help_modal,
             KeyboardOwner::Usage => &mut self.usage_modal,
             KeyboardOwner::Btw => &mut self.btw_modal,
+            KeyboardOwner::PluginPicker => &mut self.plugin_picker,
             KeyboardOwner::FocusedFloat => &mut self.float_mgr,
             KeyboardOwner::Search => &mut self.search_modal,
             KeyboardOwner::FilePicker => &mut self.file_picker,
-            KeyboardOwner::SessionPicker => &mut self.session_picker,
-            KeyboardOwner::TaskPicker => &mut self.task_picker,
             KeyboardOwner::RewindPicker => &mut self.rewind_picker,
             KeyboardOwner::ThemePicker => &mut self.theme_picker,
             KeyboardOwner::ModelPicker => &mut self.model_picker,
@@ -2973,7 +2850,7 @@ impl App {
         #[cfg(not(test))]
         let projected = Dirty::NO;
         projected
-            | self.tick_host_lists()
+            | self.tick_hosts_files()
             | self.float_mgr.tick()
             | self.tick_typeahead()
             | self.tick_host_windows()
@@ -2987,7 +2864,6 @@ impl App {
             | self.command_palette.refresh(&self.input_box.buffer)
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
-            | self.hints.poll(self.hint_reader.load_full())
             | self.poll_input_rules()
             | Dirty::from(self.input_box.poll_decor())
             | self.tick_plan()
@@ -3018,9 +2894,8 @@ impl App {
         }
     }
 
-    /// What a tab nobody is looking at still owes the frame. Its floats have
-    /// to drain, or a plugin writing to a window off screen would lose the
-    /// output, and its plan form too, or a draft in a background tab would
+    /// What a tab nobody is looking at still owes the frame. Its plan form has
+    /// to drain, or a draft in a background tab would
     /// sit unanswered until the user focused it. So do the replies to a
     /// Ctrl+B pressed just before the user switched away. Nothing it holds
     /// was announced this frame, because it never diffed its input, so the
@@ -3143,6 +3018,7 @@ impl App {
             | KeyboardOwner::Queue => {}
             KeyboardOwner::Permission => self.permission_prompt.handle_paste(text),
             KeyboardOwner::HostForm => self.host_forms.handle_paste(text),
+            KeyboardOwner::PluginPicker => self.plugin_picker.handle_paste(text),
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Paste(text.to_owned()), turn);
             }
@@ -3151,8 +3027,6 @@ impl App {
                 self.refresh_search_matches();
             }
             KeyboardOwner::FilePicker => self.file_picker.handle_paste(text),
-            KeyboardOwner::SessionPicker => self.session_picker.handle_paste(text),
-            KeyboardOwner::TaskPicker => self.task_picker.handle_paste(text),
             KeyboardOwner::RewindPicker => self.rewind_picker.handle_paste(text),
             KeyboardOwner::ThemePicker => self.theme_picker.handle_paste(text),
             KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),
@@ -3161,9 +3035,7 @@ impl App {
             KeyboardOwner::Permissions => self.permissions_picker.handle_paste(text),
             KeyboardOwner::Chat => {
                 let pressed = Pressed::Paste(text.to_owned());
-                if !self.dispatch_on_screen_windows(&pressed, turn)
-                    && !self.dispatch_binding(None, &pressed, turn)
-                {
+                if !self.dispatch_binding(&pressed, turn) {
                     self.builtin_paste(text);
                 }
             }

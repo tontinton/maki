@@ -473,6 +473,7 @@ impl MessageQueue {
         self.shared.as_ref().map_or(vec![], |s| s.text_messages())
     }
 
+    #[cfg(test)]
     pub(super) fn set_title(&self, title: String) {
         if let Some(shared) = &self.shared {
             shared.set_title(title);
@@ -524,12 +525,6 @@ impl MessageQueue {
     pub(super) fn remove_permission_rule(&self, rule: PermissionRule) {
         if let Some(shared) = &self.shared {
             shared.remove_permission_rule(rule);
-        }
-    }
-
-    pub(super) fn forget_task(&self, call: ToolCallId, part: Option<String>) {
-        if let Some(shared) = &self.shared {
-            shared.forget_task(call, part);
         }
     }
 

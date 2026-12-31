@@ -4,7 +4,7 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use crate::app::shell::{SHELL_TOOL, command_of, shell_code};
 use crate::app::tasks::{TaskOutcome, TaskParent, TaskStatus};
@@ -98,8 +98,6 @@ pub struct Chat {
     /// The subagent whose thread made the call of this tab, `None` for the
     /// session's own.
     pub(crate) called_in: Option<SessionId>,
-    /// When this tab showed its task as ended.
-    pub(crate) ended: Option<SystemTime>,
     pub cost: Option<f64>,
     /// This chat's slice of the session's list-price reference cost; mirrors
     /// `cost`, but only ever set for subsidised models.
@@ -150,7 +148,6 @@ impl Chat {
             mirrors_body: false,
             parent: None,
             called_in: None,
-            ended: None,
             cost: None,
             list_cost: None,
             context_size: 0,
@@ -702,7 +699,6 @@ impl Chat {
             return;
         }
         self.messages_panel.flush();
-        self.ended = Some(SystemTime::now());
         let control = self.control.take();
         let undelivered =
             control.as_ref().map_or(0, |control| control.len()) + self.unread.drain(..).count();
@@ -741,7 +737,6 @@ impl Chat {
     /// for [`Self::show_inbox`].
     pub(crate) fn reopen(&mut self) {
         self.finish = None;
-        self.ended = None;
     }
 
     pub fn is_finished(&self) -> bool {

@@ -10,7 +10,7 @@ use maki_agent::channel::try_recv;
 use maki_agent::{McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox};
 use maki_config::UiConfig;
 use maki_lua::test_support::{RequestProbe, probed_event_handle};
-use maki_lua::{HintReader, InputRulesReader, KeymapReader, LuaCommandReader};
+use maki_lua::{InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::SessionId;
 use maki_server::AttachingHost;
 use maki_server::persist::{GAP, Taken};
@@ -70,7 +70,6 @@ pub(super) fn open_tab(
         McpConfigErrors::new(PathBuf::new()),
         LuaCommandReader::empty(),
         KeymapReader::empty(),
-        HintReader::empty(),
         InputRulesReader::empty(),
         Arc::clone(&disk.writer),
         UiConfig::default(),

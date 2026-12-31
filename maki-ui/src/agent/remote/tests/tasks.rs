@@ -1,38 +1,28 @@
-//! The list of `/tasks` in a tab on another host, and what the tab sent a subagent there.
+//! What a tab on another host shows of the subagents there, and sends them.
 
 use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_agent::SnapshotLine;
-use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
     ApiError, Command, CommittedMessage, Origin, PromptInput, RejectCode, Seq, Sequenced,
-    SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCall, ToolCallId,
-    ToolPart, ToolStatus,
+    SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCallId,
 };
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    BASH, CALL, LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said,
-    type_text,
+    LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said, type_text,
 };
 use crate::agent::host::{HostUpdate, TabHost};
 use crate::agent::{Resync, Told};
 use crate::app::{App, Msg, NOT_HERE_MSG};
 use crate::components::{Action, key};
 
-/// Each names its call and its child too.
+/// Names its call and its child too.
 const FIRST: &str = "scan the docs";
-const SECOND: &str = "fix the parser";
-const THIRD: &str = "write the tests";
-const TITLE: &str = " Tasks ";
-const ASKS_FIRST: &str = "Ctrl+S again to stop all of";
-const NOT_RUNNING: &str = "not running";
 const QUEUE: &str = "╭ Queue ─";
 const TAKES_BACK: &str = "to delete";
 const DROPPED: &str = "1 queued message(s) dropped";
-const NOT_LISTED: &str = "the list shows it";
 const NOT_REFUSED: &str = "the tab hears of the refusal";
 
 fn ctrl(letter: char) -> KeyEvent {
@@ -68,111 +58,6 @@ fn subagent(name: &str, started_at: u64, ended: Option<SubagentStatus>) -> Sessi
         }),
         plugin: None,
     }
-}
-
-/// The first of three subagents has finished.
-fn three_tasks() -> There {
-    let mut view = running_call();
-    view.root.transcript = said(&[PROMPT]);
-    let mut there = There::open(view);
-    for (started_at, name) in (0..).zip([FIRST, SECOND, THIRD]) {
-        there.tell(subagent(name, started_at, None));
-    }
-    there.tell(subagent(FIRST, 0, Some(SubagentStatus::Done)));
-    there
-}
-
-/// In the order of the plugin. A finished subagent has no other way in, and Esc in the tab
-/// of one that runs stops it, so the list leads back too.
-#[test_case(|there| press(there, ctrl('x')) ; "by_its_key")]
-#[test_case(|there| there.run("/tasks", "") ; "by_its_command")]
-fn the_list_of_tasks_leads_to_each_and_back(opens: fn(&mut There) -> Vec<Action>) {
-    let mut there = three_tasks();
-    assert!(opens(&mut there).is_empty());
-    let screen = there.screen();
-    let list = &screen[screen.find(TITLE).expect(NOT_LISTED)..];
-    let rows = ["Main", "Running", THIRD, SECOND, "Finished", FIRST];
-    let rows = rows.map(|row| list.find(row).expect(NOT_LISTED));
-    assert!(rows.is_sorted(), "{screen}");
-    assert!(list.contains("done"), "{screen}");
-
-    for _ in 0..3 {
-        press(&mut there, key(KeyCode::Down));
-    }
-    assert!(press(&mut there, key(KeyCode::Enter)).is_empty());
-    assert_eq!(&*there.app.active_task_id(), FIRST);
-    assert!(!there.app.task_picker.is_open());
-
-    press(&mut there, ctrl('x'));
-    for _ in 0..3 {
-        press(&mut there, key(KeyCode::Up));
-    }
-    press(&mut there, key(KeyCode::Enter));
-    assert_eq!(&*there.app.active_task_id(), MAIN_TASK_ID);
-
-    press(&mut there, ctrl('x'));
-    press(&mut there, ctrl('x'));
-    assert!(!there.app.task_picker.is_open());
-}
-
-/// The cursor goes with the task as it moves to the finished ones.
-#[test]
-fn a_running_task_stops_from_the_list() {
-    let mut there = three_tasks();
-    press(&mut there, ctrl('x'));
-    press(&mut there, key(KeyCode::Down));
-    let actions = press(&mut there, ctrl('s'));
-    assert!(matches!(
-        &actions[..],
-        [Action::CancelSubagent { tool_use_id }] if tool_use_id == THIRD
-    ));
-
-    let _ = there.app.tick();
-    let screen = there.screen();
-    assert!(screen.contains("cancelled"), "{screen}");
-    assert!(press(&mut there, ctrl('s')).is_empty());
-    let flash = there.flash();
-    assert!(flash.contains(NOT_RUNNING), "{flash}");
-    assert!(flash.contains(THIRD), "{flash}");
-}
-
-/// The batch itself is not listed, as each of its calls is. None of them stops alone.
-#[test]
-fn the_calls_of_a_moved_batch_are_listed() {
-    let mut there = There::open(running_call());
-    let id = ToolCallId(CALL.into());
-    let mut call = there.app.told().root.calls[&id].call.clone();
-    call.moved_at = Some(1);
-    call.backgrounded = true;
-    let part = |name: &str, status| ToolPart {
-        id: name.into(),
-        name: name.into(),
-        tool: BASH.into(),
-        status,
-    };
-    call.parts = vec![
-        part(FIRST, ToolStatus::Done),
-        part(SECOND, ToolStatus::Running),
-    ];
-    there.tell(SessionEvent::ToolCall { call });
-
-    press(&mut there, ctrl('x'));
-    press(&mut there, key(KeyCode::Down));
-    assert!(press(&mut there, ctrl('s')).is_empty());
-    assert!(there.screen().contains(ASKS_FIRST));
-    press(&mut there, key(KeyCode::Down));
-    assert!(!there.screen().contains(ASKS_FIRST));
-    press(&mut there, key(KeyCode::Up));
-    assert!(press(&mut there, ctrl('s')).is_empty());
-    let actions = press(&mut there, ctrl('s'));
-    assert!(matches!(&actions[..], [Action::StopTask(call)] if *call == id));
-
-    let mut there = There::open(there.app.told().clone());
-    press(&mut there, ctrl('x'));
-    press(&mut there, key(KeyCode::Down));
-    press(&mut there, key(KeyCode::Down));
-    press(&mut there, key(KeyCode::Enter));
-    assert_eq!(&*there.app.active_task_id(), format!("{CALL}/{FIRST}"));
 }
 
 fn tell_child(there: &mut There, event: SessionEvent) {

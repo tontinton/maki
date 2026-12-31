@@ -13,18 +13,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use maki_acp::LinkState;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::tools::MAIN_TASK_ID;
 use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_config::project::ProjectConfig;
 use maki_config::{PermissionsConfig, UiConfig};
-use maki_lua::{
-    BuiltinAction, EventHandle, HintReader, InputRulesReader, KeymapReader, LuaCommandReader,
-};
+use maki_lua::{BuiltinAction, EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
-    BackgroundMode, CommandInfo, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools,
+    BackgroundMode, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools,
     Mode as SessionMode, OpenSession, PlanFile, Policy, ProjectAnswers as ToldAnswers,
     QuestionMode, Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
     StartConfig,
@@ -44,15 +41,13 @@ use tokio::sync::watch;
 use super::host_lists::{HostLists, provider_names};
 use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::session_events::{counters, subsidised};
-use super::{
-    AUTH_EXPIRED_MSG, App, Msg, PlanState, Status, THINKING_UNSUPPORTED_MSG, session_has_content,
-};
+use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, PlanState, Status, session_has_content};
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
 use crate::chat::ChatEventResult;
 use crate::components::command::{BUILTIN_COMMANDS, ParsedCommand};
 use crate::components::input::{COMMAND_PREFIX, Draft};
-use crate::components::keybindings::{Bind, key};
+use crate::components::keybindings::key;
 use crate::components::model_picker::ModelPickerAction;
 use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::rewind_picker::RewindEntry;
@@ -68,30 +63,9 @@ const OVER_MSG: &str = "this session is over, /new starts another";
 const GONE_MSG: &str = "the host is gone for good, quit and start maki again";
 const OFFLINE_MSG: &str = "offline, try again once the host is back";
 const STILL_OPENING_MSG: &str = "the new session is still on its way";
-const STAYED_MSG: &str = "stayed in this session";
+pub(crate) const STAYED_MSG: &str = "stayed in this session";
 pub(crate) const YOLO_NOT_TAKEN_MSG: &str =
     "--yolo did nothing, the session was already open. /yolo turns it on";
-const THINKING: &str = "thinking";
-const TASKS: &str = "tasks";
-const THINKING_PREFIX: &str = "Thinking: ";
-const SESSIONS: &str = "sessions";
-/// The commands of the bundled plugins, by name and description. For a host that lets no
-/// plugin open a window, and so tells of none. The tab does some itself and says so of the
-/// rest.
-pub(crate) const PLUGIN_COMMANDS: [(&str, &str); 5] = [
-    (THINKING, "Extended thinking: set an effort level"),
-    (SESSIONS, "Browse and switch sessions"),
-    ("rename", "Rename the current session"),
-    (TASKS, "Browse and search tasks"),
-    ("memory", "View, edit, and delete memory files"),
-];
-/// What the tab does itself, also if a plugin of the host has it.
-const DONE_HERE: [&str; 3] = [THINKING, SESSIONS, TASKS];
-/// Their keys, without those for `/thinking`, `/sessions` and `/tasks`.
-const PLUGIN_KEYS: [Bind; 1] = [key::PLAN_TOGGLE];
-const LEVELS_KEY: char = 't';
-const LESS_KEY: char = ',';
-const MORE_KEY: char = '.';
 /// A link that went quiet reads as up until a probe of it failed, like after the machine
 /// slept. No host in reach is this slow to take a command.
 const UNANSWERED_AFTER: Duration = Duration::from_secs(3);
@@ -327,7 +301,6 @@ impl App {
             McpConfigErrors::new(PathBuf::new()),
             LuaCommandReader::empty(),
             KeymapReader::empty(),
-            HintReader::empty(),
             InputRulesReader::empty(),
             storage_writer,
             ui_config,
@@ -398,9 +371,6 @@ impl App {
         let Some(elsewhere) = &mut self.elsewhere else {
             return;
         };
-        let origin = told.origin.as_ref();
-        let task = origin.map_or(MAIN_TASK_ID, |it| it.parent_tool_call.0.as_str());
-        elsewhere.lists.todos.follow(task, &told.event);
         match &told.event {
             _ if told.origin.is_some() => {}
             SessionEvent::MessageCommitted(committed) if !elsewhere.is_stale => {
@@ -425,7 +395,6 @@ impl App {
     pub(super) fn note_resync(&mut self) {
         if let Some(elsewhere) = &mut self.elsewhere {
             elsewhere.is_stale = true;
-            elsewhere.lists.todos.resync(&self.view);
         }
     }
 
@@ -450,8 +419,8 @@ impl App {
         {
             elsewhere.models.store(Some(Arc::new(model_list(view))));
         }
-        let offered = self.offered_commands();
-        self.command_palette.offer(&offered, &self.input_box.buffer);
+        self.command_palette
+            .offer(&view.commands, &self.input_box.buffer);
         let messages = view.root.transcript.iter().map(message_of);
         let session = Arc::make_mut(&mut self.state.session);
         session.replace_messages(messages.collect());
@@ -513,6 +482,7 @@ impl App {
             self.end_main_turn(ChatEventResult::Error(why), false);
             // The bar says it for good, and needs the room to answer the user.
             self.status = Status::Idle;
+            self.lose_copies();
         }
     }
 
@@ -584,7 +554,7 @@ impl App {
     }
 
     /// Why the host cannot open another session now.
-    pub(super) fn cannot_open(&self) -> Option<&'static str> {
+    pub(crate) fn cannot_open(&self) -> Option<&'static str> {
         match self.is_awaiting_next() {
             true => Some(STILL_OPENING_MSG),
             false => self.out_of_reach(),
@@ -602,6 +572,7 @@ impl App {
 
     /// From here on what the user types is for the session the host opens.
     pub(crate) fn awaits_next(&mut self) {
+        self.set_active_chat(MAIN_CHAT);
         if let Some(elsewhere) = &mut self.elsewhere {
             elsewhere.next = Some(Next {
                 submits: false,
@@ -688,79 +659,6 @@ impl App {
         next.submits
     }
 
-    /// The keys of the bundled plugins, whose windows a tab on another host lacks.
-    pub(super) fn plugin_key(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
-        self.elsewhere.as_ref()?;
-        if key::SESSIONS.matches(key) {
-            return Some(self.open_sessions());
-        }
-        if self.starts_mention(key) || (key::PLAN_TOGGLE.matches(key) && self.toggle_todos()) {
-            return Some(vec![]);
-        }
-        if key::TASKS.matches(key) {
-            self.open_tasks();
-            return Some(vec![]);
-        }
-        if PLUGIN_KEYS.iter().any(|bind| bind.matches(key)) {
-            self.flash(NOT_HERE_MSG.into());
-            return Some(vec![]);
-        }
-        match (key.code, key.modifiers) {
-            (KeyCode::Char(LEVELS_KEY), KeyModifiers::ALT) => self.pick_level(""),
-            (KeyCode::Char(LESS_KEY), KeyModifiers::ALT) => self.step_level(false),
-            (KeyCode::Char(MORE_KEY), KeyModifiers::ALT) => self.step_level(true),
-            _ => return None,
-        }
-        Some(vec![])
-    }
-
-    /// `/thinking`, which the `thinking` plugin draws a window for on this machine.
-    fn pick_level(&mut self, level: &str) {
-        let shown = match level {
-            "" => {
-                let options = self.thinking_options();
-                let names: Vec<_> = options.iter().map(|option| option.name).collect();
-                let now = self.state.thinking.shown(&self.state.model);
-                match names.is_empty() {
-                    true => THINKING_UNSUPPORTED_MSG.to_owned(),
-                    false => format!(
-                        "{THINKING_PREFIX}{now}. /{THINKING} takes {}",
-                        names.join(", ")
-                    ),
-                }
-            }
-            level => match self.set_thinking(level) {
-                Ok(level) => {
-                    let shown = level.shown(&self.state.model);
-                    format!("{THINKING_PREFIX}{shown}")
-                }
-                Err(refusal) => refusal,
-            },
-        };
-        self.flash(shown);
-    }
-
-    fn step_level(&mut self, up: bool) {
-        let options = self.thinking_options();
-        let now = self.state.thinking.shown(&self.state.model).to_string();
-        let at = options.iter().position(|option| option.name == now);
-        let next = at.and_then(|at| match up {
-            true => at.checked_add(1),
-            false => at.checked_sub(1),
-        });
-        let next = next.and_then(|at| options.get(at));
-        // At either end it says where the session is.
-        self.pick_level(next.map_or(&now, |option| option.name));
-    }
-
-    /// Whether `name`, without its slash, is a command of [`PLUGIN_COMMANDS`] that never
-    /// goes to the host: one the tab does itself, or one the host says nothing of.
-    fn is_of_a_plugin(&self, name: &str) -> bool {
-        let told = self.view.commands.iter().find(|told| told.name == name);
-        PLUGIN_COMMANDS.iter().any(|(plugins, _)| *plugins == name)
-            && told.is_none_or(|told| told.plugin && DONE_HERE.contains(&name))
-    }
-
     /// Whether `line` is a slash command that a plugin of the host runs.
     pub(super) fn is_host_command(&self, line: &str) -> bool {
         let line = line.trim_start().strip_prefix(COMMAND_PREFIX);
@@ -769,24 +667,6 @@ impl App {
         };
         let mut told = self.view.commands.iter();
         told.any(|told| told.plugin && told.name.eq_ignore_ascii_case(name))
-            && !self.is_of_a_plugin(name)
-    }
-
-    /// The host's commands, and those of [`PLUGIN_COMMANDS`] that do not go there.
-    fn offered_commands(&self) -> Vec<CommandInfo> {
-        let told = self.view.commands.iter();
-        let told = told.filter(|told| !self.is_of_a_plugin(&told.name));
-        let missing = PLUGIN_COMMANDS
-            .iter()
-            .filter(|(name, _)| self.is_of_a_plugin(name))
-            .map(|(name, description)| CommandInfo {
-                name: (*name).to_owned(),
-                description: (*description).to_owned(),
-                // Says that it takes any, so the line never goes to the model.
-                hint: Some(String::new()),
-                plugin: false,
-            });
-        told.cloned().chain(missing).collect()
     }
 
     /// The host counts what subagents spend only with the next turn of the session itself,
@@ -826,16 +706,6 @@ impl App {
     /// any tab.
     pub(super) fn execute_elsewhere(&mut self, cmd: &ParsedCommand) -> Option<Vec<Action>> {
         self.elsewhere.as_ref()?;
-        let name = cmd.name.trim_start_matches(COMMAND_PREFIX);
-        if self.is_of_a_plugin(name) {
-            match name {
-                THINKING => self.pick_level(&cmd.args),
-                TASKS => self.open_tasks(),
-                SESSIONS => return Some(self.open_sessions()),
-                _ => self.flash(NOT_HERE_MSG.into()),
-            }
-            return Some(vec![]);
-        }
         let is_offered = self.command_palette.is_offered(&cmd.name);
         if is_offered && self.is_over() {
             self.flash(self.why_over().into());

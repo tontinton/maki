@@ -3,18 +3,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
-use maki_agent::channel::try_recv;
-use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
-use maki_lua::{
-    Anchor, Axis, Border, Documents, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent,
-};
+use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
+use maki_lua::{Anchor, Axis, Border, Documents, FloatConfig, Key, Split, TitlePos};
 use ratatui::Frame;
 use ratatui::layout::{HorizontalAlignment, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
-use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::mpsc::error::TryRecvError;
 use unicode_width::UnicodeWidthStr;
 
 use crate::animation::{animation_elapsed_ms, spinner_str};
@@ -33,6 +27,19 @@ const STACK_GAP: u16 = 1;
 const BORDER_CELLS: u16 = 2;
 /// Plugins paint their caret with this span style.
 pub(crate) const CURSOR_STYLE_NAME: &str = "cursor";
+
+/// What the user did in a window, for the plugin that opened it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FloatEvent {
+    Key(Key),
+    Paste(String),
+    /// The cells inside its border, as the last frame drew it.
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Close,
+}
 
 /// A top band, a bottom band, and the scrollable middle. When the window is too
 /// short for both bands the bottom wins, so footers like keybind hints survive
@@ -107,12 +114,11 @@ impl RowMap {
 ///    on every frame.
 struct FloatWindow {
     id: u32,
-    buf: BufWatch,
     config: FloatConfig,
     /// What it takes without focus, see [`FloatManager::take_claimed`].
     keys: Vec<Key>,
     scroll_offset: usize,
-    /// The rows it shows, which are the lines of the buffer without a `row_map`.
+    /// The rows it shows, which are the lines of the plugin without a `row_map`.
     cached_lines: Arc<Vec<SnapshotLine>>,
     row_map: Option<RowMap>,
     documents: Documents,
@@ -138,8 +144,6 @@ struct FloatWindow {
     /// can see is a key taken from the user with no footer to tell them where
     /// it went.
     on_screen: Option<bool>,
-    event_tx: UnboundedSender<WinEvent>,
-    cmd_rx: UnboundedReceiver<WinCommand>,
 }
 
 impl FloatWindow {
@@ -258,6 +262,8 @@ pub(crate) struct FloatManager {
     /// How many times a window started waiting on the user, by opening,
     /// showing or being reconfigured to need input.
     prompts_opened: u64,
+    /// By the id of the window, oldest first, see [`Self::take_events`].
+    events: Vec<(u32, FloatEvent)>,
 }
 
 impl FloatManager {
@@ -270,6 +276,7 @@ impl FloatManager {
             painting_caret: None,
             next_id: 0,
             prompts_opened: 0,
+            events: Vec::new(),
         }
     }
 
@@ -289,7 +296,7 @@ impl FloatManager {
     /// never painted, so `on_screen` clears at the end of the frame and its
     /// keys stop being claimed too.
     ///
-    /// Commands, ticks and events do not go through here. A plugin can keep
+    /// Ticks, events and what a plugin changes do not go through here. It can keep
     /// working on a window nobody can see.
     ///
     /// Every layout pass should use this. When each pass checked `visible` on
@@ -319,10 +326,11 @@ impl FloatManager {
             .and_then(|fid| self.windows.iter().find(|w| w.id == fid))
             .is_some_and(&should_remove);
 
+        let events = &mut self.events;
         self.windows.retain(|w| {
             let remove = should_remove(w);
             if remove {
-                let _ = w.event_tx.send(WinEvent::Close);
+                events.push((w.id, FloatEvent::Close));
             }
             !remove
         });
@@ -338,32 +346,15 @@ impl FloatManager {
         }
     }
 
+    /// {keys} are what it takes without {focus}. Returns the id that everything else here
+    /// knows it by.
     pub fn open(
         &mut self,
-        buf: Arc<SharedBuf>,
         config: FloatConfig,
-        focus: bool,
-        event_tx: UnboundedSender<WinEvent>,
-        cmd_rx: UnboundedReceiver<WinCommand>,
-    ) {
-        self.open_claiming(buf, config, Vec::new(), focus, event_tx, cmd_rx);
-    }
-
-    /// [`Self::open`] for a window that takes {keys} without focus.
-    pub fn open_claiming(
-        &mut self,
-        buf: Arc<SharedBuf>,
-        config: FloatConfig,
+        lines: Vec<SnapshotLine>,
         keys: Vec<Key>,
         focus: bool,
-        event_tx: UnboundedSender<WinEvent>,
-        cmd_rx: UnboundedReceiver<WinCommand>,
-    ) {
-        let mut buf = BufWatch::new(buf);
-        let cached_lines = buf
-            .changed()
-            .map(|snapshot| snapshot.lines)
-            .unwrap_or_default();
+    ) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
 
@@ -377,11 +368,10 @@ impl FloatManager {
         let visible = config.visible;
         let win = FloatWindow {
             id,
-            buf,
             config,
             keys,
             scroll_offset: 0,
-            cached_lines,
+            cached_lines: Arc::new(lines),
             row_map: None,
             documents: Documents::default(),
             theme_generation: theme::generation(),
@@ -392,8 +382,6 @@ impl FloatManager {
             opened_focused: focus,
             painting: false,
             on_screen: None,
-            event_tx,
-            cmd_rx,
         };
         self.prompts_opened += u64::from(win.needs_input());
 
@@ -403,84 +391,70 @@ impl FloatManager {
         if focus {
             self.focused_id = Some(id);
         }
+        id
     }
 
-    /// Runs for backgrounded sessions too, or a plugin writing to a window
-    /// nobody is looking at would lose its output.
+    fn window_mut(&mut self, id: u32) -> Option<&mut FloatWindow> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    /// Lines come ahead of a cursor on one of them, see [`Self::put_cursor`].
+    pub fn show(&mut self, id: u32, lines: Vec<SnapshotLine>) {
+        if let Some(win) = self.window_mut(id) {
+            win.show(Arc::new(lines));
+            win.bring_cursor_into_view();
+        }
+    }
+
+    /// Clamps to the lines the window has by now.
+    pub fn put_cursor(&mut self, id: u32, line: usize) {
+        if let Some(win) = self.window_mut(id) {
+            win.set_cursor(line);
+        }
+    }
+
+    /// All of {config} but what a window keeps from its opening.
+    ///
+    /// The list is sorted again, because z-order is what decides both who is drawn in
+    /// front and who answers a claimed key: a window raised over another and left where it
+    /// was opened would be drawn in front while the one underneath went on taking the key.
+    /// The sort is stable, so windows sharing a `zindex` keep open order.
+    pub fn configure(&mut self, id: u32, config: FloatConfig) {
+        let Some(win) = self.window_mut(id) else {
+            return;
+        };
+        let needed_input = win.needs_input();
+        if config.visible && !win.visible {
+            win.on_screen = None;
+        }
+        win.visible = config.visible;
+        win.config = FloatConfig {
+            stack: win.config.stack,
+            reserved_bottom: win.config.reserved_bottom,
+            ..config
+        };
+        let starts_waiting = !needed_input && win.needs_input();
+        self.prompts_opened += u64::from(starts_waiting);
+        self.windows.sort_by_key(|w| w.config.zindex);
+    }
+
+    pub fn close(&mut self, id: u32) {
+        self.remove_windows(|w| w.id == id);
+    }
+
+    /// What the user did since the last look, a window that is gone included.
+    pub fn take_events(&mut self) -> Vec<(u32, FloatEvent)> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Takes in the colors that came for code in a window.
     pub fn tick(&mut self) -> Dirty {
-        self.drain_commands()
-    }
-
-    /// Takes the lines the plugins wrote and applies what they asked of their
-    /// windows since the last look, and removes the ones that asked to close.
-    ///
-    /// Lines come first: a plugin writes them before it puts the cursor on one,
-    /// which would clamp to the old lines otherwise and land on the wrong row.
-    ///
-    /// Run before key dispatch as well as on tick: a plugin closes its window
-    /// on the Lua thread, and until that command is drained the window is
-    /// still here, still claiming its keys, and the next key would be taken
-    /// from the user by a window that is on its way out and hands it to a loop
-    /// that has already stopped reading. A key handler's done report and its
-    /// `ev.fallback()` drain too, since nothing orders them with the window's
-    /// own channel.
-    ///
-    /// A patch that carried a `zindex` re-sorts the list, because z-order is
-    /// what decides both who is drawn in front and who answers a claimed key:
-    /// a window raised over another and left where it was opened would be drawn
-    /// in front while the one underneath went on taking the key. The sort is
-    /// stable, so windows sharing a `zindex` keep open order.
-    pub fn drain_commands(&mut self) -> Dirty {
-        let mut closed_ids = Vec::new();
         let mut dirty = Dirty::NO;
-        let mut restack = false;
-
         for win in &mut self.windows {
-            if let Some(snapshot) = win.buf.changed() {
-                win.show(snapshot.lines);
-                win.bring_cursor_into_view();
-                dirty = Dirty::YES;
-            }
             if win.documents.poll() {
                 win.lay_out();
                 dirty = Dirty::YES;
             }
-            let needed_input = win.needs_input();
-            loop {
-                match try_recv(&mut win.cmd_rx) {
-                    Ok(WinCommand::SetConfig(patch)) => {
-                        restack |= patch.zindex.is_some();
-                        win.config.apply_patch(patch);
-                    }
-                    Ok(WinCommand::SetCursor(line)) => {
-                        win.set_cursor(line);
-                    }
-                    Ok(WinCommand::SetVisible(v)) => {
-                        if v && !win.visible {
-                            win.on_screen = None;
-                        }
-                        win.visible = v;
-                    }
-                    // Only a list hears of one, and no float is one.
-                    Ok(WinCommand::Pick(_)) => {}
-                    Ok(WinCommand::Close) | Err(TryRecvError::Disconnected) => {
-                        closed_ids.push(win.id);
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                }
-                dirty = Dirty::YES;
-            }
-            self.prompts_opened += u64::from(!needed_input && win.needs_input());
-        }
-
-        if restack {
-            self.windows.sort_by_key(|w| w.config.zindex);
-        }
-
-        if !closed_ids.is_empty() {
-            self.remove_windows(|w| closed_ids.contains(&w.id));
-            dirty = Dirty::YES;
         }
         dirty
     }
@@ -507,13 +481,12 @@ impl FloatManager {
     /// A press no notation names, like `Super+Enter`, is still spent here with
     /// nothing sent. Letting it through would run a built-in binding on the
     /// chat hidden behind the window.
-    pub fn handle_focused_key(&self, key: KeyEvent) -> bool {
-        let Some(win) = self.focused() else {
+    pub fn handle_focused_key(&mut self, key: KeyEvent) -> bool {
+        let Some(id) = self.focused().map(|w| w.id) else {
             return false;
         };
-        if let Some(key) = Key::from_event(key) {
-            send_key(win, key);
-        }
+        let key = Key::from_event(key).map(FloatEvent::Key);
+        self.events.extend(key.map(|key| (id, key)));
         true
     }
 
@@ -531,8 +504,22 @@ impl FloatManager {
             .is_some_and(|w| w.visible && w.on_screen != Some(false))
     }
 
-    pub fn focused_buf(&self) -> Option<Arc<SharedBuf>> {
-        self.focused().map(|w| Arc::clone(w.buf.buf()))
+    /// Hands {key} to the front window that declared it in its `keys` at open, and
+    /// returns its id. A claimed key is consumed here and never also reaches the chat input
+    /// under it, a global binding, or a built-in key.
+    ///
+    /// Nothing has to be released. The claim list lives on the window, so it
+    /// goes when the window does, through the one removal path, and a list can
+    /// never outlive what the user can see.
+    pub fn take_claimed(&mut self, key: Key) -> Option<u32> {
+        let id = self.claimant(key)?.id;
+        self.events.push((id, FloatEvent::Key(key)));
+        Some(id)
+    }
+
+    /// Whether [`Self::take_claimed`] would take {key}, without sending it.
+    pub fn claims(&self, key: Key) -> bool {
+        self.claimant(key).is_some()
     }
 
     /// Front first, so a popup opened over another popup gets the key.
@@ -543,51 +530,17 @@ impl FloatManager {
     /// that has not painted yet and a float the plugin hid all paint nothing,
     /// so none of them takes a key. Otherwise a window nobody can see would
     /// hold keys for the rest of the run while drawing no footer to say so.
-    pub fn on_screen_bufs(&mut self) -> Vec<(u32, Arc<SharedBuf>)> {
-        // The frame this key was pressed in repaints whatever this drops, so
-        // the debt is already owed and there is nothing to report.
-        let _ = self.drain_commands();
-        self.windows
-            .iter()
-            .rev()
-            .filter(|w| w.on_screen == Some(true))
-            .map(|w| (w.id, Arc::clone(w.buf.buf())))
-            .collect()
+    fn claimant(&self, key: Key) -> Option<&FloatWindow> {
+        let mut front_first = self.windows.iter().rev();
+        front_first.find(|w| w.on_screen == Some(true) && w.keys.contains(&key))
     }
 
-    /// Hands {key} to window {id} if it declared it in its `keys` at open. A
-    /// claimed key is consumed here and never also reaches the chat input
-    /// under it, a global binding, or a built-in key.
-    ///
-    /// Nothing has to be released. The claim list lives on the window, so it
-    /// goes when the window does, through the one removal path, and a list can
-    /// never outlive what the user can see.
-    pub fn take_claimed(&self, id: u32, key: Key) -> bool {
-        let Some(win) = self.claimant(id, key) else {
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        let Some(id) = self.focused().map(|w| w.id) else {
             return false;
         };
-        send_key(win, key);
-        true
-    }
-
-    /// Whether [`Self::take_claimed`] would take {key}, without sending it.
-    pub fn claims(&self, id: u32, key: Key) -> bool {
-        self.claimant(id, key).is_some()
-    }
-
-    fn claimant(&self, id: u32, key: Key) -> Option<&FloatWindow> {
-        self.windows
-            .iter()
-            .find(|w| w.id == id && w.keys.contains(&key))
-    }
-
-    pub fn handle_paste(&self, text: &str) -> bool {
-        let Some(win) = self.focused() else {
-            return false;
-        };
-        let _ = win.event_tx.send(WinEvent::Paste {
-            text: text.to_owned(),
-        });
+        let paste = FloatEvent::Paste(text.to_owned());
+        self.events.push((id, paste));
         true
     }
 
@@ -747,10 +700,11 @@ impl FloatManager {
 
         let resized = win.last_content != content_area;
         if resized {
-            let _ = win.event_tx.send(WinEvent::Resize {
+            let resize = FloatEvent::Resize {
                 width: content_area.width,
                 height: content_area.height,
-            });
+            };
+            self.events.push((win.id, resize));
             win.last_content = content_area;
         }
         let theme_generation = theme::generation();
@@ -863,7 +817,7 @@ impl FloatManager {
     /// Scrolls the window {id} painted, focused or not: its scrollbar is a
     /// mouse target whichever window holds the keyboard.
     pub fn scroll_to(&mut self, id: u32, offset: u32) {
-        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+        if let Some(win) = self.window_mut(id) {
             win.scroll_to(usize::try_from(offset).unwrap_or(usize::MAX));
         }
     }
@@ -872,10 +826,9 @@ impl FloatManager {
         let Some(fid) = self.focused_id else {
             return;
         };
-        let Some(win) = self.windows.iter_mut().find(|w| w.id == fid) else {
-            return;
-        };
-        win.scroll_by(delta);
+        if let Some(win) = self.window_mut(fid) {
+            win.scroll_by(delta);
+        }
     }
 
     pub fn is_open(&self) -> bool {
@@ -885,10 +838,6 @@ impl FloatManager {
     pub fn close_all(&mut self) {
         self.remove_windows(|_| true);
     }
-}
-
-fn send_key(win: &FloatWindow, key: Key) {
-    let _ = win.event_tx.send(WinEvent::Key { key });
 }
 
 fn stacks(win: &FloatWindow) -> bool {
@@ -1132,12 +1081,6 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, x2 - x, y2 - y)
 }
 
-impl Drop for FloatManager {
-    fn drop(&mut self) {
-        self.close_all();
-    }
-}
-
 impl Overlay for FloatManager {
     fn is_prompting(&self) -> bool {
         self.needs_input()
@@ -1168,17 +1111,12 @@ impl Overlay for FloatManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use maki_agent::{LineLayout, SnapshotSpan, SpanColor};
-    use maki_lua::{Dimension, FloatConfigPatch};
-    use std::iter;
+    use maki_lua::Dimension;
     use std::thread::yield_now;
     use std::time::{Duration, Instant};
     use test_case::test_case;
-    use tokio::sync::mpsc::UnboundedReceiver;
-    use tokio::sync::mpsc::UnboundedSender;
-    use tokio::sync::mpsc::unbounded_channel;
 
     const EXPECT_OPEN: &str = "expected manager to have open windows";
     const EXPECT_CLOSED: &str = "expected manager to have no open windows";
@@ -1222,17 +1160,6 @@ mod tests {
         }
     }
 
-    fn make_channels() -> (
-        UnboundedSender<WinEvent>,
-        UnboundedReceiver<WinCommand>,
-        UnboundedReceiver<WinEvent>,
-        UnboundedSender<WinCommand>,
-    ) {
-        let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
-        let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-        (event_tx, cmd_rx, event_rx, cmd_tx)
-    }
-
     fn make_config() -> FloatConfig {
         FloatConfig {
             cursor_line: true,
@@ -1240,12 +1167,29 @@ mod tests {
         }
     }
 
-    fn make_buf(lines: &[&str]) -> Arc<SharedBuf> {
-        let buf = Arc::new(SharedBuf::new());
-        for l in lines {
-            buf.append(make_line(l));
-        }
-        buf
+    fn make_lines(lines: &[&str]) -> Vec<SnapshotLine> {
+        lines.iter().map(|line| make_line(line)).collect()
+    }
+
+    /// All that happened in window {id} and nobody took yet.
+    fn heard(mgr: &FloatManager, id: u32) -> Vec<FloatEvent> {
+        let events = mgr.events.iter().filter(|(win, _)| *win == id);
+        events.map(|(_, event)| event.clone()).collect()
+    }
+
+    fn is_resize(event: &FloatEvent) -> bool {
+        matches!(event, FloatEvent::Resize { .. })
+    }
+
+    fn set_config(mgr: &mut FloatManager, id: u32, set: impl FnOnce(&mut FloatConfig)) {
+        let win = mgr.windows.iter().find(|win| win.id == id).unwrap();
+        let mut config = win.config.clone();
+        set(&mut config);
+        mgr.configure(id, config);
+    }
+
+    fn set_visible(mgr: &mut FloatManager, id: u32, visible: bool) {
+        set_config(mgr, id, |config| config.visible = visible);
     }
 
     #[test_case("spinner", "spinner" ; "bare_name_takes_spinner_style")]
@@ -1264,27 +1208,20 @@ mod tests {
         assert_eq!(baked.spans[0].style, theme::style_by_name(expected_style));
     }
 
-    fn open_with_lines(
-        mgr: &mut FloatManager,
-        lines: &[&str],
-    ) -> (UnboundedReceiver<WinEvent>, UnboundedSender<WinCommand>) {
-        let (event_tx, cmd_rx, event_rx, cmd_tx) = make_channels();
-        let buf = make_buf(lines);
-        mgr.open(buf, make_config(), true, event_tx, cmd_rx);
-        (event_rx, cmd_tx)
+    fn open_with_lines(mgr: &mut FloatManager, lines: &[&str]) -> u32 {
+        mgr.open(make_config(), make_lines(lines), Vec::new(), true)
     }
 
     #[test_case(true ; "visible")]
     #[test_case(false ; "hidden")]
     fn needs_input_requires_visibility(visible: bool) {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _, _) = make_channels();
         let config = FloatConfig {
             visible,
             needs_input: true,
             ..FloatConfig::default()
         };
-        mgr.open(make_buf(&[]), config, false, event_tx, cmd_rx);
+        mgr.open(config, Vec::new(), Vec::new(), false);
         assert_eq!(mgr.needs_input(), visible);
     }
 
@@ -1536,9 +1473,7 @@ mod tests {
     }
 
     fn open_float(mgr: &mut FloatManager, config: FloatConfig) -> u32 {
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        mgr.open(make_buf(&["x"]), config, false, event_tx, cmd_rx);
-        mgr.next_id - 1
+        mgr.open(config, make_lines(&["x"]), Vec::new(), false)
     }
 
     /// Rows the windows would be painted at this frame, keyed by id so the
@@ -1657,27 +1592,24 @@ mod tests {
         let mut mgr = FloatManager::new();
         assert!(!mgr.is_open(), "{}", EXPECT_CLOSED);
 
-        let (mut event_rx, _cmd_tx) = open_with_lines(&mut mgr, &["hello"]);
+        let id = open_with_lines(&mut mgr, &["hello"]);
         assert!(mgr.is_open(), "{}", EXPECT_OPEN);
 
         mgr.close_all();
         assert!(!mgr.is_open(), "{}", EXPECT_CLOSED);
-        assert!(
-            iter::from_fn(|| event_rx.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)),
-            "expected Close event on close_all"
-        );
+        assert_eq!(mgr.take_events(), [(id, FloatEvent::Close)]);
+        assert_eq!(mgr.take_events(), []);
     }
 
     #[test]
     fn unfocused_float_does_not_make_a_focused_split_modal() {
         let mut mgr = FloatManager::new();
-        let (_float_events, _float_commands) = open_with_lines(&mut mgr, &[PASTE_TEXT]);
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
+        open_with_lines(&mut mgr, &[PASTE_TEXT]);
         let split = FloatConfig {
             split: Split::Below,
             ..make_config()
         };
-        mgr.open(make_buf(&[PASTE_TEXT]), split, true, event_tx, cmd_rx);
+        mgr.open(split, make_lines(&[PASTE_TEXT]), Vec::new(), true);
 
         assert!(Overlay::is_open(&mgr), "{EXPECT_OPEN}");
         assert!(!mgr.is_modal(), "{EXPECT_NOT_MODAL}");
@@ -1686,13 +1618,12 @@ mod tests {
     #[test]
     fn focused_float_stays_modal_over_an_unfocused_split() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
         let split = FloatConfig {
             split: Split::Below,
             ..make_config()
         };
-        mgr.open(make_buf(&[PASTE_TEXT]), split, true, event_tx, cmd_rx);
-        let (_float_events, _float_commands) = open_with_lines(&mut mgr, &[PASTE_TEXT]);
+        mgr.open(split, make_lines(&[PASTE_TEXT]), Vec::new(), true);
+        open_with_lines(&mut mgr, &[PASTE_TEXT]);
 
         assert!(mgr.is_modal(), "{EXPECT_MODAL}");
     }
@@ -1701,38 +1632,36 @@ mod tests {
     fn focus_transfer() {
         let mut mgr = FloatManager::new();
 
-        let cfg1 = make_config();
-        let (tx1, rx1, _, _) = make_channels();
-        mgr.open(make_buf(&["a"]), cfg1, true, tx1, rx1);
+        mgr.open(make_config(), make_lines(&["a"]), Vec::new(), true);
         assert_eq!(mgr.focused_id, Some(0));
 
-        let cfg2 = make_config();
-        let (tx2, rx2, _, _) = make_channels();
-        mgr.open(make_buf(&["b"]), cfg2, false, tx2, rx2);
+        mgr.open(make_config(), make_lines(&["b"]), Vec::new(), false);
         assert_eq!(mgr.focused_id, Some(0), "focus=false keeps old focus");
 
-        let cfg3 = make_config();
-        let (tx3, rx3, _, _) = make_channels();
-        mgr.open(make_buf(&["c"]), cfg3, true, tx3, rx3);
+        mgr.open(make_config(), make_lines(&["c"]), Vec::new(), true);
         assert_eq!(mgr.focused_id, Some(2), "focus=true steals focus");
     }
 
     #[test]
-    fn apply_config_patch() {
+    fn a_new_config_keeps_what_the_opening_fixed() {
         let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
+        let opened = FloatConfig {
+            stack: true,
+            reserved_bottom: 1,
+            ..make_config()
+        };
+        let id = mgr.open(opened, make_lines(&["a", "b"]), Vec::new(), true);
 
-        cmd_tx
-            .send(WinCommand::SetConfig(FloatConfigPatch {
-                title: Some("Updated".to_string()),
-                zindex: Some(99),
-                ..FloatConfigPatch::default()
-            }))
-            .unwrap();
-        let _ = mgr.tick();
+        let config = FloatConfig {
+            title: "Updated".to_string(),
+            zindex: 99,
+            ..FloatConfig::default()
+        };
+        mgr.configure(id, config);
 
-        assert_eq!(mgr.windows[0].config.title, "Updated");
-        assert_eq!(mgr.windows[0].config.zindex, 99);
+        let config = &mgr.windows[0].config;
+        assert_eq!((config.title.as_str(), config.zindex), ("Updated", 99));
+        assert_eq!((config.stack, config.reserved_bottom), (true, 1));
     }
 
     #[test]
@@ -1740,20 +1669,13 @@ mod tests {
         let mut mgr = FloatManager::new();
         assert!(!mgr.needs_input());
 
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
+        let id = open_with_lines(&mut mgr, &["a"]);
         assert!(!mgr.needs_input());
 
-        cmd_tx
-            .send(WinCommand::SetConfig(FloatConfigPatch {
-                needs_input: Some(true),
-                ..FloatConfigPatch::default()
-            }))
-            .unwrap();
-        let _ = mgr.tick();
+        set_config(&mut mgr, id, |config| config.needs_input = true);
         assert!(mgr.needs_input());
 
-        cmd_tx.send(WinCommand::Close).unwrap();
-        let _ = mgr.tick();
+        mgr.close(id);
         assert!(!mgr.needs_input());
     }
 
@@ -1762,50 +1684,30 @@ mod tests {
     #[test]
     fn prompts_opened_counts_each_time_a_window_starts_needing_input() {
         let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
-        let needs_input = |on| {
-            WinCommand::SetConfig(FloatConfigPatch {
-                needs_input: Some(on),
-                ..FloatConfigPatch::default()
-            })
-        };
-        let steps = [
-            (needs_input(true), 1),
-            (WinCommand::SetCursor(0), 1),
-            (WinCommand::SetVisible(false), 1),
-            (WinCommand::SetVisible(true), 2),
-            (needs_input(false), 2),
-            (needs_input(true), 3),
+        let id = open_with_lines(&mut mgr, &["a"]);
+        type Step = fn(&mut FloatConfig);
+        let steps: [(Step, u64); 6] = [
+            (|config| config.needs_input = true, 1),
+            (|config| config.zindex += 1, 1),
+            (|config| config.visible = false, 1),
+            (|config| config.visible = true, 2),
+            (|config| config.needs_input = false, 2),
+            (|config| config.needs_input = true, 3),
         ];
-        for (command, opened) in steps {
-            cmd_tx.send(command).unwrap();
-            let _ = mgr.tick();
+        for (step, opened) in steps {
+            set_config(&mut mgr, id, step);
             assert_eq!(mgr.prompts_opened(), opened);
         }
     }
 
     #[test]
-    fn close_command_from_lua() {
+    fn a_key_is_told_of_the_focused_window() {
         let mut mgr = FloatManager::new();
-        let (mut event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
-
-        cmd_tx.send(WinCommand::Close).unwrap();
-        let _ = mgr.tick();
-        assert!(!mgr.is_open(), "{}", EXPECT_CLOSED);
-        assert!(iter::from_fn(|| event_rx.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)));
-    }
-
-    #[test]
-    fn key_forwarded_to_lua() {
-        let mut mgr = FloatManager::new();
-        let (mut event_rx, _cmd_tx) = open_with_lines(&mut mgr, &["line1"]);
+        let id = open_with_lines(&mut mgr, &["line1"]);
 
         let handled = mgr.handle_focused_key(press("a"));
         assert!(handled, "true when a window has focus");
-
-        let evt =
-            iter::from_fn(|| event_rx.try_recv().ok()).find(|e| matches!(e, WinEvent::Key { .. }));
-        assert!(evt.is_some(), "key forwarded to lua");
+        assert_eq!(heard(&mgr, id), [FloatEvent::Key(key("a"))]);
     }
 
     #[test]
@@ -1841,33 +1743,28 @@ mod tests {
     }
 
     /// An unfocused window that declared {claims}, as the completion popup
-    /// opens one: the user goes on typing into the chat input under it. The
-    /// command end comes back because dropping it closes the window.
-    fn open_claiming(mgr: &mut FloatManager, claims: &[&str], zindex: u16) -> WinChannels {
-        let (event_tx, cmd_rx, event_rx, cmd_tx) = make_channels();
+    /// opens one: the user goes on typing into the chat input under it.
+    fn open_claiming(mgr: &mut FloatManager, claims: &[&str], zindex: u16) -> u32 {
         let config = FloatConfig {
             zindex,
             ..FloatConfig::default()
         };
         let keys = claims.iter().copied().map(key).collect();
-        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
+        let id = mgr.open(config, make_lines(&["x"]), keys, false);
         paint(mgr);
-        (event_rx, cmd_tx)
+        id
     }
 
-    /// What the app does for unfocused windows when no buffer binding takes
-    /// the key.
     fn claimed(mgr: &mut FloatManager, press: KeyEvent) -> bool {
-        let Some(key) = Key::from_event(press) else {
-            return false;
-        };
-        mgr.on_screen_bufs()
-            .into_iter()
-            .any(|(id, _)| mgr.take_claimed(id, key))
+        let key = Key::from_event(press);
+        key.is_some_and(|key| mgr.take_claimed(key).is_some())
     }
 
-    fn took_a_key(events: &mut UnboundedReceiver<WinEvent>) -> bool {
-        iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, WinEvent::Key { .. }))
+    fn took_a_key(mgr: &FloatManager, id: u32) -> bool {
+        let events = heard(mgr, id);
+        events
+            .iter()
+            .any(|event| matches!(event, FloatEvent::Key(_)))
     }
 
     /// The one gap the layer machinery existed to close: an unfocused window
@@ -1876,10 +1773,10 @@ mod tests {
     #[test]
     fn an_unfocused_window_takes_the_keys_it_claimed() {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &["<Tab>"], 50);
+        let events = open_claiming(&mut mgr, &["<Tab>"], 50);
 
         assert!(claimed(&mut mgr, press("<Tab>")));
-        assert!(took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
+        assert!(took_a_key(&mgr, events), "{CLAIM_NOT_DELIVERED}");
     }
 
     /// Everything else goes on to the chat input, which is where the user is
@@ -1887,10 +1784,10 @@ mod tests {
     #[test]
     fn an_unfocused_window_leaves_every_other_key_alone() {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &["<Tab>"], 50);
+        let events = open_claiming(&mut mgr, &["<Tab>"], 50);
 
         assert!(!claimed(&mut mgr, press("a")));
-        assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, events), "{CLAIM_LEAKED}");
     }
 
     /// Modifiers are compared exactly, the way a keymap binding is, so a
@@ -1898,10 +1795,10 @@ mod tests {
     #[test]
     fn a_claim_answers_only_its_own_modifiers() {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &["<C-n>"], 50);
+        let events = open_claiming(&mut mgr, &["<C-n>"], 50);
 
         assert!(!claimed(&mut mgr, press("n")));
-        assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, events), "{CLAIM_LEAKED}");
     }
 
     /// Two popups claiming one key is the ordinary stacking question, and the
@@ -1909,12 +1806,12 @@ mod tests {
     #[test]
     fn the_topmost_claiming_window_takes_the_key() {
         let mut mgr = FloatManager::new();
-        let (mut under, _under_tx) = open_claiming(&mut mgr, &["<Esc>"], 10);
-        let (mut over, _over_tx) = open_claiming(&mut mgr, &["<Esc>"], 90);
+        let under = open_claiming(&mut mgr, &["<Esc>"], 10);
+        let over = open_claiming(&mut mgr, &["<Esc>"], 90);
 
         assert!(claimed(&mut mgr, press("<Esc>")));
-        assert!(took_a_key(&mut over), "{CLAIM_NOT_DELIVERED}");
-        assert!(!took_a_key(&mut under), "{CLAIM_LEAKED}");
+        assert!(took_a_key(&mgr, over), "{CLAIM_NOT_DELIVERED}");
+        assert!(!took_a_key(&mgr, under), "{CLAIM_LEAKED}");
     }
 
     /// Raising a popup over another is one `set_config` away, and z-order
@@ -1924,19 +1821,14 @@ mod tests {
     #[test]
     fn raising_a_window_moves_the_claim_with_it() {
         let mut mgr = FloatManager::new();
-        let (mut under, under_tx) = open_claiming(&mut mgr, &["<CR>"], 10);
-        let (mut over, _over_tx) = open_claiming(&mut mgr, &["<CR>"], 90);
+        let under = open_claiming(&mut mgr, &["<CR>"], 10);
+        let over = open_claiming(&mut mgr, &["<CR>"], 90);
 
-        under_tx
-            .send(WinCommand::SetConfig(FloatConfigPatch {
-                zindex: Some(99),
-                ..FloatConfigPatch::default()
-            }))
-            .unwrap();
+        set_config(&mut mgr, under, |config| config.zindex = 99);
 
         assert!(claimed(&mut mgr, press("<CR>")));
-        assert!(took_a_key(&mut under), "{CLAIM_NOT_DELIVERED}");
-        assert!(!took_a_key(&mut over), "{CLAIM_LEAKED}");
+        assert!(took_a_key(&mgr, under), "{CLAIM_NOT_DELIVERED}");
+        assert!(!took_a_key(&mgr, over), "{CLAIM_LEAKED}");
     }
 
     /// The sort is stable, so a patch that only levels two windows leaves the
@@ -1944,19 +1836,14 @@ mod tests {
     #[test]
     fn levelling_the_zindex_keeps_open_order() {
         let mut mgr = FloatManager::new();
-        let (mut under, under_tx) = open_claiming(&mut mgr, &["<Tab>"], 10);
-        let (mut over, _over_tx) = open_claiming(&mut mgr, &["<Tab>"], 90);
+        let under = open_claiming(&mut mgr, &["<Tab>"], 10);
+        let over = open_claiming(&mut mgr, &["<Tab>"], 90);
 
-        under_tx
-            .send(WinCommand::SetConfig(FloatConfigPatch {
-                zindex: Some(90),
-                ..FloatConfigPatch::default()
-            }))
-            .unwrap();
+        set_config(&mut mgr, under, |config| config.zindex = 90);
 
         assert!(claimed(&mut mgr, press("<Tab>")));
-        assert!(took_a_key(&mut over), "{CLAIM_NOT_DELIVERED}");
-        assert!(!took_a_key(&mut under), "{CLAIM_LEAKED}");
+        assert!(took_a_key(&mgr, over), "{CLAIM_NOT_DELIVERED}");
+        assert!(!took_a_key(&mgr, under), "{CLAIM_LEAKED}");
     }
 
     /// A terminal that speaks the kitty protocol reports Shift+Tab as
@@ -1970,22 +1857,22 @@ mod tests {
         modifiers: KeyModifiers,
     ) {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &["<S-Tab>"], 50);
+        let events = open_claiming(&mut mgr, &["<S-Tab>"], 50);
 
         assert!(claimed(&mut mgr, KeyEvent::new(code, modifiers)));
-        assert!(took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
+        assert!(took_a_key(&mgr, events), "{CLAIM_NOT_DELIVERED}");
     }
 
     #[test]
     fn a_focused_window_spends_a_key_no_notation_names() {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_with_lines(&mut mgr, &["x"]);
+        let events = open_with_lines(&mut mgr, &["x"]);
 
         assert!(
             mgr.handle_focused_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SUPER)),
             "{EXPECT_FOCUS_OWNS_KEY}"
         );
-        assert!(!took_a_key(&mut events), "{EXPECT_NOTHING_SENT}");
+        assert!(!took_a_key(&mgr, events), "{EXPECT_NOTHING_SENT}");
     }
 
     /// No claim can name the press, so an unfocused window lets it through to
@@ -1993,13 +1880,13 @@ mod tests {
     #[test]
     fn a_claim_never_takes_a_key_no_notation_names() {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &["<CR>"], 50);
+        let events = open_claiming(&mut mgr, &["<CR>"], 50);
 
         assert!(!claimed(
             &mut mgr,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::SUPER)
         ));
-        assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, events), "{CLAIM_LEAKED}");
     }
 
     /// A plugin compares `ev.key` against the notation it claimed, so the
@@ -2010,12 +1897,13 @@ mod tests {
     #[test_case("a" ; "plain_char")]
     fn a_delivered_key_carries_its_canonical_notation(lhs: &str) {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &[lhs], 50);
+        let events = open_claiming(&mut mgr, &[lhs], 50);
 
         assert!(claimed(&mut mgr, press(lhs)));
-        let delivered = iter::from_fn(|| events.try_recv().ok())
-            .find_map(|e| match e {
-                WinEvent::Key { key } => Some(key.notation()),
+        let delivered = heard(&mgr, events)
+            .into_iter()
+            .find_map(|event| match event {
+                FloatEvent::Key(key) => Some(key.notation()),
                 _ => None,
             })
             .expect(CLAIM_NOT_DELIVERED);
@@ -2027,28 +1915,12 @@ mod tests {
     #[test]
     fn a_claim_dies_with_the_window() {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &["<Tab>"], 50);
+        let events = open_claiming(&mut mgr, &["<Tab>"], 50);
 
         mgr.close_all();
 
         assert!(!claimed(&mut mgr, press("<Tab>")));
-        assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
-    }
-
-    /// The close runs on the Lua thread, so between it and the next tick the
-    /// window is still in the list. A key claimed there would be handed to a
-    /// loop that has stopped reading and lost, which is why dispatch drains
-    /// the commands first.
-    #[test]
-    fn a_window_closing_this_instant_claims_nothing() {
-        let mut mgr = FloatManager::new();
-        let (mut events, cmd_tx) = open_claiming(&mut mgr, &["<CR>"], 50);
-
-        cmd_tx.send(WinCommand::Close).unwrap();
-
-        assert!(!claimed(&mut mgr, press("<CR>")));
-        assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
-        assert!(!mgr.is_open(), "{EXPECT_CLOSED}");
+        assert!(!took_a_key(&mgr, events), "{CLAIM_LEAKED}");
     }
 
     /// A window opened hidden is not on screen yet, so the keys it advertises
@@ -2056,17 +1928,16 @@ mod tests {
     #[test]
     fn a_hidden_window_claims_nothing() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, mut event_rx, _cmd_tx) = make_channels();
         let config = FloatConfig {
             visible: false,
             ..FloatConfig::default()
         };
         let keys = vec![key("<Tab>")];
-        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
+        let id = mgr.open(config, make_lines(&["x"]), keys, false);
         paint(&mut mgr);
 
         assert!(!claimed(&mut mgr, press("<Tab>")));
-        assert!(!took_a_key(&mut event_rx), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, id), "{CLAIM_LEAKED}");
     }
 
     /// The other half of the same rule: a window the plugin hides is not drawn
@@ -2076,11 +1947,10 @@ mod tests {
     #[test]
     fn hiding_a_window_takes_it_off_the_screen_and_out_of_the_claim() {
         let mut mgr = FloatManager::new();
-        let (mut events, cmd_tx) = open_claiming(&mut mgr, &["<Esc>"], 50);
+        let events = open_claiming(&mut mgr, &["<Esc>"], 50);
         assert_eq!(mgr.windows[0].on_screen, Some(true), "{EXPECT_PAINTED}");
 
-        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-        let _ = mgr.tick();
+        set_visible(&mut mgr, events, false);
         let area = Rect::new(0, 0, 80, 40);
         render_into(&mut mgr, area, |m, f| {
             assert_eq!(
@@ -2096,7 +1966,7 @@ mod tests {
             "{EXPECT_HIDDEN_UNPAINTED}"
         );
         assert!(!claimed(&mut mgr, press("<Esc>")));
-        assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, events), "{CLAIM_LEAKED}");
     }
 
     /// `visible` is the plugin's own flag and says nothing about geometry. A
@@ -2106,18 +1976,17 @@ mod tests {
     #[test]
     fn a_window_sized_to_nothing_claims_nothing() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, mut event_rx, _cmd_tx) = make_channels();
         let config = FloatConfig {
             width: Dimension::Abs(0),
             height: Dimension::Abs(0),
             ..FloatConfig::default()
         };
         let keys = vec![key("<CR>")];
-        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
+        let id = mgr.open(config, make_lines(&["x"]), keys, false);
         paint(&mut mgr);
 
         assert!(!claimed(&mut mgr, press("<CR>")));
-        assert!(!took_a_key(&mut event_rx), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, id), "{CLAIM_LEAKED}");
     }
 
     /// A claim is armed by the frame that painted it, so a window opened
@@ -2126,47 +1995,36 @@ mod tests {
     #[test]
     fn a_window_that_has_not_painted_yet_claims_nothing() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, mut event_rx, _cmd_tx) = make_channels();
         let config = FloatConfig::default();
         let keys = vec![key("<Tab>")];
-        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
+        let id = mgr.open(config, make_lines(&["x"]), keys, false);
 
         assert!(!claimed(&mut mgr, press("<Tab>")));
-        assert!(!took_a_key(&mut event_rx), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, id), "{CLAIM_LEAKED}");
 
         paint(&mut mgr);
 
         assert!(claimed(&mut mgr, press("<Tab>")));
-        assert!(took_a_key(&mut event_rx), "{CLAIM_NOT_DELIVERED}");
+        assert!(took_a_key(&mgr, id), "{CLAIM_NOT_DELIVERED}");
     }
 
     #[test]
-    fn buf_content_update() {
+    fn new_lines_take_the_place_of_the_old() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        let buf = Arc::new(SharedBuf::new());
-        buf.append(make_line("initial"));
-        mgr.open(buf.clone(), make_config(), true, event_tx, cmd_rx);
+        let id = open_with_lines(&mut mgr, &["initial"]);
         assert_eq!(mgr.windows[0].cached_lines.len(), 1);
 
-        buf.append(make_line("second"));
-        let _ = mgr.tick();
+        mgr.show(id, make_lines(&["initial", "second"]));
         assert_eq!(mgr.windows[0].cached_lines.len(), 2);
     }
 
     #[test]
     fn cursor_clamps_on_content_shrink() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        let buf = Arc::new(SharedBuf::new());
-        for i in 0..5 {
-            buf.append(make_line(&format!("line{i}")));
-        }
-        mgr.open(buf.clone(), make_config(), true, event_tx, cmd_rx);
-        mgr.windows[0].cursor = 4;
+        let id = open_with_lines(&mut mgr, &["a", "b", "c", "d", "e"]);
+        mgr.put_cursor(id, 4);
 
-        buf.set_lines(vec![make_line("only")]);
-        let _ = mgr.tick();
+        mgr.show(id, make_lines(&["only"]));
         assert_eq!(mgr.windows[0].cursor, 0, "{}", EXPECT_CURSOR);
     }
 
@@ -2180,66 +2038,27 @@ mod tests {
     }
 
     #[test]
-    fn multiple_windows_close_in_same_tick() {
+    fn set_cursor_without_lines() {
         let mut mgr = FloatManager::new();
+        let id = open_with_lines(&mut mgr, &[]);
 
-        let (tx1, rx1, mut erx1, cmd_tx1) = make_channels();
-        mgr.open(make_buf(&["a"]), make_config(), true, tx1, rx1);
-
-        let (tx2, rx2, mut erx2, cmd_tx2) = make_channels();
-        mgr.open(make_buf(&["b"]), make_config(), true, tx2, rx2);
-
-        cmd_tx1.send(WinCommand::Close).unwrap();
-        cmd_tx2.send(WinCommand::Close).unwrap();
-        let _ = mgr.tick();
-
-        assert!(!mgr.is_open(), "{}", EXPECT_CLOSED);
-        assert!(iter::from_fn(|| erx1.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)));
-        assert!(iter::from_fn(|| erx2.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)));
-        assert_eq!(mgr.focused_id, None);
-    }
-
-    #[test]
-    fn set_cursor_on_empty_buf() {
-        let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, cmd_tx) = make_channels();
-        let buf = Arc::new(SharedBuf::new());
-        mgr.open(buf, make_config(), true, event_tx, cmd_rx);
-
-        cmd_tx.send(WinCommand::SetCursor(5)).unwrap();
-        let _ = mgr.tick();
-        assert_eq!(mgr.windows[0].cursor, 0, "cursor clamps to 0 on empty buf");
-    }
-
-    #[test]
-    fn multiple_commands_in_single_tick() {
-        let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a", "b", "c", "d", "e"]);
-
-        cmd_tx
-            .send(WinCommand::SetConfig(FloatConfigPatch {
-                title: Some("Updated".to_string()),
-                ..FloatConfigPatch::default()
-            }))
-            .unwrap();
-        cmd_tx.send(WinCommand::SetCursor(3)).unwrap();
-        let _ = mgr.tick();
-
-        assert_eq!(mgr.windows[0].config.title, "Updated");
-        assert_eq!(mgr.windows[0].cursor, 3, "{}", EXPECT_CURSOR);
+        mgr.put_cursor(id, 5);
+        assert_eq!(mgr.windows[0].cursor, 0, "cursor clamps to 0 without lines");
     }
 
     #[test]
     fn cursor_does_not_enter_reserved_bottom() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, cmd_tx) = make_channels();
-        let buf = make_buf(&["a", "b", "c", "d", "e"]);
         let mut cfg = make_config();
         cfg.reserved_bottom = 2;
-        mgr.open(buf, cfg, true, event_tx, cmd_rx);
+        let id = mgr.open(
+            cfg,
+            make_lines(&["a", "b", "c", "d", "e"]),
+            Vec::new(),
+            true,
+        );
 
-        cmd_tx.send(WinCommand::SetCursor(99)).unwrap();
-        let _ = mgr.tick();
+        mgr.put_cursor(id, 99);
         assert_eq!(
             mgr.windows[0].cursor, 2,
             "cursor stops before reserved bottom rows"
@@ -2249,18 +2068,17 @@ mod tests {
     #[test]
     fn reserved_bottom_clamp_on_shrink() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        let buf = Arc::new(SharedBuf::new());
-        for i in 0..5 {
-            buf.append(make_line(&format!("line{i}")));
-        }
         let mut cfg = make_config();
         cfg.reserved_bottom = 1;
-        mgr.open(buf.clone(), cfg, true, event_tx, cmd_rx);
-        mgr.windows[0].cursor = 3;
+        let id = mgr.open(
+            cfg,
+            make_lines(&["a", "b", "c", "d", "e"]),
+            Vec::new(),
+            true,
+        );
+        mgr.put_cursor(id, 3);
 
-        buf.set_lines(vec![make_line("a"), make_line("b")]);
-        let _ = mgr.tick();
+        mgr.show(id, make_lines(&["a", "b"]));
         assert_eq!(
             mgr.windows[0].cursor, 0,
             "cursor clamps accounting for reserved rows"
@@ -2268,104 +2086,42 @@ mod tests {
     }
 
     #[test]
-    fn key_only_goes_to_focused_window() {
+    fn what_is_typed_only_goes_to_the_focused_window() {
         let mut mgr = FloatManager::new();
 
-        let (tx1, rx1, mut erx1, _) = make_channels();
-        mgr.open(make_buf(&["a"]), make_config(), true, tx1, rx1);
-
-        let (tx2, rx2, mut erx2, _) = make_channels();
-        mgr.open(make_buf(&["b"]), make_config(), true, tx2, rx2);
-
-        assert_eq!(mgr.focused_id, Some(1), "latest focused window");
+        let under = open_with_lines(&mut mgr, &["a"]);
+        let over = open_with_lines(&mut mgr, &["b"]);
 
         mgr.handle_focused_key(press("x"));
-
-        let win1_keys: Vec<_> = iter::from_fn(|| erx1.try_recv().ok())
-            .filter(|e| matches!(e, WinEvent::Key { .. }))
-            .collect();
-        let win2_keys: Vec<_> = iter::from_fn(|| erx2.try_recv().ok())
-            .filter(|e| matches!(e, WinEvent::Key { .. }))
-            .collect();
-        assert!(win1_keys.is_empty(), "unfocused window gets nothing");
-        assert_eq!(win2_keys.len(), 1, "only focused window gets the key");
-    }
-
-    /// The second is what a key press runs before it is handed out.
-    #[test_case(FloatManager::tick ; "on_a_tick")]
-    #[test_case(FloatManager::drain_commands ; "before_a_key")]
-    fn a_dirty_buf_is_read_before_set_cursor(look: fn(&mut FloatManager) -> Dirty) {
-        let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, cmd_tx) = make_channels();
-        let buf = Arc::new(SharedBuf::new());
-        mgr.open(buf.clone(), make_config(), true, event_tx, cmd_rx);
-        assert_eq!(mgr.windows[0].cached_lines.len(), 0);
-
-        cmd_tx.send(WinCommand::SetCursor(5)).unwrap();
-        for i in 0..10 {
-            buf.append(make_line(&format!("line{i}")));
-        }
-
-        let _ = look(&mut mgr);
-
-        assert_eq!(mgr.windows[0].cached_lines.len(), 10);
-        assert_eq!(
-            mgr.windows[0].cursor, 5,
-            "{EXPECT_CURSOR}: SetCursor must be applied after the dirty buf is consumed",
-        );
-    }
-
-    #[test]
-    fn handle_paste_forwards_event_to_focused_window() {
-        let mut mgr = FloatManager::new();
-        let (mut event_rx, _cmd_tx) = open_with_lines(&mut mgr, &["a"]);
-
         assert!(mgr.handle_paste(PASTE_TEXT), "{EXPECT_PASTE_TRUE}");
-        let found = iter::from_fn(|| event_rx.try_recv().ok())
-            .any(|e| matches!(e, WinEvent::Paste { text } if text == PASTE_TEXT));
-        assert!(found, "expected Paste event with matching text");
+
+        assert_eq!(heard(&mgr, under), [], "unfocused window gets nothing");
+        let typed = [
+            FloatEvent::Key(key("x")),
+            FloatEvent::Paste(PASTE_TEXT.into()),
+        ];
+        assert_eq!(heard(&mgr, over), typed);
     }
 
     #[test]
     fn handle_paste_returns_false_when_empty() {
-        let mgr = FloatManager::new();
-        assert!(!mgr.handle_paste("x"), "{EXPECT_PASTE_FALSE}");
-    }
-
-    #[test]
-    fn paste_only_goes_to_focused_window() {
         let mut mgr = FloatManager::new();
-
-        let (tx1, rx1, mut erx1, _) = make_channels();
-        mgr.open(make_buf(&["a"]), make_config(), true, tx1, rx1);
-
-        let (tx2, rx2, mut erx2, _) = make_channels();
-        mgr.open(make_buf(&["b"]), make_config(), true, tx2, rx2);
-
-        assert_eq!(mgr.focused_id, Some(1), "latest focused window");
-        assert!(mgr.handle_paste(PASTE_TEXT), "{EXPECT_PASTE_TRUE}");
-
-        let win1_pastes: Vec<_> = iter::from_fn(|| erx1.try_recv().ok())
-            .filter(|e| matches!(e, WinEvent::Paste { .. }))
-            .collect();
-        let win2_pastes: Vec<_> = iter::from_fn(|| erx2.try_recv().ok())
-            .filter(|e| matches!(e, WinEvent::Paste { .. }))
-            .collect();
-        assert!(win1_pastes.is_empty(), "unfocused window gets nothing");
-        assert_eq!(win2_pastes.len(), 1, "only focused window gets the paste");
+        assert!(!mgr.handle_paste("x"), "{EXPECT_PASTE_FALSE}");
     }
 
     #[test]
     fn reserved_top_clamps_cursor_down() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, cmd_tx) = make_channels();
-        let buf = make_buf(&["a", "b", "c", "d", "e"]);
         let mut cfg = make_config();
         cfg.reserved_top = 2;
-        mgr.open(buf, cfg, true, event_tx, cmd_rx);
+        let id = mgr.open(
+            cfg,
+            make_lines(&["a", "b", "c", "d", "e"]),
+            Vec::new(),
+            true,
+        );
 
-        cmd_tx.send(WinCommand::SetCursor(0)).unwrap();
-        let _ = mgr.tick();
+        mgr.put_cursor(id, 0);
         assert_eq!(
             mgr.windows[0].cursor, 2,
             "{EXPECT_CURSOR}: cursor cannot enter reserved top rows",
@@ -2375,15 +2131,17 @@ mod tests {
     #[test]
     fn reserved_top_and_bottom_leave_single_scrollable_row() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, cmd_tx) = make_channels();
-        let buf = make_buf(&["a", "b", "c", "d", "e"]);
         let mut cfg = make_config();
         cfg.reserved_top = 2;
         cfg.reserved_bottom = 2;
-        mgr.open(buf, cfg, true, event_tx, cmd_rx);
+        let id = mgr.open(
+            cfg,
+            make_lines(&["a", "b", "c", "d", "e"]),
+            Vec::new(),
+            true,
+        );
 
-        cmd_tx.send(WinCommand::SetCursor(99)).unwrap();
-        let _ = mgr.tick();
+        mgr.put_cursor(id, 99);
         assert_eq!(
             mgr.windows[0].cursor, 2,
             "{EXPECT_CURSOR}: only row 2 is scrollable",
@@ -2393,12 +2151,15 @@ mod tests {
     #[test]
     fn reserved_top_yields_when_bottom_exceeds_content() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        let buf = make_buf(&["a", "b", "c", "d", "e"]);
         let mut cfg = make_config();
         cfg.reserved_top = 10;
         cfg.reserved_bottom = 10;
-        mgr.open(buf, cfg, true, event_tx, cmd_rx);
+        mgr.open(
+            cfg,
+            make_lines(&["a", "b", "c", "d", "e"]),
+            Vec::new(),
+            true,
+        );
 
         let layout = mgr.windows[0].layout();
         assert_eq!(
@@ -2412,13 +2173,9 @@ mod tests {
     #[test]
     fn scroll_clamps_at_max_offset_with_reserved_bottom() {
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        let lines: Vec<String> = (0..10).map(|i| format!("line{i}")).collect();
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let buf = make_buf(&refs);
         let mut cfg = make_config();
         cfg.reserved_bottom = 3;
-        mgr.open(buf, cfg, true, event_tx, cmd_rx);
+        mgr.open(cfg, make_lines(&["line"; 10]), Vec::new(), true);
 
         mgr.scroll(-1000);
 
@@ -2431,113 +2188,25 @@ mod tests {
     }
 
     #[test]
-    fn tick_consumes_all_appends_accumulated_between_ticks() {
-        let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        let buf = make_buf(&["initial"]);
-        mgr.open(buf.clone(), make_config(), true, event_tx, cmd_rx);
-        assert_eq!(mgr.windows[0].cached_lines.len(), 1);
-
-        buf.append(make_line("second"));
-        buf.append(make_line("third"));
-        let _ = mgr.tick();
-
-        assert_eq!(
-            mgr.windows[0].cached_lines.len(),
-            3,
-            "all appends since last read must be visible after one tick",
-        );
-    }
-
-    /// Plugin output lands in the buffer behind the UI's back, so an append is
-    /// only ever seen because `tick` reports it. Exactly once, though: this
-    /// poller runs for every session, so a manager that keeps reporting dirty
-    /// with nothing to show would keep the whole loop awake forever.
-    #[test]
-    fn buffer_append_owes_exactly_one_frame() {
-        let mut mgr = FloatManager::new();
-        assert_eq!(mgr.tick(), Dirty::NO, "{QUIET}");
-
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        let buf = make_buf(&["initial"]);
-        mgr.open(buf.clone(), make_config(), true, event_tx, cmd_rx);
-        assert_eq!(mgr.tick(), Dirty::NO, "{QUIET}");
-
-        buf.append(make_line("second"));
-        assert_eq!(mgr.tick(), Dirty::YES, "{OWED}");
-        assert_eq!(mgr.tick(), Dirty::NO, "{QUIET}");
-    }
-
-    /// Every command changes what is drawn, and `Close` reports through a
-    /// different branch than the rest because it breaks out of the drain loop.
-    #[test_case(WinCommand::SetCursor(2) ; "set_cursor")]
-    #[test_case(WinCommand::SetVisible(false) ; "set_visible")]
-    #[test_case(WinCommand::Close ; "close")]
-    fn window_command_owes_exactly_one_frame(cmd: WinCommand) {
-        let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a", "b", "c"]);
-
-        cmd_tx.send(cmd).unwrap();
-        assert_eq!(mgr.tick(), Dirty::YES, "{OWED}");
-        assert_eq!(mgr.tick(), Dirty::NO, "{QUIET}");
-    }
-
-    /// A plugin that goes away drops its sender and the window goes with it.
-    /// Nothing else wakes the loop, so that removal is only painted if this
-    /// tick reports it.
-    #[test]
-    fn disconnected_cmd_channel_closes_the_window_and_owes_one_frame() {
-        let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
-        assert!(mgr.is_open(), "{EXPECT_OPEN}");
-
-        drop(cmd_tx);
-        assert_eq!(mgr.tick(), Dirty::YES, "{OWED}");
-        assert!(!mgr.is_open(), "{EXPECT_CLOSED}");
-        assert_eq!(mgr.tick(), Dirty::NO, "{QUIET}");
-    }
-
-    /// A hidden window is not painted, and the cadence is what notices it
-    /// asking to come back: [`FloatManager::tick`] is the only thing that
-    /// drains the commands, so going idle over a hidden window would leave its
-    /// `SetVisible(true)` unread and the window hidden for good.
-    #[test]
     fn cadence_spins_while_any_window_is_open_visible_or_not() {
         let mut mgr = FloatManager::new();
         assert_eq!(mgr.cadence(), Cadence::IDLE);
 
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
+        let id = open_with_lines(&mut mgr, &["a"]);
         assert_eq!(mgr.cadence(), Cadence::SPINNER);
 
-        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-        let _ = mgr.tick();
+        set_visible(&mut mgr, id, false);
         assert!(!mgr.windows[0].visible);
-        assert_eq!(
-            mgr.cadence(),
-            Cadence::SPINNER,
-            "an invisible window still counts as open, so the loop keeps draining it"
-        );
+        assert_eq!(mgr.cadence(), Cadence::SPINNER);
 
         mgr.close_all();
         assert_eq!(mgr.cadence(), Cadence::IDLE);
     }
 
     #[test]
-    fn close_before_set_cursor_in_same_tick_is_safe() {
-        let mut mgr = FloatManager::new();
-        let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a", "b", "c"]);
-
-        cmd_tx.send(WinCommand::Close).unwrap();
-        cmd_tx.send(WinCommand::SetCursor(2)).unwrap();
-        let _ = mgr.tick();
-
-        assert!(!mgr.is_open(), "{EXPECT_CLOSED}");
-    }
-
-    #[test]
     fn close_all_is_idempotent() {
         let mut mgr = FloatManager::new();
-        let (_event_rx, _cmd_tx) = open_with_lines(&mut mgr, &["a"]);
+        open_with_lines(&mut mgr, &["a"]);
 
         mgr.close_all();
         mgr.close_all();
@@ -2545,47 +2214,18 @@ mod tests {
         assert_eq!(mgr.focused_id, None);
     }
 
-    #[test]
-    fn drop_sends_close_to_all_windows() {
-        let (tx1, rx1, mut erx1, _cmd_tx1) = make_channels();
-        let (tx2, rx2, mut erx2, _cmd_tx2) = make_channels();
-        {
-            let mut mgr = FloatManager::new();
-            mgr.open(make_buf(&["a"]), make_config(), true, tx1, rx1);
-            mgr.open(make_buf(&["b"]), make_config(), true, tx2, rx2);
-        }
-
-        assert!(
-            iter::from_fn(|| erx1.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)),
-            "Drop must send Close to window 1",
-        );
-        assert!(
-            iter::from_fn(|| erx2.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)),
-            "Drop must send Close to window 2",
-        );
-    }
-
     const SCROLL_PRESERVED: &str = "refresh_layout must not pull offset toward cursor";
     const CURSOR_VISIBLE: &str = "cursor must be inside the viewport";
     const OFFSET_IN_RANGE: &str = "scroll_offset must be <= max_offset";
 
     fn make_window_n(line_count: usize) -> FloatWindow {
-        let (event_tx, _event_rx) = unbounded_channel::<WinEvent>();
-        let (_cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-        let lines: Vec<String> = (0..line_count).map(|i| format!("l{i}")).collect();
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let mut buf = BufWatch::new(make_buf(&refs));
-        let cached_lines = buf
-            .changed()
-            .map(|snapshot| snapshot.lines)
-            .unwrap_or_default();
+        let lines = (0..line_count).map(|i| make_line(&format!("l{i}")));
         FloatWindow {
             id: 0,
-            buf,
             config: make_config(),
             keys: Vec::new(),
             scroll_offset: 0,
-            cached_lines,
+            cached_lines: Arc::new(lines.collect()),
             row_map: None,
             documents: Documents::default(),
             theme_generation: theme::generation(),
@@ -2596,8 +2236,6 @@ mod tests {
             opened_focused: true,
             painting: false,
             on_screen: None,
-            event_tx,
-            cmd_rx,
         }
     }
 
@@ -2733,19 +2371,10 @@ mod tests {
         }
     }
 
-    fn open_split(mgr: &mut FloatManager, dir: Split, extent: u16, focus: bool) -> WinChannels {
-        let (event_tx, cmd_rx, event_rx, cmd_tx) = make_channels();
-        mgr.open(
-            make_buf(&["split"]),
-            split_config(dir, Dimension::Abs(extent)),
-            focus,
-            event_tx,
-            cmd_rx,
-        );
-        (event_rx, cmd_tx)
+    fn open_split(mgr: &mut FloatManager, dir: Split, extent: u16, focus: bool) -> u32 {
+        let config = split_config(dir, Dimension::Abs(extent));
+        mgr.open(config, make_lines(&["split"]), Vec::new(), focus)
     }
-
-    type WinChannels = (UnboundedReceiver<WinEvent>, UnboundedSender<WinCommand>);
 
     fn render_into(
         mgr: &mut FloatManager,
@@ -2769,7 +2398,7 @@ mod tests {
     #[test_case(Split::Left, 30 ; "horizontal_uses_width")]
     fn split_reqs_resolves_extent_per_axis(dir: Split, extent: u16) {
         let mut mgr = FloatManager::new();
-        let _ = open_split(&mut mgr, dir, extent, true);
+        open_split(&mut mgr, dir, extent, true);
         let area = Rect::new(0, 0, 80, 40);
         let reqs = mgr.split_reqs(area);
         assert_eq!(reqs, vec![SplitReq { split: dir, extent }]);
@@ -2781,21 +2410,12 @@ mod tests {
     #[test]
     fn a_scrollbar_drag_scrolls_the_window_that_painted_it() {
         let mut mgr = FloatManager::new();
-        let lines: Vec<String> = (0..20).map(|i| format!("l{i}")).collect();
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        mgr.open(
-            make_buf(&refs),
-            split_config(Split::Below, Dimension::Abs(10)),
-            false,
-            event_tx,
-            cmd_rx,
-        );
+        let config = split_config(Split::Below, Dimension::Abs(10));
+        let id = mgr.open(config, make_lines(&["l"; 20]), Vec::new(), false);
         let area = Rect::new(0, 0, 80, 40);
         let rect = Rect::new(0, 30, 80, 10);
         render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
 
-        let id = mgr.windows[0].id;
         mgr.scroll_to(id, SCROLLED_BY);
 
         let idx = mgr
@@ -2810,15 +2430,14 @@ mod tests {
     #[test]
     fn view_skips_split_window() {
         let mut mgr = FloatManager::new();
-        let (mut event_rx, _ctx) = open_split(&mut mgr, Split::Below, 10, true);
+        let id = open_split(&mut mgr, Split::Below, 10, true);
         let area = Rect::new(0, 0, 80, 40);
         render_into(&mut mgr, area, |m, f| {
             let u = m.view(f, area, NO_CARET);
             assert_eq!(u, Rect::default(), "overlay pass must not draw the split");
         });
         assert!(
-            !iter::from_fn(|| event_rx.try_recv().ok())
-                .any(|e| matches!(e, WinEvent::Resize { .. })),
+            !heard(&mgr, id).iter().any(is_resize),
             "{EXPECT_SPLIT_DRAWN}: overlay pass must leave it undrawn",
         );
     }
@@ -2828,17 +2447,13 @@ mod tests {
         let mut mgr = FloatManager::new();
         let dir = Split::Below;
         let rect = Rect::new(0, 30, 80, 10);
-        let (mut event_rx, _ctx) = open_split(&mut mgr, dir, 10, true);
+        let id = open_split(&mut mgr, dir, 10, true);
         let area = Rect::new(0, 0, 80, 40);
         render_into(&mut mgr, area, |m, f| m.view_split(f, dir, rect));
 
-        let resize = iter::from_fn(|| event_rx.try_recv().ok())
-            .find_map(|e| match e {
-                WinEvent::Resize { width, height } => Some((width, height)),
-                _ => None,
-            })
-            .expect(EXPECT_SPLIT_DRAWN);
-        assert_eq!(resize, (rect.width, rect.height), "{EXPECT_SPLIT_DRAWN}");
+        let Rect { width, height, .. } = rect;
+        let resize = FloatEvent::Resize { width, height };
+        assert_eq!(heard(&mgr, id), [resize], "{EXPECT_SPLIT_DRAWN}");
         assert!(
             mgr.contains(ratatui::layout::Position::new(rect.x + 1, rect.y + 1)),
             "scroll/contains must target the carved area",
@@ -2849,33 +2464,26 @@ mod tests {
     fn second_split_of_same_direction_replaces_first() {
         let mut mgr = FloatManager::new();
         let dir = Split::Below;
-        let (mut erx1, _ctx1) = open_split(&mut mgr, dir, 5, true);
-        let _ = open_split(&mut mgr, dir, 5, true);
+        let replaced = open_split(&mut mgr, dir, 5, true);
+        open_split(&mut mgr, dir, 5, true);
 
         let split_count = mgr.windows.iter().filter(|w| w.config.split == dir).count();
         assert_eq!(split_count, 1, "{EXPECT_SINGLE_SPLIT}");
-        assert!(
-            iter::from_fn(|| erx1.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)),
-            "the replaced split must receive a Close event",
-        );
+        assert_eq!(heard(&mgr, replaced), [FloatEvent::Close]);
     }
 
     #[test]
     fn splits_of_different_directions_coexist() {
         let mut mgr = FloatManager::new();
-        let (mut erx_left, _) = open_split(&mut mgr, Split::Left, 20, true);
-        let (erx_below, _) = open_split(&mut mgr, Split::Below, 10, true);
+        let left = open_split(&mut mgr, Split::Left, 20, true);
+        open_split(&mut mgr, Split::Below, 10, true);
 
         assert!(
             mgr.split_window_idx(Split::Left).is_some(),
             "left split must survive opening a below split",
         );
         assert!(mgr.split_window_idx(Split::Below).is_some());
-        assert!(
-            !iter::from_fn(|| erx_left.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)),
-            "a different-direction split must not evict the left split",
-        );
-        let _ = erx_below;
+        assert_eq!(heard(&mgr, left), [], "nothing closed it");
     }
 
     const EXPECT_UNFOCUSED_NO_RECT: &str =
@@ -2886,7 +2494,7 @@ mod tests {
     #[test]
     fn unfocused_split_does_not_claim_focused_rect() {
         let mut mgr = FloatManager::new();
-        let _ = open_split(&mut mgr, Split::Below, 10, false);
+        open_split(&mut mgr, Split::Below, 10, false);
         let area = Rect::new(0, 0, 80, 40);
         let rect = Rect::new(0, 30, 80, 10);
         render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
@@ -2899,11 +2507,9 @@ mod tests {
     #[test]
     fn removing_focused_window_recovers_focus_to_survivor() {
         let mut mgr = FloatManager::new();
-        let (tx1, rx1, _erx1, _ctx1) = make_channels();
-        mgr.open(make_buf(&["a"]), FloatConfig::default(), true, tx1, rx1);
-        let survivor = mgr.windows[0].id;
+        let survivor = open_with_lines(&mut mgr, &["a"]);
 
-        let _ = open_split(&mut mgr, Split::Below, 5, true);
+        open_split(&mut mgr, Split::Below, 5, true);
 
         mgr.remove_windows(|w| w.config.split == Split::Below);
         assert_eq!(mgr.focused_id, Some(survivor), "{EXPECT_FOCUS_RECOVERS}");
@@ -2919,16 +2525,14 @@ mod tests {
     #[test]
     fn a_window_opened_unfocused_is_never_handed_focus() {
         let mut mgr = FloatManager::new();
-        let (mut events, _cmd_tx) = open_claiming(&mut mgr, &["<Tab>"], 50);
-        let (tx, rx, _erx, _ctx) = make_channels();
-        mgr.open(make_buf(&["modal"]), make_config(), true, tx, rx);
-        let modal = mgr.windows.last().expect(EXPECT_OPEN).id;
+        let events = open_claiming(&mut mgr, &["<Tab>"], 50);
+        let modal = open_with_lines(&mut mgr, &["modal"]);
 
         mgr.remove_windows(|w| w.id == modal);
 
         assert_eq!(mgr.focused_id, None, "{EXPECT_NO_PROMOTION}");
         assert!(!mgr.handle_focused_key(press("a")));
-        assert!(!took_a_key(&mut events), "{CLAIM_LEAKED}");
+        assert!(!took_a_key(&mgr, events), "{CLAIM_LEAKED}");
     }
 
     const EXPECT_HIDDEN_NO_MOUSE: &str =
@@ -2937,15 +2541,14 @@ mod tests {
     #[test]
     fn a_hidden_focused_split_gives_up_the_mouse() {
         let mut mgr = FloatManager::new();
-        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let id = open_split(&mut mgr, Split::Below, 10, true);
         let area = Rect::new(0, 0, 80, 40);
         let rect = Rect::new(0, 30, 80, 10);
         let inside = ratatui::layout::Position::new(rect.x + 1, rect.y + 1);
         render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
         assert!(mgr.contains(inside));
 
-        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-        let _ = mgr.drain_commands();
+        set_visible(&mut mgr, id, false);
 
         assert!(!mgr.contains(inside), "{EXPECT_HIDDEN_NO_MOUSE}");
     }
@@ -2956,14 +2559,13 @@ mod tests {
     #[test]
     fn a_hidden_focused_split_is_not_an_open_overlay() {
         let mut mgr = FloatManager::new();
-        let (_events, cmd_tx) = open_split(&mut mgr, Split::Below, 10, true);
+        let id = open_split(&mut mgr, Split::Below, 10, true);
         let area = Rect::new(0, 0, 80, 40);
         let rect = Rect::new(0, 30, 80, 10);
         render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
         assert!(Overlay::is_open(&mgr), "{EXPECT_OPEN}");
 
-        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-        let _ = mgr.drain_commands();
+        set_visible(&mut mgr, id, false);
 
         assert!(!Overlay::is_open(&mgr), "{EXPECT_HIDDEN_NOT_OVERLAY}");
     }
@@ -2976,13 +2578,12 @@ mod tests {
     #[test_case(Rect::new(0, 30, 0, 10) ; "zero_width")]
     fn view_split_zero_size_rect_is_noop(rect: Rect) {
         let mut mgr = FloatManager::new();
-        let (mut event_rx, _ctx) = open_split(&mut mgr, Split::Below, 10, true);
+        let id = open_split(&mut mgr, Split::Below, 10, true);
         let area = Rect::new(0, 0, 80, 40);
         render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
 
         assert!(
-            !iter::from_fn(|| event_rx.try_recv().ok())
-                .any(|e| matches!(e, WinEvent::Resize { .. })),
+            !heard(&mgr, id).iter().any(is_resize),
             "{EXPECT_ZERO_RECT_NOOP}",
         );
         assert!(
@@ -2994,20 +2595,13 @@ mod tests {
     #[test]
     fn view_overlays_float_and_skips_coexisting_split() {
         let mut mgr = FloatManager::new();
-        let (ftx, frx, mut ferx, _fctx) = make_channels();
-        mgr.open(
-            make_buf(&["float"]),
-            FloatConfig {
-                width: Dimension::Abs(20),
-                height: Dimension::Abs(10),
-                ..FloatConfig::default()
-            },
-            true,
-            ftx,
-            frx,
-        );
-
-        let (mut serx, _sctx) = open_split(&mut mgr, Split::Below, 10, false);
+        let config = FloatConfig {
+            width: Dimension::Abs(20),
+            height: Dimension::Abs(10),
+            ..FloatConfig::default()
+        };
+        let float = mgr.open(config, make_lines(&["float"]), Vec::new(), true);
+        let split = open_split(&mut mgr, Split::Below, 10, false);
 
         let area = Rect::new(0, 0, 80, 40);
         render_into(&mut mgr, area, |m, f| {
@@ -3016,18 +2610,18 @@ mod tests {
         });
 
         assert!(
-            iter::from_fn(|| ferx.try_recv().ok()).any(|e| matches!(e, WinEvent::Resize { .. })),
+            heard(&mgr, float).iter().any(is_resize),
             "the float must be drawn by the overlay pass",
         );
         assert!(
-            !iter::from_fn(|| serx.try_recv().ok()).any(|e| matches!(e, WinEvent::Resize { .. })),
+            !heard(&mgr, split).iter().any(is_resize),
             "{EXPECT_SPLIT_DRAWN}: overlay pass must skip the split",
         );
 
         let rect = Rect::new(0, 30, 80, 10);
         render_into(&mut mgr, area, |m, f| m.view_split(f, Split::Below, rect));
         assert!(
-            iter::from_fn(|| serx.try_recv().ok()).any(|e| matches!(e, WinEvent::Resize { .. })),
+            heard(&mgr, split).iter().any(is_resize),
             "{EXPECT_SPLIT_DRAWN}: split joins layout via view_split",
         );
     }
@@ -3035,13 +2629,14 @@ mod tests {
     #[test]
     fn close_all_notifies_split_window() {
         let mut mgr = FloatManager::new();
-        let (mut event_rx, _ctx) = open_split(&mut mgr, Split::Below, 10, true);
+        let id = open_split(&mut mgr, Split::Below, 10, true);
 
         mgr.close_all();
         assert!(!mgr.is_open(), "{EXPECT_CLOSED}");
-        assert!(
-            iter::from_fn(|| event_rx.try_recv().ok()).any(|e| matches!(e, WinEvent::Close)),
-            "{EXPECT_CLOSE_TO_SPLIT}",
+        assert_eq!(
+            heard(&mgr, id),
+            [FloatEvent::Close],
+            "{EXPECT_CLOSE_TO_SPLIT}"
         );
     }
 
@@ -3162,12 +2757,9 @@ mod tests {
             lines: lines.len(),
             max_width: None,
         });
-        let buf = Arc::new(SharedBuf::new());
-        buf.set_lines(lines);
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
         let config = split_config(Split::Below, Dimension::Abs(5));
-        mgr.open(buf, config, true, event_tx, cmd_rx);
+        mgr.open(config, lines, Vec::new(), true);
 
         for name in THEMES {
             let before = Arc::clone(&mgr.windows[0].cached_lines);
@@ -3228,7 +2820,6 @@ mod tests {
     fn a_hidden_window_of_any_kind_is_out_of_the_layout(split: Split) {
         let area = Rect::new(0, 0, 80, 40);
         let mut mgr = FloatManager::new();
-        let (event_tx, cmd_rx, mut events, cmd_tx) = make_channels();
         let config = FloatConfig {
             width: Dimension::Abs(HIDDEN_EXTENT),
             height: Dimension::Abs(HIDDEN_EXTENT),
@@ -3238,15 +2829,14 @@ mod tests {
             ..FloatConfig::default()
         };
         let keys = vec![key("<Tab>")];
-        mgr.open_claiming(make_buf(&["x"]), config, keys, false, event_tx, cmd_rx);
+        let id = mgr.open(config, make_lines(&["x"]), keys, false);
 
         assert_eq!(draw_one_frame(&mut mgr, area), 0, "{EXPECT_NO_ROOM}");
         assert_eq!(mgr.windows[0].on_screen, Some(false), "{EXPECT_NO_PAINT}");
         assert!(!claimed(&mut mgr, press("<Tab>")), "{EXPECT_NO_CLAIM}");
-        assert!(!took_a_key(&mut events), "{EXPECT_NO_CLAIM}");
+        assert!(!took_a_key(&mgr, id), "{EXPECT_NO_CLAIM}");
 
-        cmd_tx.send(WinCommand::SetVisible(true)).unwrap();
-        let _ = mgr.tick();
+        set_visible(&mut mgr, id, true);
 
         assert_eq!(
             draw_one_frame(&mut mgr, area) > 0,
@@ -3259,15 +2849,12 @@ mod tests {
             "showing it paints it again"
         );
         assert!(claimed(&mut mgr, press("<Tab>")), "and its claim is back");
-        assert!(took_a_key(&mut events), "{CLAIM_NOT_DELIVERED}");
+        assert!(took_a_key(&mgr, id), "{CLAIM_NOT_DELIVERED}");
     }
 
     #[test]
     fn panel_reqs_returns_visible_panels_sorted_by_order() {
         let mut mgr = FloatManager::new();
-        let (tx1, rx1, _, _) = make_channels();
-        let (tx2, rx2, _, _) = make_channels();
-
         let cfg1 = FloatConfig {
             split: Split::Panel,
             height: Dimension::Abs(5),
@@ -3281,8 +2868,8 @@ mod tests {
             ..FloatConfig::default()
         };
 
-        mgr.open(make_buf(&["a"]), cfg1, false, tx1, rx1);
-        mgr.open(make_buf(&["b"]), cfg2, false, tx2, rx2);
+        mgr.open(cfg1, make_lines(&["a"]), Vec::new(), false);
+        mgr.open(cfg2, make_lines(&["b"]), Vec::new(), false);
 
         let reqs = mgr.panel_reqs();
         assert_eq!(reqs.len(), 2);
@@ -3293,17 +2880,14 @@ mod tests {
     #[test]
     fn panel_window_not_evicted_on_second_open() {
         let mut mgr = FloatManager::new();
-        let (tx1, rx1, _, _) = make_channels();
-        let (tx2, rx2, _, _) = make_channels();
-
         let cfg = FloatConfig {
             split: Split::Panel,
             height: Dimension::Abs(3),
             ..FloatConfig::default()
         };
 
-        mgr.open(make_buf(&["a"]), cfg.clone(), false, tx1, rx1);
-        mgr.open(make_buf(&["b"]), cfg, false, tx2, rx2);
+        mgr.open(cfg.clone(), make_lines(&["a"]), Vec::new(), false);
+        mgr.open(cfg, make_lines(&["b"]), Vec::new(), false);
 
         assert_eq!(mgr.panel_reqs().len(), 2);
     }
@@ -3311,24 +2895,19 @@ mod tests {
     #[test]
     fn hidden_panel_excluded_from_reqs() {
         let mut mgr = FloatManager::new();
-        let (tx, _rx, _, _) = make_channels();
-        let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-
         let cfg = FloatConfig {
             split: Split::Panel,
             height: Dimension::Abs(5),
             ..FloatConfig::default()
         };
 
-        mgr.open(make_buf(&["a"]), cfg, false, tx, cmd_rx);
+        let id = mgr.open(cfg, make_lines(&["a"]), Vec::new(), false);
         assert_eq!(mgr.panel_reqs().len(), 1);
 
-        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
-        let _ = mgr.tick();
+        set_visible(&mut mgr, id, false);
         assert_eq!(mgr.panel_reqs().len(), 0);
 
-        cmd_tx.send(WinCommand::SetVisible(true)).unwrap();
-        let _ = mgr.tick();
+        set_visible(&mut mgr, id, true);
         assert_eq!(mgr.panel_reqs().len(), 1);
     }
 
@@ -3336,27 +2915,16 @@ mod tests {
     fn focus_fallback_skips_panel_windows() {
         let mut mgr = FloatManager::new();
 
-        let (tx_panel, rx_panel, _, _cmd_tx_panel) = make_channels();
         let panel_cfg = FloatConfig {
             split: Split::Panel,
             height: Dimension::Abs(5),
             ..FloatConfig::default()
         };
-        mgr.open(make_buf(&["panel"]), panel_cfg, false, tx_panel, rx_panel);
+        mgr.open(panel_cfg, make_lines(&["panel"]), Vec::new(), false);
+        let modal = open_with_lines(&mut mgr, &["modal"]);
+        assert_eq!(mgr.focused_id, Some(modal));
 
-        let (tx_modal, rx_modal, _, cmd_tx_modal) = make_channels();
-        mgr.open(
-            make_buf(&["modal"]),
-            make_config(),
-            true,
-            tx_modal,
-            rx_modal,
-        );
-
-        assert_eq!(mgr.focused_id, Some(1));
-
-        cmd_tx_modal.send(WinCommand::Close).unwrap();
-        let _ = mgr.tick();
+        mgr.close(modal);
 
         assert_eq!(
             mgr.focused_id, None,
@@ -3387,12 +2955,8 @@ mod tests {
         lines: Vec<SnapshotLine>,
         config: FloatConfig,
         focus: bool,
-    ) -> Arc<SharedBuf> {
-        let buf = Arc::new(SharedBuf::new());
-        buf.set_lines(lines);
-        let (event_tx, cmd_rx, _event_rx, _cmd_tx) = make_channels();
-        mgr.open(Arc::clone(&buf), config, focus, event_tx, cmd_rx);
-        buf
+    ) -> u32 {
+        mgr.open(config, lines, Vec::new(), focus)
     }
 
     fn caret_window_config(reserved_top: usize, reserved_bottom: usize) -> FloatConfig {
@@ -3409,7 +2973,7 @@ mod tests {
         reserved_top: usize,
         reserved_bottom: usize,
         focus: bool,
-    ) -> Arc<SharedBuf> {
+    ) -> u32 {
         open_lines_in_caret_window(
             mgr,
             rows.iter().map(|row| caret_row(row)).collect(),
@@ -3539,15 +3103,15 @@ mod tests {
     #[test]
     fn caret_goes_when_the_span_does() {
         let mut mgr = FloatManager::new();
-        let buf = open_caret_window(&mut mgr, PROMPT_ROW, 0, 0, true);
+        let id = open_caret_window(&mut mgr, PROMPT_ROW, 0, 0, true);
         assert_eq!(
             paint_caret_window(&mut mgr),
             cell_at(2, 0),
             "{EXPECT_CARET}"
         );
 
-        buf.set_lines(vec![caret_row(&[(CARET_PREFIX, false), ("cd", false)])]);
-        let _ = mgr.tick();
+        let row = caret_row(&[(CARET_PREFIX, false), ("cd", false)]);
+        mgr.show(id, vec![row]);
         assert_eq!(paint_caret_window(&mut mgr), None, "{EXPECT_NO_CARET}");
     }
 

@@ -5,10 +5,12 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::SnapshotLine;
 use maki_agent::float::{Border, Dimension, FloatConfig, Split};
+use maki_agent::pick::{PickDid, PickKey, PickList, PickPatch, PickRow, RowId, RowSplice, Then};
+use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    AskId, Command, CommandInfo, ConfigChange, OpenWindow, PermissionAsk, ProjectAnswers,
-    SessionEvent, SessionView, SubscriptionId, ToolBodyPatch, ToolCallId, UiEvent, UiInput, UiKey,
-    WinId,
+    AskId, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk, ProjectAnswers,
+    SessionEvent, SessionId, SessionView, SubscriptionId, ToolBodyPatch, ToolCallId, UiAnswer,
+    UiAsk, UiBinding, UiCallId, UiEvent, UiInput, UiKey, UiLists, WinId,
 };
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
@@ -21,8 +23,9 @@ use super::{
 use crate::agent::host::{HostUpdate, TabHost};
 use crate::agent::shared_queue::Asked;
 use crate::agent::{NotTaken, Resync};
+use crate::app::plugin_calls::{EditedCopy, UNSURE};
 use crate::app::{App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, Msg};
-use crate::components::key;
+use crate::components::{Action, key};
 
 const MEMORY: &str = "memory";
 const RUN: &str = "/memory";
@@ -85,7 +88,7 @@ fn close() -> UiInput {
 
 fn batch(keys: Vec<UiKey>) -> UiInput {
     UiInput::Keys {
-        win: Some(WinId(WIN.into())),
+        win: WinId(WIN.into()),
         keys,
     }
 }
@@ -115,6 +118,12 @@ fn told(ui: Vec<OpenWindow>) -> SessionView {
 impl There {
     fn on_plugins(view: SessionView) -> Self {
         let there = Self::open(view);
+        there.feed.subscribed(SubscriptionId(OWN.into()));
+        there
+    }
+
+    fn on_plugins_here(view: SessionView) -> Self {
+        let there = Self::here(view);
         there.feed.subscribed(SubscriptionId(OWN.into()));
         there
     }
@@ -165,10 +174,6 @@ impl There {
         self.app.host_answered(&command, took);
     }
 
-    fn type_key(&mut self, code: KeyCode) {
-        assert!(self.app.update(Msg::Key(key(code))).is_empty());
-    }
-
     fn boxed(&self) -> &str {
         self.app.input_box.buffer.value()
     }
@@ -212,21 +217,6 @@ fn a_command_of_a_plugin_goes_out_as_one(hint: Option<&str>, args: &str, line: &
     assert!(there.run(RUN, args).is_empty());
     assert_eq!(there.sent(), [UiInput::Run { line: line.into() }]);
     assert_eq!(there.boxed(), "");
-}
-
-/// The tab has these itself.
-#[test]
-fn a_plugin_of_the_host_does_not_take_a_command_the_tab_does() {
-    let mut there = There::on_plugins(SessionView {
-        commands: vec![CommandInfo {
-            name: "thinking".into(),
-            ..command(Some(""))
-        }],
-        ..view_with(config())
-    });
-    there.run("/thinking", "low");
-    let thinking = Some("low".into());
-    assert_eq!(there.changes(), [ConfigChange::Thinking { thinking }]);
 }
 
 #[test]
@@ -389,8 +379,7 @@ fn what_was_typed_ahead_lands_in_the_window_that_opens_next() {
 
     there.answer(Ok(1));
     let keys = letters("abc");
-    let win = Some(next);
-    assert_eq!(there.sent(), [UiInput::Keys { win, keys }]);
+    assert_eq!(there.sent(), [UiInput::Keys { win: next, keys }]);
 }
 
 /// Nobody knows any more whether the window took `a`.
@@ -559,20 +548,16 @@ fn a_window_that_does_not_answer_says_so_and_can_be_closed() {
     assert!(!there.screen().contains(LINE));
 }
 
-/// The tab draws the todos of the session itself, so he would see them twice.
-#[test_case(false ; "that_opens")]
-#[test_case(true ; "that_was_there_before")]
-fn a_panel_of_a_plugin_is_left_out(was_there: bool) {
+#[test_case(There::on_plugins ; "of_another_host")]
+#[test_case(There::on_plugins_here ; "of_this_process")]
+fn a_panel_of_a_plugin_is_drawn(on: On) {
     let mut panel = window(None, LINE);
     panel.focus = false;
     panel.config.split = Split::Panel;
-    let before = was_there.then(|| panel.clone());
-    let mut there = There::on_plugins(told(before.into_iter().collect()));
-    if !was_there {
-        there.show(opened(panel));
-    }
+    let mut there = on(told(Vec::new()));
+    there.show(opened(panel));
     let screen = there.screen();
-    assert!(!screen.contains(LINE), "{screen}");
+    assert!(screen.contains(LINE), "{screen}");
 }
 
 #[test]
@@ -663,14 +648,23 @@ fn flashes_come_one_at_a_time() {
 }
 
 #[test]
-fn the_host_hears_the_size_of_the_terminal_once() {
+fn the_host_hears_what_the_user_sees_once() {
     let mut there = There::on_plugins(told(Vec::new()));
-    for (cols, rows) in [(80, 24), (100, 30)] {
-        for _ in 0..2 {
-            there.app.tell_screen(cols, rows);
+    let focus = |task: Option<&str>| UiInput::Focus {
+        task: task.map(str::to_owned),
+    };
+    let mut hears = |sight: (u16, u16, bool), expected: &[UiInput]| {
+        for expected in [expected, &[]] {
+            let (cols, rows, is_in_front) = sight;
+            there.app.tell_sight(cols, rows, is_in_front);
+            assert_eq!(there.sent(), expected);
         }
-        assert_eq!(there.sent(), [UiInput::Screen { cols, rows }]);
-    }
+    };
+    let screen = |cols, rows| UiInput::Screen { cols, rows };
+    hears((80, 24, false), &[screen(80, 24)]);
+    hears((80, 24, true), &[focus(Some(MAIN_TASK_ID))]);
+    hears((100, 30, true), &[screen(100, 30)]);
+    hears((100, 30, false), &[focus(None)]);
 }
 
 #[tokio::test]
@@ -687,4 +681,456 @@ async fn the_answer_of_the_host_comes_back_to_the_tab() {
     assert_eq!(took, Ok(0));
     there.app.host_answered(&command, took);
     assert_eq!(there.app.input_box.buffer.value(), "ab");
+}
+
+type On = fn(SessionView) -> There;
+
+const LIST: &str = "l-1";
+const FIRST: &str = "alpha";
+const SECOND: &str = "beta";
+const THIRD: &str = "gamma";
+const RENAME: &str = "<C-r>";
+const NOTICE: &str = "Loading sessions";
+const CTRL_G: KeyEvent = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+const CTRL_H: KeyEvent = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+const CTRL_R: KeyEvent = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+const CTRL_C: KeyEvent = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+const ON_HOST: &str = "/srv/project/notes.md";
+
+fn id(key: &str) -> RowId {
+    RowId {
+        key: key.into(),
+        nth: 0,
+    }
+}
+
+/// Its label is its key.
+fn row(key: &str) -> PickRow {
+    PickRow {
+        id: id(key),
+        label: key.into(),
+        icon: Vec::new(),
+        detail: Vec::new(),
+        elastic: None,
+        section: None,
+        section_detail: Vec::new(),
+        depth: 0,
+        locked: None,
+        confirm: Vec::new(),
+    }
+}
+
+fn list() -> PickList {
+    PickList {
+        title: TITLE.into(),
+        keys: vec![PickKey {
+            key: RENAME.into(),
+            then: Then::Stay,
+            confirm: None,
+            prompt: Some("Rename: ".into()),
+        }],
+        rows: [FIRST, SECOND, THIRD].map(row).into(),
+        ..PickList::default()
+    }
+}
+
+fn picks(list: PickList) -> UiEvent {
+    UiEvent::Pick {
+        win: WinId(LIST.into()),
+        to: Some(SubscriptionId(OWN.into())),
+        list,
+    }
+}
+
+fn did(key: &str, row: Option<&str>, query: &str, text: Option<&str>) -> UiInput {
+    pick(PickDid::Key {
+        key: key.into(),
+        row: row.map(id),
+        query: query.into(),
+        text: text.map(str::to_owned),
+    })
+}
+
+fn pick(did: PickDid) -> UiInput {
+    UiInput::Pick {
+        win: WinId(LIST.into()),
+        did,
+    }
+}
+
+impl There {
+    fn in_a_list(on: On, list: PickList) -> Self {
+        let mut there = on(told(Vec::new()));
+        there.show(picks(list));
+        there
+    }
+
+    fn type_key(&mut self, key: impl Into<KeyEvent>) {
+        assert!(self.app.update(Msg::Key(key.into())).is_empty());
+    }
+}
+
+/// Only Enter crosses, and what is typed behind it waits for what comes of that.
+#[test_case(There::on_plugins ; "of_another_host")]
+#[test_case(There::on_plugins_here ; "of_this_process")]
+fn a_list_filters_here_and_tells_what_was_picked(on: On) {
+    let mut there = There::in_a_list(on, list());
+    let screen = there.screen();
+    assert!(screen.contains(TITLE) && screen.contains(FIRST), "{screen}");
+    type_text(&mut there.app, "a");
+    there.type_key(KeyCode::Down);
+    assert_eq!(there.sent(), []);
+    assert_eq!(there.boxed(), "");
+
+    there.type_key(KeyCode::Enter);
+    assert_eq!(there.sent(), [did(ENTER, Some(SECOND), "a", None)]);
+    assert!(!there.screen().contains(TITLE));
+    type_text(&mut there.app, "hi");
+    assert_eq!(there.boxed(), "");
+    there.show(UiEvent::Close {
+        win: WinId(LIST.into()),
+    });
+    there.answer(Ok(0));
+    assert_eq!(there.boxed(), "hi");
+    assert_eq!(there.sent(), []);
+}
+
+#[test_case(KeyEvent::from(KeyCode::Esc) ; "esc")]
+#[test_case(CTRL_C ; "ctrl_c")]
+fn who_leaves_a_list_is_back_in_the_box_at_once(leaves: KeyEvent) {
+    let mut there = There::in_a_list(There::on_plugins, list());
+    there.type_key(leaves);
+    let win = WinId(LIST.into());
+    assert_eq!(there.sent(), [UiInput::Close { win }]);
+    type_text(&mut there.app, "a");
+    assert_eq!(there.boxed(), "a");
+
+    // The host has yet to read that.
+    let mut view = told(Vec::new());
+    view.picks.push(OpenPick {
+        win: WinId(LIST.into()),
+        to: None,
+        list: list(),
+    });
+    there.resync(view);
+    assert!(!there.screen().contains(TITLE));
+}
+
+#[test]
+fn a_new_name_goes_out_and_the_list_stays() {
+    let mut there = There::in_a_list(There::on_plugins, list());
+    there.type_key(CTRL_R);
+    type_text(&mut there.app, "s");
+    there.type_key(KeyCode::Enter);
+    let renamed = format!("{FIRST}s");
+    assert_eq!(there.sent(), [did(RENAME, Some(FIRST), "", Some(&renamed))]);
+    assert!(there.screen().contains(TITLE));
+}
+
+/// The cursor stays on its row, wherever the plugin or a new fold puts that.
+#[test]
+fn a_list_that_changes_keeps_what_the_user_did() {
+    let start = PickList {
+        notice: NOTICE.into(),
+        rows: Vec::new(),
+        ..list()
+    };
+    let mut there = There::in_a_list(There::on_plugins, start);
+    let screen = there.screen();
+    assert!(screen.contains(NOTICE), "{screen}");
+    assert!(!screen.contains("No matches"), "{screen}");
+
+    let change = |patch| UiEvent::PickChange {
+        win: WinId(LIST.into()),
+        patch,
+    };
+    there.show(change(PickPatch {
+        notice: Some(String::new()),
+        title: Some(PROMPT.into()),
+        cursor: Some(id(SECOND)),
+        rows: Some(RowSplice {
+            start: 0,
+            end: 0,
+            rows: [FIRST, SECOND].map(row).into(),
+        }),
+        ..PickPatch::default()
+    }));
+    let screen = there.screen();
+    assert!(screen.contains(PROMPT), "{screen}");
+    assert!(!screen.contains(NOTICE), "{screen}");
+    type_text(&mut there.app, "beta");
+    there.show(change(PickPatch {
+        cursor: Some(id(FIRST)),
+        ..PickPatch::default()
+    }));
+    let mut view = told(Vec::new());
+    view.picks.push(OpenPick {
+        win: WinId(LIST.into()),
+        to: None,
+        list: PickList {
+            rows: [THIRD, FIRST, "beta two", SECOND].map(row).into(),
+            ..list()
+        },
+    });
+    there.resync(view);
+    there.type_key(KeyCode::Enter);
+    assert_eq!(there.sent(), [did(ENTER, Some(SECOND), "beta", None)]);
+}
+
+#[test]
+fn a_list_goes_with_its_host() {
+    let mut there = There::in_a_list(There::on_plugins, list());
+    there.resync(told(Vec::new()));
+    assert!(!there.screen().contains(FIRST));
+    assert!(there.flash().contains("closed"), "{}", there.flash());
+    assert_eq!(there.sent(), []);
+}
+
+/// The next one goes out once the host has the last, and says where the cursor is by then.
+#[test]
+fn a_plugin_hears_where_the_cursor_rests() {
+    let list = PickList {
+        says_moves: true,
+        ..list()
+    };
+    let mut there = There::in_a_list(There::on_plugins, list);
+    assert_eq!(there.sent(), []);
+    let moved = |key| pick(PickDid::Moved { row: id(key) });
+    there.type_key(KeyCode::Down);
+    assert_eq!(there.sent(), [moved(SECOND)]);
+    there.type_key(KeyCode::Down);
+    there.type_key(KeyCode::Down);
+    assert_eq!(there.sent(), []);
+    there.answer(Ok(0));
+    assert_eq!(there.sent(), [moved(FIRST)]);
+}
+
+#[test]
+fn a_list_out_of_reach_filters_and_keeps_what_acts() {
+    let mut there = There::in_a_list(There::on_plugins, list());
+    there.drop_link();
+    type_text(&mut there.app, "beta");
+    there.type_key(KeyCode::Enter);
+    assert!(there.flash().contains(SAYS_OFFLINE), "{}", there.flash());
+    assert_eq!(there.sent(), []);
+    let screen = there.screen();
+    let title = format!("{HOST} · {SAYS_OFFLINE}");
+    assert!(screen.contains(&title), "{screen}");
+    assert!(!screen.contains(FIRST), "{screen}");
+}
+
+/// As over a window: the letters are for the list, and `Ctrl+C` lets the call go.
+#[test]
+fn a_list_has_the_keys_of_a_prompt_but_ctrl_c() {
+    let mut there = There::in_a_list(There::on_plugins, list());
+    asks_permission(&mut there.app);
+    there.type_key(KeyEvent::from(KeyCode::Char('y')));
+    assert!(there.app.awaiting_input());
+    let actions = there.app.update(Msg::Key(CTRL_C));
+    assert!(matches!(&actions[..], [Action::AnswerAsk { .. }]));
+    assert!(there.screen().contains(TITLE));
+}
+
+fn bound(key: &str, normal: bool) -> UiEvent {
+    UiEvent::Lists(UiLists {
+        keys: vec![UiBinding {
+            key: key.into(),
+            normal,
+            desc: LINE.into(),
+        }],
+        ..UiLists::default()
+    })
+}
+
+fn bound_key(key: &str) -> UiInput {
+    UiInput::Press {
+        key: key.into(),
+        normal: false,
+    }
+}
+
+/// The answer says whether the plugin took it. If not it does what it does without one.
+#[test_case(There::on_plugins, 1 ; "of_another_host_taken")]
+#[test_case(There::on_plugins, 0 ; "of_another_host_passed_on")]
+#[test_case(There::on_plugins_here, 1 ; "of_this_process_taken")]
+#[test_case(There::on_plugins_here, 0 ; "of_this_process_passed_on")]
+fn a_bound_key_goes_to_the_host_and_holds_what_follows(on: On, took: u32) {
+    let mut there = on(told(Vec::new()));
+    there.show(bound("<C-h>", false));
+    there.type_key(CTRL_H);
+    assert_eq!(there.sent(), [bound_key("<C-h>")]);
+    type_text(&mut there.app, "a");
+    assert_eq!(there.boxed(), "");
+
+    there.answer(Ok(took));
+    assert_eq!(there.app.help_modal.is_open(), took == 0);
+    let boxed = if took == 0 { "" } else { "a" };
+    assert_eq!(there.boxed(), boxed, "no letter goes to a modal nobody saw");
+}
+
+#[test_case(bound("<C-g>", true), CTRL_G ; "of_another_mode")]
+#[test_case(bound("a", false), KeyEvent::from(KeyCode::Char('a')) ; "that_types")]
+#[test_case(bound("<C-c>", false), CTRL_C ; "to_leave")]
+fn a_key_the_box_needs_never_goes_to_the_host(lists: UiEvent, key: KeyEvent) {
+    let mut there = There::on_plugins(told(Vec::new()));
+    there.show(lists);
+    there.app.update(Msg::Key(key));
+    assert_eq!(there.sent(), []);
+}
+
+/// What the plugin does with the key may change the text the letter goes into.
+#[test]
+fn a_letter_behind_the_key_of_a_popup_waits_for_it() {
+    let mut there = There::on_plugins_here(told(Vec::new()));
+    let mut popup = window(Some(OWN), LINE);
+    popup.focus = false;
+    popup.keys = vec!["<Tab>".into()];
+    there.show(opened(popup));
+    there.screen();
+    there.sent();
+    there.type_key(KeyCode::Tab);
+    assert_eq!(there.sent(), [batch(vec![UiKey::Key("<Tab>".into())])]);
+    type_text(&mut there.app, "a");
+    assert_eq!(there.boxed(), "");
+    there.answer(Ok(1));
+    assert_eq!(there.boxed(), "a");
+}
+
+#[test_case(There::on_plugins ; "of_another_host")]
+#[test_case(There::on_plugins_here ; "of_this_process")]
+fn hints_and_segments_of_plugins_are_drawn(on: On) {
+    let mut there = on(told(Vec::new()));
+    let part = |text: &str| vec![(text.to_owned(), "dim".to_owned())];
+    there.show(UiEvent::Lists(UiLists {
+        hints: part(FIRST),
+        segments: part(HOSTILE),
+        ..UiLists::default()
+    }));
+    let screen = there.screen();
+    assert!(screen.contains(FIRST), "{screen}");
+    assert!(screen.contains(HARMLESS), "{screen}");
+}
+
+fn asks(ask: UiAsk) -> UiEvent {
+    UiEvent::Call {
+        call: UiCallId(CALL.into()),
+        to: SubscriptionId(OWN.into()),
+        ask,
+    }
+}
+
+fn replies(answer: UiAnswer) -> UiInput {
+    UiInput::Reply {
+        call: UiCallId(CALL.into()),
+        answer,
+    }
+}
+
+fn over(failed: Option<&str>) -> UiEvent {
+    UiEvent::CallOver {
+        call: UiCallId(CALL.into()),
+        failed: failed.map(str::to_owned),
+    }
+}
+
+#[test]
+fn a_plugin_shows_a_task_or_hears_why_not() {
+    let mut there = There::on_plugins(told(Vec::new()));
+    let task = MAIN_TASK_ID.to_owned();
+    there.show(asks(UiAsk::ShowTask { task }));
+    assert_eq!(there.sent(), [replies(UiAnswer::Done)]);
+    there.show(over(None));
+
+    let task = NEXT_WIN.to_owned();
+    there.show(asks(UiAsk::ShowTask { task }));
+    let sent = there.sent();
+    assert!(matches!(
+        &sent[..],
+        [UiInput::Reply { answer: UiAnswer::Refused { why }, .. }] if why.contains(NEXT_WIN)
+    ));
+}
+
+/// A new fold tells of it again while it is on its way.
+#[test_case(There::on_plugins ; "of_another_host")]
+#[test_case(There::on_plugins_here ; "of_this_process")]
+fn a_plugin_sends_the_user_to_a_session_once(on: On) {
+    let mut there = on(told(Vec::new()));
+    let session = SessionId(NEXT_WIN.into());
+    let focus = true;
+    let ask = UiAsk::OpenSession { session, focus };
+    there.show(asks(ask.clone()));
+    let actions = std::mem::take(&mut there.app.pending_actions);
+    assert!(matches!(
+        &actions[..],
+        [Action::OpenSession { session, focus: true, .. }] if session.0 == NEXT_WIN
+    ));
+    let mut view = told(Vec::new());
+    view.config = there.app.told().config.clone();
+    view.ui_calls.push(PendingCall {
+        call: UiCallId(CALL.into()),
+        to: SubscriptionId(OWN.into()),
+        ask,
+    });
+    there.resync(view);
+    assert!(there.app.pending_actions.is_empty());
+}
+
+/// Or any host could have a file of this machine edited, and guess at what is in it.
+#[test_case(There::on_plugins, true ; "of_another_host")]
+#[test_case(There::on_plugins_here, false ; "of_this_process")]
+fn only_the_host_in_this_process_names_a_file_here(on: On, is_refused: bool) {
+    let mut there = on(told(Vec::new()));
+    let path = ON_HOST.into();
+    there.show(asks(UiAsk::Edit { path, text: None }));
+    let actions = std::mem::take(&mut there.app.pending_actions);
+    let sent = there.sent();
+    if is_refused {
+        assert!(actions.is_empty());
+        assert!(matches!(
+            &sent[..],
+            [UiInput::Reply {
+                answer: UiAnswer::Refused { .. },
+                ..
+            }]
+        ));
+    } else {
+        assert!(matches!(&actions[..], [Action::EditForPlugin { .. }]));
+        assert_eq!(sent, []);
+    }
+}
+
+/// The copy is the only place that has the text until then.
+#[test_case(|there| there.show(over(None)), None ; "written")]
+#[test_case(|there| there.show(over(Some(REASON))), Some(REASON) ; "not_written")]
+#[test_case(|there| there.resync(told(Vec::new())), Some(UNSURE) ; "a_new_fold_without_the_call")]
+fn an_edited_file_stays_here_until_its_host_has_it(end: fn(&mut There), says: Option<&str>) {
+    let mut there = There::on_plugins(told(Vec::new()));
+    let copy = EditedCopy::of(ON_HOST.as_ref(), LINE.into()).unwrap();
+    let kept = copy.path().to_owned();
+    assert!(kept.ends_with("notes.md"));
+    std::fs::write(&kept, PROMPT).unwrap();
+
+    there.app.edited_copy(UiCallId(CALL.into()), 0, copy);
+    let text = Some(PROMPT.into());
+    assert_eq!(there.sent(), [replies(UiAnswer::Edited { code: 0, text })]);
+    assert!(kept.exists());
+    end(&mut there);
+    assert_eq!(kept.exists(), says.is_some());
+    if let Some(says) = says {
+        let note = there.app.main_chat().last_message_text().to_owned();
+        assert!(note.contains(says), "{note}");
+        assert!(note.contains(kept.to_str().unwrap()), "{note}");
+        std::fs::remove_dir_all(kept.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn a_file_left_as_it_was_leaves_no_copy() {
+    let mut there = There::on_plugins(told(Vec::new()));
+    let copy = EditedCopy::of(ON_HOST.as_ref(), LINE.into()).unwrap();
+    let kept = copy.path().to_owned();
+    there.app.edited_copy(UiCallId(CALL.into()), 0, copy);
+    let text = None;
+    assert_eq!(there.sent(), [replies(UiAnswer::Edited { code: 0, text })]);
+    assert!(!kept.exists());
 }
