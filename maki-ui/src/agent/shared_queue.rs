@@ -19,7 +19,7 @@ use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
     DropReason, Image, PermissionAnswer, PermissionRule, PlanFile, PromptInput,
     QueueItem as HostItem, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionConfig,
-    SessionId, SessionView, ShellId, SubscriptionId, ToolCallId,
+    SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::{Leaving, Waiting};
@@ -159,6 +159,9 @@ pub(crate) enum Asked {
     Stop,
     /// A call the tab asked another host to move to the background.
     Move(oneshot::Sender<MoveOutcome>),
+    /// What the user typed for a plugin of the host, by its command's key. The host answers
+    /// how much of it a window took.
+    Ui(CommandKey),
 }
 
 /// What the host has of an entry.
@@ -761,6 +764,19 @@ impl TabQueue {
         let (told, answer) = oneshot::channel();
         self.ask(mint_key(), Command::Background { call }, Asked::Move(told));
         answer
+    }
+
+    /// Tells the host what the user did in the UI of a plugin. The answer to what he typed
+    /// comes back under the key this returns, see [`super::HostUpdate::UiAnswered`].
+    pub(crate) fn tell_ui(&self, input: UiInput) -> CommandKey {
+        let key = mint_key();
+        let is_typed = matches!(input, UiInput::Keys { .. } | UiInput::Run { .. });
+        let command = Command::Ui(input);
+        match is_typed {
+            true => self.ask(key.clone(), command, Asked::Ui(key.clone())),
+            false => self.post(command),
+        }
+        key
     }
 
     /// See [`SessionPort::inbox`].

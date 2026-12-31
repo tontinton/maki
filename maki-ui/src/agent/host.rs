@@ -19,11 +19,11 @@ use maki_agent::command::{COMMAND_PREFIX, COMPACT_NAME};
 use maki_agent::{AgentEvent, Envelope};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandKey, ConfigChange,
-    DropReason, Failure, FailureKind, LogEpoch, MessageId, Mode, Origin, PermissionAsk,
-    QueueItemId, RejectCode, ResumePoint, RunEnd, RunOutcome, RunRecord, Seq, Sequenced,
-    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, Subscription,
-    SubscriptionId, ToolBodyPatch, splice_lines,
+    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandAck, CommandKey,
+    ConfigChange, DropReason, Failure, FailureKind, LogEpoch, MessageId, Mode, Origin,
+    PermissionAsk, QueueItemId, RejectCode, ResumePoint, RunEnd, RunOutcome, RunRecord, Seq,
+    Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId,
+    Subscription, SubscriptionId, ToolBodyPatch, splice_lines,
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
@@ -151,6 +151,12 @@ pub(crate) enum HostUpdate {
     ItemGone {
         item: QueueItemId,
         note: Option<String>,
+    },
+    /// The host answered what the user typed for a plugin, behind all it told that came of
+    /// it. `took` is how many keys the window took, or why it got none.
+    UiAnswered {
+        command: CommandKey,
+        took: Result<u32, String>,
     },
 }
 
@@ -543,7 +549,7 @@ impl TabHost {
             return;
         }
         match acked {
-            Ok(_) => self.accepted(asked),
+            Ok(ack) => self.accepted(asked, &ack),
             Err(error) => self.refused(asked, &error),
         }
     }
@@ -925,7 +931,7 @@ impl TabHost {
 
     /// A setting change the host announced before it answered, so only one
     /// it did not show still moves what the tab shows.
-    fn accepted(&mut self, asked: Asked) {
+    fn accepted(&mut self, asked: Asked, ack: &CommandAck) {
         match asked {
             Asked::Item(item) => self.took(&item),
             Asked::Change(key) if self.queue.settled(&key) => {
@@ -937,6 +943,13 @@ impl TabHost {
             }
             Asked::Move(told) => {
                 let _ = told.send(MoveOutcome::Moved);
+            }
+            Asked::Ui(command) => {
+                let took = match ack {
+                    CommandAck::Took { count } => Ok(*count),
+                    _ => Ok(0),
+                };
+                self.tell(HostUpdate::UiAnswered { command, took });
             }
             _ => {}
         }
@@ -997,6 +1010,11 @@ impl TabHost {
             Asked::Move(told) => {
                 let _ = told.send(MoveOutcome::NotMovable(refusal(error)));
                 None
+            }
+            Asked::Ui(command) => {
+                let why = if is_lost { message } else { refusal(error) };
+                let took = Err(why);
+                Some(HostUpdate::UiAnswered { command, took })
             }
             Asked::Answer(id) => match error {
                 ApiError::Rejected {

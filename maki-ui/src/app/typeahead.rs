@@ -3,15 +3,21 @@
 //! the normal key path as if just typed. So a fast `dd` after a vim plugin's
 //! `<Esc>` lands in normal mode, and the letter typed after a snippet key
 //! cannot change the text under it before the snippet lands.
+//!
+//! A slash command of a plugin on the host of the session holds them too, and
+//! so does a window there that closed with keys on their way to it.
 
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, MouseEventKind};
 use maki_lua::{InputMode, Key, KeybindTicket, PASTE, SLICE_WARN, is_reserved};
+use maki_protocol::{CommandKey, UiKey};
 
 use super::Msg;
+use super::host_windows::SILENT_AFTER;
 
 /// Where the keys go. A handler that opens a picker may not return until the
 /// user closes it, so when the keyboard moves away from where the held keys
@@ -84,16 +90,29 @@ impl InputAt {
 /// background, cannot get ahead of the keys still waiting.
 pub(super) struct Turn(());
 
+/// What the keys wait for.
+enum HeldBy {
+    Handler {
+        ticket: u64,
+        /// The mode the key was bound in. A normal mode key does not type, and
+        /// its fallback must not either, or a plugin could switch to insert
+        /// mode first and read every key the user types.
+        mode: InputMode,
+        plugin: Arc<str>,
+        key: Key,
+    },
+    /// The host has yet to answer `command`. That is a slash command, or it
+    /// brought `keys` to a window that is gone by now.
+    Host {
+        command: CommandKey,
+        keys: Vec<UiKey>,
+    },
+}
+
 pub(super) struct Hold {
-    ticket: u64,
+    by: HeldBy,
     since: Instant,
     focus: KeyboardFocus,
-    /// The mode the key was bound in. A normal mode key does not type, and
-    /// its fallback must not either, or a plugin could switch to insert
-    /// mode first and read every key the user types.
-    mode: InputMode,
-    plugin: Arc<str>,
-    key: Key,
     /// Taken by the first `ev.fallback()`, so a second one does nothing.
     pressed: Option<Pressed>,
     /// The input at the press, to tell whether it changed while the keys
@@ -110,14 +129,47 @@ impl Hold {
         input: InputAt,
     ) -> Self {
         Self {
-            ticket: ticket.id(),
+            by: HeldBy::Handler {
+                ticket: ticket.id(),
+                mode,
+                plugin: Arc::clone(ticket.plugin()),
+                key: ticket.key(),
+            },
             since: Instant::now(),
             focus,
-            mode,
-            plugin: Arc::clone(ticket.plugin()),
-            key: ticket.key(),
             pressed: Some(pressed),
             input,
+        }
+    }
+
+    pub fn for_host(
+        command: CommandKey,
+        keys: Vec<UiKey>,
+        focus: KeyboardFocus,
+        input: InputAt,
+    ) -> Self {
+        Self {
+            by: HeldBy::Host { command, keys },
+            since: Instant::now(),
+            focus,
+            pressed: None,
+            input,
+        }
+    }
+
+    fn is_for_host(&self) -> bool {
+        matches!(self.by, HeldBy::Host { .. })
+    }
+
+    fn is_of(&self, ticket: u64) -> bool {
+        matches!(&self.by, HeldBy::Handler { ticket: held, .. } if *held == ticket)
+    }
+
+    /// For the log, so without what was typed.
+    fn holder(&self) -> String {
+        match &self.by {
+            HeldBy::Handler { plugin, key, .. } => format!("{plugin} {}", key.notation()),
+            HeldBy::Host { command, .. } => format!("command {command}"),
         }
     }
 }
@@ -171,12 +223,12 @@ impl Typeahead {
     /// A handler we stopped waiting for can still finish later, while another
     /// key's handler holds. Its report must not let those keys go early.
     pub fn held_by(&self, ticket: u64) -> bool {
-        self.hold.as_ref().is_some_and(|hold| hold.ticket == ticket)
+        self.hold.as_ref().is_some_and(|hold| hold.is_of(ticket))
     }
 
     /// Whether to stop waiting without the handler: it ran past the slow
     /// handler warning, so a hung plugin cannot freeze typing, or the
-    /// keyboard moved.
+    /// keyboard moved. A host has the way there and back on top.
     pub fn stale(&self, focus: impl FnOnce() -> KeyboardFocus) -> bool {
         self.stale_at(Instant::now(), focus)
     }
@@ -185,13 +237,17 @@ impl Typeahead {
         let Some(hold) = &self.hold else {
             return false;
         };
-        let slow = now.saturating_duration_since(hold.since) >= SLICE_WARN;
+        let patience = if hold.is_for_host() {
+            SILENT_AFTER
+        } else {
+            SLICE_WARN
+        };
+        let slow = now.saturating_duration_since(hold.since) >= patience;
         if slow {
             tracing::warn!(
-                plugin = %hold.plugin,
-                key = %hold.key.notation(),
+                held_by = hold.holder(),
                 queued = self.queue.len(),
-                "key handler still running, letting the keys typed after it through"
+                "still no word of what holds them, letting the held keys through"
             );
         }
         slow || focus() != hold.focus
@@ -212,9 +268,9 @@ impl Typeahead {
         input: &InputAt,
     ) -> Option<Pressed> {
         let hold = self.hold.as_mut().filter(|hold| {
-            hold.ticket == ticket
+            hold.is_of(ticket)
                 && hold.focus == focus
-                && hold.mode == mode
+                && matches!(hold.by, HeldBy::Handler { mode: bound, .. } if bound == mode)
                 && !hold.input.caret_moved(input)
         })?;
         let mut pressed = hold.pressed.take()?;
@@ -233,7 +289,7 @@ impl Typeahead {
         if let Some(hold) = self
             .hold
             .as_mut()
-            .filter(|hold| hold.ticket == ticket && hold.input == *before)
+            .filter(|hold| hold.is_of(ticket) && hold.input == *before)
         {
             hold.input = after;
         }
@@ -242,7 +298,8 @@ impl Typeahead {
     /// {input} is the chat input now. When its text, its cursor or its
     /// selection changed while the keys waited, whoever changed them, or the
     /// keyboard moved, they were typed blind to the change, see
-    /// [`Sight::blind`].
+    /// [`Sight::blind`]. So were those that waited for the host, as the user
+    /// aimed them at a window.
     ///
     /// The keys follow the keyboard to {focus}, a window or a picker the
     /// handler opened included, except while a modal or a prompt is up that
@@ -257,15 +314,13 @@ impl Typeahead {
             let dropped = self.queue.len();
             self.queue.clear();
             tracing::warn!(
-                plugin = %hold.plugin,
-                key = %hold.key.notation(),
-                ticket = hold.ticket,
+                held_by = hold.holder(),
                 dropped,
                 "held keys dropped: a modal or a prompt opened while they waited"
             );
             return dropped > 0;
         }
-        if hold.input != *input || hold.focus != focus {
+        if hold.is_for_host() || hold.input != *input || hold.focus != focus {
             for (_, sight) in &mut self.queue {
                 sight.blind = true;
             }
@@ -273,14 +328,59 @@ impl Typeahead {
         false
     }
 
+    /// Puts {keys} ahead of all that waits, typed at a window that did not take
+    /// them. They were not meant for what gets them now at {focus}, so no
+    /// prompt does, and this says whether that dropped any. Those that cannot
+    /// wait were pressed to leave that window.
+    pub fn put_back(&mut self, keys: Vec<UiKey>, focus: &KeyboardFocus) -> bool {
+        let pressed = keys.into_iter().filter_map(|key| match key {
+            UiKey::Key(key) => Some(Msg::Key(Key::parse(&key).ok()?.into())),
+            UiKey::Paste(text) => Some(Msg::Paste(text)),
+        });
+        let pressed: Vec<Msg> = pressed.filter(waits).collect();
+        if focus.prompts.is_some() {
+            return !pressed.is_empty();
+        }
+        for msg in pressed.into_iter().rev() {
+            self.queue.push_front((msg, Sight { blind: true }));
+        }
+        false
+    }
+
+    /// The host answered {command}. Returns the keys it brought to a window, if
+    /// the wait is for that answer.
+    pub fn answered(&mut self, command: &CommandKey) -> Option<Vec<UiKey>> {
+        match &mut self.hold.as_mut()?.by {
+            HeldBy::Host {
+                command: held,
+                keys,
+            } if held == command => Some(mem::take(keys)),
+            _ => None,
+        }
+    }
+
+    /// Since when the keys wait for the host.
+    pub fn waits_for_host(&self) -> Option<Duration> {
+        let hold = self.hold.as_ref().filter(|hold| hold.is_for_host())?;
+        Some(hold.since.elapsed())
+    }
+
+    #[cfg(test)]
+    pub fn age(&mut self, time: Duration) {
+        if let Some(hold) = &mut self.hold {
+            hold.since = hold.since.checked_sub(time).unwrap();
+        }
+    }
+
     /// Takes over another tab's hold and queue, so its keys still wait for
     /// the same handler, now at {focus} on the input there, {input}. The press
     /// stays behind: a fallback would land in a tab the user never pressed it
-    /// in. Keys a hold carried over were typed blind to the new tab.
+    /// in. Keys a hold carried over were typed blind to the new tab. A hold for
+    /// the host stays too, as its answer comes to the tab that asked.
     pub fn adopt(&mut self, from: Self, focus: KeyboardFocus, input: InputAt) {
         debug_assert!(
-            self.hold.is_none() && self.queue.is_empty(),
-            "only the focused tab holds keys"
+            self.hold.as_ref().is_none_or(Hold::is_for_host),
+            "only the focused tab waits for a handler"
         );
         let blind = from.hold.is_some();
         self.queue
@@ -288,7 +388,7 @@ impl Typeahead {
                 sight.blind |= blind;
                 (msg, sight)
             }));
-        if let Some(hold) = from.hold {
+        if let Some(hold) = from.hold.filter(|hold| !hold.is_for_host()) {
             self.hold = Some(Hold {
                 focus,
                 pressed: None,
@@ -331,7 +431,6 @@ fn waits(msg: &Msg) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use test_case::test_case;
 
     const TYPING: KeyboardFocus = KeyboardFocus {
@@ -343,12 +442,14 @@ mod tests {
     fn held_since(since: Instant) -> Typeahead {
         Typeahead {
             hold: Some(Hold {
-                ticket: 1,
+                by: HeldBy::Handler {
+                    ticket: 1,
+                    mode: InputMode::Insert,
+                    plugin: Arc::from("plug"),
+                    key: Key::parse("<Tab>").unwrap(),
+                },
                 since,
                 focus: TYPING,
-                mode: InputMode::Insert,
-                plugin: Arc::from("plug"),
-                key: Key::parse("<Tab>").unwrap(),
                 pressed: None,
                 input: InputAt {
                     version: 0,

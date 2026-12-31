@@ -11,7 +11,9 @@ mod alone;
 mod btw;
 mod commands;
 pub(crate) mod elsewhere;
+mod float_feed;
 mod host_lists;
+mod host_windows;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
@@ -112,6 +114,7 @@ use agent_events::TabProjection;
 pub(crate) use elsewhere::Client;
 use elsewhere::Elsewhere;
 pub(crate) use elsewhere::NOT_HERE_MSG;
+use host_windows::HostWindows;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
@@ -622,6 +625,8 @@ pub struct App {
     pub(super) usage_modal: UsageModal,
     pub(super) btw_modal: BtwModal,
     pub(super) float_mgr: FloatManager,
+    /// Those of `float_mgr` that plugins on the host of the session opened.
+    host_windows: HostWindows,
     pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
     /// For a session on another host.
@@ -806,6 +811,7 @@ impl App {
             usage_modal: UsageModal::new(),
             btw_modal: BtwModal::new(typewriter, ui_config.thinking_lines),
             float_mgr: FloatManager::new(),
+            host_windows: HostWindows::default(),
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
             session_picker: SessionPicker::new(),
@@ -2729,6 +2735,8 @@ impl App {
             Sending::AuthRetry | Sending::Nothing => vec![],
             Sending::Exit => self.quit(),
             Sending::Shell(prefix) => self.run_shell_line(prefix),
+            // The palette passes by one with more arguments than it takes.
+            Sending::Message if self.is_host_command(&sub.text) => self.run_on_host(sub.text),
             Sending::Message if self.is_main_chat() => self.submit_or_queue(sub.into()),
             Sending::Message => self.queue_for_subagent(sub.into()),
         });
@@ -2938,6 +2946,7 @@ impl App {
             | self.tick_host_lists()
             | self.float_mgr.tick()
             | self.tick_typeahead()
+            | self.tick_host_windows()
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
             | self.poll_paste()
@@ -2990,6 +2999,7 @@ impl App {
     pub fn tick_background(&mut self) {
         self.input_fired_this_frame = false;
         let _ = self.float_mgr.tick();
+        let _ = self.tick_host_windows();
         let _ = self.tick_plan();
         let _ = self.poll_input_rules();
         let _ = self.input_box.poll_decor();

@@ -76,8 +76,9 @@ const THINKING: &str = "thinking";
 const TASKS: &str = "tasks";
 const THINKING_PREFIX: &str = "Thinking: ";
 const SESSIONS: &str = "sessions";
-/// The commands of the bundled plugins, by name and description. A worker tells of none,
-/// as it has no window to draw. The tab does some itself and says so of the rest.
+/// The commands of the bundled plugins, by name and description. For a host that lets no
+/// plugin open a window, and so tells of none. The tab does some itself and says so of the
+/// rest.
 pub(crate) const PLUGIN_COMMANDS: [(&str, &str); 5] = [
     (THINKING, "Extended thinking: set an effort level"),
     (SESSIONS, "Browse and switch sessions"),
@@ -85,6 +86,8 @@ pub(crate) const PLUGIN_COMMANDS: [(&str, &str); 5] = [
     (TASKS, "Browse and search tasks"),
     ("memory", "View, edit, and delete memory files"),
 ];
+/// What the tab does itself, also if a plugin of the host has it.
+const DONE_HERE: [&str; 3] = [THINKING, SESSIONS, TASKS];
 /// Their keys, without those for `/thinking`, `/sessions` and `/tasks`.
 const PLUGIN_KEYS: [Bind; 1] = [key::PLAN_TOGGLE];
 const LEVELS_KEY: char = 't';
@@ -337,6 +340,7 @@ impl App {
         // Those of the folder the process runs in, which has nothing to do with this one.
         app.input_box.set_history(InputHistory::default());
         app.permission_prompt.name_host(&host);
+        app.host_windows.name_host(&host);
         app.main_chat().show_tips_for_another_host();
         app.elsewhere = Some(Elsewhere {
             is_stale: false,
@@ -492,9 +496,13 @@ impl App {
                 Some(format!("{host} is out of reach for {away}{why}"))
             }
             LinkState::Up => {
-                let waits = unanswered.for_how_long()?;
-                (waits >= UNANSWERED_AFTER)
-                    .then(|| format!("waiting for {host} for {}", for_how_long(waits)))
+                let waits = unanswered.for_how_long();
+                let waits = waits.filter(|waits| *waits >= UNANSWERED_AFTER);
+                let waits = waits.or_else(|| self.waits_for_host())?;
+                Some(match waits.as_secs() {
+                    0 => format!("waiting for {host}"),
+                    _ => format!("waiting for {host} for {}", for_how_long(waits)),
+                })
             }
         }
     }
@@ -746,14 +754,29 @@ impl App {
         self.pick_level(next.map_or(&now, |option| option.name));
     }
 
-    /// Whether `name`, without its slash, is a command of a plugin the host says nothing of.
+    /// Whether `name`, without its slash, is a command of [`PLUGIN_COMMANDS`] that never
+    /// goes to the host: one the tab does itself, or one the host says nothing of.
     fn is_of_a_plugin(&self, name: &str) -> bool {
+        let told = self.view.commands.iter().find(|told| told.name == name);
         PLUGIN_COMMANDS.iter().any(|(plugins, _)| *plugins == name)
-            && self.view.commands.iter().all(|told| told.name != name)
+            && told.is_none_or(|told| told.plugin && DONE_HERE.contains(&name))
     }
 
-    /// The host's commands, and those of [`PLUGIN_COMMANDS`] it leaves out.
+    /// Whether `line` is a slash command that a plugin of the host runs.
+    pub(super) fn is_host_command(&self, line: &str) -> bool {
+        let line = line.trim_start().strip_prefix(COMMAND_PREFIX);
+        let Some(name) = line.and_then(|line| line.split_whitespace().next()) else {
+            return false;
+        };
+        let mut told = self.view.commands.iter();
+        told.any(|told| told.plugin && told.name.eq_ignore_ascii_case(name))
+            && !self.is_of_a_plugin(name)
+    }
+
+    /// The host's commands, and those of [`PLUGIN_COMMANDS`] that do not go there.
     fn offered_commands(&self) -> Vec<CommandInfo> {
+        let told = self.view.commands.iter();
+        let told = told.filter(|told| !self.is_of_a_plugin(&told.name));
         let missing = PLUGIN_COMMANDS
             .iter()
             .filter(|(name, _)| self.is_of_a_plugin(name))
@@ -764,7 +787,7 @@ impl App {
                 hint: Some(String::new()),
                 plugin: false,
             });
-        self.view.commands.iter().cloned().chain(missing).collect()
+        told.cloned().chain(missing).collect()
     }
 
     /// The host counts what subagents spend only with the next turn of the session itself,
@@ -819,6 +842,9 @@ impl App {
         if is_offered && self.is_over() {
             self.flash(self.why_over().into());
             return Some(vec![]);
+        }
+        if is_offered && self.is_host_command(&cmd.name) {
+            return Some(self.run_on_host(cmd.line()));
         }
         if is_offered {
             return Some(self.submit_or_queue(QueuedMessage {

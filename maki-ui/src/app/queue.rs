@@ -10,9 +10,9 @@ use std::time::Duration;
 use maki_agent::{AgentInput, CompactTrigger, ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem, QueueItemId,
-    QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView, ShellId,
-    ToolCallId,
+    CommandKey, Cursor, DoneReason, Image, PermissionRule, PromptInput, QueueItem as HostItem,
+    QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView,
+    ShellId, SubscriptionId, ToolCallId, UiInput,
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
@@ -518,6 +518,17 @@ impl MessageQueue {
         if let Some(shared) = &self.shared {
             shared.read_permission_rules();
         }
+    }
+
+    /// See [`TabQueue::tell_ui`]. `None` without a host.
+    pub(super) fn tell_ui(&self, input: UiInput) -> Option<CommandKey> {
+        Some(self.shared.as_ref()?.tell_ui(input))
+    }
+
+    /// Whether the tab shows what a plugin of the host shows `to` one client, or to all.
+    pub(super) fn is_for_tab(&self, to: Option<&SubscriptionId>) -> bool {
+        let shared = self.shared.as_ref();
+        to.is_none() || shared.is_some_and(|shared| shared.is_own(to))
     }
 
     /// See [`TabQueue::read_quota`].

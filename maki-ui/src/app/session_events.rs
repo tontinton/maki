@@ -225,6 +225,7 @@ impl App {
                             self.queue.settled(record.cause.items());
                         }
                     }
+                    SessionEvent::SessionEnded { .. } => self.remake_host_windows(),
                     _ => {}
                 }
                 self.follow_root(event, by.as_ref(), left, cut);
@@ -373,6 +374,7 @@ impl App {
                 }
             }
             SessionEvent::PermissionRules(rules) => self.permissions_picker.show(&rules),
+            SessionEvent::Ui(event) => self.follow_ui(&event),
             SessionEvent::Shell { id, update } => self.follow_shell(&id, &update),
             _ if cut => {}
             SessionEvent::Retry {
@@ -857,6 +859,7 @@ impl App {
             // A host that restarted tells no rules until somebody asks.
             self.open_permissions();
         }
+        self.remake_host_windows();
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and

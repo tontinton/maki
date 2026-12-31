@@ -774,6 +774,7 @@ pub(crate) fn follow_host(
         HostUpdate::ShellRefused { id, note } => app.shell_refused(&id, &note),
         HostUpdate::AnswerLost { id } => app.answer_lost(&id),
         HostUpdate::AsksStanding { asks } => app.asks_standing(&asks),
+        HostUpdate::UiAnswered { command, took } => app.host_answered(&command, took),
     }
     Vec::new()
 }
@@ -1567,6 +1568,7 @@ impl<'t> EventLoop<'t> {
     }
 
     async fn serve(&mut self, initial_prompt: Option<String>) -> Result<()> {
+        self.tell_screen();
         if let Some(prompt) = initial_prompt {
             let sub = Submission {
                 text: prompt,
@@ -1593,6 +1595,7 @@ impl<'t> EventLoop<'t> {
                 }
                 Err(e) => break Err(e),
             }
+            self.tell_screen();
             for rt in &mut self.sessions {
                 rt.app.sync_host();
                 rt.answer_picks();
@@ -1647,6 +1650,17 @@ impl<'t> EventLoop<'t> {
                 // the screen.
                 None => dirty |= Dirty::from(cadence.moves()),
             }
+        }
+    }
+
+    /// Ahead of all the user does at that size. The plugins of this process ask for it.
+    fn tell_screen(&mut self) {
+        if self.ctx.here().is_some() {
+            return;
+        }
+        let Rect { width, height, .. } = self.terminal_area();
+        for rt in &mut self.sessions {
+            rt.app.tell_screen(width, height);
         }
     }
 

@@ -48,7 +48,7 @@ use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, History, InputId, SessionControl, SessionDefaults,
     SessionEndReason, cut_size, owe_cut_answers,
 };
-use maki_config::{ModelPolicy, ToolOutputLines, UnattendedAsks};
+use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_lua::{LuaCommandReader, UiAction, sanitize_message};
 use maki_protocol::{
     ApiError, BackgroundMode, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
@@ -900,7 +900,8 @@ impl LocalHost {
         } = start;
         let stored = resumed.session.clone();
         let session = SessionId(resumed.id.to_string());
-        resumed.history = opened_history(mem::take(&mut resumed.history), resumed.id.id());
+        let chat = resumed.id.id();
+        resumed.history = opened_history(mem::take(&mut resumed.history), chat);
         let history_cwd = stored
             .as_ref()
             .map(|stored| PathBuf::from(&stored.cwd))
@@ -913,7 +914,7 @@ impl LocalHost {
             meta.thinking.filter(|_| meta.thinking_explicit)
         });
         let cell = Arc::new(ArcSwap::from_pointee(cwd.to_string_lossy().into_owned()));
-        let usage = usage_log(&self.params.storage, resumed.id.id(), Arc::clone(&cell));
+        let usage = usage_log(&self.params.storage, chat, Arc::clone(&cell));
         let history = resumed.history.clone();
         let mut setup = self
             .params
@@ -1048,7 +1049,7 @@ impl LocalHost {
                 .params
                 .lua
                 .clone()
-                .and_then(|lua| self.windows(lua, reference.id())),
+                .and_then(|lua| self.windows(lua, chat)),
             wakes,
             recorder,
             writer: Some(writer),

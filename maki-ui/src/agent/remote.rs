@@ -19,7 +19,7 @@ use maki_agent::{CancelToken, CancelTrigger, InputId};
 use maki_protocol::{
     ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, OpenSession, ResumePoint,
     Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId, SessionView, StartConfig,
-    SubscribeRequest, Subscription, SubscriptionId,
+    SubscribeRequest, Subscription, SubscriptionId, UiInput,
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
@@ -80,6 +80,8 @@ struct RemotePort {
 struct SaidLast {
     /// A hold goes with its subscription, so each new one needs it said again.
     holds_wakes: bool,
+    /// The size of the terminal, for which the same holds.
+    screen: Option<Command>,
     /// A host that restarted has none, or an older one.
     draft: Command,
 }
@@ -207,6 +209,7 @@ impl RemoteTab {
             subscription: Mutex::new(subscription.id.clone()),
             said_last: Mutex::new(SaidLast {
                 holds_wakes: false,
+                screen: None,
                 draft: Command::SetDraft {
                     text: view.draft.clone(),
                     writers: view.draft_writers.clone(),
@@ -513,8 +516,11 @@ impl RemotePort {
     }
 
     /// Right behind each new subscription of the outbox.
-    fn say_hold(&self) {
+    fn say_again(&self) {
         let said = lock(&self.said_last);
+        if let Some(screen) = &said.screen {
+            drop(self.outbox.post(mint_key(), screen.clone()));
+        }
         if said.holds_wakes {
             let hold = Command::HoldWakes { on: true };
             drop(self.outbox.post(mint_key(), hold));
@@ -558,6 +564,7 @@ impl SessionPort for RemotePort {
         match &command {
             Command::HoldWakes { on } => said.holds_wakes = *on,
             Command::SetDraft { .. } => said.draft.clone_from(&command),
+            Command::Ui(UiInput::Screen { .. }) => said.screen = Some(command.clone()),
             _ => {}
         }
         self.awaited(self.outbox.post(key, command))
@@ -572,7 +579,7 @@ impl SessionPort for RemotePort {
         let id = self.subscription().clone();
         let acks = self.outbox.restarted(id, again).into_iter();
         let acks = acks.map(|ack| self.awaited(ack)).collect();
-        self.say_hold();
+        self.say_again();
         self.say_draft();
         acks
     }
@@ -599,7 +606,7 @@ impl SessionPort for RemotePort {
                         }
                         if !is_restarted {
                             self.outbox.subscribed(&subscription);
-                            self.say_hold();
+                            self.say_again();
                         }
                         return Ok(self.noting(subscription));
                     }
@@ -692,6 +699,7 @@ mod tests {
     mod pickers;
     mod tasks;
     mod waiting;
+    mod windows;
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const CWD: &str = "/srv/project";
