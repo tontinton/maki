@@ -208,9 +208,10 @@ pub struct Cli {
     pub include_partial_messages: bool,
 
     /// Open the TUI on a session that runs in the background: `host[:folder]`
-    /// over ssh, or `local[:folder]` on this machine. Without a target it is
-    /// the last one, and a prompt goes ahead of the flag. The session goes on
-    /// there if the link drops or maki quits. This is a preview. A script runs
+    /// over ssh, `docker://name[/folder]` or `podman://` in a container, or
+    /// `local[:folder]` on this machine. Without a target it is the last one,
+    /// and a prompt goes ahead of the flag. The session goes on there if the
+    /// link drops or maki quits. This is a preview. A script runs
     /// `ssh host maki -p` instead
     #[arg(long, value_name = "TARGET")]
     pub remote: Option<Option<Target>>,

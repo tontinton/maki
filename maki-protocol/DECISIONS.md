@@ -1012,9 +1012,10 @@ runs, to move queues and settings from one to the next. The client that sent the
 ## 28. Reaching a host
 
 **Decision.** Every client of a host is a `RemoteHost` on one of two transports: the socket of its
-folder, or ssh running `maki attach --stdio -- <folder>` there, a byte bridge to that socket.
-`--remote <host>[:<folder>]` and `--remote local[:<folder>]` open the TUI on it, and `maki acp
---attach` serves an editor. A client builds no local stack. A script runs over ssh (decision 40).
+folder, or a command that runs `maki attach --stdio -- <folder>` there, a byte bridge to that socket.
+The command is ssh, or `docker exec` and `podman exec` for a container.
+`--remote <host>[:<folder>]`, `--remote docker://<name>[/<folder>]` and `--remote
+local[:<folder>]` open the TUI on it, and `maki acp --attach` serves an editor. A client builds no local stack. A script runs over ssh (decision 40).
 
 **Why.** ssh already authenticates, encrypts and reaches hosts behind NAT, so a host never opens a
 network port, and the socket's checks (decision 27) stay the only way in. The native wire already
@@ -1026,9 +1027,22 @@ redials, so the transport only has to carry bytes.
   keys of the user's profile, and nothing that belongs to the client's project or moment. The shell
   runs on an allowlist of the client's env: `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`,
   `LC_*`, `TZ`, `TMPDIR`, `XDG_*`, `TERM` and `SSH_CONNECTION`. `maki host` first says so on its
-  stdout. If that does not come within 15 seconds, or the shell ends before, as with no `SHELL`, a
-  `tcsh` or a profile that execs another shell, its group is killed and the host starts on the
-  allowlist alone, with a warning.
+  stdout. If that does not come within 15 seconds, or the shell ends before, as with a `tcsh` or a
+  profile that execs another shell, its group is killed and the host starts on the allowlist
+  alone, with a warning.
+- **Without a `SHELL`** there is no login to get keys from, so the host gets the whole env of the
+  client that starts it. That is the case in a container, where keys come from `docker run -e`. It
+  is safe since that client runs as the same user on the same side of the link, and `docker exec`
+  carries no env over. An image may name a shell all the same, whose login would drop those keys and
+  reset the `PATH` of the image. So the client runs `docker exec -e SHELL=`, and an empty one
+  counts as none. A marker like `/.dockerenv` would also match an sshd in a container, which
+  has a login.
+- **A container** gets the same dialer without what is about ssh alone: no quotes, as no shell reads
+  the folder, no keepalives, and no login to refuse. So no exit code and no words of docker end the
+  redials, as a restart takes as long as it takes. Without a folder it is the `WORKDIR`. A name with
+  other characters than docker allows is refused, so none reads as an option. If maki is
+  missing or too old, the client prints a `docker cp` of itself to `/usr/local/bin`, or the installer
+  if it is no static build, since few images have curl.
 - **A race.** Two clients both start a host. The one without the lock exits once the other answers.
   A host that ended is dialed once more, and then its client shows the end of the log.
 - **What a client decides** is the folder, one quoted word behind `--`, canonicalized over there.

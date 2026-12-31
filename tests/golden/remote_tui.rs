@@ -457,6 +457,45 @@ fn a_session_works_in_the_folder_of_the_target(target: &str, here: Option<&str>)
     assert!(left.contains(&resumes), "{left}");
 }
 
+/// The key is only in the env the container was started with, and the image names a shell
+/// whose login does not have it. A host that the exec left behind has the next one join it.
+#[test_case("docker", "" ; "in_the_workdir")]
+#[test_case("podman", "@" ; "in_a_named_folder")]
+fn a_session_runs_in_a_container(engine: &str, folder: &str) {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let other = sandbox.home().join(OTHER_FOLDER);
+    fs::create_dir(&other).expect(NO_PROJECT);
+    let workdir = match folder.is_empty() {
+        true => other.as_path(),
+        false => sandbox.home(),
+    };
+    remote.is_a_container(workdir);
+    let there = other.display().to_string();
+    let maki = |target: &str, args: &[&str]| {
+        let mut command = remote.command(&sandbox, &provider);
+        command.args([REMOTE_FLAG, target]).args(args);
+        Tui::start(command)
+    };
+    let target = format!("{engine}://{HOST}{}", folder.replace('@', &there));
+    let mut far = maki(&target, &["-m", MODEL]);
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let resumes = format!("maki --remote {engine}://{HOST}{there}");
+    assert!(left.contains(&format!("{resumes} -r ")), "{left}");
+    let hosts = remote.hosts();
+    assert_eq!(hosts.len(), 1, "{NOT_ONE_HOST}");
+
+    maki(&format!("{engine}://{HOST}{there}"), &["-c"]).shows(FIRST_ANSWER);
+
+    assert_eq!(remote.hosts(), hosts, "{NOT_ONE_HOST}");
+}
+
 /// From another folder than the one it was opened from.
 #[test]
 fn remote_alone_opens_the_last_target() {

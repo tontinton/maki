@@ -698,20 +698,42 @@ async fn a_client_lends_its_agent_while_it_is_attached() {
 }
 
 /// The paused clock runs the wait out as soon as the shell keeps the test waiting.
-#[test_case(Some("exit 1") ; "a_shell_that_fails")]
-#[test_case(Some("exec /bin/sh") ; "a_profile_that_execs_another_shell")]
-#[test_case(Some("exec sleep 1000") ; "a_profile_that_execs_something_else")]
-#[test_case(Some(LONG_NAP) ; "a_profile_that_hangs")]
-#[test_case(None ; "no_shell")]
+#[test_case("exit 1" ; "a_shell_that_fails")]
+#[test_case("exec /bin/sh" ; "a_profile_that_execs_another_shell")]
+#[test_case("exec sleep 1000" ; "a_profile_that_execs_something_else")]
+#[test_case(LONG_NAP ; "a_profile_that_hangs")]
 #[tokio::test(start_paused = true)]
-async fn without_a_login_shell_a_host_starts_on_the_base_env(profile: Option<&str>) {
+async fn when_the_login_shell_fails_a_host_starts_on_the_base_env(does: &str) {
     let launch = Launch::telling();
-    let profile = profile.map(|does| format!("export {KEY_VAR}={LOGIN_KEY}\n{does}"));
+    let profile = format!("export {KEY_VAR}={LOGIN_KEY}\n{does}");
 
-    launch.start(profile.as_deref()).await;
+    launch.start(Some(&profile)).await;
 
     assert_eq!(launch.var(KEY_VAR), None, "{WRONG_ENV}");
+    assert_eq!(launch.var(PROFILE_VAR), None, "{WRONG_ENV}");
     assert_eq!(launch.var(LANG_VAR).as_deref(), Some(CLIENT_LANG));
+}
+
+/// As in a container, whose keys come from `docker run -e`.
+#[test_case(None ; "unset")]
+#[test_case(Some("") ; "empty")]
+#[tokio::test]
+async fn without_a_shell_a_host_gets_the_whole_env_of_its_client(shell: Option<&str>) {
+    let launch = Launch::telling();
+    let mut vars: Vec<(OsString, OsString)> = vec![
+        (KEY_VAR.into(), CLIENT_SECRET.into()),
+        (PATH_VAR.into(), env::var_os(PATH_VAR).unwrap()),
+    ];
+    vars.extend(shell.map(|shell| (SHELL_VAR.into(), shell.into())));
+    let launcher = Launcher::new(launch.dir.join(HOST_FILE), vars);
+    let (place, folder) = (launch.rig.place(), launch.rig.folder());
+
+    let host = launcher.start(&place, &folder).await;
+
+    let status = host.expect(NOT_STARTED).wait().await.unwrap();
+    assert!(status.success(), "{NOT_STARTED}: {status}");
+    let key = launch.var(KEY_VAR);
+    assert_eq!(key.as_deref(), Some(CLIENT_SECRET), "{WRONG_ENV}");
 }
 
 async fn reached<T>(reach: impl Future<Output = T>) -> T {

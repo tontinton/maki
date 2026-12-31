@@ -1,5 +1,5 @@
-//! How the clients of a host reach it: on this machine, or over ssh, which runs `maki
-//! attach --stdio` there. The host of a folder is started when none runs.
+//! How the clients of a host reach it: on this machine, or by ssh, docker or podman, which
+//! run `maki attach --stdio` there. The host of a folder is started when none runs.
 
 use std::env;
 use std::fs::File;
@@ -42,7 +42,7 @@ use super::serve::{self, ClientSettings};
 use super::tui::read_initial_prompt;
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
-use crate::remote::{MAKI, MAKI_THERE, Target};
+use crate::remote::{Engine, MAKI, MAKI_THERE, Target};
 use crate::{project_trust, resume, setup};
 
 const SSH: &str = "ssh";
@@ -89,7 +89,8 @@ const REDIAL_ARGS: [&str; 8] = [
     "LogLevel=VERBOSE",
 ];
 /// Names no program, so no window asks in place of the terminal either. The
-/// ssh of a `ProxyJump` reads it too, which gets none of the options.
+/// ssh of a `ProxyJump` reads it too, which gets none of the options, and so does
+/// the one that docker runs for a `DOCKER_HOST` on another machine.
 const NO_ASKPASS: (&str, &str) = ("SSH_ASKPASS", "");
 /// What ssh exits with when it fails itself. Any other code is the host's
 /// command's.
@@ -106,9 +107,22 @@ const TOO_MANY_KEYS: &str = "Too many authentication failures";
 /// it may be the host's words, or those of the ssh behind a `ProxyJump` host,
 /// whose own ssh says it too under a `LogLevel VERBOSE` of the user.
 const LOGGED_IN: &str = "Authenticated to ";
+/// The command of docker and podman, and its options for the wire and for a question.
+const EXEC: &str = "exec";
+const EXEC_STDIO: &str = "-i";
+const EXEC_TERMINAL: &str = "-it";
+/// A container has no login. What it was started with is all the env there is, and a host
+/// takes that whole where no shell is named. One from the image would start over with the
+/// `PATH` of `/etc/profile`, without the keys of `docker run -e`.
+const NO_LOGIN_SHELL: [&str; 2] = ["-e", "SHELL="];
+/// On the `PATH` of about any image, which `~/.local/bin` is not.
+const BIN_THERE: &str = "/usr/local/bin";
+/// Whether a copy of this maki runs in any container, whatever libc that has. Each release
+/// for Linux does.
+const IS_STATIC: bool = cfg!(all(target_os = "linux", target_env = "musl"));
 /// What ssh says of its own as it goes, which tells nobody why it went.
 const PARTING_WORDS: [&str; 2] = ["Transferred: ", "Bytes per second: "];
-/// For the last lines of an ssh that ended, in case something it left behind
+/// For the last lines of a command that ended, in case something it left behind
 /// holds its stderr open.
 const LAST_WORDS_TIMEOUT: Duration = Duration::from_secs(1);
 const LOGIN_REFUSED: &str = "and reconnecting never asks for a password or a host key. Start maki again to log in. ssh said";
@@ -120,17 +134,17 @@ const SHUT_OUT: &str = "takes the login and hangs up at once";
 /// A host that never ends a line on stderr is split there rather than
 /// buffered.
 const STDERR_LINE_MAX: u64 = 64 * 1024;
-/// The dial includes the login, which may wait on a password, a second
+/// The first dial includes the login of ssh, which may wait on a password, a second
 /// factor or a key touch, and a host that installs its plugins.
-const SSH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Nobody is asked anything on a redial, so one that hangs is given up soon.
 /// The host of the folder goes on starting, for the next dial.
-const SSH_REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
+const REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// ssh's keepalives end a dead link after a minute, also during an upload. They only see
 /// the network, and an ssh that goes through a `ControlMaster` of the user sends none. A
-/// stalled ssh, or a host side that stopped answering, keeps the link open and silent too.
-/// So the host is probed on the wire as well.
-const SSH_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+/// stalled ssh, a paused container, or a host side that stopped answering, keeps the link
+/// open and silent too. So the host is probed on the wire as well.
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// Ends the options, so no host name or folder reads as one.
 const END_OF_OPTIONS: &str = "--";
 /// What maki does there: the bridge to the host of the folder, which it starts.
@@ -142,13 +156,14 @@ const ASK: &str = "--ask";
 /// makis would end each other's in turn, for as long as both run.
 const REDIAL: &str = "--redial";
 const ASK_ARGS: [&str; 2] = ["trust", "ask"];
-/// `EX_CONFIG`, which neither ssh nor a shell exits with by itself.
+/// `EX_CONFIG`, which no shell, ssh, docker or podman exits with by itself.
 const OPEN_QUESTION_EXIT_CODE: i32 = 78;
-/// What `env` exits with when it cannot run maki, or finds none.
+/// What `env`, docker and podman exit with when they cannot run maki, or find none.
 const NO_MAKI_EXIT_CODES: [i32; 2] = [126, 127];
 /// How a maki from before [`BRIDGE_ARGS`] refuses them.
 const USAGE_EXIT_CODE: i32 = 2;
-const INSTALL: &str = "curl -fsSL https://maki.sh/install.sh | sh";
+/// Goes on with the shell that runs it.
+const INSTALLER: &str = "curl -fsSL https://maki.sh/install.sh |";
 /// Ctrl+C at the question, which ends a local maki the same way.
 const INTERRUPTED_EXIT_CODE: i32 = 130;
 const TTY: &str = "/dev/tty";
@@ -159,7 +174,8 @@ const RESUME_WITH: &str = "\
 const NO_LAST_TARGET: &str =
     "no session was opened with --remote yet. Name a host, like `maki --remote box`";
 const NOT_ASKED: &str = "ask whether to trust the folder on";
-const NO_PIPES: &str = "ssh started without its pipes";
+const NO_PIPES: &str = "the command of the link started without its pipes";
+const NOT_STARTED: &str = "could not start";
 const UNREACHABLE: &str = "reach the maki host on";
 const NO_EXECUTABLE: &str = "find the maki executable";
 const NO_FOLDER: &str =
@@ -168,11 +184,11 @@ const NO_STATE_DIR: &str = "resolve state directory";
 const CWD_GONE: &str = "read the current directory";
 /// The process group of a redial the host did not answer yet, 0 for none.
 static LOGGING_IN: AtomicI32 = AtomicI32::new(0);
-/// The ssh that runs, 0 for none.
-static SSH_PID: AtomicI32 = AtomicI32::new(0);
+/// The command that runs, 0 for none.
+static LINK_PID: AtomicI32 = AtomicI32::new(0);
 
-/// For a process that is about to exit, which runs no destructor. An ssh the
-/// host answered ends with its input, but one that still logs in has no
+/// For a process that is about to exit, which runs no destructor. A command the
+/// host answered ends with its input, but an ssh that still logs in has no
 /// terminal to hang up on it and would try on by itself.
 pub fn stop_login() {
     let group = LOGGING_IN.swap(0, Ordering::AcqRel).cast_unsigned();
@@ -184,8 +200,8 @@ pub fn stop_login() {
 /// For the TUI as it exits, which said all it had to. An ssh whose network is gone would
 /// stay until it noticed that itself.
 fn hang_up() {
-    if let Some(ssh) = Pid::from_raw(SSH_PID.swap(0, Ordering::AcqRel)) {
-        kill_ssh(ssh);
+    if let Some(command) = Pid::from_raw(LINK_PID.swap(0, Ordering::AcqRel)) {
+        kill_link(command);
     }
 }
 
@@ -210,10 +226,10 @@ impl TerminalModes {
 }
 
 /// A redial leads a group of its own, with the ssh of a `ProxyJump` in it. No group has
-/// the pid of the first ssh.
-fn kill_ssh(ssh: Pid) {
-    sigkill_process_group(ssh.as_raw_nonzero().get().cast_unsigned());
-    let _ = kill_process(ssh, Signal::KILL);
+/// the pid of the first command.
+fn kill_link(command: Pid) {
+    sigkill_process_group(command.as_raw_nonzero().get().cast_unsigned());
+    let _ = kill_process(command, Signal::KILL);
 }
 
 /// What a client of a host starts from.
@@ -244,9 +260,9 @@ impl Client {
         Ok(Arc::new(dialer))
     }
 
-    /// For the TUI, which goes on without its host. ssh has the terminal until this
-    /// returns, so a password prompt reaches the user, and so does the trust question of
-    /// `folder` if he `can_answer`. Nothing ssh says after that does, so the screen may be
+    /// For the TUI, which goes on without its host. The command has the terminal until this
+    /// returns, so a password prompt of ssh reaches the user, and so does the trust question
+    /// of `folder` if he `can_answer`. Nothing it says after that does, so the screen may be
     /// drawn from then on.
     async fn connect_to_stay(
         &self,
@@ -254,7 +270,7 @@ impl Client {
         folder: &Path,
         can_answer: bool,
     ) -> Result<RemoteHost> {
-        let host = match target {
+        let way = match target {
             Target::Local { .. } => {
                 let folder = canonical(folder)?;
                 let storage = StateDir::resolve().context(NO_STATE_DIR)?;
@@ -264,26 +280,28 @@ impl Client {
                 let dialer = self.local_dialer(&storage, folder)?;
                 return reached(target, RemoteHost::connect_to_stay(dialer).await);
             }
-            Target::Ssh { host, .. } => host,
+            Target::Ssh { host, .. } => Way::Ssh(host.clone()),
+            Target::Container { engine, name, .. } => Way::Exec(*engine, name.clone()),
         };
         let hushed = Arc::new(AtomicBool::new(false));
-        let ssh = |asks| {
+        let dialer = |asks| {
             let session = SessionFolder {
                 path: folder.to_owned(),
                 asks,
             };
-            Arc::new(Ssh::to(host, session, Arc::clone(&hushed)))
+            let hushed = Arc::clone(&hushed);
+            Arc::new(CommandDialer::new(way.clone(), session, hushed))
         };
-        let first = ssh(can_answer);
-        let dialer = Arc::clone(&first);
-        let mut connected = RemoteHost::connect_to_stay(dialer).await;
+        let first = dialer(can_answer);
+        let dials = Arc::clone(&first);
+        let mut connected = RemoteHost::connect_to_stay(dials).await;
         if connected.is_err()
             && let Some(code) = first.unheard().await
         {
             if can_answer && code == OPEN_QUESTION_EXIT_CODE {
-                ask_there(host, folder).await?;
-                connected = RemoteHost::connect_to_stay(ssh(false)).await;
-            } else if let Some(way_out) = without_a_bridge(host, code) {
+                ask_there(&way, folder).await?;
+                connected = RemoteHost::connect_to_stay(dialer(false)).await;
+            } else if let Some(way_out) = without_a_bridge(&way, code) {
                 bail!(way_out);
             }
         }
@@ -307,20 +325,166 @@ fn launcher() -> Result<Launcher> {
     Ok(Launcher::new(executable, env::vars_os()))
 }
 
+/// What a command there is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Errand {
+    /// The trust question, which needs a terminal there.
+    Question,
+    /// The bridge, by a command that still has the terminal of this process.
+    FirstDial,
+    Redial,
+}
+
+/// A program that runs the maki of another machine or container, and all that is about that
+/// program alone.
+#[derive(Clone)]
+enum Way {
+    /// To this destination.
+    Ssh(String),
+    /// Into the container of this name.
+    Exec(Engine, String),
+}
+
+impl Way {
+    fn program(&self) -> &'static str {
+        match self {
+            Self::Ssh(_) => SSH,
+            Self::Exec(engine, _) => engine.name(),
+        }
+    }
+
+    fn host(&self) -> &str {
+        let (Self::Ssh(host) | Self::Exec(_, host)) = self;
+        host
+    }
+
+    /// Runs the maki there on `args` and `folder`. The stdio of a dial is piped.
+    fn start(&self, errand: Errand, args: &[&str], folder: &Path) -> io::Result<Child> {
+        let program = self.program();
+        let is_question = errand == Errand::Question;
+        let is_redial = errand == Errand::Redial;
+        let mut command = Command::new(program);
+        match self {
+            Self::Ssh(host) => {
+                let terminal = match is_question {
+                    true => WITH_TERMINAL,
+                    false => WITHOUT_TERMINAL,
+                };
+                command.arg(terminal).args(SSH_ARGS);
+                if is_redial {
+                    command.args(REDIAL_ARGS);
+                }
+                run_maki_of(host, &mut command)
+                    .args(args)
+                    .args([END_OF_OPTIONS, &quoted(&folder.to_string_lossy())]);
+            }
+            // No shell reads any of it, so nothing is quoted.
+            Self::Exec(_, name) => {
+                let terminal = match is_question {
+                    true => EXEC_TERMINAL,
+                    false => EXEC_STDIO,
+                };
+                command
+                    .args([EXEC, terminal])
+                    .args(NO_LOGIN_SHELL)
+                    .args([name.as_str(), MAKI])
+                    .args(args)
+                    .arg(END_OF_OPTIONS)
+                    .arg(folder);
+            }
+        }
+        if is_redial {
+            let (var, nothing) = NO_ASKPASS;
+            command.env(var, nothing);
+        }
+        if !is_question {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+        command.kill_on_drop(true);
+        prepare(&mut command, is_redial);
+        let named =
+            |e: io::Error| io::Error::new(e.kind(), format!("{NOT_STARTED} {program}: {e}"));
+        command.spawn().map_err(named)
+    }
+
+    /// What a person types here to run the maki there on `args`, `with_terminal` if that
+    /// draws or asks.
+    fn typed(&self, with_terminal: bool, args: &[&str]) -> String {
+        match self {
+            Self::Ssh(host) => {
+                let asking = asking_ssh();
+                let ssh = if with_terminal { asking.as_str() } else { SSH };
+                on_host(ssh, host, args)
+            }
+            Self::Exec(engine, name) => {
+                let engine = engine.name();
+                let terminal = match with_terminal {
+                    true => format!("{EXEC_TERMINAL} "),
+                    false => String::new(),
+                };
+                let args: Vec<String> = args.iter().map(|arg| quoted(arg)).collect();
+                let args = args.join(" ");
+                format!("{engine} {EXEC} {terminal}{name} {MAKI} {args}")
+            }
+        }
+    }
+
+    /// The command that installs a maki there.
+    fn install(&self) -> String {
+        match self {
+            Self::Ssh(host) => {
+                let install = format!("{INSTALLER} sh");
+                format!("{SSH} {} {}", quoted(host), quoted(&install))
+            }
+            Self::Exec(engine, name) => {
+                let own = IS_STATIC.then(env::current_exe).and_then(Result::ok);
+                install_into(*engine, name, own.as_deref())
+            }
+        }
+    }
+
+    /// A container gets the maki of this side again, as an update needs a network there.
+    fn update(&self) -> String {
+        match self {
+            Self::Ssh(_) => self.typed(true, &["update"]),
+            Self::Exec(..) => self.install(),
+        }
+    }
+}
+
+/// Puts a maki into a container, as root. A copy of the `own` one needs no curl, network or
+/// shell there, and has the wire of this one.
+fn install_into(engine: Engine, name: &str, own: Option<&Path>) -> String {
+    let engine = engine.name();
+    match own {
+        Some(own) => {
+            let own = quoted(&own.to_string_lossy());
+            format!("{engine} cp {own} {name}:{BIN_THERE}/{MAKI}")
+        }
+        None => {
+            let install = format!("{INSTALLER} MAKI_INSTALL_DIR={BIN_THERE} sh");
+            format!("{engine} {EXEC} -u 0 {name} sh -c {}", quoted(&install))
+        }
+    }
+}
+
 /// What to do about a host whose maki ended with `code` before it said a word, if that is
 /// for want of a maki that has the bridge.
-fn without_a_bridge(host: &str, code: i32) -> Option<String> {
+fn without_a_bridge(way: &Way, code: i32) -> Option<String> {
     let (wrong, command) = match code {
         USAGE_EXIT_CODE => (
             "has a maki that is too old for this one. Update it",
-            on_host(&asking_ssh(), host, &["update"]),
+            way.update(),
         ),
-        code if NO_MAKI_EXIT_CODES.contains(&code) => (
-            "has no maki that runs. Install it",
-            format!("{SSH} {} {}", quoted(host), quoted(INSTALL)),
-        ),
+        code if NO_MAKI_EXIT_CODES.contains(&code) => {
+            ("has no maki that runs. Install it", way.install())
+        }
         _ => return None,
     };
+    let host = way.host();
     Some(format!(
         "{host} {wrong}:\n  {command}\nThen start maki again"
     ))
@@ -341,30 +505,23 @@ fn reached(target: &Target, connected: Result<RemoteHost, ApiError>) -> Result<R
     connected.map_err(|e| Report::new(e).wrap_err(format!("{UNREACHABLE} {target}")))
 }
 
-/// The trust question on the plain terminal, by the maki of `host`, before any session
+/// The trust question on the plain terminal, by the maki there, before any session
 /// starts there. What it answered stands in the store of that host, and only there is it
 /// read, so this side has no word to pass on that could be taken for a yes.
-async fn ask_there(host: &str, folder: &Path) -> Result<()> {
-    let mut command = Command::new(SSH);
-    command.arg(WITH_TERMINAL).args(SSH_ARGS);
-    run_maki_of(host, &mut command)
-        .args(ASK_ARGS)
-        .args([END_OF_OPTIONS, &quoted(&folder.to_string_lossy())])
-        .kill_on_drop(true);
-    prepare(&mut command, false);
-    let mut ssh = command.spawn()?;
-    let pid = ssh.id().map_or(0, u32::cast_signed);
-    SSH_PID.store(pid, Ordering::Release);
-    let status = ssh.wait().await?;
-    SSH_PID.store(0, Ordering::Release);
+async fn ask_there(way: &Way, folder: &Path) -> Result<()> {
+    let mut asking = way.start(Errand::Question, &ASK_ARGS, folder)?;
+    let pid = asking.id().map_or(0, u32::cast_signed);
+    LINK_PID.store(pid, Ordering::Release);
+    let status = asking.wait().await?;
+    LINK_PID.store(0, Ordering::Release);
     match status.code() {
         Some(0) => Ok(()),
         Some(INTERRUPTED_EXIT_CODE) => crate::exit(INTERRUPTED_EXIT_CODE).await,
-        _ => bail!("{NOT_ASKED} {host}: {status}"),
+        _ => bail!("{NOT_ASKED} {}: {status}", way.host()),
     }
 }
 
-/// `maki attach --stdio`, the bridge `--remote` runs over ssh, which prints nothing but the
+/// `maki attach --stdio`, the bridge `--remote` runs there, which prints nothing but the
 /// wire. If it `asks`, it starts nothing while the folder waits for a trust answer, and
 /// only says so by its exit code: it has no terminal to ask on. A host of another wire
 /// without work is replaced, but not on a `redial`.
@@ -519,22 +676,22 @@ pub async fn acp(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// Runs `maki attach --stdio` on a host over ssh, once per dial.
+/// Runs `maki attach --stdio` there by a command, once per dial.
 ///
-/// The first dial is the user's: ssh shares the terminal, so a password
-/// prompt reaches them, and what ssh and the host's maki say goes to this
-/// process's stderr, as plain text. ssh ignores Ctrl+C, which is for this
+/// The first dial is the user's: the command shares the terminal, so a password
+/// prompt of ssh reaches them, and what it and the host's maki say goes to this
+/// process's stderr, as plain text. It ignores Ctrl+C, which is for this
 /// process to act on.
 ///
 /// Every later dial has no terminal at all, and what it says goes to the
-/// log. The login is over only after [`Dialer::dial`] returned, so a refused
-/// one fails the next dial, and every one after it, without another ssh.
-struct Ssh {
-    host: String,
+/// log. The login of ssh is over only after [`Dialer::dial`] returned, so a
+/// refused one fails the next dial, and every one after it, without another ssh.
+struct CommandDialer {
+    way: Way,
     session: SessionFolder,
-    /// Set once the terminal is no longer the first ssh's to write to.
+    /// Set once the terminal is no longer the first command's to write to.
     hushed: Arc<AtomicBool>,
-    /// How the last ssh ended, once it did. `None` before the first dial.
+    /// How the last command ended, once it did. `None` before the first dial.
     last: Mutex<Option<Shared<BoxFuture<'static, Heard>>>>,
     /// How often in a row the host took the login and hung up.
     shut_out: AtomicU32,
@@ -547,10 +704,10 @@ struct SessionFolder {
     asks: bool,
 }
 
-/// How one ssh ended.
+/// How one command ended. What it says of a login counts for ssh alone.
 #[derive(Clone, Default)]
 struct Heard {
-    /// What ssh exited with, if the host never said a word.
+    /// What it exited with, if the host never said a word.
     unheard: Option<i32>,
     /// The refusal of a login that no later try gets through without a person.
     refusal: Option<String>,
@@ -561,10 +718,10 @@ struct Heard {
     last_words: Option<String>,
 }
 
-impl Ssh {
-    fn to(host: &str, session: SessionFolder, hushed: Arc<AtomicBool>) -> Self {
+impl CommandDialer {
+    fn new(way: Way, session: SessionFolder, hushed: Arc<AtomicBool>) -> Self {
         Self {
-            host: host.to_owned(),
+            way,
             session,
             hushed,
             last: Mutex::default(),
@@ -584,9 +741,12 @@ impl Ssh {
             .clone()
     }
 
-    /// Why no other dial may follow the ssh that ended as `heard`.
+    /// Why no other dial may follow the command that ended as `heard`. A container has no
+    /// login and bans nobody, and one that restarts refuses for as long as that takes.
     fn gives_up_on(&self, heard: Heard) -> Option<String> {
-        let host = &self.host;
+        let Way::Ssh(host) = &self.way else {
+            return None;
+        };
         if let Some(refusal) = heard.refusal {
             return Some(format!(
                 "ssh could not log in to {host} again, {LOGIN_REFUSED}: {refusal}"
@@ -604,35 +764,14 @@ impl Ssh {
             "{host} {SHUT_OUT}, {SHUT_OUT_MAX} times in a row{said}"
         ))
     }
-
-    fn command(&self, redial: bool) -> Command {
-        let mut command = Command::new(SSH);
-        command.arg(WITHOUT_TERMINAL).args(SSH_ARGS);
-        if redial {
-            let (var, nothing) = NO_ASKPASS;
-            command.args(REDIAL_ARGS).env(var, nothing);
-        }
-        let SessionFolder { path, asks } = &self.session;
-        run_maki_of(&self.host, &mut command)
-            .args(BRIDGE_ARGS)
-            .args((*asks && !redial).then_some(ASK))
-            .args(redial.then_some(REDIAL))
-            .args([END_OF_OPTIONS, &quoted(&path.to_string_lossy())])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        prepare(&mut command, redial);
-        command
-    }
 }
 
-/// ssh leaves Ctrl+C to this process. A `detached` one gets no terminal: neither it nor
-/// the ssh of a `ProxyJump` can prompt on one or read its keys.
-fn prepare(ssh: &mut Command, detached: bool) {
+/// The command leaves Ctrl+C to this process. A `detached` one gets no terminal: neither it
+/// nor the ssh of a `ProxyJump` can prompt on one or read its keys.
+fn prepare(command: &mut Command, detached: bool) {
     // SAFETY: signal and setsid are async-signal-safe, so they are sound in pre_exec.
     unsafe {
-        ssh.pre_exec(move || {
+        command.pre_exec(move || {
             libc::signal(libc::SIGINT, libc::SIG_IGN);
             if detached {
                 setsid()?;
@@ -643,7 +782,7 @@ fn prepare(ssh: &mut Command, detached: bool) {
 }
 
 #[async_trait]
-impl Dialer for Ssh {
+impl Dialer for CommandDialer {
     async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
         let last = self.last();
         let redial = last.is_some();
@@ -652,14 +791,24 @@ impl Dialer for Ssh {
         {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
         }
-        let mut ssh = self.command(redial).spawn()?;
-        let (Some(input), Some(output), Some(errors)) =
-            (ssh.stdin.take(), ssh.stdout.take(), ssh.stderr.take())
-        else {
+        let errand = match redial {
+            true => Errand::Redial,
+            false => Errand::FirstDial,
+        };
+        let SessionFolder { path, asks } = &self.session;
+        let mut args = BRIDGE_ARGS.to_vec();
+        args.extend((*asks && !redial).then_some(ASK));
+        args.extend(redial.then_some(REDIAL));
+        let mut command = self.way.start(errand, &args, path)?;
+        let (Some(input), Some(output), Some(errors)) = (
+            command.stdin.take(),
+            command.stdout.take(),
+            command.stderr.take(),
+        ) else {
             return Err(io::Error::other(NO_PIPES));
         };
-        if let Some(pid) = ssh.id() {
-            SSH_PID.store(pid.cast_signed(), Ordering::Release);
+        if let Some(pid) = command.id() {
+            LINK_PID.store(pid.cast_signed(), Ordering::Release);
             if redial {
                 LOGGING_IN.store(pid.cast_signed(), Ordering::Release);
             }
@@ -677,23 +826,23 @@ impl Dialer for Ssh {
             .boxed()
             .shared();
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(heard);
-        let reader = SshOutput {
+        let reader = CommandOutput {
             output,
             answered: false,
-            ssh: Some((ssh, ended)),
+            command: Some((command, ended)),
         };
         Ok((Box::new(reader), Box::new(input)))
     }
 
     fn handshake_timeout(&self) -> Duration {
         match self.last() {
-            None => SSH_HANDSHAKE_TIMEOUT,
-            Some(_) => SSH_REDIAL_TIMEOUT,
+            None => HANDSHAKE_TIMEOUT,
+            Some(_) => REDIAL_TIMEOUT,
         }
     }
 
     fn probe_interval(&self) -> Option<Duration> {
-        Some(SSH_PROBE_INTERVAL)
+        Some(PROBE_INTERVAL)
     }
 
     async fn last_words(&self) -> Option<String> {
@@ -702,11 +851,10 @@ impl Dialer for Ssh {
 
     fn ways_out(&self) -> String {
         let folder = self.session.path.to_string_lossy();
-        let asking = asking_ssh();
-        let update = on_host(&asking, &self.host, &["update"]);
+        let update = self.way.update();
         let local = format!("local:{folder}");
-        let work_there = on_host(&asking, &self.host, &["--remote", &local]);
-        let stop = on_host(SSH, &self.host, &["serve", "stop", &folder]);
+        let work_there = self.way.typed(true, &["--remote", &local]);
+        let stop = self.way.typed(false, &["serve", "stop", &folder]);
         format!(
             "Update the older one, there or here, or work with the maki that is there:\n  \
              {update}\n  maki update\n  {work_there}\n\
@@ -725,8 +873,8 @@ fn on_host(ssh: &str, host: &str, args: &[&str]) -> String {
     format!("{ssh} {} {}", quoted(host), quoted(&command))
 }
 
-/// Listens to one ssh until it ended. Its refusal is `None` when its link was lost or let
-/// go. Three things make a refusal: ssh failed itself, it said so in its own
+/// Listens to one command until it ended. The refusal of an ssh is `None` when its link was
+/// lost or let go. Three things make a refusal: ssh failed itself, it said so in its own
 /// words, before it was logged in or as its last ones, and nothing ever came
 /// from the host. The last one also covers a login through a
 /// `ControlMaster`, which ssh does not tell of. Whatever it cannot tell apart
@@ -737,11 +885,15 @@ async fn hear_out(
     end: oneshot::Receiver<Ended>,
 ) -> Heard {
     let ended = async {
-        let Ok(Ended { mut ssh, answered }) = end.await else {
+        let Ok(Ended {
+            mut command,
+            answered,
+        }) = end.await
+        else {
             return (false, None);
         };
         // `None` for one that was killed.
-        let code = ssh.wait().await.ok().and_then(|status| status.code());
+        let code = command.wait().await.ok().and_then(|status| status.code());
         (answered, code.filter(|_| !answered))
     };
     let (answered, unheard) = {
@@ -770,7 +922,7 @@ async fn hear_out(
     }
 }
 
-/// What one ssh says on stderr, its host's words included.
+/// What one command says on stderr, its host's words included.
 struct Words<T> {
     /// `None` for a redial, whose words go to the log.
     terminal: Option<T>,
@@ -802,7 +954,7 @@ impl<T: AsyncWrite + Unpin> Words<T> {
                 Some(terminal) if !self.hushed.load(Ordering::Acquire) => {
                     let _ = terminal.write_all(plain.as_bytes()).await;
                 }
-                _ => info!(line = plain.trim_end(), "ssh"),
+                _ => info!(line = plain.trim_end(), "the command of the link"),
             }
         }
     }
@@ -836,20 +988,20 @@ fn is_refusal(line: &str) -> bool {
 }
 
 struct Ended {
-    ssh: Child,
+    command: Child,
     /// Whether a byte came from the host, so the login worked.
     answered: bool,
 }
 
-/// ssh's output, which holds ssh: once the connection lets go of it, ssh
+/// A command's output, which holds the command: once the connection lets go of it, that
 /// is killed, so a link given up on never leaves one running.
-struct SshOutput {
+struct CommandOutput {
     output: ChildStdout,
     answered: bool,
-    ssh: Option<(Child, oneshot::Sender<Ended>)>,
+    command: Option<(Child, oneshot::Sender<Ended>)>,
 }
 
-impl AsyncRead for SshOutput {
+impl AsyncRead for CommandOutput {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -865,25 +1017,28 @@ impl AsyncRead for SshOutput {
     }
 }
 
-impl Drop for SshOutput {
+impl Drop for CommandOutput {
     fn drop(&mut self) {
-        let Some((mut ssh, ended)) = self.ssh.take() else {
+        let Some((mut command, ended)) = self.command.take() else {
             return;
         };
-        // Nobody waited on ssh yet, so its pid is still its own, and one that already
+        // Nobody waited on it yet, so its pid is still its own, and one that already
         // ended keeps its exit status.
-        if let Some(pid) = ssh.id().and_then(|pid| Pid::from_raw(pid.cast_signed())) {
-            kill_ssh(pid);
+        if let Some(pid) = command
+            .id()
+            .and_then(|pid| Pid::from_raw(pid.cast_signed()))
+        {
+            kill_link(pid);
         }
-        let _ = ssh.start_kill();
+        let _ = command.start_kill();
         LOGGING_IN.store(0, Ordering::Release);
-        if let Some(pid) = ssh.id() {
+        if let Some(pid) = command.id() {
             // A later one may run by now.
             let (own, none) = (pid.cast_signed(), 0);
-            let _ = SSH_PID.compare_exchange(own, none, Ordering::AcqRel, Ordering::Relaxed);
+            let _ = LINK_PID.compare_exchange(own, none, Ordering::AcqRel, Ordering::Relaxed);
         }
         let answered = self.answered;
-        let _ = ended.send(Ended { ssh, answered });
+        let _ = ended.send(Ended { command, answered });
     }
 }
 
@@ -909,6 +1064,12 @@ mod tests {
 
     const COMPRESSED: &str = "-o Compression=yes";
     const HOST: &str = "box";
+    const CONTAINER: &str = "docker://box";
+    /// Each argument by itself, with the bridge and its flags in between.
+    const RUNS_IN_BOX: &str = "<-e><SHELL=><box><maki>";
+    /// How the fake ssh and the fake docker note what they got.
+    const NOTES_WORDS: &str = r#"echo "$* [$SSH_ASKPASS]""#;
+    const NOTES_ARGS: &str = r#"printf '<%s>' "${0##*/}" "$@"; echo"#;
     /// As the shell of the host gets it, which must read it as one word again.
     const FOLDER: &str = "/srv/it's; reboot #";
     const QUOTE_BEHIND_BACKSLASH: &str = r"/srv/ \'; reboot #";
@@ -959,6 +1120,7 @@ mod tests {
     const NOT_FOUND: &str = "sh: 1: maki: not found";
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const LINK_LOST: &str = "Timeout, server box not responding.";
+    const NOT_RUNNING: &str = "Error response from daemon: container 8f1c2d is not running";
     const NOT_RUNNABLE: &str = "sh: 1: maki: Permission denied";
     /// Says its pid, then stays until its input ends.
     const STAY: &str = "echo $$; read -r _";
@@ -983,9 +1145,9 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     const DRAWN_OVER: &str = "ssh wrote on the terminal after the first dial";
     const NO_PID: &str = "the fake ssh named no pid";
 
-    /// The only program on `PATH`, so no test can start a real ssh. It notes
-    /// its arguments and askpass, then does what `act` says, with shell
-    /// builtins alone.
+    /// The only program on `PATH`, beside a docker and a podman that do the same, so no
+    /// test can start a real one. It notes its arguments and askpass, then does what `act`
+    /// says, with shell builtins alone.
     struct FakeSsh {
         dir: TempDir,
         _home: TempDir,
@@ -996,12 +1158,19 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
             let home = isolated_home();
             let dir = TempDir::new().expect(SETUP_FAILED);
             let at = dir.path().display();
-            let script = format!(
-                "#!/bin/sh\ncd '{at}'\necho \"$* [$SSH_ASKPASS]\" >>{CALLS}\nset --\n. ./{ACT}\n"
-            );
-            let ssh = dir.path().join(SSH);
-            fs::write(&ssh, script).expect(SETUP_FAILED);
-            fs::set_permissions(&ssh, Permissions::from_mode(EXECUTABLE_MODE)).expect(SETUP_FAILED);
+            let [docker, podman] = [Engine::Docker, Engine::Podman].map(Engine::name);
+            for (program, notes) in [
+                (SSH, NOTES_WORDS),
+                (docker, NOTES_ARGS),
+                (podman, NOTES_ARGS),
+            ] {
+                let script =
+                    format!("#!/bin/sh\ncd '{at}'\n{{ {notes}; }} >>{CALLS}\nset --\n. ./{ACT}\n");
+                let program = dir.path().join(program);
+                fs::write(&program, script).expect(SETUP_FAILED);
+                fs::set_permissions(&program, Permissions::from_mode(EXECUTABLE_MODE))
+                    .expect(SETUP_FAILED);
+            }
             // SAFETY: Nextest runs each test in its own process, as
             // `isolated_home` checked, and nothing reads the env yet.
             unsafe {
@@ -1030,16 +1199,24 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         }
     }
 
-    fn dialer() -> Ssh {
+    fn dialer() -> CommandDialer {
+        dialer_by(Way::Ssh(HOST.into()), FOLDER)
+    }
+
+    fn dialer_by(way: Way, folder: &str) -> CommandDialer {
         let session = SessionFolder {
-            path: FOLDER.into(),
+            path: folder.into(),
             asks: true,
         };
-        Ssh::to(HOST, session, Arc::default())
+        CommandDialer::new(way, session, Arc::default())
+    }
+
+    fn into_container(engine: Engine) -> Way {
+        Way::Exec(engine, HOST.into())
     }
 
     /// One whole ssh, from its dial until it ended by itself.
-    async fn run_out(ssh: &Ssh) {
+    async fn run_out(ssh: &CommandDialer) {
         let (mut reader, _input) = ssh.dial().await.expect(NOT_DIALED);
         let _ = reader.read_to_end(&mut Vec::new()).await;
     }
@@ -1210,14 +1387,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         };
         assert_eq!(first, getsid(None).unwrap());
         assert_eq!(own, redial);
-        assert_eq!(
-            limits,
-            [
-                SSH_HANDSHAKE_TIMEOUT,
-                SSH_REDIAL_TIMEOUT,
-                SSH_REDIAL_TIMEOUT
-            ]
-        );
+        assert_eq!(limits, [HANDSHAKE_TIMEOUT, REDIAL_TIMEOUT, REDIAL_TIMEOUT]);
         let bridge = format!("-- {HOST} {RUNS_MAKI} attach --stdio");
         let (options, redial) = (SSH_ARGS.join(" "), REDIAL_ARGS.join(" "));
         assert!(options.contains(COMPRESSED));
@@ -1383,11 +1553,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         r"ssh box '{maki} serve stop '\''/srv/my app'\'''",
     ] ; "a_folder_two_shells_would_split")]
     fn a_host_of_another_wire_names_the_ways_out(folder: &str, commands: [&str; 4]) {
-        let session = SessionFolder {
-            path: folder.into(),
-            asks: true,
-        };
-        let said = Ssh::to(HOST, session, Arc::default()).ways_out();
+        let said = dialer_by(Way::Ssh(HOST.into()), folder).ways_out();
         let typed = said.lines().filter_map(|line| line.strip_prefix("  "));
         let commands = commands.map(|command| command.replace(THERE_PLACEHOLDER, MAKI_THERE));
         assert_eq!(typed.collect::<Vec<_>>(), commands, "{said}");
@@ -1407,6 +1573,133 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         let command = command.replace(THERE_PLACEHOLDER, MAKI_THERE);
         assert_eq!(typed.collect::<Vec<_>>(), [command], "{failed}");
         assert_eq!(fake.calls().len(), 1, "{KNOCKED_AGAIN}");
+    }
+
+    /// `docker exec` runs no shell, so quotes would be part of the name.
+    #[test_case(Engine::Docker ; "docker")]
+    #[test_case(Engine::Podman ; "podman")]
+    #[tokio::test]
+    async fn a_container_gets_the_folder_as_one_argument(engine: Engine) {
+        let fake = FakeSsh::new();
+        fake.acts("exit 0");
+        let dialer = dialer_by(into_container(engine), FOLDER);
+
+        run_out(&dialer).await;
+        run_out(&dialer).await;
+
+        let bridge = format!(
+            "<{}><exec><-i>{RUNS_IN_BOX}<attach><--stdio>",
+            engine.name()
+        );
+        assert_eq!(
+            fake.calls(),
+            [
+                format!("{bridge}<--ask><--><{FOLDER}>"),
+                format!("{bridge}<--redial><--><{FOLDER}>"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_asks_about_trust_on_a_terminal() {
+        let fake = FakeSsh::new();
+        let up = format!("{}\nread -r _", greet());
+        fake.acts(&in_turn(&[ASKS, "exit 0", &up]));
+
+        let _host = connected_to(CONTAINER, true).await.expect(NOT_CONNECTED);
+
+        let run = |terminal: &str, args: &str| {
+            format!("<docker><exec><{terminal}>{RUNS_IN_BOX}{args}<--><{FOLDER}>")
+        };
+        assert_eq!(
+            fake.calls(),
+            [
+                run("-i", "<attach><--stdio><--ask>"),
+                run("-it", "<trust><ask>"),
+                run("-i", "<attach><--stdio>"),
+            ]
+        );
+    }
+
+    /// As while it restarts. No login is refused there, whatever its maki says and however
+    /// often, and podman exits with the code of a failed ssh.
+    #[test_case(&says(&[NOT_RUNNING], 1) ; "stopped")]
+    #[test_case(&says(&[REFUSED], SSH_FAILED) ; "with_the_words_and_the_code_of_ssh")]
+    #[test_case(&says(&[NOT_FOUND], 127) ; "made_anew_without_maki")]
+    #[tokio::test]
+    async fn a_container_is_dialed_for_as_long_as_it_is_away(act: &str) {
+        let fake = FakeSsh::new();
+        let dialer = dialer_by(into_container(Engine::Docker), FOLDER);
+        fake.acts("echo hi");
+        run_out(&dialer).await;
+        fake.acts(act);
+        for _ in 0..SHUT_OUT_MAX {
+            run_out(&dialer).await;
+        }
+
+        let again = dialer.dial().await;
+
+        assert!(again.is_ok(), "{TAKEN_FOR_REFUSED}: {:?}", again.err());
+    }
+
+    #[test_case(127 ; "one_without_maki")]
+    #[test_case(126 ; "one_that_does_not_run")]
+    #[test_case(2 ; "one_from_before_the_bridge")]
+    #[tokio::test]
+    async fn a_container_without_the_bridge_names_how_to_install_it(code: i32) {
+        let fake = FakeSsh::new();
+        fake.acts(&says(&[NOT_FOUND], code));
+
+        let failed = connected_to(CONTAINER, true).await;
+
+        let failed = failed.err().expect(REACHED).to_string();
+        let install = into_container(Engine::Docker).install();
+        assert!(
+            failed.lines().any(|line| line.trim() == install),
+            "{failed}"
+        );
+        assert_eq!(fake.calls().len(), 1, "{KNOCKED_AGAIN}");
+    }
+
+    #[test_case(Some("/opt/my bin/maki"), "docker cp '/opt/my bin/maki' box:/usr/local/bin/maki" ; "by_a_copy_of_this_one")]
+    #[test_case(None, "docker exec -u 0 box sh -c 'curl -fsSL https://maki.sh/install.sh | MAKI_INSTALL_DIR=/usr/local/bin sh'" ; "by_the_installer")]
+    fn maki_gets_into_a_container(own: Option<&str>, expected: &str) {
+        let install = install_into(Engine::Docker, HOST, own.map(Path::new));
+        assert_eq!(install, expected);
+    }
+
+    #[test]
+    fn a_container_of_another_wire_names_the_ways_out() {
+        let way = into_container(Engine::Podman);
+        let install = way.install();
+        let said = dialer_by(way, "/srv/my app").ways_out();
+        let typed = said.lines().filter_map(|line| line.strip_prefix("  "));
+        assert_eq!(
+            typed.collect::<Vec<_>>(),
+            [
+                install.as_str(),
+                "maki update",
+                "podman exec -it box maki --remote 'local:/srv/my app'",
+                "podman exec box maki serve stop '/srv/my app'",
+            ],
+            "{said}"
+        );
+    }
+
+    #[test_case(HOST, SSH ; "ssh")]
+    #[test_case(CONTAINER, "docker" ; "docker")]
+    #[tokio::test]
+    async fn a_program_that_is_not_installed_is_named(target: &str, program: &str) {
+        let fake = FakeSsh::new();
+        fs::remove_file(fake.dir.path().join(program)).expect(SETUP_FAILED);
+
+        let failed = connected_to(target, true).await.err().expect(REACHED);
+
+        let failed = format!("{failed:#}");
+        assert!(
+            failed.contains(&format!("{NOT_STARTED} {program}")),
+            "{failed}"
+        );
     }
 
     /// Both what a dial runs and what a person types, by the login shell of a host whose
@@ -1473,7 +1766,11 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
 
     /// A TUI whose user can answer a question, or cannot.
     async fn connected(can_answer: bool) -> Result<RemoteHost> {
-        let (client, target) = (client().await, target());
+        connected_to(HOST, can_answer).await
+    }
+
+    async fn connected_to(target: &str, can_answer: bool) -> Result<RemoteHost> {
+        let (client, target) = (client().await, target.parse::<Target>()?);
         let folder = Path::new(FOLDER);
         client.connect_to_stay(&target, folder, can_answer).await
     }

@@ -67,7 +67,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-| `--remote [TARGET]` | Open the TUI on a session that runs in the [background](/docs/remote/): `host[:folder]` over ssh, or `local[:folder]` on this machine. Without a target it is the last one. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
+| `--remote [TARGET]` | Open the TUI on a session that runs in the [background](/docs/remote/): `host[:folder]` over ssh, `docker://name[/folder]` or `podman://` in a [container](/docs/remote/#containers), or `local[:folder]` on this machine. Without a target it is the last one. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
 
 ### Resume a session
 

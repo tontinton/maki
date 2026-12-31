@@ -27,6 +27,8 @@ pub const HOST: &str = "box";
 pub const REMOTE_FLAG: &str = "--remote";
 const PROMPT: &str = "Say hi";
 const INSTEAD: &str = "`ssh box 'env PATH=";
+const CONTAINER: &str = "docker://box/srv/app";
+const INSTEAD_IN_A_CONTAINER: &str = "`docker exec -i -w /srv/app box maki -p`";
 
 /// ssh as `maki --remote` runs it: its options, `--` and the host are
 /// dropped, and the rest runs in the home through the login shell, as sshd runs
@@ -64,6 +66,26 @@ mv "$link/relay.tmp" "$link/relay"
 wait "$!" || :
 wait "$host"
 "#;
+/// `docker exec`, or that of podman: into a container that is this machine under the home of
+/// the sandbox, with one folder of it for a `WORKDIR` and an env that names a shell.
+const FAKE_ENGINE: &str = r#"#!/bin/sh
+set -eu
+[ "$1" = exec ]
+shift
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -e) export "$2"; shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+[ "$1" = box ]
+shift
+cd "@WORKDIR@"
+exec "$@"
+"#;
+const ENGINES: [&str; 2] = ["docker", "podman"];
+const WORKDIR_PLACEHOLDER: &str = "@WORKDIR@";
 /// An ssh that waits for a password, as it does with the echo of the terminal off.
 const ASKING_SSH: &str = r#"#!/bin/sh
 stty -echo </dev/tty
@@ -200,6 +222,18 @@ impl Remote {
         fs::write(ssh, ASKING_SSH.replace(ASKS_PLACEHOLDER, asks)).expect(SETUP_FAILED);
     }
 
+    /// The machine as a container, with no login that has the provider env.
+    pub fn is_a_container(&self, workdir: &Path) {
+        let script = FAKE_ENGINE.replace(WORKDIR_PLACEHOLDER, &workdir.display().to_string());
+        for engine in ENGINES {
+            let engine = self.dir.path().join(BIN_DIR).join(engine);
+            fs::write(&engine, &script).expect(SETUP_FAILED);
+            fs::set_permissions(&engine, Permissions::from_mode(EXECUTABLE_MODE))
+                .expect(SETUP_FAILED);
+        }
+        fs::remove_file(self.home.join(PROFILE_FILE)).expect(SETUP_FAILED);
+    }
+
     pub fn hosts(&self) -> Vec<Pid> {
         processes_under(&self.home)
             .into_iter()
@@ -271,19 +305,20 @@ pub fn processes_under(home: &Path) -> Vec<(Pid, Vec<String>)> {
 }
 
 /// A script runs maki on the host instead.
-#[test_case(&["-p", PROMPT] ; "print")]
-#[test_case(&SDK_ARGS ; "sdk")]
-fn a_headless_run_is_refused_before_it_dials(args: &[&str]) {
+#[test_case(&["-p", PROMPT], HOST, INSTEAD ; "print")]
+#[test_case(&["-p", PROMPT], CONTAINER, INSTEAD_IN_A_CONTAINER ; "print_in_a_container")]
+#[test_case(&SDK_ARGS, HOST, INSTEAD ; "sdk")]
+fn a_headless_run_is_refused_before_it_dials(args: &[&str], target: &str, instead: &str) {
     let sandbox = Sandbox::new();
     let provider = ScriptedProvider::start(Vec::new());
     let remote = Remote::new(&sandbox, &provider);
     let mut command = remote.command(&sandbox, &provider);
-    command.args(args).args([REMOTE_FLAG, HOST]);
+    command.args(args).args([REMOTE_FLAG, target]);
 
     let run = Peer::spawn(command).finish();
 
     let told = run.stderr();
     assert_eq!(run.exit_code(), Some(1), "{NOT_REFUSED}: {told}");
-    assert!(told.contains(INSTEAD), "{NOT_TOLD_HOW}: {told}");
+    assert!(told.contains(instead), "{NOT_TOLD_HOW}: {told}");
     assert!(!told.contains(BANNER), "{DIALED}: {told}");
 }

@@ -1,6 +1,6 @@
 //! How a client reaches the host of a folder, and starts it when none runs. The host gets
-//! a fixed command line and the env of a login, never what a client asks for: the folder is
-//! the only word that comes from there.
+//! a fixed command line and the env of a login, or of the container where there is none, never
+//! what a client asks for: the folder is the only word that comes from there.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -34,9 +34,10 @@ pub const HOST_COMMAND: &str = "host";
 pub const SOCKET_FLAG: &str = "--socket";
 /// Ends the options, so no folder reads as one.
 const END_OF_OPTIONS: &str = "--";
-/// What a host takes of the env of the client that starts it. The user's shell runs on it
-/// alone, and so does the host when no shell gets it started. A name ending in `*`
-/// takes every variable it starts. `SSH_CONNECTION` lets a login name the site it runs on.
+/// What a host takes of the env of the client that starts it, if that names a shell. The
+/// shell runs on it alone, and so does the host when no shell gets it started. A name
+/// ending in `*` takes every variable it starts. `SSH_CONNECTION` lets a login name the site
+/// it runs on.
 const BASE_ENV: &[&str] = &[
     "HOME",
     "USER",
@@ -131,6 +132,7 @@ struct ShellTry {
 #[derive(Debug, Clone)]
 pub struct Launcher {
     executable: PathBuf,
+    /// [`BASE_ENV`], or all of the client's where no shell is named.
     base_env: Vec<(OsString, OsString)>,
     /// The socket of the client's own ssh agent.
     agent: Option<PathBuf>,
@@ -140,12 +142,20 @@ impl Launcher {
     /// `executable` is resolved once, so a client that outlives an update never runs a
     /// deleted file. `vars` is the env a client began with, before any config could add to
     /// it.
+    ///
+    /// Without a shell there is no login that could give a host its keys and tools, as in a
+    /// container, where they come from `docker run -e` and the image. So it gets the whole
+    /// env then. That is safe: the client is a process of the same user, who alone reaches
+    /// the host, and over a link it runs on that side, so no env travels. An empty `SHELL`
+    /// names none.
     pub fn new(executable: PathBuf, vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        let (agent, vars): (Vec<_>, Vec<_>) =
+        let (agent, mut vars): (Vec<_>, Vec<_>) =
             vars.into_iter().partition(|(name, _)| name == AGENT_VAR);
+        vars.retain(|(name, value)| name != SHELL_VAR || !value.is_empty());
+        let has_shell = vars.iter().any(|(name, _)| name == SHELL_VAR);
         let base = vars
             .into_iter()
-            .filter(|(name, _)| name.to_str().is_some_and(allowed));
+            .filter(|(name, _)| !has_shell || name.to_str().is_some_and(allowed));
         let mut agent = agent.into_iter().filter(|(_, path)| !path.is_empty());
         Self {
             executable,
@@ -238,8 +248,8 @@ impl Launcher {
         }
     }
 
-    /// By the user's shell, which gives it his keys and tools, or without it when that does
-    /// not get there in time.
+    /// By the user's shell, which gives it his keys and tools, or without it when there is
+    /// none or it does not get there in time.
     pub(super) async fn start(&self, place: &Place, folder: &Path) -> Result<Child, StartError> {
         let spawn_failed = |e| StartError::Spawn(folder.into(), e);
         place.make_dir()?;
@@ -267,8 +277,8 @@ impl Launcher {
                     Err(error) => warn!(%error, ?args, "the shell did not run"),
                 }
             }
+            tell(BASE_ENV_ONLY);
         }
-        tell(BASE_ENV_ONLY);
         let mut host = Command::new(&self.executable);
         host.args([HOST_COMMAND, SOCKET_FLAG])
             .arg(place.socket())
