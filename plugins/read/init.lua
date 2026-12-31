@@ -166,7 +166,8 @@ local function cut_note(cut: { { line: number, bytes: number } }, max_line_bytes
 end
 
 local function read_file(path, offset, limit, ctx)
-  if type(limit) ~= "number" or limit <= 0 then
+  local full_output = ctx:output_mode() == "full"
+  if type(limit) ~= "number" or limit < 0 or (limit == 0 and not full_output) then
     return { llm_output = INVALID_LIMIT_ERR .. ". " .. INVALID_LIMIT_HINT, is_error = true }
   end
   local start, start_err = first_line(path, offset, ctx)
@@ -174,9 +175,9 @@ local function read_file(path, offset, limit, ctx)
     return { llm_output = "read error: " .. tostring(start_err), is_error = true }
   end
   local max_output_lines = output_limits.resolve(opts, ctx)
-  local max_lines = limit
+  local max_lines = limit > 0 and limit or nil
   if max_output_lines then
-    max_lines = math.min(max_lines, max_output_lines)
+    max_lines = math.min(max_lines or max_output_lines, max_output_lines)
   end
   -- A line read alone is the way to get one the page view cut.
   local max_line_bytes = output_limits.line_bytes(opts, ctx)
@@ -237,7 +238,7 @@ end
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- When using the **read** tool, only read the sections you actually need, with a positive line count as limit.",
+  content = "- When using the **read** tool, only read the sections you actually need.",
 })
 
 maki.api.register_tool({

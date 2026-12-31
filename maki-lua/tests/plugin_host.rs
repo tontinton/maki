@@ -8144,6 +8144,35 @@ mod read_tool_params {
         assert!(err.contains(INDEX_LIMIT_HINT), "got: {err}");
     }
 
+    #[test]
+    fn limit_zero_reads_whole_file_in_full_output_mode() {
+        let (reg, _host) = builtins_host();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.txt");
+        std::fs::write(&path, "line 1\nline 2\nline 3\n").unwrap();
+
+        let entry = reg.get("read").expect("read registered");
+        let inv = entry
+            .tool
+            .parse(&serde_json::json!({
+                "path": path.to_str().unwrap(),
+                "offset": 1,
+                "limit": 0
+            }))
+            .expect("full mode parse");
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.output_mode = ToolOutputMode::Full;
+        let out = runtime()
+            .block_on(inv.execute(&ctx))
+            .output
+            .expect("full mode read should succeed");
+        let text = match out {
+            ToolOutput::Plain(s) => s.text,
+            other => panic!("unexpected output: {other:?}"),
+        };
+        assert_eq!(text, "1: line 1\n2: line 2\n3: line 3");
+    }
+
     #[test_case::test_case(-3, 3, "3: line 3\n4: line 4\n5: line 5" ; "last_lines")]
     #[test_case::test_case(-3, 2, "3: line 3\n4: line 4\n\n...\n\nTruncated lines: 5-5. Use offset=5 to read further." ; "limited_from_the_end")]
     #[test_case::test_case(-9, 5, "1: line 1\n2: line 2\n3: line 3\n4: line 4\n5: line 5" ; "more_than_the_file_has")]
