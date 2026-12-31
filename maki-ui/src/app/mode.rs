@@ -23,7 +23,7 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    pub(crate) fn color(&self) -> Color {
+    pub(crate) fn style(&self) -> Style {
         match self {
             Self::Build => theme::current().mode_build,
             Self::Plan => theme::current().mode_plan,
@@ -190,9 +190,7 @@ impl App {
                 Mode::Plan => "[PLAN]".into(),
             }
         };
-        let style = Style::new()
-            .fg(self.effective_mode_color())
-            .add_modifier(Modifier::BOLD);
+        let style = self.effective_mode_style().add_modifier(Modifier::BOLD);
         (label, style)
     }
 
@@ -200,21 +198,158 @@ impl App {
         self.input_box.buffer.value().starts_with('!')
     }
 
-    pub(super) fn effective_mode_color(&self) -> Color {
+    pub(super) fn effective_mode_style(&self) -> Style {
         if self.is_bash_input() {
             theme::current().mode_bash
         } else {
-            self.state.mode.color()
+            self.state.mode.style()
         }
     }
 
-    /// Dim while the agent in front works, so a running task's tab reads
-    /// busy like a streaming main chat.
+    /// The colour alone, for the parts that animate it.
+    pub(super) fn effective_mode_color(&self) -> Color {
+        self.effective_mode_style().fg.unwrap_or(Color::Reset)
+    }
+
+    /// A theme or a plugin that sets `[ui] separator` paints it, even when
+    /// the paint resolves to nothing. Otherwise it dims while the agent in
+    /// front works, so a running task's tab reads busy like a streaming
+    /// main chat.
     pub(super) fn separator_style(&self) -> Style {
+        let current = theme::current();
+        if let Some(separator) = current.separator {
+            return separator;
+        }
         if self.active_chat_working() {
-            theme::current().input_border
+            current.input_border
         } else {
             Style::new().fg(self.effective_mode_color())
         }
+    }
+}
+
+#[cfg(test)]
+mod separator_tests {
+    use super::*;
+    use crate::app::tests::test_app;
+    use crate::theme;
+    use maki_agent::SpanStyle;
+
+    const SEP_PLUGIN: &str = "separator_tests";
+    const SEP_SESSION: &str = "11111111-1111-1111-1111-111111111111";
+
+    fn sep_session() -> maki_storage::id::MakiId {
+        SEP_SESSION.parse().unwrap()
+    }
+    const SEP_NAMED_STYLE: &str = "error";
+
+    /// The theme and its overrides are crate-global, so these tests take the
+    /// same lock as the theme tests and start from no overrides at all.
+    fn locked_clean_theme() -> (crate::theme::ThemeLock, App) {
+        let lock = theme::theme_test_lock();
+        theme::clear_all_style_overrides_for_test();
+        theme::set(
+            theme::load_by_name(theme::BUNDLED_THEMES[0].name)
+                .expect("the bundled default theme must parse"),
+        );
+        let app = test_app();
+        (lock, app)
+    }
+
+    fn override_separator() {
+        theme::set_style_override(
+            sep_session(),
+            SEP_PLUGIN,
+            "separator",
+            Some(SpanStyle::Named(SEP_NAMED_STYLE.into())),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_set_separator_wins_at_rest_and_while_working() {
+        let (_lock, mut app) = locked_clean_theme();
+        override_separator();
+
+        let painted = theme::current().error;
+        assert_eq!(app.separator_style(), painted, "wins over the mode colour");
+
+        app.status = Status::Streaming;
+        assert_eq!(app.separator_style(), painted, "wins over the busy dim");
+    }
+
+    #[test]
+    fn an_unset_separator_follows_the_mode_and_the_busy_dim() {
+        let (_lock, mut app) = locked_clean_theme();
+
+        let mode = app.effective_mode_style();
+        let separator = app.separator_style();
+        assert_eq!(separator.fg, mode.fg, "the mode colour carries over");
+        assert_eq!(
+            separator.bg, None,
+            "a badge-style mode background must not paint the whole border"
+        );
+
+        app.status = Status::Streaming;
+        assert_eq!(app.separator_style(), theme::current().input_border);
+    }
+
+    /// The reviewer's case: a badge-style `[ui] mode_build` with a background
+    /// paints the label, not the rule under the transcript.
+    #[test]
+    fn a_mode_background_stays_off_the_separator() {
+        use maki_agent::types::InlineStyle;
+        use maki_agent::{SpanColor, SpanStyle};
+
+        const BADGE_BG: ratatui::style::Color = ratatui::style::Color::Rgb(9, 9, 9);
+
+        let (_lock, app) = locked_clean_theme();
+        theme::set_style_override(
+            sep_session(),
+            SEP_PLUGIN,
+            "mode_build",
+            Some(SpanStyle::Inline(InlineStyle {
+                bg: Some(SpanColor::Rgb((9, 9, 9))),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+
+        assert_eq!(
+            app.effective_mode_style().bg,
+            Some(BADGE_BG),
+            "the mode label is a badge now"
+        );
+        assert_eq!(app.separator_style().bg, None);
+        assert_eq!(
+            app.separator_style().fg,
+            Some(app.effective_mode_color()),
+            "only the colour carries over"
+        );
+    }
+
+    /// A paint that resolves to nothing still owns the name: the separator
+    /// stops following the mode colour instead of quietly falling back.
+    #[test]
+    fn an_empty_paint_still_wins_over_the_fallbacks() {
+        use maki_agent::SpanColor;
+        use maki_agent::types::{DefaultColor, InlineStyle};
+
+        let (_lock, mut app) = locked_clean_theme();
+        theme::set_style_override(
+            sep_session(),
+            SEP_PLUGIN,
+            "separator",
+            Some(SpanStyle::Inline(InlineStyle {
+                fg: Some(SpanColor::Default(DefaultColor::Default)),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+
+        assert_eq!(app.separator_style(), Style::default());
+
+        app.status = Status::Streaming;
+        assert_eq!(app.separator_style(), Style::default());
     }
 }
